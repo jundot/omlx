@@ -43,8 +43,7 @@ from .hyper_connection import (
     sinkhorn,
 )
 from .kernels import (
-    index_select,
-    packed_index_scores,
+    candidate_index_topk,
     packed_index_topk,
     packed_sparse_attention,
 )
@@ -339,15 +338,8 @@ class Indexer(nn.Module):
                 shared["candidates"] = blocks
             return idx
         candidates = self.candidate_rows(shared["candidates"])
-        scores = packed_index_scores(q, key, weights, start, ratio, candidates)
-        count = min(c.index_topk, scores.shape[-1])
-        if q.shape[1] <= 8:
-            return index_select(scores, count, candidates)
-        order = mx.argsort(-scores, axis=-1)[..., :count].astype(mx.int32)
-        valid = mx.take_along_axis(scores, order, axis=-1) > -float("inf")
-        idx = mx.take_along_axis(candidates, order, -1)
-        # Keep chronological order; invalid slots are masked by attention.
-        return mx.sort(mx.where(valid, idx, -1), axis=-1)
+        count = min(c.index_topk, candidates.shape[-1])
+        return candidate_index_topk(q, key, weights, start, ratio, candidates, count)
 
     def __call__(self, x, qr, latent, cache, shared, start, ratio, latent_start=None):
         c = self._config
@@ -1460,6 +1452,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         captured, end = {}, start + h.shape[1]
         trims = h.shape[1] == self._config.ced_tail()
         with _prefill_cache_scope(0):
+            lagged = (h, pre)
             for j in range(mid + 1, len(stage)):
                 i, layer = stage[j]
                 if capture and i in self._config.dspark_target_layer_ids:
@@ -1469,6 +1462,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     h, pre, rc[j], shared, end - h.shape[1], None, ced_tail=tail
                 )
                 mx.async_eval(h, pre)
+                mx.eval(*lagged)
+                lagged = (h, pre)
         rc[mid].set_pending(None)
         return {i: rows[:, -h.shape[1] :] for i, rows in captured.items()}
 
@@ -1919,7 +1914,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if following_prefetch is not None:
             following_prefetch.drain()
         prefill_backpressure = input_ids.shape[1] >= 256 or any(
-            tail is not None for *_, tail in active
+            tail is not None and rc[r][mid].has_pending() for r, *_, tail in active
         )
         lagged = None
         h_dtype = h.dtype
@@ -2176,8 +2171,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             prime_decoder = bool(kwargs.get("_dspark_prime")) and bool(targets)
             prime_decoder = prime_decoder and min(targets) > c.n_layers // 2
             ced_tail = c.ced_tail() if ced_chunk else None
+            runs_held = False
             if 0 <= mid < len(rc):
                 self._restore_pending(rc, mid, end - begin, ced_tail)
+                runs_held = ced_chunk and rc[mid].has_pending()
                 if rc[mid].has_pending() and not ced_chunk:
                     replayed = self._replay_decoder(rc, stage, mid, prime_decoder)
             if verify_states is not None:
@@ -2242,7 +2239,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # waited on, so the CPU builds layer k+1 while the GPU runs layer k
             # and at most two layers' intermediates are alive. Decode/verify
             # widths are only submitted (async_eval).
-            prefill_backpressure = ced_chunk or end - begin >= 256
+            prefill_backpressure = runs_held or end - begin >= 256
             lagged, trims = None, False
             with (
                 _prefill_cache_scope(end - begin)

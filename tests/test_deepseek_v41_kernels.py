@@ -812,3 +812,24 @@ def test_row_batched_index_matches_each_request_alone(heads, restricted):
         alone = packed_index_scores(q[:, r : r + 1], k if restricted else k[:, :n], w[:, r : r + 1], p, ratio, cr)
         assert mx.array_equal(scores[:, r : r + 1, :n], alone).item()
         assert mx.array_equal(ids[r], index_select(alone, c, cr)).item()
+
+
+@pytest.mark.parametrize("length,width", [(5, 700), (70, 700), (600, 400)])
+def test_candidate_topk_matches_sorting_the_candidate_scores(length, width):
+    mx.random.seed(17)
+    start = width - length // 2
+    keys = pack_activation(mx.random.normal((1, width, 128)).astype(mx.bfloat16), bits=4)
+    q = quantize_activation(mx.random.normal((1, length, 32, 128)).astype(mx.bfloat16), bits=4)
+    weights = mx.random.normal((1, length, 32)).astype(mx.bfloat16).astype(mx.float32)
+    order = mx.argsort(mx.random.uniform(shape=(1, length, width)), axis=-1)
+    candidates = mx.sort(order[..., : width // 2], axis=-1).astype(mx.int32)
+    candidates[:, :, :3] = -1
+    scores = packed_index_scores(q, keys, weights, start, 1, candidates)
+    best = mx.argsort(-scores, axis=-1)[..., :40]
+    ids = mx.where(
+        mx.take_along_axis(scores, best, axis=-1) > -mx.inf,
+        mx.take_along_axis(candidates, best, axis=-1),
+        -1,
+    )
+    got = kernels.candidate_index_topk(q, keys, weights, start, 1, candidates, 40)
+    assert mx.array_equal(got, mx.sort(ids, axis=-1))

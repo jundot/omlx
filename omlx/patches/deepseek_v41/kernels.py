@@ -441,6 +441,8 @@ _INDEX_UNPACK = r"""
 
 # Shorter query blocks (decode, verify) stay on the native kernel.
 _NAX_INDEX_MIN_ROWS = 64
+_NAX_CANDIDATE_KEYS = 4
+_CANDIDATE_ROWS = 512
 
 
 @cache
@@ -543,6 +545,36 @@ def packed_index_scores(
         output_shapes=[(1, length, width)],
         output_dtypes=[mx.float32],
     )[0]
+
+
+def candidate_index_topk(q, keys, weights, start, ratio, candidates, count):
+    """The ``count`` best candidate key ids of each query row, ascending, -1 where masked.
+
+    Tensor units score every key faster than the native kernel scores the candidates,
+    until the keys outnumber them ``_NAX_CANDIDATE_KEYS`` times."""
+    length, width = q.shape[1], keys.shape[1]
+    all_keys = (
+        length >= _NAX_INDEX_MIN_ROWS
+        and q.shape[-1] == 128
+        and q.dtype == mx.bfloat16
+        and width <= _NAX_CANDIDATE_KEYS * candidates.shape[-1]
+        and nax_indexer_available()
+    )
+    picked = []
+    for begin in range(0, length, _CANDIDATE_ROWS):
+        rows = slice(begin, begin + _CANDIDATE_ROWS)
+        ids, at = candidates[:, rows], start + begin
+        if all_keys:
+            full = packed_index_scores(q[:, rows], keys, weights[:, rows], at, ratio)
+            held = (ids >= 0) & (ids < width)
+            scores = mx.take_along_axis(full, mx.where(held, ids, 0), axis=-1)
+            scores = mx.where(held, scores, -mx.inf)
+        else:
+            scores = packed_index_scores(
+                q[:, rows], keys, weights[:, rows], at, ratio, ids
+            )
+        picked.append(index_select(scores, count, ids))
+    return mx.concatenate(picked, axis=1)
 
 
 def packed_index_scores_rows(q, keys, weights, positions, ratio, widths, candidates=None):
