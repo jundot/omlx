@@ -79,6 +79,7 @@ from .exceptions import (
 from .lora_adapters import AdapterError, set_adapter
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
+from .patches import qwen35_verify_qmm as qmm
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -989,6 +990,20 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
+    # Batched quantized projections can round differently from one-row
+    # decode. TurboQuant then packs the difference into subsequent KV state.
+    if (
+        len(self.uids) > 1
+        and _TQ_SINGLETON_CACHE_TYPE is not None
+        and any(type(c) is _BTQCache for c in self.prompt_cache)
+    ):
+        qmm.apply_verify_qmm_patch()
+        if not qmm._is_armed() and not qmm.is_row_exact_armed():
+            qmm.set_verify_qmm_armed(True, row_exact=True)
+            try:
+                return _original_generation_batch_step(self)
+            finally:
+                qmm.set_verify_qmm_armed(False)
     return _original_generation_batch_step(self)
 
 

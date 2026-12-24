@@ -108,6 +108,32 @@ def test_turboquant_cache_round_trip():
     assert diff < 0.5
 
 
+@pytest.mark.parametrize("bits", [2.5, 3.0, 3.5, 4.0, 6.0, 8.0])
+@pytest.mark.parametrize("dim,dtype", [(64, mx.float16), (128, mx.bfloat16)])
+def test_prefill_pack_matches_codec(bits, dim, dtype):
+    mx.random.seed(42)
+    cache = KVCache()
+    for _ in range(2):
+        keys = mx.random.normal((1, 3, 65, dim)).astype(dtype)
+        values = mx.random.normal(keys.shape).astype(dtype)
+        keys[:, :, 0, :] = 0
+        cache.update_and_fetch(keys, values)
+    ref = TurboQuantKVCache(bits=bits)
+    ref.update_and_fetch(*cache.keys_and_values())
+    scheduler = SimpleNamespace(
+        _turboquant_kv_bits=bits,
+        _turboquant_kv_scheme="turboquant",
+        _turboquant_skip_last=False,
+    )
+    layers = [cache]
+    Scheduler._apply_turboquant_kv_convert(scheduler, layers)
+    packed = layers[0]
+    assert packed.offset == ref.offset
+    for expected, actual in zip(ref.state, packed.state):
+        assert mx.array_equal(actual.norms, expected.norms).item()
+        assert mx.array_equal(actual.indices, expected.indices).item()
+
+
 # ---------------------------------------------------------------------------
 # BatchTurboQuantKVCache tests (inherits from TurboQuantKVCache)
 # ---------------------------------------------------------------------------
@@ -978,9 +1004,51 @@ def test_left_padded_batch_attention_matches_each_row(bits, q_len):
     _assert_rows_match(out, batch, queries, ks, vs, pads, 5e-3)
 
 
+@pytest.mark.parametrize(
+    "bits,dim", [(2.5, 64), (3.0, 64), (3.5, 64), (6.0, 64), (3.0, 128)]
+)
+@pytest.mark.parametrize("tokens", [37, 1030, 2050, 8194, 32770, 65538])
+def test_packed_decode_matches_unpadded_solo(bits, dim, tokens):
+    from omlx.patches import turboquant_attention as tq_attention
+
+    pads = [0, 4, tokens - 3]
+    batch, q, ks, vs, mask = _left_padded_tq_batch(
+        pads, tokens - 1, 1, bits=bits, n_q=2, n_kv=1, D=dim
+    )
+    scale = dim**-0.5
+    out = tq_attention._left_padded_batch_attention(batch, q, ks, vs, scale, mask)
+    for i in range(len(pads)):
+        solo = batch.extract(i)
+        ref = solo.decode_attention(q[i : i + 1], scale=scale)
+        assert mx.array_equal(out[i : i + 1], ref).item()
+
+
+def test_padded_decode_falls_back_for_split_key_states():
+    from mlx_vlm.turboquant import TurboQuantSplitState
+
+    from omlx.patches import turboquant_attention as tq_attention
+
+    pads, scale = [0, 5], 64**-0.5
+    batch = BatchTurboQuantKVCache(pads, bits=2.5)
+    batch.key_bits = 2.5
+    mx.random.seed(6)
+    shape = (2, 1, 40, 64)
+    batch.update_and_fetch(mx.random.normal(shape), mx.random.normal(shape))
+    mask = batch.make_mask(1)
+    ks, vs = batch.update_and_fetch(
+        mx.random.normal((2, 1, 1, 64)), mx.random.normal((2, 1, 1, 64))
+    )
+    assert isinstance(batch._unwrap(ks), TurboQuantSplitState)
+    q = mx.random.normal((2, 2, 1, 64))
+    out = tq_attention._left_padded_batch_attention(batch, q, ks, vs, scale, mask)
+    ref = batch.decode_attention(
+        q, keys_state=ks, values_state=vs, scale=scale, mask=mask
+    )
+    assert mx.array_equal(out, ref).item()
+
+
 def test_attention_patch_routes_single_token_decode_to_mma(monkeypatch):
-    """Unmasked one-sequence decode takes the MMA kernel; masked (batched)
-    decode keeps decode_attention."""
+    """Unmasked solo decode takes the MMA kernel. Custom masks keep decode_attention."""
     from mlx_lm.models import base as mlx_base
 
     from omlx.patches import turboquant_attention as tq_attention
@@ -2008,3 +2076,61 @@ def test_restored_tq_prefix_dense_dtype_follows_quantized_embedding(restored_pre
     )
     assert dtypes[0] == mx.float16
     assert decode_cache[0] is restored
+
+
+def test_tq_decode_matches_single_rows_and_preserves_custom_masks(monkeypatch):
+    from mlx_lm.models import base as mlx_base
+
+    from omlx.patches import turboquant_attention as attention
+
+    attention.apply_turboquant_attention_patch()
+    batch, q, ks, vs, mask = _left_padded_tq_batch([0, 7], 96, 1, D=64)
+    scale = 64**-0.5
+
+    def decode(mask):
+        return mlx_base.scaled_dot_product_attention(
+            q, ks, vs, batch, scale=scale, mask=mask
+        )
+
+    actual = decode(mask)
+    for i in range(2):
+        row = batch.extract(i)
+        expected = mlx_base.scaled_dot_product_attention(
+            q[i : i + 1], *row.state, row, scale=scale, mask=None
+        )
+        assert mx.array_equal(actual[i : i + 1], expected).item()
+
+    fallback = MagicMock(return_value=q)
+    monkeypatch.setattr(batch, "decode_attention", fallback)
+    decode(mask & (mx.arange(mask.shape[-1]) != 50))
+    decode(batch.make_mask(1, window_size=8))
+    assert fallback.call_count == 2
+
+
+@pytest.mark.parametrize("leading", [0, 3])
+def test_tq_decode_uses_single_row_projections_only_during_step(monkeypatch, leading):
+    """Hybrid models keep pass-through caches ahead of the first packed layer."""
+    from mlx_lm.models.cache import ArraysCache
+
+    import omlx.scheduler as scheduler
+    from omlx.patches import qwen35_verify_qmm as qmm
+
+    batch = SimpleNamespace(
+        model=None,
+        uids=[1, 2],
+        samplers=[None, None],
+        logits_processors=[[], []],
+        prompt_cache=[
+            *(ArraysCache(size=2) for _ in range(leading)),
+            BatchTurboQuantKVCache([0, 1], bits=4.0),
+        ],
+    )
+
+    def forward(_):
+        assert qmm.is_row_exact_armed()
+        raise RuntimeError("decode interrupted")
+
+    monkeypatch.setattr(scheduler, "_original_generation_batch_step", forward)
+    with pytest.raises(RuntimeError, match="decode interrupted"):
+        scheduler._patched_generation_batch_step(batch)
+    assert not qmm.is_row_exact_armed()
