@@ -1023,6 +1023,30 @@ def test_packed_decode_matches_unpadded_solo(bits, dim, tokens):
         assert mx.array_equal(out[i : i + 1], ref).item()
 
 
+def test_padded_decode_falls_back_for_split_key_states():
+    from mlx_vlm.turboquant import TurboQuantSplitState
+
+    from omlx.patches import turboquant_attention as tq_attention
+
+    pads, scale = [0, 5], 64**-0.5
+    batch = BatchTurboQuantKVCache(pads, bits=2.5)
+    batch.key_bits = 2.5
+    mx.random.seed(6)
+    shape = (2, 1, 40, 64)
+    batch.update_and_fetch(mx.random.normal(shape), mx.random.normal(shape))
+    mask = batch.make_mask(1)
+    ks, vs = batch.update_and_fetch(
+        mx.random.normal((2, 1, 1, 64)), mx.random.normal((2, 1, 1, 64))
+    )
+    assert isinstance(batch._unwrap(ks), TurboQuantSplitState)
+    q = mx.random.normal((2, 2, 1, 64))
+    out = tq_attention._left_padded_batch_attention(batch, q, ks, vs, scale, mask)
+    ref = batch.decode_attention(
+        q, keys_state=ks, values_state=vs, scale=scale, mask=mask
+    )
+    assert mx.array_equal(out, ref).item()
+
+
 def test_attention_patch_routes_single_token_decode_to_mma(monkeypatch):
     """Unmasked solo decode takes the MMA kernel. Custom masks keep decode_attention."""
     from mlx_lm.models import base as mlx_base
@@ -2083,7 +2107,11 @@ def test_tq_decode_matches_single_rows_and_preserves_custom_masks(monkeypatch):
     assert fallback.call_count == 2
 
 
-def test_tq_decode_uses_single_row_projections_only_during_step(monkeypatch):
+@pytest.mark.parametrize("leading", [0, 3])
+def test_tq_decode_uses_single_row_projections_only_during_step(monkeypatch, leading):
+    """Hybrid models keep pass-through caches ahead of the first packed layer."""
+    from mlx_lm.models.cache import ArraysCache
+
     import omlx.scheduler as scheduler
     from omlx.patches import qwen35_verify_qmm as qmm
 
@@ -2092,7 +2120,10 @@ def test_tq_decode_uses_single_row_projections_only_during_step(monkeypatch):
         uids=[1, 2],
         samplers=[None, None],
         logits_processors=[[], []],
-        prompt_cache=[BatchTurboQuantKVCache([0, 1], bits=4.0)],
+        prompt_cache=[
+            *(ArraysCache(size=2) for _ in range(leading)),
+            BatchTurboQuantKVCache([0, 1], bits=4.0),
+        ],
     )
 
     def forward(_):

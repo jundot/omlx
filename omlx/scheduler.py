@@ -995,8 +995,7 @@ def _patched_generation_batch_step(self):
     if (
         len(self.uids) > 1
         and _TQ_SINGLETON_CACHE_TYPE is not None
-        and self.prompt_cache
-        and type(self.prompt_cache[0]) is _BTQCache
+        and any(type(c) is _BTQCache for c in self.prompt_cache)
     ):
         qmm.apply_verify_qmm_patch()
         if not qmm._is_armed() and not qmm.is_row_exact_armed():
