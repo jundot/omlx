@@ -34,7 +34,11 @@ from ..model_discovery import (
 from ..patches.modernbert_attention import patch_modernbert_attention
 from ..patches.qwen3_sliding_window import apply_qwen3_sliding_window_patch
 from ..utils.image import load_image
-from .base_model import ENCODER_BATCH_TOKEN_BUDGET, token_budget_batches
+from .base_model import (
+    ENCODER_BATCH_TOKEN_BUDGET,
+    record_compiled_shape,
+    token_budget_batches,
+)
 from .mlx_embeddings_compat import (
     patch_qwen3_vl_position_ids_recompute,
     patch_qwen3_vl_processor_for_torch_free_image_loading,
@@ -130,6 +134,7 @@ class MLXRerankerModel:
         self._suffix_tokens: list[int] | None = None
         self._is_compiled = False
         self._compiled_seq_logits = None
+        self._compiled_shapes: set[tuple] = set()
 
     def _get_architecture(self) -> str | None:
         """Get the model architecture from config.json."""
@@ -936,6 +941,7 @@ class MLXRerankerModel:
     def close(self) -> None:
         """Release model, processor, projector, and compiled reranker resources."""
         self._compiled_seq_logits = None
+        self._compiled_shapes.clear()
         self._is_compiled = False
 
         self.model = None
@@ -1398,9 +1404,10 @@ class MLXRerankerModel:
         """Run one padded batch and return its classification logits."""
         if self._is_compiled and self._compiled_seq_logits is not None:
             try:
-                return self._compiled_seq_logits(
-                    {"input_ids": input_ids, "attention_mask": attention_mask}
-                )
+                inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
+                if record_compiled_shape(self._compiled_shapes, inputs):
+                    self._try_compile()
+                return self._compiled_seq_logits(inputs)
             except Exception as e:
                 logger.warning(
                     f"compiled reranker path failed for {self.model_name}: {e}; "

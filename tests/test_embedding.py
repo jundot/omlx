@@ -609,6 +609,39 @@ class TestEmbeddingCompileFallback:
         assert len(result.embeddings) == 1
         assert result.embeddings[0] == pytest.approx([0.1, 0.2, 0.3], abs=1e-5)
 
+    def test_compiled_graphs_are_released_past_the_shape_limit(self, monkeypatch):
+        """A shape seen before the limit was passed is traced again."""
+        import mlx.core as mx
+
+        from omlx.models.embedding import MLXEmbeddingModel
+
+        traced = []
+
+        def forward(input_ids, attention_mask):
+            traced.append(input_ids.shape)
+            return SimpleNamespace(text_embeds=input_ids.astype(mx.float32))
+
+        def prepare(processor, images, texts, *args):
+            shape = (1, len(texts[0]))
+            return {
+                "input_ids": mx.zeros(shape, dtype=mx.int32),
+                "attention_mask": mx.ones(shape, dtype=mx.int32),
+            }
+
+        monkeypatch.setattr("omlx.models.base_model.MAX_COMPILED_SHAPES", 2)
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model.model = forward
+        model.processor = SimpleNamespace()
+        model._is_compiled = model._try_compile()
+
+        with patch("mlx_embeddings.utils.prepare_inputs", side_effect=prepare):
+            for text in ("a", "aa", "aaa", "a", "aaa"):
+                model.embed([text])
+
+        assert traced.count((1, 1)) == 2
+        assert traced.count((1, 3)) == 1
+
     def test_is_compiled_false_uses_eager_path(self):
         """Test that embed() uses eager path when _is_compiled is False."""
         import mlx.core as mx
