@@ -213,8 +213,32 @@ async def _read_upload(file: UploadFile) -> bytes:
     return b"".join(chunks)
 
 
+def _tts_generation_options(request: AudioSpeechRequest) -> dict:
+    options = request.model_dump(
+        include={"cloning_mode", "inference_timesteps"}, exclude_none=True
+    )
+    if request.retry_badcase:
+        options.update(
+            retry_badcase=True,
+            retry_badcase_max_times=request.retry_badcase_max_times,
+            retry_badcase_ratio_threshold=request.retry_badcase_ratio_threshold,
+        )
+    return options
+
+
 def _decode_ref_audio_base64(request: AudioSpeechRequest) -> Optional[bytes]:
     """Validate and decode optional base64 ref_audio from a TTS request."""
+    if request.cloning_mode is not None and (
+        not request.ref_audio or not (request.ref_text or "").strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="'cloning_mode' requires reference audio and a transcript",
+        )
+    if request.cloning_mode == "hifi" and (request.instructions or "").strip():
+        raise HTTPException(
+            status_code=400, detail="Use reference cloning for style instructions"
+        )
     if request.ref_audio is None:
         return None
 
@@ -346,11 +370,13 @@ async def _stream_speech_response(
     streaming_interval: float,
 ) -> AsyncIterator[bytes]:
     """Stream sentence-level TTS as a single WAV header plus PCM chunks."""
+    options = _tts_generation_options(request)
     try:
         if (
             hasattr(engine, "supports_native_tts_streaming")
             and engine.supports_native_tts_streaming()
             and hasattr(engine, "stream_synthesize_pcm")
+            and not request.retry_badcase
         ):
             logger.info(
                 "TTS native streaming start: model=%s, text_len=%d, voice=%s, language=%s",
@@ -358,7 +384,12 @@ async def _stream_speech_response(
             )
             stream_format: Optional[tuple[int, int, int]] = None
             try:
-                async for sample_rate, channels, sample_width, pcm_bytes in engine.stream_synthesize_pcm(
+                async for (
+                    sample_rate,
+                    channels,
+                    sample_width,
+                    pcm_bytes,
+                ) in engine.stream_synthesize_pcm(
                     request.input,
                     voice=request.voice,
                     language=request.language,
@@ -373,6 +404,7 @@ async def _stream_speech_response(
                     max_tokens=request.max_tokens,
                     cfg_scale=request.cfg_scale,
                     streaming_interval=streaming_interval,
+                    **options,
                 ):
                     fmt = (sample_rate, channels, sample_width)
                     if stream_format is None:
@@ -422,6 +454,7 @@ async def _stream_speech_response(
                 repetition_penalty=request.repetition_penalty,
                 max_tokens=request.max_tokens,
                 cfg_scale=request.cfg_scale,
+                **options,
             )
             sample_rate, channels, sample_width, pcm_bytes = wav_bytes_to_pcm_frames(wav_bytes)
             fmt = (sample_rate, channels, sample_width)
@@ -1620,9 +1653,15 @@ async def create_speech(request: AudioSpeechRequest):
 
     from omlx.server import _server_state
 
+    options = _tts_generation_options(request)
     if request.model == macos_say.MODEL_ID and macos_say.enabled(
         _server_state.global_settings
     ):
+        if options:
+            raise HTTPException(
+                status_code=400,
+                detail="macOS Say does not support these generation options",
+            )
         try:
             wav_bytes = await asyncio.to_thread(
                 macos_say.synthesize,
@@ -1661,6 +1700,11 @@ async def create_speech(request: AudioSpeechRequest):
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     if not isinstance(engine, TTSEngine):
+        if options:
+            raise HTTPException(
+                status_code=400,
+                detail="This speech engine does not support these generation options",
+            )
         engine = _lfm3_speech(engine)
     if engine is None:
         raise HTTPException(
@@ -1708,6 +1752,7 @@ async def create_speech(request: AudioSpeechRequest):
             repetition_penalty=request.repetition_penalty,
             max_tokens=request.max_tokens,
             cfg_scale=request.cfg_scale,
+            **options,
         )
     except (HTTPException, InvalidRequestError):
         raise
