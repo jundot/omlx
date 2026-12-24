@@ -63,6 +63,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     /// True when the model is structurally compatible with native MTP.
     let mtpCompatible: Bool?
     let mtpCompatibilityReason: String?
+    var drafterError: String? = nil
     /// Qwen4-Exp PLE mmap capability and server-side forced residency decision.
     let qwen4PleSsdOffloadSupported: Bool?
     let qwen4PleSsdOffloadForced: Bool?
@@ -474,6 +475,7 @@ struct PrefillHelperCandidatesDTO: Codable, Equatable, Sendable {
         var link: String? = nil
         var version: String? = nil
         var versionOk: Bool? = nil
+        var updateTo: String? = nil
         var layersFit: Int? = nil
         var onBattery: Bool? = nil
         /// What the Mac helps now, when it is another model.

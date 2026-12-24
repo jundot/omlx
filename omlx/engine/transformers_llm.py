@@ -252,8 +252,9 @@ class _PrefixCache:
             expected_block_size_tokens=block_size,
             gdn_sidecar_state_dtype=config.gdn_sidecar_state_dtype,
         )
+        numerics = numerics_revision(model)
         self.ssd.set_expected_layer_signature(
-            layout.layer_cache_types, numerics=numerics_revision(model)
+            layout.layer_cache_types, numerics=numerics
         )
         self.ssd.invalidate_stale_layer_signature()
         self.paged = PagedCacheManager(
@@ -262,6 +263,7 @@ class _PrefixCache:
             model_name=model_name,
             initial_blocks=config.initial_cache_blocks,
         )
+        self.paged.cache_revision = numerics
         self.paged.set_paged_ssd_cache_manager(self.ssd)
         self.blocks = BlockAwarePrefixCache(
             layout,
@@ -546,7 +548,7 @@ class _TorchRunner:
         self._think_prefix = (
             parser.thinking_start_output_text or ""
             if parser is not None
-            else (self._tokenizer.think_start or "") + "\n"
+            else self._tokenizer.think_start or ""
         )
         self._think_pairs = {
             self._tokenizer.convert_tokens_to_ids(start): (
@@ -749,7 +751,7 @@ class _TorchRunner:
             default=0,
         )
         request.junction_end = junction_end(
-            request, branch, prefix_cache.block_size
+            request, branch, prefix_cache.block_size, Scheduler._JUNCTION_MIN_TOKENS
         )
         gen_start = request.generation_prompt_start
         if gen_start <= 0 or gen_start == seq.prefill_end:
@@ -988,7 +990,7 @@ class _TorchRunner:
             if not streamed_stop:
                 request.output_text += final.visible_text
                 output.tool_calls = final.tool_calls or None
-                if final.finish_reason:
+                if final.finish_reason and finish_reason != "length":
                     output.finish_reason = final.finish_reason
                 elif (
                     final.tool_call_failed and finish_reason == "stop" and request.tools

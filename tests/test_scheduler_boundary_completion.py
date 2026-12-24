@@ -11,6 +11,8 @@ from unittest.mock import MagicMock
 import mlx.core as mx
 import pytest
 from mlx_lm.generate import BatchGenerator
+from mlx_lm.models import qwen3
+from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.models.qwen3_5 import Model, ModelArgs
 
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
@@ -314,7 +316,7 @@ def _assert_restored_matches_cold(model, scheduler, prefix, tokens, expected_cac
     assert restored is not None
     assert remaining == tokens[expected_cached:]
     with mx.stream(scheduler._stream):
-        cache = model.make_cache()
+        cache = make_prompt_cache(model)
         if scheduler._turboquant_kv_bits is None:
             cold = model(mx.array([tokens]), cache=cache)[:, -1]
         else:
@@ -326,6 +328,72 @@ def _assert_restored_matches_cold(model, scheduler, prefix, tokens, expected_cac
         mx.eval(cold, warm)
     assert mx.allclose(warm, cold, atol=1e-4)
     prefix.release_cache("probe")
+
+
+def test_finished_rows_of_a_batch_store_only_their_unsaved_tokens(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    mx.random.seed(3)
+    model = qwen3.Model(
+        qwen3.ModelArgs(
+            model_type="qwen3",
+            hidden_size=32,
+            num_hidden_layers=2,
+            intermediate_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            rms_norm_eps=1e-6,
+            vocab_size=32,
+            max_position_embeddings=128,
+            rope_theta=10000.0,
+            tie_word_embeddings=False,
+        )
+    )
+    scheduler = Scheduler(
+        model,
+        mock_tokenizer,
+        SchedulerConfig(
+            model_name="tiny",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=4,
+        ),
+    )
+    scheduler._get_stop_tokens = set
+    prefix = scheduler.block_aware_cache
+    store, stored_lengths = prefix.store_cache, {}
+
+    def spy(request_id, tokens, cache_data, **kwargs):
+        stored_lengths[request_id] = cache_data[0]["state"][0].shape[2]
+        if request_id == "turn2":
+            prefix.paged_cache.delete_block_table(request_id)
+        return store(request_id, tokens, cache_data, **kwargs)
+
+    monkeypatch.setattr(prefix, "store_cache", spy)
+    head = list(range(3, 11))
+    try:
+        _run_through_scheduler(scheduler, head, 0, "head")
+        requests = [
+            Request(
+                request_id=f"turn{i}",
+                prompt=head + [(7 * i + 3 * j) % 29 + 3 for j in range(20)],
+                sampling_params=SamplingParams(max_tokens=n, temperature=0),
+            )
+            for i, n in enumerate((4, 8, 8))
+        ]
+        for request in requests:
+            scheduler.add_request(request)
+        while scheduler.has_requests():
+            scheduler.step()
+            for future in list(scheduler._inflight_store_futures.values()):
+                future.result(timeout=30)
+        for request, length, restored in zip(requests, (24, 28, 28), (32, 36, 8)):
+            assert request.cached_tokens == 8
+            assert stored_lengths[request.request_id] == length
+            tokens = request.prompt_token_ids + request.output_token_ids + [3]
+            _assert_restored_matches_cold(model, scheduler, prefix, tokens, restored)
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -868,9 +936,9 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     release = threading.Event()
     warm_files = PagedSSDCacheManager.warm_files
 
-    def held_warm_files(files, stop):
+    def held_warm_files(files, stop, skip_superseded_rotating):
         assert release.wait(30)
-        return warm_files(files, stop)
+        return warm_files(files, stop, skip_superseded_rotating)
 
     monkeypatch.setattr(
         PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)

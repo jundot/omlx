@@ -133,7 +133,7 @@
                         <div class="flex flex-wrap items-center gap-2">
                             <template x-for="tmpl in templates" :key="tmpl.name">
                                 <div class="inline-flex items-center gap-1">
-                                    <button type="button" @click="applyTemplateToForm(tmpl)"
+                                    <button type="button" @click="loadProfileToForm(tmpl, true)"
                                             :class="activeTemplateName === tmpl.name ? 'bg-neutral-900 text-white border-neutral-900' : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:bg-neutral-100'"
                                             class="px-2.5 py-1 text-xs rounded-lg border transition-all"
                                             x-text="tmpl.display_name || tmpl.name"></button>
@@ -202,7 +202,7 @@
                         <div class="flex flex-wrap items-center gap-2">
                             <template x-for="p in visibleModelProfiles" :key="p.name">
                                 <div class="inline-flex items-center gap-1">
-                                    <button type="button" @click="applyProfileToForm(p)"
+                                    <button type="button" @click="loadProfileToForm(p)"
                                             @mouseenter="showTip($event.currentTarget, profileTooltip(p))"
                                             @mouseleave="hideTip()"
                                             :class="activeProfileName === p.name
@@ -354,6 +354,26 @@
                                    :placeholder="selectedModel?.id"
                                    class="{{ ms_field }}">
                         </label>
+                        <div class="{{ ms_row }}">
+                            <span class="min-w-0">
+                                <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.additional_aliases') }}</span>
+                                <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.additional_aliases_hint') }}</span>
+                            </span>
+                            <div class="w-full sm:w-64 flex-shrink-0 space-y-2">
+                                <template x-for="(_, index) in modelSettings.additional_aliases" :key="index">
+                                    <div class="flex items-center gap-2">
+                                        <input type="text" x-model="modelSettings.additional_aliases[index]"
+                                               :aria-label="window.t('modal.model_settings.additional_aliases') + ' ' + (index + 1)"
+                                               class="min-w-0 {{ ms_field_compact }}">
+                                        <button type="button" class="px-2 py-1 text-neutral-500 hover:text-neutral-900"
+                                                :aria-label="window.t('modal.model_settings.remove_alias') + ' ' + (index + 1)"
+                                                @click="modelSettings.additional_aliases.splice(index, 1)">×</button>
+                                    </div>
+                                </template>
+                                <button type="button" class="text-sm font-medium text-neutral-600 hover:text-neutral-900"
+                                        @click="modelSettings.additional_aliases.push('')">{{ t('modal.model_settings.add_alias') }}</button>
+                            </div>
+                        </div>
                         <label class="{{ ms_row }}" x-show="!isGgufModel()">
                             <span class="{{ ms_row_label }}">{{ t('modal.model_settings.model_type') }}</span>
                             <select x-model="modelSettings.model_type_override" class="{{ ms_field_short }}">
@@ -529,6 +549,7 @@
                 <section id="ms-acceleration" class="model-settings-section mt-8" x-show="{{ ms_llm_non_diffusion }}" x-cloak>
                     <h3 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-3">{{ t('modal.model_settings.acceleration_label') }}</h3>
                     <p x-show="effectiveExternalEngine()" x-cloak class="text-xs text-amber-700 mb-3">{{ t('modal.model_settings.external_engine_section_note') }}</p>
+                    <p x-show="modelSettings.drafter_error" x-cloak class="text-xs text-amber-700 mb-3" x-text="modelSettings.drafter_error"></p>
                     <div class="{{ ms_rows }}" :class="effectiveExternalEngine() ? 'opacity-40 pointer-events-none' : ''">
                         <!-- Lightning MTP (built-in MTP head speculative decoding) -->
                         <div class="px-4 py-3.5 space-y-3">
@@ -771,6 +792,8 @@
                                         <button type="button" class="underline hover:text-neutral-700"
                                                 @click="closeModelSettings(); setMainTab('cluster')">{{ t('modal.model_settings.prefill_helper_open_cluster') }}</button>
                                     </p>
+                                    <p x-show="prefillHelperCandidate(modelSettings.prefill_helper_node_id)?.update_to" class="text-xs text-red-600 mt-1"
+                                       x-text="prefillHelperUpdateText(prefillHelperCandidate(modelSettings.prefill_helper_node_id))"></p>
                                     <p x-show="prefillHelperCandidate(modelSettings.prefill_helper_node_id)?.lending" class="text-xs text-amber-700 mt-1"
                                        x-text="prefillHelperTakeoverText(prefillHelperCandidate(modelSettings.prefill_helper_node_id))"></p>
                                     <p x-show="prefillHelperCandidate(modelSettings.prefill_helper_node_id)?.on_battery" class="text-xs text-amber-700 mt-1"

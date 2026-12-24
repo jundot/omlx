@@ -15,13 +15,17 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3_5 as lm_q35
 from mlx_vlm.models import qwen3_5 as vlm_q35
 from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
+from mlx_vlm.utils import load_model
 
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
 from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
+from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from tests.test_oq import _qwen3_5_stream_source
 
 
 def test_mtp_rounds_share_the_wrapper_generation_stream():
@@ -99,13 +103,12 @@ def test_load_vlm_mtp_drafter_accepts_unified_assistant():
 
 
 def test_load_vlm_mtp_drafter_rejects_dflash_kind():
-    """A drafter that resolves to non-mtp kind is rejected (None + warn)."""
     fake_model = _fake_drafter_model("qwen3_dflash")
-    with patch.object(
-        vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")
+    with (
+        patch.object(vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")),
+        pytest.raises(ValueError, match="is a dflash drafter"),
     ):
-        result = vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
-    assert result is None
+        vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
 
 
 def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
@@ -116,17 +119,6 @@ def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
     assert isinstance(drafter, vlm_mtp.VLMMTPDrafter)
     assert drafter.draft_kind == "mtp"
     assert drafter.model is fake_model
-
-
-def test_load_vlm_mtp_drafter_swallows_load_exception():
-    """Load failures are logged and converted to None — never raised."""
-    with patch.object(
-        vlm_mtp,
-        "_vlm_load_drafter",
-        side_effect=RuntimeError("HF repo not found"),
-    ):
-        result = vlm_mtp.load_vlm_mtp_drafter("not-a-real-drafter")
-    assert result is None
 
 
 def test_run_vlm_mtp_decode_single_request_dispatches_to_mtp_rounds():
@@ -719,6 +711,21 @@ def test_qwen_gdn_padded_prefill_matches_unpadded_state(chunk_size):
             assert mx.allclose(
                 cache[state][row : row + 1], reference[state], atol=1e-6, rtol=1e-5
             ).item()
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("mtp_enabled", [False, True])
+def test_vlm_load_keeps_mtp_head_only_when_enabled(
+    tmp_path, monkeypatch, model_type, mtp_enabled
+):
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", False)
+    source = tmp_path / "source"
+    _qwen3_5_stream_source(source, model_type, vlm=True, mtp=True)
+    settings = SimpleNamespace(mtp_enabled=mtp_enabled)
+    maybe_apply_pre_load_patches(str(source), settings, for_vlm=True)
+    model = load_model(source)
+    names = [name for name, _ in tree_flatten(model.parameters())]
+    assert any("mtp" in name.split(".") for name in names) == mtp_enabled
 
 
 def test_dense_vlm_runtime_delegates_foreign_subclasses_unchanged():

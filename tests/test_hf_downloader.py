@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -978,6 +979,30 @@ class TestHFDownloader:
 
         assert task.status == DownloadStatus.FAILED
         assert not partial.exists()
+
+    @pytest.mark.asyncio
+    async def test_download_that_cannot_fit_fails_before_the_transfer(self, model_dir):
+        model_dir.mkdir(parents=True, exist_ok=True)
+        downloader = HFDownloader(model_dir=str(model_dir))
+        task = DownloadTask(task_id="t-full", repo_id="owner/model")
+        downloader._tasks[task.task_id] = task
+        dry_result = [
+            SimpleNamespace(filename="a.safetensors", file_size=300, will_download=True),
+        ]
+
+        with patch(
+            "omlx.admin.hf_downloader._get_hf_api",
+            return_value=(MagicMock(), None),
+        ), patch(
+            "omlx.admin.hf_downloader.snapshot_download", return_value=dry_result
+        ) as mock_download, patch(
+            "omlx.admin.hf_downloader._free_disk_bytes", return_value=200
+        ):
+            await downloader._run_download(task.task_id, "")
+
+        assert task.status == DownloadStatus.FAILED
+        assert "Not enough free space" in task.error
+        assert [c.kwargs.get("dry_run") for c in mock_download.call_args_list] == [True]
 
     @pytest.mark.asyncio
     async def test_download_uses_owner_model_layout(self, model_dir):
@@ -2153,6 +2178,17 @@ def _blob_info(repo_id: str, size: int, safetensors=None):
     extra.size = 1_000_000
     info.siblings = [sibling, extra]
     return info
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume API")
+class TestFreeDiskBytes:
+    def test_important_usage_reads_the_volume(self, tmp_path):
+        important = hf_downloader_mod._important_usage_bytes(tmp_path)
+        assert 0 < important <= shutil.disk_usage(tmp_path).total
+
+    def test_darwin_prefers_important_usage(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(hf_downloader_mod, "_important_usage_bytes", lambda _: 42)
+        assert hf_downloader_mod._free_disk_bytes(tmp_path / "models") == 42
 
 
 class TestGetRecommendedModels:
@@ -4937,6 +4973,21 @@ class TestModelUpdates:
         files, update = self._describe(siblings, copied)
         assert [row["name"] for row in files if row["outdated"]] == ["config.json"]
         assert update == []
+
+    def test_left_out_weights_join_an_update_but_do_not_start_one(self, model_dir):
+        repo_dir = model_dir / "owner" / "model"
+        siblings = [
+            _remote("config.json", 100, "c1"),
+            _remote("model.safetensors", 100, "w1", lfs=True),
+            _remote("consolidated.safetensors", 100, "w2", lfs=True),
+        ]
+        assert self._describe(siblings, repo_dir)[1] == []
+
+        siblings[0] = _remote("config.json", 100, "c2")
+        assert self._describe(siblings, repo_dir)[1] == [
+            "config.json",
+            "consolidated.safetensors",
+        ]
 
     @pytest.mark.asyncio
     async def test_check_updates_reports_changed_repos(self, model_dir):

@@ -2626,13 +2626,21 @@ def _mtp_declared_layers(config: dict) -> int:
     return max(top, text)
 
 
+def _find_weight_index(directory: Path) -> Path | None:
+    for name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _shard_key_map(model_dir: Path) -> dict:
     """Map tensor key -> shard filename without loading tensor data.
 
     Index-first; falls back to reading only the safetensors JSON headers.
     """
-    index_path = model_dir / "model.safetensors.index.json"
-    if index_path.exists():
+    index_path = _find_weight_index(model_dir)
+    if index_path is not None:
         with open(index_path) as f:
             return dict(json.load(f).get("weight_map") or {})
     key_map: dict = {}
@@ -3917,6 +3925,12 @@ class _DiscoveredPlan:
             mx.clear_cache()
             return result
 
+        if kind == "snap_to_fp8":
+            weight, scale = (self._materialize_expr(child) for child in expr[1:])
+            result = mistral_large5_oq.snap_to_fp8(weight, scale)
+            mx.eval(result)
+            return result
+
         child_kinds = {"reshape", "slice", "transpose", "expand_dims", "astype", "mul"}
         if kind in child_kinds:
             arr = self._materialize_expr(expr[2])
@@ -4580,8 +4594,8 @@ def source_config(model_path: str | Path) -> dict:
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
     source = Path(model_path)
-    index_path = source / "model.safetensors.index.json"
-    if index_path.exists():
+    index_path = _find_weight_index(source)
+    if index_path is not None:
         with open(index_path) as f:
             shards = {source / name for name in json.load(f)["weight_map"].values()}
     else:
@@ -10809,7 +10823,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10864,6 +10878,11 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         # mlx-lm's decoder block; calibration_items maps oQ's tensors to it.
         args = muse_spark_layout.calibration_args(config)
         return args, muse_spark_layout.calibration_block
+    elif _stream_source_model_type(config) == "muse_glimmer":
+        from mlx_vlm.models.muse_glimmer.config import ModelConfig
+        from mlx_vlm.models.muse_glimmer.language import DecoderLayer
+
+        return ModelConfig.from_dict(config).text_config, DecoderLayer
     else:
         from mlx_vlm.models.minimax_m3_vl.config import TextConfig
         from mlx_vlm.models.minimax_m3_vl.language import MiniMaxDecoderLayer
@@ -11041,8 +11060,7 @@ def _streamed_embed_weight(source, config: dict):
 def _streamed_embed(embed_weight, calib_data, config: dict):
     """Embed calibration tokens the way the text model does."""
     embedded = embed_weight[calib_data]
-    if _stream_source_model_type(config) == "muse_spark":
-        # Muse Spark normalizes the token embeddings with a scaleless RMSNorm.
+    if _stream_source_model_type(config) in ("muse_spark", "muse_glimmer"):
         eps = float((config.get("text_config") or {}).get("rms_norm_eps", 1e-5))
         embedded = mx.fast.rms_norm(embedded, None, eps)
     return embedded
@@ -11533,6 +11551,24 @@ def _collect_streamed_ling_mtp(
     return installed
 
 
+def _streamed_block_mask(block, full_mask, sample_tokens, sliding_masks: dict):
+    if _is_recurrent_layer(block):
+        return None
+    if full_mask is not None and _is_sliding_layer(block, None):
+        window = getattr(block, "sliding_window", None) or getattr(
+            getattr(block, "self_attn", None), "sliding_window", None
+        )
+        if window:
+            mask = sliding_masks.get(window)
+            if mask is None:
+                mask = create_attention_mask(
+                    sample_tokens, None, window_size=window, return_array=True
+                )
+                sliding_masks[window] = mask
+            return mask
+    return full_mask
+
+
 def _streamed_walk_plan(source, config: dict, calib_data):
     is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     is_glm5_next = _stream_source_model_type(config) == "glm5_next"
@@ -11592,12 +11628,12 @@ def _streamed_walk_plan(source, config: dict, calib_data):
                 return position_ids[lo:hi]
             return position_ids
 
+    sliding_masks = {}
+
     def layer_mask(layer_idx: int, block):
         if layer_masks is not None:
             return layer_masks[layer_idx]
-        if _is_recurrent_layer(block):
-            return None
-        return shared_mask
+        return _streamed_block_mask(block, shared_mask, calib_data[:1], sliding_masks)
 
     return embed_rows, slot_state, layer_mask
 
@@ -12098,10 +12134,14 @@ class _OQRefineWriter:
         self._read_name: str | None = None
         self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
-            if not key.endswith(".scales") or self.spec(key[:-7]) is None:
+            if not key.endswith(".scales"):
                 continue
-            layer = _extract_layer_index(key[:-7])
-            layer = layer if layer >= 0 else sys.maxsize
+            base = key[:-7]
+            if _is_mtp_tensor(base) or self.spec(base) is None:
+                continue
+            layer = _extract_layer_index(base)
+            if layer < 0:
+                continue
             self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer)
 
     def spec(self, base: str) -> tuple[int, int] | None:
@@ -12135,7 +12175,7 @@ class _OQRefineWriter:
                 self._flush(shard)
 
     def finish(self) -> None:
-        for shard in list(self.last_layer):
+        for shard in list(self.pending):
             self._flush(shard)
 
     def _flush(self, shard: str) -> None:
@@ -12568,13 +12608,13 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         mask = None
         position_ids = {"kind": _FLINT_LAYER_STATE_KIND}
     else:
-        _, masks, position_ids = _prepare_layer_inputs(
+        masks, position_ids = _prepare_layer_inputs(
             _StreamingNoModel(),
             [None],
             calib[:1],
             embedded[:1],
             noncausal=_noncausal_attention(config),
-        )
+        )[1:]
         mask = masks[0]
     mx.eval(embedded)
     plan = _oqe_calibration_batch_plan(
@@ -12584,6 +12624,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         0, int(calib.shape[0]), max(1, int(plan["micro_batch_size"]))
     )
     working = [embedded[lo:hi] for lo, hi in ranges]
+    del embedded
     slot_states = None
     if is_qwen4_exp:
         slot_states = [
@@ -12594,6 +12635,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         slot_states = [_hy_v4_slot_state(hy_state, lo, hi) for lo, hi in ranges]
     text_config = config.get("text_config") or config
     total_layers = int(text_config.get("num_hidden_layers") or 0)
+    sliding_masks = {}
     for layer_idx, block, _is_moe in _iter_streamed_layer_blocks(
         source, config, trust_remote_code=trust_remote_code
     ):
@@ -12603,11 +12645,8 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             layer_mask = hy_masks[layer_idx]
         elif is_glm5_next:
             layer_mask = None if bool(getattr(block, "is_linear", False)) else mask
-        elif _is_recurrent_layer(block):
-            # Gated delta nets read a mask as a padding mask.
-            layer_mask = None
         else:
-            layer_mask = mask
+            layer_mask = _streamed_block_mask(block, mask, calib[:1], sliding_masks)
 
         def run_slots(
             collector, layer_idx=layer_idx, block=block, layer_mask=layer_mask
@@ -12637,7 +12676,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             writer,
             stats,
         )
-        del block
+        del block, run_slots
         progress(layer_idx + 1, total_layers)
 
     if is_qwen4_exp and stats["skipped_layers"] == 0:
@@ -13365,8 +13404,18 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
         head_key = _stream_embed_key(config)
     weight = plan.pop(head_key)
     text = config.get("text_config") or config
+    glimmer = None
+    if model_type == "muse_glimmer":
+        from mlx_vlm.models.muse_glimmer.config import ModelConfig
+
+        glimmer = ModelConfig.from_dict(config).text_config
     width = int(weight.shape[1])
-    norm = nn.RMSNorm(width, eps=float(text.get("rms_norm_eps") or 1e-6))
+    eps = (
+        float(glimmer.rms_norm_eps)
+        if glimmer is not None
+        else float(text.get("rms_norm_eps") or 1e-6)
+    )
+    norm = nn.RMSNorm(width, eps=eps)
     norm.weight = plan.pop(f"{base}model.norm.weight")
     if model_type == "minimax_m3_vl" and text.get("use_gemma_norm", True):
         norm.weight = 1.0 + norm.weight.astype(mx.float32)
@@ -13381,6 +13430,10 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
             hidden = parts["collapse"](hidden)
         elif hidden.ndim == 4:
             hidden = hidden.mean(axis=2)
+        if glimmer is not None:
+            logits = head(norm(hidden)) * glimmer.output_multiplier
+            cap = glimmer.final_logit_softcapping
+            return mx.tanh(logits / cap) * cap
         if not _is_muse_spark(config):
             return head(norm(hidden))
         out = head(norm(hidden).astype(weight.dtype)).astype(mx.float32)

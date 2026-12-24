@@ -89,6 +89,7 @@ INKLING2_TEXT = {
     "num_key_value_heads": 8,
     "head_dim": 128,
 }
+MUSE_TEXT = dict(splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"])
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -494,6 +495,34 @@ class TestCompatibility:
 
         assert estimate(2) - estimate(1) == 8 * 2 * 8 * 128 * 2
 
+    def test_muse_glimmer_needs_splash_1_9_0(self, tmp_path, launchers):
+        model = _write_model(tmp_path / "Muse-Glimmer-1.5-30B", MUSE_TEXT)
+        draft = _write_draft(tmp_path / "draft", MUSE_TEXT)
+
+        launchers("splash", version="1.8.2")
+        assert resolve_splash_target(model, None, [str(draft)]) == (
+            None,
+            "Muse-Glimmer-1.5-30B needs Splash 1.9.0 or later",
+        )
+
+        launchers("splash", version="1.9.0")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "Muse-Glimmer-1.5-30B"
+        assert target.draft_path == draft
+        assert target.max_context == target.native_context == 1048576
+        assert splash_mod.splash_draft_to_download(model, None, []) == (
+            "meta-models/Muse-Glimmer-1.5-30B-assistant"
+        )
+
+        config = json.loads((model / "config.json").read_text())
+        del config["quantization"]
+        (model / "config.json").write_text(json.dumps(config))
+        assert resolve_splash_target(model, None, [str(draft)])[0] is not None
+        config["quantization_config"] = {"quant_method": "fractional_q4"}
+        (model / "config.json").write_text(json.dumps(config))
+        assert resolve_splash_target(model, None, [str(draft)])[0] is not None
+
     def test_flash_next_mlx_checkpoint_explains_gguf_requirement(
         self, tmp_path, launchers
     ):
@@ -667,16 +696,23 @@ class TestCompatibility:
         assert reason == ""
         assert target.draft_path == draft
 
-    def test_flint_mlx_checkpoint_explains_gguf_requirement(self, tmp_path, launchers):
-        launchers("splash", version="1.4.1")
+    def test_flint_mlx_checkpoint_needs_splash_1_7_1(self, tmp_path, launchers):
+        text = splash_mod.SPLASH_FAMILIES["Flint"]
+        draft = _write_draft(tmp_path / "incoai" / "Flint-DFlash2", text)
         # Flint's own config.json is flat: no text_config.
-        model = _write_model(tmp_path / "flint-4bit")
-        config = {**splash_mod.SPLASH_FAMILIES["Flint"], "quantization": MLX_4BIT}
-        (model / "config.json").write_text(json.dumps(config))
+        model = _write_model(tmp_path / "flint-mixed-3-4bit")
+        (model / "config.json").write_text(
+            json.dumps({**text, "quantization": MLX_4BIT})
+        )
 
-        _, reason = resolve_splash_target(model, None, [])
+        launchers("splash", version="1.7.0")
+        _, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == "Flint MLX checkpoints need Splash 1.7.1 or later"
 
-        assert reason == "Flint needs a GGUF; Splash cannot load its MLX checkpoints"
+        launchers("splash", version="1.7.1")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target.draft_path == draft
 
     def test_pruned_mlx_checkpoint_explains_the_expert_count(self, tmp_path, launchers):
         launchers("splash", version="1.4.1")
@@ -812,6 +848,52 @@ class TestGguf:
         tokenizer = json.loads((folder / "tokenizer.json").read_text())
         assert tokenizer["normalizer"] is None
         assert tokenizer["model"]["ignore_merges"] is True
+
+    def test_muse_glimmer_gguf_discovers_and_resolves(
+        self, tmp_path, monkeypatch, launchers, write_gguf
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
+        family = splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"]
+        monkeypatch.setitem(family, "vocab_size", len(vocab))
+        metadata = {
+            key: value
+            for key, value in _qwen38_gguf(vocab).items()
+            if key.startswith("tokenizer.")
+        }
+        metadata["tokenizer.ggml.pre"] = "llama4"
+        fields = {
+            "block_count": 52,
+            "context_length": 1048576,
+            "embedding_length": 6656,
+            "attention.head_count": 32,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 128,
+            "feed_forward_length": 19968,
+        }
+        metadata.update({f"muse-glimmer.{key}": value for key, value in fields.items()})
+        metadata["general.architecture"] = "muse-glimmer"
+        source = write_gguf(
+            tmp_path / "models" / "Muse-Glimmer-1.5-30B-Q4.gguf", metadata
+        )
+        write_gguf(
+            source.parent / "dflash-Muse-Glimmer-1.5-30B.gguf",
+            {"general.architecture": "dflash"},
+        )
+        draft = _write_draft(
+            tmp_path / "draft", {**MUSE_TEXT, "vocab_size": len(vocab)}
+        )
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        assert "dflash-Muse-Glimmer-1.5-30B" not in models
+        folder = Path(models[source.stem].model_path)
+        launchers("splash", version="1.9.0")
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "Muse-Glimmer-1.5-30B"
+
+        tokenizer = AutoTokenizer.from_pretrained(folder)
+        letter = vocab[0]
+        assert tokenizer.encode(letter) == [0]
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
@@ -1319,7 +1401,13 @@ class TestRequestTranslation:
 
     @pytest.mark.parametrize(
         ("version", "limit", "sent"),
-        [("1.7.1", 6, "6"), ("1.7.0", 6, None), ("1.7.1", None, None)],
+        [
+            ("1.7.1", 6, "6"),
+            ("1.7.0", 6, None),
+            ("1.7.1", None, None),
+            ("1.8.2", 16, "8"),
+            ("1.9.0", 16, "16"),
+        ],
     )
     def test_serve_command_max_concurrent_requests(
         self, tmp_path, version, limit, sent
@@ -1370,6 +1458,18 @@ class TestRequestTranslation:
         engine = _engine(tmp_path, version=version, strict_thinking=strict)
 
         assert ("--strict-thinking" in engine._serve_command(9000)) == sent
+
+    @pytest.mark.parametrize(
+        ("version", "exact", "sent"),
+        [("1.7.0", True, "exact"), ("1.6.1", True, None), ("1.7.0", False, None)],
+    )
+    def test_serve_command_cached_states(self, tmp_path, version, exact, sent):
+        engine = _engine(tmp_path, version=version, exact_cached_states=exact)
+
+        command = engine._serve_command(9000)
+
+        flag = "--cached-states"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
 
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
@@ -1436,6 +1536,14 @@ class TestRequestTranslation:
         body = self._body_with(tmp_path, "1.3.1", {"thinking_budget": 4096})
 
         assert "thinking_token_budget" not in body
+
+    def test_cache_bypass_salts_each_request_differently(self, tmp_path):
+        bypass = {"bypass_prefix_cache": True}
+        first, second = (self._body_with(tmp_path, "1.3.2", bypass) for _ in range(2))
+
+        assert first["cache_salt"] and second["cache_salt"]
+        assert first["cache_salt"] != second["cache_salt"]
+        assert "cache_salt" not in self._body_with(tmp_path, "1.3.2", {})
 
 
 # -- streaming -------------------------------------------------------------------
@@ -1563,6 +1671,22 @@ class TestStreaming:
         ):
             pass
         assert seen["body"].get("preserve_thinking") is expected
+
+    async def test_uncallable_tools_go_out_with_tool_choice_none(self, tmp_path):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200, content=_sse({"choices": [{"delta": {"content": "x"}}]})
+            )
+
+        tools = [{"type": "function", "function": {"name": "get"}}]
+        engine = _engine_with_transport(tmp_path, handler)
+        await engine.chat([{"role": "user", "content": "hi"}], uncallable_tools=tools)
+
+        assert seen["body"]["tools"] == tools
+        assert seen["body"]["tool_choice"] == "none"
 
     async def test_unfinished_reasoning_is_closed(self, tmp_path):
         def handler(request):
@@ -2426,6 +2550,7 @@ class TestAdminAPI:
             splash_max_concurrent_requests=6,
             splash_sparse_kv_memory_gb=4,
             splash_strict_thinking=True,
+            splash_exact_cached_states=True,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -2439,12 +2564,13 @@ class TestAdminAPI:
         assert restored.splash_max_concurrent_requests == 6
         assert restored.splash_sparse_kv_memory_gb == 4
         assert restored.splash_strict_thinking is True
+        assert restored.splash_exact_cached_states is True
         for fields in (
             {"splash_kv_format": "fp8"},
             {"splash_activations": "fp8"},
             {"splash_max_memory_gb": 0},
             {"splash_ssd_cache_gb": -1},
-            {"splash_max_concurrent_requests": 9},
+            {"splash_max_concurrent_requests": 65},
             {"splash_sparse_kv_memory_gb": 0},
         ):
             with pytest.raises(HTTPException):
@@ -2719,6 +2845,58 @@ class TestNativeResponseFormat:
         # Splash enforces the format; no JSON instruction is injected.
         assert [m["content"] for m in captured["messages"]] == ["hi"]
 
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        ("path", "prompt"),
+        [
+            (
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}]},
+            ),
+            ("/v1/completions", {"prompt": "hi"}),
+            ("/v1/responses", {"input": "hi"}),
+        ],
+    )
+    def test_sampling_splash_lacks_is_rejected_before_streaming(
+        self, serve_engine, tmp_path, path, prompt, stream
+    ):
+        fields = _engine(tmp_path).unsupported_request_fields
+        engine = MagicMock(unsupported_request_fields=fields)
+        used = {
+            "logit_bias": {"5": -100},
+            "no_repeat_ngram_size": 3,
+            "repetition_context_size": 64,
+            "xtc_probability": 0.5,
+        }
+        with serve_engine(engine) as client:
+            for name, value in used.items():
+                body = {"model": "m", "stream": stream, **prompt, name: value}
+                response = client.post(path, json=body)
+                assert response.status_code == 400, name
+                assert response.json()["error"]["param"] == name
+
+    def test_neutral_values_of_sampling_splash_lacks_are_accepted(
+        self, serve_engine, tmp_path
+    ):
+        fields = _engine(tmp_path).unsupported_request_fields
+        engine = MagicMock(unsupported_request_fields=fields)
+        engine.preflight_chat = AsyncMock(
+            side_effect=HTTPException(status_code=418, detail="Reached the engine")
+        )
+        with serve_engine(engine) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "logit_bias": {},
+                    "no_repeat_ngram_size": 0,
+                    "xtc_probability": 0.0,
+                },
+            )
+
+        assert response.status_code == 418
+
 
 # -- memory -------------------------------------------------------------------------
 
@@ -2893,7 +3071,7 @@ class TestProcessMemory:
 
 
 def _bench_engine(prompt_tokens=10_000) -> MagicMock:
-    engine = MagicMock()
+    engine = MagicMock(lora_adapters=None)
     engine.benchmark_endpoint.return_value = {
         "base_url": "http://127.0.0.1:8123/v1",
         "api_key": "key",
@@ -3183,6 +3361,38 @@ class TestVision:
             message = {"role": "user", "content": [part]}
             with pytest.raises(InvalidRequestError, match="text and image input only"):
                 [o async for o in engine.stream_chat([message])]
+
+    async def test_muse_glimmer_forwards_video_on_splash_1_9(self, tmp_path):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200, content=_sse({"choices": [{"delta": {"content": "ok"}}]})
+            )
+
+        model = _write_model(tmp_path / "models" / "Muse", MUSE_TEXT)
+        config = json.loads((model / "config.json").read_text())
+        (model / "config.json").write_text(json.dumps({**config, "vision_config": {}}))
+        engine = SplashEngine(
+            model_name=str(model),
+            model_id="Muse",
+            target=SplashTarget(
+                _binary("1.9.0"), "Muse-Glimmer-1.5-30B", tmp_path / "draft"
+            ),
+            hub_dir=tmp_path / "hub",
+            log_dir=tmp_path / "logs",
+            options=SplashOptions(),
+        )
+        engine._client = httpx.AsyncClient(
+            base_url="http://splash", transport=httpx.MockTransport(handler)
+        )
+        part = {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA"}}
+        outputs = [
+            o async for o in engine.stream_chat([{"role": "user", "content": [part]}])
+        ]
+        assert outputs[-1].text == "ok"
+        assert seen["body"]["messages"][0]["content"] == [part]
 
     def test_token_count_fallback_skips_image_payloads(self, tmp_path):
         engine = _vision_engine(tmp_path)

@@ -179,7 +179,7 @@ Un Mac abbinato può anche accelerare il prefill senza suddividere il modello: i
 [Prefill Accelerator](docs/experimental/prefill-accelerator.md) esegue i primi
 livelli dei prompt lunghi sull'altro Mac, mentre il modello, la sua cache e la
 decodifica restano su questo (DeepSeek V4.1, GLM-5.3, Qwen3.8 Flash-Next,
-Qwen3.8 27B, MiniMax M3 e Inkling 2). L'helper può essere anche una macchina Linux con
+Qwen3.8 27B, MiniMax M3, Inkling 2 e Muse Glimmer 1.5). L'helper può essere anche una macchina Linux con
 GPU NVIDIA che esegue [omlx-cuda-helper](apps/omlx-cuda-helper/README.md).
 
 ### Modelli visione-linguaggio
@@ -357,7 +357,7 @@ Il tipo di ogni modello viene rilevato automaticamente. Puoi anche scaricare i m
 | LLM | Qualsiasi modello supportato da [mlx-lm](https://github.com/ml-explore/mlx-lm) |
 | VLM | Serie Qwen3.5, GLM-4V, Pixtral e altri modelli [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) |
 | OCR | DeepSeek-OCR, DOTS-OCR, GLM-OCR |
-| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2 |
+| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2, Jina Embeddings v5 omni |
 | Reranker | ModernBERT, XLM-RoBERTa |
 | Decisionale | Clef, Clef-Flash, OpenJev, Decision 3.0 (d3, d3-flash, d3-mini, d3-nano, d3-lite, d3-edge) |
 

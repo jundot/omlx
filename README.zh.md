@@ -151,7 +151,7 @@ brew services info omlx     # 查看状态
 
 源码构建版本可通过基于 Ring 或雷雳（Thunderbolt）RDMA/JACCL 的 MLX 流水线秩，将已下载的单一语言模型拆分并运行在多台内存规格不等的 Mac 上。集群仪表盘支持只读节点发现、严格的 SSH/运行时校验、感知字节级差异的分片规划、实测算力与链路负载均衡、感知内存余量的执行调优、激活，并在两台 Mac 上提供实时的分片与性能图谱。交互模式、均衡模式与吞吐量配置模式公开了合并批处理、提示词缓存亲和性、轮换 KV 限制、Ring 连接调优以及受能力门禁控制的实验性纯 Token 输出路径。有关安装设置、安全边界、当前限制以及物理硬件验证清单，请参阅[跨 Mac 分布式推理](docs/experimental/distributed-cluster.md)。
 
-配对的 Mac 也可以在不拆分模型的情况下加速预填充（prefill）：[Prefill Accelerator](docs/experimental/prefill-accelerator.md) 会在另一台 Mac 上运行长提示词的前几层，同时模型本体、其缓存和解码仍保留在本地 Mac 上（支持 DeepSeek V4.1、GLM-5.3、Qwen3.8 Flash-Next、Qwen3.8 27B、MiniMax M3 和 Inkling 2）。辅助节点也可以是运行 [omlx-cuda-helper](apps/omlx-cuda-helper/README.md) 的配备 NVIDIA GPU 的 Linux 机器。
+配对的 Mac 也可以在不拆分模型的情况下加速预填充（prefill）：[Prefill Accelerator](docs/experimental/prefill-accelerator.md) 会在另一台 Mac 上运行长提示词的前几层，同时模型本体、其缓存和解码仍保留在本地 Mac 上（支持 DeepSeek V4.1、GLM-5.3、Qwen3.8 Flash-Next、Qwen3.8 27B、MiniMax M3、Inkling 2 和 Muse Glimmer 1.5）。辅助节点也可以是运行 [omlx-cuda-helper](apps/omlx-cuda-helper/README.md) 的配备 NVIDIA GPU 的 Linux 机器。
 
 ### 视觉语言模型
 
@@ -328,7 +328,7 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
 | LLM | [mlx-lm](https://github.com/ml-explore/mlx-lm) 支持的所有模型 |
 | VLM | Qwen3.5 系列、GLM-4V、Pixtral 及其他 [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) 模型 |
 | OCR | DeepSeek-OCR、DOTS-OCR、GLM-OCR |
-| 嵌入 | BERT、BGE-M3、ModernBERT、EmbeddingGemma 2 |
+| 嵌入 | BERT、BGE-M3、ModernBERT、EmbeddingGemma 2、Jina Embeddings v5 omni |
 | 重排序 | ModernBERT、XLM-RoBERTa |
 | 决策 | Clef、Clef-Flash、OpenJev、Decision 3.0 (d3, d3-flash, d3-mini, d3-nano, d3-lite, d3-edge) |
 
@@ -490,6 +490,7 @@ apps/omlx-mac/Scripts/build.sh release --rebuild-donor
 - [QTIP](https://arxiv.org/abs/2406.11235) - oQh 基于 Albert Tseng、Qingyao Sun、David Hou 和 Christopher De Sa 提出的面向 LLM 的 QTIP trellis 量化
 - [FITQ](https://github.com/Morrowmake/fitq) - oQh 使用 FITQ 的 trellis 编码类型（Morrowmake 的规范，CC BY 4.0），其分块搜索规则与舍入改编自 FITQ 转换器（Apache-2.0），并为 Metal 重写
 - [@robrrrrt](https://github.com/robrrrrt) - 共享的 oQh v2 专家卸载器（expert offloader）改编自 [#6404 中的 Flint 专家卸载](https://github.com/jundot/omlx/pull/6404) 中的布局检查、槽位缓存与内存估算逻辑
+- [suntp/vllm-metal](https://github.com/suntp/vllm-metal) - 针对超出 Metal 选择器上限的批次，Qwen4 的打包 QSA 验证评分与基数块选择内核改编自 suntp 的 Qwen4 工作
 - [Splash](https://github.com/incoai/splash) - 验证形态的线性与注意力内核以及 GGUF 分词器加载改编自 Splash 的 Apache-2.0 开源代码，Splash 也可作为外部引擎运行模型
 - [SiliconScope](https://github.com/kennss/SiliconScope) - 菜单栏统计信息的设计和渲染方法参考了 Kennt Kim 的 SiliconScope，这也启发了高能效重渲染门禁机制
 - [m5gpu](https://github.com/beamivalice/m5gpu) - GPU 功率限制使用了 beamivalice 的 m5gpu 所记录的 AGX GPU 功率目标（`SetMaxGPUAbsolutePower` 与 `AbsoluteTarget`，以及用于解除的 `-1000`）

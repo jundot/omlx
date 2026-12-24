@@ -100,7 +100,8 @@ struct Probe {
 
 OMLX_STUB = """
 import json, os, socket, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 
 host, port = sys.argv[1], int(sys.argv[2])
 pid = int(sys.argv[3]) if len(sys.argv) > 3 else os.getpid()
@@ -114,7 +115,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-class Server(HTTPServer):
+class Server(TCPServer):
+    allow_reuse_address = True
     address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
 
 server = Server((host, port), Handler)
