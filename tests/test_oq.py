@@ -619,6 +619,31 @@ class TestUniversalQuantPredicate:
         )
         assert result is True  # should not crash on None > 0
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "language_model.dfly.layers.0.mlp.gate_proj",
+            "language_model.dfly.logit_correction.out_proj",
+            "model.dfly_layers.0.mlp.down_proj",
+        ],
+    )
+    def test_hy41_dfly21_drafter_is_not_quantized(self, path, module):
+        dfly2 = {
+            "model_type": "hy_v4_flash",
+            "dfly_num_hidden_layers": 5,
+            "dfly_mtp_fusion": "slot0",
+            "text_config": {"num_hidden_layers": 42, "hidden_size": 3072},
+        }
+        dfly21 = {
+            **dfly2,
+            "dfly_mtp_fusion": "fuse012",
+            "dfly_sample_from_anchor": True,
+            "dfly_enable_logit_correction": True,
+        }
+        assert universal_quant_predicate(path, module, dfly21, 4) is False
+        assert universal_quant_predicate(path, module, dfly21, 8) is False
+        assert universal_quant_predicate(path, module, dfly2, 4) is not False
+
 
 class TestMuseGlimmerQuantPredicate:
     """Muse Glimmer (dense VLM, gated attention) predicate behavior."""
