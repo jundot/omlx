@@ -4066,7 +4066,10 @@ def _shares_rows(gen_batch, states) -> bool:
         _make_row_batch(gen_batch, index, prompt_cache=[])
         for index in range(len(states))
     ]
-    if any(_proc_list(row) is not None for row in rows):
+    if any(
+        _live_processors(_proc_list(row), int(state.drafts.shape[0]) + 1) is not None
+        for row, state in zip(rows, states)
+    ):
         return False
     greedy = [bool(_is_greedy(row)) for row in rows]
     return all(greedy) or (
@@ -4688,7 +4691,7 @@ def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
 
 
 def _live_window_ready(gen_batch) -> bool:
-    return _proc_list(gen_batch) is None and bool(
+    return _live_processors(_proc_list(gen_batch), 1) is None and bool(
         _is_greedy(gen_batch) or _sparse_top_k(_resolve_sampler(gen_batch))
     )
 
@@ -5372,6 +5375,7 @@ def _run_verify_cycle_chain(
                 or sync is not None
                 or limit < 1
                 or not state.verifies_alone
+                or _live_processors(procs, int(state.drafts.shape[0]) + 1) is not None
             ):
                 sizer.interrupt()
                 state.earlier_conf = None
@@ -5453,7 +5457,7 @@ def _run_verify_cycle_chain(
     can_predraft = (
         drafter is not None
         and not copy_cycle
-        and procs is None
+        and verify_procs is None
         and draft_jobs is None
         and commit_cache is None
         and not defer_commit
