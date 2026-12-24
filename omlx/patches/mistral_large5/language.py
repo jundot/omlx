@@ -191,22 +191,25 @@ class MistralLarge5DecoderLayer(nn.Module):
 class MistralLarge5Model(PipelineMixin, nn.Module):
     """Mistral Large 5 trunk with 3-stream wide residuals and hybrid GDP/DSA blocks."""
 
-    def __init__(self, config: TextConfig) -> None:
+    def __init__(
+        self, config: TextConfig, pipeline_group: mx.distributed.Group | None = None
+    ) -> None:
         super().__init__()
         self.config = config
         self.specs = config.layer_specs()
         self.num_residual_streams = config.num_residual_streams
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = [
-            MistralLarge5DecoderLayer(config, spec) for spec in self.specs
+        if pipeline_group is not None:
+            # PipelineMixin needs a full-length list to assign global layer numbers.
+            self.layers = [None] * len(self.specs)
+            self.pipeline(pipeline_group)
+        self.layers = [None] * self.start_idx + [
+            MistralLarge5DecoderLayer(config, spec)
+            for spec in self.specs[self.start_idx : self.end_idx]
         ]
         self.wide_residual_readout = WideResidualReadout(config.num_residual_streams)
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.select_mask_layers()
-
-    def select_mask_layers(self) -> None:
-        """Locate mask sources in the rank-local cache, which has no layer padding."""
         layers = self.pipeline_layers
         self.fa_idx = next(
             (i for i, layer in enumerate(layers) if not layer.is_linear_attention),
@@ -278,12 +281,14 @@ class MistralLarge5Model(PipelineMixin, nn.Module):
 class LanguageModel(nn.Module):
     """Mistral Large 5 CausalLM with bundled sequential MTP speculative decoding."""
 
-    def __init__(self, config: TextConfig) -> None:
+    def __init__(
+        self, config: TextConfig, pipeline_group: mx.distributed.Group | None = None
+    ) -> None:
         super().__init__()
         self.args = config
         self.config = config
         self.model_type = config.model_type
-        self.model = MistralLarge5Model(config)
+        self.model = MistralLarge5Model(config, pipeline_group)
         self.unemb_logits_in_fp32 = bool(config.unemb_logits_in_fp32)
         self._omlx_mtp_decode_enabled = False
         self._omlx_mtp_chain = False

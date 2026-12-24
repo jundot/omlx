@@ -1125,23 +1125,39 @@ def test_nano_pipeline_matches_local_prefill_and_decode(tmp_path, monkeypatch):
     nodes = [NodeBudget(str(i), 2**30, rank=i) for i in range(2)]
     plan = plan_proportional_pipeline(layout, nodes)
 
-    loaded = []
-    original = mx.load
+    names = {}
+    batches = []
+    original_load, original_eval = mx.load, mx.eval
 
-    def track(*args, **kwargs):
-        values = original(*args, **kwargs)
-        loaded.extend(values)
+    def track_load(path):
+        assert isinstance(path, str)
+        values = original_load(path)
+        names.update({id(array): key for key, array in values.items()})
         return values
 
-    monkeypatch.setattr(mx, "load", track)
+    def track_eval(*arrays):
+        batch = {names[id(array)] for array in arrays if id(array) in names}
+        if batch:
+            batches.append(batch)
+        return original_eval(*arrays)
+
+    monkeypatch.setattr(mx, "load", track_load)
+    monkeypatch.setattr(mx, "eval", track_eval)
     stages = []
     with install_pipeline_compatibility(plan.assignments):
         assert pipeline_assignment_is_honored(tmp_path)
         for rank, start in ((1, 0), (0, 20)):
-            loaded.clear()
+            names.clear()
+            batches.clear()
             group = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2)
             stage = mistral5_pipeline.load_pipeline_stage(tmp_path, group)
-            assert {k for k, _ in tree_flatten(stage.parameters())} == set(loaded)
+            loaded = set().union(*batches)
+            assert {k for k, _ in tree_flatten(stage.parameters())} == loaded
+            assert len(batches) == 21
+            for i, batch in enumerate(batches[1:], start):
+                assert all(
+                    k.startswith(f"language_model.model.layers.{i}.") for k in batch
+                )
             assert not any(
                 k.startswith(mistral5_pipeline.CLUSTER_UNLOADED_WEIGHT_PREFIXES)
                 for k in loaded

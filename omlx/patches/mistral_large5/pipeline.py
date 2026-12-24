@@ -9,7 +9,9 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx_lm.models
+from mlx.utils import tree_flatten
 
+from ...cluster.progressive_loading import materialize_parameters_progressively
 from .config import ModelConfig
 from .language import MistralLarge5DecoderLayer, MistralLarge5Model
 from .loading import _MTP_PREFIX, _VISION_WEIGHT_PREFIXES, load_weights
@@ -93,14 +95,16 @@ def load_pipeline_stage(
     """Apply the worker's layer assignment before reading any tensor data."""
     root = Path(model_path)
     config = ModelArgs.from_dict(json.loads((root / "config.json").read_text()))
-    model = Model(config)
+    model = Model(config, pipeline_group=group)
     stage = model.model
-    stage.pipeline(group)
-    stage.select_mask_layers()
     excluded = tuple(
         i
         for i in range(config.text_config.num_hidden_layers)
         if not stage.start_idx <= i < stage.end_idx
     )
-    load_weights(model, root, excluded_layers=excluded)
+    # MLX filename loads are lazy. File-object loads eagerly read a full shard.
+    load_weights(model, root, lazy=True, excluded_layers=excluded)
+    materialize_parameters_progressively(
+        model.parameters(), mx_module=mx, tree_flatten=tree_flatten
+    )
     return model
