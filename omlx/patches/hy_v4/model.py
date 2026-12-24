@@ -3,7 +3,7 @@
 
 Registered as ``mlx_vlm.models.hy_v4_vl`` and ``mlx_vlm.models.hy_v4_flash``.
 Image features replace the image placeholder slots of the prompt embeddings;
-the prompt's rotary positions come from ``rope_index``. The DFly2 drafter is
+the prompt's rotary positions come from ``rope_index``. The DFly drafter is
 attached as ``language_model.dfly`` when the checkpoint ships it.
 """
 
@@ -34,10 +34,11 @@ _FP8_BLOCK = 128
 _SKIPPED_PREFIXES = (
     "visual.",
     "model.mtp_layers.",
-    "model.dfly_layers.confidence_head.",
 )
 _VISION_PREFIX = "vit."
 _DFLY_PREFIX = "model.dfly_layers."
+_DFLY_CONFIDENCE_PREFIX = _DFLY_PREFIX + "confidence_head."
+_MLX_DFLY_PREFIX = "language_model.dfly."
 _EXPERT_NAMES = ("gate_proj", "up_proj", "down_proj")
 _DFLY_FFN_RATIO = 3
 
@@ -130,6 +131,106 @@ def _split_kv_b(weights, layer, args, prefix=None, dims=None):
     weights[f"{prefix}.unembed_out.weight"] = mx.contiguous(w[:, nope:, :])
 
 
+def _has_native_dfly(config: ModelConfig) -> bool:
+    return (
+        config.dfly_sample_from_anchor
+        or config.dfly_use_mtp_fuse012
+        or config.dfly_mtp_fusion == "fuse012"
+        or config.dfly_enable_logit_correction
+    )
+
+
+def _dfly_config(config: ModelConfig) -> DFlyConfig:
+    text = config.text_config
+    cfg = DFlyConfig.from_model(
+        config, _DFLY_FFN_RATIO * text.hidden_size, post_proj_norm=text.is_flash
+    )
+    # Legacy DFly2 loads and converted checkpoints omitted these unused weights.
+    if not _has_native_dfly(config):
+        cfg.enable_confidence_head = False
+    return cfg
+
+
+def _check_native_dfly_shapes(weights, names, args, cfg, dims):
+    """Check the DFly2.1 layout before splitting the packed MLA projection."""
+    d, width = args.hidden_size, cfg.ffn_width
+    q_rank, kv_rank = args.q_lora_rank, args.kv_lora_rank
+    heads, nope, rope, value = dims
+    layer = {
+        "input_layernorm.weight": (d,),
+        "post_attention_layernorm.weight": (d,),
+        "mlp.gate_proj.weight": (width, d),
+        "mlp.up_proj.weight": (width, d),
+        "mlp.down_proj.weight": (d, width),
+        "self_attn.q_a_proj.weight": (q_rank, d),
+        "self_attn.q_a_layernorm.weight": (q_rank,),
+        "self_attn.q_b_proj.weight": (heads * (nope + rope), q_rank),
+        "self_attn.kv_a_proj_with_mqa.weight": (kv_rank + rope, d),
+        "self_attn.kv_a_layernorm.weight": (kv_rank,),
+        "self_attn.kv_b_proj.weight": (heads * (nope + value), kv_rank),
+        "self_attn.learnable_sink_param": (heads,),
+        "self_attn.linear_gate.weight": (heads * value, d),
+        "self_attn.o_proj.weight": (d, heads * value),
+    }
+    if cfg.post_proj_norm:
+        layer["self_attn.post_proj_norm.weight"] = (d,)
+
+    expected = {
+        "final_norm.weight": (d,),
+        "mtp_fusion.eh_proj.weight": (d, 2 * d),
+        "mtp_fusion.enorm.weight": (d,),
+        "mtp_fusion.hnorm.weight": (d,),
+        "mtp_fusion.gate": (d,),
+    }
+    if cfg.use_mtp_fuse012:
+        expected["mtp_fusion.gate1"] = expected["mtp_fusion.gate2"] = (d,)
+    if cfg.enable_hidden_correction:
+        width = cfg.hidden_correction_intermediate_size or d
+        expected.update(
+            {
+                "hidden_correction.hidden_norm.weight": (d,),
+                "hidden_correction.embed_norm.weight": (d,),
+                "hidden_correction.gate_proj.weight": (width, 2 * d),
+                "hidden_correction.up_proj.weight": (width, 2 * d),
+                "hidden_correction.down_proj.weight": (d, width),
+            }
+        )
+    if cfg.enable_logit_correction:
+        width = cfg.logit_correction_intermediate_size or d
+        rank = cfg.logit_correction_rank
+        slots = cfg.logit_correction_num_slots
+        expected.update(
+            {
+                "logit_correction.hidden_norm.weight": (d,),
+                "logit_correction.embed_norm.weight": (d,),
+                "logit_correction.gate_proj.weight": (width, 2 * d),
+                "logit_correction.up_proj.weight": (width, 2 * d),
+                "logit_correction.down_proj.weight": (rank, width),
+                "logit_correction.out_proj.weight": (args.vocab_size, rank),
+            }
+        )
+        if slots:
+            expected["logit_correction.slot_scale"] = (slots,)
+    if cfg.enable_confidence_head:
+        width = d
+        if cfg.enable_logit_correction and cfg.confidence_head_with_lc:
+            width += cfg.logit_correction_rank
+        expected["confidence_head.proj.weight"] = (1, width)
+        expected["confidence_head.proj.bias"] = (1,)
+    expected.update(
+        {f"{i}.{key}": shape for i in range(cfg.layers) for key, shape in layer.items()}
+    )
+    for name, shape in expected.items():
+        key = _DFLY_PREFIX + name
+        if key not in weights:
+            raise ValueError(f"Missing DFly2.1 weight: {key}")
+        if tuple(weights[key].shape) != shape:
+            raise ValueError(f"{key} has shape {weights[key].shape}, expected {shape}")
+    extra = set(names).difference(_DFLY_PREFIX + name for name in expected)
+    if extra:
+        raise ValueError(f"Unexpected DFly2.1 weights: {', '.join(sorted(extra))}")
+
+
 class Model(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -145,11 +246,7 @@ class Model(nn.Module):
         )
         if config.dfly_num_hidden_layers:
             text = config.text_config
-            # Both releases size the draft FFN at 3x and the correction MLP at
-            # 1x the hidden size; sanitize checks the shapes.
-            dfly = DFlyConfig.from_model(
-                config, _DFLY_FFN_RATIO * text.hidden_size, post_proj_norm=text.is_flash
-            )
+            dfly = _dfly_config(config)
             self.language_model.dfly = DFlyModel(text, dfly, text.hidden_size)
             self.language_model.configure_mtp(is_mtp_active(), get_mtp_depth())
             self.language_model._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
@@ -215,12 +312,22 @@ class Model(nn.Module):
         return self.language_model(input_ids, cache=cache, **kwargs)
 
     def sanitize(self, weights: dict) -> dict:
+        out = {}
         if any(k.startswith("language_model.") for k in weights):
-            return weights
+            # A converted target can carry the original BF16 draft shard.
+            # Preserve the target's layout and sanitize only that raw shard.
+            draft = {k: v for k, v in weights.items() if k.startswith(_DFLY_PREFIX)}
+            if not draft:
+                return weights
+            if any(k.startswith(_MLX_DFLY_PREFIX) for k in weights):
+                raise ValueError("Checkpoint mixes raw and sanitized DFly weights")
+            out = {k: v for k, v in weights.items() if k not in draft}
+            weights = draft
         args = self.config.text_config
-        weights = {
-            k: v for k, v in weights.items() if not k.startswith(_SKIPPED_PREFIXES)
-        }
+        skip = _SKIPPED_PREFIXES
+        if not _has_native_dfly(self.config):
+            skip += (_DFLY_CONFIDENCE_PREFIX,)
+        weights = {k: v for k, v in weights.items() if not k.startswith(skip)}
         self._sanitize_vision(weights)
         # mlx-vlm's FP8 transform already turned 2D block-FP8 linears into
         # MXFP8 when it ran; keep the routed experts in the same format then.
@@ -235,7 +342,6 @@ class Model(nn.Module):
             _split_kv_b(weights, i, args)
         self._sanitize_dfly(weights, args)
 
-        out = {}
         for k, v in weights.items():
             if k.startswith(("model.", "lm_head.", "dfly.")):
                 k = "language_model." + k
@@ -275,17 +381,23 @@ class Model(nn.Module):
                 del lm["dfly"]
                 lm.configure_mtp(False)
             return
+        # Draft layers have the shape of the target's sparse attention layers.
+        dims = args.head_dims(args.attention_kinds.index("sparse"))
+        config = self.config
+        native = _has_native_dfly(config)
+        if native:
+            _check_native_dfly_shapes(weights, names, args, _dfly_config(config), dims)
         for key in names:
             rest = key[len(_DFLY_PREFIX) :]
             if rest[0].isdigit():
                 rest = "layers." + rest
             weights["dfly." + rest] = weights.pop(key)
-        # Draft layers have the shape of the target's sparse attention layers.
-        dims = args.head_dims(args.attention_kinds.index("sparse"))
-        for i in range(int(self.config.dfly_num_hidden_layers)):
+        for i in range(int(config.dfly_num_hidden_layers)):
             _split_kv_b(
                 weights, i, args, prefix=f"dfly.layers.{i}.self_attn", dims=dims
             )
+        if native:
+            return
         expected = {
             "dfly.layers.0.mlp.gate_proj.weight": _DFLY_FFN_RATIO * args.hidden_size,
             "dfly.hidden_correction.gate_proj.weight": args.hidden_size,

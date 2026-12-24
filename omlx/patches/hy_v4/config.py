@@ -268,15 +268,25 @@ class ModelConfig(BaseModelConfig):
     image_start_token_id: int = 120118
     image_end_token_id: int = 120119
     eos_token_id: Any = None
-    # DFly2 drafter shipped inside the checkpoint (model.dfly_layers.*).
+    # DFly drafter shipped inside the checkpoint (model.dfly_layers.*).
     dfly_num_hidden_layers: int = 0
     dfly_block_size: int | None = None
     dfly_mask_token_id: int | None = None
     dfly_target_kv_layers: list | None = None
     dfly_target_index_layer: list | None = None
     dfly_target_index_topk: int = 2048
+    dfly_sample_from_anchor: bool = False
+    dfly_enable_lm_head_fp32: bool | None = None
     dfly_mtp_fusion: str | None = None
-    dfly_enable_hidden_correction: bool = True
+    dfly_use_mtp_fuse012: bool = False
+    dfly_enable_hidden_correction: bool | None = None
+    dfly_hidden_correction_intermediate_size: int | None = None
+    dfly_enable_logit_correction: bool = False
+    dfly_logit_correction_intermediate_size: int | None = None
+    dfly_logit_correction_rank: int = 128
+    dfly_logit_correction_num_slots: int | None = None
+    dfly_enable_confidence_head: bool = False
+    dfly_confidence_head_with_lc: bool = False
     dfly_context_local_window: int | None = None
     dfly_attn_causal: bool = True
     dfly_enable_ihc: bool = False

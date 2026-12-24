@@ -504,6 +504,13 @@ class LanguageModel(nn.Module):
 
     def dspark_step_logits(self, block, index, previous):
         """Logits of draft slot ``index`` corrected with the previous token."""
+        if self.dfly.cfg.sample_from_anchor:
+            # DFly2.1 predicts the first token from the anchor row itself.
+            hidden = block[:, index]
+            logits = self.project(hidden, fp32=self.dfly.cfg.enable_lm_head_fp32)
+            return self.dfly.correct_logits(
+                self.model.embed_tokens, hidden, previous, index, logits
+            )
         hidden = self.dfly.correct(
             self.model.embed_tokens, block[:, index + 1], previous
         )
@@ -588,15 +595,17 @@ class LanguageModel(nn.Module):
             delta = positions.planes[0, :1, -1] - (slot + length - 1)
         self._position_delta.value = delta
 
-    def project(self, hidden: mx.array) -> mx.array:
+    def project(self, hidden: mx.array, *, fp32: bool | None = None) -> mx.array:
+        if fp32 is None:
+            fp32 = self.config.enable_lm_head_fp32
         head = (
             self.model.embed_tokens.as_linear
             if self.config.tie_word_embeddings
             else self.lm_head
         )
-        if self.config.enable_lm_head_fp32 and isinstance(head, nn.Linear):
+        if fp32 and isinstance(head, nn.Linear):
             return exact.fp32_head(head, hidden)
-        if self.config.enable_lm_head_fp32:
+        if fp32:
             hidden = hidden.astype(mx.float32)
         return exact.linear(head, hidden)
 
