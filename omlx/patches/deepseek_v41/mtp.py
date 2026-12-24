@@ -2,11 +2,13 @@
 """DSpark integration with oMLX's shared speculative acceptance loop."""
 
 import mlx.core as mx
+import numpy as np
 
 from omlx.prefill.packed import packed_batch_of
 
 from . import decode_fused, growth
-from .head import project_logits
+from .decode_nax import nax_enabled
+from .head import head_logits
 
 
 class AcceptanceDepthController:
@@ -34,7 +36,7 @@ class AcceptanceDepthController:
         return False
 
 
-_DRAFT_CUT = 0.6
+_DRAFT_CUT, _TENSOR_UNIT_DRAFT_CUT = 0.6, 0.5
 
 
 class ConfidenceCut:
@@ -120,7 +122,7 @@ class DSparkMixin:
 
     def make_mtp_depth_sizer(self, gen_batch, depth):
         """Clip of a lone request's full draft block by the drafts' own probabilities."""
-        return ConfidenceCut(_DRAFT_CUT, depth)
+        return ConfidenceCut(_TENSOR_UNIT_DRAFT_CUT if nax_enabled() else _DRAFT_CUT, depth)
 
     def make_mtp_cache(self):
         return self.make_dspark_cache()
@@ -157,6 +159,17 @@ class DSparkMixin:
         for item, rows in zip(draft_cache, self._dspark_context_rows, strict=True):
             item.append(rows[:, None, :count])
 
+    def dspark_expect(self, cache, token):
+        """Start reading the n-gram rows of ``token``, the next one this cache will see."""
+        prefetch, stage = getattr(self, "_engram_prefetch", None), self._stage()
+        first = self._next_engram(stage, -1)
+        if prefetch is None or first is None:
+            return
+        hashes, _ = self._hasher([[token]], cache[0][6])
+        if not self._start_engram(stage, hashes, tables=1):
+            ids = hashes[:, :, self._config.engram_layer_ids.index(first)]
+            prefetch.submit(self.layers[first].engram.embed, ids, verify=True)
+
     def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
         """The hidden dspark_forward returns, for several requests in one pass over the
         stages: [B, L, D]. Each request appends its own committed rows to its own context
@@ -176,7 +189,7 @@ class DSparkMixin:
 
     def dspark_logits(self, hidden):
         """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
-        return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
+        return head_logits(self.head, self.mtp[-1].norm(hidden), draft=True)
 
     def dspark_markov(self, token_ids):
         return self.mtp[-1].markov_head(token_ids)
@@ -264,7 +277,7 @@ class DSparkMixin:
         end = before + count
         history = None
         if self._hasher is not None:
-            _, history = self._hasher(inputs[:, :count], snapshots[0][0][6])
+            _, history = self._hasher(np.asarray(inputs)[:, :count], snapshots[0][0][6])
         for i, (item, snapshot, state) in enumerate(
             zip(cache, snapshots, verify_states)
         ):

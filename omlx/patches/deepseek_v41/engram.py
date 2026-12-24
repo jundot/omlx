@@ -135,9 +135,6 @@ class NgramHash:
         return np.concatenate(hashes, -1) + self.offsets, joined[:, -depth:]
 
 
-_FUSED_GATE_MIN_ROWS = 64
-
-
 # Inputs of up to this many rows (batched decode, MTP verify) are projected row by row.
 def _project_each(p, flat):
     """p applied to each row of flat ([count, k]) on its own, with one weight read for all
@@ -253,8 +250,7 @@ class Engram(nn.Module):
         # Reference: weight = q_weight.float() * k_weight.float(); dot = (h * weight * key).sum(-1)
         weight = self.q_weight.astype(mx.float32) * self.k_weight.astype(mx.float32)
         if (
-            count >= _FUSED_GATE_MIN_ROWS
-            and image_mask is None
+            image_mask is None
             and h.dtype == unique.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
         ):

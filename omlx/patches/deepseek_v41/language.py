@@ -35,7 +35,7 @@ from .activation import (
 )
 from .cache import DeepseekV41Cache
 from .engram import Engram, NgramHash, build_compressed_token_map
-from .head import project_logits
+from .head import head_logits
 from .hyper_connection import (
     PROJECTION_WIDTH_MULTIPLE,
     fused_hc_post,
@@ -1296,6 +1296,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             (i for i, layer in stage if i > layer_id and "engram" in layer), None
         )
 
+    def _start_engram(self, stage, hashes, tables=None):
+        ids = list(self._config.engram_layer_ids)
+        embeds = [(layer.engram.embed, ids.index(i)) for i, layer in stage if "engram" in layer]
+        return all(hasattr(embed, "start") and embed.start(hashes[:, :, ix]) for embed, ix in embeds[:tables])
+
     def prefetch_engram(self, next_ids, current_ids, cache=None):
         """Start the next prefill chunk's first Engram table while this chunk runs.
 
@@ -1369,14 +1374,20 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 embed, ids, defer=self._next_engram(stage, first) is not None
             )
 
-    def _stage_output(self, h, pre, skip_logits):
+    def _streams(self, ids):
+        h = mx.repeat(self.embed(ids)[..., None, :], self._config.hc_mult, -2)
+        return h, mx.broadcast_to((mx.arange(self._config.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+
+    def _stage_output(self, h, pre, skip_logits, shared):
         """Hand the stage to the next rank, then logits from rank 0's hidden."""
         if self.pipeline_rank != 0:
             _send_stage(h, pre, self.pipeline_rank - 1)
-        x = self.norm(hc_pre(h, pre))
+        x = decode_fused.output_norm(self.norm, h, pre, shared, self._config)
+        if x is None:
+            x = self.norm(hc_pre(h, pre))
         if self.pipeline_size > 1:
             x = _gather_stage(x)
-        return x if skip_logits else project_logits(x, self.head.weight)
+        return x if skip_logits else head_logits(self.head, x)
 
     def _batched_decode_ok(self, shape, cache, masks, inputs_embeds, capture, kwargs):
         """One token per request at a valid position, through supported fused layers.
@@ -1546,12 +1557,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             starts.append(start)
         hashes, histories = None, None
         if self._hasher is not None:
-            per_row = [self._hasher(input_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
+            host_ids = np.asarray(input_ids)
+            per_row = [self._hasher(host_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
             hashes = np.concatenate([p[0] for p in per_row], 0)
             histories = [p[1] for p in per_row]
-        h = self.embed(input_ids)
-        h = mx.repeat(h[..., None, :], c.hc_mult, -2)
-        pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+        h, pre = self._streams(input_ids)
         if self.pipeline_rank < self.pipeline_size - 1:
             h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
         shareds = [{} for _ in range(b_n)]
@@ -1585,7 +1595,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c, together
                 )
                 # Submit each layer: the GPU runs it while the next one is built.
-                mx.async_eval(h, pre)
+                decode_fused.submit(h, pre, shareds[0])
                 for r in range(b_n):
                     rc = rcs[r]
                     rc[j][0] = mx.array([starts[r] + 1], mx.int32)
@@ -1602,7 +1612,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             elif slot == 3:
                                 empty = pack_activation(empty, 4)
                             rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
-        logits = self._stage_output(h, pre, skip_logits)
+        logits = self._stage_output(h, pre, skip_logits, shareds[0])
         for i, item in enumerate(cache):
             item.adopt_rows([rcs[r][i] for r in range(b_n)])
             item.advance(1)
@@ -1646,12 +1656,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 item._mtp_verify_state = state
         hashes, histories = None, None
         if self._hasher is not None:
-            per_row = [self._hasher(input_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
+            host_ids = np.asarray(input_ids)
+            per_row = [self._hasher(host_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
             hashes = np.concatenate([p[0] for p in per_row], 0)
             histories = [p[1] for p in per_row]
-        h = self.embed(input_ids)
-        h = mx.repeat(h[..., None, :], c.hc_mult, -2)
-        pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+        h, pre = self._streams(input_ids)
         if self.pipeline_rank < self.pipeline_size - 1:
             h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
         shareds = [{} for _ in range(b_n)]
@@ -1682,7 +1691,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 h, pre = decode_fused.decode_block_verify_nb(
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c
                 )
-                mx.async_eval(h, pre)
+                decode_fused.submit(h, pre, shareds[0])
                 for r in range(b_n):
                     rc = rcs[r]
                     rc[j][0] = mx.array([starts[r] + r_n], mx.int32)
@@ -1699,7 +1708,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             elif slot == 3:
                                 empty = pack_activation(empty, 4)
                             rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
-        logits = self._stage_output(h, pre, skip_logits)
+        logits = self._stage_output(h, pre, skip_logits, shareds[0])
         for rc in rcs:
             for item in rc:
                 del item._mtp_verify_state
@@ -2147,7 +2156,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
             hashes, history = (None, None)
             if self._hasher is not None:
-                hashes, history = self._hasher(ids, rc[0][6], image_mask)
+                host_ids = np.asarray(input_ids)[row : row + 1, begin:end]
+                hashes, history = self._hasher(host_ids, rc[0][6], image_mask)
             h = mx.repeat(h[..., None, :], c.hc_mult, -2)
             pre = mx.broadcast_to(
                 (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
@@ -2182,6 +2192,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and int(kwargs.get("next_prefill_tokens") or 0) > c.window_size
             )
             prefetch = getattr(self, "_engram_prefetch", None)
+            started = verify and prefetch is not None and self._start_engram(stage, hashes)
+            if started:
+                prefetch = None
             following_prefetch = getattr(self, "_engram_next_prefetch", None)
             release_carry = (
                 following_prefetch.start_deferred
@@ -2222,6 +2235,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         if prefetch is not None:
                             mx.async_eval(h, pre)
                         h = layer.engram(h, hashes[:, :, ix], image_mask, verify=verify)
+                        if verify:
+                            mx.async_eval(h)
                         following = self._next_engram(stage, i)
                         if prefetch is not None and following is not None:
                             prefetch.submit(
@@ -2269,7 +2284,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         lagged = (h, pre)
                     else:
                         # The GPU runs this layer while the next one is built.
-                        mx.async_eval(h, pre)
+                        decode_fused.submit(h, pre, shared)
                     rc[j][0] = mx.array([start + end - begin], mx.int32)
                     if history is not None and j == 0:
                         rc[j][6] = mx.array(history, mx.int64)
@@ -2287,6 +2302,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                 mx.zeros((1, 0), mx.int64) if slot == 6 else empty
                             )
                     rows[j].append(rc[j])
+            if started:
+                # mlx: a CPU task's exception stays on its stream until someone synchronizes.
+                mx.synchronize(mx.default_stream(mx.cpu))
             stage_capture = kwargs.get("_stage_capture")
             if stage_capture is not None:
                 stage_capture.update(h=h, pre=pre, shared=shared)
@@ -2296,7 +2314,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 width = c.dim if skip_logits else c.vocab_size
                 logits = mx.zeros((1, h.shape[1], width), h.dtype)
             else:
-                logits = self._stage_output(h, pre, skip_logits)
+                logits = self._stage_output(h, pre, skip_logits, shared)
             # The scheduler discards this tail-only result. Ordinary forward
             # calls still return real logits for every input token.
             results.append(

@@ -2314,6 +2314,7 @@ class VLMBatchedEngine(BaseEngine):
                         a8_prefill_min_tokens=int(
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
+                        pack_head=True,
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(

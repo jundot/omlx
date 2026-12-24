@@ -687,6 +687,10 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     block_h, block_ids = h.reshape(1, batch, c.hc_mult, c.dim), ids.reshape(1, batch, -1)
     block = engram(block_h, block_ids, verify=True)
     assert mx.array_equal(block.reshape(single.shape), single).item()
+    h = h.astype(mx.bfloat16)
+    fused, by_ops = engram(h, ids), engram(h, ids, mx.zeros((batch, 1), mx.bool_))
+    np.testing.assert_allclose(fused.astype(mx.float32), by_ops.astype(mx.float32), rtol=2**-7, atol=1e-6)
+    assert mx.array_equal(fused[1:2], engram(h[1:2], ids[1:2])).item()
 
 
 @pytest.mark.parametrize(
@@ -1384,7 +1388,7 @@ def test_nax_affine_exactness_and_row_invariance(bits, gs):
     for sl in (slice(0, 1), slice(0, 6), slice(8, 16)):
         sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
         assert mx.array_equal(wide[sl], sub).item()
-    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(16)])
+    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj)[0] for r in range(16)])
     np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
 
 
@@ -1402,6 +1406,24 @@ def test_nax_head_bf16_matches_reference_and_is_row_invariant():
     for n_sub in (1, 4, 8):
         sub = head.project_logits(x[:n_sub], w)
         assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
+
+
+def test_packed_head_keeps_every_bf16_value():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(5)
+    values = rng.normal(0, 0.05, (4096, 256)).astype(np.float32)
+    values[rng.random(values.shape) < 5e-4] *= 1e-6
+    values[17, 3], values[4095, 255] = 0.0, -1e-30
+    w = mx.array(values).astype(mx.bfloat16)
+    packed = head.PackedHead.pack(w)
+    x = mx.array(rng.normal(0, 1.0, (16, 256)).astype(np.float32)).astype(mx.bfloat16)
+    np.testing.assert_allclose(packed(x), head.project_logits(x, w), rtol=1e-5, atol=1e-5)
+    for rows in (1, 5):
+        assert mx.array_equal(packed(x)[:rows], packed(x[:rows])).item()
+    columns = mx.eye(256, dtype=mx.bfloat16)
+    assert mx.array_equal(packed(columns), w.astype(mx.float32).T).item()
+    assert mx.allclose(packed(columns, draft=True), w.astype(mx.float32).T, rtol=1 / 16, atol=1e-4).item()
 
 
 def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):

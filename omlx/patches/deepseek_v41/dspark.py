@@ -12,7 +12,7 @@ import mlx.nn as nn
 
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
 from . import decode_fused
-from .head import project_logits
+from .head import head_logits, project_logits
 from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
 from .quantization import pack_activation, quantize_activation
 
@@ -20,8 +20,10 @@ from .quantization import pack_activation, quantize_activation
 class DSparkAttention(Attention):
     def context_rows(self, main_x, start):
         positions = range(start, start + main_x.shape[1])
+        kv = decode_fused.tensor_unit_rows(self.wkv, main_x)
+        kv = self.wkv(main_x) if kv is None else kv
         return quantize_activation(
-            rope(self.kv_norm(self.wkv(main_x)), positions, self._config, False)
+            rope(self.kv_norm(kv), positions, self._config, False)
         )
 
     def append_context(self, main_x, cache, *, start_offset=None):
@@ -166,7 +168,7 @@ class DSparkBlock(Block):
         ):
             rings = [pack_activation(item.keys[0, 0]) for item in items]
             trig = decode_fused.draft_trig(c, [item.offset for item in items], h.shape[1])
-            return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c)
+            return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c, {})
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
@@ -191,23 +193,29 @@ class DSparkBlock(Block):
         if not ready or not 1 <= depth <= min(c.dspark_block_size, decode_fused.MAX_BATCH):
             return None
         start, rows = cache[0].offset, main_hidden.shape[1]
-        projected = self.main_norm(self.main_proj(main_hidden))
+        projected = decode_fused.tensor_unit_rows(self.main_proj, main_hidden)
+        projected = self.main_norm(self.main_proj(main_hidden) if projected is None else projected)
         cos, sin = decode_fused.draft_trig(c, [start + 1], rows + depth - 1)
         at = row + mx.arange(depth)
         slots = mx.arange(c.window_size)
         age = (start + row - slots) % c.window_size
         held = mx.where(age <= row, c.window_size + row - age, slots)
+        context = [stage.attn.context_rows(projected, start) for stage in model.mtp]
+        # mlx: launches of different command buffers overlap, a barrier stops all of its own.
+        mx.async_eval(context)
+        rings = [
+            pack_activation(mx.concatenate([item.keys[0, 0], kv[0]]))[held]
+            for item, kv in zip(cache, context)
+        ]
+        mx.async_eval(rings)
         h, pre = _block_input(model, anchor.reshape(1, 1), depth)
-        context = []
-        for stage, item in zip(model.mtp, cache):
-            kv = stage.attn.context_rows(projected, start)
-            context.append(kv)
-            ring = pack_activation(mx.concatenate([item.keys[0, 0], kv[0]]))[held]
+        shared = {}
+        for stage, ring in zip(model.mtp, rings):
             h, pre = decode_fused.draft_block_nb(
-                stage, h, pre, [ring], cos[at], sin[at], stage._config
+                stage, h, pre, [ring], cos[at], sin[at], stage._config, shared
             )
-        final = model.mtp[-1]
-        return project_logits(final.norm(hc_pre(h, pre)), model.head.weight), context
+        normed = decode_fused.output_norm(model.mtp[-1].norm, h, pre, shared, c)
+        return head_logits(model.head, normed, draft=True), context
 
 
 def make_stages(c):
@@ -280,7 +288,7 @@ def proposal_forward(model, input_ids, cache, draft_length=None):
     """Compute parallel draft logits; the shared loop applies Markov biases."""
     h = proposal_hidden(model, input_ids, cache, draft_length)
     final = model.mtp[-1]
-    return project_logits(final.norm(h), model.head.weight), h
+    return head_logits(model.head, final.norm(h), draft=True), h
 
 
 def proposal_hidden(model, input_ids, cache, draft_length=None):

@@ -326,18 +326,18 @@ def test_bos_sink_guard_blocks_get_their_own_numerics_revision():
     assert numerics_revision_for_model(VLMModelAdapter(model)) == "bos-sink-guard-1"
 
 
-def test_vlm_adapter_skip_lm_head_skips_project_logits(monkeypatch):
+def test_vlm_adapter_skip_lm_head_skips_head_logits(monkeypatch):
     model = make_model(ced_prefill=False)
     adapter = VLMModelAdapter(model)
     assert adapter.supports_skip_lm_head is True
     calls = []
-    orig = v41_lang.project_logits
+    orig = v41_lang.head_logits
 
-    def record(x, w):
+    def record(head, x):
         calls.append(tuple(x.shape))
-        return orig(x, w)
+        return orig(head, x)
 
-    monkeypatch.setattr(v41_lang, "project_logits", record)
+    monkeypatch.setattr(v41_lang, "head_logits", record)
     ids = mx.array([[3, 4, 5, 6, 7]])
     cache = adapter.make_cache()
     out = adapter._omlx_prefill(ids, cache=cache, skip_lm_head=True)

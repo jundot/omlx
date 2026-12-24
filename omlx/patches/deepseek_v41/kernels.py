@@ -12,7 +12,8 @@ from functools import cache
 
 import mlx.core as mx
 
-from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, nax_indexer_available
+from ..glm_moe_dsa.indexer_nax import nax_indexer_available
+from . import index_rows_nax
 from .packed_attention import rounded_packed_attention
 
 _HEADER = r"""
@@ -605,6 +606,10 @@ def packed_index_scores(
         and nax_indexer_available()
     ):
         return _nax_index_scores(q, keys, weights, start, ratio, key_start)
+    if keys.size and index_rows_nax.supported(q):
+        ids = None if candidates is None else candidates.astype(mx.int32)
+        at = start - key_start * ratio
+        return index_rows_nax.index_row_scores(q, keys, weights.astype(mx.float32), at, ratio, ids)
     mma = dim <= 128 and heads >= 8
     head_split = mma and heads >= 32
     cols = 16 if head_split else 32

@@ -1008,6 +1008,7 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    block_ids: List[int] = field(default_factory=list)
     block_drafts: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
@@ -4695,6 +4696,7 @@ def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
     if conf is None:
         state.earlier_conf = None
         return False
+    state.block_ids = state.drafts.tolist()
     earlier, state.earlier_conf = state.earlier_conf, conf
     sizer.begin(earlier, width)
     _clip_block_drafts(state, sizer.choose(conf))
@@ -5407,7 +5409,11 @@ def _run_verify_cycle_chain(
     copy_cycle = state.copy_drafts
     cycle_t0 = time.perf_counter()
 
-    inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
+    if clipped and state.block_ids:
+        window = mx.array([state.next_main.tolist() + state.block_ids[:k]], dtype=mx.uint32)
+    else:
+        window = mx.concatenate([state.next_main, state.drafts])[None, :]
+    state.block_ids = []
 
     # Token buffer per input position (mirrors PR 990 _step_backbone). Row j's
     # processor prefix is everything before that input position.
@@ -5429,7 +5435,7 @@ def _run_verify_cycle_chain(
         with _verify_window(state.live_depth, k + 1):
             verify_result = _call_backbone_captured(
                 gen_batch.model,
-                inputs[None, :],
+                window,
                 gen_batch.prompt_cache,
                 n_confirmed=1,
                 capture_layer_ids=_drafter_capture_ids(gen_batch.model),
@@ -5737,7 +5743,7 @@ def _run_verify_cycle_chain(
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
         committed = mx.array(committed_ids, dtype=mx.uint32)
-        next_main = committed[-1:]
+        next_main = mx.array(committed_ids[-1:], dtype=mx.uint32)
         hidden_rows = hidden[:, : m + 1]
         prev_buf = None
         if procs is not None:
@@ -5838,6 +5844,9 @@ def _run_verify_cycle_chain(
         state.stats.cache_ops_ms += (time.perf_counter() - t0) * 1000 + shared_commit_ms
         if not draft_first:
             draft_next()
+        expect = getattr(dspark, "dspark_expect", None)
+        if expect is not None:
+            expect(gen_batch.prompt_cache, int(emit_last_id))
         if materialize_boundary_emit:
             _materialize_mtp_boundary_emit(gen_batch, state)
             state.boundary_emit_pending = False

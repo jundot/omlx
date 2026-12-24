@@ -29,6 +29,7 @@ from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
+from .head import PackedHead
 from .model import Model
 from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
@@ -173,6 +174,7 @@ def load(
     tensor=None,
     mtp_head=False,
     tensor_split=None,
+    pack_head=False,
 ):
     """Load a converted or source checkpoint.
 
@@ -183,6 +185,7 @@ def load(
     stages on the cluster rank that drafts; a tensor-parallel rank holds them
     whole, since drafting runs there alone. ``tensor_split`` (a
     ``TensorSplit``) gives the tensor-parallel ranks uneven shares.
+    ``pack_head`` is for serving on tensor units: a PackedHead has no gradient.
     """
     path = Path(path)
     if (path / "conversion.inprogress.json").exists():
@@ -570,6 +573,11 @@ def load(
         if is_nax_available():
             for layer in model.language_model.pipeline_layers:
                 decode_fused._woa_mxfp8(layer.attn)
+            if pack_head and "head" in model.language_model:
+                packed = PackedHead.pack(model.language_model.head.weight)
+                if packed is not None:
+                    model.language_model.head = packed
+                    mx.clear_cache()
         model.eval()
         return model, processor
     except BaseException:

@@ -21,7 +21,7 @@ from transformers import PreTrainedTokenizerFast
 from omlx import oq
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
-from omlx.patches.deepseek_v41 import encoding
+from omlx.patches.deepseek_v41 import decode_nax, encoding, loading
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
@@ -588,6 +588,25 @@ def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch, length, 
     assert all(np.isfinite(v) and v > 0 for v in scores.values())
     assert any(v > 0 for v in config["_oq_routed_sensitivity_map"].values())
     assert mx.array_equal(model.language_model(tokens[:1]), before).item()
+
+
+def test_sensitivity_backward_runs_on_a_model_loaded_beside_tensor_units(tmp_path, monkeypatch):
+    source, _ = write_checkpoint(tmp_path, vision=False, vocab_size=4096, dim=64, moe_inter_dim=64)
+    weights = mx.load(str(source / "model.safetensors"))
+    weights["head.weight"] = weights["head.weight"].astype(mx.bfloat16)
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    with monkeypatch.context() as units:
+        units.setattr(loading, "is_nax_available", lambda: True)
+        units.setattr(decode_nax, "nax_enabled", lambda: True)
+        model, processor = loading.load(source)
+    tokens = (mx.arange(64).reshape(2, 32) % 60 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    try:
+        config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
+        scores = oq._measure_sensitivity_from_model(model, processor.tokenizer, config, 2.5)
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+    finally:
+        model.close()
 
 
 def write_checkpoint(tmp_path, vision=True, **config_overrides):
