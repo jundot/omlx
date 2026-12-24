@@ -14,6 +14,8 @@ from typing import Any
 
 from .performance import ExecutionSettings
 
+_NANO_PROMPT_CHUNK = 128
+
 
 def _capability(
     *,
@@ -108,12 +110,19 @@ def _agree_across_ranks(group: Any, local: dict[str, bool]) -> dict[str, bool]:
     import mlx.core as mx
 
     names = sorted(local)
-    votes = mx.array([1 if local[name] else 0 for name in names], dtype=mx.int32)
+    # The Nano schedule uses the existing prompt vote slot with opposite sign.
+    # Mixed builds must agree to stay on the stock prompt loop on both ranks.
+    required = [-1 if name == "nano_prompt" else 1 for name in names]
+    votes = mx.array(
+        [vote if local[name] else 0 for name, vote in zip(names, required)],
+        dtype=mx.int32,
+    )
     totals = mx.distributed.all_sum(votes, group=group)
     mx.eval(totals)
     world_size = int(group.size())
     return {
-        name: int(total) == world_size for name, total in zip(names, totals.tolist())
+        name: int(total) == vote * world_size
+        for name, total, vote in zip(names, totals.tolist(), required)
     }
 
 
@@ -312,11 +321,20 @@ def install_runtime_optimizations(
         output_vocab_size,
         rank_zero_logits_reason,
     ) = _supports_rank_zero_logits(model)
+    nano_prompt = (
+        getattr(model, "model_type", None) == "mistral_large5"
+        and world_size == 2
+        and rank_zero_logits_supported
+        and not execution.mtp
+        and execution.async_overlap
+        and execution.prefill_step_size > _NANO_PROMPT_CHUNK
+    )
+    prompt_vote = "nano_prompt" if nano_prompt else "prompt"
     if execution.sampling_rank_only and pipeline_parallel and world_size > 1:
         agreed = _agree_across_ranks(
             group,
             {
-                "prompt": prompt_supported,
+                prompt_vote: prompt_supported,
                 "rank_zero_logits": rank_zero_logits_supported,
                 "sampling": sampling_supported,
             },
@@ -331,9 +349,13 @@ def install_runtime_optimizations(
             rank_zero_logits_reason = (
                 "another rank's model adapter has no rank-zero logits contract"
             )
-        if prompt_supported and not agreed["prompt"]:
+        if prompt_supported and not agreed[prompt_vote]:
             prompt_supported = False
             prompt_reason = "another rank cannot use the validated pipeline prompt loop"
+        elif nano_prompt and prompt_supported:
+            prompt_reason = (
+                f"Nano single-request prefill uses {_NANO_PROMPT_CHUNK}-token pipeline chunks"
+            )
     sampling_active = execution.sampling_rank_only and sampling_supported
     rank_zero_logits_active = sampling_active and rank_zero_logits_supported
     prefill_active = (
@@ -491,15 +513,13 @@ def install_runtime_optimizations(
         else:
             tokens_array = mx.array(tokens)
 
-        # ``prefill_step_size`` is already the memory-admitted chunk size used
-        # by MLX-LM and the rank prefill guard. Dividing it by the world size
-        # here made a two-rank 4096-token deployment execute 2048-token chunks,
-        # doubling every cache-state barrier and send boundary on long prompts.
-        #
-        # Staggering still overlaps adjacent stages: it is the rank offset in
-        # ``pipeline_prefill_schedule`` that creates fill/steady/drain, not a
-        # private reduction of the guarded compute chunk.
+        # BatchGenerator already slices to one outer step. Subdivide only a
+        # single Nano sequence, keeping the outer progress and cache boundaries.
         step = max(1, int(instance.prefill_step_size))
+        forward_options = {}
+        if nano_prompt and len(tokens) == 1:
+            step = min(step, _NANO_PROMPT_CHUNK)
+            forward_options["skip_logits"] = True
         schedule = pipeline_prefill_schedule(
             int(tokens_array.shape[1]),
             step,
@@ -516,6 +536,7 @@ def install_runtime_optimizations(
                     instance.model(
                         tokens_array[:, slot.start : slot.end],
                         cache=instance.prompt_cache,
+                        **forward_options,
                     )
                 finally:
                     local_state.queue_prefill_sends = False

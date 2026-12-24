@@ -681,6 +681,52 @@ def test_staggered_prompt_queues_and_flushes_every_real_chunk(monkeypatch):
     assert mlx_generate.PromptProcessingBatch.prompt is original_prompt
 
 
+def test_nano_outer_prompt_step_sends_ordered_cache_only_chunks(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        mx.distributed, "send", lambda x, dst: sent.append((dst, x.tolist())) or x
+    )
+
+    class Nano:
+        model_type = "mistral_large5"
+        _omlx_supports_rank_zero_logits = True
+        _omlx_output_vocab_size = 32
+
+        def __init__(self):
+            self.model = _ValidatedPipeline()
+            self.model.pipeline_rank = 1
+            self.projections = []
+
+        def __call__(self, inputs, cache=None, skip_logits=False):
+            self.projections.append(not skip_logits)
+            return self.model(inputs, cache=cache)
+
+    model = Nano()
+    batch = SimpleNamespace(
+        model=model,
+        uids=[7],
+        tokens=[[9]],
+        prefill_step_size=512,
+        prompt_cache=[SimpleNamespace(state=mx.array([0]))],
+    )
+    tokens = list(range(257))
+    settings = replace(execution_profile("interactive"), prefill_step_size=512)
+    with install_runtime_optimizations(model, _WorkerGroup(), settings, batchable=True):
+        mlx_generate.PromptProcessingBatch.prompt(batch, [tokens])
+    assert sent == [(0, [tokens[:128]]), (0, [tokens[128:256]]), (0, [[256]])]
+    assert model.projections == [False, False, False]
+    assert batch.tokens == [[9, *tokens]]
+
+
+def test_nano_prefill_disagreement_keeps_both_ranks_on_stock_prompt(monkeypatch):
+    monkeypatch.setattr(
+        mx.distributed, "all_sum", lambda votes, group: mx.array([0, 2, 2])
+    )
+    for prompt in ("nano_prompt", "prompt"):
+        votes = {prompt: True, "rank_zero_logits": True, "sampling": True}
+        assert _agree_across_ranks(_Group(), votes) == {**votes, prompt: False}
+
+
 def test_staggered_prompt_matches_stock_chunking_padding_and_cache_lifecycle(
     monkeypatch,
 ):
