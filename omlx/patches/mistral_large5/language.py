@@ -360,12 +360,12 @@ class LanguageModel(nn.Module):
         return self.model.embed_tokens.as_linear(h)
 
     def _get_mtp_draft_lm_head(
-        self,
+        self, hidden: int
     ) -> tuple[mx.array, mx.array, mx.array] | None:
         head = self.lm_head
         cached = self.__dict__.get("_mtp_draft_lm_head")
-        if cached is not None and cached[0] is head:
-            return cached[1]
+        if cached is not None and cached[0] is head and cached[1] == hidden:
+            return cached[2]
         if not (
             head is not None
             and type(head) is nn.QuantizedLinear
@@ -374,15 +374,15 @@ class LanguageModel(nn.Module):
             and head.group_size == 64
             and head.weight.shape[0] >= 65536
             and head.weight.shape[0] % 8 == 0
-            and head.weight.shape[1] * 32 == 3072 * head.bits
-            and head.scales.shape == (head.weight.shape[0], 48)
+            and head.weight.shape[1] * 32 == hidden * head.bits
+            and head.scales.shape == (head.weight.shape[0], hidden // 64)
             and head.biases.shape == head.scales.shape
             and head.weight.dtype == mx.uint32
             and head.scales.dtype == head.biases.dtype == mx.bfloat16
             and "bias" not in head
             and mx.default_device() == mx.gpu
         ):
-            object.__setattr__(self, "_mtp_draft_lm_head", (head, None))
+            object.__setattr__(self, "_mtp_draft_lm_head", (head, hidden, None))
             return None
 
         vocab = head.weight.shape[0]
@@ -410,7 +410,7 @@ class LanguageModel(nn.Module):
         biases = mx.concatenate(b_chunks, axis=0)
         mx.eval(wq, scales, biases)
         bundle = (wq, scales, biases)
-        object.__setattr__(self, "_mtp_draft_lm_head", (head, bundle))
+        object.__setattr__(self, "_mtp_draft_lm_head", (head, hidden, bundle))
         return bundle
 
     def _project_mtp_draft_logits(self, h: mx.array) -> mx.array:
@@ -418,12 +418,13 @@ class LanguageModel(nn.Module):
             not self.training
             and h.ndim == 3
             and 1 <= h.shape[0] * h.shape[1] <= 8
-            and h.shape[2] == 3072
+            and h.shape[2] in (3072, 5632)
             and mx.default_device() == mx.gpu
         ):
-            draft_head = self._get_mtp_draft_lm_head()
+            hidden = h.shape[2]
+            draft_head = self._get_mtp_draft_lm_head(hidden)
             if draft_head is not None:
-                x = h.astype(mx.float32).reshape(1, -1, 3072)
+                x = h.astype(mx.float32).reshape(1, -1, hidden)
                 return affine_q4_decode_head(x, *draft_head).reshape(*h.shape[:2], -1)
         return self._project_logits(h)
 

@@ -1037,6 +1037,8 @@ static inline void unpack_u4x8(uint w, thread float4 &lo, thread float4 &hi) {
 
 _AFFINE_Q4_HEAD_M1_U2 = """
     constexpr uint R = 2;
+    constexpr uint P_END = K / 16;
+    constexpr uint N_GRP = K / 64;
     const uint tid = thread_position_in_grid.x;
     const uint lane = tid & 31u;
     const uint base = (tid >> 5) * R;
@@ -1047,7 +1049,7 @@ _AFFINE_Q4_HEAD_M1_U2 = """
     const device float4 *x4 = (const device float4 *)x;
     float acc[R] = {};
 
-    for (uint p = lane; p < 192; p += 32) {
+    for (uint p = lane; p < P_END; p += 32) {
         const uint g = p >> 2;
         const uint x_off = p * 4;
         float4 a0 = x4[x_off + 0];
@@ -1060,12 +1062,12 @@ _AFFINE_Q4_HEAD_M1_U2 = """
         #pragma unroll
         for (uint r = 0; r < R; ++r) {
             size_t row = size_t(base + r);
-            uint2 u = packed2[row * 192 + p];
+            uint2 u = packed2[row * P_END + p];
             float4 d0, d1, d2, d3;
             unpack_u4x8(u.x, d0, d1);
             unpack_u4x8(u.y, d2, d3);
             float dp = (dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3));
-            size_t sb = row * 48 + g;
+            size_t sb = row * N_GRP + g;
             acc[r] = fma(float(scales[sb]), dp, fma(float(biases[sb]), sx, acc[r]));
         }
     }
@@ -1079,6 +1081,9 @@ _AFFINE_Q4_HEAD_M1_U2 = """
 
 _AFFINE_Q4_HEAD_MULTI_U2 = """
     constexpr uint R = 2;
+    constexpr uint P_END = K / 16;
+    constexpr uint N_GRP = K / 64;
+    constexpr uint X_F4 = K / 4;
     const uint tid = thread_position_in_grid.x;
     const uint lane = tid & 31u;
     const uint base = (tid >> 5) * R;
@@ -1089,23 +1094,23 @@ _AFFINE_Q4_HEAD_MULTI_U2 = """
     const device float4 *x4 = (const device float4 *)x;
     float acc[R][M] = {};
 
-    for (uint p = lane; p < 192; p += 32) {
+    for (uint p = lane; p < P_END; p += 32) {
         const uint g = p >> 2;
         float4 d0[R], d1[R], d2[R], d3[R];
         float sc[R], bi[R];
         #pragma unroll
         for (uint r = 0; r < R; ++r) {
             size_t row = size_t(base + r);
-            uint2 u = packed2[row * 192 + p];
+            uint2 u = packed2[row * P_END + p];
             unpack_u4x8(u.x, d0[r], d1[r]);
             unpack_u4x8(u.y, d2[r], d3[r]);
-            size_t sb = row * 48 + g;
+            size_t sb = row * N_GRP + g;
             sc[r] = float(scales[sb]);
             bi[r] = float(biases[sb]);
         }
         #pragma unroll
         for (uint m = 0; m < M; ++m) {
-            uint xm = m * 768 + p * 4;
+            uint xm = m * X_F4 + p * 4;
             float4 a0 = x4[xm + 0];
             float4 a1 = x4[xm + 1];
             float4 a2 = x4[xm + 2];
@@ -1173,7 +1178,7 @@ def affine_q4_decode_head(
     x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array
 ) -> mx.array:
     """Project 1..8 MTP draft rows through a 4-bit affine head with FP32 I/O."""
-    rows, vocab = x.shape[1], weight.shape[0]
+    rows, hidden, vocab = x.shape[1], x.shape[2], weight.shape[0]
     if rows == 1:
         grid_x = (((vocab // 2) * 32 + 63) // 64) * 64
         kernel = _get_kernel(
@@ -1185,6 +1190,7 @@ def affine_q4_decode_head(
         )
         return kernel(
             inputs=[x, weight, scales, biases],
+            template=[("K", hidden)],
             grid=(grid_x, 1, 1),
             threadgroup=(64, 1, 1),
             output_shapes=[(1, 1, vocab)],
@@ -1200,7 +1206,7 @@ def affine_q4_decode_head(
     )
     return kernel(
         inputs=[x, weight, scales, biases],
-        template=[("M", rows)],
+        template=[("M", rows), ("K", hidden)],
         grid=(grid_x, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(1, rows, vocab)],
