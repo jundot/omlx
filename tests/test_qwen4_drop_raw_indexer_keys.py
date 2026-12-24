@@ -9,6 +9,8 @@ import pytest
 from omlx.cache.type_handlers import (
     Qwen4QSAKVCacheHandler,
     Qwen4QSAQuantizedKVCacheHandler,
+    TransformersQSAKVCache,
+    TransformersQSAKVCacheHandler,
 )
 from omlx.memory_monitor import estimate_qwen4_exp_kv_bytes_per_token
 from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
@@ -274,3 +276,34 @@ def test_qsa_reserve_prefill_capacity_does_not_regrow_raw_tail():
     assert cache._restored_index_growth() == 0
     cache.reserve_prefill_capacity(16384)
     assert cache.index_keys.shape[1] == old_raw
+
+
+def test_transformers_qsa_cache_trim_and_serialize():
+    k = mx.arange(1 * 2 * 6 * 4, dtype=mx.float16).reshape(1, 2, 6, 4)
+    v = mx.arange(1 * 2 * 6 * 4, dtype=mx.float16).reshape(1, 2, 6, 4) + 100
+    ik = mx.arange(1 * 6 * 8, dtype=mx.float16).reshape(1, 6, 8)
+    pos = mx.broadcast_to(mx.arange(6, dtype=mx.int32)[None, None, :], (1, 3, 6))
+
+    cache = TransformersQSAKVCache(k, v, ik, pos)
+    assert cache.is_trimmable() is True
+    assert cache.offset == 6
+    assert cache.trim(0) == 0
+    assert cache.offset == 6
+
+    assert cache.trim(1) == 1
+    assert cache.offset == 5
+    assert cache.keys.shape == (1, 2, 5, 4)
+    assert cache.values.shape == (1, 2, 5, 4)
+    assert cache.index_keys.shape == (1, 5, 8)
+    assert cache.index_position_ids.shape == (1, 3, 5)
+    assert mx.array_equal(cache.keys, k[:, :, :5]).item()
+    assert mx.array_equal(cache.index_position_ids, pos[:, :, :5]).item()
+
+    handler = TransformersQSAKVCacheHandler()
+    serialized = handler.serialize_state(cache)
+    assert handler.get_state_seq_len_from_tuple(serialized) == 5
+
+    assert cache.trim(10) == 5
+    assert cache.offset == 0
+    assert cache.state == (None, None, None, None)
+    assert cache.trim(1) == 0
