@@ -19,12 +19,14 @@ try:
     import mlx.core as mx
     from mlx_vlm.models import cache as vlm_cache
 
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
     from omlx.custom_kernels import launch
     from omlx.patches.mlx_lm_mtp import cache_rollback, packed_rows
     from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
     )
+    from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
     HAS_MLX = True
 except ImportError:
@@ -304,6 +306,26 @@ def test_encode_image_matches_get_input_embeddings(applied):
         ids, pixels, image_grid_thw=grid, cached_image_features=features
     )
     assert bool(mx.allclose(direct.inputs_embeds, replayed.inputs_embeds))
+
+
+def test_fp16_recast_keeps_image_features(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    mx.random.seed(0)
+    model = Model(_tiny_config())
+    # Each bias fits in float16. Their sum in the residual stream does not.
+    block = model.vision_tower.layers[-1]
+    block.attn.proj.bias = block.mlp.fc2.bias = mx.array([6e4, -6e4] * 4)
+    model.set_dtype(mx.bfloat16)
+    pixels = mx.random.normal((4, 2 * 3 * 2 * 2))
+    grid = mx.array([[1, 2, 2]])
+    before = model.encode_image(pixels, image_grid_thw=grid)
+
+    cast_bf16_params_to_fp16(model)
+    after = model.encode_image(pixels, image_grid_thw=grid)
+
+    assert bool(mx.array_equal(after, before))
+    assert "fp16-recast-lm" in numerics_revision_for_model(model).split(",")
 
 
 def test_centered_rms_norm_preserves_transformers_fp32_order(applied):
