@@ -6538,6 +6538,13 @@ class Qwen4ExpModel(nn.Module):
         digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
         self._omlx_loop_signature = digest.hexdigest()
 
+    @staticmethod
+    def _loop_attention_mask(masks, h, cache):
+        kind = type(cache)
+        if kind not in masks:
+            masks[kind] = _create_qwen3_5_attention_mask(h, cache)
+        return masks[kind]
+
     def _run_loop_segment(
         self,
         h,
@@ -6550,17 +6557,10 @@ class Qwen4ExpModel(nn.Module):
         eager,
         lora_scope=None,
     ):
-        fa_cache = next(
-            (c for layer, c in zip(layers, caches) if not layer.is_linear), None
-        )
         lin_cache = next(
             (c for layer, c in zip(layers, caches) if layer.is_linear), None
         )
-        fa_mask = (
-            _create_qwen3_5_attention_mask(h, fa_cache)
-            if fa_cache is not None
-            else None
-        )
+        fa_masks = {}
         ssm_mask = (
             q35_language._create_qwen3_5_ssm_mask(h, lin_cache)
             if lin_cache is not None
@@ -6569,7 +6569,11 @@ class Qwen4ExpModel(nn.Module):
         if ssm_mask_override is not None:
             ssm_mask = ssm_mask_override
         for index, (layer, layer_cache) in enumerate(zip(layers, caches)):
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            layer_mask = (
+                ssm_mask
+                if layer.is_linear
+                else self._loop_attention_mask(fa_masks, h, layer_cache)
+            )
             token = _LOOP_LORA_SCOPE.set(lora_scope)
             try:
                 h = layer(
@@ -6670,17 +6674,10 @@ class Qwen4ExpModel(nn.Module):
         for p in range(1, T):
             out = loop.workspace_entry(p, anchor, m_prev)
             pass_caches = core_caches[p]
-            fa_cache = next(
-                (c for l, c in zip(core, pass_caches) if not l.is_linear), None
-            )
             lin_cache = next(
                 (c for l, c in zip(core, pass_caches) if l.is_linear), None
             )
-            fa_mask = (
-                _create_qwen3_5_attention_mask(out, fa_cache)
-                if fa_cache is not None
-                else None
-            )
+            fa_masks = {}
             ssm_mask = (
                 q35_language._create_qwen3_5_ssm_mask(out, lin_cache)
                 if lin_cache is not None
@@ -6692,7 +6689,11 @@ class Qwen4ExpModel(nn.Module):
                 zip(core, pass_caches)
             ):
                 out = loop.mixer(p, cs + index, out, m_prev)
-                layer_mask = ssm_mask if layer.is_linear else fa_mask
+                layer_mask = (
+                    ssm_mask
+                    if layer.is_linear
+                    else self._loop_attention_mask(fa_masks, out, layer_cache)
+                )
                 token = _LOOP_LORA_SCOPE.set(("core", p))
                 try:
                     out = layer(

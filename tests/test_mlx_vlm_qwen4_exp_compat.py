@@ -3535,6 +3535,64 @@ def test_looped_qwen4_exp_rejects_verify_and_layer_capture(tmp_path):
         trunk(ids, cache=caches)
 
 
+def test_looped_qwen4_exp_masks_each_attention_cache_type(tmp_path):
+    mx.random.seed(0)
+    args = _tiny_config().text_config
+    args.num_hidden_layers = 5
+    args.head_dim = 32
+    args.layer_types = ["linear_attention"] * 2 + ["full_attention"] * 3
+    args.ple_layer_ids = []
+    args.indexer_budget = 4
+    args.indexer_compress_ratio = 4
+    args.rope_parameters = {
+        "rope_type": "default",
+        "mrope_section": [2, 1, 1],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 0.25,
+    }
+    model = qwen4_language.Qwen4ExpModel(args)
+    _loop_sidecar(
+        tmp_path, args.hc_count, args.hidden_size, core=(1, 4), passes=2, mixer_layers=[2]
+    )
+    model.attach_loop(tmp_path)
+
+    merged = {
+        "linear": (lambda: qwen4_language.ArraysCache(size=2), qwen4_language.ArraysCache),
+        "quantized": (
+            lambda: qwen4_language.QSAQuantizedKVCache(group_size=32, bits=4),
+            qwen4_language.BatchQSAQuantizedKVCache,
+        ),
+        "plain": (qwen4_language.QSAKVCache, qwen4_language.BatchQSAKVCache),
+    }
+    core = ["linear", "quantized", "plain"]
+    kinds = ["linear", *core, *core, "plain"]
+    rows = []
+    for prompt_len in (12, 9):
+        caches = [merged[kind][0]() for kind in kinds]
+        tokens = mx.arange(1, prompt_len + 1, dtype=mx.int32)[None]
+        mx.eval(model(tokens, cache=caches))
+        rows.append(caches)
+    batch = [merged[kind][1].merge(list(pair)) for kind, pair in zip(kinds, zip(*rows))]
+
+    mx.eval(model(mx.array([[5, 6, 7], [8, 9, 10]], dtype=mx.int32), cache=batch))
+    for kind, cache in zip(kinds, batch):
+        if kind != "linear":
+            cache.trim_right([1, 2])
+    out = model(mx.array([[11, 12], [13, 14]], dtype=mx.int32), cache=batch)
+    mx.eval(out)
+    assert out.shape == (2, 2, args.hidden_size)
+
+
+def test_dflash_refuses_a_looped_target(tmp_path):
+    from omlx.speculative.dflash import load_dflash_drafter
+
+    language = _loop_language_model()
+    _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
+    language.model.attach_loop(tmp_path)
+    with pytest.raises(ValueError, match="loop sidecar"):
+        load_dflash_drafter("draft", SimpleNamespace(language_model=language))
+
+
 def _lora_meta(num_passes=3, core=(1, 3), hc=4, d=8):
     return {
         "format": "mlx_serve_looped_qwen4_exp_v1",
@@ -3586,8 +3644,6 @@ def test_loop_adapter_without_lora_keeps_empty_sites():
     adapter = LoopAdapter({}, _lora_meta())
     assert adapter.lora_sites("core") == {}
     assert adapter.lora_sites("coda") == {}
-
-
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
