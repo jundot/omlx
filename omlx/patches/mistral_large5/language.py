@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.pipeline import PipelineMixin
 from mlx_vlm.models.base import LanguageModelOutput
 from mlx_vlm.speculative.cache_state import _trim_append_caches
 
@@ -187,7 +188,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         return streams, next_topk
 
 
-class MistralLarge5Model(nn.Module):
+class MistralLarge5Model(PipelineMixin, nn.Module):
     """Mistral Large 5 trunk with 3-stream wide residuals and hybrid GDP/DSA blocks."""
 
     def __init__(self, config: TextConfig) -> None:
@@ -202,13 +203,17 @@ class MistralLarge5Model(nn.Module):
         ]
         self.wide_residual_readout = WideResidualReadout(config.num_residual_streams)
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.select_mask_layers()
 
+    def select_mask_layers(self) -> None:
+        """Locate mask sources in the rank-local cache, which has no layer padding."""
+        layers = self.pipeline_layers
         self.fa_idx = next(
-            (i for i, spec in enumerate(self.specs) if not spec.is_linear_attention),
+            (i for i, layer in enumerate(layers) if not layer.is_linear_attention),
             None,
         )
         self.ssm_idx = next(
-            (i for i, spec in enumerate(self.specs) if spec.is_linear_attention),
+            (i for i, layer in enumerate(layers) if layer.is_linear_attention),
             None,
         )
 
@@ -225,9 +230,8 @@ class MistralLarge5Model(nn.Module):
             assert inputs is not None
             h = self.embed_tokens(inputs)
 
-        layer_caches: list[Any] = (
-            cache if cache is not None else [None] * len(self.layers)
-        )
+        layers = self.pipeline_layers if self.pipeline_size > 1 else self.layers
+        layer_caches: list[Any] = cache if cache is not None else [None] * len(layers)
 
         fa_mask: Any | None = None
         if self.fa_idx is not None:
@@ -245,9 +249,12 @@ class MistralLarge5Model(nn.Module):
             mx.expand_dims(h, axis=-2),
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
+        if self.pipeline_rank < self.pipeline_size - 1:
+            streams = mx.distributed.recv_like(streams, self.pipeline_rank + 1)
+            mx.eval(streams)
 
         shared_topk: mx.array | None = None
-        for layer, layer_cache in zip(self.layers, layer_caches):
+        for layer, layer_cache in zip(layers, layer_caches):
             mask = ssm_mask if layer.is_linear_attention else fa_mask
             streams, shared_topk = layer(
                 streams,
@@ -257,7 +264,15 @@ class MistralLarge5Model(nn.Module):
                 gdn_sink=gdn_sink,
             )
 
-        return self.wide_residual_readout.read_normed(streams, self.norm)
+        if self.pipeline_rank:
+            # Prompt processing can discard logits and evaluate only the caches.
+            mx.eval(mx.distributed.send(mx.contiguous(streams), self.pipeline_rank - 1))
+        output = self.wide_residual_readout.read_normed(streams, self.norm)
+        if self.pipeline_size > 1:
+            gathered = mx.distributed.all_gather(output)
+            mx.eval(gathered)
+            return gathered[: output.shape[0]]
+        return output
 
 
 class LanguageModel(nn.Module):
@@ -313,7 +328,7 @@ class LanguageModel(nn.Module):
 
     def make_cache(self) -> list[Any]:
         caches: list[Any] = []
-        for layer in self.model.layers:
+        for layer in self.model.pipeline_layers:
             if layer.is_linear_attention:
                 caches.append(ArraysCache(size=2))
             elif layer.has_indexer:

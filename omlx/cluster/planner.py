@@ -669,6 +669,8 @@ def _activation_bytes_per_token(model_path: Path) -> int:
     )
     # Pipeline activations in the pinned MLX-LM path are floating point even
     # when weights are quantized. Two bytes is the conservative common case.
+    if config.get("model_type") == "mistral_large5":
+        return hidden_size * 2 * _config_int(config, "num_residual_streams", 1)
     return hidden_size * 2
 
 
@@ -1379,6 +1381,11 @@ def _kv_bytes_per_token_per_layer(config: dict[str, Any]) -> int:
         return 0
     if kv_heads <= 0 or head_dim <= 0:
         return 0
+    if config.get("model_type") == "mistral_large5":
+        value_dim = _config_int(config, "v_head_dim", head_dim)
+        index_dim = _config_int(config, "index_head_dim", 0)
+        width = kv_heads * (head_dim + value_dim) + index_dim
+        return _hybrid_kv_average(width * dtype_size, config)
     return _hybrid_kv_average(kv_heads * head_dim * 2 * dtype_size, config)
 
 

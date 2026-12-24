@@ -836,6 +836,10 @@ def maybe_apply_pre_load_patches(
 
         if apply_deepseek_v41_mlx_lm_patch():
             logger.info("DeepSeek V4.1 mlx-lm registration applied for %s", model_name)
+    if not for_vlm and model_type == "mistral_large5":
+        from ..patches.mistral_large5.pipeline import register
+
+        register()
     if (
         isinstance(model_type, str)
         and model_type.startswith("deepseek_v4")

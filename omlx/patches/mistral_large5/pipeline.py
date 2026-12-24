@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Text-only MLX-LM pipeline stages for converted NemoChonk Nano checkpoints."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+import mlx_lm.models
+
+from .config import ModelConfig
+from .language import MistralLarge5DecoderLayer, MistralLarge5Model
+from .loading import _MTP_PREFIX, _VISION_WEIGHT_PREFIXES, load_weights
+from .model import Model as MultimodalModel
+
+CLUSTER_UNLOADED_WEIGHT_PREFIXES = (*_VISION_WEIGHT_PREFIXES, _MTP_PREFIX)
+SUPPORTS_PIPELINE = True
+
+
+def register() -> None:
+    """Expose the same stage implementation to the cluster planner and worker."""
+    module = sys.modules[__name__]
+    sys.modules["mlx_lm.models.mistral_large5"] = module
+    mlx_lm.models.mistral_large5 = module
+
+
+class ModelArgs(ModelConfig):
+    """The converted Nano text layout with self-contained sparse indexers."""
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> ModelArgs:
+        config = super().from_dict(raw)
+        text = config.text_config
+        quant = config.quantization or {}
+        if (
+            text.num_hidden_layers != 40
+            or text.num_residual_streams != 3
+            or len(text.layer_types) != text.num_hidden_layers
+            or len(text.ffn_layer_types) != text.num_hidden_layers
+            or quant.get("mode") != "affine"
+            or quant.get("bits") != 4
+        ):
+            raise ValueError("NemoChonk pipeline requires a converted Nano oQ4e model")
+        if any(
+            not layer.is_linear_attention and not layer.has_indexer
+            for layer in text.layer_specs()
+        ):
+            raise ValueError("NemoChonk pipeline requires independent sparse indexers")
+        config.vision_config = None
+        return config
+
+
+class Model(MultimodalModel):
+    """MLX-LM interface to the assigned text decoder and its local caches."""
+
+    _omlx_supports_rank_zero_logits = True
+
+    @property
+    def model(self) -> MistralLarge5Model:
+        return self.language_model.model
+
+    @property
+    def layers(self) -> list[MistralLarge5DecoderLayer]:
+        return self.model.pipeline_layers
+
+    @property
+    def _omlx_output_vocab_size(self) -> int:
+        return self.config.vocab_size
+
+    def make_cache(self) -> list:
+        return self.language_model.make_cache()
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: list | None = None,
+        skip_logits: bool = False,
+        **kwargs,
+    ) -> mx.array:
+        return self.language_model(
+            inputs, cache=cache, skip_logits=skip_logits, **kwargs
+        ).logits
+
+
+def load_pipeline_stage(
+    model_path: str | Path,
+    group: mx.distributed.Group,
+    *,
+    engram_ssd_offload: bool = False,
+) -> Model:
+    """Apply the worker's layer assignment before reading any tensor data."""
+    root = Path(model_path)
+    config = ModelArgs.from_dict(json.loads((root / "config.json").read_text()))
+    model = Model(config)
+    stage = model.model
+    stage.pipeline(group)
+    stage.select_mask_layers()
+    excluded = tuple(
+        i
+        for i in range(config.text_config.num_hidden_layers)
+        if not stage.start_idx <= i < stage.end_idx
+    )
+    load_weights(model, root, excluded_layers=excluded)
+    return model
