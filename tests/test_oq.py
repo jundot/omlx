@@ -3287,6 +3287,26 @@ class TestQuantizeChunked:
         assert qw.shape[0] == 16
         assert scales.shape[0] == 16
 
+    def test_large_weighted_tensors_are_rounded_in_slices(self, monkeypatch):
+        w = mx.random.normal((64, 256, 64)).astype(mx.float16)
+        importance = mx.random.uniform(0.1, 1.0, (64, 64))
+        mx.eval(w, importance)
+
+        def quantize():
+            mx.reset_peak_memory()
+            start = mx.get_active_memory()
+            arrays = _quantize_chunked(w, 64, 4, "affine", importance)
+            mx.eval(arrays)
+            return arrays, mx.get_peak_memory() - start
+
+        whole, whole_peak = quantize()
+        monkeypatch.setattr("omlx.oq._WEIGHTED_QUANTIZE_CHUNK_ELEMS", w.size // 16)
+        sliced, sliced_peak = quantize()
+
+        for expected, actual in zip(whole, sliced, strict=True):
+            assert mx.array_equal(actual, expected).item()
+        assert sliced_peak < whole_peak / 4
+
     def test_uniform_importance_matches_mx_quantize(self):
         w = mx.random.normal((8, 64)).astype(mx.float16)
         mx.eval(w)
@@ -10444,6 +10464,7 @@ class TestStreamedCalibration:
         )
         assert "language_model.model.layers.0.self_attn.gate_proj" in resident
         assert "language_model.model.layers.1.mlp.gate_proj" in resident
+        assert "language_model.lm_head" in resident
         assert streamed.keys() == resident.keys()
         for key, entry in resident.items():
             np.testing.assert_array_equal(streamed[key].counts, entry.counts, key)
