@@ -25,6 +25,8 @@ from .moe import (
 )
 
 _PREFILL_ROWS_PER_EXPERT = (16, 40, 64, 100)
+_PREFILL_MAX_ROWS = (2**31 - 1) // 7168
+RESTORE_MIN_TOKENS = _PREFILL_MAX_ROWS // 10 + 1
 
 
 def _use_qmv(rows: int, experts: int) -> bool:
@@ -34,7 +36,7 @@ def _use_qmv(rows: int, experts: int) -> bool:
 
 def _can_prefill(rows: int, plan: nax.Plan) -> bool:
     if (
-        rows * 7168 >= 2**31
+        rows > _PREFILL_MAX_ROWS
         or not getattr(mx.gather_qmm, "_omlx_m5_reroute", False)
         or not m5._on_nax_host()
     ):
