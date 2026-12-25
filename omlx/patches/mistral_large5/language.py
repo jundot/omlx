@@ -253,7 +253,7 @@ class MistralLarge5Model(nn.Module):
         # A prefill chunk is one lazy graph over every layer, and evaluated as
         # one it holds several layers' intermediates at once. Handing each
         # layer to the GPU as it is built keeps the peak near one layer's.
-        hand_off = h.shape[1] > _HAND_OFF_MIN_TOKENS and cache is not None
+        prefill = h.shape[1] > _HAND_OFF_MIN_TOKENS and cache is not None
         shared_topk: mx.array | None = None
         for layer, layer_cache in zip(self.layers, layer_caches):
             mask = ssm_mask if layer.is_linear_attention else fa_mask
@@ -264,12 +264,16 @@ class MistralLarge5Model(nn.Module):
                 shared_topk_idx=shared_topk,
                 gdn_sink=gdn_sink,
             )
-            if hand_off:
+            if prefill:
                 mx.async_eval(
                     streams,
                     layer_cache.state,
                     [] if shared_topk is None else shared_topk,
                 )
+            elif cache is not None:
+                # A decode step: the GPU starts on this layer while the host
+                # builds the rest, instead of waiting for the whole graph.
+                mx.async_eval(streams)
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 

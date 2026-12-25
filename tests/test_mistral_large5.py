@@ -304,10 +304,11 @@ def test_tiny_model_prefill_decode_equivalence_and_sparse_topk() -> None:
     assert mx.max(mx.abs(mx.concatenate(steps, axis=1) - full)).item() < 1e-3
 
 
-def test_prefill_chunk_hands_each_layer_to_the_gpu(
+def test_cached_forward_hands_each_layer_to_the_gpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Chunks longer than a verify window evaluate layer by layer, with the same result."""
+    """A prefill chunk hands over each layer with its cache state, a decode step
+    each layer's output, and neither changes the result."""
     from omlx.patches.mistral_large5 import language
 
     mx.random.seed(123)
@@ -315,6 +316,7 @@ def test_prefill_chunk_hands_each_layer_to_the_gpu(
     mx.eval(lm.parameters())
     rows = language._HAND_OFF_MIN_TOKENS + 1
     tokens = (mx.arange(rows, dtype=mx.int32)[None] * 7 + 3) % lm.config.vocab_size
+    layers = len(lm.model.layers)
     handed = []
     async_eval = mx.async_eval
     monkeypatch.setattr(
@@ -323,16 +325,20 @@ def test_prefill_chunk_hands_each_layer_to_the_gpu(
 
     chunk = lm(tokens, cache=lm.make_cache()).logits
     mx.eval(chunk)
-    assert len(handed) == len(lm.model.layers)
+    assert [len(a) for a in handed] == [3] * layers
 
     handed.clear()
-    lm(tokens[:, :-1], cache=lm.make_cache())
+    step = lm(tokens[:, :4], cache=lm.make_cache()).logits
+    mx.eval(step)
+    assert [len(a) for a in handed] == [1] * layers
+
+    handed.clear()
+    lm(tokens[:, :4])
     assert not handed
 
-    monkeypatch.setattr(language, "_HAND_OFF_MIN_TOKENS", rows)
-    whole = lm(tokens, cache=lm.make_cache()).logits
-    assert not handed
-    assert mx.array_equal(chunk, whole).item()
+    monkeypatch.setattr(language.mx, "async_eval", lambda *a: None)
+    assert mx.array_equal(chunk, lm(tokens, cache=lm.make_cache()).logits).item()
+    assert mx.array_equal(step, lm(tokens[:, :4], cache=lm.make_cache()).logits).item()
 
 
 def test_fp16_recast_keeps_image_features_finite() -> None:
