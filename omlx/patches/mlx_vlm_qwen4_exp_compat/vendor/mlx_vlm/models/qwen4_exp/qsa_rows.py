@@ -183,7 +183,7 @@ _ATTEND = LANE + """
             UNROLL for (int i = 0; i < 8; i++) {
                 const uint4 word = v[i];
                 UNROLL for (int j = 0; j < 4; j++)
-                    mma<float, W>(o[4 * i + j], s[g], pair<T, W>(word[j]));
+                    mma<float, W>(o[4 * i + j], s[g], ranged<T, W>(word[j]));
             }
         }
     }
@@ -192,7 +192,7 @@ _ATTEND = LANE + """
 _STORE_ROW = """
     device T* out = output + ((size_t)row * HEADS * KV_HEADS + 8 * kv + r) * 256 + 64 * c;
     UNROLL for (int f = 0; f < 32; f++) {
-        const float2 x = o[f] / sum;
+        const float2 x = o[f] / sum * RANGE<T, W>;
         out[2 * f] = T(x.x);
         out[2 * f + 1] = T(x.y);
     }
@@ -202,8 +202,8 @@ _STORE_SPLIT = """
     const size_t part = (((size_t)row * KV_HEADS + kv) * SPLITS + split) * 8 + r;
     device float* out = parts + part * 256 + 64 * c;
     UNROLL for (int f = 0; f < 32; f++) {
-        out[2 * f] = o[f].x;
-        out[2 * f + 1] = o[f].y;
+        out[2 * f] = o[f].x * RANGE<T, W>;
+        out[2 * f + 1] = o[f].y * RANGE<T, W>;
     }
     if (c == 0) {
         tops[2 * part] = top;
