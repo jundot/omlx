@@ -1326,11 +1326,14 @@ _INDEX_SELECT = r"""
     }
 """
 
-# Split-K multi-TG exact radix top-k for small query batches (rows <= 16) at long context
-# (n >= 4096): splits each row across S <= 32 threadgroups (up to ~128 TGs across the GPU)
-# with S, n, K passed at runtime in meta (1 PSO per stage, 100% lazy, 0.0 ULP bit-exact
-# with _INDEX_SELECT, including -inf, -0/+0, ties by lower position, and CAP overflow).
-_SPLITK_MIN_KEYS = 4096
+# Split-K multi-TG exact radix top-k for small query batches (rows <= 16) at long context:
+# splits each row across S <= 32 threadgroups (up to ~128 TGs across the GPU) with S, n, K
+# passed at runtime in meta (1 PSO per stage, 100% lazy, 0.0 ULP bit-exact with _INDEX_SELECT,
+# including -inf, -0/+0, ties by lower position, and CAP overflow). Auto-dispatched when
+# ((rows >= 8 and n >= 32768) or n >= 65536) so shorter contexts avoid 4-stage launch overhead.
+_SPLITK_MIN_KEYS_BATCH = 32768
+_SPLITK_MIN_ROWS_BATCH = 8
+_SPLITK_MIN_KEYS_ANY = 65536
 _SPLITK_MAX_ROWS = 16
 _SPLITK_BINS = 2048
 _SPLITK_CAP = 2048
@@ -1810,7 +1813,10 @@ def index_select(scores, count, candidates=None):
     rows, n = scores.shape[1], scores.shape[2]
     if not min(n, count):
         return mx.full((1, rows, count), -1, mx.int32)
-    if rows <= _SPLITK_MAX_ROWS and n >= _SPLITK_MIN_KEYS:
+    if rows <= _SPLITK_MAX_ROWS and (
+        (rows >= _SPLITK_MIN_ROWS_BATCH and n >= _SPLITK_MIN_KEYS_BATCH)
+        or n >= _SPLITK_MIN_KEYS_ANY
+    ):
         return _index_select_splitk(scores, count, candidates)
     return _index_select_kernel()(
         inputs=[
