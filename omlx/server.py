@@ -5749,7 +5749,9 @@ async def create_chat_completion(
                 start_in_thinking=starts_in_thinking,
             )
             if marker is not None:
-                raw_text = marker.feed(raw_text, output.tokens) + marker.finish()
+                raw_text = marker.feed(
+                    raw_text, output.tokens, output.think_tags
+                ) + marker.finish()
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -6965,7 +6967,8 @@ def _nonstream_recovery_text(
     probe_text = output.text or ""
     if probe_marker is not None:
         probe_text = (
-            probe_marker.feed(probe_text, output.tokens) + probe_marker.finish()
+            probe_marker.feed(probe_text, output.tokens, output.think_tags)
+            + probe_marker.finish()
         )
     _, generated = extract_thinking(
         probe_text,
@@ -7243,7 +7246,9 @@ async def stream_chat_completion(
                 stream_tool_sequence_safe = False
             if output.new_text or output.tokens:
                 marked_text = (
-                    think_marker.feed(output.new_text or "", output.tokens)
+                    think_marker.feed(
+                        output.new_text or "", output.tokens, output.think_tags
+                    )
                     if think_marker is not None
                     else output.new_text
                 )
@@ -7972,7 +7977,9 @@ async def stream_anthropic_messages(
 
             if output.new_text or output.tokens:
                 marked_text = (
-                    think_marker.feed(output.new_text or "", output.tokens)
+                    think_marker.feed(
+                        output.new_text or "", output.tokens, output.think_tags
+                    )
                     if think_marker is not None
                     else output.new_text
                 )
@@ -8765,7 +8772,9 @@ async def create_anthropic_message(
                 start_in_thinking=starts_in_thinking,
             )
             if marker is not None:
-                raw_text = marker.feed(raw_text, output.tokens) + marker.finish()
+                raw_text = marker.feed(
+                    raw_text, output.tokens, output.think_tags
+                ) + marker.finish()
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -9645,7 +9654,9 @@ async def create_response(
                 start_in_thinking=starts_in_thinking,
             )
             if marker is not None:
-                raw_text = marker.feed(raw_text, output.tokens) + marker.finish()
+                raw_text = marker.feed(
+                    raw_text, output.tokens, output.think_tags
+                ) + marker.finish()
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -10144,7 +10155,9 @@ async def stream_responses_api(
             last_output = output
             if output.new_text or output.tokens:
                 marked_text = (
-                    think_marker.feed(output.new_text or "", output.tokens)
+                    think_marker.feed(
+                        output.new_text or "", output.tokens, output.think_tags
+                    )
                     if think_marker is not None
                     else output.new_text
                 )

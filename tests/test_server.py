@@ -2846,6 +2846,43 @@ class _TextTagEngine(_QuotedThinkTagEngine):
             )
 
 
+class _InklingQuotedTagEngine(_QuotedThinkTagEngine):
+    """Fake chat engine that streams through the real Inkling output parser."""
+
+    _PIECES = {
+        1: "<|content_thinking|>",
+        2: "the log says <think> then </think>",
+        3: " and stops.",
+        4: "<|end_message|>",
+        5: "<|content_text|>",
+        6: "It quotes </think> once.",
+        7: "<|content_model_end_sampling|>",
+    }
+
+    def __init__(self):
+        from tests.test_think_tag_marker import TextTagTokenizer
+
+        self.tokenizer = TextTagTokenizer(self._PIECES)
+
+    async def stream_chat(self, messages=None, **kwargs):
+        from omlx.adapter.output_parser import InklingOutputParserSession
+
+        session = InklingOutputParserSession(self.tokenizer)
+        text = ""
+        for token_id in self._PIECES:
+            result = session.process_token(token_id)
+            text += result.visible_text
+            yield GenerationOutput(
+                text=text,
+                new_text=result.stream_text,
+                tokens=[token_id],
+                think_tags=result.think_tags,
+                completion_tokens=1,
+                finished=result.is_stop,
+                finish_reason="stop" if result.is_stop else None,
+            )
+
+
 def _sse_data(chunk):
     for part in chunk.split("\n\n"):
         for line in part.splitlines():
@@ -2915,6 +2952,33 @@ class TestQuotedThinkTagEndpoints:
 
         assert thinking == "reasoning"
         assert content.strip() == "the answer"
+
+    @pytest.mark.asyncio
+    async def test_chat_stream_keeps_tags_quoted_by_an_inkling_model(self):
+        from omlx.api.openai_models import ChatCompletionRequest, Message
+        from omlx.server import stream_chat_completion
+
+        request = ChatCompletionRequest(
+            model="model",
+            messages=[Message(role="user", content="hi")],
+            stream=True,
+        )
+        thinking, content = "", ""
+        async for chunk in stream_chat_completion(
+            _InklingQuotedTagEngine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+            response_id="cc-1",
+        ):
+            for payload in _sse_data(chunk):
+                if payload == "[DONE]":
+                    continue
+                delta = payload["choices"][0]["delta"]
+                thinking += delta.get("reasoning_content") or ""
+                content += delta.get("content") or ""
+
+        assert thinking == "the log says <think> then </think> and stops."
+        assert content == "It quotes </think> once."
 
     @pytest.mark.asyncio
     async def test_anthropic_stream_keeps_quoted_think_close_in_reasoning(

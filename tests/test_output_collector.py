@@ -380,6 +380,19 @@ class TestRequestOutputCollectorMergeOutputs:
         assert result.output_token_ids == [100, 101, 102]  # Uses latest
         assert result.completion_tokens == 3  # Uses latest
 
+    def test_merge_combines_think_tags(self):
+        """Test _merge_outputs keeps the think tags of both outputs in order."""
+        collector = RequestOutputCollector()
+        first = RequestOutput(request_id="r", new_think_tags=["real"])
+        second = RequestOutput(request_id="r", new_think_tags=["text", "real"])
+        plain = RequestOutput(request_id="r")
+
+        merged = collector._merge_outputs(first, second)
+
+        assert merged.new_think_tags == ["real", "text", "real"]
+        assert collector._merge_outputs(first, plain).new_think_tags == ["real"]
+        assert collector._merge_outputs(plain, plain).new_think_tags is None
+
     def test_merge_preserves_finished_status(self):
         """Test _merge_outputs preserves finished status."""
         collector = RequestOutputCollector()

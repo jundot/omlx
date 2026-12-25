@@ -197,6 +197,42 @@ THINK_OPEN_SENTINEL = "\x00think\x00"
 THINK_CLOSE_SENTINEL = "\x00/think\x00"
 
 
+class ThinkTagEvents:
+    """Records, in text order, whether each think tag in a text is real.
+
+    An output parser that writes the tags itself fills this in, since no token
+    id in its output stands for a tag.
+    """
+
+    def __init__(self):
+        self._tail = ""
+        self._events: list[str] = []
+
+    def add_tag(self) -> None:
+        self._tail = ""
+        self._events.append("real")
+
+    def add_text(self, text: str) -> None:
+        tail = self._tail + text
+        self._tail = ""
+        i = 0
+        while (lt := tail.find("<", i)) >= 0:
+            for tag in (_OPEN_TAG, _CLOSE_TAG):
+                if tail.startswith(tag, lt):
+                    self._events.append("text")
+                    i = lt + len(tag)
+                    break
+            else:
+                if _could_be_tag_prefix(tail[lt:]):
+                    self._tail = tail[lt:]
+                    return
+                i = lt + 1
+
+    def take(self) -> list[str]:
+        events, self._events = self._events, []
+        return events
+
+
 class ThinkTagMarker:
     """Rewrites streamed text so think tags only count when they are real.
 
@@ -211,6 +247,9 @@ class ThinkTagMarker:
     so occurrences and events stay aligned even when a detokenizer holds
     text past the chunk that carried its ids. Real occurrences are replaced
     by ``THINK_*_SENTINEL``; quoted occurrences stay literal.
+
+    When an output parser wrote the tags, its ``think_tags`` replace the events
+    read from the ids.
     """
 
     def __init__(
@@ -224,7 +263,7 @@ class ThinkTagMarker:
         self._piece_of = piece_of
         self._events: deque[str] = deque()  # "real" | "text"
         self._id_tail: list[int] = []
-        self._piece_tail = ""
+        self._id_events = ThinkTagEvents()
         self._text_tail = ""
         self._leading_open = False
         self._first_text = True
@@ -234,15 +273,26 @@ class ThinkTagMarker:
         token behind it; count it as a real open when it leads the stream."""
         self._leading_open = True
 
-    def feed(self, text: str, token_ids: Sequence[int] | None) -> str:
-        self._feed_ids(token_ids)
+    def feed(
+        self,
+        text: str,
+        token_ids: Sequence[int] | None,
+        think_tags: Sequence[str] | None = None,
+    ) -> str:
+        if think_tags is None:
+            self._feed_ids(token_ids)
+        else:
+            self._leading_open = False
+            self._events.extend(think_tags)
         return self._feed_text(text)
 
     def finish(self) -> str:
-        tail, self._text_tail, self._piece_tail = self._text_tail, "", ""
+        tail, self._text_tail = self._text_tail, ""
         return tail
 
     def _feed_ids(self, token_ids) -> None:
+        if not self._open_seq and not self._close_seq:
+            return
         if token_ids:
             self._id_tail.extend(int(t) for t in token_ids)
         tail = self._id_tail
@@ -263,35 +313,15 @@ class ThinkTagMarker:
             if ambiguous and matched is None:
                 break
             if matched is not None:
-                self._flush_piece_events()
-                self._events.append("real")
+                self._id_events.add_tag()
                 i += matched
             else:
                 piece = self._piece_of(tail[i])
                 if piece is not None:
-                    self._piece_tail += piece
+                    self._id_events.add_text(piece)
                 i += 1
         del tail[:i]
-        self._flush_piece_events()
-
-    def _flush_piece_events(self) -> None:
-        tail = self._piece_tail
-        i = 0
-        while True:
-            lt = tail.find("<", i)
-            if lt < 0:
-                self._piece_tail = ""
-                return
-            for tag in (_OPEN_TAG, _CLOSE_TAG):
-                if tail.startswith(tag, lt):
-                    self._events.append("text")
-                    i = lt + len(tag)
-                    break
-            else:
-                if _could_be_tag_prefix(tail[lt:]):
-                    self._piece_tail = tail[lt:]
-                    return
-                i = lt + 1
+        self._events.extend(self._id_events.take())
 
     def _feed_text(self, text: str) -> str:
         if self._first_text and text:
@@ -347,7 +377,7 @@ def _could_be_tag_prefix(text: str) -> bool:
 def think_tag_marker(
     tokenizer, *, start_in_thinking: bool = False
 ) -> ThinkTagMarker | None:
-    """Build a marker for ``tokenizer``, or None when it has no think tokens."""
+    """Build a marker for ``tokenizer``, or None when no think ids resolve."""
     if tokenizer is None:
         return None
     # The piece probe is cheap (attribute lookup); resolving ids can call
@@ -360,9 +390,11 @@ def think_tag_marker(
     if not open_ids and not close_ids:
         return None
     # Ids cannot tell a real tag from a quoted one when both are ordinary tokens.
+    # Such a marker counts every tag as real unless the output parser reports it.
     for ids, tag in ((open_ids, _OPEN_TAG), (close_ids, _CLOSE_TAG)):
         if ids and len(ids) > 1 and ids == _encode_prompt_ids(tokenizer, tag):
-            return None
+            open_ids = close_ids = None
+            break
     marker = ThinkTagMarker(open_ids, close_ids, piece_of)
     if start_in_thinking:
         marker.assume_leading_open()

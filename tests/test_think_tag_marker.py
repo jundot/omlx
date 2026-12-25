@@ -157,11 +157,19 @@ class TestNonStreaming:
         assert thinking == "reasoning"
         assert content == "Answer"
 
-    def test_tags_written_by_an_output_parser_stay_unmarked(self):
+    def test_unreported_parser_tags_split_on_the_text(self):
         """Only the quoted tag has ids, so the first tag must not take its event."""
         tok = TextTagTokenizer({10: "reasoning", 11: "end with `</", 12: ">` please"})
         text = "<think>\nreasoning\n</think>\nend with `</think>` please"
-        assert mark_think_tag_text(text, [10, 11, 3, 12], tok) == text
+        assert _marked_extract(text, [10, 11, 3, 12], tok) == extract_thinking(text)
+
+    def test_parser_reported_tags_replace_the_ids(self):
+        text = "<think>quotes </think> here</think>and </think> there"
+        marker = _marker(TextTagTokenizer())
+        marked = marker.feed(text, [2, 3, 4], ["real", "text", "real", "text"])
+        assert extract_thinking(
+            marked, open_tag=THINK_OPEN_SENTINEL, close_tag=THINK_CLOSE_SENTINEL
+        ) == ("quotes </think> here", "and </think> there")
 
     def test_no_think_ids_resolve_means_unmarked(self):
         bare = SimpleNamespace(name_or_path="plain")
