@@ -26,7 +26,7 @@ from omlx.patches.deepseek_v41 import (
     decode_moe as DM,
     dspark,
 )
-from omlx.patches.deepseek_v41.config import DeepseekV41Config
+from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.head import project_argmax, project_logits
 from omlx.patches.deepseek_v41.language import RMSNorm, _rope_table, rope
 from omlx.patches.deepseek_v41.quantization import (
@@ -40,16 +40,9 @@ def _make_mxfp8_proj(out_dim: int, in_dim: int, seed: int) -> QuantizedProjectio
     mx.random.seed(seed)
     w = (mx.random.normal((out_dim, in_dim)) * 0.05).astype(mx.bfloat16)
     qw, sc = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")[:2]
-    proj = QuantizedProjection.__new__(QuantizedProjection)
-    nn.Module.__init__(proj)
-    proj.weight = qw
-    proj.scales = sc
-    proj.group_size = 32
-    proj.bits = 8
-    proj.mode = "mxfp8"
-    proj.quantize_input = True
-    proj.input_dims = in_dim
-    proj.output_dims = out_dim
+    proj = QuantizedProjection(
+        qw, sc, bits=8, mode="mxfp8", group_size=32, quantize_input=True
+    )
     mx.eval(qw, sc)
     return proj
 
@@ -57,7 +50,7 @@ def _make_mxfp8_proj(out_dim: int, in_dim: int, seed: int) -> QuantizedProjectio
 @pytest.mark.parametrize("qr,hd,rd", [(256, 128, 32), (1280, 512, 64)])
 def test_attn_mid_2barrier_simd_shuffle_parity(qr, hd, rd):
     mx.random.seed(1101)
-    c = DeepseekV41Config(
+    c = ModelConfig(
         q_lora_rank=qr, head_dim=hd, rope_head_dim=rd, norm_eps=1e-6
     )
     qa = mx.random.normal((qr,)).astype(mx.bfloat16)
@@ -190,7 +183,7 @@ def test_gemv_fp8_nb_tgx_qakv_3wave_exact_0ulp(nb, x_dtype):
 @pytest.mark.parametrize("nb", [1, 6, 8, 12])
 def test_wqb_rope_mma_ks1_fast_path_batch_invariant(nb):
     # Exercises KS==1 zero-barrier fast path in fp8_mma8 / fp8_mma16 (tiles >= 2048).
-    c = DeepseekV41Config(n_heads=32, head_dim=512, rope_head_dim=64, q_lora_rank=256)
+    c = ModelConfig(n_heads=32, head_dim=512, rope_head_dim=64, q_lora_rank=256)
     wqb = _make_mxfp8_proj(c.n_heads * c.head_dim, c.q_lora_rank, seed=1106)
     att = SimpleNamespace(wq_b=wqb)
     mx.random.seed(1107)
@@ -213,7 +206,7 @@ def test_wqb_rope_mma_ks1_fast_path_batch_invariant(nb):
 def test_dspark_fused_kv_norm_rope_pack3_parity():
     mx.random.seed(1108)
     hd, rd, r = 512, 64, 5
-    c = DeepseekV41Config(head_dim=hd, rope_head_dim=rd, norm_eps=1e-6)
+    c = ModelConfig(head_dim=hd, rope_head_dim=rd, norm_eps=1e-6)
     stages = []
     for s in range(3):
         wkv = _make_mxfp8_proj(hd, 256, seed=1110 + s)
@@ -258,7 +251,7 @@ def test_dspark_fused_kv_norm_rope_pack3_parity():
 def test_markov_cauchy_schwarz_pruned_exact_0ulp(mode, depth):
     mx.random.seed(1120)
     vocab, rank = 4099, 256
-    c = DeepseekV41Config(vocab_size=vocab, dspark_markov_rank=rank)
+    c = ModelConfig(vocab_size=vocab, dspark_markov_rank=rank)
     mh = dspark.MarkovHead(c)
     mh.embed.weight = (mx.random.normal((vocab, rank)) * 0.08).astype(mx.bfloat16)
     mh.head.weight = (mx.random.normal((vocab, rank)) * 0.08).astype(mx.bfloat16)
