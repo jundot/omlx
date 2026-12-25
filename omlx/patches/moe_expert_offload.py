@@ -962,14 +962,17 @@ class OffloadSwitchGLU(nn.Module):
             mx.async_eval(out)
         return out
 
-    def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
-        c = self.cache
-        if (
+    def _can_overlap(self, indices: mx.array) -> bool:
+        return (
             self._overlap
-            and not c.warm
+            and not self.cache.warm
             and indices.size < _SORT_MIN_ROUTES
             and _io_pool() is not None
-        ):
+        )
+
+    def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
+        c = self.cache
+        if self._can_overlap(indices):
             return self._forward_overlap(x, indices)
         c.ensure(indices)
         slots = mx.take(c.map, indices)
@@ -1098,6 +1101,16 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
 
+    def _can_overlap(self, indices: mx.array) -> bool:
+        c = self.cache
+        return (
+            self._overlap
+            and not c.warm
+            and indices.size <= 160
+            and not _sorted_qmm(indices.size, c.n_experts)
+            and _io_pool() is not None
+        )
+
     def _glu(self, x, slots, do_sort=False):
         w, scales, _ = self.cache.resident["w1"]
         if not do_sort and _can_fuse_relu2(
@@ -1106,7 +1119,8 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
             h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
             if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
                 down, down_scales, _ = self.cache.resident["w2"]
-                return mxfp4_down(h, down, down_scales, slots)
+                if h.shape[-1] % 512 == 0 and down.shape[1] % 8 == 0:
+                    return mxfp4_down(h, down, down_scales, slots)
         else:
             h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)
         return self.cache.qmm("w2", h, slots, do_sort)
@@ -1304,14 +1318,24 @@ def _resolve_store_view(
 def _configure_staging(store, counts):
     if not counts:
         return
-    sizes = [
-        size for size, count in sorted(counts.items()) for _ in range(count * EXPERTS)
-    ]
-    # mlx: allocations round up to 16 KiB pages.
-    if sum((size + 16383) // 16384 * 16384 for size in sizes) <= MAX_BYTES:
-        store._staging = Staging(sizes, store.read, store.to_mx)
-    else:
+    # mlx: allocations round up to 16 KiB pages. Scale the pooled expert count
+    # to fit within MAX_BYTES so large-slab models (e.g. Mistral-5 Flash) keep
+    # zero-copy staging instead of dropping back to host bytes copies.
+    expert_aligned = sum(
+        ((size + 16383) // 16384) * 16384 * count for size, count in counts.items()
+    )
+    pooled_experts = (
+        min(EXPERTS, MAX_BYTES // expert_aligned) if expert_aligned > 0 else 0
+    )
+    if pooled_experts < 1:
         logger.warning("moe offload staging layout exceeds 128 MiB; using bytes")
+        return
+    sizes = [
+        size
+        for size, count in sorted(counts.items())
+        for _ in range(count * pooled_experts)
+    ]
+    store._staging = Staging(sizes, store.read, store.to_mx)
 
 
 def apply_moe_expert_offload(

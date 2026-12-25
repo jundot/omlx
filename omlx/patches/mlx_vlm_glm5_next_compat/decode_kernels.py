@@ -2393,36 +2393,43 @@ _KDA_SOURCE = r"""
     gates[t][i] = gate_pre[t * QKV + h * DK + i];
   }
 #elif GATE5
-  // One token, 5-bit K = 128 rows: MLX's qmv (qmv_impl): lanes 0..15 load
+  // 5-bit K = 128 rows: MLX's one-row qmv (qmv_impl): lanes 0..15 load
   // 8 values each (load_vector_safe / qdot_safe with N = 8, i.e. load_vector
   // / qdot), lanes 16..31 add nothing, one simd_sum per row.
   {
-    static_assert(TOK == 1 && DK == 128, "5-bit gate rows: one token");
+    static_assert(DK == 128, "5-bit gate rows: DK == 128");
     constexpr int WBYTES = 128 * 5 / 8;           // 80 bytes per weight row
     constexpr int G = 128 / GS;                   // groups per row
     for (int q = int(sg); q < 2 * DK; q += NSG) {
       const int which = q / DK;
       const int i = q % DK;
       const int row = h * DK + i;
-      float result = 0;
+      const device uint8_t* wl = nullptr;
+      float s = 0.0f;
+      float b = 0.0f;
       if (lane < 16u) {
-        const device T* xin = proj + (which == 0 ? OFF_FA : OFF_GA) + int(lane) * 8;
-        float x_thread[8];
-        float sum = glm_load_vector<T, 8, 5>(xin, x_thread);
-        const device uint8_t* wl = (const device uint8_t*)(which == 0 ? fb_w : gb_w)
+        wl = (const device uint8_t*)(which == 0 ? fb_w : gb_w)
             + size_t(row) * WBYTES + int(lane) * 5;
         const device T* sl = (which == 0 ? fb_s : gb_s) + row * G + int(lane) / (GS / 8);
         const device T* bl = (which == 0 ? fb_b : gb_b) + row * G + int(lane) / (GS / 8);
-        const float s = sl[0];
-        const float b = bl[0];
-        result += glm_qdot<8, 5>(wl, x_thread, s, b, sum);
+        s = sl[0];
+        b = bl[0];
       }
-      result = simd_sum(result);
-      if (lane == 0) {
-        if (which == 0) {
-          as_[0][i] = static_cast<T>(result);
-        } else {
-          gates[0][i] = static_cast<T>(result);
+      for (int t = 0; t < TOK; t++) {
+        float result = 0;
+        if (lane < 16u) {
+          const device T* xin = proj + t * PROJ_W + (which == 0 ? OFF_FA : OFF_GA) + int(lane) * 8;
+          float x_thread[8];
+          float sum = glm_load_vector<T, 8, 5>(xin, x_thread);
+          result += glm_qdot<8, 5>(wl, x_thread, s, b, sum);
+        }
+        result = simd_sum(result);
+        if (lane == 0) {
+          if (which == 0) {
+            as_[t][i] = static_cast<T>(result);
+          } else {
+            gates[t][i] = static_cast<T>(result);
+          }
         }
       }
     }
@@ -2632,6 +2639,7 @@ def kda_decode_step(
     g_b=None,
     a_pre: Optional[mx.array] = None,
     gate_pre: Optional[mx.array] = None,
+    row_exact: bool = False,
 ):
     """Fused KDA layer body for B sequences of T <= 8 tokens each.
 
@@ -2684,8 +2692,8 @@ def kda_decode_step(
         if (fbits, fgs) != (gbits, ggs) or fgs not in (32, 64, 128):
             return None
         # 4/8 bits: MLX's qmv_quad (any token count). 5 bits: the one-row
-        # qmv (more rows take qmv_wide, which is not replayed).
-        if fbits not in (4, 8) and not (fbits == 5 and T == 1):
+        # qmv (T == 1 or row-exact verify; non-row-exact T > 1 uses qmv_wide).
+        if fbits not in (4, 8) and not (fbits == 5 and (T == 1 or row_exact)):
             return None
         if fw.shape != (qkv, 128 * fbits // 32) or gw.shape != fw.shape:
             return None
@@ -2986,6 +2994,12 @@ _HC_EXPAND1_SOURCE = r"""
   if (tile * 32 >= D) {
     return;
   }
+  const int tok = int(threadgroup_position_in_grid.y);
+  const device T* xt = x + size_t(tok) * D;
+  const device T* res = residual + size_t(tok) * HC * D;
+  const device float* post_t = post + size_t(tok) * HC;
+  const device float* comb_t = comb + size_t(tok) * HC * HC;
+  device T* out_t = out + size_t(tok) * HC * D;
   const short qid = lane >> 2;
   const short fm = ((qid & 4) | ((lane >> 1) & 3));
   const short fn = ((qid & 2) | (lane & 1)) * 4;
@@ -3002,9 +3016,9 @@ _HC_EXPAND1_SOURCE = r"""
     const short r = fm + (i >> 2) * 8;
     const short c = fn + (i & 3);
     // A = comb^T (rows: output stream, cols: source stream), zero padded.
-    ct_a[i] = (r < HC && c < HC) ? comb[c * HC + r] : 0.0f;
-    ct_b[i] = (r < HC) ? static_cast<float>(residual[r * D + tile * 32 + c]) : 0.0f;
-    ct_b[8 + i] = (r < HC) ? static_cast<float>(residual[r * D + tile * 32 + 16 + c]) : 0.0f;
+    ct_a[i] = (r < HC && c < HC) ? comb_t[c * HC + r] : 0.0f;
+    ct_b[i] = (r < HC) ? static_cast<float>(res[r * D + tile * 32 + c]) : 0.0f;
+    ct_b[8 + i] = (r < HC) ? static_cast<float>(res[r * D + tile * 32 + 16 + c]) : 0.0f;
     ct_c[i] = 0.0f;
     ct_c[8 + i] = 0.0f;
   }
@@ -3018,9 +3032,9 @@ _HC_EXPAND1_SOURCE = r"""
         const float mm = ct_c[hh * 8 + i];
         // Separate roundings, as in the compiled reference epilogue (the
         // MPP headers enable FP contraction for the whole kernel).
-        volatile float prod = post[r] * static_cast<float>(x[col]);
+        volatile float prod = post_t[r] * static_cast<float>(xt[col]);
         float sum = prod + mm;
-        out[r * D + col] = static_cast<T>(sum);
+        out_t[r * D + col] = static_cast<T>(sum);
       }
     }
   }
@@ -3071,17 +3085,23 @@ _HC_EXPAND1_SIMD_SOURCE = r"""
   if (tile * 32 >= D) {
     return;
   }
+  const int tok = int(threadgroup_position_in_grid.y);
+  const device T* xt = x + size_t(tok) * D;
+  const device T* res = residual + size_t(tok) * HC * D;
+  const device float* post_t = post + size_t(tok) * HC;
+  const device float* comb_t = comb + size_t(tok) * HC * HC;
+  device T* out_t = out + size_t(tok) * HC * D;
   short fm, fn;
   float mm[4][2];
-  glm_hc_comb_simd_mma<HC, D>(comb, residual, tile, lane, fm, fn, mm);
+  glm_hc_comb_simd_mma<HC, D>(comb_t, res, tile, lane, fm, fn, mm);
   if (fm < HC) {
     for (short t = 0; t < 4; t++) {
       for (short j = 0; j < 2; j++) {
         const int col = tile * 32 + t * 8 + fn + j;
         // Separate roundings, as in the compiled reference epilogue.
-        volatile float prod = post[fm] * static_cast<float>(x[col]);
+        volatile float prod = post_t[fm] * static_cast<float>(xt[col]);
         float sum = prod + mm[t][j];
-        out[fm * D + col] = static_cast<T>(sum);
+        out_t[fm * D + col] = static_cast<T>(sum);
       }
     }
   }
@@ -3160,21 +3180,24 @@ def _hc_expand1_kernel(product: str):
 def hc_expand_one(
     x: mx.array, residual: mx.array, post: mx.array, comb: mx.array
 ) -> Optional[mx.array]:
-    """``_hc_expand_op(x, residual, post, comb)`` for a single token.
+    """``_hc_expand_op(x, residual, post, comb)`` for decode/verify (1 <= B*L <= 8).
 
-    ``x`` [1, 1, D], ``residual`` [1, 1, HC, D] (bf16/fp16), ``post``
-    [1, 1, HC] and ``comb`` [1, 1, HC, HC] fp32. Returns [1, 1, HC, D] or
+    ``x`` [B, L, D], ``residual`` [B, L, HC, D] (bf16/fp16), ``post``
+    [B, L, HC] and ``comb`` [B, L, HC, HC] fp32. Returns [B, L, HC, D] or
     None when not covered.
     """
-    if x.ndim != 3 or x.shape[:2] != (1, 1) or residual.ndim != 4:
+    if x.ndim != 3 or residual.ndim != 4:
         return None
-    D = x.shape[2]
+    B, L, D = x.shape
+    tokens = B * L
+    if not 1 <= tokens <= 8:
+        return None
     hc = residual.shape[2]
-    if residual.shape != (1, 1, hc, D) or not 1 <= hc <= 16 or D % 32:
+    if residual.shape != (B, L, hc, D) or not 1 <= hc <= 16 or D % 32:
         return None
     if x.dtype not in (mx.bfloat16, mx.float16) or residual.dtype != x.dtype:
         return None
-    if post.shape != (1, 1, hc) or comb.shape != (1, 1, hc, hc):
+    if post.shape != (B, L, hc) or comb.shape != (B, L, hc, hc):
         return None
     if post.dtype != mx.float32 or comb.dtype != mx.float32:
         return None
@@ -3187,7 +3210,7 @@ def hc_expand_one(
     return _hc_expand1_kernel(product)(
         inputs=[x, residual, post, comb],
         template=[("T", x.dtype), ("HC", hc), ("D", D), ("SIMDS", simds)],
-        grid=(32 * simds * ((tiles + simds - 1) // simds), 1, 1),
+        grid=(32 * simds * ((tiles + simds - 1) // simds), tokens, 1),
         threadgroup=(32 * simds, 1, 1),
         output_shapes=[residual.shape],
         output_dtypes=[x.dtype],
@@ -3852,14 +3875,16 @@ def hc_post_mm(connection, mixes: mx.array, residual: mx.array):
 _MH_QMV_SOURCE = r"""
   const uint lane = thread_index_in_simdgroup;
   const int sg = int(simdgroup_index_in_threadgroup);
-  const int h = int(threadgroup_position_in_grid.z);
+  const int ht = int(threadgroup_position_in_grid.z);
+  const int h = ht / TOK;
+  const int tok = ht - h * TOK;
   const int r0 = (int(threadgroup_position_in_grid.y) * NSG + sg) * 4;
   constexpr int WB = K * glm_bytes_per_pack<BITS>() / glm_pack_factor<BITS>();
   constexpr int G = K / GS;
   const device uint8_t* wh = (const device uint8_t*)w + (size_t(h) * N + r0) * WB;
   const device T* sh = scales + (size_t(h) * N + r0) * G;
   const device T* bh = biases + (size_t(h) * N + r0) * G;
-  const device T* xh = x + size_t(h) * K;
+  const device T* xh = x + (size_t(h) * TOK + tok) * K;
   float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #if FAST
   glm_qmv_rows<T, K, GS, BITS, 4>(wh, sh, bh, xh, lane, result);
@@ -3882,7 +3907,7 @@ _MH_QMV_SOURCE = r"""
   for (int r = 0; r < 4; r++) {
     float v = simd_sum(result[r]);
     if (lane == 0) {
-      y[size_t(h) * N + r0 + r] = static_cast<T>(v);
+      y[(size_t(h) * TOK + tok) * N + r0 + r] = static_cast<T>(v);
     }
   }
 """
@@ -3899,16 +3924,21 @@ def _mh_qmv_kernel(fast: bool):
     )
 
 
-def mla_head_qmv(x: mx.array, layer, nsg: int = 8) -> Optional[mx.array]:
-    """``layer(x)`` (a ``QuantizedMultiLinear``, transpose=True) for one token:
-    ``x`` [1, H, 1, K] -> [1, H, 1, N], or None when not covered."""
+def mla_head_qmv(
+    x: mx.array, layer, nsg: int = 8, *, row_exact: bool = False
+) -> Optional[mx.array]:
+    """``layer(x)`` (a ``QuantizedMultiLinear``, transpose=True) for one token
+    or a row-exact verify block (``row_exact=True``, 1 <= T <= 8):
+    ``x`` [1, H, T, K] -> [1, H, T, N], or None when not covered."""
     if getattr(layer, "mode", "affine") != "affine" or layer.get("biases") is None:
         return None
     w, s, b = layer["weight"], layer["scales"], layer["biases"]
     bits, gs = layer.bits, layer.group_size
-    if x.ndim != 4 or x.shape[0] != 1 or x.shape[2] != 1 or w.ndim != 3:
+    if x.ndim != 4 or x.shape[0] != 1 or w.ndim != 3:
         return None
-    H, K = x.shape[1], x.shape[3]
+    H, T, K = x.shape[1], x.shape[2], x.shape[3]
+    if T != 1 and not (row_exact and 1 <= T <= 8):
+        return None
     N = w.shape[1]
     if w.shape[0] != H or s.shape != (H, N, K // gs) or b.shape != s.shape:
         return None
@@ -3928,11 +3958,19 @@ def mla_head_qmv(x: mx.array, layer, nsg: int = 8) -> Optional[mx.array]:
             return None
     STATS["mla_head_qmv"] += 1
     return _mh_qmv_kernel(fast)(
-        inputs=[x.reshape(H, K), w, s, b],
-        template=[("T", x.dtype), ("K", K), ("N", N), ("BITS", bits), ("GS", gs), ("NSG", nsg)],
-        grid=(32, (N // (4 * nsg)) * nsg, H),
+        inputs=[x.reshape(H * T, K), w, s, b],
+        template=[
+            ("T", x.dtype),
+            ("TOK", T),
+            ("K", K),
+            ("N", N),
+            ("BITS", bits),
+            ("GS", gs),
+            ("NSG", nsg),
+        ],
+        grid=(32, (N // (4 * nsg)) * nsg, H * T),
         threadgroup=(32, nsg, 1),
-        output_shapes=[(1, H, 1, N)],
+        output_shapes=[(1, H, T, N)],
         output_dtypes=[x.dtype],
     )[0]
 

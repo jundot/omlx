@@ -8311,3 +8311,78 @@ def test_min_p_draft_reports_the_cut_distribution_it_drew_from():
     want = want - mx.logsumexp(want, axis=-1, keepdims=True)
     assert mx.allclose(mx.exp(logq), mx.exp(want[:, ids]), atol=1e-6).item()
     assert mx.isfinite(want[0, token]).all().item()
+
+
+def test_context_copy_sam_and_8gram_recover_buried_match():
+    """8-gram index recovers a match buried behind >32 identical 3-grams, and
+    SuffixAutomaton tracks exact longest repeated suffixes in O(1)."""
+    from omlx.patches.mlx_lm_mtp.context_copy import ContextCopy, SuffixAutomaton
+
+    # 1. Buried 16-token match ending in a 3-gram repeated 60 times later.
+    prompt = list(range(2000, 2500))
+    target_suffix = list(range(3000, 3013)) + [10, 20, 30]
+    continuation = list(range(4000, 4010))
+    prompt[50:66] = target_suffix
+    prompt[66:76] = continuation
+    for i in range(60):
+        pos = 100 + i * 5
+        prompt[pos : pos + 3] = [10, 20, 30]
+    history = prompt + target_suffix
+    copier = ContextCopy()
+    copier.extend(history, [])
+    assert copier.propose(7) == continuation[:7]
+
+    # 2. Online SuffixAutomaton tracks exact longest repeated suffix.
+    sam = SuffixAutomaton()
+    stream = [1, 2, 3, 4, 5, 6, 7, 99, 2, 3, 4, 5, 6]
+    for pos, tok in enumerate(stream):
+        sam.append(tok, pos)
+    end, length = sam.longest_match()
+    assert length == 5 and end == 5
+    assert stream[end - length + 1 : end + 1] == stream[-length:]
+
+
+def test_context_copy_hybrid_extension_and_cooldown():
+    """Hybrid suffix extension activates on 6..11-token matches without changing
+    full-copy thresholds, and cools down after repeated zero-extension misses."""
+    from omlx.patches.mlx_lm_mtp.context_copy import ContextCopy
+
+    base = list(range(100, 140))
+    # 8-token match (below 12-token full replacement, above 6-token hybrid).
+    history = base + base[10:18]
+    copier = ContextCopy(wide_window=False)
+    copier.extend(history, [])
+    assert copier.propose(7) == []
+    # Match len 8 -> target width 5; keeping mtp_depth=2 returns 3 extension tokens.
+    assert copier.propose_extension(mtp_depth=2, limit=7) == base[20:23]
+
+    # Wide window on 10-token match extends up to 11 total drafts.
+    history_wide = base + base[10:20]
+    wide_copier = ContextCopy(wide_window=True)
+    wide_copier.extend(history_wide, [])
+    assert wide_copier.propose(15) == []
+    assert wide_copier.propose_extension(mtp_depth=3, limit=15) == base[23:31]
+
+    # Two consecutive zero-extension rounds trigger cooldown.
+    copier.observe_extension(accepted=2, mtp_depth=2)
+    assert copier.propose_extension(mtp_depth=2, limit=7) == base[20:23]
+    copier.observe_extension(accepted=1, mtp_depth=2)
+    assert copier.propose_extension(mtp_depth=2, limit=7) == []
+
+
+def test_hybrid_suffix_extension_preserves_greedy_output():
+    """Hybrid MTP + suffix burst extends greedy verify windows up to declared cap
+    while keeping greedy output token-for-token identical to standard decoding."""
+    prompts, limits = [[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]], [48]
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, prompts, limits)
+
+    model = CapturingCountingModel()
+    model._omlx_mtp_decode_enabled = True
+    model._omlx_mtp_chain = True
+    model._omlx_mtp_depth = 2
+    model._omlx_mtp_depth_fixed = True
+    model._omlx_mtp_max_verify_rows = 8
+    actual, _ = generate(model, prompts, limits)
+    assert actual == expected

@@ -1830,3 +1830,49 @@ def test_hot_manifest_two_phase_warm_init_slot_cache(tmp_path):
     assert cache.misses == 0
     assert cache.hits == 6
     assert set(cache.slot_of.keys()) == {1, 3, 5, 7, 9, 11}
+
+
+def test_configure_staging_scales_pooled_experts_for_large_slabs(monkeypatch):
+    """Flash-422B 11.2 MiB experts scale down to fit MAX_BYTES instead of disabling staging."""
+    from collections import Counter
+
+    from omlx.custom_kernels.moe_staging import EXPERTS, MAX_BYTES
+
+    captured = []
+
+    class _FakeStaging:
+        def __init__(self, sizes, read, to_mx):
+            captured.append(sizes)
+
+    monkeypatch.setattr(offload_module, "Staging", _FakeStaging)
+
+    # Nano-95B slab sizes: 2 x 1.5 MiB + 2 x 96 KiB -> fits full 40 experts.
+    nano_store = SimpleNamespace(_staging=None, read=None, to_mx=None)
+    nano_counts = Counter({1_572_864: 2, 98_304: 2})
+    offload_module._configure_staging(nano_store, nano_counts)
+    assert nano_store._staging is not None
+    assert len(captured[-1]) == 4 * EXPERTS
+
+    # Flash-422B slab sizes: 2 x 5.25 MiB + 2 x 336 KiB (~11.19 MiB page-aligned).
+    # 40 experts would exceed 128 MiB, so staging scales to 11 experts (<= 128 MiB).
+    flash_store = SimpleNamespace(_staging=None, read=None, to_mx=None)
+    flash_counts = Counter({5_505_024: 2, 344_064: 2})
+    offload_module._configure_staging(flash_store, flash_counts)
+    assert flash_store._staging is not None
+    flash_sizes = captured[-1]
+    assert len(flash_sizes) == 4 * 11
+    assert sum(((s + 16383) // 16384) * 16384 for s in flash_sizes) <= MAX_BYTES
+
+
+def test_offload_switch_relu2_can_overlap_up_to_16_tokens(monkeypatch):
+    """OffloadSwitchReLU2 enables hit/miss overlap up to 160 routes (T=1..16, top_k=10)."""
+    monkeypatch.setattr(offload_module, "_io_pool", lambda: object())
+    dummy = SimpleNamespace(
+        _overlap=True,
+        cache=SimpleNamespace(warm=False, n_experts=512),
+    )
+    can = offload_module.OffloadSwitchReLU2._can_overlap
+    assert can(dummy, SimpleNamespace(size=10))
+    assert can(dummy, SimpleNamespace(size=80))
+    assert can(dummy, SimpleNamespace(size=160))
+    assert not can(dummy, SimpleNamespace(size=170))

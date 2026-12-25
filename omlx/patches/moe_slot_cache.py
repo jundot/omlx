@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import deque
 from concurrent.futures import wait
 
@@ -163,6 +164,33 @@ class SlotCache:
 
     def ensure_ids(self, ids) -> None:
         """Load missing experts through the shared reader and protect current hits."""
+        self._ensure_ids_impl(ids)
+
+    def ensure_ids_overlap(
+        self,
+        ids,
+        on_slow_read,
+        *,
+        grace_s: float = 0.5e-3,
+        keepalive_fn=None,
+    ) -> bool:
+        """Load missing experts while optionally overlapping slow reads with GPU work."""
+        return self._ensure_ids_impl(
+            ids,
+            on_slow_read=on_slow_read,
+            grace_s=grace_s,
+            keepalive_fn=keepalive_fn,
+        )
+
+    def _ensure_ids_impl(
+        self,
+        ids,
+        *,
+        on_slow_read=None,
+        grace_s: float = 0.5e-3,
+        keepalive_fn=None,
+    ) -> bool:
+        """Load missing experts through the shared reader and protect current hits."""
         needed = list(dict.fromkeys(int(e) for e in ids))
         if self._hot_staged:
             self._drain_hot_staged(needed)
@@ -174,7 +202,7 @@ class SlotCache:
             else:
                 misses.append(e)
         if not misses:
-            return
+            return False
         protected = set(needed)
         pending: dict[int, list] = {}
         store, pool, batch = self.view.reader()
@@ -182,6 +210,8 @@ class SlotCache:
         if pool is not None:
             window = max(1, min(batch, INFLIGHT_BYTES // max(1, self.expert_bytes)))
         submitted = 0
+        keepalive = barrier = None
+        slow = False
 
         def submit(limit):
             nonlocal submitted
@@ -197,11 +227,29 @@ class SlotCache:
 
         try:
             submit(window)
+            deadline = time.perf_counter() + grace_s
             for done, e in enumerate(misses):
                 submit(done + window)
-                if e in pending:
-                    raws = [(write, plan, f.result()) for write, plan, f in pending[e]]
+                group = pending.get(e)
+                if on_slow_read is not None:
+                    futures = [f for _, _, f in group or ()]
+                    timeout = max(0.0, deadline - time.perf_counter())
+                    if futures and wait(futures, timeout=timeout).not_done:
+                        slow = True
+                        barrier = on_slow_read()
+                        keepalive = keepalive_fn() if keepalive_fn is not None else None
+                    on_slow_read = None
+                if group is not None:
+                    if keepalive is not None:
+                        keepalive.wait([f for _, _, f in group])
+                    if barrier is not None:
+                        mx.eval(barrier)
+                        barrier = None
+                    raws = [(write, plan, f.result()) for write, plan, f in group]
                 else:
+                    if barrier is not None:
+                        mx.eval(barrier)
+                        barrier = None
                     raws = [
                         (write, plan, store.read(plan))
                         for write, plan in self._plans(e)
@@ -233,3 +281,4 @@ class SlotCache:
             if futures:
                 wait(futures)
         self.warm = len(self.slot_of) == self.n_experts
+        return slow

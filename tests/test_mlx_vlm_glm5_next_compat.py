@@ -6138,3 +6138,149 @@ def test_glm5_next_row_exact_verify_fuses_shared_moe_mlp_and_multi_qmv(
             assert _mismatches(f_i.reshape(tokens, -1), r_i) == 0
     finally:
         qwen35_verify_qmm.set_verify_qmm_armed(False)
+
+
+@pytest.mark.parametrize("batch,tokens", [(1, 1), (1, 2), (1, 4), (1, 8), (2, 4)])
+def test_multi_token_hc_expand_bit_exact(batch, tokens):
+    """hc_expand_one handles 1 <= B*L <= 8 at 0.0 ULP against stock _hc_expand."""
+    if not dk.fused_decode_supported():
+        pytest.skip("requires Apple Gen-14+ Metal GPU")
+    from omlx.patches.deepseek_v4.hyper_connection import hc_expand as ref_hc_expand
+
+    mx.random.seed(410 + batch * 10 + tokens)
+    hc, d = 4, 512
+    x = (mx.random.normal((batch, tokens, d)) * 0.5).astype(mx.bfloat16)
+    res = (mx.random.normal((batch, tokens, hc, d)) * 0.5).astype(mx.bfloat16)
+    post = mx.random.uniform(0.1, 2.0, (batch, tokens, hc))
+    comb = mx.softmax(mx.random.normal((batch, tokens, hc, hc)), axis=-1)
+    mx.eval(x, res, post, comb)
+
+    ref = ref_hc_expand(x, res, post, comb)
+    before = _stats()["hc_expand"]
+    got = dk.hc_expand_one(x, res, post, comb)
+    assert got is not None and _stats()["hc_expand"] == before + 1
+    mx.eval(ref, got)
+    assert mx.array_equal(got, ref).item()
+
+
+@pytest.mark.parametrize("tokens", [2, 4, 8])
+@pytest.mark.parametrize("bits", [4, 5, 8])
+def test_multi_row_mla_head_qmv_row_exact_bit_exact(tokens, bits):
+    """mla_head_qmv(..., row_exact=True) matches per-row T=1 projections at 0.0 ULP."""
+    if not dk.fused_decode_supported():
+        pytest.skip("requires Apple Gen-14+ Metal GPU")
+    from mlx_lm.models.mla import MultiLinear
+
+    mx.random.seed(520 + tokens * 10 + bits)
+    heads, k_dim, n_dim = 8, 512, 128
+    layer = MultiLinear(k_dim, n_dim, heads)
+    layer.weight = (mx.random.normal(layer.weight.shape) * 0.1).astype(mx.bfloat16)
+    nn.quantize(layer, group_size=64, bits=bits)
+    x = (mx.random.normal((1, heads, tokens, k_dim)) * 0.5).astype(mx.bfloat16)
+    mx.eval(layer.parameters(), x)
+
+    assert dk.mla_head_qmv(x, layer) is None
+    ref = mx.concatenate(
+        [dk.mla_head_qmv(x[:, :, r : r + 1], layer) for r in range(tokens)], axis=2
+    )
+    got = dk.mla_head_qmv(x, layer, row_exact=True)
+    assert got is not None
+    mx.eval(ref, got)
+    assert mx.array_equal(got, ref).item()
+
+
+@pytest.mark.parametrize("tokens", [2, 4, 8])
+def test_kda_decode_step_5bit_row_exact_verify_bit_exact(tokens):
+    """5-bit KDA gate projections stay fused in kda_decode_step under row_exact=True."""
+    if not dk.fused_decode_supported():
+        pytest.skip("requires Apple Gen-14+ Metal GPU")
+
+    config, attn = _kda_attention(num_heads=4, hidden=256, seed=71 + tokens, bits=5)
+    mx.random.seed(610 + tokens)
+    x = (mx.random.normal((1, tokens, config.hidden_size)) * 0.4).astype(mx.bfloat16)
+    conv0 = (mx.random.normal((1, 3, attn.conv_dim)) * 0.3).astype(mx.bfloat16)
+    state0 = mx.random.normal((1, attn.num_heads, attn.head_dim, attn.head_dim)) * 0.05
+    proj, split_pts = attn._fused_in_proj(x, split=False)
+    mx.eval(proj, conv0, state0)
+    _, _, v_end, fa_end, ga_end = split_pts
+    fg = attn.forget_gate
+
+    # Reference: sequential T=1 fused kda_decode_step calls.
+    c_cur, s_cur = conv0, state0
+    ref_ys = []
+    for t in range(tokens):
+        yt, c_cur, s_cur = dk.kda_decode_step(
+            proj[:, t : t + 1],
+            c_cur,
+            attn.conv1d.weight,
+            fg.A_log,
+            fg.dt_bias,
+            s_cur,
+            attn.o_norm.weight,
+            heads=attn.num_heads,
+            head_dim=attn.head_dim,
+            off_fa=v_end,
+            off_ga=fa_end,
+            off_b=ga_end,
+            q_scale=attn.head_dim**-0.5,
+            l2_eps=1e-6,
+            norm_eps=attn.o_norm.eps,
+            lower_bound=fg.safe_gate_lower_bound,
+            f_b=fg.f_b_proj,
+            g_b=attn.g_b_proj,
+        )
+        ref_ys.append(yt)
+    ref_y = mx.concatenate(ref_ys, axis=1)
+
+    assert (
+        dk.kda_decode_step(
+            proj,
+            conv0,
+            attn.conv1d.weight,
+            fg.A_log,
+            fg.dt_bias,
+            state0,
+            attn.o_norm.weight,
+            heads=attn.num_heads,
+            head_dim=attn.head_dim,
+            off_fa=v_end,
+            off_ga=fa_end,
+            off_b=ga_end,
+            q_scale=attn.head_dim**-0.5,
+            l2_eps=1e-6,
+            norm_eps=attn.o_norm.eps,
+            lower_bound=fg.safe_gate_lower_bound,
+            f_b=fg.f_b_proj,
+            g_b=attn.g_b_proj,
+            row_exact=False,
+        )
+        is None
+    )
+
+    before_g5 = _stats()["kda_gate5"]
+    got_y, got_c, got_s = dk.kda_decode_step(
+        proj,
+        conv0,
+        attn.conv1d.weight,
+        fg.A_log,
+        fg.dt_bias,
+        state0,
+        attn.o_norm.weight,
+        heads=attn.num_heads,
+        head_dim=attn.head_dim,
+        off_fa=v_end,
+        off_ga=fa_end,
+        off_b=ga_end,
+        q_scale=attn.head_dim**-0.5,
+        l2_eps=1e-6,
+        norm_eps=attn.o_norm.eps,
+        lower_bound=fg.safe_gate_lower_bound,
+        f_b=fg.f_b_proj,
+        g_b=attn.g_b_proj,
+        row_exact=True,
+    )
+    assert _stats()["kda_gate5"] == before_g5 + 1
+    mx.eval(ref_y, c_cur, s_cur, got_y, got_c, got_s)
+    assert mx.array_equal(got_y, ref_y).item()
+    assert mx.array_equal(got_c, c_cur).item()
+    assert mx.array_equal(got_s, s_cur).item()

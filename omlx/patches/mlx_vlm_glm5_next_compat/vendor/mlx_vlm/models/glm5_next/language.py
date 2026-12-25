@@ -205,11 +205,11 @@ def _multi_linear(x, layers):
 
 
 def _decode_hc_expand(x: mx.array, residual: mx.array, post, comb) -> mx.array:
-    """``hc_expand`` with the one-token case in a single exact dispatch."""
+    """``hc_expand`` with decode/verify (1 <= B*L <= 8) in one exact dispatch."""
     if (
         _DECODE_FUSION
         and x.ndim == 3
-        and x.shape[:2] == (1, 1)
+        and 1 <= x.shape[0] * x.shape[1] <= _DECODE_BLOCK
     ):
         out = _decode_kernels.hc_expand_one(x, residual, post, comb)
         if out is not None:
@@ -272,13 +272,20 @@ def _decode_hc_pre_deferred(connection, norm, x):
     return xn, h, post, comb, mm
 
 
-def _mla_head_proj(layer, x: mx.array) -> mx.array:
+def _mla_head_proj(layer, x: mx.array, *, row_exact: bool = False) -> mx.array:
     """``layer(x)`` for the MLA per-head projections (embed_q, unembed_out);
-    one token through ``decode_kernels.mla_head_qmv`` (same values)."""
-    if _DECODE_FUSION and x.ndim == 4 and x.shape[2] == 1:
-        out = _decode_kernels.mla_head_qmv(x, layer)
+    one token or row-exact verify through ``decode_kernels.mla_head_qmv``."""
+    if _DECODE_FUSION and x.ndim == 4 and (
+        x.shape[2] == 1 or (row_exact and 1 <= x.shape[2] <= _DECODE_BLOCK)
+    ):
+        out = _decode_kernels.mla_head_qmv(x, layer, row_exact=row_exact)
         if out is not None:
             return out
+    if row_exact and x.ndim == 4 and x.shape[2] > 1:
+        return mx.concatenate(
+            [_mla_head_proj(layer, x[:, :, r : r + 1]) for r in range(x.shape[2])],
+            axis=2,
+        )
     return layer(x)
 
 
@@ -375,15 +382,18 @@ class KdaStepCapture:
     the block held after row ``n``.
     """
 
-    __slots__ = ("layer", "proj", "conv_state", "state", "a_pre", "gate_pre")
+    __slots__ = ("layer", "proj", "conv_state", "state", "a_pre", "gate_pre", "row_exact")
 
-    def __init__(self, layer, proj, conv_state, state, a_pre=None, gate_pre=None):
+    def __init__(
+        self, layer, proj, conv_state, state, a_pre=None, gate_pre=None, row_exact=False
+    ):
         self.layer = layer
         self.proj = proj
         self.conv_state = conv_state
         self.state = state
         self.a_pre = a_pre
         self.gate_pre = gate_pre
+        self.row_exact = bool(row_exact)
 
     @property
     def width(self) -> int:
@@ -401,6 +411,7 @@ class KdaStepCapture:
         result = self.layer._kda_kernel_step(
             rows(self.proj), self.conv_state, self.state,
             rows(self.a_pre), rows(self.gate_pre),
+            row_exact=self.row_exact,
         )
         if result is None:
             raise RuntimeError("fused KDA kernel declined a captured verify block")
@@ -703,28 +714,38 @@ class Glm5NextLinearAttention(nn.Module):
             if proj is None:
                 return None
         _, _, v_end, fa_end, ga_end = self._split_pts
+        row_exact = S > 1 and _row_exact_armed()
         a_pre = gate_pre = None
         f_b, g_b = fg.f_b_proj, self.g_b_proj
         bits = {getattr(m, "bits", None) for m in (f_b, g_b)}
         # The kernel replays the gate projections for 4/8-bit rows (qmv_quad)
-        # and, for one token, 5-bit rows (qmv); otherwise they run here.
-        in_kernel = {4, 8} | ({5} if S == 1 else set())
+        # and, for one token or row-exact verify, 5-bit rows (qmv); otherwise
+        # they run here.
+        in_kernel = {4, 8} | ({5} if (S == 1 or row_exact) else set())
         if not (isinstance(f_b, nn.QuantizedLinear) and bits <= in_kernel and len(bits) == 1):
             a_pre = linear_forward(f_b, proj[..., v_end:fa_end])
             gate_pre = linear_forward(g_b, proj[..., fa_end:ga_end])
         conv_in, state_in = cache[0], cache[1]
-        result = self._kda_kernel_step(proj, conv_in, state_in, a_pre, gate_pre)
+        result = self._kda_kernel_step(
+            proj, conv_in, state_in, a_pre, gate_pre, row_exact=row_exact
+        )
         if result is None:
             return None
         y, conv_state, state = result
         if capture is not None:
-            capture.append(KdaStepCapture(self, proj, conv_in, state_in, a_pre, gate_pre))
+            capture.append(
+                KdaStepCapture(
+                    self, proj, conv_in, state_in, a_pre, gate_pre, row_exact=row_exact
+                )
+            )
         cache[0] = conv_state
         cache[1] = state
         cache.advance(S)
         return linear_forward(self.o_proj, y)
 
-    def _kda_kernel_step(self, proj, conv_state, state, a_pre, gate_pre):
+    def _kda_kernel_step(
+        self, proj, conv_state, state, a_pre, gate_pre, *, row_exact: bool = False
+    ):
         """``decode_kernels.kda_decode_step`` for this layer: (y, conv, state)."""
         fg = self.forget_gate
         _, _, v_end, fa_end, ga_end = self._split_pts
@@ -749,6 +770,7 @@ class Glm5NextLinearAttention(nn.Module):
             g_b=self.g_b_proj,
             a_pre=a_pre,
             gate_pre=gate_pre,
+            row_exact=row_exact,
         )
 
     def __call__(
@@ -2032,6 +2054,7 @@ class Glm5NextSparseAttention(nn.Module):
         )
         if fused is not None:
             return fused
+        q_lat = _mla_head_proj(self.embed_q, q, row_exact=True)
         rows = []
         for r in range(L):
             kv_len = Kv - L + r + 1
@@ -2068,12 +2091,14 @@ class Glm5NextSparseAttention(nn.Module):
                         sel_mask = sel_mask & keep[:, :, None, :]
                     gathered = kv, sel_mask
                 kv, attn_mask = gathered
-            q_r = _mla_head_proj(self.embed_q, q[:, :, r : r + 1])
+            q_r = q_lat[:, :, r : r + 1]
             out = scaled_dot_product_attention(
                 q_r, kv, kv, cache=cache, scale=self.scale, mask=attn_mask
             )
-            rows.append(_mla_head_proj(self.unembed_out, out))
-        output = mx.concatenate(rows, axis=2)
+            rows.append(out)
+        output = _mla_head_proj(
+            self.unembed_out, mx.concatenate(rows, axis=2), row_exact=True
+        )
         return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
     def _selected_rows_attention(self, q, kv_latent, topk_indices, mask, after, plain):
@@ -2109,9 +2134,7 @@ class Glm5NextSparseAttention(nn.Module):
                 mx.maximum(idx, 0), mx.array(lens, dtype=mx.int32)[:, None] - 1
             )
             valid = (idx >= 0) & mx.take_along_axis(keys, clamped, axis=-1)
-        q_lat = mx.concatenate(
-            [_mla_head_proj(self.embed_q, q[:, :, r : r + 1]) for r in range(L)], axis=2
-        )
+        q_lat = _mla_head_proj(self.embed_q, q, row_exact=True)
         out = _decode_kernels.dsa_attention_rows(
             q_lat[0].transpose(1, 0, 2),
             kv_latent[0, 0],
@@ -2122,10 +2145,9 @@ class Glm5NextSparseAttention(nn.Module):
         )
         if out is None:
             return None
-        rows = [
-            _mla_head_proj(self.unembed_out, out[r][None, :, None, :]) for r in range(L)
-        ]
-        output = mx.concatenate(rows, axis=2)
+        output = _mla_head_proj(
+            self.unembed_out, out.transpose(1, 0, 2)[None], row_exact=True
+        )
         return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
     def _gathered_attention(self, q, kv_latent, topk_indices):

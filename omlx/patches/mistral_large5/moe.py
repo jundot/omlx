@@ -22,6 +22,7 @@ from .kernels import (
     mxfp4_w2_weighted_sum,
     wide_read_rms_norm,
     wide_write,
+    wide_write_add,
 )
 
 
@@ -81,17 +82,38 @@ class ClampedReLU2FeedForward(nn.Module):
 
 
 def _can_fuse_relu2(x, indices, weight, scales, qparams):
+    if x.dtype != mx.bfloat16 or qparams != (32, 4, "mxfp4"):
+        return False
+    if weight.dtype != mx.uint32 or scales.dtype != mx.uint8:
+        return False
+    if x.ndim == 5:
+        if not (
+            1 <= x.shape[0] * x.shape[1] <= 16
+            and x.shape[2:4] == (1, 1)
+            and indices.ndim == 3
+            and indices.shape[:2] == x.shape[:2]
+            and indices.shape[2] == 10
+        ):
+            return False
+    elif x.ndim == 4:
+        if not (
+            1 <= x.shape[0] <= 160
+            and x.shape[1:3] == (1, 1)
+            and indices.ndim == 2
+            and indices.shape == (x.shape[0], 1)
+        ):
+            return False
+    else:
+        return False
+    k = x.shape[-1]
+    n = weight.shape[1]
     return (
-        x.ndim == 5
-        and 1 <= x.shape[0] * x.shape[1] <= 16
-        and x.shape[2:] == (1, 1, 768)
-        and x.dtype == mx.bfloat16
-        and indices.shape == (*x.shape[:2], 10)
-        and qparams == (32, 4, "mxfp4")
-        and weight.shape[1:] == (4096, 96)
-        and scales.shape == (weight.shape[0], 4096, 24)
-        and scales.dtype == mx.uint8
-        and weight.dtype == mx.uint32
+        256 <= k <= 1536
+        and k % 256 == 0
+        and n > 0
+        and n % 32 == 0
+        and weight.shape[1:] == (n, k // 8)
+        and scales.shape == (weight.shape[0], n, k // 32)
         and mx.default_device() == mx.gpu
     )
 
@@ -152,13 +174,19 @@ class SwitchClampedReLU2MLP(nn.Module):
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
             w2 = self.w2
+            k_latent = x.shape[-1]
+            n_inter = w.weight.shape[1]
             if (
                 weighted_sum
+                and indices.ndim == 3
+                and indices.shape[-1] == 10
+                and n_inter % 1024 == 0
+                and k_latent % 2 == 0
                 and type(w2) is QuantizedSwitchLinear
                 and w2.mode == "mxfp4"
                 and w2.bits == 4
                 and w2.group_size == 32
-                and w2.weight.shape[1:] == (768, 512)
+                and w2.weight.shape[1:] == (k_latent, n_inter // 8)
                 and "bias" not in w2
             ):
                 return mxfp4_w2_weighted_sum(h, w2.weight, w2.scales, indices, scores)
@@ -201,6 +229,18 @@ class WideResidualConnection(WideResidualReadout):
     def write(self, streams: mx.array, update: mx.array) -> mx.array:
         return wide_write(
             streams, update, self.write_logit, self.retention_logit, self.max_forget
+        )
+
+    def write_add(
+        self, streams: mx.array, update1: mx.array, update2: mx.array
+    ) -> mx.array:
+        return wide_write_add(
+            streams,
+            update1,
+            update2,
+            self.write_logit,
+            self.retention_logit,
+            self.max_forget,
         )
 
 
@@ -299,7 +339,9 @@ class MistralLatentMoE(nn.Module):
         )
         return inds, weights
 
-    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
+    def forward_parts(
+        self, ffn_input: mx.array, shortcut_input: mx.array
+    ) -> tuple[mx.array, mx.array]:
         inds, weights = self._route(shortcut_input)
         routed_in = self.routed_expert_down_proj(shortcut_input)
         routed_out = self.switch_mlp(
@@ -307,4 +349,8 @@ class MistralLatentMoE(nn.Module):
         )
         routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
         shared_out = self.shared_experts(ffn_input)
+        return routed_out, shared_out
+
+    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
+        routed_out, shared_out = self.forward_parts(ffn_input, shortcut_input)
         return routed_out + shared_out

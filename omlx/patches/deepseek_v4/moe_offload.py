@@ -40,6 +40,7 @@ import numpy as np
 
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from ...scheduler import _sync_and_clear_cache
+from .. import moe_expert_offload as _meo
 from ..moe_expert_offload import (
     _DTYPES,
     CheckpointExpertStore,
@@ -48,7 +49,7 @@ from ..moe_expert_offload import (
     _minimum_experts,
     _resolve_model_dir,
 )
-from ..moe_slot_cache import SlotCache, _fields
+from ..moe_slot_cache import SlotCache, _fields, expert_groups
 from .switch_layers import _sort_threshold
 
 logger = logging.getLogger(__name__)
@@ -109,33 +110,82 @@ class OffloadedSwitchGLU(nn.Module):
         # A plain attribute, like the other adapters: the module with the slot
         # tensors stays out of the tree so parameter walks see the wrapper.
         self.cache = SlotCache(glu, capacity, view, projs=_PROJS)
+        self._overlap = True
 
     def projections(self):
         return self.cache.glu.projections()
 
+    def _glu_routes(self, flat_x: mx.array, flat: list[int], pos: list[int], k: int) -> mx.array:
+        rows = mx.take(flat_x, mx.array([p // k for p in pos], dtype=mx.int32), axis=0)
+        slots = mx.array([self.cache.slot_of[flat[p]] for p in pos], dtype=mx.int32)
+        return self.cache.glu(rows, slots.reshape(-1, 1))[:, 0, :]
+
+    def _forward_overlap(
+        self, x: mx.array, indices: mx.array, scores=None, weighted_sum=False, flat=None
+    ):
+        c = self.cache
+        flat = indices.reshape(-1).tolist() if flat is None else flat
+        hit = [e in c.slot_of for e in flat]
+        hit_pos = [p for p, h in enumerate(hit) if h]
+        flat_x = x.reshape(-1, x.shape[-1])
+        k = indices.shape[-1]
+        y_hit = None
+
+        def on_slow_read():
+            nonlocal y_hit
+            if hit_pos:
+                y_hit = self._glu_routes(flat_x, flat, hit_pos, k)
+                mx.async_eval(y_hit)
+            return y_hit
+
+        slow = c.ensure_ids_overlap(
+            flat,
+            on_slow_read,
+            grace_s=_meo._OVERLAP_GRACE_S,
+            keepalive_fn=_meo._gpu_keepalive,
+        )
+        if y_hit is None:
+            slots = mx.take(c.map, indices)
+            out = c.glu(x, slots, scores=scores, weighted_sum=weighted_sum)
+        else:
+            miss_pos = [p for p, h in enumerate(hit) if not h]
+            y = mx.concatenate([y_hit, self._glu_routes(flat_x, flat, miss_pos, k)], axis=0)
+            back = [0] * len(flat)
+            for row, p in enumerate(hit_pos + miss_pos):
+                back[p] = row
+            out = mx.take(y, mx.array(back, dtype=mx.int32), axis=0)
+            out = out.reshape(indices.shape + (y.shape[-1],))
+        if slow:
+            mx.async_eval(out)
+        return out
+
     def _forward_expert_major(self, flat_x: mx.array, ids: list[int], k: int):
-        """Routes sorted by expert, cut into chunks of ``capacity`` experts."""
+        """Routes sorted resident-first by expert, cut into chunks of ``capacity`` experts."""
         c = self.cache
         d_model = flat_x.shape[-1]
         ids_np = np.asarray(ids, dtype=np.int64)
-        order = np.argsort(ids_np, kind="stable")
-        sorted_ids = ids_np[order]
-        run_starts = np.flatnonzero(np.diff(sorted_ids)) + 1
-        run_starts = np.concatenate(([0], run_starts))
-        cuts = run_starts[:: c.capacity].tolist() + [len(ids)]
+        order, sorted_ids, cuts = expert_groups(c, ids_np)
+        chunks = list(zip(cuts[:-1], cuts[1:]))
         outs = []
-        for start, end in zip(cuts[:-1], cuts[1:]):
-            chunk_ids = sorted_ids[start:end]
-            c.ensure_ids(np.unique(chunk_ids).tolist())
-            slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
-            t_idx = mx.array(order[start:end] // k, dtype=mx.int32)
-            xe = mx.take(flat_x, t_idx, axis=0)
-            o = c.glu(xe, slots.reshape(-1, 1))[:, 0, :]
-            mx.eval(o)
-            outs.append(o)
+        try:
+            for idx, (start, end) in enumerate(chunks):
+                chunk_ids = sorted_ids[start:end]
+                c.ensure_ids(np.unique(chunk_ids).tolist())
+                slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
+                t_idx = mx.array(order[start:end] // k, dtype=mx.int32)
+                xe = mx.take(flat_x, t_idx, axis=0)
+                o = c.glu(xe, slots.reshape(-1, 1))[:, 0, :]
+                if idx + 1 < len(chunks):
+                    s1, e1 = chunks[idx + 1]
+                    c.read_ahead(np.unique(sorted_ids[s1:e1]).tolist())
+                mx.eval(o)
+                outs.append(o)
+        finally:
+            c.release_read_ahead()
         out = mx.concatenate(outs, axis=0)
-        inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
-        return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
+        inverse = np.empty(order.size, dtype=np.int32)
+        inverse[order] = np.arange(order.size, dtype=np.int32)
+        return mx.take(out, mx.array(inverse), axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array, scores=None, weighted_sum=False):
         c = self.cache
@@ -149,6 +199,16 @@ class OffloadedSwitchGLU(nn.Module):
             ids = flat_i.reshape(-1).tolist()
             fits = len(set(ids)) <= c.capacity
         if fits:
+            sort_min = _sort_threshold(c.glu.gate_proj, c.glu.up_proj, c.glu.down_proj)
+            if (
+                self._overlap
+                and not c.warm
+                and indices.size < sort_min
+                and _meo._io_pool() is not None
+            ):
+                return self._forward_overlap(
+                    x, indices, scores=scores, weighted_sum=weighted_sum, flat=ids
+                )
             c.ensure(indices)
             slots = mx.take(c.map, indices)
             return c.glu(x, slots, scores=scores, weighted_sum=weighted_sum)

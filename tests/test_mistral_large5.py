@@ -2150,3 +2150,121 @@ def test_gdp_conv_silu_split_bit_exact(
     assert mx.array_equal(got_v, ref_v).item()
     expected_conv = ref_conv_input if capture_input else ref_next_state
     assert mx.array_equal(got_conv, expected_conv).item()
+
+
+@needs_metal
+@pytest.mark.parametrize("hidden", [3072, 6144])
+@pytest.mark.parametrize("seq_len", [1, 4, 8])
+def test_wide_residual_1pass_flash_hidden_and_write_add_bit_exact(
+    hidden: int, seq_len: int
+) -> None:
+    """Single-pass wide-residual kernels cover Flash hidden=6144 and wide_write_add at 0.0 ULP."""
+    from omlx.patches.mistral_large5.kernels import (
+        wide_read2_rms_norm,
+        wide_read_rms_norm,
+        wide_write,
+        wide_write_add,
+        wide_write_read_rms_norm,
+    )
+
+    num_streams, eps, max_forget = 3, 1e-5, 0.1
+    keys = mx.random.split(mx.random.key(hidden + seq_len * 7), 9)
+    streams = (mx.random.normal((1, seq_len, num_streams, hidden), key=keys[0]) * 0.5).astype(mx.bfloat16)
+    u1 = (mx.random.normal((1, seq_len, hidden), key=keys[1]) * 0.5).astype(mx.bfloat16)
+    u2 = (mx.random.normal((1, seq_len, hidden), key=keys[2]) * 0.5).astype(mx.bfloat16)
+    w_logit = mx.random.normal((num_streams,), key=keys[3])
+    ret_logit = mx.random.normal((num_streams,), key=keys[4])
+    r_logit1 = mx.random.normal((num_streams,), key=keys[5])
+    r_logit2 = mx.random.normal((num_streams,), key=keys[6])
+    nw1 = (mx.ones((hidden,)) + 0.1 * mx.random.normal((hidden,), key=keys[7])).astype(mx.bfloat16)
+    nw2 = (mx.ones((hidden,)) + 0.1 * mx.random.normal((hidden,), key=keys[8])).astype(mx.bfloat16)
+
+    # wide_write_add matches wide_write(streams, u1 + u2) bit-for-bit.
+    ref_wa = wide_write(streams, u1 + u2, w_logit, ret_logit, max_forget)
+    got_wa = wide_write_add(streams, u1, u2, w_logit, ret_logit, max_forget)
+    # wide_write_read_rms_norm matches wide_write + wide_read_rms_norm bit-for-bit.
+    ref_ws = wide_write(streams, u1, w_logit, ret_logit, max_forget)
+    ref_rn = wide_read_rms_norm(ref_ws, r_logit1, nw1, eps)
+    got_ws, got_rn = wide_write_read_rms_norm(
+        streams, u1, w_logit, ret_logit, max_forget, r_logit1, nw1, eps
+    )
+    # wide_read2_rms_norm matches pair of wide_read_rms_norm bit-for-bit.
+    ref_r2a = wide_read_rms_norm(streams, r_logit1, nw1, eps)
+    ref_r2b = wide_read_rms_norm(streams, r_logit2, nw2, eps)
+    got_r2a, got_r2b = wide_read2_rms_norm(streams, r_logit1, nw1, r_logit2, nw2, eps)
+    mx.eval(ref_wa, got_wa, ref_ws, ref_rn, got_ws, got_rn, ref_r2a, ref_r2b, got_r2a, got_r2b)
+    assert mx.array_equal(got_wa, ref_wa).item()
+    assert mx.array_equal(got_ws, ref_ws).item()
+    assert mx.array_equal(got_rn, ref_rn).item()
+    assert mx.array_equal(got_r2a, ref_r2a).item()
+    assert mx.array_equal(got_r2b, ref_r2b).item()
+
+
+@needs_metal
+@pytest.mark.parametrize("seq_len", [1, 4, 16])
+def test_flash_mxfp4_fused_kernels_and_overlap_route_shape(seq_len: int) -> None:
+    """Generalized MXFP4 relu2/down/weighted_sum cover Flash 422B (1536<->7168) and TOPK=1."""
+    from omlx.patches.mistral_large5.kernels import (
+        mxfp4_down,
+        mxfp4_relu2,
+        mxfp4_w2_weighted_sum,
+    )
+
+    experts, k_lat, n_inter, top_k = 12, 1536, 7168, 10
+    mlp = SwitchClampedReLU2MLP(k_lat, n_inter, experts, clamp_scale=16.0)
+    mx.random.seed(900 + seq_len)
+    mlp.w1.weight = (mx.random.normal((experts, n_inter, k_lat)) * 0.05).astype(mx.bfloat16)
+    mlp.w2.weight = (mx.random.normal((experts, k_lat, n_inter)) * 0.05).astype(mx.bfloat16)
+    nn.quantize(mlp, group_size=32, bits=4, mode="mxfp4")
+    x = (mx.random.normal((1, seq_len, k_lat)) * 0.5).astype(mx.bfloat16)
+    indices = mx.random.randint(0, experts, (1, seq_len, top_k)).astype(mx.uint32)
+    scores = mx.softmax(mx.random.normal((1, seq_len, top_k)), axis=-1).astype(mx.float32)
+    mx.eval(mlp.parameters(), x, indices, scores)
+
+    x5 = mx.expand_dims(x, (-2, -3))
+    assert mistral5_moe._can_fuse_relu2(
+        x5, indices, mlp.w1.weight, mlp.w1.scales, (32, 4, "mxfp4")
+    )
+    h_ref = clamped_relu2(mlp.w1(x5, indices, sorted_indices=False), 16.0)
+    h_got = mxfp4_relu2(x5, mlp.w1.weight, mlp.w1.scales, indices, 16.0)
+    y_ref = mlp.w2(h_got, indices, sorted_indices=False)
+    y_got = mxfp4_down(h_got, mlp.w2.weight, mlp.w2.scales, indices)
+    sum_ref = mistral5_moe._combine_experts(y_got.squeeze(-2), scores)
+    sum_got = mxfp4_w2_weighted_sum(h_got, mlp.w2.weight, mlp.w2.scales, indices, scores)
+    mx.eval(h_ref, h_got, y_ref, y_got, sum_ref, sum_got)
+    assert mx.allclose(h_got, h_ref, rtol=1e-2, atol=2e-2).item()
+    assert mx.allclose(y_got, y_ref, rtol=1e-2, atol=2e-2).item()
+    assert mx.allclose(sum_got, sum_ref, rtol=2e-2, atol=3e-2).item()
+
+    # Overlap route shape: 4D x (N_routes, 1, 1, K) and 2D indices (N_routes, 1).
+    flat_x = x.reshape(-1, k_lat)
+    pos = [0, 3, 7]
+    rows = mx.take(flat_x, mx.array([p // top_k for p in pos], dtype=mx.int32), axis=0)
+    slots = mx.array([int(indices.reshape(-1)[p].item()) for p in pos], dtype=mx.uint32).reshape(-1, 1)
+    x4 = mx.expand_dims(rows, (-2, -3))
+    assert mistral5_moe._can_fuse_relu2(
+        x4, slots, mlp.w1.weight, mlp.w1.scales, (32, 4, "mxfp4")
+    )
+    h_part = mxfp4_relu2(x4, mlp.w1.weight, mlp.w1.scales, slots, 16.0)
+    y_part = mxfp4_down(h_part, mlp.w2.weight, mlp.w2.scales, slots)
+    mx.eval(y_part)
+    flat_y = y_got.reshape(-1, 1, k_lat)
+    for i, p in enumerate(pos):
+        assert mx.array_equal(y_part[i, 0], flat_y[p]).item()
+
+
+@needs_metal
+def test_flash_affine_q4_decode_head_and_verify_window_cap() -> None:
+    """affine_q4_decode_head supports Flash hidden=6144 and configure_mtp declares 16 rows."""
+    linear = nn.Linear(6144, 4096, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    q4 = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4)
+    for rows in (1, 2, 4):
+        x = mx.random.normal((1, rows, 6144), key=mx.random.key(800 + rows))
+        got = affine_q4_decode_head(x, q4.weight, q4.scales, q4.biases)
+        assert mx.allclose(got, q4(x), rtol=1e-5, atol=3e-5).item()
+
+    lm = Model(_tiny_config()).language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True, depth=3)
+    assert lm._omlx_mtp_max_verify_rows == 16

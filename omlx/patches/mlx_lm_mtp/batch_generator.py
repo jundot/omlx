@@ -1043,6 +1043,7 @@ class _MtpState:
     # the window's).
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
+    ext_mtp_depth: int = 0
     depth_sizer: Any = None
     live_depth: Any = None
     verifies_alone: bool = True
@@ -5269,6 +5270,30 @@ def _context_copy_drafts(
     return copied if len(copied) == block else []
 
 
+def _context_copy_extension(
+    gen_batch: Any,
+    state: _MtpState,
+    committed_ids: List[int],
+    mtp_depth: int,
+) -> List[int]:
+    """Return suffix-matched tokens extending a greedy MTP chain within the
+    target's declared verify window (e.g. 8 rows on GLM-5.3, 16 on Mistral-5)."""
+    cap = _max_verify_rows(gen_batch.model)
+    if cap is None or state.context_copy is None:
+        return []
+    room = (
+        gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
+    )
+    limit = min(room, cap - 1)
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    if align > 0:
+        committed = len(gen_batch.tokens[0]) + len(committed_ids)
+        limit = min(limit, align - committed % align - 1)
+    if limit <= mtp_depth:
+        return []
+    return state.context_copy.propose_extension(mtp_depth, limit)
+
+
 def _draft_from_copy(gen_batch, state, copied, vocab):
     state.drafts = mx.array(copied, dtype=mx.uint32)
     state.draft_lps = []
@@ -5391,6 +5416,7 @@ def _run_verify_cycle_chain(
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
     copy_cycle = state.copy_drafts
+    ext_mtp_depth = state.ext_mtp_depth
     cycle_t0 = time.perf_counter()
 
     inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
@@ -5692,19 +5718,25 @@ def _run_verify_cycle_chain(
         state.stats.copy_accepted += m
         state.context_copy.observe(m_gpu, k)
     else:
+        if ext_mtp_depth > 0:
+            state.context_copy.observe_extension(m_gpu, ext_mtp_depth)
+            state.stats.copy_drafted += max(0, k - ext_mtp_depth)
+            state.stats.copy_accepted += max(0, m - ext_mtp_depth)
+        mtp_used = ext_mtp_depth if ext_mtp_depth > 0 else k
+        mtp_acc = min(m, ext_mtp_depth) if ext_mtp_depth > 0 else m
         # A batch policy can lower state.depth below the drafts a row holds.
-        depth = max(state.depth, k)
+        depth = max(state.depth, mtp_used)
         if len(state.stats.depth_drafted) < depth:
             pad = depth - len(state.stats.depth_drafted)
             state.stats.depth_drafted.extend([0] * pad)
             state.stats.depth_accepted.extend([0] * pad)
-        for j in range(k):
+        for j in range(mtp_used):
             state.stats.depth_drafted[j] += 1
-            if j < m:
+            if j < mtp_acc:
                 state.stats.depth_accepted[j] += 1
             else:
                 break
-        state.stats.accepts += m
+        state.stats.accepts += mtp_acc
     if m < k:
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000
@@ -5728,6 +5760,7 @@ def _run_verify_cycle_chain(
         if procs is not None:
             prev_buf = gen_batch._token_context[0].tokens
         state.copy_drafts = False
+        state.ext_mtp_depth = 0
         # A block drafter's row may verify a copy of a repeated stretch of the
         # context instead of its block; only a copy that fills the block does.
         copied = []
@@ -5763,6 +5796,22 @@ def _run_verify_cycle_chain(
                 depth=0 if copied else None,
                 prepared_block=prepared_block if m == m_gpu and not copied else None,
             )
+            if (
+                not copied
+                and is_greedy
+                and procs is None
+                and _dspark_host(gen_batch.model) is None
+                and state.drafts is not None
+                and int(state.drafts.shape[0]) > 0
+            ):
+                mtp_k = int(state.drafts.shape[0])
+                ext = _context_copy_extension(gen_batch, state, committed_ids, mtp_k)
+                if ext:
+                    state.drafts = mx.concatenate(
+                        [state.drafts, mx.array(ext, dtype=mx.uint32)]
+                    )
+                    mx.async_eval(state.drafts)
+                    state.ext_mtp_depth = mtp_k
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if copied:
@@ -5805,7 +5854,9 @@ def _run_verify_cycle_chain(
             and getattr(state.controller, "observe_before_draft", False)
         )
         if observed and not sized:
-            state.controller.observe(k, m, 0.0, time_sample=False)
+            obs_used = ext_mtp_depth if ext_mtp_depth > 0 else k
+            obs_acc = min(m, ext_mtp_depth) if ext_mtp_depth > 0 else m
+            state.controller.observe(obs_used, obs_acc, 0.0, time_sample=False)
         if draft_first:
             draft_next()
         t0 = time.perf_counter()
@@ -5834,14 +5885,16 @@ def _run_verify_cycle_chain(
             if keepalive:
                 state.mtp_cache.fold_keepalive = False
             if not observed:
+                obs_used = ext_mtp_depth if ext_mtp_depth > 0 else k
+                obs_acc = min(m, ext_mtp_depth) if ext_mtp_depth > 0 else m
                 state.controller.observe(
-                    k,
-                    m,
+                    obs_used,
+                    obs_acc,
                     accept_ms
                     + (time.perf_counter() - finish_t0) * 1000
                     + verify_ms
                     + shared_commit_ms,
-                    time_sample=not keepalive and not untimed,
+                    time_sample=not keepalive and not untimed and ext_mtp_depth == 0,
                 )
             _maybe_finish_mtp_reentry_probe(
                 gen_batch,
@@ -5898,6 +5951,7 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
 
     # The drafts below replace any copied window.
     state.copy_drafts = False
+    state.ext_mtp_depth = 0
     t0 = time.perf_counter()
     sync = _cluster_mtp(gen_batch.model)
     if drafter is not None:

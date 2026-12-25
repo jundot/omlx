@@ -447,3 +447,76 @@ def test_wrap_and_release_return_descriptors_to_baseline(
         assert len(os.listdir("/dev/fd")) == baseline
     finally:
         _shutdown_io_pool()
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_offloaded_switch_glu_overlap_bit_exact(tmp_path, reference, monkeypatch, tokens):
+    """Slow reads overlap resident-hit GPU compute on decode and T=2..7 verify at 0.0 ULP."""
+    import time
+
+    import omlx.patches.moe_expert_offload as meo
+
+    monkeypatch.setattr(meo, "_IO_WORKERS", 4)
+    meo._shutdown_io_pool()
+    try:
+        wrapped = _wrapped(tmp_path, reference, 0.5)  # capacity = 16
+        warm_idx = mx.arange(6, dtype=mx.int32).reshape(1, 1, 6)
+        mx.eval(wrapped(_x(1, 1, D), warm_idx))
+
+        # Mix of hits (0..5) and misses (10..15) that fits within capacity=16.
+        rows = [[0, 1, 2, 10, 11, 12] if t % 2 == 0 else [3, 4, 5, 13, 14, 15] for t in range(tokens)]
+        idx = mx.array([rows], dtype=mx.int32)
+        x = _x(1, tokens, D)
+        ref = reference(x, idx)
+        mx.eval(ref)
+
+        read = meo.CheckpointExpertStore.read
+
+        def slow_read(plan):
+            time.sleep(0.004)
+            return read(plan)
+
+        split_calls = []
+        orig_routes = wrapped._glu_routes
+        monkeypatch.setattr(meo.CheckpointExpertStore, "read", staticmethod(slow_read))
+        monkeypatch.setattr(
+            wrapped, "_glu_routes", lambda *a: (split_calls.append(1), orig_routes(*a))[1]
+        )
+        got = wrapped(x, idx)
+        mx.eval(got)
+        assert mx.array_equal(got, ref).item()
+        assert len(split_calls) == 2  # resident hits + installed misses
+    finally:
+        meo._shutdown_io_pool()
+
+
+def test_offloaded_switch_glu_expert_major_resident_first_and_read_ahead(
+    tmp_path, reference, monkeypatch
+):
+    """Over-capacity expert-major chunks keep resident experts first and issue read_ahead."""
+    import omlx.patches.moe_expert_offload as meo
+
+    monkeypatch.setattr(meo, "_IO_WORKERS", 4)
+    meo._shutdown_io_pool()
+    try:
+        wrapped = _wrapped(tmp_path, reference, 0.5)  # capacity = 16, E = 32
+        idx = mx.tile(mx.arange(E, dtype=mx.int32), 2).reshape(1, -1, K)
+        x = _x(1, idx.shape[1], D)
+        first = wrapped(x, idx)
+        mx.eval(first)
+
+        ahead_calls = []
+        orig_ahead = wrapped.cache.read_ahead
+        monkeypatch.setattr(
+            wrapped.cache,
+            "read_ahead",
+            lambda ids: (ahead_calls.append(len(ids)), orig_ahead(ids))[1],
+        )
+        misses_before = wrapped.cache.misses
+        second = wrapped(x, idx)
+        mx.eval(second)
+        assert mx.array_equal(first, second).item()
+        assert wrapped.cache.misses - misses_before == E - wrapped.cache.capacity
+        assert ahead_calls and ahead_calls[0] > 0
+    finally:
+        meo._shutdown_io_pool()
