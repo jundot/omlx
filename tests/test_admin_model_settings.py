@@ -747,6 +747,36 @@ async def test_oqh_checkpoint_refuses_a8_and_ane_prefill(tmp_path, field):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type,expected", [("qwen3_5", True), ("qwen3_5_moe", False)]
+)
+async def test_only_dense_trellis_checkpoints_accept_a8_prefill(
+    tmp_path, model_type, expected
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": model_type, "omlx_oqh": {"version": 2}})
+    )
+    pool, entry = _failed_pool()
+    entry.config_model_type = model_type
+    entry.model_path = str(tmp_path)
+    settings = ModelSettings()
+    request = admin_routes.ModelSettingsRequest(a8_prefill_enabled=True)
+
+    with patch.object(admin_routes, "_oq_a8_kernels_available", return_value=True):
+        options = admin_routes._model_options(
+            {"config_model_type": model_type, "model_path": str(tmp_path)}, None
+        )
+        if expected:
+            await _update_settings(pool, settings, request)
+        else:
+            with pytest.raises(admin_routes.HTTPException):
+                await _update_settings(pool, settings, request)
+
+    assert options["a8_prefill_supported"] is expected
+    assert bool(settings.a8_prefill_enabled) is expected
+
+
+@pytest.mark.asyncio
 async def test_oq_a8_choice_is_kept_without_native_int8_kernels():
     """Without the kernels, A8 reaches only a Prefill Accelerator Mac's
     layers. The saved choice is kept, and changing the helper does not write

@@ -41,7 +41,7 @@ from omlx.oqh.trellis import (  # noqa: E402
     fold_shared,
     install,
 )
-from omlx.patches import live_rows, mlx_lm_mtp  # noqa: E402
+from omlx.patches import live_rows, mlx_lm_mtp, qwen35_oq_a8  # noqa: E402
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
@@ -1005,6 +1005,34 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     assert mx.array_equal(linear(x3), linear._decoded(x3, decode).astype(x3.dtype))
     with exact_rows():
         assert mx.array_equal(linear(x4), linear._decoded(x4, decode).astype(x4.dtype))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+@pytest.mark.parametrize("code", ["t2", "t4", "t5"])
+def test_a8_prefill_multiplies_int8_rows_in_the_rotated_basis(code):
+    rng = np.random.default_rng(17)
+    isign = _sign_bits(rng, 1536)
+    siblings, dense = nn.Module(), {}
+    for name, n, c in (("fine", 128, "t6"), ("gate", 256, code), ("up", 384, code)):
+        tensors, w = _trellis_matrix(rng, c, n, 1536, isign)
+        dense[name] = mx.array(w.astype(np.float32))
+        setattr(
+            siblings,
+            name,
+            TrellisLinear(
+                name, {f"{name}.{k}": mx.array(v) for k, v in tensors.items()}
+            ),
+        )
+    install(siblings)
+    x = mx.random.normal((1, 300, 1536)).astype(mx.bfloat16)
+    plain = {name: getattr(siblings, name)(x) for name in dense}
+    mx.eval(plain)
+    qwen35_oq_a8._tag_modules(siblings, qwen35_oq_a8.OqA8Config(min_tokens=300))
+    for name, w in dense.items():
+        y = getattr(siblings, name)(x)
+        assert mx.array_equal(y, plain[name]) == (name == "fine")
+        assert _rel(y, x.astype(mx.float32) @ w.T) < 0.02
+        assert mx.array_equal(getattr(siblings, name)(x[:, :299]), plain[name][:, :299])
 
 
 def _live(count):
