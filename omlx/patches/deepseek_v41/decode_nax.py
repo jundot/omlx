@@ -88,6 +88,22 @@ inline void fp8_decode4(uint p, thread float* v) {
     const float2 f13 = float2(as_type<half2>(((q & 0x00800080u) << 8) | ((q & 0x007F007Fu) << 7)));
     v[0] = f02.x; v[1] = f13.x; v[2] = f02.y; v[3] = f13.y;
 }
+// Shiftless FP4 E2M1 decode to 4 half2 pairs: h0=(v0,v4), h1=(v1,v5), h2=(v2,v6), h3=(v3,v7).
+// Bit-identical to fp4_decode8 (value * 2^-14).
+__attribute__((always_inline)) inline void fp4_decode8_h2(
+    uint p, thread half2& h0, thread half2& h1, thread half2& h2, thread half2& h3) {
+    h0 = as_type<half2>(((p << 12) & 0x80008000u) | ((p << 9) & 0x0E000E00u));
+    h1 = as_type<half2>(((p <<  8) & 0x80008000u) | ((p << 5) & 0x0E000E00u));
+    h2 = as_type<half2>(((p <<  4) & 0x80008000u) | ((p << 1) & 0x0E000E00u));
+    h3 = as_type<half2>(( p        & 0x80008000u) | ((p >> 3) & 0x0E000E00u));
+}
+// Shiftless FP8 E4M3 decode to 2 half2 pairs: h02=(v0,v2), h13=(v1,v3).
+// Bit-identical to fp8_decode4 (value * 2^-8).
+__attribute__((always_inline)) inline void fp8_decode4_h2(
+    uint p, thread half2& h02, thread half2& h13) {
+    h02 = as_type<half2>(((p << 8) & 0x80008000u) | ((p << 7) & 0x3F803F80u));
+    h13 = as_type<half2>(( p       & 0x80008000u) | ((p >> 1) & 0x3F803F80u));
+}
 """
 
 

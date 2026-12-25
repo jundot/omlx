@@ -29,58 +29,140 @@ import mlx.core as mx
 from . import decode_nax as DN
 
 _HEADER = "#include <metal_simdgroup_matrix>\n" + DN.ACT_QUANT_HEADER + r"""
+__attribute__((always_inline)) inline float4 load4(const device float* p) { return *(const device float4*)p; }
+__attribute__((always_inline)) inline float4 load4(const device bfloat16_t* p) {
+    return float4(as_type<bfloat4>(*(const device uint2*)p));
+}
+__attribute__((always_inline)) inline void load8(const device float* p, thread float4& lo, thread float4& hi) {
+    lo = *(const device float4*)p;
+    hi = *(const device float4*)(p + 4);
+}
+__attribute__((always_inline)) inline void load8(const device bfloat16_t* p, thread float4& lo, thread float4& hi) {
+    const uint4 raw = *(const device uint4*)p;
+    lo = float4(as_type<bfloat4>(raw.xy));
+    hi = float4(as_type<bfloat4>(raw.zw));
+}
+struct fp32x8_pk_t { float4 lo; float4 hi; };
+__attribute__((always_inline)) inline uint4 load8_pk(const device bfloat16_t* p) {
+    return *(const device uint4*)p;
+}
+__attribute__((always_inline)) inline void unpack8_pk(uint4 raw, thread float4& lo, thread float4& hi) {
+    lo = float4(as_type<bfloat4>(raw.xy));
+    hi = float4(as_type<bfloat4>(raw.zw));
+}
+__attribute__((always_inline)) inline fp32x8_pk_t load8_pk(const device float* p) {
+    return {*(const device float4*)p, *(const device float4*)(p + 4)};
+}
+__attribute__((always_inline)) inline void unpack8_pk(fp32x8_pk_t raw, thread float4& lo, thread float4& hi) {
+    lo = raw.lo;
+    hi = raw.hi;
+}
 // ROWS rows of an MXFP8 matrix ([*, K] bytes as uint32, one e8m0 scale per 32) dotted with an
-// fp32 vector; each lane covers 8 contiguous values per step (MLX qmv_fast layout), x is
+// fp32/bf16 vector; each lane covers 8 contiguous values per step (MLX qmv_fast layout), x is
 // loaded once per step and reused for all ROWS rows. fp32 accumulation order is free.
 // The last step may cover fewer lanes (a tensor-parallel 1152-wide down projection).
 template <int K, int ROWS, typename W, typename S, typename X>
-inline void fp8_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
+__attribute__((always_inline)) inline void fp8_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
     static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
+    #pragma clang loop unroll(full)
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
     for (uint k = lane * 8; k < uint(K); k += 256) {
-        float xv[8];
-        for (int i = 0; i < 8; ++i) xv[i] = float(x[k + i]);
+        float4 x0, x1;
+        load8(x + k, x0, x1);
+        #pragma clang loop unroll(full)
         for (int r = 0; r < ROWS; ++r) {
-            const auto wr = w + size_t(row0 + r) * (K / 4) + k / 4;
-            const uint p0 = wr[0], p1 = wr[1];
+            const uint2 wp = *reinterpret_cast<const device uint2*>(w + size_t(row0 + r) * (K / 4) + k / 4);
+            half2 h02, h13, h46, h57;
+            fp8_decode4_h2(wp.x, h02, h13);
+            fp8_decode4_h2(wp.y, h46, h57);
+            const float2 w02 = float2(h02), w13 = float2(h13);
+            const float2 w46 = float2(h46), w57 = float2(h57);
             float a = 0.0f;
-            float wv[8];
-            fp8_decode4(p0, wv); fp8_decode4(p1, wv + 4);
-            for (int j = 0; j < 8; ++j) a += wv[j] * xv[j];
+            a += w02.x * x0.x; a += w13.x * x0.y; a += w02.y * x0.z; a += w13.y * x0.w;
+            a += w46.x * x1.x; a += w57.x * x1.y; a += w46.y * x1.z; a += w57.y * x1.w;
             acc[r] += (a * 256.0f) * e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
         }
     }
+    #pragma clang loop unroll(full)
     for (int r = 0; r < ROWS; ++r) acc[r] = simd_sum(acc[r]);
 }
 // fp8_rows for NB activation vectors (x + b * XS) sharing each weight load: the per-vector
 // arithmetic is fp8_rows' (same lane split, same in-group order), so each vector's result
-// is the single-vector result. acc[r * NB + b]. The ROWS weight groups are decoded once per
-// step and each vector's 8 values are loaded once and applied to all ROWS rows: loading x
-// per (row, vector) made the activation loads 4x the needed ones, which bound the kernel
-// from NB = 4 up (wo_b at NB = 8: 35 GB/s).
+// is the single-vector result. acc[r * NB + b].
 template <int K, int ROWS, int NB, typename W, typename S, typename X>
-inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread float* acc) {
+__attribute__((always_inline)) inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread float* acc) {
     static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
+    #pragma clang loop unroll(full)
     for (int i = 0; i < ROWS * NB; ++i) acc[i] = 0.0f;
-    for (uint k = lane * 8; k < uint(K); k += 256) {
-        float wv[ROWS][8], sc[ROWS];
-        for (int r = 0; r < ROWS; ++r) {
-            const auto wr = w + size_t(row0 + r) * (K / 4) + k / 4;
-            const uint p0 = wr[0], p1 = wr[1];
-            fp8_decode4(p0, wv[r]); fp8_decode4(p1, wv[r] + 4);
-            sc[r] = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
-        }
-        for (int b = 0; b < NB; ++b) {
-            const auto xb = x + size_t(b) * XS + k;
-            float xv[8];
-            for (int j = 0; j < 8; ++j) xv[j] = float(xb[j]);
+    if (NB == 1) {
+        for (uint k = lane * 8; k < uint(K); k += 256) {
+            float4 x0, x1;
+            load8(x + k, x0, x1);
+            #pragma clang loop unroll(full)
             for (int r = 0; r < ROWS; ++r) {
+                const uint2 wp = *reinterpret_cast<const device uint2*>(w + size_t(row0 + r) * (K / 4) + k / 4);
+                half2 h02, h13, h46, h57;
+                fp8_decode4_h2(wp.x, h02, h13);
+                fp8_decode4_h2(wp.y, h46, h57);
+                const float2 w02 = float2(h02), w13 = float2(h13);
+                const float2 w46 = float2(h46), w57 = float2(h57);
+                const float sc = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
                 float a = 0.0f;
-                for (int j = 0; j < 8; ++j) a += wv[r][j] * xv[j];
-                acc[r * NB + b] += (a * 256.0f) * sc[r];
+                a += w02.x * x0.x; a += w13.x * x0.y; a += w02.y * x0.z; a += w13.y * x0.w;
+                a += w46.x * x1.x; a += w57.x * x1.y; a += w46.y * x1.z; a += w57.y * x1.w;
+                acc[r] += (a * 256.0f) * sc;
+            }
+        }
+    } else if (ROWS <= 2) {
+        for (uint k = lane * 8; k < uint(K); k += 256) {
+            half2 wh[ROWS][4];
+            float sc[ROWS];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < ROWS; ++r) {
+                const uint2 wp = *reinterpret_cast<const device uint2*>(w + size_t(row0 + r) * (K / 4) + k / 4);
+                fp8_decode4_h2(wp.x, wh[r][0], wh[r][1]);
+                fp8_decode4_h2(wp.y, wh[r][2], wh[r][3]);
+                sc[r] = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
+            }
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < NB; ++b) {
+                float4 x0, x1;
+                load8(x + size_t(b) * XS + k, x0, x1);
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < ROWS; ++r) {
+                    const float2 w02 = float2(wh[r][0]), w13 = float2(wh[r][1]);
+                    const float2 w46 = float2(wh[r][2]), w57 = float2(wh[r][3]);
+                    float a = 0.0f;
+                    a += w02.x * x0.x; a += w13.x * x0.y; a += w02.y * x0.z; a += w13.y * x0.w;
+                    a += w46.x * x1.x; a += w57.x * x1.y; a += w46.y * x1.z; a += w57.y * x1.w;
+                    acc[r * NB + b] += (a * 256.0f) * sc[r];
+                }
+            }
+        }
+    } else {
+        for (uint k = lane * 8; k < uint(K); k += 256) {
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < ROWS; ++r) {
+                const uint2 wp = *reinterpret_cast<const device uint2*>(w + size_t(row0 + r) * (K / 4) + k / 4);
+                half2 h02, h13, h46, h57;
+                fp8_decode4_h2(wp.x, h02, h13);
+                fp8_decode4_h2(wp.y, h46, h57);
+                const float2 w02 = float2(h02), w13 = float2(h13);
+                const float2 w46 = float2(h46), w57 = float2(h57);
+                const float sc = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < NB; ++b) {
+                    float4 x0, x1;
+                    load8(x + size_t(b) * XS + k, x0, x1);
+                    float a = 0.0f;
+                    a += w02.x * x0.x; a += w13.x * x0.y; a += w02.y * x0.z; a += w13.y * x0.w;
+                    a += w46.x * x1.x; a += w57.x * x1.y; a += w46.y * x1.z; a += w57.y * x1.w;
+                    acc[r * NB + b] += (a * 256.0f) * sc;
+                }
             }
         }
     }
+    #pragma clang loop unroll(full)
     for (int i = 0; i < ROWS * NB; ++i) acc[i] = simd_sum(acc[i]);
 }
 // fp8_rows_nb on simdgroup matrices, for batches (NB >= 2): rows r0..r0+7 of an MXFP8 matrix
@@ -95,7 +177,7 @@ inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread flo
 // stay far inside the fp32 accumulation bound K * 2^-24 * sum|w x| (mma_accuracy.py).
 // It has threadgroup barriers: every simdgroup of the threadgroup must call it.
 template <int K, int KS, int NB, typename W, typename S, typename X>
-inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
+__attribute__((always_inline)) inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
                      threadgroup float* red, threadgroup float* tile) {
     constexpr int G = K / 32;
     static_assert(K % 32 == 0 && G % KS == 0, "K split must cover whole scale groups");
@@ -112,11 +194,19 @@ inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
     for (int g = int(ks) * GPS; g < int(ks + 1) * GPS; ++g) {
         const uint base = uint(g) * 32;
         const uint2 wb = *reinterpret_cast<const device uint2*>(wrow + base + 4 * fn);
-        const float4 xa = v0 ? float4(x0[base + 4 * fm], x0[base + 4 * fm + 1], x0[base + 4 * fm + 2], x0[base + 4 * fm + 3]) : float4(0.0f);
-        const float4 xb = v1 ? float4(x1[base + 4 * fm], x1[base + 4 * fm + 1], x1[base + 4 * fm + 2], x1[base + 4 * fm + 3]) : float4(0.0f);
+        const uint xo = base + 4 * fm;
+        const float4 xa_raw = load4(x0 + xo);
+        const float4 xb_raw = load4(x1 + xo);
+        const float4 xa = v0 ? xa_raw : float4(0.0f);
+        const float4 xb = v1 ? xb_raw : float4(0.0f);
         part.thread_elements()[0] = 0.0f; part.thread_elements()[1] = 0.0f;
-        float wx[4], wy[4];
-        fp8_decode4(wb.x, wx); fp8_decode4(wb.y, wy);
+        half2 hx02, hx13, hy02, hy13;
+        fp8_decode4_h2(wb.x, hx02, hx13); fp8_decode4_h2(wb.y, hy02, hy13);
+        const float2 fx02 = float2(hx02), fx13 = float2(hx13);
+        const float2 fy02 = float2(hy02), fy13 = float2(hy13);
+        const float wx[4] = {fx02.x, fx13.x, fx02.y, fx13.y};
+        const float wy[4] = {fy02.x, fy13.x, fy02.y, fy13.y};
+        #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j) {
             a.thread_elements()[0] = wx[j];
             a.thread_elements()[1] = wy[j];
@@ -132,8 +222,10 @@ inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
     red[ks * 64 + fm * 8 + fn + 1] = acc.thread_elements()[1];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ks == 0) {
+        #pragma clang loop unroll(full)
         for (int e = 0; e < 2; ++e) {
             float t = 0.0f;
+            #pragma clang loop unroll(full)
             for (int q = 0; q < KS; ++q) t += red[q * 64 + fm * 8 + fn + e];
             tile[fm * 8 + fn + e] = t;
         }
@@ -143,25 +235,81 @@ inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
 // Same for MXFP4 (8 values per uint32): 16 contiguous values per lane per step when K allows
 // (K % 512 == 0), else 8 (e.g. the 2304-wide expert down projection).
 template <int K, int ROWS, typename W, typename S, typename X>
-inline void fp4_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
+__attribute__((always_inline)) inline void fp4_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
     constexpr int NW = (K % 512 == 0) ? 2 : 1;      // uint32 words per lane per step
     static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
+    #pragma clang loop unroll(full)
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
     for (uint k = lane * 8 * NW; k < uint(K); k += 256 * NW) {
-        float xv[8 * NW];
-        for (int i = 0; i < 8 * NW; ++i) xv[i] = float(x[k + i]);
+        float4 xv[2 * NW];
+        #pragma clang loop unroll(full)
+        for (int q = 0; q < NW; ++q) load8(x + k + 8 * q, xv[2 * q], xv[2 * q + 1]);
+        #pragma clang loop unroll(full)
         for (int r = 0; r < ROWS; ++r) {
             const auto wr = w + size_t(row0 + r) * (K / 8) + k / 8;
             float a = 0.0f;
+            #pragma clang loop unroll(full)
             for (int q = 0; q < NW; ++q) {
-                float wv[8];
-                fp4_decode8(wr[q], wv);
-                for (int j = 0; j < 8; ++j) a += wv[j] * xv[8 * q + j];
+                half2 h0, h1, h2, h3;
+                fp4_decode8_h2(wr[q], h0, h1, h2, h3);
+                const float2 f0 = float2(h0), f1 = float2(h1), f2 = float2(h2), f3 = float2(h3);
+                const float4 x0 = xv[2 * q], x1 = xv[2 * q + 1];
+                a += f0.x * x0.x; a += f1.x * x0.y; a += f2.x * x0.z; a += f3.x * x0.w;
+                a += f0.y * x1.x; a += f1.y * x1.y; a += f2.y * x1.z; a += f3.y * x1.w;
             }
             acc[r] += (a * 16384.0f) * e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
         }
     }
+    #pragma clang loop unroll(full)
     for (int r = 0; r < ROWS; ++r) acc[r] = simd_sum(acc[r]);
+}
+// Fused w1+w3 MXFP4 rows: loads x once per K-step for both projections while preserving the
+// exact per-row FP32 accumulation order of two separate fp4_rows calls (0.0 ULP bit-exact).
+template <int K, int ROWS, typename W, typename S, typename X>
+__attribute__((always_inline)) inline void fp4_pair_rows(
+    W w1, S s1, W w3, S s3, uint row0, X x, uint lane,
+    thread float* g_acc, thread float* u_acc) {
+    constexpr int NW = (K % 512 == 0) ? 2 : 1;
+    static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; ++r) { g_acc[r] = 0.0f; u_acc[r] = 0.0f; }
+    for (uint k = lane * 8 * NW; k < uint(K); k += 256 * NW) {
+        float4 xv[2 * NW];
+        #pragma clang loop unroll(full)
+        for (int q = 0; q < NW; ++q) load8(x + k + 8 * q, xv[2 * q], xv[2 * q + 1]);
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < ROWS; ++r) {
+            const auto wr1 = w1 + size_t(row0 + r) * (K / 8) + k / 8;
+            float a = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int q = 0; q < NW; ++q) {
+                half2 h0, h1, h2, h3;
+                fp4_decode8_h2(wr1[q], h0, h1, h2, h3);
+                const float2 f0 = float2(h0), f1 = float2(h1), f2 = float2(h2), f3 = float2(h3);
+                const float4 x0 = xv[2 * q], x1 = xv[2 * q + 1];
+                a += f0.x * x0.x; a += f1.x * x0.y; a += f2.x * x0.z; a += f3.x * x0.w;
+                a += f0.y * x1.x; a += f1.y * x1.y; a += f2.y * x1.z; a += f3.y * x1.w;
+            }
+            g_acc[r] += (a * 16384.0f) * e8m0(s1[size_t(row0 + r) * (K / 32) + k / 32]);
+            const auto wr3 = w3 + size_t(row0 + r) * (K / 8) + k / 8;
+            float b = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int q = 0; q < NW; ++q) {
+                half2 h0, h1, h2, h3;
+                fp4_decode8_h2(wr3[q], h0, h1, h2, h3);
+                const float2 f0 = float2(h0), f1 = float2(h1), f2 = float2(h2), f3 = float2(h3);
+                const float4 x0 = xv[2 * q], x1 = xv[2 * q + 1];
+                b += f0.x * x0.x; b += f1.x * x0.y; b += f2.x * x0.z; b += f3.x * x0.w;
+                b += f0.y * x1.x; b += f1.y * x1.y; b += f2.y * x1.z; b += f3.y * x1.w;
+            }
+            u_acc[r] += (b * 16384.0f) * e8m0(s3[size_t(row0 + r) * (K / 32) + k / 32]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; ++r) {
+        g_acc[r] = simd_sum(g_acc[r]);
+        u_acc[r] = simd_sum(u_acc[r]);
+    }
 }
 // oQh rows (w = rscale * (q - center), MLX code packing) read as affine rows of one group: the
 // row scale, and bias -center * scale.
@@ -440,7 +588,7 @@ inline void aff_mma8(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
 // helper's per-vector arithmetic, so a vector gets the same value as from fp8_mma8 / aff_mma8.
 // red holds 2 * KS * 64 floats. Every simdgroup of the threadgroup must call it.
 template <int K, int KS, int NB, typename W, typename S, typename X>
-inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
+__attribute__((always_inline)) inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
                       threadgroup float* red, threadgroup float* tile0, threadgroup float* tile1) {
     constexpr int G = K / 32;
     static_assert(K % 32 == 0 && G % KS == 0 && NB > 8 && NB <= 16, "K split must cover whole scale groups");
@@ -458,14 +606,21 @@ inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
         const uint base = uint(g) * 32;
         const uint2 wb = *reinterpret_cast<const device uint2*>(wrow + base + 4 * fn);
         const uint xo = base + 4 * fm;
-        const float4 xa = float4(x0[xo], x0[xo + 1], x0[xo + 2], x0[xo + 3]);
-        const float4 xb = float4(x1[xo], x1[xo + 1], x1[xo + 2], x1[xo + 3]);
-        const float4 xc = v2 ? float4(x2[xo], x2[xo + 1], x2[xo + 2], x2[xo + 3]) : float4(0.0f);
-        const float4 xd = v3 ? float4(x3[xo], x3[xo + 1], x3[xo + 2], x3[xo + 3]) : float4(0.0f);
+        const float4 xa = load4(x0 + xo);
+        const float4 xb = load4(x1 + xo);
+        const float4 xc_raw = load4(x2 + xo);
+        const float4 xd_raw = load4(x3 + xo);
+        const float4 xc = v2 ? xc_raw : float4(0.0f);
+        const float4 xd = v3 ? xd_raw : float4(0.0f);
         part0.thread_elements()[0] = 0.0f; part0.thread_elements()[1] = 0.0f;
         part1.thread_elements()[0] = 0.0f; part1.thread_elements()[1] = 0.0f;
-        float wx[4], wy[4];
-        fp8_decode4(wb.x, wx); fp8_decode4(wb.y, wy);
+        half2 hx02, hx13, hy02, hy13;
+        fp8_decode4_h2(wb.x, hx02, hx13); fp8_decode4_h2(wb.y, hy02, hy13);
+        const float2 fx02 = float2(hx02), fx13 = float2(hx13);
+        const float2 fy02 = float2(hy02), fy13 = float2(hy13);
+        const float wx[4] = {fx02.x, fx13.x, fx02.y, fx13.y};
+        const float wy[4] = {fy02.x, fy13.x, fy02.y, fy13.y};
+        #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j) {
             a.thread_elements()[0] = wx[j];
             a.thread_elements()[1] = wy[j];
@@ -482,15 +637,165 @@ inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
         acc[2] += part1.thread_elements()[0] * sc;
         acc[3] += part1.thread_elements()[1] * sc;
     }
+    #pragma clang loop unroll(full)
     for (int e = 0; e < 4; ++e) red[(e / 2) * (KS * 64) + ks * 64 + fm * 8 + fn + e % 2] = acc[e];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ks == 0) {
+        #pragma clang loop unroll(full)
         for (int e = 0; e < 4; ++e) {
             float t = 0.0f;
+            #pragma clang loop unroll(full)
             for (int q = 0; q < KS; ++q) t += red[(e / 2) * (KS * 64) + q * 64 + fm * 8 + fn + e % 2];
             (e < 2 ? tile0 : tile1)[fm * 8 + fn + e % 2] = t;
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+// Fused S1+S3 MXFP8 9..16-vector MMA: single K-loop sharing xa..xd loads and 1 barrier
+// instead of 4 (0.0 ULP bit-exact with separate fp8_mma16 calls; caller sums red_g/red_u over KS).
+template <int K, int KS, int NB, typename W, typename S, typename X>
+__attribute__((always_inline)) inline void fp8_pair_mma16(
+    W w1, S s1, W w3, S s3, uint r0, X x, uint XS, uint lane, uint ks,
+    threadgroup float* red_g, threadgroup float* red_u) {
+    constexpr int G = K / 32;
+    static_assert(K % 32 == 0 && G % KS == 0 && NB > 8 && NB <= 16, "K split must cover whole scale groups");
+    constexpr int GPS = G / KS;
+    const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+    const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    simdgroup_matrix<float, 8, 8> part0, part1, a, b0, b1;
+    const device uchar* w1row = reinterpret_cast<const device uchar*>(w1 + size_t(r0 + fm) * (K / 4));
+    const device uchar* w3row = reinterpret_cast<const device uchar*>(w3 + size_t(r0 + fm) * (K / 4));
+    const auto s1row = s1 + size_t(r0 + fm) * G;
+    const auto s3row = s3 + size_t(r0 + fm) * G;
+    const bool v2 = int(fn + 8) < NB, v3 = int(fn + 9) < NB;
+    const auto x0 = x + size_t(fn) * XS, x1 = x + size_t(fn + 1) * XS;
+    const auto x2 = x + size_t(v2 ? fn + 8 : 0) * XS, x3 = x + size_t(v3 ? fn + 9 : 0) * XS;
+    for (int g = int(ks) * GPS; g < int(ks + 1) * GPS; ++g) {
+        const uint base = uint(g) * 32;
+        const uint2 wb1 = *reinterpret_cast<const device uint2*>(w1row + base + 4 * fn);
+        const uint2 wb3 = *reinterpret_cast<const device uint2*>(w3row + base + 4 * fn);
+        const uint xo = base + 4 * fm;
+        const float4 xa = load4(x0 + xo);
+        const float4 xb = load4(x1 + xo);
+        const float4 xc_raw = load4(x2 + xo);
+        const float4 xd_raw = load4(x3 + xo);
+        const float4 xc = v2 ? xc_raw : float4(0.0f);
+        const float4 xd = v3 ? xd_raw : float4(0.0f);
+        part0.thread_elements()[0] = 0.0f; part0.thread_elements()[1] = 0.0f;
+        part1.thread_elements()[0] = 0.0f; part1.thread_elements()[1] = 0.0f;
+        half2 hx02, hx13, hy02, hy13;
+        fp8_decode4_h2(wb1.x, hx02, hx13); fp8_decode4_h2(wb1.y, hy02, hy13);
+        const float2 fx02 = float2(hx02), fx13 = float2(hx13);
+        const float2 fy02 = float2(hy02), fy13 = float2(hy13);
+        const float wx1[4] = {fx02.x, fx13.x, fx02.y, fx13.y};
+        const float wy1[4] = {fy02.x, fy13.x, fy02.y, fy13.y};
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            a.thread_elements()[0] = wx1[j]; a.thread_elements()[1] = wy1[j];
+            b0.thread_elements()[0] = xa[j]; b0.thread_elements()[1] = xb[j];
+            b1.thread_elements()[0] = xc[j]; b1.thread_elements()[1] = xd[j];
+            simdgroup_multiply_accumulate(part0, a, b0, part0);
+            simdgroup_multiply_accumulate(part1, a, b1, part1);
+        }
+        const float sc1 = e8m0(s1row[g]) * 256.0f;
+        acc1[0] += part0.thread_elements()[0] * sc1; acc1[1] += part0.thread_elements()[1] * sc1;
+        acc1[2] += part1.thread_elements()[0] * sc1; acc1[3] += part1.thread_elements()[1] * sc1;
+        part0.thread_elements()[0] = 0.0f; part0.thread_elements()[1] = 0.0f;
+        part1.thread_elements()[0] = 0.0f; part1.thread_elements()[1] = 0.0f;
+        half2 hx02_3, hx13_3, hy02_3, hy13_3;
+        fp8_decode4_h2(wb3.x, hx02_3, hx13_3); fp8_decode4_h2(wb3.y, hy02_3, hy13_3);
+        const float2 fx02_3 = float2(hx02_3), fx13_3 = float2(hx13_3);
+        const float2 fy02_3 = float2(hy02_3), fy13_3 = float2(hy13_3);
+        const float wx3[4] = {fx02_3.x, fx13_3.x, fx02_3.y, fx13_3.y};
+        const float wy3[4] = {fy02_3.x, fy13_3.x, fy02_3.y, fy13_3.y};
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            a.thread_elements()[0] = wx3[j]; a.thread_elements()[1] = wy3[j];
+            b0.thread_elements()[0] = xa[j]; b0.thread_elements()[1] = xb[j];
+            b1.thread_elements()[0] = xc[j]; b1.thread_elements()[1] = xd[j];
+            simdgroup_multiply_accumulate(part0, a, b0, part0);
+            simdgroup_multiply_accumulate(part1, a, b1, part1);
+        }
+        const float sc3 = e8m0(s3row[g]) * 256.0f;
+        acc3[0] += part0.thread_elements()[0] * sc3; acc3[1] += part0.thread_elements()[1] * sc3;
+        acc3[2] += part1.thread_elements()[0] * sc3; acc3[3] += part1.thread_elements()[1] * sc3;
+    }
+    #pragma clang loop unroll(full)
+    for (int e = 0; e < 4; ++e) {
+        const uint off = (e / 2) * (KS * 64) + ks * 64 + fm * 8 + fn + e % 2;
+        red_g[off] = acc1[e];
+        red_u[off] = acc3[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+// Fused S1+S3 MXFP8 1..8-vector MMA: single K-loop sharing xa/xb loads and 1 barrier
+// instead of 4 (0.0 ULP bit-exact with separate fp8_mma8 calls; caller sums red_g/red_u over KS).
+template <int K, int KS, int NB, typename W, typename S, typename X>
+__attribute__((always_inline)) inline void fp8_pair_mma8(
+    W w1, S s1, W w3, S s3, uint r0, X x, uint XS, uint lane, uint ks,
+    threadgroup float* red_g, threadgroup float* red_u) {
+    constexpr int G = K / 32;
+    static_assert(K % 32 == 0 && G % KS == 0 && NB >= 1 && NB <= 8, "K split must cover whole scale groups");
+    constexpr int GPS = G / KS;
+    const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+    const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
+    float acc1_0 = 0.0f, acc1_1 = 0.0f;
+    float acc3_0 = 0.0f, acc3_1 = 0.0f;
+    simdgroup_matrix<float, 8, 8> part, a, b;
+    const device uchar* w1row = reinterpret_cast<const device uchar*>(w1 + size_t(r0 + fm) * (K / 4));
+    const device uchar* w3row = reinterpret_cast<const device uchar*>(w3 + size_t(r0 + fm) * (K / 4));
+    const auto s1row = s1 + size_t(r0 + fm) * G;
+    const auto s3row = s3 + size_t(r0 + fm) * G;
+    const bool v0 = int(fn) < NB, v1 = int(fn + 1) < NB;
+    const auto x0 = x + size_t(v0 ? fn : 0) * XS;
+    const auto x1 = x + size_t(v1 ? fn + 1 : 0) * XS;
+    for (int g = int(ks) * GPS; g < int(ks + 1) * GPS; ++g) {
+        const uint base = uint(g) * 32;
+        const uint2 wb1 = *reinterpret_cast<const device uint2*>(w1row + base + 4 * fn);
+        const uint2 wb3 = *reinterpret_cast<const device uint2*>(w3row + base + 4 * fn);
+        const uint xo = base + 4 * fm;
+        const float4 xa_raw = load4(x0 + xo);
+        const float4 xb_raw = load4(x1 + xo);
+        const float4 xa = v0 ? xa_raw : float4(0.0f);
+        const float4 xb = v1 ? xb_raw : float4(0.0f);
+        part.thread_elements()[0] = 0.0f; part.thread_elements()[1] = 0.0f;
+        half2 hx02, hx13, hy02, hy13;
+        fp8_decode4_h2(wb1.x, hx02, hx13); fp8_decode4_h2(wb1.y, hy02, hy13);
+        const float2 fx02 = float2(hx02), fx13 = float2(hx13);
+        const float2 fy02 = float2(hy02), fy13 = float2(hy13);
+        const float wx1[4] = {fx02.x, fx13.x, fx02.y, fx13.y};
+        const float wy1[4] = {fy02.x, fy13.x, fy02.y, fy13.y};
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            a.thread_elements()[0] = wx1[j]; a.thread_elements()[1] = wy1[j];
+            b.thread_elements()[0] = xa[j]; b.thread_elements()[1] = xb[j];
+            simdgroup_multiply_accumulate(part, a, b, part);
+        }
+        const float sc1 = e8m0(s1row[g]) * 256.0f;
+        acc1_0 += part.thread_elements()[0] * sc1;
+        acc1_1 += part.thread_elements()[1] * sc1;
+        part.thread_elements()[0] = 0.0f; part.thread_elements()[1] = 0.0f;
+        half2 hx02_3, hx13_3, hy02_3, hy13_3;
+        fp8_decode4_h2(wb3.x, hx02_3, hx13_3); fp8_decode4_h2(wb3.y, hy02_3, hy13_3);
+        const float2 fx02_3 = float2(hx02_3), fx13_3 = float2(hx13_3);
+        const float2 fy02_3 = float2(hy02_3), fy13_3 = float2(hy13_3);
+        const float wx3[4] = {fx02_3.x, fx13_3.x, fx02_3.y, fx13_3.y};
+        const float wy3[4] = {fy02_3.x, fy13_3.x, fy02_3.y, fy13_3.y};
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            a.thread_elements()[0] = wx3[j]; a.thread_elements()[1] = wy3[j];
+            b.thread_elements()[0] = xa[j]; b.thread_elements()[1] = xb[j];
+            simdgroup_multiply_accumulate(part, a, b, part);
+        }
+        const float sc3 = e8m0(s3row[g]) * 256.0f;
+        acc3_0 += part.thread_elements()[0] * sc3;
+        acc3_1 += part.thread_elements()[1] * sc3;
+    }
+    const uint off = ks * 64 + fm * 8 + fn;
+    red_g[off] = acc1_0; red_g[off + 1] = acc1_1;
+    red_u[off] = acc3_0; red_u[off + 1] = acc3_1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 template <int K, int KS, int NB, int BITS, int GS, typename W, typename S, typename B, typename X>
@@ -553,6 +858,30 @@ inline void aff_mma16(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+// Per-simdgroup top-k (no threadgroup barrier) for multi-token 1-TG route+group.
+template <int NE, int K>
+__attribute__((always_inline)) inline void topk_select_sg(
+    const device float* scores, const device float* bias, thread int* chosen, uint lane) {
+    constexpr int PER = (NE + 31) / 32;
+    float v[PER];
+    for (int i = 0; i < PER; ++i) {
+        const uint e = lane + 32u * uint(i);
+        v[i] = e < uint(NE) ? scores[e] + bias[e] : -INFINITY;
+    }
+    for (int k = 0; k < K; ++k) {
+        float best = -INFINITY; int bi = 0x7FFFFFFF;
+        for (int i = 0; i < PER; ++i) {
+            const int e = int(lane) + 32 * i;
+            if (e < NE && (v[i] > best || (v[i] == best && e < bi))) { best = v[i]; bi = e; }
+        }
+        for (uint off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_xor(best, off); const int oi = simd_shuffle_xor(bi, off);
+            if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+        }
+        chosen[k] = bi;
+        for (int i = 0; i < PER; ++i) if (int(lane) + 32 * i == bi) v[i] = -INFINITY;
+    }
 }
 // Top-k of scores + bias with ties to the lower index (any tie order is spec-conformant).
 template <int NE, int K>
@@ -671,8 +1000,10 @@ _UP = r"""
     const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;
     if (slot < uint(TOPK)) {
         const uint e = uint(chosen[slot]);
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X, lane, u4);
+        R13_PAIR_ROWS(DIM, 4,
+                      w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM),
+                      w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM),
+                      row0, R1_X, lane, g4, u4);
     } else {
         S1_ROWS(DIM, 4, sw1, ss1, sb1, row0, xq, lane, g4);
         S3_ROWS(DIM, 4, sw3, ss3, sb3, row0, xq, lane, u4);
@@ -692,7 +1023,7 @@ _UP = r"""
         if (slot < uint(TOPK)) hb[at] = bfloat16_t(v);   // oQh w2 reads it rotated, unquantized
         else
 #endif
-        hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
+        store_aq(hq[at], act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f))));
     }
 """
 
@@ -705,7 +1036,7 @@ _DOWN = r"""
     const uint row0 = threadgroup_position_in_grid.x * 4;
     if (slot <= uint(TOPK)) {
         float acc[4];
-        const device float* hrow = hq + slot * INTER;
+        const auto hrow = hq + slot * INTER;
         if (slot < uint(TOPK)) {
             const uint e = uint(idx[slot]);
             R2_ROWS(INTER, 4, w2 + size_t(e) * DIM * R2_WPR(INTER), s2p + size_t(e) * DIM * R2_SPR(INTER), b2p + size_t(e) * DIM * R2_SPR(INTER), row0, R2_H + slot * INTER, lane, acc);
@@ -751,8 +1082,10 @@ _UP_NB = r"""
             }
         const uint e = uint(chosen[slot]);
         float g4[4], u4[4];
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
+        R13_PAIR_ROWS(DIM, 4,
+                      w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM),
+                      w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM),
+                      row0, R1_X + b * DIM, lane, g4, u4);
         if (lane < 4) {
             float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
             if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
@@ -767,7 +1100,7 @@ _UP_NB = r"""
 #if R2_OQH
             hb[at] = bfloat16_t(v);
 #else
-            hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
+            store_aq(hq[at], act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f))));
 #endif
         }
     } else {
@@ -784,11 +1117,11 @@ _UP_NB = r"""
         for (uint v = sg; v < uint(NB); v += 8) {
             const float y = hblock[v][lane];
             const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-            hqs[v * INTER + rb * 32 + lane] = act_quant_value(y, s);
+            store_aq(hqs[v * INTER + rb * 32 + lane], act_quant_value(y, s));
         }
     }
 """
-# _UP_NB with the shared expert on simdgroup matrices (fp8_mma8); routed path unchanged.
+# _UP_NB with the shared expert on simdgroup matrices (fp8_pair_mma8/16 or aff_mma8/16).
 _UP_NB_MMA = r"""
     threadgroup int chosen[8];
     threadgroup float hblock[NB][32];
@@ -810,8 +1143,10 @@ _UP_NB_MMA = r"""
             }
         const uint e = uint(chosen[slot]);
         float g4[4], u4[4];
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
+        R13_PAIR_ROWS(DIM, 4,
+                      w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM),
+                      w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM),
+                      row0, R1_X + b * DIM, lane, g4, u4);
         if (lane < 4) {
             float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
             if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
@@ -826,15 +1161,43 @@ _UP_NB_MMA = r"""
 #if R2_OQH
             hb[at] = bfloat16_t(v);
 #else
-            hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
+            store_aq(hq[at], act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f))));
 #endif
         }
     } else {
         // shared expert, 32 rows x NB tokens: 4 row tiles x 2 K-halves on the 8 simdgroups,
         // one column tile per 8 tokens
         constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
-        threadgroup float red[4][CT * 2 * 64], tg_g[CT][4][64], tg_u[CT][4][64];
         const uint t = sg / 2, ks = sg % 2, r0 = rb * 32 + t * 8;
+#if S13_PAIR_FP8
+        threadgroup float red_g[4][CT * 2 * 64], red_u[4][CT * 2 * 64];
+        if (CT > 1) {
+            fp8_pair_mma16<DIM, 2, NB16>(sw1, ss1, sw3, ss3, r0, xq, uint(DIM), lane, ks, red_g[t], red_u[t]);
+            for (uint i = tid; i < uint(32 * NB); i += 256) {
+                const uint r = i % 32, b = i / 32;
+                const uint t_i = r / 8, ct = b / 8, e = (r % 8) * 8 + b % 8;
+                float gv = 0.0f, uv = 0.0f;
+                gv += red_g[t_i][ct * 128 + e]; gv += red_g[t_i][ct * 128 + 64 + e];
+                uv += red_u[t_i][ct * 128 + e]; uv += red_u[t_i][ct * 128 + 64 + e];
+                float gate = float(bfloat16_t(gv)), up = float(bfloat16_t(uv));
+                if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+                hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+            }
+        } else {
+            fp8_pair_mma8<DIM, 2, NB0>(sw1, ss1, sw3, ss3, r0, xq, uint(DIM), lane, ks, red_g[t], red_u[t]);
+            for (uint i = tid; i < uint(32 * NB); i += 256) {
+                const uint r = i % 32, b = i / 32;
+                const uint t_i = r / 8, e = (r % 8) * 8 + b % 8;
+                float gv = 0.0f, uv = 0.0f;
+                gv += red_g[t_i][e]; gv += red_g[t_i][64 + e];
+                uv += red_u[t_i][e]; uv += red_u[t_i][64 + e];
+                float gate = float(bfloat16_t(gv)), up = float(bfloat16_t(uv));
+                if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+                hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+            }
+        }
+#else
+        threadgroup float red[4][CT * 2 * 64], tg_g[CT][4][64], tg_u[CT][4][64];
         if (CT > 1) {
             S1_MMA16(DIM, 2, NB16, sw1, ss1, sb1, r0, xq, uint(DIM), lane, ks, red[t], tg_g[0][t], tg_g[CT - 1][t]);
             S3_MMA16(DIM, 2, NB16, sw3, ss3, sb3, r0, xq, uint(DIM), lane, ks, red[t], tg_u[0][t], tg_u[CT - 1][t]);
@@ -849,11 +1212,12 @@ _UP_NB_MMA = r"""
             if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
             hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint v = sg; v < uint(NB); v += 8) {
             const float y = hblock[v][lane];
             const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-            hqs[v * INTER + rb * 32 + lane] = act_quant_value(y, s);
+            store_aq(hqs[v * INTER + rb * 32 + lane], act_quant_value(y, s));
         }
     }
 """
@@ -878,8 +1242,10 @@ _UP_NB_ROUTED = r"""
         }
     const uint e = uint(chosen[slot]);
     float g4[4], u4[4];
-    R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-    R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
+    R13_PAIR_ROWS(DIM, 4,
+                  w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM),
+                  w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM),
+                  row0, R1_X + b * DIM, lane, g4, u4);
     if (lane < 4) {
         float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
         if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
@@ -894,7 +1260,7 @@ _UP_NB_ROUTED = r"""
 #if R2_OQH
         hb[at] = bfloat16_t(v);
 #else
-        hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
+        store_aq(hq[at], act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f))));
 #endif
     }
 """
@@ -923,10 +1289,10 @@ _DOWN_R_NB = r"""
 # i.e. _DOWN's slot-order sum with the shared expert last.
 _DOWN_S_NB = r"""
     const uint lane = thread_index_in_simdgroup;
-    const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
-    float acc[4 * NB];
-    S2_ROWS_NB(INTER, 4, NB, sw2, ss2, sb2, row0, hqs, uint(INTER), lane, acc);
-    if (lane < 4)
+    const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * R;
+    float acc[R * NB];
+    S2_ROWS_NB(INTER, R, NB, sw2, ss2, sb2, row0, hqs, uint(INTER), lane, acc);
+    if (lane < uint(R))
         for (int b = 0; b < NB; ++b)
             out[b * DIM + row0 + lane] = bfloat16_t(partial[b * DIM + row0 + lane] + float(bfloat16_t(acc[lane * NB + b])));
 """
@@ -942,6 +1308,478 @@ _DOWN_S_NB_MMA = r"""
     for (uint i = tid; i < uint(8 * NB); i += 64) {
         const uint r = i % 8, b = i / 8;
         out[b * DIM + r0 + r] = bfloat16_t(partial[b * DIM + r0 + r] + float(bfloat16_t(tile[b / 8][r * 8 + b % 8])));
+    }
+"""
+
+# ---- Barrier-free L1-cached grouped MXFP4 decode MoE (2 <= NB <= 16, zero host sync) --------
+# 1-TG fused route + LPT grouper: NB simdgroups run topk_select_sg in parallel, then lane 0
+# groups repeated experts up to CMAX (splitting 6 -> 3+3, 5 -> 4+1) in descending cnt order.
+_ROUTE_GROUP_C = r"""
+    constexpr int MAX_R = NB * TOPK;
+    constexpr int STRIDE = 2 + CMAX;
+    threadgroup int r_exp[MAX_R];
+    threadgroup int u_exp[MAX_R];
+    threadgroup int u_cnt[MAX_R];
+    threadgroup int u_head[MAX_R];
+    threadgroup int next_r[MAX_R];
+    threadgroup int g_exp[MAX_R];
+    threadgroup int g_cnt[MAX_R];
+    threadgroup int g_routes[MAX_R * CMAX];
+    const uint lane = thread_index_in_simdgroup;
+    const uint b = simdgroup_index_in_threadgroup;
+    if (b < uint(NB)) {
+        const device float* sc_b = scores + size_t(b) * NE;
+        int chosen[TOPK];
+        topk_select_sg<NE, TOPK>(sc_b, bias, chosen, lane);
+        if (lane == 0u) {
+            float wsum = 0.0f;
+            for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
+            for (int j = 0; j < TOPK; ++j) {
+                const uint r = b * uint(TOPK) + uint(j);
+                out_idx[r] = chosen[j];
+                out_w[r] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
+                r_exp[r] = chosen[j];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (b == 0u && lane == 0u) {
+        int n_u = 0;
+        for (int r = 0; r < MAX_R; ++r) {
+            const int ex = r_exp[r];
+            int found = -1;
+            for (int i = 0; i < n_u; ++i) {
+                if (u_exp[i] == ex) { found = i; break; }
+            }
+            if (found >= 0) {
+                next_r[r] = u_head[found];
+                u_head[found] = r;
+                u_cnt[found] += 1;
+            } else {
+                u_exp[n_u] = ex;
+                u_cnt[n_u] = 1;
+                u_head[n_u] = r;
+                next_r[r] = -1;
+                ++n_u;
+            }
+        }
+        int n_g = 0;
+        for (int i = 0; i < n_u; ++i) {
+            int rem = u_cnt[i];
+            int cur = u_head[i];
+            const int ex = u_exp[i];
+            while (rem > 0) {
+                int take;
+                if (rem <= CMAX) take = rem;
+                else if (CMAX == 4 && rem == 6) take = 3;
+                else if (CMAX == 4 && rem == 5) take = 4;
+                else take = CMAX;
+                g_exp[n_g] = ex;
+                g_cnt[n_g] = take;
+                for (int m = 0; m < take; ++m) {
+                    g_routes[n_g * CMAX + m] = cur;
+                    cur = next_r[cur];
+                }
+                ++n_g;
+                rem -= take;
+            }
+        }
+        int out_g = 0;
+        for (int tc = CMAX; tc >= 1; --tc) {
+            for (int i = 0; i < n_g; ++i) {
+                if (g_cnt[i] == tc) {
+                    const int base = 1 + out_g * STRIDE;
+                    gmeta[base + 0] = g_exp[i];
+                    gmeta[base + 1] = tc;
+                    for (int m = 0; m < tc; ++m) gmeta[base + 2 + m] = g_routes[i * CMAX + m];
+                    ++out_g;
+                }
+            }
+        }
+        gmeta[0] = out_g;
+    }
+"""
+
+_GROUPED_HELPERS = r"""
+// Barrier-free L1-cached fused w1+w3 grouped MXFP4 helper (C=2, ROWS=2): streams q=0..NW-1
+// with hoisted packed xq outside the r-loop and shiftless fp4_decode8_h2, keeping live
+// registers spill-free on Apple G14 while preserving 0.0 ULP bit-exact order vs fp4_rows.
+template <int K, int ROWS, typename W, typename S, typename X>
+__attribute__((always_inline)) inline void fp4_pair_grouped_c2_h2(
+    W w1, S s1, W w3, S s3, uint row0, X x, uint XS,
+    uint t0, uint t1, uint lane, thread float* g_acc, thread float* u_acc
+) {
+    constexpr int NW = (K % 512 == 0) ? 2 : 1;
+    static_assert(K % 32 == 0, "K must be a multiple of 32");
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS * 2; ++i) { g_acc[i] = 0.0f; u_acc[i] = 0.0f; }
+    for (uint k = lane * uint(8 * NW); k < uint(K); k += uint(256 * NW)) {
+        float a[ROWS * 2], b[ROWS * 2];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < ROWS * 2; ++i) { a[i] = 0.0f; b[i] = 0.0f; }
+        #pragma clang loop unroll(full)
+        for (int q = 0; q < NW; ++q) {
+            const auto xp0 = load8_pk(x + size_t(t0) * XS + k + 8 * q);
+            const auto xp1 = load8_pk(x + size_t(t1) * XS + k + 8 * q);
+            float4 u0, u1, v0, v1;
+            unpack8_pk(xp0, u0, u1);
+            unpack8_pk(xp1, v0, v1);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < ROWS; ++r) {
+                half2 h0, h1, h2, h3;
+                fp4_decode8_h2(w1[size_t(row0 + r) * (K / 8) + k / 8 + q], h0, h1, h2, h3);
+                const float2 f0 = float2(h0), f1 = float2(h1), f2 = float2(h2), f3 = float2(h3);
+                float d0 = a[r * 2 + 0], d1 = a[r * 2 + 1];
+                d0 += f0.x * u0.x; d0 += f1.x * u0.y; d0 += f2.x * u0.z; d0 += f3.x * u0.w;
+                d0 += f0.y * u1.x; d0 += f1.y * u1.y; d0 += f2.y * u1.z; d0 += f3.y * u1.w;
+                d1 += f0.x * v0.x; d1 += f1.x * v0.y; d1 += f2.x * v0.z; d1 += f3.x * v0.w;
+                d1 += f0.y * v1.x; d1 += f1.y * v1.y; d1 += f2.y * v1.z; d1 += f3.y * v1.w;
+                a[r * 2 + 0] = d0; a[r * 2 + 1] = d1;
+
+                fp4_decode8_h2(w3[size_t(row0 + r) * (K / 8) + k / 8 + q], h0, h1, h2, h3);
+                const float2 g0 = float2(h0), g1 = float2(h1), g2 = float2(h2), g3 = float2(h3);
+                float e0 = b[r * 2 + 0], e1 = b[r * 2 + 1];
+                e0 += g0.x * u0.x; e0 += g1.x * u0.y; e0 += g2.x * u0.z; e0 += g3.x * u0.w;
+                e0 += g0.y * u1.x; e0 += g1.y * u1.y; e0 += g2.y * u1.z; e0 += g3.y * u1.w;
+                e1 += g0.x * v0.x; e1 += g1.x * v0.y; e1 += g2.x * v0.z; e1 += g3.x * v0.w;
+                e1 += g0.y * v1.x; e1 += g1.y * v1.y; e1 += g2.y * v1.z; e1 += g3.y * v1.w;
+                b[r * 2 + 0] = e0; b[r * 2 + 1] = e1;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < ROWS; ++r) {
+            const float sc1 = e8m0(s1[size_t(row0 + r) * (K / 32) + k / 32]);
+            const float sc3 = e8m0(s3[size_t(row0 + r) * (K / 32) + k / 32]);
+            g_acc[r * 2 + 0] += (a[r * 2 + 0] * 16384.0f) * sc1;
+            g_acc[r * 2 + 1] += (a[r * 2 + 1] * 16384.0f) * sc1;
+            u_acc[r * 2 + 0] += (b[r * 2 + 0] * 16384.0f) * sc3;
+            u_acc[r * 2 + 1] += (b[r * 2 + 1] * 16384.0f) * sc3;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS * 2; ++i) {
+        g_acc[i] = simd_sum(g_acc[i]);
+        u_acc[i] = simd_sum(u_acc[i]);
+    }
+}
+
+template <int K, int ROWS, typename W, typename S, typename X>
+__attribute__((always_inline)) inline void fp4_down_c2_h2(
+    W w, S s, uint row0, X x, uint XS,
+    uint r0, uint r1, uint lane, thread float* a0_out, thread float* a1_out
+) {
+    constexpr int NW = (K % 512 == 0) ? 2 : 1;
+    static_assert(K % 32 == 0, "K must be a multiple of 32");
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; ++r) { a0_out[r] = 0.0f; a1_out[r] = 0.0f; }
+    for (uint k = lane * uint(8 * NW); k < uint(K); k += uint(256 * NW)) {
+        float4 uv0[2 * NW], uv1[2 * NW];
+        #pragma clang loop unroll(full)
+        for (int q = 0; q < NW; ++q) {
+            load8(x + size_t(r0) * XS + k + 8 * q, uv0[2 * q], uv0[2 * q + 1]);
+            load8(x + size_t(r1) * XS + k + 8 * q, uv1[2 * q], uv1[2 * q + 1]);
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < ROWS; ++r) {
+            const auto wr = w + size_t(row0 + r) * (K / 8) + k / 8;
+            float a0 = 0.0f, a1 = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int q = 0; q < NW; ++q) {
+                half2 h0, h1, h2, h3;
+                fp4_decode8_h2(wr[q], h0, h1, h2, h3);
+                const float2 f0 = float2(h0), f1 = float2(h1), f2 = float2(h2), f3 = float2(h3);
+                const float4 u0 = uv0[2 * q], u1 = uv0[2 * q + 1];
+                a0 += f0.x * u0.x; a0 += f1.x * u0.y; a0 += f2.x * u0.z; a0 += f3.x * u0.w;
+                a0 += f0.y * u1.x; a0 += f1.y * u1.y; a0 += f2.y * u1.z; a0 += f3.y * u1.w;
+                const float4 v0 = uv1[2 * q], v1 = uv1[2 * q + 1];
+                a1 += f0.x * v0.x; a1 += f1.x * v0.y; a1 += f2.x * v0.z; a1 += f3.x * v0.w;
+                a1 += f0.y * v1.x; a1 += f1.y * v1.y; a1 += f2.y * v1.z; a1 += f3.y * v1.w;
+            }
+            const float sc = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
+            a0_out[r] += (a0 * 16384.0f) * sc;
+            a1_out[r] += (a1 * 16384.0f) * sc;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; ++r) {
+        a0_out[r] = simd_sum(a0_out[r]);
+        a1_out[r] = simd_sum(a1_out[r]);
+    }
+}
+
+template <int K, int ROWS, int C, typename W, typename S, typename X>
+__attribute__((always_inline)) inline void fp4_down_c_h2(
+    W w, S s, uint row0, X x, uint XS,
+    const thread uint* routes, uint lane, thread float* acc
+) {
+    constexpr int NW = (K % 512 == 0) ? 2 : 1;
+    static_assert(K % 32 == 0, "K must be a multiple of 32");
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS * C; ++i) acc[i] = 0.0f;
+    for (uint k = lane * uint(8 * NW); k < uint(K); k += uint(256 * NW)) {
+        decltype(load8_pk(x)) xp[C][NW];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < C; ++m) {
+            const auto xm = x + size_t(routes[m]) * XS + k;
+            #pragma clang loop unroll(full)
+            for (int q = 0; q < NW; ++q) xp[m][q] = load8_pk(xm + 8 * q);
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < ROWS; ++r) {
+            const auto wr = w + size_t(row0 + r) * (K / 8) + k / 8;
+            float a[C];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < C; ++m) a[m] = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int q = 0; q < NW; ++q) {
+                half2 h0, h1, h2, h3;
+                fp4_decode8_h2(wr[q], h0, h1, h2, h3);
+                const float2 f0 = float2(h0), f1 = float2(h1), f2 = float2(h2), f3 = float2(h3);
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < C; ++m) {
+                    float4 x0, x1;
+                    unpack8_pk(xp[m][q], x0, x1);
+                    a[m] += f0.x * x0.x; a[m] += f1.x * x0.y; a[m] += f2.x * x0.z; a[m] += f3.x * x0.w;
+                    a[m] += f0.y * x1.x; a[m] += f1.y * x1.y; a[m] += f2.y * x1.z; a[m] += f3.y * x1.w;
+                }
+            }
+            const float sc = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < C; ++m) acc[r * C + m] += (a[m] * 16384.0f) * sc;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS * C; ++i) acc[i] = simd_sum(acc[i]);
+}
+"""
+
+_UP_NB_SHARED = r"""
+    threadgroup float hblock[NB][32];
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint rb = threadgroup_position_in_grid.y;
+    const uint row0 = rb * 32 + sg * 4;
+    float g4[4 * NB], u4[4 * NB];
+    S1_ROWS_NB(DIM, 4, NB, sw1, ss1, sb1, row0, xq, uint(DIM), lane, g4);
+    S3_ROWS_NB(DIM, 4, NB, sw3, ss3, sb3, row0, xq, uint(DIM), lane, u4);
+    if (lane < 4)
+        for (int b = 0; b < NB; ++b) {
+            float gate = float(bfloat16_t(g4[lane * NB + b])), up = float(bfloat16_t(u4[lane * NB + b]));
+            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+            hblock[b][sg * 4 + lane] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint v = sg; v < uint(NB); v += 8) {
+        const float y = hblock[v][lane];
+        const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+        store_aq(hqs[v * INTER + rb * 32 + lane], act_quant_value(y, s));
+    }
+"""
+
+_UP_NB_SHARED_MMA = r"""
+    threadgroup float hblock[NB][32];
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint rb = threadgroup_position_in_grid.y;
+    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
+    const uint t = sg / 2, ks = sg % 2, r0 = rb * 32 + t * 8;
+#if S13_PAIR_FP8
+    threadgroup float red_g[4][CT * 2 * 64], red_u[4][CT * 2 * 64];
+    if (CT > 1) {
+        fp8_pair_mma16<DIM, 2, NB16>(sw1, ss1, sw3, ss3, r0, xq, uint(DIM), lane, ks, red_g[t], red_u[t]);
+        for (uint i = tid; i < uint(32 * NB); i += 256) {
+            const uint r = i % 32, b = i / 32;
+            const uint t_i = r / 8, ct = b / 8, e = (r % 8) * 8 + b % 8;
+            float gv = 0.0f, uv = 0.0f;
+            gv += red_g[t_i][ct * 128 + e]; gv += red_g[t_i][ct * 128 + 64 + e];
+            uv += red_u[t_i][ct * 128 + e]; uv += red_u[t_i][ct * 128 + 64 + e];
+            float gate = float(bfloat16_t(gv)), up = float(bfloat16_t(uv));
+            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+            hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+        }
+    } else {
+        fp8_pair_mma8<DIM, 2, NB0>(sw1, ss1, sw3, ss3, r0, xq, uint(DIM), lane, ks, red_g[t], red_u[t]);
+        for (uint i = tid; i < uint(32 * NB); i += 256) {
+            const uint r = i % 32, b = i / 32;
+            const uint t_i = r / 8, e = (r % 8) * 8 + b % 8;
+            float gv = 0.0f, uv = 0.0f;
+            gv += red_g[t_i][e]; gv += red_g[t_i][64 + e];
+            uv += red_u[t_i][e]; uv += red_u[t_i][64 + e];
+            float gate = float(bfloat16_t(gv)), up = float(bfloat16_t(uv));
+            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+            hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+        }
+    }
+#else
+    threadgroup float red[4][CT * 2 * 64], tg_g[CT][4][64], tg_u[CT][4][64];
+    if (CT > 1) {
+        S1_MMA16(DIM, 2, NB16, sw1, ss1, sb1, r0, xq, uint(DIM), lane, ks, red[t], tg_g[0][t], tg_g[CT - 1][t]);
+        S3_MMA16(DIM, 2, NB16, sw3, ss3, sb3, r0, xq, uint(DIM), lane, ks, red[t], tg_u[0][t], tg_u[CT - 1][t]);
+    } else {
+        S1_MMA8(DIM, 2, NB0, sw1, ss1, sb1, r0, xq, uint(DIM), lane, ks, red[t], tg_g[0][t]);
+        S3_MMA8(DIM, 2, NB0, sw3, ss3, sb3, r0, xq, uint(DIM), lane, ks, red[t], tg_u[0][t]);
+    }
+    for (uint i = tid; i < uint(32 * NB); i += 256) {
+        const uint r = i % 32, b = i / 32;
+        const uint e = (r % 8) * 8 + b % 8;
+        float gate = float(bfloat16_t(tg_g[b / 8][r / 8][e])), up = float(bfloat16_t(tg_u[b / 8][r / 8][e]));
+        if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+        hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+    }
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint v = sg; v < uint(NB); v += 8) {
+        const float y = hblock[v][lane];
+        const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+        store_aq(hqs[v * INTER + rb * 32 + lane], act_quant_value(y, s));
+    }
+"""
+
+_UP_NB_ROUTED_GROUPED_C = r"""
+    const uint g = threadgroup_position_in_grid.x;
+    if (g >= uint(gmeta[0])) return;
+    threadgroup float tgbuf[2][32];
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint rb = threadgroup_position_in_grid.y;
+    const uint row0 = rb * 32 + sg * 4;
+    constexpr uint STRIDE = 2u + uint(CMAX);
+    const uint base = 1u + g * STRIDE;
+    const uint e = uint(gmeta[base + 0]);
+    const int cnt = gmeta[base + 1];
+    const float limv = limit[0];
+    const auto w1_e = w1 + size_t(e) * INTER * (DIM / 8);
+    const auto s1_e = s1p + size_t(e) * INTER * (DIM / 32);
+    const auto w3_e = w3 + size_t(e) * INTER * (DIM / 8);
+    const auto s3_e = s3p + size_t(e) * INTER * (DIM / 32);
+    int m = 0;
+    while (m + 1 < cnt) {
+        const uint r0 = uint(gmeta[base + 2 + m]);
+        const uint r1 = uint(gmeta[base + 2 + m + 1]);
+        const uint t0 = r0 / uint(TOPK), t1 = r1 / uint(TOPK);
+        const float rw0 = route_w[r0], rw1 = route_w[r1];
+        if (m > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int p = 0; p < 2; ++p) {
+            float g2[4], u2[4];
+            fp4_pair_grouped_c2_h2<DIM, 2>(w1_e, s1_e, w3_e, s3_e, row0 + uint(p * 2), xq, uint(DIM), t0, t1, lane, g2, u2);
+            if (lane < 2) {
+                float ga0 = float(bfloat16_t(g2[lane * 2 + 0])), up0 = float(bfloat16_t(u2[lane * 2 + 0]));
+                float ga1 = float(bfloat16_t(g2[lane * 2 + 1])), up1 = float(bfloat16_t(u2[lane * 2 + 1]));
+                if (limv > 0.0f) {
+                    up0 = clamp(up0, -limv, limv); ga0 = min(ga0, limv);
+                    up1 = clamp(up1, -limv, limv); ga1 = min(ga1, limv);
+                }
+                tgbuf[0][sg * 4 + p * 2 + lane] = float(bfloat16_t(rw0 * (ga0 / (1.0f + metal::precise::exp(-ga0)) * up0)));
+                tgbuf[1][sg * 4 + p * 2 + lane] = float(bfloat16_t(rw1 * (ga1 / (1.0f + metal::precise::exp(-ga1)) * up1)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 2) {
+            const float v = tgbuf[sg][lane];
+            const uint rr = sg == 0 ? r0 : r1;
+            store_aq(hq[size_t(rr) * INTER + rb * 32 + lane], act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f))));
+        }
+        m += 2;
+    }
+    if (m < cnt) {
+        const uint r0 = uint(gmeta[base + 2 + m]);
+        const uint t0 = r0 / uint(TOPK);
+        const float rw0 = route_w[r0];
+        if (m > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        float g4[4], u4[4];
+        fp4_pair_rows<DIM, 4>(w1_e, s1_e, w3_e, s3_e, row0, xq + size_t(t0) * DIM, lane, g4, u4);
+        if (lane < 4) {
+            float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
+            if (limv > 0.0f) { up = clamp(up, -limv, limv); gate = min(gate, limv); }
+            tgbuf[0][sg * 4 + lane] = float(bfloat16_t(rw0 * (gate / (1.0f + metal::precise::exp(-gate)) * up)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float v = tgbuf[0][lane];
+            store_aq(hq[size_t(r0) * INTER + rb * 32 + lane], act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f))));
+        }
+    }
+"""
+
+_DOWN_R_NB_GROUPED_C = r"""
+    const uint g = threadgroup_position_in_grid.x;
+    if (g >= uint(gmeta[0])) return;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint rb = threadgroup_position_in_grid.y;
+    const uint row0 = rb * (8 * DR) + sg * DR;
+    if (row0 >= uint(DIM)) return;
+    constexpr uint STRIDE = 2u + uint(CMAX);
+    const uint base = 1u + g * STRIDE;
+    const uint e = uint(gmeta[base + 0]);
+    const int cnt = gmeta[base + 1];
+    uint rs[CMAX];
+    for (int m = 0; m < cnt; ++m) rs[m] = uint(gmeta[base + 2 + m]);
+    const auto w2_e = w2 + size_t(e) * DIM * (INTER / 8);
+    const auto s2_e = s2p + size_t(e) * DIM * (INTER / 32);
+    if (cnt == 1) {
+        float acc[DR];
+        fp4_rows<INTER, DR>(w2_e, s2_e, row0, hq + size_t(rs[0]) * INTER, lane, acc);
+        if (lane < uint(DR)) route_out[size_t(rs[0]) * DIM + row0 + lane] = bfloat16_t(acc[lane]);
+    } else if (cnt == 2) {
+        float a0[DR], a1[DR];
+        fp4_down_c2_h2<INTER, DR>(w2_e, s2_e, row0, hq, uint(INTER), rs[0], rs[1], lane, a0, a1);
+        if (lane < uint(DR)) {
+            route_out[size_t(rs[0]) * DIM + row0 + lane] = bfloat16_t(a0[lane]);
+            route_out[size_t(rs[1]) * DIM + row0 + lane] = bfloat16_t(a1[lane]);
+        }
+    } else if (CMAX >= 3 && cnt == 3) {
+        constexpr int SUB = DR / 2;
+        for (int p = 0; p < 2; ++p) {
+            float acc[SUB * 3];
+            fp4_down_c_h2<INTER, SUB, 3>(w2_e, s2_e, row0 + uint(p * SUB), hq, uint(INTER), rs, lane, acc);
+            if (lane < uint(SUB)) {
+                for (int m = 0; m < 3; ++m)
+                    route_out[size_t(rs[m]) * DIM + row0 + uint(p * SUB) + lane] = bfloat16_t(acc[lane * 3 + m]);
+            }
+        }
+    } else if (CMAX >= 4) {
+        constexpr int SUB = DR / 2;
+        for (int p = 0; p < 2; ++p) {
+            float acc[SUB * 4];
+            fp4_down_c_h2<INTER, SUB, 4>(w2_e, s2_e, row0 + uint(p * SUB), hq, uint(INTER), rs, lane, acc);
+            if (lane < uint(SUB)) {
+                for (int m = 0; m < 4; ++m)
+                    route_out[size_t(rs[m]) * DIM + row0 + uint(p * SUB) + lane] = bfloat16_t(acc[lane * 4 + m]);
+            }
+        }
+    }
+"""
+
+_DOWN_S_NB_RES_REDUCE = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * R;
+    float acc[R * NB];
+    S2_ROWS_NB(INTER, R, NB, sw2, ss2, sb2, row0, hqs, uint(INTER), lane, acc);
+    if (lane < uint(R)) {
+        const uint row = row0 + lane;
+        for (int b = 0; b < NB; ++b) {
+            float total = 0.0f;
+            for (int s = 0; s < TOPK; ++s)
+                total += float(route_out[size_t(uint(b) * TOPK + uint(s)) * DIM + row]);
+            out[uint(b) * DIM + row] = bfloat16_t(total + float(bfloat16_t(acc[lane * NB + b])));
+        }
+    }
+"""
+
+_DOWN_S_NB_RES_REDUCE_MMA = r"""
+    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
+    threadgroup float red[CT * 2 * 64], tile[CT][64];
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
+    const uint r0 = threadgroup_position_in_grid.x * 8;
+    if (CT > 1) S2_MMA16(INTER, 2, NB16, sw2, ss2, sb2, r0, hqs, uint(INTER), lane, sg, red, tile[0], tile[CT - 1]);
+    else S2_MMA8(INTER, 2, NB0, sw2, ss2, sb2, r0, hqs, uint(INTER), lane, sg, red, tile[0]);
+    for (uint i = tid; i < uint(8 * NB); i += 64) {
+        const uint r = i % 8, b = i / 8;
+        const uint row = r0 + r;
+        float total = 0.0f;
+        for (int s = 0; s < TOPK; ++s)
+            total += float(route_out[size_t(b * TOPK + uint(s)) * DIM + row]);
+        out[b * DIM + row] = bfloat16_t(total + float(bfloat16_t(tile[b / 8][r * 8 + b % 8])));
     }
 """
 
@@ -1028,8 +1866,18 @@ def format_macros(roles):
             f"#define {role}_OQH {int(mode == 'oqh')}",
         ]
     # oQh routed experts read their inputs rotated: xr for w1 / w3, hr for w2.
+    by_role = dict(roles)
     oqh = {role: mode == "oqh" for role, (mode, _, _) in roles}
+    r13_mxfp4 = by_role.get("R1") == MXFP4 and by_role.get("R3") == MXFP4
+    s13_mxfp8 = by_role.get("S1") == MXFP8 and by_role.get("S3") == MXFP8
+    pair_rows = (
+        "fp4_pair_rows<K_, R_>(w1_, s1_, w3_, s3_, r0_, x_, l_, ga_, ua_)"
+        if r13_mxfp4
+        else "R1_ROWS(K_, R_, w1_, s1_, b1_, r0_, x_, l_, ga_); R3_ROWS(K_, R_, w3_, s3_, b3_, r0_, x_, l_, ua_)"
+    )
     lines += [
+        f"#define R13_PAIR_ROWS(K_, R_, w1_, s1_, b1_, w3_, s3_, b3_, r0_, x_, l_, ga_, ua_) {pair_rows}",
+        f"#define S13_PAIR_FP8 {int(s13_mxfp8)}",
         f"#define R1_X {'xr' if oqh.get('R1') else 'xq'}",
         f"#define R2_H {'hr' if oqh.get('R2') else 'hq'}",
     ]
@@ -1139,6 +1987,38 @@ def _kernels_nb(mma, formats):
     return up, down_r, down_s
 
 
+@cache
+def _kernels_nb_grouped_res(mma, formats):
+    header = format_macros(zip(_ROLES, formats)) + _HEADER + _GROUPED_HELPERS
+    tag = format_tag(formats)
+    route_grp = mx.fast.metal_kernel(
+        name="v41_decode_moe_route_group_c",
+        input_names=["scores", "bias", "route_scale"],
+        output_names=["out_idx", "out_w", "gmeta"],
+        source=_ROUTE_GROUP_C, header=_HEADER)
+    up_s = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_up_nb_shared_{'mma_' if mma else ''}{tag}",
+        input_names=["limit", "xq", "sw1", "ss1", "sb1", "sw3", "ss3", "sb3"],
+        output_names=["hqs"],
+        source=_UP_NB_SHARED_MMA if mma else _UP_NB_SHARED, header=header)
+    up_g = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_up_nb_routed_grpc_{tag}",
+        input_names=["gmeta", "route_w", "limit", "xq", "w1", "s1p", "w3", "s3p"],
+        output_names=["hq"],
+        source=_UP_NB_ROUTED_GROUPED_C, header=header)
+    down_g = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_down_routed_nb_grpc_{tag}",
+        input_names=["hq", "gmeta", "w2", "s2p"],
+        output_names=["route_out"],
+        source=_DOWN_R_NB_GROUPED_C, header=header)
+    down_s_red = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_down_shared_nb_{'mma_' if mma else ''}res_red_{tag}",
+        input_names=["hqs", "route_out", "sw2", "ss2", "sb2"],
+        output_names=["out"],
+        source=_DOWN_S_NB_RES_REDUCE_MMA if mma else _DOWN_S_NB_RES_REDUCE, header=header)
+    return route_grp, up_s, up_g, down_g, down_s_red
+
+
 def fused_decode_moe_nb(moe, x, config, mma=None):
     """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs). Returns [NB, dim] bf16; each
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
@@ -1170,7 +2050,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
             output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)]
             + [(nb * topk * inter,)] * rot_h,
-            output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+            output_dtypes=[mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
         hqs = DN.shared_up_nax(xq.reshape(nb, dim), s, lim, config)
         partial = down_r(
             inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
@@ -1179,8 +2059,55 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
         out = DN.shared_down_nax(hqs, partial, s, config)
         return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
+    if (
+        2 <= nb <= 16
+        and nb * topk <= 128
+        and not rot_x
+        and not rot_h
+        and formats[0] == MXFP4
+        and formats[1] == MXFP4
+        and formats[2] == MXFP4
+        and dim % 32 == 0
+        and inter % 32 == 0
+    ):
+        cmax = 4
+        n_routes = nb * topk
+        lim = _const((config.swiglu_limit,))
+        scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16)
+        route_grp, up_s, up_g, down_g, down_s_red = _kernels_nb_grouped_res(mma, formats)
+        idx, w, gmeta = route_grp(
+            inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
+            template=[("NE", ne), ("TOPK", topk), ("NB", nb), ("CMAX", cmax)],
+            grid=(nb * 32, 1, 1), threadgroup=(nb * 32, 1, 1),
+            output_shapes=[(n_routes,), (n_routes,), (1 + n_routes * (2 + cmax),)],
+            output_dtypes=[mx.int32, mx.float32, mx.int32])
+        hqs = up_s(
+            inputs=[lim, xq, *_parts(s.w1), *_parts(s.w3)],
+            template=[("DIM", dim), ("INTER", inter), ("NB", nb)],
+            grid=(256, inter // 32, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(nb * inter,)], output_dtypes=[mx.bfloat16])[0]
+        hq = up_g(
+            inputs=[gmeta, w, lim, xq, e.w1.weight, e.w1.scales, e.w3.weight, e.w3.scales],
+            template=[("DIM", dim), ("INTER", inter), ("TOPK", topk), ("CMAX", cmax)],
+            grid=(n_routes * 256, inter // 32, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(n_routes * inter,)], output_dtypes=[mx.bfloat16])[0]
+        dr_g = 8 if dim % 64 == 0 else 4
+        route_out = down_g(
+            inputs=[hq, gmeta, e.w2.weight, e.w2.scales],
+            template=[("DIM", dim), ("INTER", inter), ("DR", dr_g), ("CMAX", cmax)],
+            grid=(n_routes * 256, dim // (8 * dr_g), 1), threadgroup=(256, 1, 1),
+            output_shapes=[(n_routes * dim,)], output_dtypes=[mx.bfloat16])[0]
+        s2_r = 2 if (not mma and nb >= 4) else 4
+        s2_grid = (dim // 8 * 64, 1, 1) if mma else (dim // (2 * s2_r) * 64, 1, 1)
+        s2_tmpl = [("DIM", dim), ("INTER", inter), ("NB", nb), ("TOPK", topk)] + ([] if mma else [("R", s2_r)])
+        out = down_s_red(
+            inputs=[hqs, route_out, *_parts(s.w2)],
+            template=s2_tmpl,
+            grid=s2_grid, threadgroup=(64, 1, 1),
+            output_shapes=[(nb * dim,)], output_dtypes=[mx.bfloat16])[0]
+        return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
     up_k, down_r, down_s = _kernels_nb(mma, formats)
-    scores, xq = _gate(moe, x, config)
+    scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16)
     hq, hqs, idx, w, *hb = up_k(
         inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
                 *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)] + ([e.w1.rotate(x)] if rot_x else []),
@@ -1188,16 +2115,19 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
         grid=((nb * topk + 1) * 256, inter // 32, 1), threadgroup=(256, 1, 1),
         output_shapes=[(nb * topk * inter,), (nb * inter,), (nb * topk,), (nb * topk,)]
         + [(nb * topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
     partial = down_r(
         inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
         output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
+    s2_r = 2 if (not mma and nb >= 4) else 4
+    s2_grid = (dim // 8 * 64, 1, 1) if mma else (dim // (2 * s2_r) * 64, 1, 1)
+    s2_tmpl = [("DIM", dim), ("INTER", inter), ("NB", nb)] + ([] if mma else [("R", s2_r)])
     out = down_s(
         inputs=[hqs, partial, *_parts(s.w2)],
-        template=[("DIM", dim), ("INTER", inter), ("NB", nb)],
-        grid=(dim // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
+        template=s2_tmpl,
+        grid=s2_grid, threadgroup=(64, 1, 1),
         output_shapes=[(nb * dim,)], output_dtypes=[mx.bfloat16])[0]
     return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
 
@@ -1251,7 +2181,7 @@ def fused_decode_moe(moe, x, config):
     formats = _formats(moe)
     up_k, down_k = _kernels(formats)
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
-    scores, xq = _gate(moe, x.reshape(1, -1), config)
+    scores, xq = _gate(moe, x.reshape(1, -1), config, xq_dtype=mx.bfloat16)
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
     hq, idx, w, *hb = up_k(
@@ -1262,7 +2192,7 @@ def fused_decode_moe(moe, x, config):
         template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(inter // 32 * 256, topk + 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[((topk + 1) * inter,), (topk,), (topk,)] + [(topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        output_dtypes=[mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
     out = down_k(
         inputs=[hq, idx, *_parts(e.w2), *_parts(s.w2)] + [e.w2.rotate(h.reshape(topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],

@@ -1640,3 +1640,160 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
     mx.eval(b2_lg)
     assert mx.array_equal(b2_lg[0], solo_all).item()
     assert mx.array_equal(b2_lg[1], solo_all).item()
+
+
+def test_shiftless_half2_decoders_match_reference():
+    """fp4_decode8_h2 and fp8_decode4_h2 must reproduce fp4_decode8 and fp8_decode4 bit-for-bit
+    across all 16 FP4 codes and all 256 FP8 codes."""
+    from omlx.patches.deepseek_v41 import decode_moe
+
+    source = r"""
+        const uint i = thread_position_in_grid.x;
+        float r8[4];
+        fp8_decode4(words8[i], r8);
+        half2 h02, h13;
+        fp8_decode4_h2(words8[i], h02, h13);
+        const float2 f02 = float2(h02), f13 = float2(h13);
+        const float g8[4] = {f02.x, f13.x, f02.y, f13.y};
+        for (int j = 0; j < 4; ++j) {
+            ref8[i * 4 + j] = r8[j];
+            got8[i * 4 + j] = g8[j];
+        }
+        if (i < 2) {
+            float r4[8];
+            fp4_decode8(words4[i], r4);
+            half2 a0, a1, a2, a3;
+            fp4_decode8_h2(words4[i], a0, a1, a2, a3);
+            const float2 q0 = float2(a0), q1 = float2(a1), q2 = float2(a2), q3 = float2(a3);
+            const float g4[8] = {q0.x, q1.x, q2.x, q3.x, q0.y, q1.y, q2.y, q3.y};
+            for (int j = 0; j < 8; ++j) {
+                ref4[i * 8 + j] = r4[j];
+                got4[i * 8 + j] = g4[j];
+            }
+        }
+    """
+    kernel = mx.fast.metal_kernel(
+        name="v41_test_shiftless_h2_decoders",
+        input_names=["words8", "words4"],
+        output_names=["ref8", "got8", "ref4", "got4"],
+        source=source,
+        header=decode_moe._HEADER,
+    )
+    codes = np.arange(256, dtype=np.uint8)
+    words8 = codes.view(np.uint32)
+    words4 = np.array(
+        [sum(n << (4 * j) for j, n in enumerate(range(8 * w, 8 * w + 8))) for w in range(2)],
+        np.uint32,
+    )
+    ref8, got8, ref4, got4 = kernel(
+        inputs=[mx.array(words8), mx.array(words4)],
+        grid=(64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(256,), (256,), (16,), (16,)],
+        output_dtypes=[mx.float32] * 4,
+    )
+    assert mx.array_equal(got8, ref8).item()
+    assert mx.array_equal(got4, ref4).item()
+    assert np.array_equal(np.signbit(np.asarray(got8)), np.signbit(np.asarray(ref8)))
+    assert np.array_equal(np.signbit(np.asarray(got4)), np.signbit(np.asarray(ref4)))
+
+
+@pytest.mark.parametrize("nb", [2, 6, 8, 13, 16])
+@pytest.mark.parametrize("inter", [256, 384])
+def test_grouped_mxfp4_moe_0ulp_parity_and_expert_collisions(monkeypatch, shared_build, nb, inter):
+    """Barrier-free L1-cached grouped MXFP4 decode MoE (C=1..4 LPT grouping + fused route+group)
+    must match single-token fused_decode_moe 0.0 ULP bit-for-bit (mma=False) and stay 0.0 ULP
+    batch-invariant across column tiles (mma=True), even with heavy 5- and 6-way collisions."""
+    from omlx.patches.deepseek_v41 import decode_moe
+
+    model = shared_build(fmt="mxfp", moe_inter_dim=inter, n_routed_experts=16, n_activated_experts=4)
+    c = model._config
+    moe = model.layers[0].ffn
+    rng = np.random.default_rng(77 + nb + inter)
+    x_np = rng.normal(0, 1, (nb, c.dim)).astype(np.float32)
+    # Force C=2, C=3, C=4, and C>=5 expert collisions alongside distinct singletons.
+    if nb >= 6:
+        x_np[1:6] = x_np[0:1] + rng.normal(0, 1e-4, (5, c.dim)).astype(np.float32)
+    else:
+        x_np[1] = x_np[0]
+    x = mx.array(x_np).astype(mx.bfloat16)
+
+    out_rows, idx_rows, w_rows = decode_moe.fused_decode_moe_nb(moe, x, c, mma=False)
+    for r in range(nb):
+        single, s_idx, s_w = decode_moe.fused_decode_moe(moe, x[r].reshape(1, 1, -1), c)
+        assert mx.array_equal(out_rows[r], single.reshape(-1)).item(), (nb, inter, r)
+        assert mx.array_equal(idx_rows[r], s_idx).item(), (nb, inter, r)
+        assert mx.array_equal(w_rows[r], s_w).item(), (nb, inter, r)
+    # Confirm collisions actually exercised C >= 2 grouping.
+    assert len(np.unique(np.asarray(idx_rows))) < nb * c.n_activated_experts
+
+    if nb == 16:
+        out_mma, idx_mma, w_mma = decode_moe.fused_decode_moe_nb(moe, x, c, mma=True)
+        assert mx.array_equal(idx_mma, idx_rows).item()
+        assert mx.array_equal(w_mma, w_rows).item()
+        for half in (slice(0, 8), slice(8, 16)):
+            part = decode_moe.fused_decode_moe_nb(moe, x[half], c, mma=True)[0]
+            assert mx.array_equal(out_mma[half], part).item(), (inter, half)
+
+
+@pytest.mark.parametrize("b_n", [1, 4])
+def test_attn_pv_merge_bq_matches_unfused_pv_and_merge(b_n):
+    """1-pass fused attn_pv_merge_bq (D_SPLIT=8 for b_n=1, D_SPLIT=4 for b_n>=2, <=3.5 KB SRAM)
+    must match unfused attn_pv_bq + o_merge_bq 0.0 ULP bit-for-bit."""
+    rng = np.random.default_rng(91 + b_n)
+    w, h, d, rd = 16, 8, 512, 64
+    c = SimpleNamespace(window_size=w, n_heads=h, head_dim=d, rope_head_dim=rd)
+    sink = mx.array(rng.normal(0, 2, h).astype(np.float32))
+    q = mx.array(rng.normal(0, 1, (b_n, h * d)).astype(np.float32)).astype(mx.bfloat16)
+    win = pack_activation(mx.array(rng.normal(0, 1, (b_n, w, d)).astype(np.float32)).astype(mx.bfloat16))
+    pooled = pack_activation(
+        mx.array(rng.normal(0, 1, (1, 192, d)).astype(np.float32)).astype(mx.bfloat16),
+        bits=4,
+        group_size=16,
+        e4m3_scale=True,
+    ).reshape(-1, d // 2 + d // 16)
+    cs_ = [140 if r % 2 == 0 else 65 for r in range(b_n)]
+    cmax = max(cs_)
+    ci_rows = []
+    for cnt in cs_:
+        row = rng.integers(-2, 195, size=(cnt,), dtype=np.int32)
+        if cnt < cmax:
+            row = np.pad(row, (0, cmax - cnt), constant_values=-1)
+        ci_rows.append(row)
+    ci = mx.array(np.stack(ci_rows), mx.int32)
+    nbs = [max(1, (w + cnt + 63) // 64) for cnt in cs_]
+    nbmax = max(nbs)
+    meta = mx.array([[w, cs_[r], w, 192, nbs[r], 0, cmax, nbmax, r * w] for r in range(b_n)], mx.int32)
+    cos = mx.array(rng.normal(0, 1, (b_n, rd // 2)).astype(np.float32))
+    sin = mx.array(rng.normal(0, 1, (b_n, rd // 2)).astype(np.float32))
+    wi = mx.arange(w, dtype=mx.int32)
+    scale = mx.array([d**-0.5], mx.float32)
+
+    tmpl = [("D", d), ("H", h), ("WIS", 0)]
+    grid = (h // 8 * 1024, nbmax, b_n)
+    s, bmax = decode_layer.kernel("attn_scores_bq")(
+        inputs=[q, win, pooled, wi, ci, meta, scale],
+        template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
+        output_shapes=[(b_n * h * nbmax * 64,), (b_n * h * nbmax,)], output_dtypes=[mx.float32, mx.float32],
+    )
+    pv, den = decode_layer.kernel("attn_pv_bq")(
+        inputs=[win, pooled, wi, ci, meta, s, bmax],
+        template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
+        output_shapes=[(b_n * h * nbmax * d,), (b_n * h * nbmax,)], output_dtypes=[mx.float32, mx.float32],
+    )
+    expected = decode_layer.kernel("o_merge_bq")(
+        inputs=[pv, den, bmax, sink, meta, cos, sin],
+        template=[("NH", h), ("HD", d), ("RD", rd), ("TPG", 1024)],
+        grid=((h * d // 32 + 31) // 32 * 1024, b_n, 1), threadgroup=(1024, 1, 1),
+        output_shapes=[(b_n * h * d,)], output_dtypes=[decode_fused._aq_dtype()],
+    )[0].reshape(b_n, h * d)
+
+    d_split = 8 if b_n == 1 else 4
+    tpg = (32 // d_split) * 32
+    got = decode_layer.kernel("attn_pv_merge_bq")(
+        inputs=[win, pooled, wi, ci, meta, s, bmax, sink, cos, sin],
+        template=[("D", d), ("H", h), ("RD", rd), ("WIS", 0), ("D_SPLIT", d_split)],
+        grid=((h // 8) * tpg, d_split, b_n), threadgroup=(tpg, 1, 1),
+        output_shapes=[(b_n * h * d,)], output_dtypes=[decode_fused._aq_dtype()],
+    )[0].reshape(b_n, h * d)
+    assert mx.array_equal(got, expected).item()

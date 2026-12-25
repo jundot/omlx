@@ -594,8 +594,7 @@ def test_batched_decode_templates_do_not_depend_on_positions(monkeypatch):
 
     assert {name: len(seen) for name, seen in templates.items()} == {
         "attn_scores_bq": 1,
-        "attn_pv_bq": 1,
-        "o_merge_bq": 1,
+        "attn_pv_merge_bq": 1,
     }
 
 
@@ -812,3 +811,128 @@ def test_row_batched_index_matches_each_request_alone(heads, restricted):
         alone = packed_index_scores(q[:, r : r + 1], k if restricted else k[:, :n], w[:, r : r + 1], p, ratio, cr)
         assert mx.array_equal(scores[:, r : r + 1, :n], alone).item()
         assert mx.array_equal(ids[r], index_select(alone, c, cr)).item()
+
+
+@pytest.mark.parametrize("rows", [1, 6, 16])
+@pytest.mark.parametrize("width,distinct", [(4096, 0), (16384, 0), (9000, 3)])
+def test_splitk_index_select_matches_single_tg_and_reference(monkeypatch, rows, width, distinct):
+    """Split-K multi-TG index_select (rows <= 16, n >= 4096) must stay lazy and match the
+    single-TG kernel and exact argsort bit-for-bit across all-inf, sparse finite, -0/+0 ties,
+    heavy tie storms (overflowing CAP=2048), count > CAP, and explicit candidates."""
+    rng = np.random.default_rng(1000 + rows * 31 + width + distinct)
+    if distinct:
+        data = rng.integers(0, distinct, (1, rows, width)).astype(np.float32)
+    else:
+        data = rng.normal(size=(1, rows, width)).astype(np.float32)
+    if rows >= 6:
+        data[0, 0, :] = -np.inf                           # tf == 0
+        data[0, 1, : width - 17] = -np.inf                # tf < k (sparse finite)
+        data[0, 2, ::3] = 0.0                             # -0.0 == +0.0 tie-break
+        data[0, 2, 1::3] = -0.0
+    else:
+        data[0, 0, ::4] = -np.inf
+        data[0, 0, 1::5] = 0.0
+        data[0, 0, 2::5] = -0.0
+    scores = mx.array(data)
+    candidates = np.sort(rng.choice(4 * width, width, replace=False)).astype(np.int32)
+    candidates = mx.array(np.broadcast_to(candidates, (1, rows, width)).copy())
+    mx.eval(scores, candidates)
+
+    for count in (1, 512, 2048, 2500):
+        def unexpected_eval(*_args):
+            raise AssertionError("Split-K index_select must remain lazy")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mx, "eval", unexpected_eval)
+            patch.setattr(mx, "async_eval", unexpected_eval)
+            got = kernels.index_select(scores, count)
+            got_cand = kernels.index_select(scores, count, candidates)
+        single = kernels._index_select_kernel()(
+            inputs=[scores, mx.zeros((8,), mx.int32), mx.array([width, count, 0, 0, 0, 0, 0, 0], mx.uint32)],
+            template=[("CAND", False)],
+            grid=(1024 * rows, 1, 1),
+            threadgroup=(1024, 1, 1),
+            output_shapes=[(1, rows, count)],
+            output_dtypes=[mx.int32],
+        )[0]
+        single_cand = kernels._index_select_kernel()(
+            inputs=[scores, candidates, mx.array([width, count, 0, 0, 0, 0, 0, 0], mx.uint32)],
+            template=[("CAND", True)],
+            grid=(1024 * rows, 1, 1),
+            threadgroup=(1024, 1, 1),
+            output_shapes=[(1, rows, count)],
+            output_dtypes=[mx.int32],
+        )[0]
+        assert mx.array_equal(got, single).item(), (rows, width, distinct, count)
+        assert mx.array_equal(got_cand, single_cand).item(), (rows, width, distinct, count)
+
+
+@pytest.mark.parametrize("length", [1, 6, 16])
+def test_splitk_packed_index_topk_verify_batch_1_to_16(monkeypatch, length):
+    """Verify batches R = 1..16 at long context (visible >= 4096) use Split-K index_select
+    and _block_max lazily and match full argsort + candidate_block_ids bit-for-bit."""
+    mx.random.seed(6700 + length)
+    width, ratio = 4200, 2
+    start = width * ratio - 1
+    q = quantize_activation(
+        mx.random.normal((1, length, 8, 64)).astype(mx.bfloat16), bits=4
+    )
+    keys = pack_activation(mx.random.normal((1, width, 64)).astype(mx.bfloat16), 4)
+    weights = mx.random.normal((1, length, 8))
+    mx.eval(q, keys, weights)
+
+    scores = packed_index_scores(q, keys, weights, start, ratio)
+    order = mx.argsort(-scores, axis=-1)[..., :512].astype(mx.int32)
+    valid = mx.take_along_axis(scores, order, -1) > -float("inf")
+    expected_ids = mx.sort(mx.where(valid, order, -1), axis=-1)
+    lengths = (mx.arange(start + 1, start + length + 1) // ratio)[None, :, None]
+    expected_blocks = mx.sort(candidate_block_ids(scores, lengths, 128, 8), -1)
+    mx.eval(expected_ids, expected_blocks)
+
+    splitk_calls = []
+    real_splitk = kernels._index_select_splitk
+
+    def tracked_splitk(*args, **kwargs):
+        splitk_calls.append((args[0].shape[1], args[0].shape[2], args[1]))
+        return real_splitk(*args, **kwargs)
+
+    def unexpected_eval(*_args):
+        raise AssertionError("Single-tile verify packed_index_topk must remain lazy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kernels, "_index_select_splitk", tracked_splitk)
+        patch.setattr(mx, "eval", unexpected_eval)
+        patch.setattr(mx, "async_eval", unexpected_eval)
+        actual_ids, actual_blocks = kernels.packed_index_topk(
+            q, keys, weights, start, ratio, 512, block_count=128, block_size=8
+        )
+    assert splitk_calls == [(length, width, 512)]
+    assert mx.array_equal(actual_ids, expected_ids).item()
+    assert mx.array_equal(actual_blocks, expected_blocks).item()
+
+
+def test_splitk_templates_do_not_depend_on_width_count_or_splits(monkeypatch):
+    """Split-K top-k passes width, count, and split count via runtime meta, so each stage
+    compiles once regardless of context length or batch size."""
+    templates = {}
+
+    def fake_kernels():
+        def make(name):
+            def launch(**kw):
+                templates.setdefault(name, set()).add(tuple(kw.get("template", ())))
+                return [mx.zeros(s, t) for s, t in zip(kw["output_shapes"], kw["output_dtypes"])]
+
+            return launch
+
+        return tuple(make(n) for n in ("hist", "thresh", "gather", "final"))
+
+    monkeypatch.setattr(kernels, "_index_select_splitk_kernels", fake_kernels)
+    with mx.stream(mx.cpu):
+        for rows, width, count in ((1, 4096, 512), (6, 16384, 2048), (16, 50000, 1024)):
+            kernels.index_select(mx.zeros((1, rows, width), mx.float32), count)
+    assert {k: len(v) for k, v in templates.items()} == {
+        "hist": 1,
+        "thresh": 1,
+        "gather": 1,
+        "final": 1,
+    }

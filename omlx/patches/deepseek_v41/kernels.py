@@ -1059,63 +1059,252 @@ def _radix_topk(scores, count):
 # return it: -1 for each selected -inf score (and for K beyond the row) first, then the
 # selected ids ascending (ids are row positions, or candidates[position], which ascend with
 # the position). Ties go to the lower position, as in a stable sort.
-# - Three histogram passes over key bits 31..20, 19..8 and 7..0 find the K-th largest key T.
-# - A last pass over contiguous per-thread ranges writes the keys above T and the first ties
-#   at T in position order.
+# - Pass 0 builds a 12-bit top-radix histogram skipping -inf keys cleanly.
+# - Fast 2-pass path (>99.9% of cases): when bin_count <= CAP (2048) and k <= CAP, skip
+#   Passes 1 & 2, gather above-bin and threshold-bin members in one coalesced pass, resolve
+#   exact top-k and ties in threadgroup memory, and sort selected positions ascending.
+# - Fallback path handles bin_count > CAP (heavy ties / all-equal) or k > CAP cleanly.
 _INDEX_SELECT = r"""
-    constexpr uint TPG = 1024, BINS = 4096;
+    constexpr uint TPG = 1024, BINS = 4096, CAP = 2048;
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup, row = threadgroup_position_in_grid.x;
     // Row width n and count K; SN / KS: the row strides of scores (and cand) / ids.
     ROW_SELECT
-    const uint k = min(K, n);
     const auto s = scores + size_t(row) * SN;
     device int* out = ids + size_t(row) * KS;
-    threadgroup atomic_uint hist[BINS];
+    if (K == 0u) return;
+    if (n == 0u) {
+        for (uint i = tid; i < K; i += TPG) out[i] = -1;
+        return;
+    }
+    const uint k = min(K, n);
+    const uint kinf = v41_score_key(-INFINITY);
+
+    threadgroup ulong buf[CAP];
+    threadgroup atomic_uint* hist = (threadgroup atomic_uint*)buf;
     threadgroup uint part[32];
-    threadgroup uint found_bin, found_above;
-    uint prefix = 0, above = 0;
-    for (uint p = 0; p < 3; ++p) {
-        const uint shift = p == 0 ? 20u : p == 1 ? 8u : 0u, bits = p == 2 ? 8u : 12u, nb = 1u << bits;
-        for (uint b = tid; b < nb; b += TPG) atomic_store_explicit(hist + b, 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < n; i += TPG) {
-            const uint key = v41_score_key(s[i]);
-            if (p == 0 || (key >> (shift + bits)) == prefix)
-                atomic_fetch_add_explicit(hist + ((key >> shift) & (nb - 1u)), 1u, memory_order_relaxed);
+    threadgroup uint found_bin, found_above, found_count, total_finite;
+    threadgroup atomic_uint counters[2];
+
+    // Pass 0: top 12 bits histogram, skipping -inf keys cleanly.
+    for (uint b = tid; b < BINS; b += TPG) atomic_store_explicit(hist + b, 0u, memory_order_relaxed);
+    if (tid < 2u) atomic_store_explicit(counters + tid, 0u, memory_order_relaxed);
+    if (tid == 0u) { found_bin = 0u; found_above = 0u; found_count = 0u; total_finite = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n; i += TPG) {
+        const uint key = v41_score_key(s[i]);
+        if (key == kinf) continue;
+        atomic_fetch_add_explicit(hist + (key >> 20), 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Thread t owns 4 bins counted down from the top bin 4095.
+    uint local = 0u;
+    for (uint j = 0u; j < 4u; ++j)
+        local += atomic_load_explicit(hist + (BINS - 1u - (tid * 4u + j)), memory_order_relaxed);
+    const uint incl = simd_prefix_inclusive_sum(local);
+    if (lane == 31u) part[sg] = incl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = incl - local;
+    for (uint q = 0u; q < sg; ++q) before += part[q];
+    if (tid == TPG - 1u) total_finite = before + local;
+    if (before < k && before + local >= k) {
+        uint acc = before;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint bin = BINS - 1u - (tid * 4u + j);
+            const uint c = atomic_load_explicit(hist + bin, memory_order_relaxed);
+            if (acc + c >= k) { found_bin = bin; found_above = acc; found_count = c; break; }
+            acc += c;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Thread t owns bins counted down from the top: nb - 1 - (t * per) - j.
-        const uint per = nb / TPG > 0 ? nb / TPG : 1u;
-        uint local = 0;
-        if (tid * per < nb)
-            for (uint j = 0; j < per; ++j) local += atomic_load_explicit(hist + (nb - 1u - (tid * per + j)), memory_order_relaxed);
-        const uint incl = simd_prefix_inclusive_sum(local);
-        if (lane == 31) part[sg] = incl;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint before = incl - local;
-        for (uint q = 0; q < sg; ++q) before += part[q];
-        const uint want = k - above;
-        if (tid * per < nb && before < want && before + local >= want) {
-            uint acc = before;
-            for (uint j = 0; j < per; ++j) {
-                const uint bin = nb - 1u - (tid * per + j);
-                const uint c = atomic_load_explicit(hist + bin, memory_order_relaxed);
-                if (acc + c >= want) { found_bin = bin; found_above = acc; break; }
-                acc += c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tf = total_finite;
+    if (tf == 0u) {
+        for (uint i = tid; i < K; i += TPG) out[i] = -1;
+        return;
+    }
+
+    // Fast path: all finite elements are selected and fit in TG sort buffer.
+    if (tf <= k && tf <= CAP) {
+        threadgroup uint* sel = (threadgroup uint*)buf;
+        for (uint i = tid; i < n; i += TPG) {
+            if (v41_score_key(s[i]) != kinf) {
+                const uint c = atomic_fetch_add_explicit(counters, 1u, memory_order_relaxed);
+                sel[c] = i;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix = (prefix << bits) | found_bin;
-        above += found_above;
+        uint sz = 1u;
+        while (sz < tf) sz <<= 1;
+        for (uint j = tf + tid; j < sz; j += TPG) sel[j] = 0xFFFFFFFFu;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint ks = 2u; ks <= sz; ks <<= 1) {
+            for (uint js = ks >> 1; js > 0u; js >>= 1) {
+                if (tid < (sz >> 1)) {
+                    const uint lo = ((tid & ~(js - 1u)) << 1) | (tid & (js - 1u));
+                    const uint hi = lo | js;
+                    const uint a = sel[lo], b = sel[hi];
+                    if ((lo & ks) == 0u ? (a > b) : (a < b)) { sel[lo] = b; sel[hi] = a; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        const uint lead = K - tf;
+        for (uint i = tid; i < lead; i += TPG) out[i] = -1;
+        for (uint j = tid; j < tf; j += TPG) {
+            const uint pos = sel[j];
+            out[lead + j] = CAND ? cand[size_t(row) * SN + pos] : int(pos);
+        }
+        return;
     }
-    // prefix = T, the k-th largest key; above = keys > T; take k - above ties at T by position.
-    const uint kinf = v41_score_key(-INFINITY);
-    const uint ties = prefix == kinf ? 0u : k - above;
-    const uint lead = (K - k) + (prefix == kinf ? k - above : 0u);
-    const uint first = uint((ulong(n) * tid) / TPG), last = uint((ulong(n) * (tid + 1)) / TPG);
-    uint ng = 0, ne = 0;
+
+    // Fast 2-pass path: skip Passes 1 & 2 when threshold bin and k fit in CAP.
+    if (tf > k && found_count <= CAP && k <= CAP) {
+        const uint bin = found_bin, above = found_above, need = k - above, bcnt = found_count;
+        const uint lead = K - k;
+        for (uint i = tid; i < n; i += TPG) {
+            const uint key = v41_score_key(s[i]);
+            if (key == kinf) continue;
+            const uint high = key >> 20;
+            if (high > bin) {
+                out[lead + atomic_fetch_add_explicit(counters, 1u, memory_order_relaxed)] = int(i);
+            } else if (high == bin) {
+                const uint c = atomic_fetch_add_explicit(counters + 1u, 1u, memory_order_relaxed);
+                buf[c] = (ulong(key) << 32) | ulong(0xFFFFFFFFu - i);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        if (need < bcnt) {
+            uint sz = 1u;
+            while (sz < bcnt) sz <<= 1;
+            for (uint i = bcnt + tid; i < sz; i += TPG) buf[i] = 0ul;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint ks = 2u; ks <= sz; ks <<= 1) {
+                for (uint js = ks >> 1; js > 0u; js >>= 1) {
+                    if (tid < (sz >> 1)) {
+                        const uint lo = ((tid & ~(js - 1u)) << 1) | (tid & (js - 1u));
+                        const uint hi = lo | js;
+                        const ulong a = buf[lo], b = buf[hi];
+                        if ((lo & ks) == 0u ? (a < b) : (a > b)) { buf[lo] = b; buf[hi] = a; }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+        uint p0 = 0u, p1 = 0u;
+        if (tid < need) p0 = 0xFFFFFFFFu - uint(buf[tid] & 0xFFFFFFFFul);
+        if (tid + TPG < need) p1 = 0xFFFFFFFFu - uint(buf[tid + TPG] & 0xFFFFFFFFul);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup uint* sel = (threadgroup uint*)buf;
+        if (tid < need) sel[above + tid] = p0;
+        if (tid + TPG < need) sel[above + tid + TPG] = p1;
+        for (uint j = tid; j < above; j += TPG) sel[j] = uint(out[lead + j]);
+        uint ksz = 1u;
+        while (ksz < k) ksz <<= 1;
+        for (uint j = k + tid; j < ksz; j += TPG) sel[j] = 0xFFFFFFFFu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint ks = 2u; ks <= ksz; ks <<= 1) {
+            for (uint js = ks >> 1; js > 0u; js >>= 1) {
+                if (tid < (ksz >> 1)) {
+                    const uint lo = ((tid & ~(js - 1u)) << 1) | (tid & (js - 1u));
+                    const uint hi = lo | js;
+                    const uint a = sel[lo], b = sel[hi];
+                    if ((lo & ks) == 0u ? (a > b) : (a < b)) { sel[lo] = b; sel[hi] = a; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint i = tid; i < lead; i += TPG) out[i] = -1;
+        for (uint j = tid; j < k; j += TPG) {
+            const uint pos = sel[j];
+            out[lead + j] = CAND ? cand[size_t(row) * SN + pos] : int(pos);
+        }
+        return;
+    }
+
+    // Fallback path: tf <= k (with tf > CAP), or found_count > CAP, or k > CAP.
+    uint prefix = kinf, ties = 0u, lead = K - tf;
+    if (tf > k) {
+        if (found_count <= CAP) {
+            const uint bin = found_bin, above = found_above, need = k - above, bcnt = found_count;
+            for (uint i = tid; i < n; i += TPG) {
+                const uint key = v41_score_key(s[i]);
+                if (key != kinf && (key >> 20) == bin) {
+                    const uint c = atomic_fetch_add_explicit(counters + 1u, 1u, memory_order_relaxed);
+                    buf[c] = (ulong(key) << 32) | ulong(0xFFFFFFFFu - i);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint sz = 1u;
+            while (sz < bcnt) sz <<= 1;
+            for (uint i = bcnt + tid; i < sz; i += TPG) buf[i] = 0ul;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint ks = 2u; ks <= sz; ks <<= 1) {
+                for (uint js = ks >> 1; js > 0u; js >>= 1) {
+                    if (tid < (sz >> 1)) {
+                        const uint lo = ((tid & ~(js - 1u)) << 1) | (tid & (js - 1u));
+                        const uint hi = lo | js;
+                        const ulong a = buf[lo], b = buf[hi];
+                        if ((lo & ks) == 0u ? (a < b) : (a > b)) { buf[lo] = b; buf[hi] = a; }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            prefix = uint(buf[need - 1u] >> 32);
+            uint lt = 0u;
+            for (uint r = tid; r < need; r += TPG) lt += uint(buf[r] >> 32) == prefix ? 1u : 0u;
+            const uint slt = simd_sum(lt);
+            if (lane == 0u) part[sg] = slt;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tot_t = 0u;
+            for (uint q = 0u; q < 32u; ++q) tot_t += part[q];
+            ties = tot_t;
+            lead = K - k;
+        } else {
+            prefix = found_bin;
+            uint above = found_above;
+            for (uint p = 1u; p < 3u; ++p) {
+                const uint shift = p == 1u ? 8u : 0u, bits = p == 2u ? 8u : 12u, nb = 1u << bits;
+                for (uint b = tid; b < nb; b += TPG) atomic_store_explicit(hist + b, 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < n; i += TPG) {
+                    const uint key = v41_score_key(s[i]);
+                    if (key != kinf && (key >> (shift + bits)) == prefix)
+                        atomic_fetch_add_explicit(hist + ((key >> shift) & (nb - 1u)), 1u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint per = nb / TPG > 0u ? nb / TPG : 1u;
+                uint loc = 0u;
+                if (tid * per < nb)
+                    for (uint j = 0u; j < per; ++j)
+                        loc += atomic_load_explicit(hist + (nb - 1u - (tid * per + j)), memory_order_relaxed);
+                const uint inc = simd_prefix_inclusive_sum(loc);
+                if (lane == 31u) part[sg] = inc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint bef = inc - loc;
+                for (uint q = 0u; q < sg; ++q) bef += part[q];
+                const uint want = k - above;
+                if (tid * per < nb && bef < want && bef + loc >= want) {
+                    uint acc = bef;
+                    for (uint j = 0u; j < per; ++j) {
+                        const uint bin = nb - 1u - (tid * per + j);
+                        const uint c = atomic_load_explicit(hist + bin, memory_order_relaxed);
+                        if (acc + c >= want) { found_bin = bin; found_above = acc; break; }
+                        acc += c;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                prefix = (prefix << bits) | found_bin;
+                above += found_above;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            ties = k - above;
+            lead = K - k;
+        }
+    }
+    const uint first = uint((ulong(n) * tid) / TPG), last = uint((ulong(n) * (tid + 1u)) / TPG);
+    uint ng = 0u, ne = 0u;
     for (uint i = first; i < last; ++i) {
         const uint key = v41_score_key(s[i]);
         ng += key > prefix;
@@ -1123,10 +1312,10 @@ _INDEX_SELECT = r"""
     }
     const uint ig = simd_prefix_inclusive_sum(ng), ie = simd_prefix_inclusive_sum(ne);
     threadgroup uint pg[32], pe[32];
-    if (lane == 31) { pg[sg] = ig; pe[sg] = ie; }
+    if (lane == 31u) { pg[sg] = ig; pe[sg] = ie; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint gb = ig - ng, eb = ie - ne;
-    for (uint q = 0; q < sg; ++q) { gb += pg[q]; eb += pe[q]; }
+    for (uint q = 0u; q < sg; ++q) { gb += pg[q]; eb += pe[q]; }
     for (uint i = tid; i < lead; i += TPG) out[i] = -1;
     uint o = lead + gb + min(eb, ties), r = eb;
     for (uint i = first; i < last; ++i) {
@@ -1136,6 +1325,459 @@ _INDEX_SELECT = r"""
         if (take) out[o++] = CAND ? cand[size_t(row) * SN + i] : int(i);
     }
 """
+
+# Split-K multi-TG exact radix top-k for small query batches (rows <= 16) at long context
+# (n >= 4096): splits each row across S <= 32 threadgroups (up to ~128 TGs across the GPU)
+# with S, n, K passed at runtime in meta (1 PSO per stage, 100% lazy, 0.0 ULP bit-exact
+# with _INDEX_SELECT, including -inf, -0/+0, ties by lower position, and CAP overflow).
+_SPLITK_MIN_KEYS = 4096
+_SPLITK_MAX_ROWS = 16
+_SPLITK_BINS = 2048
+_SPLITK_CAP = 2048
+
+_INDEX_SELECT_SPLITK_HIST = r"""
+    constexpr uint TPG = 256u, BINS = 2048u;
+    const uint tid = thread_index_in_threadgroup;
+    const uint s_idx = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint n = meta[0], S = meta[2];
+    const uint kinf = v41_score_key(-INFINITY);
+    const uint first = uint((ulong(n) * s_idx) / S);
+    const uint last = uint((ulong(n) * (s_idx + 1u)) / S);
+    const device float* sr = scores + size_t(row) * n;
+    threadgroup atomic_uint hist[BINS];
+    for (uint b = tid; b < BINS; b += TPG)
+        atomic_store_explicit(hist + b, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = first + tid; i < last; i += TPG) {
+        const uint key = v41_score_key(sr[i]);
+        if (key != kinf)
+            atomic_fetch_add_explicit(hist + (key >> 21), 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint* out_h = part_hist + (size_t(row) * S + s_idx) * BINS;
+    for (uint b = tid; b < BINS; b += TPG)
+        out_h[b] = atomic_load_explicit(hist + b, memory_order_relaxed);
+"""
+
+_INDEX_SELECT_SPLITK_THRESH = r"""
+    constexpr uint TPG = 1024u, BINS = 2048u, CAP = 2048u;
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup, row = threadgroup_position_in_grid.x;
+    const uint n = meta[0], K = meta[1], S = meta[2];
+    const uint k = min(K, n);
+    const device uint* ph = part_hist + size_t(row) * S * BINS;
+    threadgroup uint total_hist[BINS];
+    threadgroup uint part[32], s_above[32], s_eq[32];
+    threadgroup uint found_bin, found_above, found_count, total_finite;
+    if (tid == 0u) { found_bin = 0u; found_above = 0u; found_count = 0u; total_finite = 0u; }
+    for (uint b = tid; b < BINS; b += TPG) {
+        uint sum = 0u;
+        for (uint s = 0u; s < S; ++s) sum += ph[size_t(s) * BINS + b];
+        total_hist[b] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Thread tid owns 2 bins counted down from 2047.
+    const uint b_hi = BINS - 1u - tid * 2u;
+    const uint c0 = total_hist[b_hi], c1 = total_hist[b_hi - 1u];
+    const uint local = c0 + c1;
+    const uint incl = simd_prefix_inclusive_sum(local);
+    if (lane == 31u) part[sg] = incl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = incl - local;
+    for (uint q = 0u; q < sg; ++q) before += part[q];
+    if (tid == TPG - 1u) total_finite = before + local;
+    if (before < k && before + local >= k) {
+        if (before + c0 >= k) {
+            found_bin = b_hi; found_above = before; found_count = c0;
+        } else {
+            found_bin = b_hi - 1u; found_above = before + c0; found_count = c1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tf = total_finite, bin = found_bin, fcnt = found_count;
+    if (sg < S) {
+        const device uint* ph_s = ph + size_t(sg) * BINS;
+        uint sa = 0u;
+        if (tf > 0u && tf <= k) {
+            for (uint b = lane; b < BINS; b += 32u) sa += ph_s[b];
+        } else if (tf > k && fcnt <= CAP) {
+            for (uint b = bin + 1u + lane; b < BINS; b += 32u) sa += ph_s[b];
+        }
+        sa = simd_sum(sa);
+        if (lane == 0u) {
+            s_above[sg] = sa;
+            s_eq[sg] = (tf > k && fcnt <= CAP) ? ph_s[bin] : 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const uint va = lane < S ? s_above[lane] : 0u;
+        const uint ve = lane < S ? s_eq[lane] : 0u;
+        const uint pa = simd_prefix_exclusive_sum(va);
+        const uint pe = simd_prefix_exclusive_sum(ve);
+        const size_t mb = size_t(row) * (4u + 2u * S);
+        if (lane < S) {
+            split_meta[mb + 4u + lane] = pa;
+            split_meta[mb + 4u + S + lane] = pe;
+        }
+        if (lane == 0u) {
+            split_meta[mb + 0u] = bin;
+            split_meta[mb + 1u] = found_above;
+            split_meta[mb + 2u] = fcnt;
+            split_meta[mb + 3u] = tf;
+        }
+    }
+"""
+
+_INDEX_SELECT_SPLITK_GATHER = r"""
+    constexpr uint TPG = 256u, CAP = 2048u;
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint s_idx = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint n = meta[0], K = meta[1], S = meta[2];
+    const uint k = min(K, n);
+    const size_t mb = size_t(row) * (4u + 2u * S);
+    const uint bin = split_meta[mb + 0u], fcnt = split_meta[mb + 2u], tf = split_meta[mb + 3u];
+    if (tf == 0u || (tf > k && fcnt > CAP)) return;
+    const uint c_first = uint((ulong(n) * s_idx) / S);
+    const uint c_last = uint((ulong(n) * (s_idx + 1u)) / S);
+    const uint cn = c_last - c_first;
+    const uint t_first = c_first + uint((ulong(cn) * tid) / TPG);
+    const uint t_last = c_first + uint((ulong(cn) * (tid + 1u)) / TPG);
+    const device float* sr = scores + size_t(row) * n;
+    const uint kinf = v41_score_key(-INFINITY);
+    const bool all_finite = (tf <= k);
+    uint ng = 0u, ne = 0u;
+    for (uint i = t_first; i < t_last; ++i) {
+        const uint key = v41_score_key(sr[i]);
+        if (key == kinf) continue;
+        if (all_finite) {
+            ++ng;
+        } else {
+            const uint high = key >> 21;
+            ng += uint(high > bin);
+            ne += uint(high == bin);
+        }
+    }
+    const uint ig = simd_prefix_inclusive_sum(ng), ie = simd_prefix_inclusive_sum(ne);
+    threadgroup uint pg[8], pe[8];
+    if (lane == 31u) { pg[sg] = ig; pe[sg] = ie; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint gb = ig - ng, eb = ie - ne;
+    for (uint q = 0u; q < sg; ++q) { gb += pg[q]; eb += pe[q]; }
+    uint g_off = split_meta[mb + 4u + s_idx] + gb;
+    uint e_off = split_meta[mb + 4u + S + s_idx] + eb;
+    device uint* a_out = above_pos + size_t(row) * K;
+    device ulong* e_out = (device ulong*)(eq_buf + size_t(row) * (2u * CAP));
+    for (uint i = t_first; i < t_last; ++i) {
+        const uint key = v41_score_key(sr[i]);
+        if (key == kinf) continue;
+        if (all_finite) {
+            a_out[g_off++] = i;
+        } else {
+            const uint high = key >> 21;
+            if (high > bin) a_out[g_off++] = i;
+            else if (high == bin) e_out[e_off++] = (ulong(key) << 32) | ulong(0xFFFFFFFFu - i);
+        }
+    }
+"""
+
+_INDEX_SELECT_SPLITK_FINAL = r"""
+    constexpr uint TPG = 1024u, CAP = 2048u;
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup, row = threadgroup_position_in_grid.x;
+    const uint n = meta[0], K = meta[1], S = meta[2];
+    const uint k = min(K, n);
+    const size_t mb = size_t(row) * (4u + 2u * S);
+    const uint bin = split_meta[mb + 0u], above = split_meta[mb + 1u];
+    const uint bcnt = split_meta[mb + 2u], tf = split_meta[mb + 3u];
+    device int* out = ids + size_t(row) * K;
+    if (tf == 0u) {
+        for (uint i = tid; i < K; i += TPG) out[i] = -1;
+        return;
+    }
+    if (tf <= k) {
+        const uint lead = K - tf;
+        for (uint i = tid; i < lead; i += TPG) out[i] = -1;
+        const device uint* a_row = above_pos + size_t(row) * K;
+        for (uint j = tid; j < tf; j += TPG) {
+            const uint pos = a_row[j];
+            out[lead + j] = CAND ? cand[size_t(row) * n + pos] : int(pos);
+        }
+        return;
+    }
+    threadgroup ulong buf[CAP];
+    if (bcnt <= CAP) {
+        const uint need = k - above;
+        const uint lead = K - k;
+        const device uint* a_row = above_pos + size_t(row) * K;
+        const device ulong* e_row = (const device ulong*)(eq_buf + size_t(row) * (2u * CAP));
+        for (uint i = tid; i < lead; i += TPG) out[i] = -1;
+        threadgroup uint* tie_pos = (threadgroup uint*)buf;
+        if (need == bcnt) {
+            // Already in ascending position order from splitk_gather.
+            for (uint j = tid; j < need; j += TPG)
+                tie_pos[j] = 0xFFFFFFFFu - uint(e_row[j] & 0xFFFFFFFFul);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            uint sz = 1u;
+            while (sz < bcnt) sz <<= 1;
+            for (uint j = tid; j < bcnt; j += TPG) buf[j] = e_row[j];
+            for (uint j = bcnt + tid; j < sz; j += TPG) buf[j] = 0ul;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint ks = 2u; ks <= sz; ks <<= 1) {
+                for (uint js = ks >> 1; js > 0u; js >>= 1) {
+                    if (tid < (sz >> 1)) {
+                        const uint lo = ((tid & ~(js - 1u)) << 1) | (tid & (js - 1u));
+                        const uint hi = lo | js;
+                        const ulong a = buf[lo], b = buf[hi];
+                        if ((lo & ks) == 0u ? (a < b) : (a > b)) { buf[lo] = b; buf[hi] = a; }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            uint p0 = 0u, p1 = 0u;
+            if (tid < need) p0 = 0xFFFFFFFFu - uint(buf[tid] & 0xFFFFFFFFul);
+            if (tid + TPG < need) p1 = 0xFFFFFFFFu - uint(buf[tid + TPG] & 0xFFFFFFFFul);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < need) tie_pos[tid] = p0;
+            if (tid + TPG < need) tie_pos[tid + TPG] = p1;
+            uint nsz = 1u;
+            while (nsz < need) nsz <<= 1;
+            for (uint j = need + tid; j < nsz; j += TPG) tie_pos[j] = 0xFFFFFFFFu;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint ks = 2u; ks <= nsz; ks <<= 1) {
+                for (uint js = ks >> 1; js > 0u; js >>= 1) {
+                    if (tid < (nsz >> 1)) {
+                        const uint lo = ((tid & ~(js - 1u)) << 1) | (tid & (js - 1u));
+                        const uint hi = lo | js;
+                        const uint a = tie_pos[lo], b = tie_pos[hi];
+                        if ((lo & ks) == 0u ? (a > b) : (a < b)) { tie_pos[lo] = b; tie_pos[hi] = a; }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+        // Parallel rank merge of strictly disjoint ascending arrays a_row and tie_pos.
+        for (uint i = tid; i < above; i += TPG) {
+            const uint p = a_row[i];
+            uint lo = 0u, hi = need;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1;
+                if (tie_pos[mid] < p) lo = mid + 1u; else hi = mid;
+            }
+            out[lead + i + lo] = CAND ? cand[size_t(row) * n + p] : int(p);
+        }
+        for (uint j = tid; j < need; j += TPG) {
+            const uint p = tie_pos[j];
+            uint lo = 0u, hi = above;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1;
+                if (a_row[mid] < p) lo = mid + 1u; else hi = mid;
+            }
+            out[lead + j + lo] = CAND ? cand[size_t(row) * n + p] : int(p);
+        }
+        return;
+    }
+
+    // Degenerate heavy-ties fallback (bcnt > CAP): resolve remaining 21 bits (11 + 10).
+    const device float* s = scores + size_t(row) * n;
+    const uint kinf = v41_score_key(-INFINITY);
+    threadgroup atomic_uint* hist = (threadgroup atomic_uint*)buf;
+    threadgroup uint part[32], found_bin, found_above;
+    uint prefix = bin, cur_above = above;
+    for (uint p = 1u; p < 3u; ++p) {
+        const uint shift = p == 1u ? 10u : 0u, bits = p == 1u ? 11u : 10u, nb = 1u << bits;
+        for (uint b = tid; b < nb; b += TPG) atomic_store_explicit(hist + b, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n; i += TPG) {
+            const uint key = v41_score_key(s[i]);
+            if (key != kinf && (key >> (shift + bits)) == prefix)
+                atomic_fetch_add_explicit(hist + ((key >> shift) & (nb - 1u)), 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint per = nb / TPG;
+        uint loc = 0u;
+        for (uint j = 0u; j < per; ++j)
+            loc += atomic_load_explicit(hist + (nb - 1u - (tid * per + j)), memory_order_relaxed);
+        const uint inc = simd_prefix_inclusive_sum(loc);
+        if (lane == 31u) part[sg] = inc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint bef = inc - loc;
+        for (uint q = 0u; q < sg; ++q) bef += part[q];
+        const uint want = k - cur_above;
+        if (bef < want && bef + loc >= want) {
+            uint acc = bef;
+            for (uint j = 0u; j < per; ++j) {
+                const uint b_id = nb - 1u - (tid * per + j);
+                const uint c = atomic_load_explicit(hist + b_id, memory_order_relaxed);
+                if (acc + c >= want) { found_bin = b_id; found_above = acc; break; }
+                acc += c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = (prefix << bits) | found_bin;
+        cur_above += found_above;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint ties = k - cur_above, lead = K - k;
+    const uint first = uint((ulong(n) * tid) / TPG), last = uint((ulong(n) * (tid + 1u)) / TPG);
+    uint ng = 0u, ne = 0u;
+    for (uint i = first; i < last; ++i) {
+        const uint key = v41_score_key(s[i]);
+        ng += uint(key > prefix);
+        ne += uint(key == prefix);
+    }
+    const uint ig = simd_prefix_inclusive_sum(ng), ie = simd_prefix_inclusive_sum(ne);
+    threadgroup uint pg[32], pe[32];
+    if (lane == 31u) { pg[sg] = ig; pe[sg] = ie; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint gb = ig - ng, eb = ie - ne;
+    for (uint q = 0u; q < sg; ++q) { gb += pg[q]; eb += pe[q]; }
+    for (uint i = tid; i < lead; i += TPG) out[i] = -1;
+    uint o = lead + gb + min(eb, ties), r = eb;
+    for (uint i = first; i < last; ++i) {
+        const uint key = v41_score_key(s[i]);
+        const bool take = key > prefix || (key == prefix && r < ties);
+        r += uint(key == prefix);
+        if (take) out[o++] = CAND ? cand[size_t(row) * n + i] : int(i);
+    }
+"""
+
+_BLOCK_MAX = r"""
+    const uint b = thread_position_in_grid.x;
+    const uint query = threadgroup_position_in_grid.y;
+    const uint n_blocks = meta[0], score_width = meta[1];
+    const int start = int(meta[2]), ratio = int(meta[3]);
+    if (b >= n_blocks) return;
+    const auto row = scores + size_t(query) * score_width;
+    const uint base = b * BLOCK;
+    float val = -INFINITY;
+    if (base + BLOCK <= score_width) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < BLOCK; ++k) val = max(val, row[base + k]);
+    } else {
+        for (uint k = 0; base + k < score_width; ++k) val = max(val, row[base + k]);
+    }
+    const int length = (start + int(query) + 1) / ratio;
+    if (FORCE && length > 0 && int(b) == (length - 1) / int(BLOCK))
+        val = INFINITY;
+    out[size_t(query) * n_blocks + b] = val;
+"""
+
+
+@cache
+def _block_max_kernel():
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_block_max",
+        input_names=["scores", "meta"],
+        output_names=["out"],
+        source=_BLOCK_MAX,
+        header=_HEADER,
+    )
+
+
+def _block_max(scores, block_size, *, force_latest=False, start=0, ratio=1):
+    """Reduce consecutive blocks of ``block_size`` scores to their maxima, optionally forcing
+    the latest causally visible block to +inf."""
+    rows, score_width = scores.shape[1], scores.shape[2]
+    n_blocks = (score_width + block_size - 1) // block_size
+    if n_blocks == 0:
+        return mx.zeros((1, rows, 0), mx.float32)
+    return _block_max_kernel()(
+        inputs=[
+            scores.astype(mx.float32),
+            mx.array([n_blocks, score_width, start, ratio], mx.uint32),
+        ],
+        template=[("BLOCK", block_size), ("FORCE", force_latest)],
+        grid=(((n_blocks + 255) // 256) * 256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, rows, n_blocks)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+@cache
+def _index_select_splitk_kernels():
+    hist_k = mx.fast.metal_kernel(
+        name="deepseek_v41_index_select_splitk_hist",
+        input_names=["scores", "meta"],
+        output_names=["part_hist"],
+        source=_INDEX_SELECT_SPLITK_HIST,
+        header=_RADIX_HEADER,
+    )
+    thresh_k = mx.fast.metal_kernel(
+        name="deepseek_v41_index_select_splitk_thresh",
+        input_names=["part_hist", "meta"],
+        output_names=["split_meta"],
+        source=_INDEX_SELECT_SPLITK_THRESH,
+        header=_RADIX_HEADER,
+    )
+    gather_k = mx.fast.metal_kernel(
+        name="deepseek_v41_index_select_splitk_gather",
+        input_names=["scores", "split_meta", "meta"],
+        output_names=["above_pos", "eq_buf"],
+        source=_INDEX_SELECT_SPLITK_GATHER,
+        header=_RADIX_HEADER,
+    )
+    final_k = mx.fast.metal_kernel(
+        name="deepseek_v41_index_select_splitk_final",
+        input_names=["scores", "cand", "split_meta", "above_pos", "eq_buf", "meta"],
+        output_names=["ids"],
+        source=_INDEX_SELECT_SPLITK_FINAL,
+        header=_RADIX_HEADER,
+    )
+    return hist_k, thresh_k, gather_k, final_k
+
+
+def _splitk_splits(rows, n):
+    """Number of Split-K threadgroups per row (2..32), saturating wide GPUs at low batch."""
+    return min(32, max(2, min(n // 1024, (128 + rows - 1) // rows)))
+
+
+def _index_select_splitk(scores, count, candidates=None):
+    """Multi-TG Split-K exact top-k for small row counts at long context (100% lazy)."""
+    rows, n = scores.shape[1], scores.shape[2]
+    splits = _splitk_splits(rows, n)
+    hist_k, thresh_k, gather_k, final_k = _index_select_splitk_kernels()
+    scores_f32 = scores.astype(mx.float32)
+    cand_i32 = (
+        mx.zeros((8,), mx.int32)
+        if candidates is None
+        else candidates.astype(mx.int32)
+    )
+    meta = mx.array([n, count, splits, 0, 0, 0, 0, 0], mx.uint32)
+    part_hist = hist_k(
+        inputs=[scores_f32, meta],
+        grid=(splits * 256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, splits, _SPLITK_BINS)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    split_meta = thresh_k(
+        inputs=[part_hist, meta],
+        grid=(1024 * rows, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(rows, 4 + 2 * splits)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    above_pos, eq_buf = gather_k(
+        inputs=[scores_f32, split_meta, meta],
+        grid=(splits * 256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, count), (rows, 2 * _SPLITK_CAP)],
+        output_dtypes=[mx.uint32, mx.uint32],
+    )
+    return final_k(
+        inputs=[scores_f32, cand_i32, split_meta, above_pos, eq_buf, meta],
+        template=[("CAND", candidates is not None)],
+        grid=(1024 * rows, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(1, rows, count)],
+        output_dtypes=[mx.int32],
+    )[0]
 
 
 @cache
@@ -1163,6 +1805,8 @@ def index_select(scores, count, candidates=None):
     rows, n = scores.shape[1], scores.shape[2]
     if not min(n, count):
         return mx.full((1, rows, count), -1, mx.int32)
+    if rows <= _SPLITK_MAX_ROWS and n >= _SPLITK_MIN_KEYS:
+        return _index_select_splitk(scores, count, candidates)
     return _index_select_kernel()(
         inputs=[
             scores.astype(mx.float32),
@@ -1193,15 +1837,16 @@ def _radix_index_topk(
         valid = mx.take_along_axis(scores, ids, -1) > -float("inf")
         ids = mx.sort(mx.where(valid, ids, -1), axis=-1)
         if block_count:
-            values, blocks = _tile_topk(
-                scores,
+            blocks = index_select(
+                _block_max(
+                    scores,
+                    block_size,
+                    force_latest=True,
+                    start=start + begin,
+                    ratio=ratio,
+                ),
                 block_count,
-                block_size=block_size,
-                force_latest=True,
-                start=start + begin,
-                ratio=ratio,
             )
-            blocks = mx.sort(mx.where(values > -float("inf"), blocks, -1), axis=-1)
         else:
             blocks = mx.zeros((1, end - begin, 0), mx.int32)
         # Build the next group while this one runs; keep one group in flight.
@@ -1262,13 +1907,12 @@ def packed_index_topk(
         block_count = min(block_count, (width + block_size - 1) // block_size)
         chunk_size = max(block_size, chunk_size // block_size * block_size)
     if (
-        q.shape[1] > 8
+        q.shape[1] > _SPLITK_MAX_ROWS
         and count
         and block_count <= 2048
         and visible >= max(_RADIX_MIN_KEYS, count, block_count * block_size)
     ):
-        # Candidate-source layers share the same bounded score scan. Only
-        # block maxima need tile sorting; sorting every source key is wasted.
+        # Candidate-source layers share the same bounded score scan.
         return _radix_index_topk(
             q, keys[:, :visible], weights, start, ratio, count, block_count, block_size
         )
@@ -1300,8 +1944,9 @@ def packed_index_topk(
                 ratio,
                 key_start=first,
             )
-            if single_tile and q.shape[1] <= 8:
-                # Decode and verify rows: one selection kernel, already in the final form.
+            if single_tile and q.shape[1] <= _SPLITK_MAX_ROWS:
+                # Decode and verify rows: Split-K multi-TG selection at n >= 4096,
+                # fast 2-pass single-TG below; already in final chronological form.
                 running = None
                 selected = index_select(scores, count)
             else:
@@ -1312,20 +1957,33 @@ def packed_index_topk(
                     else _merge_topk(running, (values, ids), count)
                 )
             if block_count:
-                values, ids = _tile_topk(
-                    scores,
-                    block_count,
-                    offset=first // block_size,
-                    block_size=block_size,
-                    force_latest=True,
-                    start=start + begin,
-                    ratio=ratio,
-                )
-                blocks = (
-                    (values, ids)
-                    if first == 0 and values.shape[-1] == block_count
-                    else _merge_topk(blocks, (values, ids), block_count)
-                )
+                if single_tile:
+                    blocks = None
+                    block_selected = index_select(
+                        _block_max(
+                            scores,
+                            block_size,
+                            force_latest=True,
+                            start=start + begin,
+                            ratio=ratio,
+                        ),
+                        block_count,
+                    )
+                else:
+                    values, ids = _tile_topk(
+                        scores,
+                        block_count,
+                        offset=first // block_size,
+                        block_size=block_size,
+                        force_latest=True,
+                        start=start + begin,
+                        ratio=ratio,
+                    )
+                    blocks = (
+                        (values, ids)
+                        if first == 0 and values.shape[-1] == block_count
+                        else _merge_topk(blocks, (values, ids), block_count)
+                    )
             if not single_tile and (
                 stop == visible or (first // chunk_size + 1) % batch_chunks == 0
             ):
@@ -1341,7 +1999,9 @@ def packed_index_topk(
             else mx.sort(mx.where(running[0] > -float("inf"), running[1], -1), axis=-1)
         )
         block_results.append(
-            mx.sort(mx.where(blocks[0] > -float("inf"), blocks[1], -1), axis=-1)
+            block_selected
+            if blocks is None
+            else mx.sort(mx.where(blocks[0] > -float("inf"), blocks[1], -1), axis=-1)
         )
     if pending:
         mx.eval(*pending)

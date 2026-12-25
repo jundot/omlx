@@ -295,24 +295,31 @@ inline void read_kv_run(W window, P pooled, int row, int d0, int dim, bool compr
         const device uint* c = (const device uint*)(pooled + base + d0 / 2);
         for (int g = 0; g < N / 8; ++g) {
             const float sc = rounded_fp8(pooled[base + dim / 2 + (d0 + 8 * g) / 16]) * 0x1p14f;
-            float v[8];
-            fp4_decode8(c[g], v);
-            for (int j = 0; j < 8; ++j) out[8 * g + j] = v[j] * sc;
+            half2 h0, h1, h2, h3;
+            fp4_decode8_h2(c[g], h0, h1, h2, h3);
+            const float2 f0 = float2(h0), f1 = float2(h1), f2 = float2(h2), f3 = float2(h3);
+            out[8 * g + 0] = f0.x * sc; out[8 * g + 1] = f1.x * sc;
+            out[8 * g + 2] = f2.x * sc; out[8 * g + 3] = f3.x * sc;
+            out[8 * g + 4] = f0.y * sc; out[8 * g + 5] = f1.y * sc;
+            out[8 * g + 6] = f2.y * sc; out[8 * g + 7] = f3.y * sc;
         }
         if (N == 4) {
             const float sc = rounded_fp8(pooled[base + dim / 2 + d0 / 16]) * 0x1p14f;
-            float v[8];
-            fp4_decode8(uint(*(const device ushort*)(pooled + base + d0 / 2)), v);
-            for (int j = 0; j < 4; ++j) out[j] = v[j] * sc;
+            half2 h0, h1, h2, h3;
+            fp4_decode8_h2(uint(*(const device ushort*)(pooled + base + d0 / 2)), h0, h1, h2, h3);
+            out[0] = float(h0.x) * sc; out[1] = float(h1.x) * sc;
+            out[2] = float(h2.x) * sc; out[3] = float(h3.x) * sc;
         }
     } else {
         const size_t base = size_t(row) * (dim + dim / 32);
         const float sc = as_type<float>(uint(window[base + dim + d0 / 32] + 8) << 23);
         const device uint* c = (const device uint*)(window + base + d0);
         for (int g = 0; g < N / 4; ++g) {
-            float v[4];
-            fp8_decode4(c[g], v);
-            for (int j = 0; j < 4; ++j) out[4 * g + j] = v[j] * sc;
+            half2 h02, h13;
+            fp8_decode4_h2(c[g], h02, h13);
+            const float2 f02 = float2(h02), f13 = float2(h13);
+            out[4 * g + 0] = f02.x * sc; out[4 * g + 1] = f13.x * sc;
+            out[4 * g + 2] = f02.y * sc; out[4 * g + 3] = f13.y * sc;
         }
     }
 }
@@ -644,6 +651,162 @@ _O_MERGE_B = r"""
     auto oq = oq_all + size_t(REQ) * size_t(NH * HD);
 """ + _O_MERGE
 
+# 1-pass fused attn_pv + o_merge across D_SPLIT threadgroups per (8-head group, request).
+# Keeps TG SRAM <= 3.5 KB (bf16 prob[8*64] + bf16 o_buf[8*D_PER_TG]) and eliminates all
+# intermediate FP32 PV / DEN DRAM traffic while reproducing _ATTN_PV_B + _O_MERGE_B 0.0 ULP
+# bit-for-bit (same M_b prefix max, exp, bf16(p) @ V_b MMA tiles, sequential block merge,
+# sink add, inverse RoPE, and act_quant).
+_ATTN_PV_MERGE_B = r"""
+    const uint REQ = threadgroup_position_in_grid.z;
+    const uint hg = threadgroup_position_in_grid.x;
+    const uint ds = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const device int* meta = meta_all + REQ * 9;
+    const int W = meta[0], C = meta[1], NW = meta[2], NC = meta[3], NB = meta[4];
+    const int count = W + C;
+    const size_t cmax = size_t(meta[6]), nbmax = size_t(meta[7]);
+    auto window = window_all + size_t(meta[8]) * size_t(D + D / 32);
+    auto pooled = pooled_all + size_t(meta[5]) * size_t(D / 2 + D / 16);
+    auto wi = wi_all + size_t(REQ) * size_t(WIS);
+    auto ci = ci_all + size_t(REQ) * cmax;
+    auto S = S_all + size_t(REQ) * size_t(H) * nbmax * 64;
+    auto BMAX = BMAX_all + size_t(REQ) * size_t(H) * nbmax;
+    auto cosv = cosv_all + size_t(REQ) * size_t(RD / 2);
+    auto sinv = sinv_all + size_t(REQ) * size_t(RD / 2);
+    auto oq = oq_all + size_t(REQ) * size_t(H * D);
+
+    constexpr int SG_PER_TG = 32 / D_SPLIT;
+    constexpr int D_PER_TG = D / D_SPLIT;
+    constexpr int TILES = D / 256;
+    constexpr int GROUPS_PER_TG = D_PER_TG / 32;
+
+    const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+    const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
+    const uint sg_global = ds * SG_PER_TG + sg;
+    const int d0 = int(sg_global) * (D / 32) + int(fn / 2) * 2 * TILES;
+    const uint d_local = sg * (D / 32) + (fn / 2) * 2 * TILES;
+
+    threadgroup int rowidx[64];
+    threadgroup uchar iscomp[64];
+    threadgroup float m_tg[8];
+    threadgroup float mb_tg[8];
+    threadgroup float corr_tg[8];
+    threadgroup float den_tg[8];
+    threadgroup bfloat16_t prob[8 * 64];
+    threadgroup bfloat16_t o_buf[8 * D_PER_TG];
+
+    if (sg == 0 && lane < 8) {
+        m_tg[lane] = -1e30f;
+        den_tg[lane] = 0.0f;
+    }
+
+    float acc0[TILES], acc1[TILES];
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < TILES; ++v) {
+        acc0[v] = 0.0f;
+        acc1[v] = 0.0f;
+    }
+
+    for (int b = 0; b < NB; ++b) {
+        if (b > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 2) {
+            const uint t = sg * 32 + lane;
+            const int j = b * 64 + int(t);
+            const bool compressed = j >= W;
+            const int row = j >= count ? -1 : compressed ? ci[j - W] : wi[j];
+            const bool ok = row >= 0 && row < (compressed ? NC : NW);
+            rowidx[t] = ok ? row : -1;
+            iscomp[t] = compressed ? 1 : 0;
+        }
+        if (sg == 0 && lane < 8) {
+            const float m_prev = m_tg[lane];
+            const float mb = max(m_prev, BMAX[(hg * 8 + lane) * NB + b]);
+            mb_tg[lane] = mb;
+            corr_tg[lane] = exp(m_prev - mb);
+            m_tg[lane] = mb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint hh = sg; hh < 8; hh += SG_PER_TG) {
+            const uint head = hg * 8 + hh;
+            const float mb_h = mb_tg[hh];
+            float psum = 0.0f;
+            for (uint t = lane; t < 64; t += 32) {
+                const float p = rowidx[t] >= 0 ? exp(S[size_t(head) * (NB * 64) + b * 64 + t] - mb_h) : 0.0f;
+                psum += p;
+                prob[hh * 64 + t] = bfloat16_t(p);
+            }
+            psum = simd_sum(psum);
+            if (lane == 0) den_tg[hh] = den_tg[hh] * corr_tg[hh] + psum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> pv[TILES], a, bm;
+        #pragma clang loop unroll(full)
+        for (int v = 0; v < TILES; ++v) {
+            pv[v].thread_elements()[0] = 0.0f;
+            pv[v].thread_elements()[1] = 0.0f;
+        }
+        for (uint tile = 0; tile < 8; ++tile) {
+            a.thread_elements()[0] = float(prob[fm * 64 + tile * 8 + fn]);
+            a.thread_elements()[1] = float(prob[fm * 64 + tile * 8 + fn + 1]);
+            const int r = rowidx[tile * 8 + fm];
+            float vv[2 * TILES];
+            if (r >= 0) read_kv_run<2 * TILES>(window, pooled, r, d0, D, iscomp[tile * 8 + fm], vv);
+            else {
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 2 * TILES; ++j) vv[j] = 0.0f;
+            }
+            #pragma clang loop unroll(full)
+            for (int v = 0; v < TILES; ++v) {
+                bm.thread_elements()[0] = vv[2 * v];
+                bm.thread_elements()[1] = vv[2 * v + 1];
+                simdgroup_multiply_accumulate(pv[v], a, bm, pv[v]);
+            }
+        }
+        const float c_fm = corr_tg[fm];
+        #pragma clang loop unroll(full)
+        for (int v = 0; v < TILES; ++v) {
+            acc0[v] = acc0[v] * c_fm + pv[v].thread_elements()[0];
+            acc1[v] = acc1[v] * c_fm + pv[v].thread_elements()[1];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 8) {
+        den_tg[lane] += exp(float(sink[hg * 8 + lane]) - m_tg[lane]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float den_fm = den_tg[fm];
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < TILES; ++v) {
+        o_buf[fm * D_PER_TG + d_local + 2 * v] = bfloat16_t(acc0[v] / den_fm);
+        o_buf[fm * D_PER_TG + d_local + 2 * v + 1] = bfloat16_t(acc1[v] / den_fm);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint d_base = ds * D_PER_TG;
+    for (uint hh = sg; hh < 8; hh += SG_PER_TG) {
+        const uint head = hg * 8 + hh;
+        for (uint g = 0; g < GROUPS_PER_TG; ++g) {
+            const uint dl = g * 32 + lane;
+            const uint d = d_base + dl;
+            float v = float(o_buf[hh * D_PER_TG + dl]);
+            const float partner = simd_shuffle_xor(v, 1u);
+            if (d >= uint(D - RD)) {
+                const uint p = (d - (D - RD)) / 2;
+                const float cs = cosv[p], sn = -sinv[p];
+                const float a = (lane & 1u) ? partner : v, b_val = (lane & 1u) ? v : partner;
+                v = float(bfloat16_t((lane & 1u) ? a * sn + b_val * cs : a * cs - b_val * sn));
+            }
+            const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
+            store_aq(oq[size_t(head) * D + d], act_quant_value(v, s));
+        }
+    }
+"""
+
 # Per-request kernels in a batch: request b = threadgroup_position_in_grid.y reads and writes
 # its own slice (stride per buffer) and otherwise runs the single-request source unchanged.
 _BATCHED_STRIDES = {
@@ -684,6 +847,9 @@ def kernel(name, formats=()):
                        ["PV_all", "DEN_all"], _ATTN_PV_B),
         "o_merge_bq": (["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
                        ["oq_all"], _O_MERGE_B),
+        "attn_pv_merge_bq": (["window_all", "pooled_all", "wi_all", "ci_all", "meta_all",
+                              "S_all", "BMAX_all", "sink", "cosv_all", "sinv_all"],
+                             ["oq_all"], _ATTN_PV_MERGE_B),
     }
     batched = name.endswith("_b") and name[:-2] in _BATCHED_STRIDES
     base = name[:-2] if batched else name

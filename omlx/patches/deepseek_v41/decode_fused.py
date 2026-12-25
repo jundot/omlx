@@ -292,6 +292,21 @@ def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
             nb, _const((d**-0.5,)),
         ).reshape(h * d)
     nb = max(1, (w + cc + 63) // 64)
+    if d % 128 == 0:
+        cmax = max(cc, 1)
+        meta = mx.array([[w, cc, nw, nc, nb, 0, cmax, nb, 0]], mx.int32)
+        s, bmax = DL.kernel("attn_scores_bq")(
+            inputs=[q, window, pooled, wi, ci, meta, _const((d**-0.5,))],
+            template=[("D", d), ("H", h), ("WIS", 0)],
+            grid=(h // 8 * 1024, nb, 1), threadgroup=(1024, 1, 1),
+            output_shapes=[(h * nb * 64,), (h * nb,)], output_dtypes=[mx.float32, mx.float32])
+        d_split = 8 if d >= 512 else 4
+        tpg = (32 // d_split) * 32
+        return DL.kernel("attn_pv_merge_bq")(
+            inputs=[window, pooled, wi, ci, meta, s, bmax, sink, cos, sin],
+            template=[("D", d), ("H", h), ("RD", c.rope_head_dim), ("WIS", 0), ("D_SPLIT", d_split)],
+            grid=((h // 8) * tpg, d_split, 1), threadgroup=(tpg, 1, 1),
+            output_shapes=[(h * d,)], output_dtypes=[_aq_dtype()])[0]
     meta = mx.array([w, cc, nw, nc, nb], mx.int32)
     grid = (h // 8 * 1024, nb, 1)
     s, bmax = DL.kernel("attn_scores")(
@@ -972,6 +987,14 @@ def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None, wi
         inputs=[q, win, pooled, _arange_i32(w), ci, meta, _const((d**-0.5,))],
         template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(b_n * h * nbmax * 64,), (b_n * h * nbmax,)], output_dtypes=[mx.float32, mx.float32])
+    if d % 128 == 0:
+        d_split = 8 if (b_n == 1 and d >= 512) else 4
+        tpg = (32 // d_split) * 32
+        return DL.kernel("attn_pv_merge_bq")(
+            inputs=[win, pooled, _arange_i32(w), ci, meta, s, bmax, att.attn_sink, cos, sin],
+            template=[("D", d), ("H", h), ("RD", c.rope_head_dim), ("WIS", 0), ("D_SPLIT", d_split)],
+            grid=((h // 8) * tpg, d_split, b_n), threadgroup=(tpg, 1, 1),
+            output_shapes=[(b_n * h * d,)], output_dtypes=[_aq_dtype()])[0].reshape(b_n, h * d)
     pv, den = DL.kernel("attn_pv_bq")(
         inputs=[win, pooled, _arange_i32(w), ci, meta, s, bmax],
         template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
