@@ -583,9 +583,11 @@ _SHARED_GATE_UP_SOURCE = r"""
   const uint simd_lid = thread_index_in_simdgroup;
   const uint simd_gid = simdgroup_index_in_threadgroup;
   const int tile = int(threadgroup_position_in_grid.y);
+  const int token = int(threadgroup_position_in_grid.z);
   const T lim = T(limit[0]);
   const T neg_lim = T(-limit[0]);
   const int out_row = (tile * NSG + int(simd_gid)) * RPS;
+  const device T* xr = x + size_t(token) * K;
   float g_res[RPS] = {0};
   float u_res[RPS] = {0};
   {
@@ -594,12 +596,12 @@ _SHARED_GATE_UP_SOURCE = r"""
     const size_t row0 = size_t(out_row);
     glm_qmv_rows<T, K, SGS, SBITS, RPS>(
         (const device uint8_t*)sh_gate_w + row0 * WB, sh_gate_s + row0 * G,
-        sh_gate_b + row0 * G, x, simd_lid, g_res);
+        sh_gate_b + row0 * G, xr, simd_lid, g_res);
     glm_qmv_rows<T, K, SGS, SBITS, RPS>(
         (const device uint8_t*)sh_up_w + row0 * WB, sh_up_s + row0 * G,
-        sh_up_b + row0 * G, x, simd_lid, u_res);
+        sh_up_b + row0 * G, xr, simd_lid, u_res);
   }
-  device T* o = out + out_row;
+  device T* o = out + size_t(token) * N + out_row;
   for (int row = 0; row < RPS; row++) {
     float gv = simd_sum(g_res[row]);
     float uv = simd_sum(u_res[row]);
@@ -622,11 +624,11 @@ def _shared_gate_up_kernel():
 
 
 def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array]:
-    """One token of Glm5NextMLP's gate/up projections and clamped SwiGLU in
-    one dispatch (the shared-expert gate/up kernel): ``silu(min(gate(x),
-    limit)) * clip(up(x), -limit, limit)`` for ``x`` [1, K], each projection
-    row with the one-row qmv_fast arithmetic. Returns [1, N] or None."""
-    if x.ndim != 2 or x.shape[0] != 1:
+    """Row-exact Glm5NextMLP gate/up projections and clamped SwiGLU in one
+    dispatch for 1..8 tokens: ``silu(min(gate(x), limit)) * clip(up(x),
+    -limit, limit)`` for ``x`` [T, K], each projection row with the one-row
+    qmv_fast arithmetic. Returns [T, N] or None."""
+    if x.ndim != 2 or not 1 <= x.shape[0] <= 8:
         return None
     if x.dtype not in (mx.bfloat16, mx.float16):
         return None
@@ -634,7 +636,7 @@ def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array
     if any(p is None for p in parts):
         return None
     (gw, gs, gb, bits, gsz), (uw, us, ub, ubits, usz) = parts
-    K = x.shape[1]
+    T, K = x.shape
     N = gw.shape[0]
     if (bits, gsz) != (ubits, usz) or gw.ndim != 2 or gw.shape != uw.shape:
         return None
@@ -648,9 +650,9 @@ def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array
         inputs=[x, mx.array([limit], dtype=mx.float32), gw, gs, gb, uw, us, ub],
         template=[("T", x.dtype), ("K", K), ("N", N), ("SBITS", bits), ("SGS", gsz),
                   ("RPS", rps), ("NSG", nsg)],
-        grid=(32, (N // (rps * nsg)) * nsg, 1),
+        grid=(32, (N // (rps * nsg)) * nsg, T),
         threadgroup=(32, nsg, 1),
-        output_shapes=[(1, N)],
+        output_shapes=[(T, N)],
         output_dtypes=[x.dtype],
     )[0]
 
@@ -1030,7 +1032,12 @@ def moe_gate_up_swiglu(
     if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
         return None
     has_shared = shared_gate is not None
-    if shared_wide and (not has_shared or not 2 <= T <= 8 or rps != 4):
+    if shared_wide and (
+        not fused_decode_wide_supported()
+        or not has_shared
+        or not 2 <= T <= 8
+        or rps != 4
+    ):
         return None
     if select is not None:
         routes = [sig, biased, mx.array([sel_scaling], dtype=mx.float32)]
@@ -1155,7 +1162,12 @@ def moe_down_combine(
     shared_wide = shared_act is not None
     if rps is None:
         rps = 2 if (T == 1 and not shared_wide and is_nax_available()) else 4
-    if shared_wide and (not has_shared or shared_y is not None or rps != 4):
+    if shared_wide and (
+        not fused_decode_wide_supported()
+        or not has_shared
+        or shared_y is not None
+        or rps != 4
+    ):
         return None
     if shared_wide and not 2 <= T <= 8:
         return None
@@ -1515,7 +1527,9 @@ def dsa_decode_scores(
 # output width), in one dispatch. The threshold key comes from a 4-bit radix
 # select (four passes of simdgroup digit counts, two barriers each).
 _DSA_SELECT_SOURCE = r"""
-  // One threadgroup (1024 threads) per score row.
+  // One threadgroup (NT threads = NSG simdgroups, 256 on gen-14 / 1024 on
+  // gen-15+) per score row.
+  constexpr int NSG = NT / 32;
   const uint tid = thread_position_in_threadgroup.x;
   const uint lane = tid % 32;
   const uint sg = tid / 32;
@@ -1526,10 +1540,10 @@ _DSA_SELECT_SOURCE = r"""
   const int lp = int(left_padding[0]);
   const device T* rs = scores + size_t(row) * P;
   device int* ro = out + size_t(row) * OUT_W;
-  threadgroup uint part[32][16];
+  threadgroup uint part[NSG][16];
   threadgroup uint bcast[2];
-  threadgroup uint part_g[32];
-  threadgroup uint part_t[32];
+  threadgroup uint part_g[NSG];
+  threadgroup uint part_t[NSG];
 
   // The TOPK-th largest key: digit by digit from the top, keep the digit
   // whose keys (among those matching the digits so far) reach rank `need`.
@@ -1541,7 +1555,7 @@ _DSA_SELECT_SOURCE = r"""
     for (int b = 0; b < 16; b++) {
       cnt[b] = 0u;
     }
-    for (int i = int(tid); i < P; i += 1024) {
+    for (int i = int(tid); i < P; i += NT) {
       const ushort bits = as_type<ushort>(rs[i]);
       const uint key = (bits & 0x8000) ? uint((~bits) & 0xffff) : uint(bits | 0x8000);
       if ((key & hi_mask) == prefix) {
@@ -1559,7 +1573,7 @@ _DSA_SELECT_SOURCE = r"""
       // Lane r counts digit 15 - r; its inclusive prefix counts digits >= 15 - r.
       uint total = 0u;
       if (lane < 16) {
-        for (int s = 0; s < 32; s++) {
+        for (int s = 0; s < NSG; s++) {
           total += part[s][15 - lane];
         }
       }
@@ -1579,7 +1593,7 @@ _DSA_SELECT_SOURCE = r"""
 
   // Deterministic order (as the native kernel): strictly greater keys in
   // index order fill [0, n_greater), threshold ties in index order the rest.
-  const int seg = (P + 1023) / 1024;
+  const int seg = (P + NT - 1) / NT;
   const int s0 = int(tid) * seg;
   const int s1 = metal::min(s0 + seg, P);
   uint local_g = 0, local_t = 0;
@@ -1597,13 +1611,15 @@ _DSA_SELECT_SOURCE = r"""
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0) {
-    const uint pg = part_g[lane];
-    const uint pt = part_t[lane];
+    const uint pg = lane < uint(NSG) ? part_g[lane] : 0u;
+    const uint pt = lane < uint(NSG) ? part_t[lane] : 0u;
     const uint eg = metal::simd_prefix_exclusive_sum(pg);
     const uint et = metal::simd_prefix_exclusive_sum(pt);
-    part_g[lane] = eg;
-    part_t[lane] = et;
-    if (lane == 31) {
+    if (lane < uint(NSG)) {
+      part_g[lane] = eg;
+      part_t[lane] = et;
+    }
+    if (lane == uint(NSG - 1)) {
       bcast[0] = eg + pg;   // total strictly greater
     }
   }
@@ -1632,7 +1648,7 @@ _DSA_SELECT_SOURCE = r"""
     }
   }
   // The always-selected tail window, then -1 up to OUT_W.
-  for (int col = TOPK * KPOOL + int(tid); col < OUT_W; col += 1024) {
+  for (int col = TOPK * KPOOL + int(tid); col < OUT_W; col += NT) {
     const int t = col - TOPK * KPOOL;
     int v = -1;
     if (t < TAIL_W) {
@@ -1678,6 +1694,7 @@ def dsa_select_topk(
         return None
     if output_width < topk * kpool + tail_width:
         return None
+    nt = 1024 if fused_decode_wide_supported() else 256
     STATS["dsa_topk"] += 1
     return _dsa_select_kernel()(
         inputs=[
@@ -1691,9 +1708,10 @@ def dsa_select_topk(
             ("KPOOL", kpool),
             ("TAIL_W", tail_width),
             ("OUT_W", output_width),
+            ("NT", nt),
         ],
-        grid=(1024, L, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(nt, L, 1),
+        threadgroup=(nt, 1, 1),
         output_shapes=[(1, 1, L, output_width)],
         output_dtypes=[mx.int32],
     )[0]
@@ -1761,7 +1779,8 @@ def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> Optional[mx.
         return None
     B, S, hd = keys.shape
     kp = ape.shape[0]
-    if ape.shape[1] != hd or not 1 <= hd <= 1024 or S < kp:
+    max_tg = 1024 if fused_decode_wide_supported() else 256
+    if ape.shape[1] != hd or not 1 <= hd <= max_tg or S < kp:
         return None
     if (
         keys.dtype not in (mx.bfloat16, mx.float16)
@@ -1929,8 +1948,10 @@ def _dsa_decode_attn_kernel():
 
 def dsa_decode_attention_supported(heads: int, dim: int, dtype) -> bool:
     """Whether ``dsa_decode_attention`` covers these shapes on this GPU."""
+    max_tg = 1024 if fused_decode_wide_supported() else 256
     return (
         heads % 8 == 0
+        and 4 * heads <= max_tg
         and dim % (4 * heads) == 0
         and dtype in (mx.bfloat16, mx.float16)
         and not is_nax_available()
@@ -2185,10 +2206,12 @@ def _splitk_partitions(M: int, N: int, K: int):
 
 def dsa_attention_rows_supported(heads: int, dim: int, width: int, dtype) -> bool:
     """Whether ``dsa_attention_rows`` covers these shapes on this GPU."""
+    max_tg = 1024 if fused_decode_wide_supported() else 256
     return (
         heads % 16 == 0
         and dim % 32 == 0
         and width > 512
+        and 32 * _splitk_partitions(heads, dim, width)[0] <= max_tg
         and dtype in (mx.bfloat16, mx.float16)
         and not is_nax_available()
     )
@@ -2303,6 +2326,7 @@ _KDA_SOURCE = r"""
   constexpr int CK = 4;
   constexpr int NROW = CK - 1 + TOK;
   constexpr int NP = 3 * QKV;
+  constexpr int NSG = NT / 32;
   const uint tid = thread_position_in_threadgroup.x;
   const uint lane = thread_index_in_simdgroup;
   const uint sg = simdgroup_index_in_threadgroup;
@@ -2323,9 +2347,9 @@ _KDA_SOURCE = r"""
   threadgroup T betas[TOK];
 
   // ---- 1. short conv + SiLU -------------------------------------------------
-  if (tid < uint(3 * DK)) {
-    const int part = int(tid) / DK;
-    const int i = int(tid) % DK;
+  for (int ch = int(tid); ch < 3 * DK; ch += NT) {
+    const int part = ch / DK;
+    const int i = ch % DK;
     const int gc = part * QKV + h * DK + i;
     T win[NROW];
     for (int r = 0; r < CK - 1; r++) {
@@ -2362,7 +2386,7 @@ _KDA_SOURCE = r"""
 
   // ---- 3a. low-rank gate projections (qmv_quad rows of this head) ----------
 #if PRE_AG
-  for (int e = int(tid); e < TOK * DK; e += 1024) {
+  for (int e = int(tid); e < TOK * DK; e += NT) {
     const int t = e / DK;
     const int i = e % DK;
     as_[t][i] = a_pre[t * QKV + h * DK + i];
@@ -2376,8 +2400,7 @@ _KDA_SOURCE = r"""
     static_assert(TOK == 1 && DK == 128, "5-bit gate rows: one token");
     constexpr int WBYTES = 128 * 5 / 8;           // 80 bytes per weight row
     constexpr int G = 128 / GS;                   // groups per row
-    for (int rr = 0; rr < (2 * DK) / 32; rr++) {
-      const int q = int(sg) * ((2 * DK) / 32) + rr;
+    for (int q = int(sg); q < 2 * DK; q += NSG) {
       const int which = q / DK;
       const int i = q % DK;
       const int row = h * DK + i;
@@ -2409,29 +2432,31 @@ _KDA_SOURCE = r"""
     constexpr int VPT = 32;                       // values per thread (K = 128)
     constexpr int WBYTES = 128 * BITS / 8;        // bytes per weight row
     constexpr int G = 128 / GS;                   // groups per row
-    const int quad = int(tid) / 4;
+    constexpr int NQUADS = NT / 4;
     const int ql = int(tid) % 4;
-    const int which = quad / DK;
-    const int i = quad % DK;
-    const int row = h * DK + i;
-    const device uint8_t* wl = (const device uint8_t*)(which == 0 ? fb_w : gb_w)
-        + size_t(row) * WBYTES + ql * (VPT * BITS / 8);
-    const device T* sl = (which == 0 ? fb_s : gb_s) + row * G + ql / (GS / VPT);
-    const device T* bl = (which == 0 ? fb_b : gb_b) + row * G + ql / (GS / VPT);
-    const float s = sl[0];
-    const float b = bl[0];
-    for (int t = 0; t < TOK; t++) {
-      const device T* xin = proj + t * PROJ_W + (which == 0 ? OFF_FA : OFF_GA) + ql * VPT;
-      float x_thread[VPT];
-      float sum = glm_load_vector<T, VPT, BITS>(xin, x_thread);
-      float result = 0;
-      result += glm_qdot<VPT, BITS>(wl, x_thread, s, b, sum);
-      result = quad_sum(result);
-      if (ql == 0) {
-        if (which == 0) {
-          as_[t][i] = static_cast<T>(result);
-        } else {
-          gates[t][i] = static_cast<T>(result);
+    for (int quad = int(tid) / 4; quad < 2 * DK; quad += NQUADS) {
+      const int which = quad / DK;
+      const int i = quad % DK;
+      const int row = h * DK + i;
+      const device uint8_t* wl = (const device uint8_t*)(which == 0 ? fb_w : gb_w)
+          + size_t(row) * WBYTES + ql * (VPT * BITS / 8);
+      const device T* sl = (which == 0 ? fb_s : gb_s) + row * G + ql / (GS / VPT);
+      const device T* bl = (which == 0 ? fb_b : gb_b) + row * G + ql / (GS / VPT);
+      const float s = sl[0];
+      const float b = bl[0];
+      for (int t = 0; t < TOK; t++) {
+        const device T* xin = proj + t * PROJ_W + (which == 0 ? OFF_FA : OFF_GA) + ql * VPT;
+        float x_thread[VPT];
+        float sum = glm_load_vector<T, VPT, BITS>(xin, x_thread);
+        float result = 0;
+        result += glm_qdot<VPT, BITS>(wl, x_thread, s, b, sum);
+        result = quad_sum(result);
+        if (ql == 0) {
+          if (which == 0) {
+            as_[t][i] = static_cast<T>(result);
+          } else {
+            gates[t][i] = static_cast<T>(result);
+          }
         }
       }
     }
@@ -2440,9 +2465,9 @@ _KDA_SOURCE = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // ---- 2. l2norm(q) * scale, l2norm(k) --------------------------------------
-  if (sg < uint(2 * TOK)) {
-    const int t = int(sg) / 2;
-    const bool is_q = (sg % 2) == 0;
+  for (int s = int(sg); s < 2 * TOK; s += NSG) {
+    const int t = s / 2;
+    const bool is_q = (s % 2) == 0;
     threadgroup T* row = is_q ? qs[t] : ks[t];
     float x[4];
     float tot = 0.0f;
@@ -2466,9 +2491,9 @@ _KDA_SOURCE = r"""
   }
 
   // ---- 3b. g = exp(lower * sigmoid(exp(A_log) * (a + dt_bias))), beta -------
-  if (tid < uint(TOK * DK)) {
-    const int t = int(tid) / DK;
-    const int i = int(tid) % DK;
+  for (int e = int(tid); e < TOK * DK; e += NT) {
+    const int t = e / DK;
+    const int i = e % DK;
     float ea = metal::precise::exp(a_log[h]);
     float af = static_cast<float>(as_[t][i]);
     float s1 = af + dt_bias[h * DK + i];
@@ -2483,8 +2508,7 @@ _KDA_SOURCE = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // ---- 4. vector-gated delta rule --------------------------------------------
-  for (int j = 0; j < DK / 32; j++) {
-    const int dv_idx = int(sg) + 32 * j;
+  for (int dv_idx = int(sg); dv_idx < DK; dv_idx += NSG) {
     constexpr int n_per_t = DK / 32;
     const int dk_idx = int(lane);
     float state[n_per_t];
@@ -2526,8 +2550,7 @@ _KDA_SOURCE = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // ---- 5. RMSNormGated ---------------------------------------------------------
-  if (sg < uint(TOK)) {
-    const int t = int(sg);
+  for (int t = int(sg); t < TOK; t += NSG) {
     float x[4];
     float tot = 0.0f;
     for (int e = 0; e < 4; e++) {
@@ -2680,6 +2703,8 @@ def kda_decode_step(
         inputs.append(state)
     inputs += inputs_extra
     gate5 = not pre and dict(template)["BITS"] == 5
+    nt = 1024 if fused_decode_wide_supported() else 256
+    template.append(("NT", nt))
     kernel = _kda_kernel(conv_state is not None, state is not None, pre, gate5)
     STATS["kda"] += 1
     if gate5:
@@ -2687,8 +2712,8 @@ def kda_decode_step(
     y, conv_out, state_out = kernel(
         inputs=inputs,
         template=template,
-        grid=(1024 * heads, B, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(nt * heads, B, 1),
+        threadgroup=(nt, 1, 1),
         output_shapes=[(B, T, qkv), (B, 3, 3 * qkv), (B, heads, head_dim, head_dim)],
         output_dtypes=[proj.dtype, proj.dtype, mx.float32],
     )
@@ -3070,15 +3095,30 @@ def _atoi(text: str) -> int:
 
 
 @lru_cache(maxsize=None)
-def fused_decode_supported() -> bool:
-    """True on gen-15+ GPUs (M3 and newer). From gen 15 MLX runs multi-row
-    affine qmv as qmv_wide, which these kernels replay, and the 1024-thread
-    kernels fit the pipeline limit; on older GPUs neither holds."""
+def _gpu_gen() -> Optional[int]:
     if not mx.metal.is_available():
-        return False
+        return None
     arch = str(mx.device_info().get("architecture", ""))
     match = re.match(r"applegpu_g(\d+)", arch)
-    return match is not None and int(match.group(1)) >= 15
+    return int(match.group(1)) if match is not None else None
+
+
+@lru_cache(maxsize=None)
+def fused_decode_supported() -> bool:
+    """True on gen-14+ GPUs (M2 and newer): all <=256-thread decode and
+    row-exact verify kernels (qmv_fast, fp32-GEMV, 8x8 simdgroup MMA, and
+    the 256-thread KDA / HC-pre / DSA-select variants) fit the pipeline
+    limit and replay MLX bit for bit."""
+    gen = _gpu_gen()
+    return gen is not None and gen >= 14
+
+
+@lru_cache(maxsize=None)
+def fused_decode_wide_supported() -> bool:
+    """True on gen-15+ GPUs (M3 and newer), where MLX runs multi-row affine
+    qmv as qmv_wide and 1024-thread pipelines fit without register spilling."""
+    gen = _gpu_gen()
+    return gen is not None and gen >= 15
 
 
 @lru_cache(maxsize=None)
@@ -3496,17 +3536,208 @@ _HC_POST_SIMD_SOURCE = _HC_POST_PROLOGUE + r"""
 """
 
 
+_HC_PRE_256_SOURCE = r"""
+  // 256-thread (8-simdgroup) variant for gen-14 GPUs (M2 family):
+  // - rms_looped (lsize = 1024): 4 virtual passes x 8 simdgroups fill
+  //   local_sums[32] in identical order, then simd_sum(local_sums[lane]).
+  // - hc_mix gemv: tile 0 runs the 4 pre rows sequentially (8 simdgroups/row),
+  //   tiles 1..20 run one post/comb row each (8 simdgroups/row).
+  // - exact_hc_norm collapse + RMSNorm (tile 0): 4 virtual passes fill
+  //   norm_sums[32] identically.
+  const uint lid = thread_position_in_threadgroup.x;
+  const uint simd_lid = thread_index_in_simdgroup;
+  const uint simd_gid = simdgroup_index_in_threadgroup;
+  const int tile = int(threadgroup_position_in_grid.x);
+  constexpr int NT = 256;
+  constexpr int NSG = 8;
+  constexpr int VPASS = 4;
+  constexpr int KSZ = HC * D;
+  constexpr int CH = KSZ / 4096;
+  constexpr int D4 = D / 4;
+  static_assert(KSZ % 4096 == 0 && D4 <= 1024 && D % 4 == 0, "hc_pre_fused shape");
+  constexpr float HC_EPS = HC_EPS_INT * 1e-9;
+  constexpr float NORM_EPS = NORM_EPS_INT * 1e-9;
+  using T4 = vec<T, 4>;
+#if DEFERRED
+#define HVAL(e) glm_hc_expand_value<T, D>(y, mm, post, (e))
+#else
+#define HVAL(e) x[(e)]
+#endif
+
+  // --- hc_mix: rms_looped (lsize = 1024, N_READS = 4) ---
+  threadgroup float local_inv_mean[1];
+  threadgroup float local_sums[32];
+  for (int v = 0; v < VPASS; v++) {
+    const uint vlid = uint(v) * NT + lid;
+    float acc = 0;
+    for (int c = 0; c < CH; c++) {
+      for (int i = 0; i < 4; i++) {
+        const int e = c * 4096 + int(vlid) * 4 + i;
+        T val = HVAL(e);
+#if DEFERRED
+        if (tile == 0) {
+          h_out[e] = val;
+        }
+#endif
+        float xi = static_cast<float>(val);
+        acc += xi * xi;
+      }
+    }
+    acc = simd_sum(acc);
+    if (simd_lid == 0) {
+      local_sums[v * NSG + int(simd_gid)] = acc;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    float acc = simd_sum(local_sums[simd_lid]);
+    if (simd_lid == 0) {
+      local_inv_mean[0] = metal::precise::rsqrt(acc / KSZ + eps[0]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = local_inv_mean[0];
+
+  // --- hc_mix gemv: 8 simdgroups per row (tile 0: 4 pre rows, tile>0: 1 row) ---
+  const int sgN = int(simd_gid);
+  threadgroup float partial[8];
+  threadgroup float row_total[4];
+  const int n_slots = (tile == 0) ? 4 : 1;
+  for (int slot = 0; slot < n_slots; slot++) {
+    const int row = (tile == 0) ? slot : (tile + 3);
+    float result = 0;
+    const device auto* mrow = fn + size_t(row) * KSZ;
+    int bn = (32 * sgN + int(simd_lid)) * 4;
+    for (int i = 0; i < KSZ / 1024; ++i) {
+      float v_coeff[4];
+      float inter[4];
+      for (int tn = 0; tn < 4; tn++) {
+        v_coeff[tn] = static_cast<float>(HVAL(bn + tn)) * inv;
+      }
+      for (int tn = 0; tn < 4; tn++) {
+        inter[tn] = static_cast<float>(mrow[bn + tn]);
+      }
+      for (int tn = 0; tn < 4; tn++) {
+        result += inter[tn] * v_coeff[tn];
+      }
+      bn += 1024;
+    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+      result += simd_shuffle_down(result, sn);
+    }
+    if (simd_lid == 0) {
+      partial[sgN] = result;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgN == 0 && simd_lid == 0) {
+      float total = partial[0];
+      for (int s = 1; s < 8; s++) {
+        total += partial[s];
+      }
+      mixes[row] = total;
+      if (tile == 0) {
+        row_total[slot] = total;
+      }
+    }
+    if (tile == 0 && slot + 1 < n_slots) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if (tile != 0) {
+    return;
+  }
+
+  // --- threadgroup 0 (the pre rows): exact_hc_norm's collapse + RMSNorm ---
+  threadgroup float pre_shared[HC];
+  threadgroup float norm_inv[1];
+  threadgroup float norm_sums[32];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    const float pre_scale = scale[0];
+    const uint llane = metal::min(simd_lid, (uint)(HC - 1));
+    float pre_z = row_total[llane] * pre_scale + base[llane];
+    float pre_v = 1.0f / (1.0f + metal::fast::exp(-pre_z)) + HC_EPS;
+    if (simd_lid < (uint)HC) {
+      pre_shared[simd_lid] = pre_v;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  T4 rounded[VPASS];
+  for (int v = 0; v < VPASS; v++) {
+    const int vlid = v * NT + int(lid);
+    rounded[v] = T4(0);
+    float accum = 0.0f;
+    if (vlid < D4) {
+      T4 xs[HC];
+      for (int r = 0; r < HC; r++) {
+        const int e = r * D + vlid * 4;
+        xs[r] = T4(HVAL(e), HVAL(e + 1), HVAL(e + 2), HVAL(e + 3));
+      }
+      float4 collapsed = fma(
+          float4(pre_shared[0]), float4(xs[0]),
+          fma(
+              float4(pre_shared[1]), float4(xs[1]),
+              fma(
+                  float4(pre_shared[2]), float4(xs[2]),
+                  float4(pre_shared[3]) * float4(xs[3]))));
+      rounded[v] = T4(collapsed);
+      float4 rounded_float = float4(rounded[v]);
+      accum += rounded_float.x * rounded_float.x;
+      accum += rounded_float.y * rounded_float.y;
+      accum += rounded_float.z * rounded_float.z;
+      accum += rounded_float.w * rounded_float.w;
+    }
+    accum = simd_sum(accum);
+    if (simd_lid == 0) {
+      norm_sums[v * NSG + int(simd_gid)] = accum;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    float accum = simd_sum(norm_sums[simd_lid]);
+    if (simd_lid == 0) {
+      norm_inv[0] = metal::precise::rsqrt(accum / D + NORM_EPS);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  {
+    float ninv = norm_inv[0];
+    const device T4* weights = (const device T4*)norm_weight;
+    for (int v = 0; v < VPASS; v++) {
+      const int vlid = v * NT + int(lid);
+      if (vlid < D4) {
+        T4 scaled = T4(float4(rounded[v]) * ninv);
+        T4 weight = weights[vlid];
+        ((device T4*)normalized)[vlid] = T4(
+            weight.x * scaled.x,
+            weight.y * scaled.y,
+            weight.z * scaled.z,
+            weight.w * scaled.w);
+      }
+    }
+  }
+#undef HVAL
+"""
+
+
 @lru_cache(maxsize=None)
-def _hc_pre_fused_kernel(deferred: bool):
+def _hc_pre_fused_kernel(deferred: bool, wide: bool = True):
     inputs = ["y", "mm", "post"] if deferred else ["x"]
     inputs += ["fn", "eps", "scale", "base", "norm_weight"]
     outputs = ["normalized", "mixes"] + (["h_out"] if deferred else [])
     return mx.fast.metal_kernel(
-        name="glm5_hc_pre_fused" + ("_deferred" if deferred else ""),
+        name=(
+            "glm5_hc_pre_fused"
+            + ("_deferred" if deferred else "")
+            + ("" if wide else "_256")
+        ),
         input_names=inputs,
         output_names=outputs,
         header=_HC_PRE_HEADER,
-        source=_source(_HC_PRE_SOURCE, DEFERRED=int(deferred)),
+        source=_source(
+            _HC_PRE_SOURCE if wide else _HC_PRE_256_SOURCE,
+            DEFERRED=int(deferred),
+        ),
     )
 
 
@@ -3568,16 +3799,17 @@ def hc_pre_fused(connection, norm, x=None, deferred=None):
         mix_weights(connection), mx.array([connection.norm_eps], dtype=mx.float32),
         connection.scale, connection.base, norm.weight,
     ]
+    wide = fused_decode_wide_supported()
     STATS["hc_pre_fused"] += 1
-    outs = _hc_pre_fused_kernel(deferred is not None)(
+    outs = _hc_pre_fused_kernel(deferred is not None, wide=wide)(
         inputs=inputs,
         template=[
             ("T", dtype), ("HC", 4), ("D", D),
             ("HC_EPS_INT", round(connection.hc_eps / 1e-9)),
             ("NORM_EPS_INT", round(norm.eps / 1e-9)),
         ],
-        grid=(1024 * (mix // 4), 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(1024 * (mix // 4), 1, 1) if wide else (256 * (mix - 3), 1, 1),
+        threadgroup=(1024, 1, 1) if wide else (256, 1, 1),
         output_shapes=[(1, 1, D), (1, 1, mix)] + ([(1, 1, 4, D)] if deferred is not None else []),
         output_dtypes=[dtype, mx.float32] + ([dtype] if deferred is not None else []),
     )
@@ -3744,15 +3976,16 @@ _MULTI_QMV_SOURCE = r"""
     w = (const device uint8_t*)w3; sc = s3; bi = b3; y = y3; local = row0 - N0 - N1 - N2; n_rows = N3;
   }
 #endif
-#if TOK == 1
+#if TOK == 1 || ROW_EXACT
+  const int tok = int(threadgroup_position_in_grid.y);
   const int r0 = local + sg * 4;
   float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   glm_qmv_rows<T, K, GS, BITS, 4>(
-      w + size_t(r0) * WB, sc + r0 * G, bi + r0 * G, x, lane, result);
+      w + size_t(r0) * WB, sc + r0 * G, bi + r0 * G, x + size_t(tok) * K, lane, result);
   for (int r = 0; r < 4; r++) {
     float v = simd_sum(result[r]);
     if (lane == 0) {
-      y[r0 + r] = static_cast<T>(v);
+      y[size_t(tok) * n_rows + r0 + r] = static_cast<T>(v);
     }
   }
 #else
@@ -3779,30 +4012,40 @@ _MULTI_QMV_SOURCE = r"""
 
 
 @lru_cache(maxsize=None)
-def _multi_qmv_kernel(n_parts: int, tokens: int):
+def _multi_qmv_kernel(n_parts: int, tokens: int, row_exact: bool = False):
     inputs = ["x"]
     for i in range(n_parts):
         inputs += [f"w{i}", f"s{i}", f"b{i}"]
+    suffix = "_re" if (row_exact and tokens > 1) else ""
     return mx.fast.metal_kernel(
-        name=f"glm5_multi_qmv_p{n_parts}_t{tokens}",
+        name=f"glm5_multi_qmv_p{n_parts}_t{tokens}{suffix}",
         input_names=inputs,
         output_names=[f"y{i}" for i in range(n_parts)],
         header=_QMV_HEADER,
-        source=_source(_MULTI_QMV_SOURCE, NP=n_parts, TOK=tokens),
+        source=_source(
+            _MULTI_QMV_SOURCE,
+            NP=n_parts,
+            TOK=tokens,
+            ROW_EXACT=int(row_exact),
+        ),
     )
 
 
-def multi_qmv(x: mx.array, layers) -> Optional[list]:
+def multi_qmv(x: mx.array, layers, *, row_exact: bool = False) -> Optional[list]:
     """``[linear(x) for linear in layers]`` for 1..8 rows in one dispatch.
 
     ``x`` [T, K]; ``layers`` 1..4 affine quantized linears (no bias) with the
-    same bits/group size, K inputs and output rows divisible by 8. Returns
-    the [T, N_i] outputs or None when not covered.
+    same bits/group size, K inputs and output rows divisible by 8. With
+    ``row_exact=True`` (MTP row-exact verify), every row runs the one-token
+    qmv_fast arithmetic (supported on gen-14+ GPUs). Returns the [T, N_i]
+    outputs or None when not covered.
     """
     if x.ndim != 2 or not 1 <= len(layers) <= 4 or x.dtype not in (mx.bfloat16, mx.float16):
         return None
     T, K = x.shape
     if not 1 <= T <= 8:
+        return None
+    if T > 1 and not row_exact and not fused_decode_wide_supported():
         return None
     parts = [_affine_parts(m) for m in layers]
     if any(p is None for p in parts):
@@ -3817,7 +4060,7 @@ def multi_qmv(x: mx.array, layers) -> Optional[list]:
         rows.append(w.shape[0])
     if any(n % 8 for n in rows):
         return None
-    if T == 1:
+    if T == 1 or row_exact:
         # qmv_fast only (MLX routes the one-row product there when aligned).
         if not all(_qmv_fast_ok(bits, gs, n, K) for n in rows):
             return None
@@ -3829,10 +4072,10 @@ def multi_qmv(x: mx.array, layers) -> Optional[list]:
     template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", gs)]
     template += [(f"N{i}", rows[i] if i < len(rows) else 0) for i in range(4)]
     STATS["multi_qmv"] += 1
-    return list(_multi_qmv_kernel(len(layers), T)(
+    return list(_multi_qmv_kernel(len(layers), T, row_exact=row_exact)(
         inputs=inputs,
         template=template,
-        grid=(64 * (sum(rows) // 8), 1, 1),
+        grid=(64 * (sum(rows) // 8), T if (T > 1 and row_exact) else 1, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(T, n) for n in rows],
         output_dtypes=[x.dtype] * len(rows),

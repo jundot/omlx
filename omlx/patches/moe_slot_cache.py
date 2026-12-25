@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import threading
+from collections import deque
 from concurrent.futures import wait
 
 import mlx.core as mx
@@ -57,10 +59,61 @@ class SlotCache:
         self.fetched_bytes = 0
         self.warm = False
         self._ahead: dict[int, list] = {}
+        self._hot_staged: deque = deque()
+        self._hot_lock = threading.Lock()
         self._writes = [(proj, field, proj) for proj in projs for field in fields[proj]]
         self.expert_bytes = sum(
             view.plan(src, field, 0).nbytes for _, field, src in self._writes
         )
+
+    def _install_hot_bytes(self, e: int, raws: list) -> bool:
+        """Install pre-read raw slabs into a free slot without evicting."""
+        if not self.free or e in self.slot_of:
+            return False
+        store, _, _ = self.view.reader()
+        slot = self.free.pop()
+        try:
+            for (proj, field, _), plan, raw in raws:
+                self.glu[proj][field][slot] = store.to_mx(plan, raw)
+        except BaseException:
+            self.free.append(slot)
+            raise
+        self.slot_expert[slot] = e
+        if self.global_scales:
+            rows = mx.array(self.slot_expert)
+            for proj, scale in self.global_scales.items():
+                self.glu[proj]["global_scale"][:] = scale[rows]
+        self.slot_of[e] = slot
+        self.map[e] = slot
+        self.fetched_bytes += sum(plan.nbytes for _, plan, _ in raws)
+        self.warm = len(self.slot_of) == self.n_experts
+        return True
+
+    def _drain_hot_staged(self, needed: list[int] | None = None) -> int:
+        """Install any background-staged hot experts into free slots."""
+        if not self._hot_staged:
+            return 0
+        with self._hot_lock:
+            items = list(self._hot_staged)
+            self._hot_staged.clear()
+        if not self.free:
+            return 0
+        needed_set = set(needed) if needed is not None else set()
+        priority = [it for it in items if it[0] in needed_set]
+        deferred = [it for it in items if it[0] not in needed_set]
+        installed = 0
+        for e, raws in priority:
+            if not self.free:
+                break
+            if self._install_hot_bytes(e, raws):
+                installed += 1
+        reserve = sum(1 for e in needed_set if e not in self.slot_of)
+        for e, raws in deferred:
+            if len(self.free) <= reserve:
+                break
+            if self._install_hot_bytes(e, raws):
+                installed += 1
+        return installed
 
     def ensure(self, idx: mx.array) -> None:
         if self.warm:
@@ -111,6 +164,8 @@ class SlotCache:
     def ensure_ids(self, ids) -> None:
         """Load missing experts through the shared reader and protect current hits."""
         needed = list(dict.fromkeys(int(e) for e in ids))
+        if self._hot_staged:
+            self._drain_hot_staged(needed)
         misses = []
         for e in needed:
             if e in self.slot_of:

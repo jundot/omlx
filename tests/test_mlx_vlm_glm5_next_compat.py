@@ -5932,3 +5932,203 @@ def test_glm5_next_decode_scan_matches_reference_for_batched_unequal_pools(
     _feed_indexer(indexer, config, second, 17003, seed=59)
     batch = BatchPoolingCache.merge([first, second])
     _decode_step_matches_reference(indexer, config, batch, 2, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "arch,expected_base,expected_wide",
+    [
+        ("applegpu_g13s", False, False),
+        ("applegpu_g14d", True, False),
+        ("applegpu_g15g", True, True),
+        ("applegpu_g16s", True, True),
+        ("unknown", False, False),
+    ],
+)
+def test_glm5_next_fused_decode_gpu_gen_split(
+    arch, expected_base, expected_wide, monkeypatch
+):
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": arch})
+    for fn in (
+        dk._gpu_gen,
+        dk.fused_decode_supported,
+        dk.fused_decode_wide_supported,
+    ):
+        fn.cache_clear()
+    try:
+        assert dk.fused_decode_supported() is expected_base
+        assert dk.fused_decode_wide_supported() is expected_wide
+    finally:
+        for fn in (
+            dk._gpu_gen,
+            dk.fused_decode_supported,
+            dk.fused_decode_wide_supported,
+        ):
+            fn.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "gate_bits,float_proj",
+    [(8, False), (4, False), (5, False), (8, True)],
+)
+def test_glm5_next_gen14_kda_256_is_bitwise_reference(
+    gate_bits, float_proj, monkeypatch
+):
+    """256-thread KDA decode/verify kernel (Gen-14 path) is 0.0-ULP bit-exact."""
+    if not dk.fused_decode_supported():
+        pytest.skip("requires Apple Gen-14+ Metal GPU")
+    language = _language()
+    monkeypatch.setattr(dk, "fused_decode_wide_supported", lambda: False)
+    layer = _kda_layer(
+        gate_bits=gate_bits, seed=100 + gate_bits + int(float_proj), float_proj=float_proj
+    )
+    fused_cache, reference_cache = _arrays_cache(), _arrays_cache()
+    prompt = (mx.random.normal((1, 12, 1024)) * 0.8).astype(mx.bfloat16)
+    monkeypatch.setattr(language, "_DECODE_FUSION", False)
+    for cache in (fused_cache, reference_cache):
+        mx.eval(layer(prompt, cache=cache))
+    widths = [1, 1] if gate_bits == 5 else [1, 3, 8, 2, 1]
+    for step, width in enumerate(widths):
+        x = (mx.random.normal((1, width, 1024)) * (0.5 + step % 3)).astype(mx.bfloat16)
+        monkeypatch.setattr(language, "_DECODE_FUSION", False)
+        reference = layer(x, cache=reference_cache)
+        monkeypatch.setattr(language, "_DECODE_FUSION", True)
+        before = _stats()["kda"]
+        fused = layer(x, cache=fused_cache)
+        assert _stats()["kda"] == before + 1
+        mx.eval(reference, fused, fused_cache.cache, reference_cache.cache)
+        assert _mismatches(fused, reference) == 0, f"step {step} width {width}"
+        assert _mismatches(fused_cache[0], reference_cache[0]) == 0
+        assert _mismatches(fused_cache[1], reference_cache[1]) == 0
+
+
+@pytest.mark.parametrize("hidden", [1024, 4096])
+def test_glm5_next_gen14_hc_pre_fused_256_is_bitwise_reference(hidden, monkeypatch):
+    """256-thread hc_pre_fused (Gen-14 path, both plain and deferred) is 0.0-ULP."""
+    if not dk.fused_decode_supported():
+        pytest.skip("requires Apple Gen-14+ Metal GPU")
+    if dk.hc_comb_product() is None:
+        pytest.skip("no hc_comb_product on this GPU")
+    language = _language()
+    monkeypatch.setattr(dk, "fused_decode_wide_supported", lambda: False)
+    monkeypatch.setattr(language, "_DECODE_FUSION", True)
+    checked = _check_hc_deferred_chain(hidden)
+    assert checked == 24
+
+
+@pytest.mark.parametrize("rows", [1, 4, 8])
+def test_glm5_next_gen14_dsa_select_topk_256_exact(rows, monkeypatch):
+    """256-thread dsa_select_topk (Gen-14 path) reproduces exact index order."""
+    if not dk.fused_decode_supported():
+        pytest.skip("requires Apple Gen-14+ Metal GPU")
+    monkeypatch.setattr(dk, "fused_decode_wide_supported", lambda: False)
+    mx.random.seed(200 + rows)
+    pool_len = 700
+    kpool = 4
+    topk = 512
+    tail_w = kpool - 1
+    out_w = topk * kpool + tail_w
+    scores = (mx.random.normal((1, rows, pool_len)) * 2.0).astype(mx.bfloat16)
+    # Inject exact ties around threshold to stress deterministic index ordering.
+    scores_np = np.array(scores.astype(mx.float32))
+    scores_np[0, :, 10:25] = scores_np[0, :, 10:11]
+    scores = mx.array(scores_np).astype(mx.bfloat16)
+    left_pad = mx.array([7], dtype=mx.int32)
+    qpos0 = pool_len * kpool - 2
+    before = _stats()["dsa_topk"]
+    got = dk.dsa_select_topk(
+        scores, topk, qpos0, pool_len, left_pad, kpool, tail_w, out_w
+    )
+    assert got is not None and _stats()["dsa_topk"] == before + 1
+    mx.eval(got)
+
+    # Pure CPU exact reference following the 16-bit ordered-bit tie order.
+    raw_u16 = np.array(scores.view(mx.uint16))
+    got_np = np.array(got)
+    for r in range(rows):
+        u = raw_u16[0, r].astype(np.uint32)
+        keys = np.where((u & 0x8000) != 0, (~u) & 0xFFFF, u | 0x8000)
+        order = np.argsort(-keys.astype(np.int64), kind="stable")
+        thresh = keys[order[topk - 1]]
+        greater = np.flatnonzero(keys > thresh)
+        ties = np.flatnonzero(keys == thresh)[: topk - len(greater)]
+        picked = np.concatenate([greater, ties])
+        qp = qpos0 + r
+        expected = np.full((out_w,), -1, dtype=np.int32)
+        for pos, j in enumerate(picked):
+            valid = int(j) < pool_len and (int(j) + 1) * kpool - 1 <= qp
+            for c in range(kpool):
+                expected[pos * kpool + c] = int(j) * kpool + c + 7 if valid else -1
+        tail_count = (qp + 1) % kpool
+        for t in range(tail_count):
+            expected[topk * kpool + t] = qp + 1 - tail_count + t + 7
+        assert np.array_equal(got_np[0, 0, r], expected), f"row {r} mismatch"
+
+
+@pytest.mark.parametrize("tokens", [2, 4, 8])
+def test_glm5_next_row_exact_verify_fuses_shared_moe_mlp_and_multi_qmv(
+    tokens, monkeypatch
+):
+    """Under row-exact MTP verify, shared MoE, dense MLP, and multi_qmv fuse
+    on Gen-14+ and match per-token T=1 decode at 0.0 ULP."""
+    if not dk.fused_decode_supported():
+        pytest.skip("requires Apple Gen-14+ Metal GPU")
+    from omlx.patches import qwen35_verify_qmm
+
+    language = _language()
+    monkeypatch.setattr(dk, "fused_decode_wide_supported", lambda: False)
+    monkeypatch.setattr(language, "_DECODE_FUSION", True)
+    monkeypatch.setattr(language, "_DECODE_FUSION_WIDE", False)
+
+    # 1. MoE with shared expert fused under row-exact verify.
+    moe = _moe(experts=16, hidden=1024, inter=512, top_k=8, shared_bits=8, seed=tokens)
+    mx.random.seed(300 + tokens)
+    x = (mx.random.normal((1, tokens, 1024)) * 0.5).astype(mx.bfloat16)
+    indices = mx.stack(
+        [mx.random.permutation(16)[:8] for _ in range(tokens)]
+    ).astype(mx.uint32)[None]
+    scores = mx.random.uniform(0.05, 0.4, (1, tokens, 8))
+    ref_rows = [
+        moe._decode_experts(x[:, t : t + 1], indices[:, t : t + 1], scores[:, t : t + 1])
+        for t in range(tokens)
+    ]
+    ref = mx.concatenate(ref_rows, axis=1)
+    with qwen35_verify_qmm.row_exact_verify_context():
+        before_gu = _stats()["moe_gate_up"]
+        before_dn = _stats()["moe_down"]
+        fused = moe._decode_experts(x, indices, scores)
+        assert fused is not None
+        assert _stats()["moe_gate_up"] == before_gu + 1
+        assert _stats()["moe_down"] == before_dn + 1
+        assert _mismatches(fused, ref) == 0
+
+    # 2. Dense MLP multi-row gate/up + clamped SwiGLU.
+    mlp = moe.shared_experts
+    ref_mlp = mx.concatenate(
+        [
+            dk.mlp_gate_up_swiglu(x[:, t : t + 1].reshape(1, -1), mlp.gate_proj, mlp.up_proj, mlp.limit)
+            for t in range(tokens)
+        ],
+        axis=0,
+    )
+    fused_mlp = dk.mlp_gate_up_swiglu(
+        x.reshape(tokens, -1), mlp.gate_proj, mlp.up_proj, mlp.limit
+    )
+    assert fused_mlp is not None
+    assert _mismatches(fused_mlp, ref_mlp) == 0
+
+    # 3. multi_qmv row_exact=True matches per-token T=1 multi_qmv bit-for-bit.
+    layers = [_quantized_linear(n, 1024, 8) for n in (512, 128, 32)]
+    ref_mq = [
+        mx.concatenate(
+            [dk.multi_qmv(x[:, t : t + 1].reshape(1, -1), layers)[i] for t in range(tokens)],
+            axis=0,
+        )
+        for i in range(len(layers))
+    ]
+    with qwen35_verify_qmm.row_exact_verify_context():
+        before_mq = _stats()["multi_qmv"]
+        fused_mq = language._multi_linear(x, layers)
+        assert fused_mq is not None and _stats()["multi_qmv"] == before_mq + 1
+        for r_i, f_i in zip(ref_mq, fused_mq):
+            assert _mismatches(f_i.reshape(tokens, -1), r_i) == 0

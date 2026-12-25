@@ -291,6 +291,127 @@ _WIDE_WRITE_SOURCE = """
     }
 """
 
+_WIDE_WRITE_READ_RMS_1PASS_SOURCE = """
+    // Single-pass fused wide_write + wide_read_rms_norm for D <= 4096, S <= 8.
+    // Reads streams and update once, writes updated streams_out, and computes
+    // the post-write wide-read + RMSNorm in registers (0.0-ULP identical to
+    // wide_write followed by wide_read_rms_norm).
+    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint N = streams_shape[0];
+    const uint S = streams_shape[1];
+    const uint D = streams_shape[2];
+    if (row >= N) return;
+
+    const float mf = max_forget[0];
+    float w_f[8];
+    float ret_f[8];
+    float r_f[8];
+    for (uint s = 0; s < S; ++s) {
+        w_f[s] = 2.0f / (1.0f + exp(-write_logit[s]));
+        ret_f[s] = 1.0f - mf / (1.0f + exp(retention_logit[s]));
+        r_f[s] = float(T_IO(1.0f / (1.0f + exp(-read_logit[s]))));
+    }
+
+    const uint base = row * S * D;
+    const uint u_base = row * D;
+    float m_buf[16];
+    float sum_sq = 0.0f;
+    uint k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        const float u = float(update[u_base + col]);
+        float mix = 0.0f;
+        for (uint s = 0; s < S; ++s) {
+            float x = float(streams[base + s * D + col]);
+            T_IO ns = T_IO(fma(u, w_f[s], x * ret_f[s]));
+            streams_out[base + s * D + col] = ns;
+            mix = fma(r_f[s], float(ns), mix);
+        }
+        float m_cast = float(T_IO(mix));
+        m_buf[k] = m_cast;
+        sum_sq = fma(m_cast, m_cast, sum_sq);
+    }
+
+    threadgroup float sg_sums[8];
+    float sg_sum = simd_sum(sum_sq);
+    if ((tid & 31) == 0) {
+        sg_sums[tid >> 5] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = (tid < 8) ? sg_sums[tid] : 0.0f;
+    total = simd_sum(total);
+    if (tid == 0) {
+        sg_sums[0] = rsqrt(total / float(D) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = sg_sums[0];
+
+    k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        norm_out[u_base + col] = T_IO(m_buf[k] * inv_rms * float(norm_weight[col]));
+    }
+"""
+
+_GDP_CONV_SILU_SPLIT_SOURCE = """
+    // Fused GDP short-conv (kernel_size=4) + SiLU + Q/K/V split + conv_state
+    // roll for decode and short verify blocks (1 <= TOK <= 16).
+    // Reads qkv_gate [B, TOK, IN_STRIDE] in place without slicing, writes
+    // contiguous q/k/v and either next conv_state [B, 3, CONV_DIM] or full
+    // conv_input [B, 3 + TOK, CONV_DIM] (for MTP snapshot rollback).
+    // Grid: (ceil(CONV_DIM / 256) * 256, B, 1), threadgroup: (256, 1, 1)
+    const uint ch = thread_position_in_grid.x;
+    const uint b = threadgroup_position_in_grid.y;
+    if (ch >= uint(CONV_DIM)) return;
+
+    constexpr int NKEEP = 3;
+    constexpr int NROW = NKEEP + TOK;
+    T_IO win[NROW];
+    const size_t cs_base = size_t(b) * NKEEP * CONV_DIM + ch;
+    for (int r = 0; r < NKEEP; ++r) {
+        win[r] = conv_state[cs_base + size_t(r) * CONV_DIM];
+    }
+    const size_t in_base = size_t(b) * TOK * IN_STRIDE + ch;
+    for (int t = 0; t < TOK; ++t) {
+        win[NKEEP + t] = qkv_gate[in_base + size_t(t) * IN_STRIDE];
+    }
+    if (CAPTURE_INPUT) {
+        const size_t ci_base = size_t(b) * NROW * CONV_DIM + ch;
+        for (int r = 0; r < NROW; ++r) {
+            conv_out[ci_base + size_t(r) * CONV_DIM] = win[r];
+        }
+    } else {
+        for (int r = 0; r < NKEEP; ++r) {
+            conv_out[cs_base + size_t(r) * CONV_DIM] = win[TOK + r];
+        }
+    }
+
+    const size_t w_base = size_t(ch) * 4;
+    const float w0 = float(conv_w[w_base + 0]);
+    const float w1 = float(conv_w[w_base + 1]);
+    const float w2 = float(conv_w[w_base + 2]);
+    const float w3 = float(conv_w[w_base + 3]);
+    for (int t = 0; t < TOK; ++t) {
+        float acc = 0.0f;
+        acc += float(win[t + 0]) * w0;
+        acc += float(win[t + 1]) * w1;
+        acc += float(win[t + 2]) * w2;
+        acc += float(win[t + 3]) * w3;
+        T_IO co = T_IO(acc);
+        auto sy = 1 / (1 + metal::precise::exp(metal::abs(co)));
+        T_IO sgm = (co < T_IO(0)) ? T_IO(sy) : T_IO(1 - sy);
+        T_IO sv = co * sgm;
+        if (ch < uint(Q_DIM)) {
+            q_out[(size_t(b) * TOK + t) * Q_DIM + ch] = sv;
+        } else if (ch < uint(Q_DIM + K_DIM)) {
+            k_out[(size_t(b) * TOK + t) * K_DIM + (ch - uint(Q_DIM))] = sv;
+        } else {
+            v_out[(size_t(b) * TOK + t) * V_DIM + (ch - uint(Q_DIM + K_DIM))] = sv;
+        }
+    }
+"""
+
 _INDEXER_SCORES_D128_SOURCE = """
     // Fused NoPE DSA indexer score kernel for H heads of D=128 (decode, MTP verify & non-NAX).
     // Grid: (32, ceil(kv_len / 16), B * L), threadgroup: (32, 1, 1).
@@ -551,6 +672,126 @@ def wide_write(
         output_dtypes=[streams.dtype],
     )
     return out.reshape(orig_shape)
+
+
+def wide_write_read_rms_norm(
+    streams: mx.array,
+    update: mx.array,
+    write_logit: mx.array,
+    retention_logit: mx.array,
+    max_forget: float,
+    read_logit: mx.array,
+    norm_weight: mx.array,
+    eps: float,
+) -> tuple[mx.array, mx.array]:
+    """Fused wide_write + wide_read_rms_norm in one single-pass Metal dispatch."""
+    orig_shape = streams.shape
+    num_rows = orig_shape[0] * orig_shape[1]
+    num_streams, hidden = orig_shape[2], orig_shape[3]
+    if (
+        mx.default_device() != mx.gpu
+        or num_streams > 8
+        or hidden > 4096
+        or num_rows == 0
+    ):
+        updated = wide_write(streams, update, write_logit, retention_logit, max_forget)
+        normed = wide_read_rms_norm(updated, read_logit, norm_weight, eps)
+        return updated, normed
+
+    kernel = _get_kernel(
+        "ml5_wide_write_read_rms_1p",
+        [
+            "streams",
+            "update",
+            "write_logit",
+            "retention_logit",
+            "max_forget",
+            "read_logit",
+            "norm_weight",
+            "eps",
+        ],
+        ["streams_out", "norm_out"],
+        _WIDE_WRITE_READ_RMS_1PASS_SOURCE,
+    )
+    flat_s = mx.contiguous(streams.reshape(num_rows, num_streams, hidden))
+    flat_u = mx.contiguous(update.reshape(num_rows, hidden))
+    streams_out, norm_out = kernel(
+        inputs=[
+            flat_s,
+            flat_u,
+            mx.contiguous(write_logit.astype(mx.float32)),
+            mx.contiguous(retention_logit.astype(mx.float32)),
+            mx.array([max_forget], dtype=mx.float32),
+            mx.contiguous(read_logit.astype(mx.float32)),
+            mx.contiguous(norm_weight),
+            mx.array([eps], dtype=mx.float32),
+        ],
+        template=[("T_IO", streams.dtype)],
+        grid=(256, num_rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(num_rows, num_streams, hidden), (num_rows, hidden)],
+        output_dtypes=[streams.dtype, streams.dtype],
+    )
+    return streams_out.reshape(orig_shape), norm_out.reshape(
+        orig_shape[0], orig_shape[1], hidden
+    )
+
+
+def gdp_conv_silu_split(
+    qkv_gate: mx.array,
+    conv_state: mx.array,
+    conv_weight: mx.array,
+    *,
+    q_dim: int,
+    k_dim: int,
+    v_dim: int,
+    capture_input: bool = False,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Fused 4-tap depthwise conv1d + SiLU + Q/K/V split + conv_state roll.
+
+    Reads ``qkv_gate`` [B, T, >=conv_dim] in place (1 <= T <= 16) and returns
+    ``(q [B, T, q_dim], k [B, T, k_dim], v [B, T, v_dim], conv_out)`` where
+    ``conv_out`` is either ``conv_input`` [B, 3 + T, conv_dim] (when
+    ``capture_input=True`` for MTP rollback) or ``next_conv_state``
+    [B, 3, conv_dim].
+    """
+    batch, seq_len, in_stride = qkv_gate.shape
+    conv_dim = q_dim + k_dim + v_dim
+    kernel = _get_kernel(
+        "ml5_gdp_conv_silu_split",
+        ["qkv_gate", "conv_state", "conv_w"],
+        ["q_out", "k_out", "v_out", "conv_out"],
+        _GDP_CONV_SILU_SPLIT_SOURCE,
+    )
+    grid_x = ((conv_dim + 255) // 256) * 256
+    conv_out_len = (3 + seq_len) if capture_input else 3
+    q_out, k_out, v_out, conv_out = kernel(
+        inputs=[
+            mx.contiguous(qkv_gate),
+            mx.contiguous(conv_state),
+            mx.contiguous(conv_weight),
+        ],
+        template=[
+            ("T_IO", qkv_gate.dtype),
+            ("TOK", seq_len),
+            ("Q_DIM", q_dim),
+            ("K_DIM", k_dim),
+            ("V_DIM", v_dim),
+            ("CONV_DIM", conv_dim),
+            ("IN_STRIDE", in_stride),
+            ("CAPTURE_INPUT", int(capture_input)),
+        ],
+        grid=(grid_x, batch, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[
+            (batch, seq_len, q_dim),
+            (batch, seq_len, k_dim),
+            (batch, seq_len, v_dim),
+            (batch, conv_out_len, conv_dim),
+        ],
+        output_dtypes=[qkv_gate.dtype] * 4,
+    )
+    return q_out, k_out, v_out, conv_out
 
 
 def rms_norm_gated_64(

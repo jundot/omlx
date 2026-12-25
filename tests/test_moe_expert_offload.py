@@ -15,6 +15,7 @@ import gc
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -41,6 +42,7 @@ if HAS_MLX:
         _shutdown_io_pool,
         apply_moe_expert_offload,
         estimate_offload_admission_bytes,
+        materialize_offload_state,
         moe_offload_caches,
         moe_offload_stats,
         releasable_moe_offload_bytes,
@@ -1701,3 +1703,130 @@ def test_staging_lease_outlives_lazy_graph(tmp_path):
         mx.synchronize()
         gc.collect()
         assert staging.pool.stats()["busy"] == 0
+
+
+def test_checkpoint_store_applies_macos_fcntl_hints(tmp_path, monkeypatch):
+    """CheckpointExpertStore applies F_RDAHEAD=0 by default and F_NOCACHE=1 on opt-in."""
+    glu = _make_glu(seed=11)
+    _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+
+    calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(offload_module, "_F_RDAHEAD", 45)
+    monkeypatch.setattr(offload_module, "_F_NOCACHE", 48)
+
+    class _FakeFcntl:
+        @staticmethod
+        def fcntl(fd, cmd, arg):
+            calls.append((fd, cmd, arg))
+            return 0
+
+    monkeypatch.setattr(offload_module, "fcntl", _FakeFcntl)
+    monkeypatch.delenv("OMLX_MOE_OFFLOAD_RDAHEAD", raising=False)
+    monkeypatch.delenv("OMLX_MOE_OFFLOAD_NOCACHE", raising=False)
+
+    store = CheckpointExpertStore(tmp_path)
+    assert any(cmd == 45 and arg == 0 for _, cmd, arg in calls)
+    assert not any(cmd == 48 for _, cmd, _ in calls)
+    assert store.checkpoint_signature() is not None
+
+    calls.clear()
+    monkeypatch.setenv("OMLX_MOE_OFFLOAD_NOCACHE", "1")
+    CheckpointExpertStore(tmp_path)
+    assert any(cmd == 45 and arg == 0 for _, cmd, arg in calls)
+    assert any(cmd == 48 and arg == 1 for _, cmd, arg in calls)
+
+    calls.clear()
+    monkeypatch.setenv("OMLX_MOE_OFFLOAD_RDAHEAD", "1")
+    monkeypatch.setenv("OMLX_MOE_OFFLOAD_NOCACHE", "0")
+    CheckpointExpertStore(tmp_path)
+    assert calls == []
+
+
+def test_hot_manifest_save_and_two_phase_warm_init_expert_cache(tmp_path, monkeypatch):
+    """Checkpoint-scoped hot manifest + two-phase sync/async warm-init on ExpertCache."""
+    monkeypatch.setenv("OMLX_MOE_HOT_INIT", "0")
+    glus = [_make_glu(seed=20), _make_glu(seed=21)]
+    tensors = {}
+    for i, g in enumerate(glus):
+        tensors.update(_glu_tensors(g, f"layers.{i}.experts.switch_glu"))
+    _save_checkpoint(tmp_path, tensors)
+
+    model = _MiniMoE([_make_glu(seed=20), _make_glu(seed=21)])
+    assert apply_moe_expert_offload(model, tmp_path, resident_fraction=0.5) == 2
+    materialize_offload_state(model)
+
+    # Touch specific hot experts and save manifest.
+    hot = mx.array([[[2, 5], [7, 11]]], dtype=mx.int32)
+    x = mx.random.normal((1, 2, D)).astype(mx.float16)
+    ref_out = model(x, hot)
+    mx.eval(ref_out)
+    manifest = tmp_path / "hot_manifest.json"
+    saved = offload_module.save_offload_hot_manifest(model, manifest_path=manifest)
+    assert saved == manifest and manifest.exists()
+
+    # Fresh model: warm-init 2 sync + 2 async host-staged experts, then verify 0-miss hit.
+    model2 = _MiniMoE([_make_glu(seed=20), _make_glu(seed=21)])
+    assert apply_moe_expert_offload(model2, tmp_path, resident_fraction=0.5) == 2
+    materialize_offload_state(model2)
+    res = offload_module.warm_init_offload_caches(
+        model2, manifest_path=manifest, hot_k=4, sync_k=2, async_fill=True
+    )
+    assert res["sync_loaded"] == 4  # 2 layers x 2 sync
+    assert res["async_queued"] == 4  # 2 layers x 2 async
+    assert res["filler"] is not None
+    assert res["filler"].wait(timeout=10.0)
+
+    got_out = model2(x, hot)
+    mx.eval(got_out)
+    assert mx.array_equal(got_out, ref_out).item()
+    stats = moe_offload_stats(model2)
+    assert stats["misses"] == 0 and stats["hits"] >= 8
+
+    # Non-explicit manifest with mismatched signature must be ignored.
+    bad_manifest = tmp_path / "default_manifest.json"
+    bad_payload = json.loads(manifest.read_text())
+    bad_payload["signature"] = "deadbeef00000000"
+    bad_manifest.write_text(json.dumps(bad_payload))
+    monkeypatch.setattr(offload_module, "_DEFAULT_HOT_MANIFEST_PATH", bad_manifest)
+    monkeypatch.delenv("OMLX_MOE_HOT_MANIFEST", raising=False)
+    model3 = _MiniMoE([_make_glu(seed=20), _make_glu(seed=21)])
+    assert apply_moe_expert_offload(model3, tmp_path, resident_fraction=0.5) == 2
+    materialize_offload_state(model3)
+    res_bad = offload_module.warm_init_offload_caches(model3)
+    assert res_bad["sync_loaded"] == 0 and res_bad["async_queued"] == 0
+
+
+def test_hot_manifest_two_phase_warm_init_slot_cache(tmp_path):
+    """Two-phase sync/async host-staged warm-init works identically on SlotCache."""
+    from omlx.patches.moe_slot_cache import SlotCache
+
+    glu = _make_glu(seed=31)
+    prefix = "layers.0.experts.switch_glu"
+    _save_checkpoint(tmp_path, _glu_tensors(glu, prefix))
+    store = CheckpointExpertStore(tmp_path)
+    view = offload_module._GLUStoreView(store, prefix)
+    cache = SlotCache(_make_glu(seed=31), capacity=12, view=view, projs=offload_module._PROJS)
+    wrapper = SimpleNamespace(cache=cache)
+    manifest = tmp_path / "slot_manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "signature": store.checkpoint_signature(),
+                "layers": {prefix: [1, 3, 5, 7, 9, 11]},
+            }
+        )
+    )
+    res = offload_module.warm_init_offload_caches(
+        wrapper, manifest_path=manifest, hot_k=6, sync_k=2, async_fill=True
+    )
+    assert res["sync_loaded"] == 2
+    assert res["async_queued"] == 4
+    assert res["filler"] is not None
+    assert res["filler"].wait(timeout=10.0)
+
+    # All 6 hot experts (2 sync + 4 async-staged) should resolve with 0 misses.
+    cache.ensure_ids([1, 3, 5, 7, 9, 11])
+    assert cache.misses == 0
+    assert cache.hits == 6
+    assert set(cache.slot_of.keys()) == {1, 3, 5, 7, 9, 11}

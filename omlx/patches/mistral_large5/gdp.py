@@ -9,7 +9,7 @@ import mlx.nn as nn
 
 from ...custom_kernels.nax_skinny_qmm import gpu_cores
 from .config import TextConfig
-from .kernels import rms_norm_gated_64
+from .kernels import gdp_conv_silu_split, rms_norm_gated_64
 
 _GDP_METAL_SOURCE = """
     // 8 lanes per value row -> 4 rows in parallel per simdgroup (32 threads/tg).
@@ -672,7 +672,6 @@ class MistralGDPAttention(nn.Module):
         batch, seq_len, _ = x.shape
 
         qkv_gate = self.wqkv_gate(x)
-        mixed_qkv = qkv_gate[..., : self.conv_dim]
         gate = qkv_gate[..., self.conv_dim :]
 
         decay_beta = self.w_decay_beta(x)
@@ -688,31 +687,68 @@ class MistralGDPAttention(nn.Module):
                 (batch, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype
             )
 
-        if mask is not None:
-            mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
-
-        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
-        if cache is not None:
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                ends = mx.clip(cache.lengths, 0, seq_len)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+        if (
+            mask is None
+            and 1 <= seq_len <= 16
+            and self.conv_kernel_size == 4
+            and (cache is None or cache.lengths is None)
+            and qkv_gate.dtype in (mx.bfloat16, mx.float16)
+            and conv_state.dtype == qkv_gate.dtype
+            and self.conv1d.weight.dtype == qkv_gate.dtype
+            and mx.default_device() == mx.gpu
+        ):
+            capture_input = gdn_sink is not None
+            q_flat, k_flat, v_flat, conv_out = gdp_conv_silu_split(
+                qkv_gate,
+                conv_state,
+                self.conv1d.weight,
+                q_dim=self.q_dim,
+                k_dim=self.k_dim,
+                v_dim=self.v_dim,
+                capture_input=capture_input,
+            )
+            if capture_input:
+                conv_input = conv_out
+                if cache is not None:
+                    cache[0] = conv_input[:, -(self.conv_kernel_size - 1) :, :]
             else:
-                state = conv_input[:, -n_keep:, :]
-                cache[0] = mx.contiguous(state) if seq_len > 8 else state
-        mixed_qkv = nn.silu(self.conv1d(conv_input))
+                conv_input = None
+                if cache is not None:
+                    cache[0] = conv_out
+            q = q_flat.reshape(batch, seq_len, self.num_k_heads, self.head_k_dim)
+            k = k_flat.reshape(
+                batch, seq_len, self.num_k_heads, self.num_householder, self.head_k_dim
+            )
+            v = v_flat.reshape(
+                batch, seq_len, self.num_v_heads, self.num_householder, self.head_v_dim
+            )
+        else:
+            mixed_qkv = qkv_gate[..., : self.conv_dim]
+            if mask is not None:
+                mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
 
-        q, k, v = mx.split(
-            mixed_qkv, [self.q_dim, self.q_dim + self.k_dim], axis=-1
-        )
-        q = q.reshape(batch, seq_len, self.num_k_heads, self.head_k_dim)
-        k = k.reshape(
-            batch, seq_len, self.num_k_heads, self.num_householder, self.head_k_dim
-        )
-        v = v.reshape(
-            batch, seq_len, self.num_v_heads, self.num_householder, self.head_v_dim
-        )
+            conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+            if cache is not None:
+                n_keep = self.conv_kernel_size - 1
+                if cache.lengths is not None:
+                    ends = mx.clip(cache.lengths, 0, seq_len)
+                    positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                    cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+                else:
+                    state = conv_input[:, -n_keep:, :]
+                    cache[0] = mx.contiguous(state) if seq_len > 8 else state
+            mixed_qkv = nn.silu(self.conv1d(conv_input))
+
+            q, k, v = mx.split(
+                mixed_qkv, [self.q_dim, self.q_dim + self.k_dim], axis=-1
+            )
+            q = q.reshape(batch, seq_len, self.num_k_heads, self.head_k_dim)
+            k = k.reshape(
+                batch, seq_len, self.num_k_heads, self.num_householder, self.head_k_dim
+            )
+            v = v.reshape(
+                batch, seq_len, self.num_v_heads, self.num_householder, self.head_v_dim
+            )
 
         g, beta = _gdp_gates(
             decay, beta_logits, self.A_log, self.dt_bias, self.decay_lower_bound

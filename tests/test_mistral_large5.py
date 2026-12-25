@@ -2072,3 +2072,81 @@ def test_stacked_images_are_encoded_one_at_a_time() -> None:
 
     assert batches == [1, 1]
     assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()
+
+
+@pytest.mark.parametrize("batch,seq_len", [(1, 1), (1, 4), (2, 4), (1, 8)])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_wide_write_read_rms_norm_bit_exact(batch: int, seq_len: int, dtype) -> None:
+    """Fused wide_write_read_rms_norm matches wide_write + wide_read_rms_norm at 0.0 ULP."""
+    from omlx.patches.mistral_large5.kernels import (
+        wide_read_rms_norm,
+        wide_write,
+        wide_write_read_rms_norm,
+    )
+
+    hidden, num_streams = 3072, 3
+    keys = mx.random.split(mx.random.key(batch * 100 + seq_len), 6)
+    streams = (mx.random.normal((batch, seq_len, num_streams, hidden), key=keys[0]) * 0.5).astype(dtype)
+    update = (mx.random.normal((batch, seq_len, hidden), key=keys[1]) * 0.5).astype(dtype)
+    write_logit = mx.random.normal((num_streams,), key=keys[2])
+    retention_logit = mx.random.normal((num_streams,), key=keys[3])
+    read_logit = mx.random.normal((num_streams,), key=keys[4])
+    norm_weight = (mx.ones((hidden,)) + 0.1 * mx.random.normal((hidden,), key=keys[5])).astype(dtype)
+    max_forget = 0.1
+    eps = 1e-5
+
+    ref_streams = wide_write(streams, update, write_logit, retention_logit, max_forget)
+    ref_normed = wide_read_rms_norm(ref_streams, read_logit, norm_weight, eps)
+    got_streams, got_normed = wide_write_read_rms_norm(
+        streams,
+        update,
+        write_logit,
+        retention_logit,
+        max_forget,
+        read_logit,
+        norm_weight,
+        eps,
+    )
+    mx.eval(ref_streams, ref_normed, got_streams, got_normed)
+    assert mx.array_equal(got_streams, ref_streams).item()
+    assert mx.array_equal(got_normed, ref_normed).item()
+
+
+@pytest.mark.parametrize("batch,seq_len", [(1, 1), (1, 4), (2, 4), (1, 8)])
+@pytest.mark.parametrize("capture_input", [False, True])
+def test_gdp_conv_silu_split_bit_exact(
+    batch: int, seq_len: int, capture_input: bool
+) -> None:
+    """Fused gdp_conv_silu_split matches slice + concat + conv1d + silu + split at 0.0 ULP."""
+    from omlx.patches.mistral_large5.kernels import gdp_conv_silu_split
+
+    q_dim, k_dim, v_dim, gate_dim = 512, 1536, 768, 256
+    conv_dim = q_dim + k_dim + v_dim
+    keys = mx.random.split(mx.random.key(batch * 50 + seq_len * 3 + int(capture_input)), 3)
+    qkv_gate = (mx.random.normal((batch, seq_len, conv_dim + gate_dim), key=keys[0]) * 0.6).astype(mx.bfloat16)
+    conv_state = (mx.random.normal((batch, 3, conv_dim), key=keys[1]) * 0.6).astype(mx.bfloat16)
+    conv = nn.Conv1d(conv_dim, conv_dim, kernel_size=4, groups=conv_dim, bias=False)
+    conv.weight = (mx.random.normal(conv.weight.shape, key=keys[2]) * 0.2).astype(mx.bfloat16)
+    mx.eval(qkv_gate, conv_state, conv.weight)
+
+    mixed_qkv = qkv_gate[..., :conv_dim]
+    ref_conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+    ref_next_state = ref_conv_input[:, -3:, :]
+    ref_act = nn.silu(conv(ref_conv_input))
+    ref_q, ref_k, ref_v = mx.split(ref_act, [q_dim, q_dim + k_dim], axis=-1)
+
+    got_q, got_k, got_v, got_conv = gdp_conv_silu_split(
+        qkv_gate,
+        conv_state,
+        conv.weight,
+        q_dim=q_dim,
+        k_dim=k_dim,
+        v_dim=v_dim,
+        capture_input=capture_input,
+    )
+    mx.eval(ref_q, ref_k, ref_v, ref_conv_input, ref_next_state, got_q, got_k, got_v, got_conv)
+    assert mx.array_equal(got_q, ref_q).item()
+    assert mx.array_equal(got_k, ref_k).item()
+    assert mx.array_equal(got_v, ref_v).item()
+    expected_conv = ref_conv_input if capture_input else ref_next_state
+    assert mx.array_equal(got_conv, expected_conv).item()

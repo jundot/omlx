@@ -30,17 +30,25 @@ assertion policy).
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import logging
 import math
 import os
 import re
 import struct
+import sys
 import threading
 import time
-from collections import Counter, namedtuple
+from collections import Counter, deque, namedtuple
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -74,6 +82,37 @@ from .moe_slot_cache import SlotCache
 logger = logging.getLogger(__name__)
 
 _PROJS = ("gate_proj", "up_proj", "down_proj")
+
+# macOS fcntl constants for random expert slab I/O discipline:
+# F_RDAHEAD=0 disables speculative sequential kernel read-ahead past slab ends;
+# F_NOCACHE=1 (opt-in via OMLX_MOE_OFFLOAD_NOCACHE=1) bypasses UBC page cache.
+_F_RDAHEAD = (
+    getattr(fcntl, "F_RDAHEAD", 45)
+    if (fcntl is not None and sys.platform == "darwin")
+    else None
+)
+_F_NOCACHE = (
+    getattr(fcntl, "F_NOCACHE", 48)
+    if (fcntl is not None and sys.platform == "darwin")
+    else None
+)
+_DEFAULT_HOT_MANIFEST_PATH = Path.home() / ".omlx" / "moe_hot_experts.json"
+_HOT_INIT_DEFAULT_SYNC_K = 32
+_HOT_INIT_DEFAULT_STAGE_BYTES = 256 * 1024 * 1024
+
+
+def _configure_shard_fd(
+    fd: int, *, disable_rdahead: bool = True, nocache: bool = False
+) -> None:
+    """Apply macOS random-slab fcntl hints (F_RDAHEAD=0, optional F_NOCACHE=1)."""
+    if fcntl is None:
+        return
+    if disable_rdahead and _F_RDAHEAD is not None:
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(fd, _F_RDAHEAD, 0)
+    if nocache and _F_NOCACHE is not None:
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(fd, _F_NOCACHE, 1)
 
 _PER_EXPERT_PROJ_RE = re.compile(
     r"^(?P<parent>.+)\.experts\.(?P<idx>\d+)\."
@@ -137,12 +176,16 @@ class CheckpointExpertStore:
         self._specs: dict[str, tuple[Path, str, tuple[int, ...], int]] = {}
         self._fds: dict[Path, int] = {}
         model_path = Path(model_path)
+        self._model_path = model_path
+        self._disable_rdahead = os.environ.get("OMLX_MOE_OFFLOAD_RDAHEAD", "0") == "0"
+        self._use_nocache = os.environ.get("OMLX_MOE_OFFLOAD_NOCACHE", "0") != "0"
         shards = sorted(model_path.glob("*.safetensors"))
         index = model_path / "model.safetensors.index.json"
         if index.exists():
             names = set(json.loads(index.read_text())["weight_map"].values())
             paths = {model_path / name for name in names}
             shards = [shard for shard in shards if shard in paths]
+        self._shard_paths = tuple(shards)
         for shard in shards:
             with open(shard, "rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
@@ -169,7 +212,27 @@ class CheckpointExpertStore:
             # Opened once here, read-only and never mutated afterwards: the
             # store is fully populated before any fetch, which is what makes
             # concurrent reads against it safe without a lock.
-            self._fds[shard] = os.open(shard, os.O_RDONLY)
+            fd = os.open(shard, os.O_RDONLY)
+            _configure_shard_fd(
+                fd,
+                disable_rdahead=self._disable_rdahead,
+                nocache=self._use_nocache,
+            )
+            self._fds[shard] = fd
+
+    def checkpoint_signature(self) -> str | None:
+        """Stable SHA-256 fingerprint of this store's safetensors shards."""
+        if not self._shard_paths:
+            return None
+        try:
+            sig = [
+                (shard.name, st.st_size, st.st_mtime_ns)
+                for shard in self._shard_paths
+                for st in (shard.stat(),)
+            ]
+        except OSError:
+            return None
+        return hashlib.sha256(repr(sig).encode("utf-8")).hexdigest()[:16]
 
     def __del__(self):
         for fd in self._fds.values():
@@ -442,8 +505,60 @@ class ExpertCache:
         self._calls = 0
         self.hits = self.misses = 0
         self.fetched_bytes = 0
+        self._hot_staged: deque = deque()
+        self._hot_lock = threading.Lock()
         self._allocate(self.full_capacity)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
+
+    def _install_hot_bytes(
+        self, e: int, payload: list, seed_score: float = 1.0
+    ) -> bool:
+        """Install pre-read raw slabs into a free slot without evicting."""
+        if not self.free or e in self.slot_of:
+            return False
+        slot = self.free.pop()
+        try:
+            for name, field, plan, raw in payload:
+                self.resident[name][field][slot] = CheckpointExpertStore.to_mx(
+                    plan, raw
+                )
+        except BaseException:
+            self.free.append(slot)
+            raise
+        self.slot_of[e] = slot
+        self.slot_expert[slot] = e
+        self.map[e] = slot
+        if seed_score > float(self.score[e]):
+            self.score[e] = float(seed_score)
+        self.fetched_bytes += self.expert_bytes
+        self.warm = len(self.slot_of) == self.n_experts
+        return True
+
+    def _drain_hot_staged(self, needed: list[int] | None = None) -> int:
+        """Install any background-staged hot experts into free slots."""
+        if not self._hot_staged:
+            return 0
+        with self._hot_lock:
+            items = list(self._hot_staged)
+            self._hot_staged.clear()
+        if not self.free:
+            return 0
+        needed_set = set(needed) if needed is not None else set()
+        priority = [it for it in items if it[0] in needed_set]
+        deferred = [it for it in items if it[0] not in needed_set]
+        installed = 0
+        for e, payload, seed_score in priority:
+            if not self.free:
+                break
+            if self._install_hot_bytes(e, payload, seed_score):
+                installed += 1
+        reserve = sum(1 for e in needed_set if e not in self.slot_of)
+        for e, payload, seed_score in deferred:
+            if len(self.free) <= reserve:
+                break
+            if self._install_hot_bytes(e, payload, seed_score):
+                installed += 1
+        return installed
 
     def _allocate(self, capacity: int) -> None:
         """Replace the slots with ``capacity`` empty ones, dropping every expert."""
@@ -630,6 +745,8 @@ class ExpertCache:
         self._bind_staging()
         pending = dict(pending or {})
         needed = list(dict.fromkeys(int(e) for e in ids))
+        if self._hot_staged:
+            self._drain_hot_staged(needed)
         if len(needed) > self.capacity:
             _drain(pending)
             raise ValueError("Expert cache capacity is smaller than the call's routes")
@@ -1505,6 +1622,373 @@ def estimate_offload_admission_bytes(
         return full_size
 
 
+def _cache_prefix(cache) -> str | None:
+    view = getattr(cache, "disk", None) or getattr(cache, "view", None)
+    return getattr(view, "_prefix", None) if view is not None else None
+
+
+def _cache_store(cache) -> CheckpointExpertStore | None:
+    view = getattr(cache, "disk", None) or getattr(cache, "view", None)
+    return getattr(view, "_store", None) if view is not None else None
+
+
+def _hot_manifest_path(
+    manifest_path: str | Path | None = None,
+) -> tuple[Path, bool]:
+    if manifest_path is not None:
+        return Path(manifest_path).expanduser(), True
+    raw = os.environ.get("OMLX_MOE_HOT_MANIFEST", "").strip()
+    if raw:
+        return Path(raw).expanduser(), True
+    return _DEFAULT_HOT_MANIFEST_PATH, False
+
+
+def _load_hot_manifest(
+    store: CheckpointExpertStore,
+    manifest_path: str | Path | None = None,
+) -> dict[str, list[int]]:
+    path, explicit = _hot_manifest_path(manifest_path)
+    try:
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text())
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    layers = data.get("layers")
+    if isinstance(layers, dict):
+        if not explicit:
+            sig = store.checkpoint_signature()
+            if sig is None or data.get("signature") != sig:
+                return {}
+        return layers
+    if explicit:
+        return {
+            str(k): list(v)
+            for k, v in data.items()
+            if isinstance(v, list)
+        }
+    return {}
+
+
+def save_offload_hot_manifest(
+    model,
+    manifest_path: str | Path | None = None,
+    *,
+    top_k: int | None = None,
+) -> Path | None:
+    """Persist each offloaded layer's hottest expert IDs scoped by checkpoint signature."""
+    if manifest_path is None and os.environ.get("OMLX_MOE_HOT_SAVE", "1") == "0":
+        return None
+    caches = moe_offload_caches(model)
+    if not caches:
+        return None
+    store = next((s for c in caches if (s := _cache_store(c)) is not None), None)
+    if store is None:
+        return None
+    sig = store.checkpoint_signature()
+    layers: dict[str, list[int]] = {}
+    for cache in caches:
+        prefix = _cache_prefix(cache)
+        if not prefix or not cache.slot_of:
+            continue
+        limit = cache.capacity if top_k is None else max(1, min(int(top_k), cache.n_experts))
+        if hasattr(cache, "score"):
+            ranked = sorted(
+                cache.slot_of.keys(),
+                key=lambda e: (-float(cache.score[e]), cache.slot_of[e]),
+            )
+        else:
+            # SlotCache keeps slot_of in LRU -> MRU insertion order.
+            ranked = list(reversed(list(cache.slot_of.keys())))
+        layers[prefix] = [int(e) for e in ranked[:limit]]
+    if not layers:
+        return None
+    path, _ = _hot_manifest_path(manifest_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    payload = {
+        "version": 1,
+        "signature": sig,
+        "layers": layers,
+    }
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    os.replace(tmp, path)
+    return path
+
+
+class _OffloadWarmFiller:
+    """Background host-only slab reader for two-phase hot-expert warm-fill.
+
+    Reads raw bytes off-thread via ``CheckpointExpertStore.read`` (positional
+    ``os.pread``) into each cache's bounded ``_hot_staged`` queue without ever
+    touching MLX arrays or GPU streams. The inference thread drains staged
+    entries into free slots on the next ``ensure`` call (zero stream races,
+    zero evictions).
+    """
+
+    def __init__(
+        self,
+        jobs: list[tuple[object, list[tuple[int, float]]]],
+        max_stage_bytes: int,
+    ):
+        self._jobs = jobs
+        self._max_stage_bytes = max(1, int(max_stage_bytes))
+        self._cancel = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="omlx-moe-hot-init", daemon=True
+        )
+        self._thread.start()
+
+    def _staged_bytes(self, cache) -> int:
+        with cache._hot_lock:
+            return len(cache._hot_staged) * max(1, int(getattr(cache, "expert_bytes", 1)))
+
+    def _run(self) -> None:
+        pool = _io_pool()
+        is_expert_cache = hasattr
+        for cache, entries in self._jobs:
+            if self._cancel.is_set():
+                break
+            expert_cache = is_expert_cache(cache, "score")
+            for expert, seed_score in entries:
+                if self._cancel.is_set():
+                    return
+                if not cache.free or expert in cache.slot_of:
+                    continue
+                if self._staged_bytes(cache) >= self._max_stage_bytes:
+                    break
+                plans = cache._plans(expert)
+                try:
+                    if expert_cache:
+                        if pool is not None:
+                            futs = [
+                                (n, f, pl, pool.submit(CheckpointExpertStore.read, pl))
+                                for n, f, pl in plans
+                            ]
+                            raws = [(n, f, pl, fut.result()) for n, f, pl, fut in futs]
+                        else:
+                            raws = [
+                                (n, f, pl, CheckpointExpertStore.read(pl))
+                                for n, f, pl in plans
+                            ]
+                    else:
+                        if pool is not None:
+                            futs = [
+                                (w, pl, pool.submit(CheckpointExpertStore.read, pl))
+                                for w, pl in plans
+                            ]
+                            raws = [(w, pl, fut.result()) for w, pl, fut in futs]
+                        else:
+                            raws = [
+                                (w, pl, CheckpointExpertStore.read(pl))
+                                for w, pl in plans
+                            ]
+                except Exception:
+                    continue
+                if self._cancel.is_set() or not cache.free or expert in cache.slot_of:
+                    continue
+                with cache._hot_lock:
+                    if expert_cache:
+                        cache._hot_staged.append((expert, raws, seed_score))
+                    else:
+                        cache._hot_staged.append((expert, raws))
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+
+
+def warm_init_offload_caches(
+    model,
+    *,
+    manifest_path: str | Path | None = None,
+    hot_k: int | None = None,
+    sync_k: int | None = None,
+    async_fill: bool | None = None,
+    max_stage_bytes: int | None = None,
+) -> dict[str, object]:
+    """Two-phase hot-expert warm-init for SlotCache and ExpertCache layers.
+
+    Phase 1 synchronously loads up to ``sync_k`` hot experts per layer from a
+    checkpoint-scoped manifest into free slots on the calling thread and
+    materializes the updated slot tensors. Phase 2 (when ``async_fill`` is
+    enabled) queues remaining manifest experts onto a host-only background
+    reader whose staged bytes drain into free slots on active inference.
+    Never evicts resident experts; strictly 0.0-ULP.
+    """
+    caches = moe_offload_caches(model)
+    if not caches:
+        return {"sync_loaded": 0, "async_queued": 0, "filler": None}
+    store = next((s for c in caches if (s := _cache_store(c)) is not None), None)
+    if store is None:
+        return {"sync_loaded": 0, "async_queued": 0, "filler": None}
+    layers_map = _load_hot_manifest(store, manifest_path=manifest_path)
+    if not layers_map:
+        return {"sync_loaded": 0, "async_queued": 0, "filler": None}
+
+    env_hot_k = int(os.environ.get("OMLX_MOE_HOT_INIT_K", "0") or 0)
+    eff_hot_k = hot_k if hot_k is not None else (env_hot_k if env_hot_k > 0 else None)
+    eff_async = (
+        async_fill
+        if async_fill is not None
+        else (os.environ.get("OMLX_MOE_HOT_INIT_ASYNC", "1") != "0")
+    )
+    env_sync_k = int(
+        os.environ.get("OMLX_MOE_HOT_INIT_SYNC_K", str(_HOT_INIT_DEFAULT_SYNC_K))
+        or 0
+    )
+    eff_sync_k = max(0, sync_k if sync_k is not None else env_sync_k)
+    eff_stage = (
+        max_stage_bytes
+        if max_stage_bytes is not None
+        else int(
+            os.environ.get(
+                "OMLX_MOE_HOT_INIT_STAGE_BYTES", str(_HOT_INIT_DEFAULT_STAGE_BYTES)
+            )
+            or _HOT_INIT_DEFAULT_STAGE_BYTES
+        )
+    )
+
+    pool = _io_pool()
+    sync_loaded = 0
+    async_jobs: list[tuple[object, list[tuple[int, float]]]] = []
+    touched_arrays = []
+
+    for cache in caches:
+        if cache.warm or not cache.free:
+            continue
+        prefix = _cache_prefix(cache)
+        if not prefix:
+            continue
+        hot_ids = layers_map.get(prefix)
+        if not hot_ids:
+            continue
+        cap_limit = (
+            min(cache.capacity, eff_hot_k) if eff_hot_k is not None else cache.capacity
+        )
+        want = list(
+            dict.fromkeys(
+                int(e)
+                for e in hot_ids
+                if 0 <= int(e) < cache.n_experts and int(e) not in cache.slot_of
+            )
+        )[: min(cap_limit, len(cache.free))]
+        if not want:
+            continue
+        n_total = max(1, len(want))
+        split = min(eff_sync_k, len(want)) if eff_async else len(want)
+        sync_want = want[:split]
+        async_tail = want[split:]
+        expert_cache = hasattr(cache, "score")
+
+        if sync_want:
+            pending = []
+            for rank, e in enumerate(sync_want):
+                plans = cache._plans(e)
+                seed_score = 1.0 + 1.5 * (1.0 - rank / n_total)
+                if expert_cache:
+                    if pool is not None:
+                        futs = [
+                            (n, f, pl, pool.submit(CheckpointExpertStore.read, pl))
+                            for n, f, pl in plans
+                        ]
+                        pending.append((e, seed_score, futs, True))
+                    else:
+                        raws = [
+                            (n, f, pl, CheckpointExpertStore.read(pl))
+                            for n, f, pl in plans
+                        ]
+                        pending.append((e, seed_score, raws, False))
+                else:
+                    if pool is not None:
+                        futs = [
+                            (w, pl, pool.submit(CheckpointExpertStore.read, pl))
+                            for w, pl in plans
+                        ]
+                        pending.append((e, seed_score, futs, True))
+                    else:
+                        raws = [
+                            (w, pl, CheckpointExpertStore.read(pl))
+                            for w, pl in plans
+                        ]
+                        pending.append((e, seed_score, raws, False))
+
+            layer_loaded = 0
+            for e, seed_score, items, is_fut in pending:
+                try:
+                    if expert_cache:
+                        raws = (
+                            [(n, f, pl, fut.result()) for n, f, pl, fut in items]
+                            if is_fut
+                            else items
+                        )
+                        ok = cache._install_hot_bytes(e, raws, seed_score)
+                    else:
+                        raws = (
+                            [(w, pl, fut.result()) for w, pl, fut in items]
+                            if is_fut
+                            else items
+                        )
+                        ok = cache._install_hot_bytes(e, raws)
+                    if ok:
+                        layer_loaded += 1
+                except Exception:
+                    logger.debug(
+                        "moe offload hot-init skipped %s expert %d",
+                        prefix,
+                        e,
+                        exc_info=True,
+                    )
+            if layer_loaded:
+                sync_loaded += layer_loaded
+                touched_arrays.append(cache.map)
+                for triple in cache.resident.values():
+                    touched_arrays.extend(a for a in triple if a is not None)
+
+        if async_tail and cache.free:
+            async_jobs.append(
+                (
+                    cache,
+                    [
+                        (e, 1.0 + 1.5 * max(0.0, 1.0 - (split + i) / n_total))
+                        for i, e in enumerate(async_tail)
+                    ],
+                )
+            )
+
+    if touched_arrays:
+        mx.eval(*touched_arrays)
+
+    filler = None
+    async_queued = sum(len(entries) for _, entries in async_jobs)
+    if async_jobs:
+        filler = _OffloadWarmFiller(async_jobs, max_stage_bytes=eff_stage)
+        try:
+            object.__setattr__(model, "_omlx_moe_warm_filler", filler)
+        except Exception:
+            pass
+
+    if sync_loaded or async_queued:
+        logger.info(
+            "moe expert offload hot-init: %d experts preloaded synchronously, "
+            "%d queued for async host-staged warm-fill",
+            sync_loaded,
+            async_queued,
+        )
+    return {
+        "sync_loaded": sync_loaded,
+        "async_queued": async_queued,
+        "filler": filler,
+    }
+
+
 def materialize_offload_state(model) -> int:
     """Evaluate every offload cache's arrays on the loading thread's stream.
 
@@ -1524,6 +2008,8 @@ def materialize_offload_state(model) -> int:
             arrays.extend(a for a in triple if a is not None)
     if arrays:
         mx.eval(*arrays)
+    if caches and os.environ.get("OMLX_MOE_HOT_INIT", "1") != "0":
+        warm_init_offload_caches(model)
     return len(caches)
 
 
@@ -1630,4 +2116,6 @@ __all__ = [
     "releasable_moe_offload_bytes",
     "release_moe_offload_slots",
     "restore_moe_offload_slots",
+    "save_offload_hot_manifest",
+    "warm_init_offload_caches",
 ]

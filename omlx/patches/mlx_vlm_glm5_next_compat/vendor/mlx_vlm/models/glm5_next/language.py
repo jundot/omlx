@@ -80,8 +80,10 @@ def _cache_parts(cache):
 # Single-sequence decode (L == 1) and short verify blocks (L <= 8, the
 # DECODE_BLOCK_SIZE of the shared HC helpers) run fused kernels that
 # reproduce the reference op graph bit for bit; see decode_kernels.py.
-# They run on M3 and newer GPUs (decode_kernels.fused_decode_supported).
+# Base <=256-thread and row-exact verify kernels run on gen-14+ (M2+);
+# multi-row qmv_wide and 1024-thread wide variants run on gen-15+ (M3+).
 _DECODE_FUSION = _decode_kernels.fused_decode_supported()
+_DECODE_FUSION_WIDE = _decode_kernels.fused_decode_wide_supported()
 _DECODE_BLOCK = DECODE_BLOCK_SIZE
 # Split-K decode/verify (small_indexer.py, sparse_mla_decode.py) on NAX GPUs.
 _SMALL_QUERY_VERIFY_ROWS = _DECODE_BLOCK
@@ -176,7 +178,9 @@ def _multi_linear(x, layers):
     block ``x`` [1, L, D]: layers sharing (bits, group size) run as one exact
     ``decode_kernels.multi_qmv`` dispatch, the others as the reference call.
     Returns None when no two layers could share a dispatch."""
-    if verify_qmm_routed(x.shape[1]):
+    L, D = x.shape[1], x.shape[2]
+    row_exact = L > 1 and _row_exact_armed()
+    if not row_exact and verify_qmm_routed(L):
         return None
     groups = {}
     for i, layer in enumerate(layers):
@@ -184,12 +188,13 @@ def _multi_linear(x, layers):
         groups.setdefault(key, []).append(i)
     if all(len(g) == 1 for g in groups.values()):
         return None
-    L, D = x.shape[1], x.shape[2]
     outs = [None] * len(layers)
     for group in groups.values():
         res = None
         if len(group) > 1:
-            res = _decode_kernels.multi_qmv(x.reshape(L, D), [layers[i] for i in group])
+            res = _decode_kernels.multi_qmv(
+                x.reshape(L, D), [layers[i] for i in group], row_exact=row_exact
+            )
             if res is not None:
                 res = [r.reshape(1, L, -1) for r in res]
         if res is None:
@@ -1978,7 +1983,12 @@ class Glm5NextSparseAttention(nn.Module):
         Returns ``(qr, q, compressed_kv, indexer_projected)`` or None.
         """
         B, L, D = x.shape
-        if not _DECODE_FUSION or B != 1 or L > _DECODE_BLOCK:
+        max_len = (
+            _DECODE_BLOCK
+            if (_DECODE_FUSION_WIDE or _row_exact_armed())
+            else 1
+        )
+        if not _DECODE_FUSION or B != 1 or L > max_len:
             return None
         if cache is None:
             return None
@@ -2239,14 +2249,20 @@ class Glm5NextMLP(nn.Module):
             _DECODE_FUSION
             and self.limit is not None
             and x.ndim == 3
-            and x.shape[:2] == (1, 1)
+            and x.shape[0] == 1
+            and (
+                x.shape[1] == 1
+                or (1 < x.shape[1] <= _DECODE_BLOCK and _row_exact_armed())
+            )
         ):
-            # One token: gate/up + clamped SwiGLU in one exact dispatch.
+            # One token or row-exact verify: gate/up + clamped SwiGLU in one
+            # exact dispatch (each row uses the one-token qmv_fast arithmetic).
+            T = x.shape[1]
             act = _decode_kernels.mlp_gate_up_swiglu(
-                x.reshape(1, -1), self.gate_proj, self.up_proj, self.limit
+                x.reshape(T, -1), self.gate_proj, self.up_proj, self.limit
             )
             if act is not None:
-                return linear_forward(self.down_proj, act.reshape(1, 1, -1))
+                return linear_forward(self.down_proj, act.reshape(1, T, -1))
         fused = None if x.ndim < 2 or x.shape[-2] <= 1 else self._fused_gate_up(x)
         if fused is not None:
             gate, up = fused
@@ -2444,56 +2460,60 @@ class Glm5NextMoE(nn.Module):
         # Separate gate/up projections, or one fused [gate; up] gate_up_proj
         # (MoE gate/up fusion); the kernels read either layout in place.
         routed_gate, routed_up, x_rot = _routed_projections(sw, x2)
-        if shared is not None and T == 1:
+        if shared is not None and (T == 1 or _row_exact_armed()):
+            # One token or row-exact verify: shared expert uses the exact
+            # one-token qmv_fast arithmetic per row, fused with routed experts.
             act = dk.moe_gate_up_swiglu(
                 x2, routes, limit, routed_gate, routed_up,
                 shared.gate_proj, shared.up_proj, x_rot=x_rot,
             )
-            if act is None:
-                return None
-            y = dk.moe_down_combine(
-                act, routes, weights, sw.down_proj, shared.down_proj,
-                act_rot=_routed_act(sw, act, top_k),
-            )
-        else:
-            fused = None
-            # A shared projection on an armed verify route leaves the
-            # multi-row qmv_wide arithmetic, so the expert runs as the module.
-            if shared is not None and not any(
-                _takes_verify_route(p, T, x.dtype)
-                for p in (shared.gate_proj, shared.up_proj, shared.down_proj)
-            ):
-                # One dispatch also computes the shared expert's gate/up with
-                # the multi-row qmv_wide arithmetic its own T > 1 call uses.
-                fused = dk.moe_gate_up_swiglu(
-                    x2, routes, limit, routed_gate, routed_up,
-                    shared.gate_proj, shared.up_proj, shared_wide=True, x_rot=x_rot,
-                )
-            if fused is not None:
-                act, shared_act = fused
-                act_rot = _routed_act(sw, act, top_k)
-                # The shared expert's down projection (qmv_wide rows) folds
-                # into the combine kernel when covered.
+            if act is not None:
                 y = dk.moe_down_combine(
                     act, routes, weights, sw.down_proj, shared.down_proj,
-                    shared_act=shared_act, act_rot=act_rot,
+                    act_rot=_routed_act(sw, act, top_k),
                 )
                 if y is not None:
                     return y.reshape(x.shape)
-                shared_y = linear_forward(
-                    shared.down_proj, shared_act.reshape(1, T, -1)
-                ).reshape(T, D)
-            else:
-                act = dk.moe_gate_up_swiglu(
-                    x2, routes, limit, routed_gate, routed_up, x_rot=x_rot
-                )
-                if act is None:
-                    return None
-                act_rot = _routed_act(sw, act, top_k)
-                shared_y = None if shared is None else shared(x).reshape(T, D)
-            y = dk.moe_down_combine(
-                act, routes, weights, sw.down_proj, shared_y=shared_y, act_rot=act_rot
+            if T == 1:
+                return None
+        fused = None
+        # A shared projection on an armed verify route leaves the
+        # multi-row qmv_wide arithmetic, so the expert runs as the module.
+        if shared is not None and not any(
+            _takes_verify_route(p, T, x.dtype)
+            for p in (shared.gate_proj, shared.up_proj, shared.down_proj)
+        ):
+            # One dispatch also computes the shared expert's gate/up with
+            # the multi-row qmv_wide arithmetic its own T > 1 call uses.
+            fused = dk.moe_gate_up_swiglu(
+                x2, routes, limit, routed_gate, routed_up,
+                shared.gate_proj, shared.up_proj, shared_wide=True, x_rot=x_rot,
             )
+        if fused is not None:
+            act, shared_act = fused
+            act_rot = _routed_act(sw, act, top_k)
+            # The shared expert's down projection (qmv_wide rows) folds
+            # into the combine kernel when covered.
+            y = dk.moe_down_combine(
+                act, routes, weights, sw.down_proj, shared.down_proj,
+                shared_act=shared_act, act_rot=act_rot,
+            )
+            if y is not None:
+                return y.reshape(x.shape)
+            shared_y = linear_forward(
+                shared.down_proj, shared_act.reshape(1, T, -1)
+            ).reshape(T, D)
+        else:
+            act = dk.moe_gate_up_swiglu(
+                x2, routes, limit, routed_gate, routed_up, x_rot=x_rot
+            )
+            if act is None:
+                return None
+            act_rot = _routed_act(sw, act, top_k)
+            shared_y = None if shared is None else shared(x).reshape(T, D)
+        y = dk.moe_down_combine(
+            act, routes, weights, sw.down_proj, shared_y=shared_y, act_rot=act_rot
+        )
         return None if y is None else y.reshape(x.shape)
 
 
