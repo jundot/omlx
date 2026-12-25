@@ -24,6 +24,8 @@ selected experts' packed MXFP4 / MXFP8 / affine weights read in place (weight_fo
 
 from functools import cache
 
+from ...lora_deltas import expert_delta
+
 import mlx.core as mx
 
 from . import decode_nax as DN
@@ -1231,7 +1233,8 @@ def supported(moe, x, config):
     # Offloaded experts (OffloadedExpert) hold resident slots, not w1 / w2 / w3.
     formats = _formats(moe)
     return (
-        x.size == config.dim
+        expert_delta(moe) is None
+        and x.size == config.dim
         and x.dtype == mx.bfloat16
         and getattr(config, "score_func", "sqrtsoftplus") == "sqrtsoftplus"
         and all(f is not None for f in formats)

@@ -9,6 +9,7 @@ projections the affine layouts of oQ2-oQ3 exports instead, and build(fmt="oqh") 
 oQh routed experts.
 """
 
+import json
 import zlib
 from dataclasses import replace
 from functools import lru_cache
@@ -22,6 +23,8 @@ from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
+from omlx.lora_adapters import apply_adapter
+from omlx.lora_deltas import ProjDelta, set_proj_delta
 from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.oqh.trellis import TrellisExperts, TrellisLinear, install
@@ -698,13 +701,40 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
         pytest.param(2, 0, 2, "mxfp", id="filling-window-2-0-mxfp"),
         pytest.param(6, 3, 2, "affine", id="filling-window-6-3-affine"),
         pytest.param(6, 3, 11, "trellis", id="full-window-6-3-trellis"),
+        pytest.param(3, 2, 11, "trellis_wo_b_lora", id="trellis_wo_b_lora"),
     ],
 )
-def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted, prompt_length, fmt):
+def test_verify_block_matches_token_by_token_decode(
+    monkeypatch, tmp_path, rows, accepted, prompt_length, fmt
+):
     """An MTP verify block through the fused kernels gives every token bit for bit the
     logits of decoding it alone, and after a partial rollback the cache continues exactly
     like one that decoded only the accepted tokens."""
-    model = verify_exact(build(fmt=fmt, vocab_size=4096))   # the vocab head kernel (per-row exact) needs >= 4096 rows
+    model = verify_exact(build(fmt=fmt.removesuffix("_wo_b_lora"), vocab_size=4096))
+    if fmt == "trellis_wo_b_lora":
+        sample = mx.array([[3]])
+        before = model(sample, cache=model.make_cache())
+        att = model.layers[0].attn
+        key = "base_model.model.layers.0.attn.wo_b"
+        rng = np.random.default_rng(13)
+        (tmp_path / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 8})
+        )
+        mx.save_safetensors(
+            str(tmp_path / "adapter_model.safetensors"),
+            {
+                f"{key}.lora_A.weight": mx.array(
+                    rng.normal(0, 0.05, (8, att.wo_b.input_dims)), dtype=mx.float32
+                ),
+                f"{key}.lora_B.weight": mx.array(
+                    rng.normal(0, 0.05, (att.wo_b.output_dims, 8)), dtype=mx.float32
+                ),
+            },
+        )
+        assert apply_adapter(model, tmp_path) == 1
+        assert model._stages_decode_fused()
+        after = model(sample, cache=model.make_cache())
+        assert not mx.array_equal(before, after).item()
     calls = []
     real = decode_fused.decode_block_verify
 
@@ -1585,6 +1615,50 @@ def test_trellis_projection_rows_match_one_token_decode(code, k):
         assert mx.array_equal(decode_fused._trellis_proj(proj, x[:m], True), rows[:m]).item(), m
 
 
+def test_trellis_proj_adds_bound_delta_on_every_path():
+    """A bound delta is added after either branch of _trellis_proj. The nax
+    short-circuit never goes through the projection call, so a delta hooked
+    only into the call path gives wrong numbers on exact rows, not slow ones."""
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    tensors, _ = _trellis_matrix(np.random.default_rng(11), "t6", 256, 1280)
+    proj = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((4, 1280)).astype(mx.bfloat16)
+    base = decode_fused._trellis_proj(proj, x, True)
+    plain = decode_fused._trellis_proj(proj, x, False)
+    delta = ProjDelta(
+        0.5,
+        mx.random.normal((8, 1280)).astype(mx.bfloat16),
+        mx.random.normal((256, 8)).astype(mx.bfloat16),
+    )
+    set_proj_delta(proj, delta, "sig")
+    exact_delta = mx.concatenate([delta(x[i : i + 1]) for i in range(x.shape[0])])
+    assert mx.array_equal(decode_fused._trellis_proj(proj, x, True), base + exact_delta)
+    assert mx.array_equal(decode_fused._trellis_proj(proj, x, False), plain + delta(x))
+
+
+def test_trellis_proj_rank8_delta_verify_matches_decode(monkeypatch):
+    """Exact multi-row verify applies the same delta as one-row decode."""
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: True)
+
+    class ZeroProjection:
+        def nax_rows(self, x):
+            return mx.zeros((x.shape[0], 5120), dtype=x.dtype)
+
+    rng = np.random.default_rng(9401)
+    x = mx.array(rng.normal(0, 0.1, (6, 8192)).astype(np.float32)).astype(mx.bfloat16)
+    a = mx.array(rng.normal(0, 0.05, (8, 8192)).astype(np.float32))
+    b = mx.array(rng.normal(0, 0.05, (5120, 8)).astype(np.float32))
+    proj = ZeroProjection()
+    set_proj_delta(proj, ProjDelta(1.0, a, b), "test-r8")
+
+    verify = decode_fused._trellis_proj(proj, x, True)
+    decode = mx.concatenate([
+        decode_fused._trellis_proj(proj, x[i : i + 1], True) for i in range(x.shape[0])
+    ])
+    assert mx.array_equal(verify, decode).item()
+
+
 def test_trellis_nax_verify_exact_and_woa_bf16():
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
@@ -1640,3 +1714,82 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
     mx.eval(b2_lg)
     assert mx.array_equal(b2_lg[0], solo_all).item()
     assert mx.array_equal(b2_lg[1], solo_all).item()
+
+
+def test_trellis_proj_delta_row_invariance_across_case_grid(monkeypatch):
+    """The delta on an exact projection must round the same for verify rows as
+    for one-row decode. The batched fp32 term does not: over the 78-case grid
+    (26 rank-8 layer weight sets x 3 input batches, the reviewer's shape) the
+    multi-row exact result differs from the one-row results on bare HEAD."""
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: True)
+
+    class ZeroProjection:
+        def nax_rows(self, x):
+            return mx.zeros((x.shape[0], 5120), dtype=x.dtype)
+
+    proj = ZeroProjection()
+    differing = 0
+    max_abs = 0.0
+    for layer in range(26):
+        rw = np.random.default_rng(1000 + layer)
+        a = mx.array(rw.normal(0, 0.05, (8, 8192)).astype(np.float32))
+        b = mx.array(rw.normal(0, 0.05, (5120, 8)).astype(np.float32))
+        set_proj_delta(proj, ProjDelta(1.0, a, b), "grid")
+        for batch in range(3):
+            rx = np.random.default_rng(2000 + layer * 3 + batch)
+            x = mx.array(rx.normal(0, 0.1, (6, 8192)).astype(np.float32)).astype(mx.bfloat16)
+            verify = decode_fused._trellis_proj(proj, x, True)
+            solo = mx.concatenate(
+                [decode_fused._trellis_proj(proj, x[i : i + 1], True) for i in range(6)]
+            )
+            if not mx.array_equal(verify, solo):
+                differing += 1
+                max_abs = max(
+                    max_abs,
+                    float(mx.max(mx.abs(verify.astype(mx.float32) - solo.astype(mx.float32)))),
+                )
+    assert differing == 0, f"{differing}/78 cases differ, max abs diff {max_abs}"
+
+
+def test_verify_logits_match_solo_under_a_bound_delta():
+    """verify-exact promises verify logits equal solo decode; a bound adapter
+    must not break that promise. The synthetic rank-8 wo_b delta rounds
+    differently for the verify block than one row at a time once the reduction
+    runs at the real 8192 width (o_lora_rank=4096; at the tiny default width
+    the einsum is not shape-dependent and the difference stays masked). The
+    difference cascades through the hidden states into the logits."""
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+
+    model = verify_exact(
+        build(fmt="trellis", vocab_size=4096, dspark_target_layer_ids=(2, 3, 4), o_lora_rank=4096)
+    )
+    c = model._config
+    assert all(decode_fused.supported(layer, c) for layer in model.layers)
+    rng = np.random.default_rng(9401)
+    for layer in model.layers:
+        a = mx.array(rng.normal(0, 0.05, (8, c.o_groups * c.o_lora_rank)).astype(np.float32))
+        b = mx.array(rng.normal(0, 0.05, (c.dim, 8)).astype(np.float32))
+        set_proj_delta(layer.attn.wo_b, ProjDelta(1.0, a, b), "repro")
+
+    prompt = [3, 5, 7, 9, 11, 13, 15, 17]
+    block_ids = [21, 23, 25, 27, 29, 31]
+
+    def prefill():
+        cache = model.make_cache()
+        mx.eval(model(mx.array([prompt]), cache=cache))
+        return cache
+
+    c_seq = prefill()
+    solo = []
+    for t in block_ids:
+        logits = model(mx.array([[t]]), cache=c_seq)[0, -1]
+        # A later cache step can mutate the slot these lazy logits still read.
+        mx.eval(logits)
+        solo.append(logits)
+    solo_all = mx.stack(solo)
+
+    c_ver = prefill()
+    ver_lg = model(mx.array([block_ids]), cache=c_ver, n_confirmed=1)[0]
+    mx.eval(ver_lg)
+    assert mx.array_equal(ver_lg, solo_all).item()
