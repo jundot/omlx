@@ -155,6 +155,10 @@ final class AppControlServer: @unchecked Sendable {
 
     private func handle(clientFD: Int32) {
         defer { close(clientFD) }
+        // The client may be gone before the reply is ready. Without this,
+        // writing the reply raises SIGPIPE, which quits the app.
+        var on: Int32 = 1
+        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         let data = readRequest(fd: clientFD)
         let response: Response
         do {
