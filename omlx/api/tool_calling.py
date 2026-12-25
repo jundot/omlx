@@ -18,12 +18,15 @@ Also includes structured output (JSON Schema) utilities:
 
 import ast
 import bisect
+import hashlib
 import json
 import logging
 import math
 import re
+import threading
 import unicodedata
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -31,7 +34,7 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
-from ..utils.tokenizer import is_mimo_tool_template
+from ..utils.tokenizer import is_mimo_tool_template, writes_string_tool_arguments
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import extract_thinking, leading_thinking_only
 
@@ -153,6 +156,71 @@ def _serialize_tool_call_arguments(arguments: Any) -> str:
         arguments,
     )
     return "{}"
+
+
+# A client re-serializes the arguments it echoes (key order, spacing), so a
+# reply rendered from them is not the tokens the model generated, and the
+# prompt cache stops matching inside that reply. Where the template writes
+# string arguments as they are, the generated text is kept here by value and
+# the echoed call is rendered from it.
+_GENERATED_ARGUMENTS_MAX_BYTES = 32 * 1024 * 1024
+_generated_arguments: "OrderedDict[bytes, str]" = OrderedDict()
+_generated_arguments_bytes = 0
+_generated_arguments_lock = threading.Lock()
+
+
+def _arguments_key(arguments: Any) -> Optional[bytes]:
+    try:
+        canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError, *_DEEP_NEST_ERRORS):
+        return None
+    return hashlib.blake2b(canonical.encode(), digest_size=16).digest()
+
+
+def _remember_generated_arguments(segment: str, arguments: Any) -> None:
+    """Keep the JSON text in ``segment`` that decodes to ``arguments``.
+
+    The first text seen for a value stays: a later one must not change how an
+    earlier turn of the same conversation renders.
+    """
+    global _generated_arguments_bytes
+    start = segment.find("{")
+    if start < 0 or not isinstance(arguments, dict):
+        return
+    try:
+        value, end = json.JSONDecoder().raw_decode(segment, start)
+    except (ValueError, *_DEEP_NEST_ERRORS):
+        return
+    key = _arguments_key(value)
+    if value != arguments or key is None:
+        return
+    text = segment[start:end]
+    with _generated_arguments_lock:
+        if key in _generated_arguments:
+            return
+        _generated_arguments[key] = text
+        _generated_arguments_bytes += len(text)
+        while _generated_arguments_bytes > _GENERATED_ARGUMENTS_MAX_BYTES:
+            _, dropped = _generated_arguments.popitem(last=False)
+            _generated_arguments_bytes -= len(dropped)
+
+
+def generated_tool_call_arguments(tool_calls: List[dict], tokenizer: Any) -> List[dict]:
+    """Give echoed calls the argument text the model generated, where known."""
+    if not writes_string_tool_arguments(getattr(tokenizer, "chat_template", None)):
+        return tool_calls
+    for call in tool_calls:
+        function = call["function"]
+        key = _arguments_key(function["arguments"])
+        if key is None or not isinstance(function["arguments"], dict):
+            continue
+        with _generated_arguments_lock:
+            text = _generated_arguments.get(key)
+            if text is not None:
+                _generated_arguments.move_to_end(key)
+        if text is not None:
+            function["arguments"] = text
+    return tool_calls
 
 
 def _build_tool_call(name: str, arguments: Any) -> Optional[ToolCall]:
@@ -2374,6 +2442,9 @@ def _parse_tool_calls_impl(
                 # First part is pre-marker text, rest are tool call segments
                 matches = [p for p in parts[1:] if p.strip()]
 
+            remember_arguments = writes_string_tool_arguments(
+                getattr(tokenizer, "chat_template", None)
+            )
             for match in matches:
                 match = repair_parameter_open_tags(match)
                 try:
@@ -2428,6 +2499,8 @@ def _parse_tool_calls_impl(
                         _built = _build_tool_call(name, arguments)
                         if _built is not None:
                             tool_calls.append(_built)
+                            if len(items) == 1 and remember_arguments:
+                                _remember_generated_arguments(match, arguments)
                 except (
                     ValueError,
                     json.JSONDecodeError,
