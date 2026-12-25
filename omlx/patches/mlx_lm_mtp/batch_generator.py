@@ -1018,6 +1018,7 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    block_ids: List[int] = field(default_factory=list)
     block_drafts: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
@@ -3438,12 +3439,16 @@ def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, g
             mx.take(residual, mx.minimum(m, k - 1)),
             packet[2 * k + 1 : 2 * k + 2],
         )
-    build = prepare(gen_batch.prompt_cache, hidden, m, anchor, k, depth)
+    build = prepare(
+        gen_batch.prompt_cache, hidden, m, anchor, k, depth, draft_cache=state.mtp_cache
+    )
     if build is None:
         return None
     # The host reads the acceptance packet without waiting for the new block.
     mx.async_eval(packet)
     block = build()
+    if block is None:
+        return None
     mx.async_eval(block)
     return depth, block
 
@@ -3485,6 +3490,7 @@ def _dspark_next_drafts(
     if logits is None:
         if prepared_block is not None and prepared_block[0] == depth:
             logits = prepared_block[1]
+            host.dspark_commit_block(state.mtp_cache, n)
         else:
             logits, _ = host.dspark_forward(
                 hidden_rows,
@@ -3534,9 +3540,10 @@ def _dspark_next_drafts(
     _restore_snapshotable(draft_procs, snap)
 
     state.drafts = mx.concatenate(draft_toks)
-    state.draft_lps = draft_lps
+    tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
+    state.draft_lps = _BlockRows(draft_lps, tops)
     state.draft_accept_lps = draft_accept_lps
-    mx.async_eval(state.drafts)
+    mx.async_eval(state.drafts, tops)
 
 
 def _dspark_draft_jobs(jobs: List[tuple]) -> None:
@@ -4687,6 +4694,12 @@ def _dense_q_rows(draft_accept_lps) -> list:
     return list(draft_accept_lps)
 
 
+class _BlockRows(list):
+    def __init__(self, rows, tops):
+        super().__init__(rows)
+        self.tops = tops
+
+
 def _block_confidence(state: _MtpState) -> list | None:
     conf = getattr(state.draft_accept_lps, "conf", None)
     if conf is not None:
@@ -4694,6 +4707,8 @@ def _block_confidence(state: _MtpState) -> list | None:
     width = int(state.drafts.shape[0])
     if not state.draft_lps or len(state.draft_lps) < width:
         return None
+    if isinstance(state.draft_lps, _BlockRows):
+        return state.draft_lps.tops.tolist()[:width]
     tops = [lp.max() for lp in state.draft_lps[:width]]
     return [math.exp(float(top)) for top in tops]
 
@@ -4714,6 +4729,7 @@ def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
     if conf is None:
         state.earlier_conf = None
         return False
+    state.block_ids = state.drafts.tolist()
     earlier, state.earlier_conf = state.earlier_conf, conf
     sizer.begin(earlier, width)
     _clip_block_drafts(state, sizer.choose(conf))
@@ -5426,7 +5442,11 @@ def _run_verify_cycle_chain(
     copy_cycle = state.copy_drafts
     cycle_t0 = time.perf_counter()
 
-    inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
+    if clipped and state.block_ids:
+        window = mx.array([state.next_main.tolist() + state.block_ids[:k]], dtype=mx.uint32)
+    else:
+        window = mx.concatenate([state.next_main, state.drafts])[None, :]
+    state.block_ids = []
 
     # Token buffer per input position (mirrors PR 990 _step_backbone). Row j's
     # processor prefix is everything before that input position.
@@ -5448,7 +5468,7 @@ def _run_verify_cycle_chain(
         with _verify_window(state.live_depth, k + 1):
             verify_result = _call_backbone_captured(
                 gen_batch.model,
-                inputs[None, :],
+                window,
                 gen_batch.prompt_cache,
                 n_confirmed=1,
                 capture_layer_ids=_drafter_capture_ids(gen_batch.model),
@@ -5498,6 +5518,7 @@ def _run_verify_cycle_chain(
     if (
         k > 0
         and drafter is None
+        and not copy_cycle
         and sync is None
         and not defer_commit
         and draft_jobs is None
@@ -5755,7 +5776,7 @@ def _run_verify_cycle_chain(
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
         committed = mx.array(committed_ids, dtype=mx.uint32)
-        next_main = committed[-1:]
+        next_main = mx.array(committed_ids[-1:], dtype=mx.uint32)
         hidden_rows = hidden[:, : m + 1]
         prev_buf = None
         if procs is not None:
@@ -5856,6 +5877,9 @@ def _run_verify_cycle_chain(
         state.stats.cache_ops_ms += (time.perf_counter() - t0) * 1000 + shared_commit_ms
         if not draft_first:
             draft_next()
+        expect = getattr(dspark, "dspark_expect", None)
+        if expect is not None:
+            expect(gen_batch.prompt_cache, int(emit_last_id))
         if materialize_boundary_emit:
             _materialize_mtp_boundary_emit(gen_batch, state)
             state.boundary_emit_pending = False

@@ -21,7 +21,7 @@ from transformers import PreTrainedTokenizerFast
 from omlx import oq
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
-from omlx.patches.deepseek_v41 import encoding
+from omlx.patches.deepseek_v41 import decode_nax, encoding, loading
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
@@ -553,13 +553,29 @@ def test_cache_handler_restores_type_and_continuation():
     )
 
 
-def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch):
+_ENGRAM = dict(
+    engram_layer_ids=(1, 3),
+    engram_num_embeddings=(72, 204),
+    engram_vocab_size=5,
+    engram_max_ngram_size=4,
+    engram_n_heads=2,
+    engram_head_dim=32,
+    engram_compressed_vocab_size=64,
+)
+
+
+@pytest.mark.parametrize("length,ngrams", [(32, {}), (80, _ENGRAM)])
+def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch, length, ngrams):
     model = Model(
-        tiny(n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6)
+        tiny(
+            n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6, **ngrams
+        )
     )
     load_reference_weights(model)
+    if ngrams:
+        model.language_model.set_token_map(np.arange(64))
     model.set_dtype(mx.bfloat16)
-    tokens = (mx.arange(64).reshape(2, 32) * 7 % 60 + 1).astype(mx.int32)
+    tokens = (mx.arange(2 * length).reshape(2, length) * 7 % 60 + 1).astype(mx.int32)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
     before = model.language_model(tokens[:1])
     config = {"model_type": "deepseek_v41", "n_routed_experts": 8}
@@ -572,6 +588,25 @@ def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch):
     assert all(np.isfinite(v) and v > 0 for v in scores.values())
     assert any(v > 0 for v in config["_oq_routed_sensitivity_map"].values())
     assert mx.array_equal(model.language_model(tokens[:1]), before).item()
+
+
+def test_sensitivity_backward_runs_on_a_model_loaded_beside_tensor_units(tmp_path, monkeypatch):
+    source, _ = write_checkpoint(tmp_path, vision=False, vocab_size=4096, dim=64, moe_inter_dim=64)
+    weights = mx.load(str(source / "model.safetensors"))
+    weights["head.weight"] = weights["head.weight"].astype(mx.bfloat16)
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    with monkeypatch.context() as units:
+        units.setattr(loading, "is_nax_available", lambda: True)
+        units.setattr(decode_nax, "nax_enabled", lambda: True)
+        model, processor = loading.load(source)
+    tokens = (mx.arange(64).reshape(2, 32) % 60 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    try:
+        config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
+        scores = oq._measure_sensitivity_from_model(model, processor.tokenizer, config, 2.5)
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+    finally:
+        model.close()
 
 
 def write_checkpoint(tmp_path, vision=True, **config_overrides):
@@ -1520,17 +1555,6 @@ def run_two_ranks(tmp_path, script, *args):
 @pytest.mark.slow
 def test_pipelined_forward_matches_single_process(tmp_path):
     run_two_ranks(tmp_path, _PIPELINE_RANK, Path(__file__).parent)
-
-
-_ENGRAM = dict(
-    engram_layer_ids=(1, 3),
-    engram_num_embeddings=(72, 204),
-    engram_vocab_size=5,
-    engram_max_ngram_size=4,
-    engram_n_heads=2,
-    engram_head_dim=32,
-    engram_compressed_vocab_size=64,
-)
 
 
 def test_cluster_stage_loads_only_its_text_weights(tmp_path):
