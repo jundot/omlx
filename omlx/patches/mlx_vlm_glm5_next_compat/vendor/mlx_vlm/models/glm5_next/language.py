@@ -80,8 +80,11 @@ def _cache_parts(cache):
 # Single-sequence decode (L == 1) and short verify blocks (L <= 8, the
 # DECODE_BLOCK_SIZE of the shared HC helpers) run fused kernels that
 # reproduce the reference op graph bit for bit; see decode_kernels.py.
-# They run on M3 and newer GPUs (decode_kernels.fused_decode_supported).
+# Pure-Metal <=256-thread qmv_fast / GEMV / simdgroup-MMA kernels run on M2
+# and newer GPUs (fused_decode_supported); multi-row qmv_wide and 1024-thread
+# kernels require M3 and newer GPUs (fused_decode_wide_supported).
 _DECODE_FUSION = _decode_kernels.fused_decode_supported()
+_DECODE_FUSION_WIDE = _decode_kernels.fused_decode_wide_supported()
 _DECODE_BLOCK = DECODE_BLOCK_SIZE
 # Split-K decode/verify (small_indexer.py, sparse_mla_decode.py) on NAX GPUs.
 _SMALL_QUERY_VERIFY_ROWS = _DECODE_BLOCK
@@ -241,6 +244,7 @@ class _HCDeferred:
 def _hc_defer_ok(connection, norm, dtype, width: int) -> bool:
     return (
         _DECODE_FUSION
+        and _DECODE_FUSION_WIDE
         and not connection.training
         and _decode_kernels.hc_defer_supported(connection, norm, dtype, width)
     )
@@ -652,7 +656,7 @@ class Glm5NextLinearAttention(nn.Module):
         B, S, _ = inputs.shape
         fg = self.forget_gate
         if (
-            not _DECODE_FUSION
+            not (_DECODE_FUSION and _DECODE_FUSION_WIDE)
             or not 1 <= S <= _DECODE_BLOCK
             # Batched verify keeps the reference body: rollback_rows replays
             # its capture tuple.
@@ -978,7 +982,7 @@ class Glm5NextIndexer(nn.Module):
             fused_reference = (
                 q.shape[0] == 1
                 and q.shape[1] <= _DECODE_BLOCK
-                and _decode_kernels.fused_decode_supported()
+                and _decode_kernels.fused_decode_wide_supported()
             )
             if (
                 q.shape[1] == 1
@@ -1249,6 +1253,7 @@ class Glm5NextIndexer(nn.Module):
             and score_from == 0
             and B == 1
             and _DECODE_FUSION
+            and _DECODE_FUSION_WIDE
             and getattr(self, "fast_decode", True)
         ):
             fast = self._fast_short_select(
@@ -1978,7 +1983,11 @@ class Glm5NextSparseAttention(nn.Module):
         Returns ``(qr, q, compressed_kv, indexer_projected)`` or None.
         """
         B, L, D = x.shape
-        if not _DECODE_FUSION or B != 1 or L > _DECODE_BLOCK:
+        if (
+            not _DECODE_FUSION
+            or B != 1
+            or L > (_DECODE_BLOCK if _DECODE_FUSION_WIDE else 1)
+        ):
             return None
         if cache is None:
             return None

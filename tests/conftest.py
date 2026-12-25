@@ -194,8 +194,8 @@ def glm5_fused_decode(monkeypatch):
     apply_mlx_vlm_glm5_next_compat_patch()
     from mlx_vlm.models.glm5_next import language
 
-    if not language._DECODE_FUSION:
-        pytest.skip("the fused GLM-5.3 decode kernels run on M3 and newer GPUs")
+    if not (language._DECODE_FUSION and language._DECODE_FUSION_WIDE):
+        pytest.skip("the full fused GLM-5.3 decode suite runs on M3 and newer GPUs")
     use_qmv_wide_reference(monkeypatch)
     return language
 

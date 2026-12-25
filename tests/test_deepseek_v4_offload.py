@@ -447,3 +447,25 @@ def test_wrap_and_release_return_descriptors_to_baseline(
         assert len(os.listdir("/dev/fd")) == baseline
     finally:
         _shutdown_io_pool()
+
+
+def test_over_capacity_prefill_visits_resident_first_and_drains_read_ahead(
+    tmp_path, reference
+):
+    wrapped = _wrapped(tmp_path, reference, 0.25)  # 8 slots out of 32 experts
+    # Warm the highest-numbered 8 experts (24..31) so plain ascending order
+    # would evict and re-fetch them; resident-first ordering visits them first.
+    warm_ids = mx.arange(E - 8, E, dtype=mx.int32).reshape(1, 1, 8)
+    mx.eval(wrapped(_x(1, 1, D), warm_ids))
+    assert wrapped.cache.misses == 8
+
+    # Over-capacity prefill touching all 32 experts (including the 8 resident ones):
+    # resident experts run in the first chunk before any eviction, so only the
+    # 24 non-resident experts are fetched (instead of evicting and refetching).
+    all_ids = mx.arange(E, dtype=mx.int32).reshape(1, 4, 8)
+    x = _x(1, 4, D)
+    before_misses = wrapped.cache.misses
+    got = wrapped(x, all_ids)
+    mx.eval(got)
+    assert wrapped.cache.misses - before_misses == E - 8
+    assert wrapped.cache._ahead == {}

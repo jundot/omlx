@@ -5640,7 +5640,7 @@ def _native_decode_indexer():
 def _pin_gpu_without_fused_decode(monkeypatch):
     # A GPU where _fast_short_select never serves one sequence's short rows,
     # so _native_scores sends its decode rows to the decode scan.
-    monkeypatch.setattr(dk, "fused_decode_supported", lambda: False)
+    monkeypatch.setattr(dk, "fused_decode_wide_supported", lambda: False)
 
 
 def _require_native_kernel(symbol):
@@ -5816,7 +5816,7 @@ def test_glm5_next_indexer_routes_short_queries(
         taken.append("scan")
         return mx.zeros((q.shape[0], 1, 1, keys.shape[2]), dtype=q.dtype)
 
-    monkeypatch.setattr(dk, "fused_decode_supported", lambda: fused_gpu)
+    monkeypatch.setattr(dk, "fused_decode_wide_supported", lambda: fused_gpu)
     monkeypatch.setattr(fast, "has_symbol", lambda name: True)
     monkeypatch.setattr(fast, "dsa_indexer_scores", tile)
     monkeypatch.setattr(fast, "dsa_decode_scores", scan)
@@ -5932,3 +5932,87 @@ def test_glm5_next_decode_scan_matches_reference_for_batched_unequal_pools(
     _feed_indexer(indexer, config, second, 17003, seed=59)
     batch = BatchPoolingCache.merge([first, second])
     _decode_step_matches_reference(indexer, config, batch, 2, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "arch,expected_base,expected_wide",
+    [
+        ("applegpu_g13s", False, False),
+        ("applegpu_g14d", True, False),
+        ("applegpu_g15g", True, True),
+        ("applegpu_g16s", True, True),
+        ("applegpu_g17p", True, True),
+        ("unknown", False, False),
+    ],
+)
+def test_glm5_next_fused_decode_gpu_gen_split(
+    arch, expected_base, expected_wide, monkeypatch
+):
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": arch})
+    for fn in (
+        dk._gpu_gen,
+        dk.fused_decode_supported,
+        dk.fused_decode_wide_supported,
+    ):
+        fn.cache_clear()
+    try:
+        assert dk.fused_decode_supported() is expected_base
+        assert dk.fused_decode_wide_supported() is expected_wide
+    finally:
+        for fn in (
+            dk._gpu_gen,
+            dk.fused_decode_supported,
+            dk.fused_decode_wide_supported,
+        ):
+            fn.cache_clear()
+
+
+def test_glm5_next_gen14_gates_wide_and_1024_thread_kernels(monkeypatch):
+    monkeypatch.setattr(dk, "fused_decode_supported", lambda: True)
+    monkeypatch.setattr(dk, "fused_decode_wide_supported", lambda: False)
+    assert (
+        dk.kda_decode_step(
+            mx.zeros((1, 1, 16), dtype=mx.bfloat16),
+            None,
+            mx.zeros((12, 4, 1), dtype=mx.bfloat16),
+            mx.zeros((1,), dtype=mx.float32),
+            mx.zeros((4,), dtype=mx.float32),
+            None,
+            mx.zeros((4,), dtype=mx.bfloat16),
+            heads=1,
+            head_dim=4,
+            off_fa=0,
+            off_ga=0,
+            off_b=0,
+            q_scale=1.0,
+            l2_eps=1e-6,
+            norm_eps=1e-6,
+            lower_bound=-1.0,
+        )
+        is None
+    )
+    assert (
+        dk.dsa_select_topk(
+            mx.zeros((1, 1, 64), dtype=mx.bfloat16),
+            16,
+            0,
+            64,
+            mx.zeros((1,), dtype=mx.int32),
+            4,
+            3,
+            67,
+        )
+        is None
+    )
+    assert not dk.hc_defer_supported(None, None, mx.bfloat16, 2048)
+    assert dk.pool_compress(
+        mx.zeros((1, 4, 512), dtype=mx.bfloat16),
+        mx.zeros((1, 4, 512), dtype=mx.bfloat16),
+        mx.zeros((4, 512), dtype=mx.bfloat16),
+    ) is None
+    if not dk.is_nax_available():
+        assert dk.dsa_decode_attention_supported(64, 512, mx.bfloat16)
+        assert not dk.dsa_decode_attention_supported(128, 512, mx.bfloat16)
+        assert dk.dsa_attention_rows_supported(64, 512, 2051, mx.bfloat16)
+        assert not dk.dsa_attention_rows_supported(16, 64, 8192, mx.bfloat16)

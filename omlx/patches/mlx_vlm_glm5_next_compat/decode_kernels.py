@@ -1030,7 +1030,12 @@ def moe_gate_up_swiglu(
     if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
         return None
     has_shared = shared_gate is not None
-    if shared_wide and (not has_shared or not 2 <= T <= 8 or rps != 4):
+    if shared_wide and (
+        not fused_decode_wide_supported()
+        or not has_shared
+        or not 2 <= T <= 8
+        or rps != 4
+    ):
         return None
     if select is not None:
         routes = [sig, biased, mx.array([sel_scaling], dtype=mx.float32)]
@@ -1155,7 +1160,12 @@ def moe_down_combine(
     shared_wide = shared_act is not None
     if rps is None:
         rps = 2 if (T == 1 and not shared_wide and is_nax_available()) else 4
-    if shared_wide and (not has_shared or shared_y is not None or rps != 4):
+    if shared_wide and (
+        not fused_decode_wide_supported()
+        or not has_shared
+        or shared_y is not None
+        or rps != 4
+    ):
         return None
     if shared_wide and not 2 <= T <= 8:
         return None
@@ -1671,6 +1681,8 @@ def dsa_select_topk(
     Glm5NextIndexer.__call__ expands them. ``left_padding`` is the KV
     cache's [1] padding array (kept on device). Returns [1, 1, L,
     output_width] int32, or None when not covered."""
+    if not fused_decode_wide_supported():
+        return None
     if scores.ndim != 3 or scores.shape[0] != 1 or not 1 <= scores.shape[1] <= 8:
         return None
     _, L, P = scores.shape
@@ -1761,7 +1773,8 @@ def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> Optional[mx.
         return None
     B, S, hd = keys.shape
     kp = ape.shape[0]
-    if ape.shape[1] != hd or not 1 <= hd <= 1024 or S < kp:
+    max_tg = 1024 if fused_decode_wide_supported() else 256
+    if ape.shape[1] != hd or not 1 <= hd <= max_tg or S < kp:
         return None
     if (
         keys.dtype not in (mx.bfloat16, mx.float16)
@@ -1929,8 +1942,10 @@ def _dsa_decode_attn_kernel():
 
 def dsa_decode_attention_supported(heads: int, dim: int, dtype) -> bool:
     """Whether ``dsa_decode_attention`` covers these shapes on this GPU."""
+    max_tg = 1024 if fused_decode_wide_supported() else 256
     return (
         heads % 8 == 0
+        and 4 * heads <= max_tg
         and dim % (4 * heads) == 0
         and dtype in (mx.bfloat16, mx.float16)
         and not is_nax_available()
@@ -2185,10 +2200,12 @@ def _splitk_partitions(M: int, N: int, K: int):
 
 def dsa_attention_rows_supported(heads: int, dim: int, width: int, dtype) -> bool:
     """Whether ``dsa_attention_rows`` covers these shapes on this GPU."""
+    max_tg = 1024 if fused_decode_wide_supported() else 256
     return (
         heads % 16 == 0
         and dim % 32 == 0
         and width > 512
+        and 32 * _splitk_partitions(heads, dim, width)[0] <= max_tg
         and dtype in (mx.bfloat16, mx.float16)
         and not is_nax_available()
     )
@@ -2620,6 +2637,8 @@ def kda_decode_step(
     or None when the shapes are not covered. Each sequence's rows equal the
     B == 1 call on that sequence's inputs.
     """
+    if not fused_decode_wide_supported():
+        return None
     if proj.ndim != 3 or proj.dtype not in (mx.bfloat16, mx.float16):
         return None
     B, T, width = proj.shape
@@ -3070,15 +3089,29 @@ def _atoi(text: str) -> int:
 
 
 @lru_cache(maxsize=None)
-def fused_decode_supported() -> bool:
-    """True on gen-15+ GPUs (M3 and newer). From gen 15 MLX runs multi-row
-    affine qmv as qmv_wide, which these kernels replay, and the 1024-thread
-    kernels fit the pipeline limit; on older GPUs neither holds."""
+def _gpu_gen() -> int:
+    """Apple GPU generation number (e.g. 14 for M2, 15 for M3), or 0."""
     if not mx.metal.is_available():
-        return False
+        return 0
     arch = str(mx.device_info().get("architecture", ""))
     match = re.match(r"applegpu_g(\d+)", arch)
-    return match is not None and int(match.group(1)) >= 15
+    return int(match.group(1)) if match is not None else 0
+
+
+@lru_cache(maxsize=None)
+def fused_decode_supported() -> bool:
+    """True on gen-14+ GPUs (M2 and newer) for pure-Metal <=256-thread
+    ``qmv_fast`` / GEMV / simdgroup-MMA decode kernels."""
+    return _gpu_gen() >= 14
+
+
+@lru_cache(maxsize=None)
+def fused_decode_wide_supported() -> bool:
+    """True on gen-15+ GPUs (M3 and newer). From gen 15 MLX runs multi-row
+    affine qmv as qmv_wide, which the multi-row kernels replay, and the
+    1024-thread kernels (``kda_decode_step``, ``hc_pre_fused``,
+    ``dsa_select_topk``) fit the pipeline limit; on gen-14 neither holds."""
+    return _gpu_gen() >= 15
 
 
 @lru_cache(maxsize=None)
@@ -3526,6 +3559,8 @@ def hc_defer_supported(connection, norm, dtype, width: int) -> bool:
     """Whether ``hc_pre_fused`` / ``hc_post_mm`` cover this connection (one
     token, hidden ``width``, activations of ``dtype``): the shapes of the
     replicated hc_mix / exact_hc_norm / hc_expand_one configurations."""
+    if not fused_decode_wide_supported():
+        return False
     if dtype not in (mx.bfloat16, mx.float16) or connection.hc_mult != 4:
         return False
     fn = connection.fn
@@ -3821,7 +3856,13 @@ def multi_qmv(x: mx.array, layers) -> Optional[list]:
         # qmv_fast only (MLX routes the one-row product there when aligned).
         if not all(_qmv_fast_ok(bits, gs, n, K) for n in rows):
             return None
-    elif bits not in (4, 5, 6, 8) or gs % 8 or K % gs or K in (64, 128):
+    elif (
+        not fused_decode_wide_supported()
+        or bits not in (4, 5, 6, 8)
+        or gs % 8
+        or K % gs
+        or K in (64, 128)
+    ):
         return None
     inputs = [x]
     for w, s, b, _, _ in parts:
