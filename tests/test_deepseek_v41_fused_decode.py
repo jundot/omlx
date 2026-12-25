@@ -1286,12 +1286,12 @@ def tensor_run(model):
 
 # 384-wide slices, as 2304-wide experts split over two ranks: not a multiple of 256.
 full = t.build(n_heads=16, moe_inter_dim=768)
-reference = tensor_run(full)
 model = t.build(n_heads=8, o_groups=1, moe_inter_dim=384)
 model.load_weights(
     [(k, tensor_slice(k, v, group.rank(), group.size())) for k, v in tree_flatten(full.parameters())],
     strict=True,
 )
+reference = tensor_run(full)
 for block in model.layers:
     block._tensor_group = group
 fused = dict.fromkeys(fused, 0)

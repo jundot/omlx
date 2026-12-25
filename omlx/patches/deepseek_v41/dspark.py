@@ -515,18 +515,31 @@ _DSPARK_KV_NORM_ROPE_PACK_1_SRC = r"""
 # Dual-output variant emitting both packed uint8 ring rows AND act_quant bf16 rows in one
 # dispatch so DSparkContextCache keeps item.keys valid while incrementally updating its
 # packed uint8 ring without re-packing window_size rows every cycle.
+# Re-deriving sc2/q2 from the quantized bf16 value qv = bf16(q * sc) via one warp simd_max
+# keeps the packed ring 0.0-ULP bit-identical to pack_activation(item.keys[0, 0]) even when
+# round_e4m3 rounds a group amax down across a binade boundary (e.g. 225 -> 224 => 448 * sc/2).
 _DSPARK_KV_NORM_ROPE_PACK_DUAL_3_SRC = _DSPARK_KV_NORM_ROPE_PACK_3_SRC.replace(
-    "    out_row[tid] = e4m3_code(q);",
+    "    out_row[tid] = e4m3_code(q);\n"
+    "    if (lane == 0u) out_row[uint(HD) + sg] = uchar(int((as_type<uint>(sc) >> 23) & 255u));",
     "    device bfloat16_t* kv_out_row = ((st == 0u) ? qo0 : (st == 1u) ? qo1 : qo2) + size_t(row) * uint(HD);\n"
-    "    kv_out_row[tid] = bfloat16_t(q * sc);\n"
-    "    out_row[tid] = e4m3_code(q);",
+    "    const float qv = float(bfloat16_t(q * sc));\n"
+    "    kv_out_row[tid] = bfloat16_t(qv);\n"
+    "    const float sc2 = act_scale(max(simd_max(abs(qv)), 1e-4f));\n"
+    "    const float q2 = round_e4m3(clamp(qv / sc2, -448.0f, 448.0f));\n"
+    "    out_row[tid] = e4m3_code(q2);\n"
+    "    if (lane == 0u) out_row[uint(HD) + sg] = uchar(int((as_type<uint>(sc2) >> 23) & 255u));",
 )
 
 _DSPARK_KV_NORM_ROPE_PACK_DUAL_1_SRC = _DSPARK_KV_NORM_ROPE_PACK_1_SRC.replace(
-    "    out_row[tid] = e4m3_code(q);",
+    "    out_row[tid] = e4m3_code(q);\n"
+    "    if (lane == 0u) out_row[uint(HD) + sg] = uchar(int((as_type<uint>(sc) >> 23) & 255u));",
     "    device bfloat16_t* kv_out_row = qo + size_t(row) * uint(HD);\n"
-    "    kv_out_row[tid] = bfloat16_t(q * sc);\n"
-    "    out_row[tid] = e4m3_code(q);",
+    "    const float qv = float(bfloat16_t(q * sc));\n"
+    "    kv_out_row[tid] = bfloat16_t(qv);\n"
+    "    const float sc2 = act_scale(max(simd_max(abs(qv)), 1e-4f));\n"
+    "    const float q2 = round_e4m3(clamp(qv / sc2, -448.0f, 448.0f));\n"
+    "    out_row[tid] = e4m3_code(q2);\n"
+    "    if (lane == 0u) out_row[uint(HD) + sg] = uchar(int((as_type<uint>(sc2) >> 23) & 255u));",
 )
 
 

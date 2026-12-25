@@ -38,10 +38,15 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[1]
 
 
-def _install_mlx_stub():
-    """Install lightweight CPU-only stubs for mlx/mlx.core/mlx.nn so pure-CPU
-    code in storage.py can execute without loading Metal."""
+from contextlib import contextmanager
+
+
+@contextmanager
+def _temporary_mlx_stub():
+    """Temporarily stub mlx/mlx.core/mlx.nn while loading storage.py on CPU,
+    then remove the stub so subsequent GPU test modules import real MLX."""
     if "mlx" in sys.modules:
+        yield
         return
     mlx_mod = types.ModuleType("mlx")
     core_mod = types.ModuleType("mlx.core")
@@ -63,12 +68,14 @@ def _install_mlx_stub():
     core_mod.bfloat16 = "bfloat16"
     mlx_mod.core = core_mod
     mlx_mod.nn = nn_mod
-    sys.modules["mlx"] = mlx_mod
-    sys.modules["mlx.core"] = core_mod
-    sys.modules["mlx.nn"] = nn_mod
-
-
-_install_mlx_stub()
+    stubs = {"mlx": mlx_mod, "mlx.core": core_mod, "mlx.nn": nn_mod}
+    sys.modules.update(stubs)
+    try:
+        yield
+    finally:
+        for name, mod in stubs.items():
+            if sys.modules.get(name) is mod:
+                sys.modules.pop(name, None)
 
 
 def _load_module(name: str, rel_path: str):
@@ -99,7 +106,8 @@ def _exec_functions(rel_path: str, func_names: tuple[str, ...], extra_globals: d
 
 
 _st = _load_module("_speculative_tree_prefill_io", "omlx/patches/deepseek_v41/speculative_tree.py")
-_storage = _load_module("_storage_prefill_io", "omlx/patches/deepseek_v41/storage.py")
+with _temporary_mlx_stub():
+    _storage = _load_module("_storage_prefill_io", "omlx/patches/deepseek_v41/storage.py")
 
 _df_ns = _exec_functions(
     "omlx/patches/deepseek_v41/decode_fused.py",

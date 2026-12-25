@@ -1253,6 +1253,16 @@ def decode_block_verify(blk, h, pre, cache, shared, start, c):
     return h3, fp
 
 
+def decode_block_short_prefill(blk, h, pre, cache, shared, start, c):
+    """Block.__call__ for a short-suffix prefill (2 <= R <= MAX_BATCH) of one request.
+
+    Uses the exact same fused batch-invariant kernels as ``decode_block_verify``
+    (0.0-ULP parity with single-token decode) without triggering MTP verify hooks.
+    """
+    h3, fp = decode_block_verify_nb(blk, h, pre, [cache], [shared], [start], c)
+    return h3, fp
+
+
 def build_linear_window_indices(r_n: int, window_size: int, old_len: int) -> np.ndarray:
     """Exact ``[r_n, window_size]`` int32 window row indices for ``r_n`` consecutive tokens.
 

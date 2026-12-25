@@ -75,7 +75,8 @@ def test_short_suffix_prefill_bit_exact_with_single_token_decode(prefix_len, suf
     """Short-suffix prefill (T=2..16) through decode_block_verify must match
     sequential 1-token decode bit-for-bit, both while the window is filling
     (old_len < window_size) and once full (old_len == window_size)."""
-    model, c = build_quantized(seed=1410 + prefix_len + suffix_len)
+    model = build_quantized(seed=1410 + prefix_len + suffix_len)
+    c = model._config
     rng = np.random.default_rng(1420 + prefix_len)
     total = prefix_len + suffix_len
     tokens = rng.integers(0, c.vocab_size, size=(1, total), dtype=np.int32)
@@ -112,7 +113,8 @@ def test_short_suffix_prefill_bit_exact_with_single_token_decode(prefix_len, suf
 def test_batched_short_suffix_prefill_matches_per_request_decode():
     """Batched short-suffix prefill (B=2, T=4 -> 8 rows) shares weight reads across
     requests and matches each request's single-request fused short-suffix output."""
-    model, c = build_quantized(seed=1430)
+    model = build_quantized(seed=1430)
+    c = model._config
     rng = np.random.default_rng(1431)
     pref0 = mx.array(rng.integers(0, c.vocab_size, size=(1, 18), dtype=np.int32))
     pref1 = mx.array(rng.integers(0, c.vocab_size, size=(1, 22), dtype=np.int32))

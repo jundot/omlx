@@ -1177,16 +1177,14 @@ class Block(nn.Module):
             and image_mask is None
         ):
             shared.pop("_precomputed_attn_x", None)
-            verify_tree = (
-                shared.get("_verify_tree")
-                if getattr(cache, "_mtp_verify_state", None) is not None
-                else None
-            )
-            if verify_tree is not None:
-                return decode_fused.decode_block_verify_tree(
-                    self, h, pre, cache, shared, start, self._config, verify_tree
-                )
-            return decode_fused.decode_block_verify(self, h, pre, cache, shared, start, self._config)
+            if shared.get("_verify_rows") and getattr(cache, "_mtp_verify_state", None) is not None:
+                verify_tree = shared.get("_verify_tree")
+                if verify_tree is not None:
+                    return decode_fused.decode_block_verify_tree(
+                        self, h, pre, cache, shared, start, self._config, verify_tree
+                    )
+                return decode_fused.decode_block_verify(self, h, pre, cache, shared, start, self._config)
+            return decode_fused.decode_block_short_prefill(self, h, pre, cache, shared, start, self._config)
         pre_x = shared.pop("_precomputed_attn_x", None)
         ced_kv = ced_kv_start = None
         if ced_tail is not None:
@@ -1257,6 +1255,9 @@ class Block(nn.Module):
         else:
             h = hc_post(ffn_out, h, fo, fc)
         return h, fp
+
+
+_BLOCK_CALL = Block.__call__
 
 
 def _join_ids(held, rows):
@@ -2321,6 +2322,19 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             pre = mx.broadcast_to(
                 (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
             )
+            # Agree on fused-decode stage support across pipeline ranks BEFORE
+            # _receive_stage so ranks never deadlock between all_sum and recv.
+            short_prefill_candidate = (
+                verify_states is None
+                and 2 <= end - begin <= decode_fused.MAX_BATCH
+                and inputs_embeds is None
+                and ced_tail is None
+            )
+            short_prefill_stages_ok = (
+                self._stages_decode_fused()
+                if (short_prefill_candidate and self.pipeline_size > 1)
+                else None
+            )
             # A prefill helper ran the layers before this stage on another Mac.
             stage_input = kwargs.get("_stage_input")
             if stage_input is not None:
@@ -2352,14 +2366,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and all(decode_fused.supported(layer, c) for _, layer in stage)
             ):
                 shared["_verify_rows"] = True
-            elif verify_states is None and decode_fused.short_prefill_fused_eligible(
-                end - begin,
-                inputs_embeds_is_none=(inputs_embeds is None),
-                ced_tail_is_none=(ced_tail is None),
-                skip_decoder=skip_decoder,
-                start=start,
-                has_sink_penalty=any("_sink_penalty" in layer.ffn.gate for _, layer in stage),
-                stages_supported=all(decode_fused.supported(layer, c) for _, layer in stage),
+            elif (
+                short_prefill_candidate
+                and not skip_decoder
+                and decode_fused.short_prefill_fused_eligible(
+                    end - begin,
+                    inputs_embeds_is_none=True,
+                    ced_tail_is_none=True,
+                    skip_decoder=False,
+                    start=start,
+                    has_sink_penalty=(
+                        c.bos_sink_guard
+                        or any("_sink_penalty" in layer.ffn.gate for _, layer in stage)
+                    ),
+                    stages_supported=(
+                        short_prefill_stages_ok
+                        if short_prefill_stages_ok is not None
+                        else all(decode_fused.supported(layer, c) for _, layer in stage)
+                    ),
+                )
             ):
                 shared["_fused_short_prefill"] = True
             fused_block_rows = bool(
@@ -2428,10 +2453,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             and image_mask is None
                             and not skip_decoder
                             and j + 1 < len(stage)
+                            and type(layer).__call__ is _BLOCK_CALL
                         ):
                             next_i, next_layer = stage[j + 1]
                             if (
-                                "engram" not in next_layer
+                                type(next_layer).__call__ is _BLOCK_CALL
+                                and "engram" not in next_layer
                                 and not (capture and next_i in c.dspark_target_layer_ids)
                             ):
                                 if fused_block_rows or (

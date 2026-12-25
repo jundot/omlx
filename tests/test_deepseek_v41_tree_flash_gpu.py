@@ -171,6 +171,7 @@ def test_end_to_end_fused_tree_verify_and_spine_commit_0ulp(ratio):
     model = build_quantized(
         seed=5100 + ratio,
         compress_ratios=(0, ratio, ratio, 1, 1, 0),
+        dspark_target_layer_ids=(2, 3, 4),
         engram_layer_ids=(1,),
         engram_num_embeddings=(72,),
         engram_vocab_size=5,
