@@ -910,6 +910,7 @@ class MemoryMonitor:
                 _Qwen4ExpPrefillMemoryProfile,
                 _GLM5NextPrefillMemoryProfile,
                 _DeepSeekV41PrefillMemoryProfile,
+                _MistralLarge5PrefillMemoryProfile,
             ),
         )
 
@@ -1943,6 +1944,40 @@ class _Ernie55PrefillMemoryProfile:
         return 2 * self.dtype_size * rows * hca_keys
 
 
+@dataclass(frozen=True)
+class _MistralLarge5PrefillMemoryProfile:
+    """Price a chunk as fixed work plus per-token work, not per token alone.
+
+    Chunk peaks on NemoChonk Flash 422B (M5 Ultra, 256 to 8192 tokens at 4K
+    to 300K context) stay under 1.1 GiB, plus 56 hidden-wide activations per
+    chunk token, plus one copy of the cached K/V. A 256-token chunk peaks at
+    1.11 GiB and an 8192-token one at 5.4 to 9.5 GiB, so a per-token rate
+    measured on the first cannot be scaled to the second.
+    """
+
+    hidden_size: int
+    kv_bytes_per_token: float
+    dtype_size: float
+
+    _FIXED_BYTES = int(1.1 * 1024**3)
+    _WIDTHS_PER_TOKEN = 56
+
+    def estimate_resident_kv_bytes(
+        self, num_tokens: int, *, chunk_tokens: int = 1
+    ) -> int:
+        return int(max(0, num_tokens) * self.kv_bytes_per_token)
+
+    def estimate_prefill_transient_bytes(self, query_tokens: int, kv_len: int) -> int:
+        if query_tokens <= 0:
+            return 0
+        per_token = self._WIDTHS_PER_TOKEN * self.hidden_size * self.dtype_size
+        return int(
+            self._FIXED_BYTES
+            + query_tokens * per_token
+            + max(0, kv_len) * self.kv_bytes_per_token
+        )
+
+
 def make_prefill_memory_profile(
     config: Any,
     *,
@@ -1957,6 +1992,13 @@ def make_prefill_memory_profile(
     model_type = str(_cfg_get(config, "model_type", "") or "")
     if model_type == "ernie5_5_moe":
         return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))
+    kv_bytes_per_token = estimate_mistral_large5_kv_bytes_per_token(
+        config, compute_dtype_size
+    )
+    if kv_bytes_per_token is not None:
+        return _MistralLarge5PrefillMemoryProfile(
+            config.hidden_size, kv_bytes_per_token, float(compute_dtype_size)
+        )
     if is_qwen4_exp_model_type(model_type):
         return _make_qwen4_exp_prefill_memory_profile(
             config,
