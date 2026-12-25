@@ -26,7 +26,6 @@ from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
-from ..patches import live_rows
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -115,13 +114,7 @@ class TrellisLinear(_Tensors):
             return self._decoded(x, decode).astype(x.dtype)
         if rows <= QMV_MAX_ROWS:
             exact = _EXACT.depth or is_row_exact_armed()
-            if (
-                prefill.nax
-                and rows <= nax_rows.ROWS
-                and self._group is None
-                and not exact
-                and not live_rows.active(rows)
-            ):
+            if prefill.nax and rows <= nax_rows.ROWS and not exact:
                 return self.nax_rows(x)
             if (
                 rows == gemv.MAX_ROWS
@@ -138,16 +131,14 @@ class TrellisLinear(_Tensors):
 
     def nax_rows(self, x: mx.array) -> mx.array:
         """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
-        if self._nax is None:
-            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
         flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
-        step = nax_rows.ROWS
-        if flat.shape[0] <= step:
-            y = self._nax(flat)
+        if self._group is not None:
+            group, index = self._group
+            y = group.nax.output(x, index, flat)
         else:
-            y = mx.concatenate(
-                [self._nax(flat[i : i + step]) for i in range(0, flat.shape[0], step)]
-            )
+            if self._nax is None:
+                object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+            y = self._nax(flat)
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
     def _decoded(self, x, decode) -> mx.array:
@@ -170,8 +161,9 @@ class TrellisLinear(_Tensors):
 
 
 class _Group:
-    def __init__(self, launch):
+    def __init__(self, launch, nax=None):
         self.launch, self.x, self.outs = launch, None, None
+        self.nax = nax
 
     def output(self, x: mx.array, index: int, *args) -> mx.array:
         if self.x is not x:
@@ -669,7 +661,7 @@ def _stack(siblings: list[TrellisLinear]) -> None:
         first.rot_in,
         tuple(ns),
     )
-    group = _Group(decode)
+    group = _Group(decode, _Group(nax_rows.NaxRows(decode).parts))
     for index, m in enumerate(siblings):
         object.__setattr__(m, "_group", (group, index))
 

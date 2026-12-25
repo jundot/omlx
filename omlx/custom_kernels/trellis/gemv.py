@@ -367,7 +367,7 @@ MAX_PASSES = 4
 _KERNELS: dict = {}
 
 
-_PART_OUTPUT = {
+PART_OUTPUT = {
     2: "row0 < N0 ? (device uint*)(y + size_t(prow + mt) * N0 + row0) : (device uint*)(y + RT * N0 + size_t(prow + mt) * (N - N0) + row0 - N0)",
     3: "row0 < N0 ? (device uint*)(y + size_t(prow + mt) * N0 + row0) : row0 < N0 + N1 ? (device uint*)(y + RT * N0 + size_t(prow + mt) * N1 + row0 - N0) : (device uint*)(y + RT * (N0 + N1) + size_t(prow + mt) * (N - N0 - N1) + row0 - N0 - N1)",
     4: "row0 < N0 ? (device uint*)(y + size_t(prow + mt) * N0 + row0) : row0 < N0 + N1 ? (device uint*)(y + RT * N0 + size_t(prow + mt) * N1 + row0 - N0) : row0 < N0 + N1 + N2 ? (device uint*)(y + RT * (N0 + N1) + size_t(prow + mt) * N2 + row0 - N0 - N1) : (device uint*)(y + RT * (N0 + N1 + N2) + size_t(prow + mt) * (N - N0 - N1 - N2) + row0 - N0 - N1 - N2)",
@@ -403,7 +403,7 @@ def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
             source = replace_once(
                 source,
                 "(device uint*)(y + size_t(prow + mt) * N + row0)",
-                _PART_OUTPUT[parts],
+                PART_OUTPUT[parts],
             )
         _KERNELS[key] = live_rows.kernel(
             row="int(threadgroup_position_in_grid.x) / (N / 128 * (K / KR)) * MT",
@@ -507,7 +507,11 @@ class DenseDecode:
             output_dtypes=[mx.bfloat16],
             init_value=0 if floats else None,
         )
-        lead = x.shape[:-1]
+        return self.views(out, x.shape[:-1])
+
+    def views(self, out: mx.array, lead: tuple[int, ...]) -> list[mx.array]:
+        """The rows ``[*lead, N_i]`` of every part in a launch's flat output."""
+        rows = math.prod(lead)
         return [
             mx.as_strided(out, (*lead, p), offset=rows * start)
             for p, start in zip(self.parts, self._starts)

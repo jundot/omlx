@@ -1090,6 +1090,45 @@ def test_stacked_siblings_decode_like_each_matrix():
                 assert mx.array_equal(y[:, :live], expected[:, :live])
 
 
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_stacked_siblings_verify_like_each_matrix():
+    rng = np.random.default_rng(3)
+    isign = _sign_bits(rng, 2048)
+    siblings = nn.Module()
+    for name, n in zip("qkvi", (256, 128, 128, 128)):
+        tensors, _ = _trellis_matrix(rng, "t4", n, 2048, isign)
+        setattr(
+            siblings,
+            name,
+            TrellisLinear(
+                name, {f"{name}.{k}": mx.array(v) for k, v in tensors.items()}
+            ),
+        )
+    xs = [mx.random.normal((1, rows, 2048)).astype(mx.bfloat16) for rows in (4, 9, 16)]
+    want = [[getattr(siblings, name)(x) for name in "qkvi"] for x in xs]
+    mx.eval(want)
+    install(siblings)
+    for x, expected in zip(xs, want):
+        for name, y in zip("qkvi", expected):
+            assert mx.array_equal(getattr(siblings, name)(x), y)
+        with live_rows.window(_live(3), x.shape[1]):
+            for name, y in zip("qkvi", expected):
+                assert mx.array_equal(getattr(siblings, name)(x)[:, :3], y[:, :3])
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_long_slices_keep_every_verify_row_exact():
+    tensors, dense = _trellis_matrix(np.random.default_rng(13), "t2", 8192, 1536)
+    linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((16, 1536)).astype(mx.bfloat16)
+    rows = mx.concatenate([linear.nax_rows(r[None]) for r in x])
+    assert linear._nax.kr == 1536
+    weight = mx.array(dense.astype(np.float32))
+    assert _rel(rows, x.astype(mx.float32) @ weight.T) < 0.01
+    for m in (4, 9, 16):
+        assert mx.array_equal(linear(x[:m]), rows[:m])
+
+
 def test_dense_rows_gives_every_row_the_one_row_result():
     weight = (mx.random.normal((32, 2048)) * 0.02).astype(mx.bfloat16)
     x = mx.random.normal((1, 3, 2048)).astype(mx.bfloat16)

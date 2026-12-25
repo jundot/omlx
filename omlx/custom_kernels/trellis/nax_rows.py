@@ -12,7 +12,9 @@ into its own threadgroup slot as bytes, and runs 16x16x32 tensor-unit products
 with the bytes as fp16 subnormals (byte * 2^-24). The epilogue matches the
 decode kernels': scale back, subtract ``centre * sum(x~)``, row scale, output
 Hadamard and signs. Long K splits across threadgroups and the last one of a
-block sums the splits in order.
+block sums the splits in order. At 16 rows the partial sums of a 512-input
+split are half the bytes of its 4-bit weights, so a 512 rotation takes longer
+splits.
 """
 
 from __future__ import annotations
@@ -21,11 +23,13 @@ import mlx.core as mx
 
 from ..nax_tiles import NAX_TILE_HEADER
 from . import codes
-from .gemv import ROTATE
+from .gemv import PART_OUTPUT, ROTATE, replace_once
 
 ROWS = 16
 _STAGE_BYTES = 8 * 128 * 16
 _TG_BYTES = 32768 - 256
+# Fewer threadgroups leave cores of a 40-core GPU idle.
+_MIN_THREADGROUPS = 64
 
 CONSTANTS = r"""
     constexpr int T = 256;
@@ -201,7 +205,11 @@ ROTATE
 """
 
 DEVICE_SOURCE = r"""
-    if (tid < uint(M)) xsum_t[tid] = xsd[tid * NSPLIT + split];
+    if (tid < uint(M)) {
+        float t = 0.0f;
+        for (int p = 0; p < XPARTS; ++p) t += xsd[(int(tid) * NSPLIT + split) * XPARTS + p];
+        xsum_t[tid] = t;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const device half* xa0 = xd + size_t(min(fm, M - 1)) * K + k0 + fn;
     const device half* xa1 = xd + size_t(min(fm + 8, M - 1)) * K + k0 + fn;
@@ -276,8 +284,8 @@ def _store(code: str) -> str:
     return "\n".join(lines)
 
 
-def _kernel(code: str, small: bool, fused: bool):
-    key = (code, small, fused)
+def _kernel(code: str, small: bool, fused: bool, parts: int):
+    key = (code, small, fused, parts)
     if key not in _KERNELS:
         if fused:
             xsource = FUSED_SOURCE.replace("ROTATE", _rotate(small))
@@ -288,8 +296,14 @@ def _kernel(code: str, small: bool, fused: bool):
         source = MAIN.replace("XSOURCE", xsource).replace("XSPACE", space)
         source = source.replace("STORE", _store(code))
         source = CONSTANTS + source.replace("CENTRE", codes.centre_literal(code))
+        if parts > 1:
+            source = replace_once(
+                source,
+                "(device uint*)(y + size_t(m) * N + row0)",
+                PART_OUTPUT[parts].replace("prow + mt", "m").replace("RT", "M"),
+            )
         _KERNELS[key] = mx.fast.metal_kernel(
-            name=f"omlx_trellis_nax_rows_{code}{'_s' if small else ''}{'_f' if fused else ''}",
+            name=f"omlx_trellis_nax_rows_{code}_p{parts}{'_s' if small else ''}{'_f' if fused else ''}",
             input_names=inputs,
             output_names=["y", "scratch"],
             header=NAX_TILE_HEADER + codes.HELPERS,
@@ -311,30 +325,53 @@ def _rotate_kernel(small: bool):
     return _KERNELS[key]
 
 
+def _slice(n: int, k: int, kr: int) -> int:
+    if kr != 512:
+        return kr
+    return max(
+        s
+        for s in range(kr, k + 1, kr)
+        if k % s == 0 and (s == kr or n // 128 * (k // s) >= _MIN_THREADGROUPS)
+    )
+
+
 class NaxRows:
-    """``x [m <= 16, K] bf16 -> y [m, N] bf16`` through one trellis matrix on
+    """``x [m, K] bf16 -> y [m, N] bf16`` through one trellis matrix on
     the tensor unit, with the input rotation, row scales and signs of
     ``gemv.DenseDecode`` ``decode``."""
 
     def __init__(self, decode):
         self.decode = decode
+        self.kr = _slice(decode.n, decode.k, decode.kr)
         self.xhs = decode.kr + 8
 
     def _fused(self, m: int) -> bool:
-        return _STAGE_BYTES + m * (2 * self.xhs + 4) <= _TG_BYTES
+        return (
+            self.kr == self.decode.kr
+            and _STAGE_BYTES + m * (2 * self.xhs + 4) <= _TG_BYTES
+        )
 
     def __call__(self, x: mx.array) -> mx.array:
+        return self.parts(x)[0]
+
+    def parts(self, x: mx.array) -> list[mx.array]:
+        """One output per part of the matrix ``gemv.GroupDecode`` stacks."""
+        if x.shape[0] <= ROWS:
+            return self._tile(x)
+        tiles = [self._tile(x[i : i + ROWS]) for i in range(0, x.shape[0], ROWS)]
+        return [mx.concatenate(part) for part in zip(*tiles)]
+
+    def _tile(self, x: mx.array) -> list[mx.array]:
         d = self.decode
-        m, nblk, nsplit = x.shape[0], d.n // 128, d.k // d.kr
+        m, nblk, nsplit = x.shape[0], d.n // 128, d.k // self.kr
+        nrot = d.k // d.kr
         small = d.rot_in < 512
-        template = [
+        shared = [
             ("N", d.n),
             ("K", d.k),
             ("W", codes.SPEC[d.code]["W"]),
             ("REM", d.k // 16 % 32),
-            ("KR", d.kr),
             ("ROT", d.rot_in),
-            ("NSPLIT", nsplit),
             ("XHS", self.xhs),
         ]
         if self._fused(m):
@@ -342,19 +379,29 @@ class NaxRows:
         else:
             inputs = _rotate_kernel(small)(
                 inputs=[x, d.signs],
-                template=template,
-                grid=(m * nsplit * 256, 1, 1),
+                template=[*shared, ("KR", d.kr), ("NSPLIT", nrot)],
+                grid=(m * nrot * 256, 1, 1),
                 threadgroup=(256, 1, 1),
-                output_shapes=[(m, d.k), (m * nsplit,)],
+                output_shapes=[(m, d.k), (m * nrot,)],
                 output_dtypes=[mx.float16, mx.float32],
             )
         floats = (nblk * 8 + 3) // 4 * 4 + nblk * nsplit * m * 128 if nsplit > 1 else 0
-        return _kernel(d.code, small, self._fused(m))(
+        y = _kernel(d.code, small, self._fused(m), len(d.parts))(
             inputs=[d.words, *inputs, d.signs, d.rs],
-            template=[*template, ("M", m)],
+            template=[
+                *shared,
+                ("KR", self.kr),
+                ("NSPLIT", nsplit),
+                ("XPARTS", nrot // nsplit),
+                ("M", m),
+                ("N0", d.parts[0]),
+                ("N1", d.parts[1] if len(d.parts) > 2 else 0),
+                ("N2", d.parts[2] if len(d.parts) > 3 else 0),
+            ],
             grid=(nblk * nsplit * 256, 1, 1),
             threadgroup=(256, 1, 1),
-            output_shapes=[(m, d.n), (max(floats, 1),)],
+            output_shapes=[(m * d.n,), (max(floats, 1),)],
             output_dtypes=[mx.bfloat16, mx.float32],
             init_value=0 if floats else None,
         )[0]
+        return d.views(y, (m,))
