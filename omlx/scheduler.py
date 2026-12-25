@@ -5133,6 +5133,11 @@ class Scheduler:
             try:
                 if not atomic_prefix:
                     span = n_to_process
+                    needed = self._current_usage_bytes() + self._predicted_chunk_transient(
+                        span, cache_tokens, gathered_core=gathered_core
+                    )
+                    if needed > Scheduler._prefill_peak_target(self) > 0:
+                        Scheduler._clear_cache(self)
                     n_to_process = self._adaptive_chunk_size(
                         n_to_process,
                         request_id=request.request_id,
@@ -6930,6 +6935,12 @@ class Scheduler:
                 delta / 1024**2,
                 requested_step,
             )
+            return
+        if (
+            unowned_pool_bytes > 0
+            and delta / n_tokens
+            < self._prefill_transient_tracker.bytes_per_token_for(gathered_core)
+        ):
             return
         self._prefill_transient_tracker.update(
             n_tokens,
