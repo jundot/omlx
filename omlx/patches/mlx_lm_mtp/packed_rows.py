@@ -28,18 +28,24 @@ class RowLayout:
     ``request`` and ``depth`` name each row, ``counts`` holds the rows of each
     request and ``first`` its first row. No request gets more than ``cap``. The
     model sets ``positions``, each row's rotary position, once per forward.
+
+    ``slot`` is a row's place among its request's rows, ``depth`` itself unless the rows
+    are not one chain. Bit ``i`` of ``hidden`` is then set when a row does not continue
+    the row ``i`` before it.
     """
 
     def __init__(self, request, depth, requests: int, cap: int):
         self.request = request
-        self.depth = depth
+        self.slot = self.depth = depth
         self.requests = int(requests)
         self.cap = int(cap)
         self.total = int(request.shape[0])
         self.counts = mx.zeros((self.requests,), dtype=mx.int32).at[request].add(1)
         self.first = mx.cumsum(self.counts) - self.counts
+        self.hidden = mx.zeros((self.total,), dtype=mx.int32)
         self.positions = None
         self._columns = {}
+        self._places = {}
         self._spans = {}
         self._spread = None
         self._leads = None
@@ -49,34 +55,51 @@ class RowLayout:
         columns = self._columns.get(ends)
         if columns is None:
             starts = mx.array(ends, dtype=mx.int32)
-            columns = self._columns[ends] = starts[self.request] + self.depth
+            columns = self._columns[ends] = starts[self.request] + self.slot
         return columns
 
+    def write(self, bank: mx.array, rows: mx.array, ends: tuple) -> None:
+        """Put ``(total, heads, width)`` rows behind each request's last token."""
+        if self.requests == 1:
+            block = rows.transpose(1, 0, 2)[None]
+            bank[:, :, ends[0] : ends[0] + self.total] = block
+            return
+        if ends not in self._places:
+            place = self.request[:, None], self.columns(ends)[:, None]
+            # mlx: scatter casts every index unless all have one type.
+            self._places[ends] = [index.astype(mx.uint32) for index in place]
+        request, column = self._places[ends]
+        heads = mx.arange(rows.shape[1], dtype=mx.uint32)
+        bank[request, heads, column] = rows
+
     def spans(self, starts: tuple, ends: tuple, window: int | None) -> mx.array:
-        """``(first key, end, request)`` of the keys each row reads."""
+        """``(first key, end, request, hidden)`` of the keys each row reads."""
         key = starts, ends, window
         if key not in self._spans:
             ends_at = self.columns(ends) + 1
             starts_at = mx.array(starts, dtype=mx.int32)[self.request]
             if window:
-                starts_at = mx.maximum(starts_at, ends_at - window)
-            self._spans[key] = mx.stack([starts_at, ends_at, self.request], axis=1)
+                newest = ends_at - self.slot + self.depth
+                starts_at = mx.maximum(starts_at, newest - window)
+            self._spans[key] = mx.stack(
+                [starts_at, ends_at, self.request, self.hidden], axis=1
+            )
         return self._spans[key]
 
     @property
     def leads(self) -> mx.array:
-        """The rows at even depth, then ``-1``: each leads a pair of one request."""
+        """The rows at even slots, then ``-1``: each leads a pair of one request."""
         if self._leads is None:
             pairs = min(self.total, (self.total + self.requests) // 2)
             order = mx.arange(self.total, dtype=mx.int32)
-            even = mx.where(self.depth % 2 == 0, order, self.total)
+            even = mx.where(self.slot % 2 == 0, order, self.total)
             leads = mx.sort(even)[:pairs]
             self._leads = mx.where(leads < self.total, leads, -1)
         return self._leads
 
     def pack(self, block: mx.array) -> mx.array:
         """The layout's rows of a ``(requests, cap, ...)`` block."""
-        return block[self.request, self.depth]
+        return block[self.request, self.slot]
 
     def spread(self, rows: mx.array) -> mx.array:
         """``(total, ...)`` rows as ``(requests, cap, ...)``.
@@ -165,18 +188,42 @@ def project(linears, x):
     return tree_map(lambda out: block.layout.spread(out[0]), linears(block.rows))
 
 
+class KeptPath:
+    """The slots a lone request keeps of a step that is not one chain, in order."""
+
+    def __init__(self, slots: list[int]):
+        self._first = next((i for i, slot in enumerate(slots) if slot != i), len(slots))
+        self._slots = slots[self._first :]
+        self._columns = {}
+
+    def close_up(self, end: int, *banks: mx.array) -> None:
+        """Put the kept rows in line behind column ``end`` of ``banks``."""
+        if not self._slots:
+            return
+        if end not in self._columns:
+            columns = [end + slot for slot in self._slots]
+            self._columns[end] = mx.array(columns, dtype=mx.int32)
+        at = end + self._first
+        for bank in banks:
+            kept = mx.take(bank, self._columns[end], axis=2)
+            bank[:, :, at : at + len(self._slots)] = kept
+
+
 class SlidingBank:
     """Keys and values of a sliding-window layer, each request at its own end.
 
     Request ``r`` holds columns ``[starts[r], ends[r])``. Appends write in
     place, and a bank without room for the next block is rebuilt with the
-    newest ``window`` columns of every request at the front.
+    newest ``window`` columns of every request at the front. ``offsets`` counts the
+    tokens each request has seen.
     """
 
-    def __init__(self, keys, values, starts, ends, window: int):
+    def __init__(self, keys, values, starts, ends, offsets, window: int):
         self.keys, self.values = keys, values
         self.starts, self.ends = list(starts), list(ends)
+        self.offsets = list(offsets)
         self.window = int(window)
+        self.fresh = 0
 
     def _live(self) -> list[tuple[int, int]]:
         return [
@@ -205,14 +252,45 @@ class SlidingBank:
             self._rebuild(steps * _BANK_STEP, right=False)
 
     def append(self, keys, values, layout: RowLayout):
-        columns = layout.columns(tuple(self.ends))
-        self.keys[layout.request, :, columns] = keys
-        self.values[layout.request, :, columns] = values
+        ends = tuple(self.ends)
+        layout.write(self.keys, keys, ends)
+        layout.write(self.values, values, ends)
+        self.fresh = layout.cap
         used = max(self.ends) + layout.cap
         return self.keys[:, :, :used], self.values[:, :, :used]
 
-    def commit(self, kept: list[int]) -> None:
+    def drop(self, count: int) -> None:
+        """Take back the newest ``count`` committed columns of the last append."""
+        self.fresh -= count
+        self.commit([-count] * len(self.ends))
+
+    def commit(self, kept: list[int], path: KeptPath | None = None) -> None:
+        if path is not None:
+            path.close_up(self.ends[0], self.keys, self.values)
         self.ends = [end + count for end, count in zip(self.ends, kept)]
+        self.offsets = [seen + count for seen, count in zip(self.offsets, kept)]
+
+    def row(self, index: int) -> list[mx.array]:
+        start, end = self._live()[index]
+        return [old[index : index + 1, :, start:end] for old in (self.keys, self.values)]
+
+    def keep(self, rows: list[int]) -> None:
+        self.keys, self.values = (old[mx.array(rows)] for old in (self.keys, self.values))
+        self.starts = [self.starts[row] for row in rows]
+        self.ends = [self.ends[row] for row in rows]
+        self.offsets = [self.offsets[row] for row in rows]
+
+    def join(self, other: SlidingBank) -> None:
+        """Take in the requests of ``other`` behind this bank's own."""
+        width = max(self.keys.shape[2], *(end - start for start, end in other._live()))
+        for bank in (self, other):
+            if bank.keys.shape[2] != width:
+                bank._rebuild(width, right=False)
+        self.keys = mx.concatenate([self.keys, other.keys])
+        self.values = mx.concatenate([self.values, other.values])
+        self.starts += other.starts
+        self.ends += other.ends
+        self.offsets += other.offsets
 
     def aligned(self):
         """``(keys, values, left padding)`` with every request ending last."""
