@@ -31,6 +31,7 @@ unavailable.
 
 from __future__ import annotations
 
+from collections import Counter
 import logging
 from pathlib import Path
 
@@ -42,13 +43,15 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from ...scheduler import _sync_and_clear_cache
 from ..moe_expert_offload import (
     _DTYPES,
+    STAGING_AVAILABLE,
     CheckpointExpertStore,
     _GLUStoreView,
+    _configure_staging,
     _is_mtp_path,
     _minimum_experts,
     _resolve_model_dir,
 )
-from ..moe_slot_cache import SlotCache, _fields
+from ..moe_slot_cache import SlotCache, _fields, expert_groups
 from .switch_layers import _sort_threshold
 
 logger = logging.getLogger(__name__)
@@ -109,33 +112,95 @@ class OffloadedSwitchGLU(nn.Module):
         # A plain attribute, like the other adapters: the module with the slot
         # tensors stays out of the tree so parameter walks see the wrapper.
         self.cache = SlotCache(glu, capacity, view, projs=_PROJS)
+        # Fetch/compute overlap in decode: the GPU stays busy while slow
+        # reads of missing experts are pending.
+        self._overlap = True
 
     def projections(self):
         return self.cache.glu.projections()
 
+    def _glu_routes(self, flat_x: mx.array, flat: list, pos: list, k: int) -> mx.array:
+        """The experts' output for the flat route positions ``pos`` only.
+
+        Each route gets its token's row and its expert's slot, running the same
+        unsorted gather kernel as the full decode call, so every row is
+        bit-identical to it.
+        """
+        rows = mx.take(flat_x, mx.array([p // k for p in pos], dtype=mx.int32), axis=0)
+        slots = mx.array([self.cache.slot_of[flat[p]] for p in pos], dtype=mx.int32)
+        return self.cache.glu(rows, slots.reshape(-1, 1))[:, 0, :]
+
+    def _forward_overlap(
+        self,
+        x: mx.array,
+        indices: mx.array,
+        scores=None,
+        weighted_sum=False,
+        flat: list[int] | None = None,
+    ) -> mx.array:
+        """Decode step that keeps the GPU busy while slow reads are pending."""
+        c = self.cache
+        if flat is None:
+            flat = indices.reshape(-1).tolist()
+        hit = [e in c.slot_of for e in flat]
+        hit_pos = [p for p, h in enumerate(hit) if h]
+        flat_x = x.reshape(-1, x.shape[-1])
+        k = indices.shape[-1]
+        y_hit = None
+
+        def on_slow_read():
+            nonlocal y_hit
+            if hit_pos:
+                y_hit = self._glu_routes(flat_x, flat, hit_pos, k)
+                mx.async_eval(y_hit)
+            return y_hit
+
+        slow = c.ensure_ids(flat, on_slow_read)
+        if y_hit is None:
+            out = c.glu(
+                x, mx.take(c.map, indices), scores=scores, weighted_sum=weighted_sum
+            )
+        else:
+            miss_pos = [p for p, h in enumerate(hit) if not h]
+            y = mx.concatenate(
+                [y_hit, self._glu_routes(flat_x, flat, miss_pos, k)], axis=0
+            )
+            back = [0] * len(flat)
+            for row, p in enumerate(hit_pos + miss_pos):
+                back[p] = row
+            out = mx.take(y, mx.array(back, dtype=mx.int32), axis=0)
+            out = out.reshape(indices.shape + (y.shape[-1],))
+        if slow:
+            mx.async_eval(out)
+        return out
+
     def _forward_expert_major(self, flat_x: mx.array, ids: list[int], k: int):
-        """Routes sorted by expert, cut into chunks of ``capacity`` experts."""
+        """Routes sorted by expert (resident first), cut into chunks of ``capacity`` experts."""
         c = self.cache
         d_model = flat_x.shape[-1]
         ids_np = np.asarray(ids, dtype=np.int64)
-        order = np.argsort(ids_np, kind="stable")
-        sorted_ids = ids_np[order]
-        run_starts = np.flatnonzero(np.diff(sorted_ids)) + 1
-        run_starts = np.concatenate(([0], run_starts))
-        cuts = run_starts[:: c.capacity].tolist() + [len(ids)]
+        order, sorted_ids, cuts = expert_groups(c, ids_np)
         outs = []
-        for start, end in zip(cuts[:-1], cuts[1:]):
-            chunk_ids = sorted_ids[start:end]
-            c.ensure_ids(np.unique(chunk_ids).tolist())
-            slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
-            t_idx = mx.array(order[start:end] // k, dtype=mx.int32)
-            xe = mx.take(flat_x, t_idx, axis=0)
-            o = c.glu(xe, slots.reshape(-1, 1))[:, 0, :]
-            mx.eval(o)
-            outs.append(o)
+        try:
+            for i, (start, end) in enumerate(zip(cuts[:-1], cuts[1:])):
+                chunk_ids = sorted_ids[start:end]
+                c.ensure_ids(np.unique(chunk_ids).tolist())
+                slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
+                t_idx = mx.array(order[start:end] // k, dtype=mx.int32)
+                xe = mx.take(flat_x, t_idx, axis=0)
+                o = c.glu(xe, slots.reshape(-1, 1))[:, 0, :]
+                if i + 2 < len(cuts):
+                    c.read_ahead(
+                        np.unique(sorted_ids[cuts[i + 1] : cuts[i + 2]]).tolist()
+                    )
+                mx.eval(o)
+                outs.append(o)
+        finally:
+            c.release_read_ahead()
         out = mx.concatenate(outs, axis=0)
-        inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
-        return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
+        inverse = np.empty(order.size, dtype=np.int32)
+        inverse[order] = np.arange(order.size, dtype=np.int32)
+        return mx.take(out, mx.array(inverse), axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array, scores=None, weighted_sum=False):
         c = self.cache
@@ -149,7 +214,20 @@ class OffloadedSwitchGLU(nn.Module):
             ids = flat_i.reshape(-1).tolist()
             fits = len(set(ids)) <= c.capacity
         if fits:
-            c.ensure(indices)
+            if (
+                self._overlap
+                and not c.warm
+                and indices.size < _sort_threshold(*c.glu.projections())
+                and c.view.reader()[1] is not None
+            ):
+                return self._forward_overlap(
+                    x, indices, scores=scores, weighted_sum=weighted_sum, flat=ids
+                )
+            if not c.warm:
+                if ids is None:
+                    c.ensure(indices)
+                else:
+                    c.ensure_ids(ids)
             slots = mx.take(c.map, indices)
             return c.glu(x, slots, scores=scores, weighted_sum=weighted_sum)
         y = self._forward_expert_major(x.reshape(-1, x.shape[-1]), ids, k)
@@ -226,6 +304,7 @@ def apply_deepseek_v4_moe_expert_offload(
         return 0
     wrapped = 0
     total_bytes = resident_bytes = 0
+    staging_sizes = Counter()
     for parent, key, glu, path in targets:
         if mtp_resident and _is_mtp_path(path):
             continue
@@ -245,6 +324,8 @@ def apply_deepseek_v4_moe_expert_offload(
         total_bytes += layer_bytes
         resident_bytes += layer_bytes * capacity // n_experts
         new = OffloadedSwitchGLU(glu, capacity, view)
+        if STAGING_AVAILABLE and not mtp_resident and capacity < n_experts:
+            staging_sizes |= Counter(plan.nbytes for _, plan in new.cache._plans(0))
         if isinstance(parent, nn.Module):
             setattr(parent, key, new)
         else:
@@ -252,19 +333,25 @@ def apply_deepseek_v4_moe_expert_offload(
         wrapped += 1
         _sync_and_clear_cache()
 
+    if staging_sizes:
+        _configure_staging(store, staging_sizes)
+
     # glm5_next decoder layers compile their FFN block at decode shapes
     # (mlx_vlm glm5_next language.py ``compile_ffn``). The offloaded block
-    # manages slots host-side — LRU map, pread fetches — and cannot be
+    # manages slots host-side — LFU map, pread fetches — and cannot be
     # traced into a compiled graph: ``tolist()`` inside a trace dies with
-    # "eval during function transformations". Keep those layers eager; the
-    # native gather kernels still run, only the graph fusion is lost, and
-    # offload trades speed for memory anyway.
+    # "eval during function transformations". Layers that implement
+    # ``compile_around_experts`` keep their pre/post-MoE FFN compiled while
+    # running only the offloaded experts eagerly; others fall back to eager.
     for module in model.modules():
         if not getattr(module, "compile_ffn", False):
             continue
         if any(isinstance(c, OffloadedSwitchGLU) for c in module.modules()):
-            module.compile_ffn = False
-            module._ffn_c = None
+            if hasattr(module, "compile_around_experts"):
+                module.compile_around_experts()
+            else:
+                module.compile_ffn = False
+                module._ffn_c = None
 
     if wrapped:
         logger.info(

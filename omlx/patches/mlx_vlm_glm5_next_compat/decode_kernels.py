@@ -924,6 +924,8 @@ def _expert_view(a: mx.array) -> mx.array:
 
 
 def _cached_expert_views(layer, arrays: tuple[mx.array, ...]) -> list[mx.array]:
+    if getattr(layer, "_omlx_slot_backed", False):
+        return list(arrays)
     cached = getattr(layer, "_omlx_expert_views", None)
     if cached is not None and cached[0] == tuple(id(a) for a in arrays):
         return cached[1]
@@ -939,7 +941,11 @@ def prepare_moe_views(mlp) -> None:
         return
     for name in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
         proj = getattr(sw, name, None)
-        if proj is None or getattr(proj, "_omlx_expert_views", None) is not None:
+        if (
+            proj is None
+            or getattr(proj, "_omlx_slot_backed", False)
+            or getattr(proj, "_omlx_expert_views", None) is not None
+        ):
             continue
         w = proj.get("weight") if hasattr(proj, "get") else getattr(proj, "weight", None)
         if not isinstance(w, mx.array) or w.ndim != 3 or w.shape[0] <= 1:
@@ -950,6 +956,101 @@ def prepare_moe_views(mlp) -> None:
             if isinstance(arr, mx.array) and arr.ndim >= 2:
                 arrays.append(arr)
         _cached_expert_views(proj, tuple(arrays))
+
+
+def can_decode_experts(
+    x: mx.array,
+    scores: mx.array,
+    routed_gate,
+    routed_up,
+    routed_down,
+    *,
+    shared_gate=None,
+    shared_up=None,
+    shared_down=None,
+    rps: int = 4,
+    nsg: int = 2,
+    x_rot: Optional[mx.array] = None,
+) -> bool:
+    """Whether ``moe_gate_up_swiglu`` + ``moe_down_combine`` cover these shapes/projections."""
+    if (
+        x.ndim != 2
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or scores.dtype != mx.float32
+    ):
+        return False
+    oqh = _oqh_mode(routed_gate, x_rot)
+    fused_gu = routed_up is None
+    routed = (routed_gate,) if fused_gu else (routed_gate, routed_up)
+    parts = [_ROUTED_PARTS[oqh](m) for m in routed]
+    if any(p is None for p in parts):
+        return False
+    if fused_gu:
+        parts = parts * 2
+    if oqh and (x_rot.shape != x.shape or x_rot.dtype != x.dtype):
+        return False
+    if oqh == "rows":
+        (gw, gs, rbits), (uw, us, ubits) = parts
+        rgs = ugs = 128
+    else:
+        (gw, gs, _gb, rbits, rgs), (uw, us, _ub, ubits, ugs) = parts
+    if (rbits, rgs) != (ubits, ugs) or gw.shape != uw.shape or gw.ndim != 3:
+        return False
+    T, K = x.shape
+    N = gw.shape[1]
+    if fused_gu:
+        if N % 2:
+            return False
+        N //= 2
+    if gs.dtype != x.dtype or us.dtype != x.dtype:
+        return False
+    if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
+        return False
+    dp = _ROUTED_PARTS[oqh](routed_down)
+    if dp is None:
+        return False
+    if oqh == "rows":
+        dw, ds, dbits = dp
+        dgs = 128
+    else:
+        dw, ds, _db, dbits, dgs = dp
+    if dw.ndim != 3:
+        return False
+    dn = dw.shape[1]
+    rps_down = 2 if (T == 1 and is_nax_available()) else 4
+    if (
+        ds.dtype != x.dtype
+        or not _qmv_fast_ok(dbits, dgs, dn, N)
+        or dn % (rps_down * nsg)
+    ):
+        return False
+    if shared_gate is not None:
+        if shared_up is None or shared_down is None:
+            return False
+        sparts = [_affine_parts(m) for m in (shared_gate, shared_up, shared_down)]
+        if any(p is None for p in sparts):
+            return False
+        (
+            (sgw, sgs, _sgb, sbits, sgsz),
+            (suw, sus, _sub, subits, susz),
+            (sdw, sds, _sdb, sdbits, sdgsz),
+        ) = sparts
+        if (
+            (sbits, sgsz) != (subits, susz)
+            or sgw.shape[0] != N
+            or suw.shape[0] != N
+            or sgs.dtype != x.dtype
+            or sus.dtype != x.dtype
+            or not _qmv_fast_ok(sbits, sgsz, N, K)
+        ):
+            return False
+        if (
+            sdw.shape[0] != dn
+            or sds.dtype != x.dtype
+            or not _qmv_fast_ok(sdbits, sdgsz, dn, N)
+        ):
+            return False
+    return True
 
 
 def moe_gate_up_swiglu(

@@ -97,37 +97,128 @@ class MistralLarge5DecoderLayer(nn.Module):
             and (gdn_sink is not None or streams.shape[1] == 1)
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
-            # A compiled layer cannot read routes back to the host to fill slots.
-            and not (self.spec.is_moe and self.mlp.switch_mlp.offloaded)
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)
             return output, shared_topk_idx
         return self._forward(streams, mask, cache, shared_topk_idx, gdn_sink)
 
+    def compile_around_experts(self) -> None:
+        """Keep GDP attention and pre/post-MoE projections compiled around eager
+        offloaded routed experts."""
+        if not self.spec.is_moe:
+            return
+        object.__setattr__(self, "_compile_around_experts", True)
+        for name in [k for k in self.__dict__ if k.startswith("_gdp_block_")]:
+            self.__dict__.pop(name, None)
+
+    def _verify_gdp_pre(
+        self, x: mx.array, conv: mx.array, state: mx.array, capture: bool
+    ):
+        local = ArraysCache(size=2)
+        local[0], local[1] = conv, state
+        captured = [] if capture else None
+        assert isinstance(self.mlp, MistralLatentMoE)
+        assert self.mlp.shortcut_wide_residual is not None
+        assert self.mlp.shortcut_norm is not None
+        assert self.ffn_wide_residual is not None
+        assert self.post_attention_layernorm is not None
+        mixer_in, shortcut_in = wide_read2_rms_norm(
+            x,
+            self.attention_wide_residual.read_logit,
+            self.input_layernorm.weight,
+            self.mlp.shortcut_wide_residual.read_logit,
+            self.mlp.shortcut_norm.weight,
+            self.input_layernorm.eps,
+        )
+        mixer_out = self.self_attn(
+            mixer_in, mask=None, cache=local, gdn_sink=captured
+        )
+        streams = self.attention_wide_residual.write(x, mixer_out)
+        ffn_in = self.ffn_wide_residual.read_normed(
+            streams, self.post_attention_layernorm
+        )
+        inds, weights = self.mlp._route(shortcut_in)
+        routed_in = self.mlp.routed_expert_down_proj(shortcut_in)
+        shared_out = self.mlp.shared_experts(ffn_in)
+        if capture:
+            return (
+                streams,
+                routed_in,
+                inds,
+                weights,
+                shared_out,
+                local[0],
+                local[1],
+                captured[0],
+            )
+        return streams, routed_in, inds, weights, shared_out, local[0], local[1]
+
+    def _verify_gdp_post(
+        self, streams: mx.array, routed_out: mx.array, shared_out: mx.array
+    ) -> mx.array:
+        assert isinstance(self.mlp, MistralLatentMoE)
+        assert self.ffn_wide_residual is not None
+        routed_out = self.mlp.routed_expert_up_proj(
+            self.mlp.routed_expert_norm(routed_out)
+        )
+        return self.ffn_wide_residual.write(streams, routed_out + shared_out)
+
     def _verify_gdp(
         self, streams: mx.array, cache: ArraysCache, sink: list | None
     ) -> mx.array:
         armed = qwen35_verify_qmm._is_armed()
         capture = sink is not None
+        around = self.spec.is_moe and (
+            self.mlp.switch_mlp.offloaded
+            or getattr(self, "_compile_around_experts", False)
+        )
         key = (
-            f"_gdp_block_{int(armed)}_{int(capture)}"
+            f"_gdp_block_{int(armed)}_{int(capture)}_{int(around)}"
             f"_{streams.shape[0]}_{streams.shape[1]}"
         )
         block = getattr(self, key, None)
         if block is None:
             layer = weakref.ref(self)
 
-            def forward(x, conv, state):
-                local = ArraysCache(size=2)
-                local[0], local[1] = conv, state
-                captured = [] if capture else None
-                y, _ = layer()._forward(x, None, local, None, captured)
-                if capture:
-                    return y, local[0], local[1], captured[0]
-                return y, local[0], local[1]
+            if around:
+                pre = mx.compile(
+                    lambda x, conv, state: layer()._verify_gdp_pre(
+                        x, conv, state, capture
+                    ),
+                    inputs=self.children(),
+                )
+                post = mx.compile(
+                    lambda s, r, sh: layer()._verify_gdp_post(s, r, sh),
+                    inputs=self.children(),
+                )
 
-            object.__setattr__(self, key, mx.compile(forward, inputs=self.children()))
+                def run_around(x, conv, state):
+                    res = pre(x, conv, state)
+                    if capture:
+                        s, routed_in, inds, weights, shared_out, c0, c1, rb = res
+                    else:
+                        s, routed_in, inds, weights, shared_out, c0, c1 = res
+                    routed_out = layer().mlp.switch_mlp(
+                        routed_in, inds, scores=weights, weighted_sum=True
+                    )
+                    y = post(s, routed_out, shared_out)
+                    return (y, c0, c1, rb) if capture else (y, c0, c1)
+
+                object.__setattr__(self, key, run_around)
+            else:
+                def forward(x, conv, state):
+                    local = ArraysCache(size=2)
+                    local[0], local[1] = conv, state
+                    captured = [] if capture else None
+                    y, _ = layer()._forward(x, None, local, None, captured)
+                    if capture:
+                        return y, local[0], local[1], captured[0]
+                    return y, local[0], local[1]
+
+                object.__setattr__(
+                    self, key, mx.compile(forward, inputs=self.children())
+                )
             y, _ = self._forward(streams, None, cache, None, sink)
         else:
             if capture:

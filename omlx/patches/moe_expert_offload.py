@@ -69,7 +69,15 @@ from .mistral_large5.moe import (
     clamped_relu2,
 )
 from .moe_offload_compat import mistral_expert_layout, oqh_switch_layout
-from .moe_slot_cache import SlotCache
+from .moe_slot_cache import (
+    _KEEPALIVE_PERIOD_S,
+    _OVERLAP_GRACE_S,
+    _SCORE_DECAY,
+    _SCORE_DECAY_EVERY,
+    SlotCache,
+    _GpuKeepalive,
+    _gpu_keepalive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -327,57 +335,6 @@ def _shutdown_io_pool() -> None:
         pool, _IO_POOL, _IO_BATCH, _IO_CONFIGURED = _IO_POOL, None, 0, False
     if pool is not None:
         pool.shutdown(wait=True)
-
-
-# Eviction score decay (the best setting of a replayed-trace grid).
-_SCORE_DECAY = 0.7
-_SCORE_DECAY_EVERY = 4
-
-# Poll interval while the overlap path waits on reads (see _GpuKeepalive).
-_KEEPALIVE_PERIOD_S = 50e-6
-_KEEPALIVE_LOCAL = threading.local()
-# A decode step overlaps only when its first missing expert is still being read
-# this long after the reads were issued. Faster reads (page cache, fast internal
-# storage) keep the serial order: an idle gap this short barely lowers the GPU
-# clock, and splitting the gather in two would cost more than it hides.
-_OVERLAP_GRACE_S = 0.5e-3
-
-
-class _GpuKeepalive:
-    """Keep the GPU clocked while the calling thread waits on expert reads.
-
-    Apple GPUs lower their clock after a couple of milliseconds idle, and the
-    next burst of work then runs slower until the clock recovers. A decode
-    step's reads leave the GPU idle for that long, so the next layer's GPU
-    work pays for it; one short gather at the start of the wait does not
-    prevent it. While reads are in flight this submits a trivial kernel every
-    ``_KEEPALIVE_PERIOD_S``, at most two in flight, so the GPU never goes
-    fully idle. The kernels touch nothing the model reads. One per thread:
-    engines on different threads use different streams.
-    """
-
-    def __init__(self):
-        self._x = mx.zeros((8,), dtype=mx.float32)
-        self._inflight: list = []
-
-    def wait(self, futures) -> None:
-        """Block until ``futures`` finish, keeping the GPU busy meanwhile."""
-        while True:
-            _, pending = wait(futures, timeout=_KEEPALIVE_PERIOD_S)
-            if not pending:
-                return
-            y = self._x + 1
-            mx.async_eval(y)
-            self._inflight.append(y)
-            if len(self._inflight) > 2:
-                mx.eval(self._inflight.pop(0))
-
-
-def _gpu_keepalive() -> _GpuKeepalive:
-    ka = getattr(_KEEPALIVE_LOCAL, "ka", None)
-    if ka is None:
-        ka = _KEEPALIVE_LOCAL.ka = _GpuKeepalive()
-    return ka
 
 
 def _drain(pending: dict) -> None:
@@ -1248,6 +1205,8 @@ def apply_moe_expert_offload(
         for layer in model.language_model.model.layers:
             if isinstance(layer.self_attn, MistralGDPAttention):
                 layer.self_attn.offloaded_prefill = True
+            if hasattr(layer, "compile_around_experts"):
+                layer.compile_around_experts()
         return len(layout)
 
     layout = {}

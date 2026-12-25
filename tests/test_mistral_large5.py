@@ -611,7 +611,7 @@ def test_offloaded_top10_prefill_matches_resident_logits(tmp_path):
 
 
 @needs_nax
-def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path):
+def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path, monkeypatch):
     mx.random.seed(123)
     cfg = _tiny_config(pattern="M-MME")
     cfg.text_config.n_routed_experts = 16
@@ -621,6 +621,13 @@ def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path):
     _save_offload_checkpoint(model, tmp_path)
     apply_moe_expert_offload(model, tmp_path, 0.5)
     lm = model.language_model
+    compiled = []
+    real_compile = mx.compile
+    monkeypatch.setattr(
+        mx,
+        "compile",
+        lambda fn, *a, **kw: (compiled.append(fn), real_compile(fn, *a, **kw))[1],
+    )
     cache, serial = lm.make_cache(), lm.make_cache()
     prefix = mx.array([[10, 11, 12, 13]])
     mx.eval(lm(prefix, cache=cache).logits, lm(prefix, cache=serial).logits)
@@ -634,6 +641,63 @@ def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path):
         assert mx.array_equal(
             actual.hidden_states, mx.concatenate(expected, axis=1)
         ).item()
+    # Offloaded GDP+MoE layers compile pre/post around eager OffloadSwitchReLU2.
+    moe_gdp = [
+        layer
+        for layer in lm.layers
+        if layer.is_linear_attention and layer.spec.is_moe
+    ]
+    assert moe_gdp
+    assert all(
+        any(k.startswith("_gdp_block_0_1_1_") for k in layer.__dict__)
+        for layer in moe_gdp
+    )
+    assert len(compiled) >= 2 * len(moe_gdp)
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available() or mx.default_device() != mx.gpu,
+    reason="requires Metal GPU",
+)
+def test_offloaded_gdp_single_token_compiles_around_experts(tmp_path):
+    mx.random.seed(127)
+    cfg = _tiny_config(pattern="M-ME")
+    cfg.text_config.n_routed_experts = 16
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    _save_offload_checkpoint(model, tmp_path)
+    apply_moe_expert_offload(model, tmp_path, 0.5)
+    lm = model.language_model
+    prefix = mx.array([[3, 7, 11, 13]], dtype=mx.int32)
+    tokens = [mx.array([[tok]], dtype=mx.int32) for tok in (21, 29, 37)]
+
+    def run(training: bool):
+        lm.train(training)
+        cache = lm.make_cache()
+        mx.eval(lm(prefix, cache=cache).logits)
+        outs = []
+        for tok in tokens:
+            outs.append(lm(tok, cache=cache).logits)
+        for lc in cache:
+            outs.extend(lc.cache)
+        mx.eval(outs)
+        return outs
+
+    expected = run(True)
+    actual = run(False)
+    for a, b in zip(actual, expected):
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+    moe_gdp = [
+        layer
+        for layer in lm.layers
+        if layer.is_linear_attention and layer.spec.is_moe
+    ]
+    assert moe_gdp
+    assert all(
+        any(k.startswith("_gdp_block_0_0_1_") for k in layer.__dict__)
+        for layer in moe_gdp
+    )
 
 
 def test_load_reads_per_path_quantization(

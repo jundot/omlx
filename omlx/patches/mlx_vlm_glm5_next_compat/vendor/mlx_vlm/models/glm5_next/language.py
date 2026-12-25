@@ -1,5 +1,6 @@
 import itertools
 import logging
+import weakref
 from functools import partial
 from typing import Any, Optional
 
@@ -152,6 +153,19 @@ def _switch_projections(sw):
     if "gate_up_proj" in sw:
         return (sw.gate_up_proj, sw.down_proj)
     return (sw.up_proj, sw.gate_proj, sw.down_proj)
+
+
+def _slot_glu(sw):
+    """Return ``(glu, cache)`` for a resident SwitchGLU or slot-backed offload wrapper."""
+    if isinstance(sw, SwitchGLU):
+        return sw, None
+    cache = getattr(sw, "cache", None)
+    if (
+        getattr(cache, "moe_offload_cache", False)
+        and isinstance(getattr(cache, "glu", None), SwitchGLU)
+    ):
+        return cache.glu, cache
+    return None, None
 
 
 def verify_qmm_routed(rows: int) -> bool:
@@ -2325,11 +2339,7 @@ class Glm5NextMoE(nn.Module):
                 ),
             )
 
-    def __call__(self, x):
-        y = self._decode_select(x)
-        if y is not None:
-            return y
-        indices, scores = self.gate(x)
+    def _forward_routed(self, x, indices, scores):
         y = self._decode_experts(x, indices, scores)
         if y is not None:
             return y
@@ -2346,6 +2356,13 @@ class Glm5NextMoE(nn.Module):
         if self.shared_experts is not None:
             y = y + self.shared_experts(x)
         return y
+
+    def __call__(self, x):
+        y = self._decode_select(x)
+        if y is not None:
+            return y
+        indices, scores = self.gate(x)
+        return self._forward_routed(x, indices, scores)
 
     def _trellis_experts(self, x, indices, scores):
         block = getattr(self, "_trellis_block", None)
@@ -2407,43 +2424,22 @@ class Glm5NextMoE(nn.Module):
         )
         return None if y is None else y.reshape(x.shape)
 
-    def _decode_experts(self, x, indices, scores):
-        """Fused expert path for one sequence whose routes SwitchGLU leaves unsorted.
-
-        Two dispatches replace the gathered gate/up/down products, the
-        clamped SwiGLU, the routing-weighted sum and the shared-expert add
-        (bit-identical: each row reproduces the one-token qmv arithmetic
-        the unsorted gather path uses). For L > 1 the shared expert keeps
-        its own multi-row projection and is added in the down kernel.
-        Returns None when the shape is not covered.
-        """
-        sw = self.switch_mlp
+    def _decode_experts_on_slots(
+        self,
+        x,
+        x2,
+        routes,
+        weights,
+        top_k,
+        limit,
+        sw,
+        routed_gate,
+        routed_up,
+        x_rot,
+    ):
+        T, D = x2.shape
         shared = self.shared_experts
-        if (
-            not _DECODE_FUSION
-            or x.ndim != 3
-            or x.shape[0] != 1
-            or indices.shape[:2] != x.shape[:2]
-            or not isinstance(sw, SwitchGLU)
-            or (
-                # A row-exact verify routes every token like its decode step.
-                indices.size >= _sort_threshold(*_switch_projections(sw))
-                and not _row_exact_armed()
-            )
-        ):
-            return None
-        limit = getattr(sw.activation, "limit", None)
-        if limit is None or (shared is not None and shared.limit != limit):
-            return None
-        T, D = x.shape[1], x.shape[2]
-        x2 = x.reshape(T, D)
-        routes = indices.reshape(T, -1).astype(mx.uint32)
-        weights = scores.reshape(T, -1)
-        top_k = routes.shape[1]
         dk = _decode_kernels
-        # Separate gate/up projections, or one fused [gate; up] gate_up_proj
-        # (MoE gate/up fusion); the kernels read either layout in place.
-        routed_gate, routed_up, x_rot = _routed_projections(sw, x2)
         if shared is not None and T == 1:
             act = dk.moe_gate_up_swiglu(
                 x2, routes, limit, routed_gate, routed_up,
@@ -2496,6 +2492,269 @@ class Glm5NextMoE(nn.Module):
             )
         return None if y is None else y.reshape(x.shape)
 
+    def _decode_experts_offloaded(
+        self,
+        x,
+        x2,
+        indices,
+        weights,
+        top_k,
+        limit,
+        glu,
+        cache,
+        sw,
+        routed_gate,
+        routed_up,
+        x_rot,
+    ):
+        """Fused decode/verify on slot-backed experts with slow-read overlap.
+
+        Resident routes' gate/up+SwiGLU (and the shared expert for T == 1) run
+        while missing experts stream from SSD; ``moe_down_combine`` still sums
+        all routes in original route order, so every output bit matches the
+        resident model.
+        """
+        T, D = x2.shape
+        shared = self.shared_experts
+        dk = _decode_kernels
+
+        if cache.warm:
+            slots = mx.take(cache.map, indices).reshape(T, top_k).astype(mx.uint32)
+            return self._decode_experts_on_slots(
+                x, x2, slots, weights, top_k, limit, glu,
+                routed_gate, routed_up, x_rot,
+            )
+
+        flat = indices.reshape(-1).tolist()
+        if len(set(flat)) > cache.capacity:
+            # Over-capacity block: leave expert-major chunking to OffloadedSwitchGLU.
+            return None
+
+        overlap = (
+            getattr(sw, "_overlap", True)
+            and cache.view.reader()[1] is not None
+        )
+        if not overlap:
+            cache.ensure_ids(flat)
+            slots = mx.take(cache.map, indices).reshape(T, top_k).astype(mx.uint32)
+            return self._decode_experts_on_slots(
+                x, x2, slots, weights, top_k, limit, glu,
+                routed_gate, routed_up, x_rot,
+            )
+
+        hit = [e in cache.slot_of for e in flat]
+        hit_pos = [p for p, h in enumerate(hit) if h]
+        act_hit = None
+        shared_act_only = None
+
+        def on_slow_read():
+            nonlocal act_hit, shared_act_only
+            if hit_pos:
+                if T == 1:
+                    hit_slots = mx.array(
+                        [[cache.slot_of[flat[p]] for p in hit_pos]], dtype=mx.uint32
+                    )
+                    act_hit = dk.moe_gate_up_swiglu(
+                        x2,
+                        hit_slots,
+                        limit,
+                        routed_gate,
+                        routed_up,
+                        shared.gate_proj if shared is not None else None,
+                        shared.up_proj if shared is not None else None,
+                        x_rot=x_rot,
+                    )
+                else:
+                    hit_tok = mx.array([p // top_k for p in hit_pos], dtype=mx.int32)
+                    hit_rows = mx.take(x2, hit_tok, axis=0)
+                    hit_slots = mx.array(
+                        [cache.slot_of[flat[p]] for p in hit_pos], dtype=mx.uint32
+                    ).reshape(-1, 1)
+                    hit_x_rot = (
+                        None if x_rot is None else mx.take(x_rot, hit_tok, axis=0)
+                    )
+                    act_hit = dk.moe_gate_up_swiglu(
+                        hit_rows,
+                        hit_slots,
+                        limit,
+                        routed_gate,
+                        routed_up,
+                        x_rot=hit_x_rot,
+                    )
+                if act_hit is not None:
+                    mx.async_eval(act_hit)
+                return act_hit
+            if shared is not None and T == 1:
+                shared_act_only = dk.mlp_gate_up_swiglu(
+                    x2, shared.gate_proj, shared.up_proj, limit
+                )
+                if shared_act_only is not None:
+                    mx.async_eval(shared_act_only)
+                return shared_act_only
+            return None
+
+        slow = cache.ensure_ids(flat, on_slow_read)
+        all_slots = mx.take(cache.map, indices).reshape(T, top_k).astype(mx.uint32)
+
+        if act_hit is None and shared_act_only is None:
+            y = self._decode_experts_on_slots(
+                x, x2, all_slots, weights, top_k, limit, glu,
+                routed_gate, routed_up, x_rot,
+            )
+            if slow and y is not None:
+                mx.async_eval(y)
+            return y
+
+        if act_hit is not None:
+            miss_pos = [p for p, h in enumerate(hit) if not h]
+            if T == 1:
+                miss_slots = mx.array(
+                    [[cache.slot_of[flat[p]] for p in miss_pos]], dtype=mx.uint32
+                )
+                act_miss = dk.moe_gate_up_swiglu(
+                    x2, miss_slots, limit, routed_gate, routed_up, x_rot=x_rot
+                )
+                if act_miss is None:
+                    return None
+                n_hit = len(hit_pos)
+                routed_hit = act_hit[:, :n_hit, :]
+                back = [0] * len(flat)
+                for row, p in enumerate(hit_pos + miss_pos):
+                    back[p] = row
+                routed = mx.take(
+                    mx.concatenate([routed_hit, act_miss], axis=1),
+                    mx.array(back, dtype=mx.int32),
+                    axis=1,
+                )
+                if shared is not None:
+                    act = mx.concatenate([routed, act_hit[:, n_hit:, :]], axis=1)
+                    y = dk.moe_down_combine(
+                        act, all_slots, weights, glu.down_proj, shared.down_proj,
+                        act_rot=_routed_act(glu, act, top_k),
+                    )
+                else:
+                    y = dk.moe_down_combine(
+                        routed, all_slots, weights, glu.down_proj,
+                        act_rot=_routed_act(glu, routed, top_k),
+                    )
+            else:
+                miss_tok = mx.array([p // top_k for p in miss_pos], dtype=mx.int32)
+                miss_rows = mx.take(x2, miss_tok, axis=0)
+                miss_slots = mx.array(
+                    [cache.slot_of[flat[p]] for p in miss_pos], dtype=mx.uint32
+                ).reshape(-1, 1)
+                miss_x_rot = (
+                    None if x_rot is None else mx.take(x_rot, miss_tok, axis=0)
+                )
+                act_miss = dk.moe_gate_up_swiglu(
+                    miss_rows,
+                    miss_slots,
+                    limit,
+                    routed_gate,
+                    routed_up,
+                    x_rot=miss_x_rot,
+                )
+                if act_miss is None:
+                    return None
+                back = [0] * len(flat)
+                for row, p in enumerate(hit_pos + miss_pos):
+                    back[p] = row
+                act = mx.take(
+                    mx.concatenate([act_hit[:, 0, :], act_miss[:, 0, :]], axis=0),
+                    mx.array(back, dtype=mx.int32),
+                    axis=0,
+                ).reshape(T, top_k, -1)
+                shared_y = None if shared is None else shared(x).reshape(T, D)
+                y = dk.moe_down_combine(
+                    act, all_slots, weights, glu.down_proj, shared_y=shared_y,
+                    act_rot=_routed_act(glu, act, top_k),
+                )
+        else:
+            # T == 1, 0 hits, shared_act_only already computed during SSD wait.
+            act_miss = dk.moe_gate_up_swiglu(
+                x2, all_slots, limit, routed_gate, routed_up, x_rot=x_rot
+            )
+            if act_miss is None:
+                return None
+            act = mx.concatenate([act_miss, shared_act_only[:, None, :]], axis=1)
+            y = dk.moe_down_combine(
+                act, all_slots, weights, glu.down_proj, shared.down_proj,
+                act_rot=_routed_act(glu, act, top_k),
+            )
+
+        if y is None:
+            return None
+        y = y.reshape(x.shape)
+        if slow:
+            mx.async_eval(y)
+        return y
+
+    def _decode_experts(self, x, indices, scores):
+        """Fused expert path for one sequence whose routes SwitchGLU leaves unsorted.
+
+        Two dispatches replace the gathered gate/up/down products, the
+        clamped SwiGLU, the routing-weighted sum and the shared-expert add
+        (bit-identical: each row reproduces the one-token qmv arithmetic
+        the unsorted gather path uses). Supports both resident ``SwitchGLU``
+        and slot-backed ``OffloadedSwitchGLU`` modules. For L > 1 the shared
+        expert keeps its own multi-row projection and is added in the down
+        kernel. Returns None when the shape is not covered.
+        """
+        sw = self.switch_mlp
+        glu, cache = _slot_glu(sw)
+        shared = self.shared_experts
+        if (
+            not _DECODE_FUSION
+            or x.ndim != 3
+            or x.shape[0] != 1
+            or indices.shape[:2] != x.shape[:2]
+            or glu is None
+            or (
+                # A row-exact verify routes every token like its decode step.
+                indices.size >= _sort_threshold(*_switch_projections(glu))
+                and not _row_exact_armed()
+            )
+        ):
+            return None
+        limit = getattr(glu.activation, "limit", None)
+        if limit is None or (shared is not None and shared.limit != limit):
+            return None
+        T, D = x.shape[1], x.shape[2]
+        x2 = x.reshape(T, D)
+        weights = scores.reshape(T, -1)
+        top_k = indices.shape[-1]
+        # Separate gate/up projections, or one fused [gate; up] gate_up_proj
+        # (MoE gate/up fusion); the kernels read either layout in place.
+        routed_gate, routed_up, x_rot = _routed_projections(glu, x2)
+        if cache is not None:
+            if not _decode_kernels.can_decode_experts(
+                x2,
+                weights,
+                routed_gate,
+                routed_up,
+                glu.down_proj,
+                shared_gate=(
+                    shared.gate_proj if (shared is not None and T == 1) else None
+                ),
+                shared_up=(
+                    shared.up_proj if (shared is not None and T == 1) else None
+                ),
+                shared_down=(
+                    shared.down_proj if (shared is not None and T == 1) else None
+                ),
+                x_rot=x_rot,
+            ):
+                return None
+            return self._decode_experts_offloaded(
+                x, x2, indices, weights, top_k, limit, glu, cache, sw,
+                routed_gate, routed_up, x_rot,
+            )
+        routes = indices.reshape(T, -1).astype(mx.uint32)
+        return self._decode_experts_on_slots(
+            x, x2, routes, weights, top_k, limit, glu,
+            routed_gate, routed_up, x_rot,
+        )
+
 
 class Glm5NextDecoderLayer(nn.Module):
     def __init__(self, config: TextConfig, layer_idx: int):
@@ -2521,11 +2780,78 @@ class Glm5NextDecoderLayer(nn.Module):
         self.attn_hc = HyperConnection(config)
         self.ffn_hc = HyperConnection(config)
         self.compile_ffn = True
+        self._ffn_around_experts = False
         self._ffn_c = None
         self._ffn_rc = None
         self._ffn_vc = None
         self._ffn_dc = None
         self._ffn_eager_shapes = set()
+
+    def compile_around_experts(self) -> None:
+        """Keep pre-MoE (HC collapse, RMSNorm, router) and post-MoE (HC expand)
+        compiled while running offloaded routed experts eagerly."""
+        if not isinstance(self.mlp, Glm5NextMoE):
+            return
+        self._ffn_around_experts = True
+        self._ffn_c = None
+        self._ffn_rc = None
+        self._ffn_vc = None
+        self._ffn_dc = None
+
+    def _ffn_pre(self, x: mx.array):
+        fused = _decode_hc_pre(self.ffn_hc, self.post_attention_layernorm, x)
+        if fused is None:
+            xc, post, comb = self.ffn_hc(x)
+            xn = self.post_attention_layernorm(xc)
+        else:
+            xn, post, comb = fused
+        indices, scores = self.mlp.gate(xn)
+        return xn, post, comb, indices, scores
+
+    def _ffn_post(self, m: mx.array, residual: mx.array, post, comb) -> mx.array:
+        return _decode_hc_expand(m, residual, post, comb)
+
+    def _ffn_pre_deferred(self, y, residual, post, comb, mm):
+        xn, h, post, comb, mm = _decode_hc_pre_deferred(
+            self.ffn_hc,
+            self.post_attention_layernorm,
+            _HCDeferred(y, residual, post, comb, mm),
+        )
+        indices, scores = self.mlp.gate(xn)
+        return xn, h, post, comb, mm, indices, scores
+
+    def _ffn_with_eager_experts(self):
+        proxy = weakref.proxy(self)
+        pre = mx.compile(lambda x: Glm5NextDecoderLayer._ffn_pre(proxy, x))
+        post = mx.compile(
+            lambda m, residual, p, comb: Glm5NextDecoderLayer._ffn_post(
+                proxy, m, residual, p, comb
+            )
+        )
+
+        def block(x: mx.array) -> mx.array:
+            xn, p, comb, indices, scores = pre(x)
+            m = proxy.mlp._forward_routed(xn, indices, scores)
+            return post(m, x, p, comb)
+
+        return block
+
+    def _ffn_deferred_with_eager_experts(self):
+        proxy = weakref.proxy(self)
+        pre = mx.compile(
+            lambda y, residual, p, comb, mm: (
+                Glm5NextDecoderLayer._ffn_pre_deferred(
+                    proxy, y, residual, p, comb, mm
+                )
+            )
+        )
+
+        def block(y, residual, p, comb, mm):
+            xn, h, p, comb, mm, indices, scores = pre(y, residual, p, comb, mm)
+            m = proxy.mlp._forward_routed(xn, indices, scores)
+            return m, h, p, comb, mm
+
+        return block
 
     def __call__(
         self,
@@ -2573,17 +2899,22 @@ class Glm5NextDecoderLayer(nn.Module):
             self._ffn_eager_shapes.add(shape)
             return self._ffn_block(rows).reshape(x.shape)
         _decode_kernels.prepare_moe_views(self.mlp)
+        build = (
+            self._ffn_with_eager_experts
+            if self._ffn_around_experts
+            else lambda: mx.compile(self._ffn_block)
+        )
         if exact:
             if self._ffn_rc is None:
-                self._ffn_rc = mx.compile(self._ffn_block)
+                self._ffn_rc = build()
             fn = self._ffn_rc
         elif armed:
             if self._ffn_vc is None:
-                self._ffn_vc = mx.compile(self._ffn_block)
+                self._ffn_vc = build()
             fn = self._ffn_vc
         else:
             if self._ffn_c is None:
-                self._ffn_c = mx.compile(self._ffn_block)
+                self._ffn_c = build()
             fn = self._ffn_c
         return fn(rows).reshape(x.shape)
 
@@ -2620,7 +2951,11 @@ class Glm5NextDecoderLayer(nn.Module):
         _decode_kernels.prepare_moe_views(self.mlp)
         if self.compile_ffn:
             if self._ffn_dc is None:
-                self._ffn_dc = mx.compile(self._ffn_block_deferred)
+                self._ffn_dc = (
+                    self._ffn_deferred_with_eager_experts()
+                    if self._ffn_around_experts
+                    else mx.compile(self._ffn_block_deferred)
+                )
             return _HCDeferred(*self._ffn_dc(r, h, post, comb, mm))
         return _HCDeferred(*self._ffn_block_deferred(r, h, post, comb, mm))
 

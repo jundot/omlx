@@ -447,3 +447,427 @@ def test_wrap_and_release_return_descriptors_to_baseline(
         assert len(os.listdir("/dev/fd")) == baseline
     finally:
         _shutdown_io_pool()
+
+
+def test_frequent_expert_outlives_one_off_misses(tmp_path, reference):
+    """OffloadedSwitchGLU inherits SlotCache's decayed-frequency LFU policy."""
+    wrapped = _wrapped(tmp_path, reference, 0.25)  # 8 slots
+    cache = wrapped.cache
+    others = iter(list(range(1, E)) * 4)
+    for step in range(30):
+        ids = [0] if step % 3 == 0 else []
+        ids += [next(others) for _ in range(3)]
+        cache.ensure_ids(ids)
+    assert 0 in cache.slot_of
+
+
+def test_overlap_dispatches_gather_before_first_write_and_bit_exact(
+    tmp_path, reference, monkeypatch
+):
+    """Slow reads overlap resident route gathers with SSD reads, evaluate
+    ``y_hit`` before the first slot write, pulse keepalive, and stay 0.0-ULP
+    bit-identical to the resident module."""
+    import time
+
+    from omlx.patches import moe_expert_offload as meo
+    from omlx.patches import moe_slot_cache as msc
+
+    monkeypatch.setattr(dsv4, "STAGING_AVAILABLE", False)
+    monkeypatch.setattr(meo, "_IO_WORKERS", 4)
+    meo._shutdown_io_pool()
+    x = _x(1, 1, D)
+    warm = mx.array([[[0, 1]]], dtype=mx.int32)
+    idx = mx.array([[[0, 9]]], dtype=mx.int32)  # 0 hits, 9 misses
+    ref = reference(x, idx)
+    mx.eval(ref)
+    real_read = meo.CheckpointExpertStore.read
+
+    def slow_read(plan):
+        time.sleep(0.01)
+        return real_read(plan)
+
+    def run(overlap: bool):
+        wrapped = _wrapped(tmp_path, reference, 0.25)
+        wrapped._overlap = overlap
+        mx.eval(wrapped(x, warm))
+        order = []
+        async_eval, sync_eval = mx.async_eval, mx.eval
+        install = wrapped.cache._install
+        with monkeypatch.context() as patch:
+            patch.setattr(meo.CheckpointExpertStore, "read", staticmethod(slow_read))
+            patch.setattr(
+                msc.mx,
+                "async_eval",
+                lambda *a: (order.append(("dispatch", a)), async_eval(*a))[1],
+            )
+            patch.setattr(
+                msc.mx,
+                "eval",
+                lambda *a: (order.append(("eval", a)), sync_eval(*a))[1],
+            )
+            patch.setattr(
+                wrapped.cache,
+                "_install",
+                lambda e, *a, **kw: (order.append(("write", e)), install(e, *a, **kw))[1],
+            )
+            out = wrapped(x, idx)
+        mx.eval(out)
+        return out, order, (wrapped.cache.hits, wrapped.cache.misses)
+
+    try:
+        on, on_order, on_counts = run(True)
+        off, off_order, off_counts = run(False)
+        assert bool(mx.array_equal(ref, on)) and bool(mx.array_equal(ref, off))
+        kinds = [kind for kind, _ in on_order]
+        assert kinds[0] == "dispatch"
+        (y_hit,) = on_order[0][1]
+        before_write = on_order[: kinds.index("write")]
+        assert any(
+            a is y_hit for kind, args in before_write if kind == "eval" for a in args
+        )
+        assert on_order[-1][0] == "dispatch" and on_order[-1][1][0] is on
+        assert sum(1 for k, _ in before_write if k == "dispatch") > 3  # keepalive pulses
+        assert off_order == [("write", 9)]
+        assert on_counts == off_counts == (1, 3)
+    finally:
+        meo._shutdown_io_pool()
+
+
+def test_overlap_keeps_serial_step_when_reads_are_fast(
+    tmp_path, reference, monkeypatch
+):
+    from omlx.patches import moe_expert_offload as meo
+    from omlx.patches import moe_slot_cache as msc
+
+    monkeypatch.setattr(dsv4, "STAGING_AVAILABLE", False)
+    monkeypatch.setattr(msc, "_OVERLAP_GRACE_S", 5.0)
+    monkeypatch.setattr(meo, "_IO_WORKERS", 4)
+    meo._shutdown_io_pool()
+    x = _x(1, 1, D)
+    warm = mx.array([[[0, 1]]], dtype=mx.int32)
+    idx = mx.array([[[0, 9]]], dtype=mx.int32)
+    ref = reference(x, idx)
+    mx.eval(ref)
+
+    try:
+        wrapped = _wrapped(tmp_path, reference, 0.25)
+        mx.eval(wrapped(x, warm))
+        dispatched = []
+        async_eval = mx.async_eval
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                msc.mx,
+                "async_eval",
+                lambda *a: (dispatched.append(a), async_eval(*a))[1],
+            )
+            out = wrapped(x, idx)
+        mx.eval(out)
+        assert bool(mx.array_equal(ref, out))
+        assert not dispatched
+    finally:
+        meo._shutdown_io_pool()
+
+
+def test_overlap_matches_serial_cache_state(tmp_path, reference, monkeypatch):
+    import time
+
+    from omlx.patches import moe_expert_offload as meo
+    from omlx.patches import moe_slot_cache as msc
+
+    monkeypatch.setattr(dsv4, "STAGING_AVAILABLE", False)
+    mx.random.seed(17)
+    steps = [(_x(2, 1, D), _routes((2, 1, K), seed=20 + s)) for s in range(6)]
+    refs = [reference(x, i) for x, i in steps]
+    mx.eval(*refs)
+    real_read = meo.CheckpointExpertStore.read
+
+    def slow_read(plan):
+        time.sleep(0.003)
+        return real_read(plan)
+
+    def run(overlap: bool, workers: int, slow: bool = False):
+        monkeypatch.setattr(meo, "_IO_WORKERS", workers)
+        meo._shutdown_io_pool()
+        wrapped = _wrapped(tmp_path, reference, 0.25)
+        wrapped._overlap = overlap
+        dispatched = []
+        async_eval = mx.async_eval
+        outs = []
+        with monkeypatch.context() as patch:
+            if slow:
+                patch.setattr(meo.CheckpointExpertStore, "read", staticmethod(slow_read))
+            else:
+                patch.setattr(msc, "_OVERLAP_GRACE_S", 5.0)
+            patch.setattr(
+                msc.mx,
+                "async_eval",
+                lambda *a: (dispatched.append(1), async_eval(*a))[1],
+            )
+            for x, i in steps:
+                out = wrapped(x, i)
+                mx.eval(out)
+                outs.append(out)
+        return wrapped.cache, outs, len(dispatched)
+
+    try:
+        serial, out_serial, n_serial = run(False, 8, slow=True)
+        overlap, out_overlap, n_overlap = run(True, 8, slow=True)
+        fast, out_fast, n_fast = run(True, 8, slow=False)
+        _, out_one, n_one = run(True, 1, slow=True)
+        assert n_serial == n_fast == n_one == 0 and n_overlap > 0
+        assert overlap.misses > overlap.capacity
+        for ref, *gots in zip(refs, out_serial, out_overlap, out_fast, out_one):
+            for got in gots:
+                assert bool(mx.array_equal(ref, got))
+        for other in (overlap, fast):
+            assert list(serial.slot_of.items()) == list(other.slot_of.items())
+            assert serial.free == other.free
+            assert (serial.hits, serial.misses) == (other.hits, other.misses)
+            assert bool(mx.array_equal(serial.map, other.map))
+    finally:
+        meo._shutdown_io_pool()
+
+
+def test_compile_around_experts_hook_preserves_compile_ffn(tmp_path, reference):
+    """Layers exposing ``compile_around_experts`` keep ``compile_ffn = True``
+    while running only the offloaded routed experts eagerly."""
+
+    class _MoEHost(nn.Module):
+        def __init__(self, glu):
+            super().__init__()
+            self.switch_mlp = glu
+
+    class _AroundLayer(nn.Module):
+        def __init__(self, glu):
+            super().__init__()
+            self.mlp = _MoEHost(glu)
+            self.compile_ffn = True
+            self.around_called = False
+            self._pre = None
+            self._post = None
+
+        def compile_around_experts(self):
+            self.around_called = True
+            self._pre = mx.compile(lambda x: x * 1.0)
+            self._post = mx.compile(lambda y: y + 0.0)
+
+        def __call__(self, x):
+            y = self._pre(x)
+            y = self.mlp.switch_mlp(y, mx.zeros((1, 1, K), dtype=mx.int32))
+            return self._post(y)
+
+    glu = _copy(reference)
+    layer = _AroundLayer(glu)
+    model = nn.Module()
+    model.layers = [layer]
+    _write(tmp_path, _tensors(glu, prefix="layers.0.mlp.switch_mlp"))
+
+    assert dsv4.apply_deepseek_v4_moe_expert_offload(model, tmp_path, 0.25) == 1
+    assert layer.around_called is True
+    assert layer.compile_ffn is True
+    x = _x(1, 1, D)
+    got = layer(x)
+    ref = reference(x, mx.zeros((1, 1, K), dtype=mx.int32))
+    mx.eval(got, ref)
+    assert bool(mx.array_equal(ref, got))
+
+
+def _make_glm5_moe_pair(tmp_path, *, hidden=1024, inter=512, experts=16, top_k=8):
+    from types import SimpleNamespace
+
+    from omlx.patches.mlx_vlm_glm5_next_compat import (
+        apply_mlx_vlm_glm5_next_compat_patch,
+    )
+
+    apply_mlx_vlm_glm5_next_compat_patch()
+    from mlx_vlm.models.glm5_next import language
+
+    def build():
+        mx.random.seed(31)
+        cfg = SimpleNamespace(
+            hidden_size=hidden,
+            moe_intermediate_size=inter,
+            n_routed_experts=experts,
+            swiglu_limit=10.0,
+            num_experts_per_tok=top_k,
+            norm_topk_prob=True,
+            n_group=1,
+            topk_group=1,
+            routed_scaling_factor=2.5,
+            n_shared_experts=1,
+            intermediate_size=4 * hidden,
+        )
+        moe = language.Glm5NextMoE(cfg)
+        for lin in moe.switch_mlp.values():
+            if isinstance(lin, nn.Module) and "weight" in lin:
+                lin.weight = lin.weight.astype(mx.bfloat16)
+        nn.quantize(moe.switch_mlp, group_size=64, bits=4)
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            lin = getattr(moe.shared_experts, name)
+            lin.weight = lin.weight.astype(mx.bfloat16)
+        nn.quantize(moe.shared_experts, group_size=64, bits=8)
+        moe.gate.weight = mx.random.normal((experts, hidden)) * 0.02
+        moe.gate.e_score_correction_bias = mx.random.normal((experts,)) * 0.01
+        moe.eval()
+        mx.eval(moe.parameters())
+        return moe
+
+    ref_moe = build()
+    off_moe = build()
+    tensors = _tensors(ref_moe.switch_mlp, prefix="mlp.switch_mlp")
+    _write(tmp_path, tensors, top_k=top_k, model_type="glm5_next")
+    host = nn.Module()
+    host.mlp = off_moe
+    assert dsv4.apply_deepseek_v4_moe_expert_offload(host, tmp_path, 0.5) == 1
+    return language, ref_moe, off_moe
+
+
+@pytest.mark.parametrize("length", [1, 3])
+@pytest.mark.parametrize("slow_reads", [False, True])
+def test_glm5_next_decode_experts_on_offloaded_slots_bit_exact(
+    tmp_path, monkeypatch, length, slow_reads
+):
+    """Fused ``_decode_experts`` runs on ``OffloadedSwitchGLU`` resident slots
+    (with slow-read hit/miss overlap and keepalive) and matches the full
+    resident ``Glm5NextMoE`` bit for bit (0.0 ULP)."""
+    import time
+
+    from omlx.patches import moe_expert_offload as meo
+    from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels as dk
+
+    if not dk.fused_decode_supported():
+        pytest.skip("fused GLM-5.3 decode kernels require Metal GPU")
+
+    monkeypatch.setattr(dsv4, "STAGING_AVAILABLE", False)
+    monkeypatch.setattr(meo, "_IO_WORKERS", 4)
+    meo._shutdown_io_pool()
+    language, ref_moe, off_moe = _make_glm5_moe_pair(tmp_path)
+    monkeypatch.setattr(language, "_DECODE_FUSION", True)
+
+    real_read = meo.CheckpointExpertStore.read
+
+    def slow_read(plan):
+        time.sleep(0.004)
+        return real_read(plan)
+
+    try:
+        with monkeypatch.context() as patch:
+            if slow_reads:
+                patch.setattr(
+                    meo.CheckpointExpertStore, "read", staticmethod(slow_read)
+                )
+            gate_up_before = dk.STATS["moe_gate_up"]
+            down_before = dk.STATS["moe_down"]
+            for step in range(4):
+                mx.random.seed(100 + step)
+                x = (mx.random.normal((1, length, 1024)) * 0.5).astype(mx.bfloat16)
+                ref = ref_moe(x)
+                got = off_moe(x)
+                mx.eval(ref, got)
+                assert bool(mx.array_equal(ref, got)), f"step={step}, length={length}"
+            assert dk.STATS["moe_gate_up"] > gate_up_before
+            assert dk.STATS["moe_down"] > down_before
+        # Slot-backed projections must never cache stale [:1] expert views.
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            lin = off_moe.switch_mlp.cache.glu[proj]
+            assert getattr(lin, "_omlx_expert_views", None) is None
+    finally:
+        meo._shutdown_io_pool()
+
+
+def test_glm5_next_decoder_layer_compile_around_experts(tmp_path, monkeypatch):
+    """``Glm5NextDecoderLayer.compile_around_experts`` compiles pre-MoE and
+    post-MoE around eager offloaded experts for both regular and deferred FFN."""
+    from omlx.patches.mlx_vlm_glm5_next_compat import (
+        apply_mlx_vlm_glm5_next_compat_patch,
+        decode_kernels as dk,
+    )
+
+    apply_mlx_vlm_glm5_next_compat_patch()
+    from mlx_vlm.models.glm5_next import language
+    from mlx_vlm.models.glm5_next.config import TextConfig
+
+    cfg = TextConfig(
+        model_type="glm5_next",
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=1024,
+        moe_intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_shared_experts=1,
+        n_routed_experts=16,
+        routed_scaling_factor=2.5,
+        kv_lora_rank=64,
+        q_lora_rank=64,
+        qk_rope_head_dim=32,
+        v_head_dim=64,
+        qk_nope_head_dim=64,
+        num_experts_per_tok=4,
+        first_k_dense_replace=0,
+        max_position_embeddings=1024,
+        rms_norm_eps=1e-6,
+        index_topk=32,
+        index_head_dim=64,
+        index_n_heads=4,
+        layer_types=["linear_attention"],
+        mlp_layer_types=["sparse"],
+        linear_attn_config={"num_heads": 4, "head_dim": 128},
+    )
+
+    def build_layer():
+        mx.random.seed(41)
+        layer = language.Glm5NextDecoderLayer(cfg, 0)
+        for lin in layer.mlp.switch_mlp.values():
+            if isinstance(lin, nn.Module) and "weight" in lin:
+                lin.weight = lin.weight.astype(mx.bfloat16)
+        nn.quantize(layer.mlp.switch_mlp, group_size=64, bits=4)
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            lin = getattr(layer.mlp.shared_experts, name)
+            lin.weight = lin.weight.astype(mx.bfloat16)
+        nn.quantize(layer.mlp.shared_experts, group_size=64, bits=8)
+        layer.input_layernorm.weight = layer.input_layernorm.weight.astype(mx.bfloat16)
+        layer.post_attention_layernorm.weight = (
+            layer.post_attention_layernorm.weight.astype(mx.bfloat16)
+        )
+        layer.eval()
+        mx.eval(layer.parameters())
+        return layer
+
+    ref_layer = build_layer()
+    ref_layer.compile_ffn = False
+    off_layer = build_layer()
+    _write(
+        tmp_path,
+        _tensors(ref_layer.mlp.switch_mlp, prefix="layers.0.mlp.switch_mlp"),
+        top_k=4,
+        model_type="glm5_next",
+    )
+    model = nn.Module()
+    model.layers = [off_layer]
+    assert dsv4.apply_deepseek_v4_moe_expert_offload(model, tmp_path, 0.5) == 1
+    assert off_layer.compile_ffn is True
+    assert off_layer._ffn_around_experts is True
+
+    compiled_calls = []
+    real_compile = mx.compile
+    monkeypatch.setattr(
+        mx,
+        "compile",
+        lambda fn, *a, **kw: (compiled_calls.append(fn), real_compile(fn, *a, **kw))[1],
+    )
+    if dk.fused_decode_supported():
+        monkeypatch.setattr(language, "_DECODE_FUSION", True)
+
+    for step in range(3):
+        mx.random.seed(50 + step)
+        x = (mx.random.normal((1, 1, cfg.hc_mult, cfg.hidden_size)) * 0.25).astype(
+            mx.bfloat16
+        )
+        ref_out = ref_layer._ffn_half(x)
+        off_out = off_layer._ffn_half(x)
+        mx.eval(ref_out, off_out)
+        assert bool(mx.array_equal(ref_out, off_out)), f"step={step}"
+    # Both pre-MoE and post-MoE closures compiled once around eager experts.
+    assert len(compiled_calls) == 2
