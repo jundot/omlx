@@ -56,7 +56,9 @@ def test_chunked_causal_matches_per_row(q_len, kv_len):
     v = mx.random.normal((1, HKV, kv_len, HD)).astype(mx.bfloat16)
     scale = HD**-0.5
     ref = _per_row_reference(q, k, v, scale)
-    got = _chunked_causal_sdpa(q, k, v, scale, limit=32 // (HQ // HKV))
+    # Chunk at the row budget of the GPU this runs on: 32 rows since M3, 8 before.
+    limit = max(1, vs._vector_row_budget() // (HQ // HKV))
+    got = _chunked_causal_sdpa(q, k, v, scale, limit=limit)
     diff = mx.abs(
         ref.astype(mx.float32) - got.astype(mx.float32)
     ).max().item()
@@ -557,3 +559,23 @@ def test_core_sized_long_kv_split_matches_per_row(monkeypatch):
     got = _gqa_causal_sdpa(q, k, v, scale).astype(mx.float32)
     assert got.shape == ref.shape
     assert mx.abs(ref - got).max().item() <= 2e-2
+
+
+def test_vector_row_budget_follows_the_gpu_generation(monkeypatch):
+    """MLX 0.33's vector kernel serves 32 rows since M3 and 8 before it."""
+    monkeypatch.setattr(vs, "_gpu_generation", lambda: 13)
+    assert vs._vector_row_budget() == 8
+    monkeypatch.setattr(vs, "_gpu_generation", lambda: 15)
+    assert vs._vector_row_budget() == 32
+    monkeypatch.setattr(vs, "_gpu_generation", lambda: 0)
+    assert vs._vector_row_budget() == 32
+
+
+def test_eligible_chunks_at_the_gpu_row_budget(monkeypatch):
+    """A group wider than the budget still gets single-row chunks."""
+    q = mx.random.normal((1, 24, 4, HD)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, 256, HD)).astype(mx.bfloat16)
+    monkeypatch.setattr(vs, "_gpu_generation", lambda: 13)
+    assert _eligible(q, k, None) == 1
+    monkeypatch.setattr(vs, "_gpu_generation", lambda: 15)
+    assert _eligible(q, k, None) == 2
