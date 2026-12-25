@@ -1344,7 +1344,7 @@ _INDEX_SELECT_SPLITK_HIST = r"""
     const uint kinf = v41_score_key(-INFINITY);
     const uint first = uint((ulong(n) * s_idx) / S);
     const uint last = uint((ulong(n) * (s_idx + 1u)) / S);
-    const device float* sr = scores + size_t(row) * n;
+    const auto sr = scores + size_t(row) * n;
     threadgroup atomic_uint hist[BINS];
     for (uint b = tid; b < BINS; b += TPG)
         atomic_store_explicit(hist + b, 0u, memory_order_relaxed);
@@ -1366,7 +1366,7 @@ _INDEX_SELECT_SPLITK_THRESH = r"""
     const uint sg = simdgroup_index_in_threadgroup, row = threadgroup_position_in_grid.x;
     const uint n = meta[0], K = meta[1], S = meta[2];
     const uint k = min(K, n);
-    const device uint* ph = part_hist + size_t(row) * S * BINS;
+    const auto ph = part_hist + size_t(row) * S * BINS;
     threadgroup uint total_hist[BINS];
     threadgroup uint part[32], s_above[32], s_eq[32];
     threadgroup uint found_bin, found_above, found_count, total_finite;
@@ -1397,7 +1397,7 @@ _INDEX_SELECT_SPLITK_THRESH = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint tf = total_finite, bin = found_bin, fcnt = found_count;
     if (sg < S) {
-        const device uint* ph_s = ph + size_t(sg) * BINS;
+        const auto ph_s = ph + size_t(sg) * BINS;
         uint sa = 0u;
         if (tf > 0u && tf <= k) {
             for (uint b = lane; b < BINS; b += 32u) sa += ph_s[b];
@@ -1446,7 +1446,7 @@ _INDEX_SELECT_SPLITK_GATHER = r"""
     const uint cn = c_last - c_first;
     const uint t_first = c_first + uint((ulong(cn) * tid) / TPG);
     const uint t_last = c_first + uint((ulong(cn) * (tid + 1u)) / TPG);
-    const device float* sr = scores + size_t(row) * n;
+    const auto sr = scores + size_t(row) * n;
     const uint kinf = v41_score_key(-INFINITY);
     const bool all_finite = (tf <= k);
     uint ng = 0u, ne = 0u;
@@ -1470,7 +1470,7 @@ _INDEX_SELECT_SPLITK_GATHER = r"""
     uint g_off = split_meta[mb + 4u + s_idx] + gb;
     uint e_off = split_meta[mb + 4u + S + s_idx] + eb;
     device uint* a_out = above_pos + size_t(row) * K;
-    device ulong* e_out = (device ulong*)(eq_buf + size_t(row) * (2u * CAP));
+    device uint* e_out = eq_buf + size_t(row) * (2u * CAP);
     for (uint i = t_first; i < t_last; ++i) {
         const uint key = v41_score_key(sr[i]);
         if (key == kinf) continue;
@@ -1479,7 +1479,11 @@ _INDEX_SELECT_SPLITK_GATHER = r"""
         } else {
             const uint high = key >> 21;
             if (high > bin) a_out[g_off++] = i;
-            else if (high == bin) e_out[e_off++] = (ulong(key) << 32) | ulong(0xFFFFFFFFu - i);
+            else if (high == bin) {
+                const uint idx2 = e_off++;
+                e_out[2u * idx2 + 0u] = 0xFFFFFFFFu - i;
+                e_out[2u * idx2 + 1u] = key;
+            }
         }
     }
 """
@@ -1501,7 +1505,7 @@ _INDEX_SELECT_SPLITK_FINAL = r"""
     if (tf <= k) {
         const uint lead = K - tf;
         for (uint i = tid; i < lead; i += TPG) out[i] = -1;
-        const device uint* a_row = above_pos + size_t(row) * K;
+        const auto a_row = above_pos + size_t(row) * K;
         for (uint j = tid; j < tf; j += TPG) {
             const uint pos = a_row[j];
             out[lead + j] = CAND ? cand[size_t(row) * n + pos] : int(pos);
@@ -1512,19 +1516,20 @@ _INDEX_SELECT_SPLITK_FINAL = r"""
     if (bcnt <= CAP) {
         const uint need = k - above;
         const uint lead = K - k;
-        const device uint* a_row = above_pos + size_t(row) * K;
-        const device ulong* e_row = (const device ulong*)(eq_buf + size_t(row) * (2u * CAP));
+        const auto a_row = above_pos + size_t(row) * K;
+        const auto e_u32 = eq_buf + size_t(row) * (2u * CAP);
         for (uint i = tid; i < lead; i += TPG) out[i] = -1;
         threadgroup uint* tie_pos = (threadgroup uint*)buf;
         if (need == bcnt) {
             // Already in ascending position order from splitk_gather.
             for (uint j = tid; j < need; j += TPG)
-                tie_pos[j] = 0xFFFFFFFFu - uint(e_row[j] & 0xFFFFFFFFul);
+                tie_pos[j] = 0xFFFFFFFFu - e_u32[2u * j + 0u];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
             uint sz = 1u;
             while (sz < bcnt) sz <<= 1;
-            for (uint j = tid; j < bcnt; j += TPG) buf[j] = e_row[j];
+            for (uint j = tid; j < bcnt; j += TPG)
+                buf[j] = (ulong(e_u32[2u * j + 1u]) << 32) | ulong(e_u32[2u * j + 0u]);
             for (uint j = bcnt + tid; j < sz; j += TPG) buf[j] = 0ul;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint ks = 2u; ks <= sz; ks <<= 1) {
@@ -1583,7 +1588,7 @@ _INDEX_SELECT_SPLITK_FINAL = r"""
     }
 
     // Degenerate heavy-ties fallback (bcnt > CAP): resolve remaining 21 bits (11 + 10).
-    const device float* s = scores + size_t(row) * n;
+    const auto s = scores + size_t(row) * n;
     const uint kinf = v41_score_key(-INFINITY);
     threadgroup atomic_uint* hist = (threadgroup atomic_uint*)buf;
     threadgroup uint part[32], found_bin, found_above;
