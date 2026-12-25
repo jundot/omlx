@@ -12,9 +12,11 @@ which expert runs.
 """
 
 import contextlib
+import fcntl
 import json
 import math
 import os
+import sys
 import weakref
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +44,10 @@ from .storage import SAFETENSORS_NUMPY_DTYPES, decode_array
 
 _PROJECTIONS = ("w1", "w3", "w2")
 _FLOAT_BYTES = {"BF16": 2, "F16": 2, "F32": 4}
+# macOS <sys/fcntl.h> defines F_RDAHEAD = 45 (not exposed on Python's fcntl module).
+# Disabling speculative kernel read-ahead prevents the OS from pulling adjacent
+# unrouted experts past a random expert slab's end into unified RAM.
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45 if sys.platform == "darwin" else None)
 # Host bytes one residency update may hold in flight before the serial slot
 # writes drain them (about 32 oQ3e experts). A prefill read-ahead holds up to
 # the same amount through a chunk's eval.
@@ -373,6 +379,9 @@ class ExpertOffloadPlan:
             fd = self._fds.get(filename)
             if fd is None:
                 fd = self._fds[filename] = os.open(self.path / filename, os.O_RDONLY)
+                if _F_RDAHEAD is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.fcntl(fd, _F_RDAHEAD, 0)
             return fd
 
     def slab(self, key, expert=None):
@@ -870,11 +879,18 @@ class _ExpertSlots:
             return [self.slot_of[e] for e in ids]
         protected = set(needed)
         placed = []
+        evicted = False
         for expert in misses:
-            slot = self.free.pop() if self.free else self.slot_of.pop(self._victim(protected))
+            if self.free:
+                slot = self.free.pop()
+            else:
+                slot = self.slot_of.pop(self._victim(protected))
+                evicted = True
             placed.append((expert, slot))
-        mx.synchronize()
-        reads, done, failure = {}, [], None
+        # Drain queued GPU kernels only when overwriting previously resident victim slots.
+        if evicted:
+            mx.synchronize()
+        reads, carried_futures, done, failure = {}, [], [], None
         try:
             for expert, slot in placed:
                 carried = dict((p, (s, f)) for p, s, f in self._ahead.pop(expert, ()))
@@ -883,10 +899,13 @@ class _ExpertSlots:
                     fields = self._views[proj]
                     slabs, futures = carried.get(proj, (None, None))
                     if slabs is not None:
-                        # A prefill read-ahead already holds these bytes.
+                        # A read-ahead already holds these bytes: copy in parallel on the pool.
                         for slab, future in zip(slabs, futures):
+                            carried_futures.append(future)
                             view = fields[slab.key.rsplit(".", 1)[1]][2][slot]
-                            reads[expert].append((slab, _Copy(future, view)))
+                            reads[expert].append(
+                                (slab, _EXPERT_IO_POOL.submit(_copy_carried, future, view))
+                            )
                         continue
                     for slab in self.plan.slabs(self.prefix, proj, expert):
                         view = fields[slab.key.rsplit(".", 1)[1]][2][slot]
@@ -908,6 +927,9 @@ class _ExpertSlots:
                 for _, future in pending:
                     if not future.cancel():
                         future.exception()
+            for future in carried_futures:
+                if not future.cancel():
+                    future.exception()
         for expert, slot, nbytes in done:
             self.slot_of[expert] = slot
             self.misses += 1
@@ -926,19 +948,59 @@ def _data_ptr(array):
     return np.frombuffer(memoryview(array), dtype=np.uint8).ctypes.data
 
 
-class _Copy:
-    def __init__(self, future, view):
-        self._future, self._view = future, view
+def _copy_carried(future, view):
+    """Copy a completed read-ahead buffer into its resident slot view on the I/O pool."""
+    data = np.frombuffer(future.result(), dtype=np.uint8)
+    np.copyto(view.reshape(-1).view(np.uint8), data)
 
-    def result(self):
-        data = np.frombuffer(self._future.result(), dtype=np.uint8)
-        np.copyto(self._view.reshape(-1).view(np.uint8), data)
 
-    def cancel(self):
-        return self._future.cancel()
+def plan_routed_token_chunks(token_experts, capacity, resident):
+    """Pack per-token routed expert sets into minimal <= ``capacity`` chunks, hits first.
 
-    def exception(self):
-        return self._future.exception()
+    Returns ``list[(token_indices, chunk_unique_experts)]`` where:
+    - Any tokens whose experts are 100% in ``resident`` form Chunk 0 (when miss
+      tokens also exist), so GPU compute on resident tokens starts immediately
+      while Chunk 1's misses read ahead from SSD.
+    - Remaining tokens are greedily packed into chunks whose union of distinct
+      experts fits ``<= capacity``, minimizing total chunks and eviction churn
+      when tokens co-activate shared experts across ``NB=2..16`` verify blocks.
+    """
+    n_tok = len(token_experts)
+    if n_tok == 0:
+        return []
+    if capacity <= 0:
+        raise ValueError("capacity must be positive")
+    per_tok = [tuple(dict.fromkeys(int(e) for e in row)) for row in token_experts]
+    for row in per_tok:
+        if len(row) > capacity:
+            raise ValueError("Expert working set exceeds resident capacity")
+    if n_tok == 1:
+        return [([0], list(per_tok[0]))]
+
+    hit_tokens = [t for t, row in enumerate(per_tok) if all(e in resident for e in row)]
+    miss_tokens = [t for t, row in enumerate(per_tok) if not all(e in resident for e in row)]
+
+    def pack(indices):
+        chunks = []
+        cur_toks = []
+        cur_exp = {}
+        for t in indices:
+            row = per_tok[t]
+            added = [e for e in row if e not in cur_exp]
+            if cur_toks and len(cur_exp) + len(added) > capacity:
+                chunks.append((cur_toks, list(cur_exp)))
+                cur_toks = []
+                cur_exp = {}
+            cur_toks.append(t)
+            for e in row:
+                cur_exp[e] = None
+        if cur_toks:
+            chunks.append((cur_toks, list(cur_exp)))
+        return chunks
+
+    if hit_tokens and miss_tokens:
+        return pack(hit_tokens) + pack(miss_tokens)
+    return pack(list(range(n_tok)))
 
 
 class OffloadedExpert(nn.Module):
@@ -966,27 +1028,64 @@ class OffloadedExpert(nn.Module):
         return mx.concatenate(outputs, axis=0).reshape(*indices.shape, 1, x.shape[-1])
 
     def _routed(self, x, indices, weights, input_quantized):
-        """Per-token top-k routes: bound each chunk by its route count."""
+        """Per-token top-k routes: resident-first overlap + capacity-packed read-ahead."""
         flat_i = indices.reshape(-1, indices.shape[-1])
         flat_x = x.reshape(-1, 1, 1, x.shape[-1])
         flat_w = None if weights is None else weights.reshape(flat_i.shape)
-        step = max(1, self.slots.capacity // flat_i.shape[-1])
-        outputs = []
-        for start in range(0, flat_i.shape[0], step):
-            idx = flat_i[start : start + step]
-            slots = self.slots.route(idx)
+        n_tok, k = flat_i.shape
+        if n_tok == 1:
+            slots = self.slots.route(flat_i)
             out = self.slots.expert(
-                flat_x[start : start + step],
+                flat_x,
                 slots,
-                None if flat_w is None else flat_w[start : start + step],
+                flat_w,
                 sorted_indices=False,
                 input_quantized=input_quantized,
             )
-            # No wait here: the next ``ensure`` syncs on its routing ids, and the
-            # GPU runs this chunk while the rest of the layer is built.
             mx.async_eval(out)
-            outputs.append(out)
-        return outputs
+            return [out]
+        host_ids = flat_i.tolist()
+        chunks = plan_routed_token_chunks(
+            host_ids, self.slots.capacity, set(self.slots.slot_of)
+        )
+        outputs = []
+        order = []
+        try:
+            for c_idx, (tok_indices, _) in enumerate(chunks):
+                contiguous = (
+                    tok_indices[-1] - tok_indices[0] + 1 == len(tok_indices)
+                    and tok_indices == list(range(tok_indices[0], tok_indices[-1] + 1))
+                )
+                if contiguous:
+                    sl = slice(tok_indices[0], tok_indices[-1] + 1)
+                    x_k = flat_x[sl]
+                    w_k = None if flat_w is None else flat_w[sl]
+                else:
+                    sel = mx.array(tok_indices, dtype=mx.int32)
+                    x_k = flat_x[sel]
+                    w_k = None if flat_w is None else flat_w[sel]
+                chunk_flat_ids = [e for t in tok_indices for e in host_ids[t]]
+                slots = mx.array(
+                    self.slots.ensure_ids(chunk_flat_ids), dtype=mx.int32
+                ).reshape(len(tok_indices), k)
+                out = self.slots.expert(
+                    x_k,
+                    slots,
+                    w_k,
+                    sorted_indices=False,
+                    input_quantized=input_quantized,
+                )
+                mx.async_eval(out)
+                if c_idx + 1 < len(chunks):
+                    self.slots.read_ahead(chunks[c_idx + 1][1])
+                outputs.append(out)
+                order.extend(tok_indices)
+        finally:
+            self.slots.release_read_ahead()
+        if order == list(range(n_tok)):
+            return outputs
+        inv = np.argsort(np.asarray(order, dtype=np.int32), kind="stable").astype(np.int32)
+        return [mx.concatenate(outputs, axis=0)[mx.array(inv)]]
 
     def _groups(self, ids):
         """Expert groups of one sorted call: the resident experts first, then the misses.

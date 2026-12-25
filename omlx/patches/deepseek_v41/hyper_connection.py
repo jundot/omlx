@@ -204,6 +204,94 @@ def fused_hc_pre_norm(x, pre, weight, eps):
     )[0]
 
 
+_POST_PRE_NORM_SOURCE = r"""
+    const uint row = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint simd = simdgroup_index_in_threadgroup;
+    threadgroup float tg_post[4];
+    threadgroup float tg_pre[4];
+    threadgroup float tg_comb[16];
+    threadgroup float sums[8];
+    if (tid < 4u) {
+        tg_post[tid] = post[size_t(row) * 4u + tid];
+        tg_pre[tid] = pre[size_t(row) * 4u + tid];
+    }
+    if (tid < 16u) {
+        tg_comb[tid] = comb[size_t(row) * 16u + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float values[(D + 255) / 256];
+    float total = 0.0f;
+    for (uint t = 0; t < (D + 255) / 256; ++t) {
+        const uint d = tid + 256u * t;
+        float pre_val = 0.0f;
+        if (d < D) {
+            float res[4];
+            for (uint i = 0; i < 4; ++i)
+                res[i] = float(residual[(size_t(row) * 4u + i) * D + d]);
+            const float x_val = float(x[size_t(row) * D + d]);
+            for (uint j = 0; j < 4; ++j) {
+                float sum = 0.0f;
+                for (uint i = 0; i < 4; ++i)
+                    sum = fma(tg_comb[i * 4u + j], res[i], sum);
+                const T h_out = T(tg_post[j] * x_val + sum);
+                y_h[(size_t(row) * 4u + j) * D + d] = h_out;
+                pre_val = float(h_out) * tg_pre[j] + pre_val;
+            }
+            // Preserve the separate hc_pre output rounding before RMS normalization.
+            pre_val = float(T(pre_val));
+        }
+        values[t] = pre_val;
+        total = total + pre_val * pre_val;
+    }
+    total = simd_sum(total);
+    if (lane == 0) sums[simd] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0) {
+        float sum = lane < 8 ? sums[lane] : 0.0f;
+        sum = simd_sum(sum);
+        if (lane == 0) sums[0] = rsqrt(sum / float(D) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = 0; t < (D + 255) / 256; ++t) {
+        const uint d = tid + 256u * t;
+        if (d < D) y_norm[size_t(row) * D + d] = T((values[t] * sums[0]) * float(weight[d]));
+    }
+"""
+
+
+@cache
+def _post_pre_norm_kernel():
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_hc_post_pre_norm",
+        input_names=["x", "residual", "post", "comb", "pre", "weight", "eps"],
+        output_names=["y_h", "y_norm"],
+        source=_POST_PRE_NORM_SOURCE,
+        header="#pragma clang fp contract(off)\n",
+    )
+
+
+def fused_hc_post_pre_norm(x, residual, post, comb, pre, weight, eps):
+    """Fuse four-stream hc_post with the following hc_pre_norm in one pass (0.0 ULP).
+
+    Eliminates re-reading the 4x-wide residual stream from DRAM between sublayers
+    while preserving every rounding point and FMA accumulation order of
+    ``fused_hc_post`` followed by ``fused_hc_pre_norm``.
+    """
+    width = x.shape[-1]
+    rows = x.size // width
+    y_h, y_norm = _post_pre_norm_kernel()(
+        inputs=[x, residual, post, comb, pre, weight, mx.array([eps], mx.float32)],
+        template=[("T", x.dtype), ("D", width)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[residual.shape, x.shape],
+        output_dtypes=[x.dtype, x.dtype],
+    )
+    return y_h, y_norm
+
+
 # RM rows per threadgroup share each fn load, and each of the NT / 32
 # simdgroups multiplies one contiguous K slice on 8x8 fp32 simdgroup matrices.
 # The slice partials and squares are summed in threadgroup memory.

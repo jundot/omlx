@@ -135,6 +135,21 @@ def _resident_buffer(shape, dtype):
     return np.asarray(value)
 
 
+def coalesce_page_runs(pages):
+    """Merge sorted unique page indices into contiguous ``(start_page, count)`` runs."""
+    arr = np.asarray(pages, dtype=np.int64).reshape(-1)
+    if arr.size == 0:
+        return []
+    uniq = np.unique(arr)
+    splits = np.flatnonzero(np.diff(uniq) != 1) + 1
+    starts = np.concatenate(([0], splits))
+    stops = np.concatenate((splits, [uniq.size]))
+    return [
+        (int(uniq[s]), int(e - s))
+        for s, e in zip(starts.tolist(), stops.tolist())
+    ]
+
+
 class TensorFile:
     def __init__(self, path):
         self._lock = RLock()
@@ -161,15 +176,26 @@ class TensorFile:
             raise
 
     def advise_rows(self, key, rows):
-        """Start reading the pages of ``rows`` of ``key`` in the background."""
+        """Start reading the unseen pages of ``rows`` of ``key`` in the background."""
         with self._lock:
             entry = self.header[key]
             start, end = entry["data_offsets"]
             row_bytes = (end - start) // entry["shape"][0]
-            offsets = self._start + start + np.asarray(rows).reshape(-1) * row_bytes
+            if row_bytes <= 0:
+                return
+            flat = np.asarray(rows).reshape(-1)
+            if flat.size == 0:
+                return
+            offsets = self._start + start + flat * row_bytes
             first, last = offsets // PAGE_SIZE, (offsets + row_bytes - 1) // PAGE_SIZE
-            for page in np.unique(np.concatenate((first, last))).tolist():
-                self._mapping.madvise(mmap.MADV_WILLNEED, page * PAGE_SIZE, PAGE_SIZE)
+            pages = np.unique(np.concatenate((first, last)))
+            if self._seen_pages is not None:
+                pages = pages[self._seen_pages[pages] == 0]
+            for run_start, run_count in coalesce_page_runs(pages):
+                byte_offset = run_start * PAGE_SIZE
+                byte_len = min(run_count * PAGE_SIZE, self._file_size - byte_offset)
+                if byte_len > 0:
+                    self._mapping.madvise(mmap.MADV_WILLNEED, byte_offset, byte_len)
 
     def read(self, key, rows=None, *, metal_backed=False):
         with self._lock:
@@ -526,7 +552,7 @@ PREFETCH_BYTES = 128 * 1024 * 1024
 
 
 class EngramPrefetch:
-    """One pending CPU read per forward, plus an optional next-chunk carry."""
+    """Byte-bounded upfront FIFO CPU reader per forward, plus next-chunk carry."""
 
     def __init__(self):
         self._lock = RLock()
@@ -534,12 +560,142 @@ class EngramPrefetch:
             max_workers=1, thread_name_prefix="v41-engram"
         )
         self._pending = None
+        self._pending_list = []
+        self._waiting_queue = []
+        self._inflight_bytes = 0
+        self._plan_on_done = None
         self._deferred = None
         self._closed = False
 
     def has_pending(self) -> bool:
         with self._lock:
-            return self._pending is not None or self._deferred is not None
+            return (
+                self._pending is not None
+                or bool(self._pending_list)
+                or bool(self._waiting_queue)
+                or self._deferred is not None
+            )
+
+    def _sync_head(self):
+        self._pending = self._pending_list[0][:3] if self._pending_list else None
+
+    def _promote_waiting(self):
+        """Submit waiting upfront-plan tables as byte budget becomes available."""
+        while self._waiting_queue:
+            embed, host, nbytes = self._waiting_queue[0]
+            if self._pending_list and self._inflight_bytes + nbytes > PREFETCH_BYTES:
+                break
+            self._waiting_queue.pop(0)
+            future = self._executor.submit(embed._read_rows, host)
+            embed._prefetched = (host, future)
+            self._pending_list.append((embed, future, host, nbytes))
+            self._inflight_bytes += nbytes
+        self._sync_head()
+        if not self._waiting_queue and self._plan_on_done is not None:
+            on_done, self._plan_on_done = self._plan_on_done, None
+            if self._pending_list:
+                self._pending_list[-1][1].add_done_callback(lambda _f: on_done())
+            else:
+                on_done()
+
+    def notify_consumed(self, embed):
+        """Release a consumed table's byte budget and promote any queued tables."""
+        with self._lock:
+            if self._closed:
+                return
+            remaining = []
+            removed_bytes = 0
+            for entry in self._pending_list:
+                if entry[0] is embed:
+                    removed_bytes += entry[3]
+                else:
+                    remaining.append(entry)
+            if removed_bytes:
+                self._pending_list = remaining
+                self._inflight_bytes = max(0, self._inflight_bytes - removed_bytes)
+                self._sync_head()
+            if self._waiting_queue or (
+                not self._pending_list and self._plan_on_done is not None
+            ):
+                self._promote_waiting()
+
+    def submit_plan(self, items, *, verify=False, on_done=None):
+        """Queue all Engram tables of a forward upfront in strict layer order.
+
+        Input token hashes for every Engram layer are deterministic before
+        layer 0 runs. Queuing them upfront on the single-worker FIFO executor
+        overlaps later tables' SSD reads with non-Engram GPU layers and keeps
+        total in-flight payload strictly bounded by ``PREFETCH_BYTES``.
+        ``on_done`` fires only after the final active table finishes reading.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Engram prefetch is closed")
+            prepared = []
+            reused_embeds = set()
+            for embed, ids in items:
+                if (
+                    not isinstance(embed, DiskEngramEmbedding)
+                    or embed._resident is not None
+                ):
+                    continue
+                host = np.asarray(ids, dtype=np.int64).copy()
+                host, _ = dedupe_tuple_ids(host, verify)
+                nbytes = embed.selected_bytes(host.size) + host.nbytes
+                pending = embed._prefetched
+                if pending is not None and np.array_equal(pending[0], host):
+                    prepared.append((embed, host, nbytes, pending[1]))
+                    reused_embeds.add(id(embed))
+                elif nbytes <= PREFETCH_BYTES:
+                    prepared.append((embed, host, nbytes, None))
+
+            # Drain any stale pending entries that are not being reused.
+            stale = [
+                entry
+                for entry in self._pending_list
+                if id(entry[0]) not in reused_embeds
+            ]
+            if self._pending is not None and not self._pending_list:
+                if id(self._pending[0]) not in reused_embeds:
+                    stale.append((*self._pending, 0))
+            self._waiting_queue.clear()
+            self._plan_on_done = None
+            self._pending_list = []
+            self._inflight_bytes = 0
+            self._pending = None
+
+        if stale:
+            self._drain_entries(stale)
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Engram prefetch is closed")
+            if not prepared:
+                if on_done is not None:
+                    on_done()
+                return
+            for embed, host, nbytes, existing_future in prepared:
+                if existing_future is not None:
+                    self._pending_list.append((embed, existing_future, host, nbytes))
+                    self._inflight_bytes += nbytes
+                elif (
+                    not self._pending_list
+                    or self._inflight_bytes + nbytes <= PREFETCH_BYTES
+                ):
+                    future = self._executor.submit(embed._read_rows, host)
+                    embed._prefetched = (host, future)
+                    self._pending_list.append((embed, future, host, nbytes))
+                    self._inflight_bytes += nbytes
+                else:
+                    self._waiting_queue.append((embed, host, nbytes))
+            self._sync_head()
+            if on_done is not None:
+                if self._waiting_queue:
+                    self._plan_on_done = on_done
+                elif self._pending_list:
+                    self._pending_list[-1][1].add_done_callback(lambda _f: on_done())
+                else:
+                    on_done()
 
     def submit(self, embed, ids, verify=False, *, on_done=None):
         with self._lock:
@@ -560,12 +716,15 @@ class EngramPrefetch:
                     pending[1].add_done_callback(lambda _f: on_done())
                 return
             self.drain()
-            if embed.selected_bytes(host.size) + host.nbytes > PREFETCH_BYTES:
+            nbytes = embed.selected_bytes(host.size) + host.nbytes
+            if nbytes > PREFETCH_BYTES:
                 if on_done is not None:
                     on_done()
                 return
             future = self._executor.submit(embed._read_rows, host)
             embed._prefetched = (host, future)
+            self._pending_list = [(embed, future, host, nbytes)]
+            self._inflight_bytes = nbytes
             self._pending = (embed, future, host)
             if on_done is not None:
                 future.add_done_callback(lambda _f: on_done())
@@ -582,7 +741,11 @@ class EngramPrefetch:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Engram prefetch is closed")
-            if self._pending is not None or self._deferred is not None:
+            if (
+                self._pending is not None
+                or self._pending_list
+                or self._deferred is not None
+            ):
                 raise ValueError("Engram carry prefetch already pending")
             host = np.asarray(ids, dtype=np.int64).copy()
             if (
@@ -591,12 +754,15 @@ class EngramPrefetch:
             ):
                 return False
             host, _ = dedupe_tuple_ids(host)
-            if embed.selected_bytes(host.size) + host.nbytes > PREFETCH_BYTES:
+            nbytes = embed.selected_bytes(host.size) + host.nbytes
+            if nbytes > PREFETCH_BYTES:
                 return False
             if defer:
                 self._deferred = (embed, host)
                 return True
             future = self._executor.submit(embed._read_rows, host)
+            self._pending_list = [(embed, future, host, nbytes)]
+            self._inflight_bytes = nbytes
             self._pending = (embed, future, host)
             return True
 
@@ -607,7 +773,10 @@ class EngramPrefetch:
                 return False
             embed, host = self._deferred
             self._deferred = None
+            nbytes = embed.selected_bytes(host.size) + host.nbytes
             future = self._executor.submit(embed._read_rows, host)
+            self._pending_list = [(embed, future, host, nbytes)]
+            self._inflight_bytes = nbytes
             self._pending = (embed, future, host)
             return True
 
@@ -623,17 +792,35 @@ class EngramPrefetch:
             embed._prefetched = (host, future)
             return True
 
-    def drain(self):
-        with self._lock:
-            self._deferred = None
-            pending, self._pending = self._pending, None
-        if pending is not None:
-            embed, future, _ = pending
+    @staticmethod
+    def _drain_entries(entries):
+        first_exc = None
+        for embed, future, _, _ in entries:
             installed = embed._prefetched
             if installed is not None and installed[1] is future:
                 embed._prefetched = None
             if not future.cancel():
-                future.result()
+                try:
+                    future.result()
+                except BaseException as exc:  # noqa: BLE001 - drain all before raising
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+    def drain(self):
+        with self._lock:
+            self._deferred = None
+            self._waiting_queue.clear()
+            self._plan_on_done = None
+            entries = list(self._pending_list)
+            if not entries and self._pending is not None:
+                entries = [(*self._pending, 0)]
+            self._pending_list.clear()
+            self._inflight_bytes = 0
+            self._pending = None
+        if entries:
+            self._drain_entries(entries)
 
     @contextmanager
     def forward(self, on_exit=None):
@@ -648,6 +835,8 @@ class EngramPrefetch:
         with self._lock:
             self._closed = True
             self._deferred = None
+            self._waiting_queue.clear()
+            self._plan_on_done = None
         try:
             self.drain()
         finally:

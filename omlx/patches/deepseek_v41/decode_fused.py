@@ -1253,6 +1253,52 @@ def decode_block_verify(blk, h, pre, cache, shared, start, c):
     return h3, fp
 
 
+def build_linear_window_indices(r_n: int, window_size: int, old_len: int) -> np.ndarray:
+    """Exact ``[r_n, window_size]`` int32 window row indices for ``r_n`` consecutive tokens.
+
+    Addresses ``full = concat(old[:, :old_len], new[0..r_n-1])`` and matches
+    ``_window_idx(window_size, old_len + j)`` entry-for-entry (leading ``-1``
+    padding while the sliding window is filling) so batched ``window_attention_bq``
+    is 0.0-ULP bit-identical to ``r_n`` sequential ``split_attention`` calls.
+    """
+    if r_n < 1:
+        raise ValueError("r_n must be positive")
+    if window_size <= 0:
+        raise ValueError("window_size must be positive")
+    if old_len < 0 or old_len > window_size:
+        raise ValueError(f"old_len {old_len} outside [0, {window_size}]")
+    starts = old_len + np.arange(r_n, dtype=np.int32)[:, None] - window_size + 1
+    idx = starts + np.arange(window_size, dtype=np.int32)[None, :]
+    return np.where(idx >= 0, idx, -1).astype(np.int32)
+
+
+def short_prefill_fused_eligible(
+    length: int,
+    *,
+    inputs_embeds_is_none: bool,
+    ced_tail_is_none: bool,
+    skip_decoder: bool,
+    start: int,
+    has_sink_penalty: bool,
+    stages_supported: bool,
+) -> bool:
+    """Whether a short-suffix prefill (``2 <= length <= MAX_BATCH``) can route through
+    the fused ``decode_block_verify`` pipeline at 0.0-ULP single-token parity.
+
+    When a model uses BOS-sink routing guards (``has_sink_penalty``), token 0 at
+    ``start == 0`` omits the sink penalty while tokens ``> 0`` apply it; requiring
+    ``start > 0`` whenever ``has_sink_penalty`` is set preserves exact routing.
+    """
+    return (
+        2 <= int(length) <= MAX_BATCH
+        and inputs_embeds_is_none
+        and ced_tail_is_none
+        and not skip_decoder
+        and (not has_sink_penalty or int(start) > 0)
+        and stages_supported
+    )
+
+
 def _verify_attention(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
     """The per-request part of a verify block (decode_block_verify): window, compressor,
     indexer and sparse attention of R consecutive tokens from `start`, with the rollback
@@ -1260,6 +1306,9 @@ def _verify_attention(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
     prepared = _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c)
     if prepared[0] == "done":
         return prepared[1]
+    if prepared[0] == "bq_idx":
+        _, full, parts, memo, win_idx = prepared
+        return window_attention_bq(att, q, full, parts, memo, cos, sin, c, win_idx=win_idx)
     _, full, parts, memo = prepared
     return window_attention_bq(att, q, full, parts, memo, cos, sin, c, win_offs=list(range(1, x.shape[0] + 1)))
 
@@ -1277,35 +1326,30 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
         pending = [(cache[4][:, :rem], cache[5][:, :rem])] if rem else []
     tokens = shared.setdefault("_verify_tokens", [{} for _ in range(r_n)])
     w = c.window_size
-    if old_len == w:
-        full = mx.concatenate([old[:, :old_len], packed.reshape(1, r_n, -1)], 1)
-        cache[1] = full[:, -w:]
-        parts = None
-        if ratio and block_index_ok(c, start):
-            # Records the compressor's verify state itself.
-            parts = compress_index_block(att, x, qr, cache, tokens[0], start, c)
-            pooling = False
-        elif ratio:
-            parts = []
-            for j in range(r_n):
-                parts.append(compress_index(att, x[j], qr[j], cache, tokens[j], start + j, c))
-                if pooling:
-                    # Compressor.__call__ recorded (pending rows + this token's projection).
-                    kv, gate = state["compressor"]
-                    pending.append((kv[:, -1:], gate[:, -1:]))
-        result = ("bq", full, parts, tokens[0])
-    else:
-        oq = []
+    new = packed.reshape(1, r_n, -1)
+    full = mx.concatenate([old[:, :old_len], new], 1) if old_len else new
+    cache[1] = full[:, -w:]
+    parts = None
+    if ratio and block_index_ok(c, start):
+        # Records the compressor's verify state itself.
+        parts = compress_index_block(att, x, qr, cache, tokens[0], start, c)
+        pooling = False
+    elif ratio:
+        parts = []
         for j in range(r_n):
-            oq.append(attention_core(att, x[j], qr[j], q[j], packed[j], cache, tokens[j], start + j, cos[j], sin[j], c))
+            parts.append(compress_index(att, x[j], qr[j], cache, tokens[j], start + j, c))
             if pooling:
+                # Compressor.__call__ recorded (pending rows + this token's projection).
                 kv, gate = state["compressor"]
                 pending.append((kv[:, -1:], gate[:, -1:]))
-        result = ("done", mx.stack(oq))
+    if old_len == w:
+        result = ("bq", full, parts, tokens[0])
+    else:
+        win_idx = mx.array(build_linear_window_indices(r_n, w, old_len), mx.int32)
+        result = ("bq_idx", full, parts, tokens[0], win_idx)
     if state is not None:
         # Attention.__call__'s verify-block window: the kept rows, then the block's rows.
-        new = packed.reshape(1, r_n, -1)
-        state["window"] = mx.concatenate([old[:, :old_len], new], 1) if old_len else new
+        state["window"] = full
         if pooling:
             state["compressor"] = tuple(mx.concatenate([p[i] for p in pending], 1) for i in (0, 1))
     return result
@@ -1381,8 +1425,16 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
                 oq = window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=win_offs)
             else:
                 oq = mx.concatenate([
-                    p[1] if p[0] == "done" else window_attention_bq(
-                        att, q[sl], p[1], p[2], p[3], cos[sl], sin[sl], c, win_offs=list(range(1, r_n + 1))
+                    p[1]
+                    if p[0] == "done"
+                    else (
+                        window_attention_bq(
+                            att, q[sl], p[1], p[2], p[3], cos[sl], sin[sl], c, win_idx=p[4]
+                        )
+                        if p[0] == "bq_idx"
+                        else window_attention_bq(
+                            att, q[sl], p[1], p[2], p[3], cos[sl], sin[sl], c, win_offs=list(range(1, r_n + 1))
+                        )
                     )
                     for p, sl in zip(prepared, rows)
                 ], 0)

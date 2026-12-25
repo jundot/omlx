@@ -38,6 +38,7 @@ from .head import project_argmax, project_logits
 from .hyper_connection import (
     PROJECTION_WIDTH_MULTIPLE,
     fused_hc_post,
+    fused_hc_post_pre_norm,
     fused_hc_pre_norm,
     fused_hc_projection,
     sinkhorn,
@@ -341,7 +342,7 @@ class Indexer(nn.Module):
         candidates = self.candidate_rows(shared["candidates"])
         scores = packed_index_scores(q, key, weights, start, ratio, candidates)
         count = min(c.index_topk, scores.shape[-1])
-        if q.shape[1] <= 8:
+        if mx.default_device() == mx.gpu:
             return index_select(scores, count, candidates)
         order = mx.argsort(-scores, axis=-1)[..., :count].astype(mx.int32)
         valid = mx.take_along_axis(scores, order, axis=-1) > -float("inf")
@@ -534,7 +535,7 @@ class Attention(nn.Module):
         if (
             "scales" in self.wo_a
             and mx.default_device() == mx.gpu
-            and is_nax_available()
+            and (is_nax_available() or length <= 64)
         ):
             grouped = rope(
                 out,
@@ -1108,6 +1109,30 @@ def hc_post(x, residual, post, comb):
     return _hc_post_reference(x, residual, post, comb)
 
 
+def hc_post_pre_norm(x, residual, post, comb, pre, weight, eps):
+    """Fuse hc_post + hc_pre_norm into one pass when on GPU with 4 streams (0.0 ULP)."""
+    if (
+        x.ndim == 3
+        and x.size
+        and x.shape[-1] <= 8192
+        and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        and residual.dtype == x.dtype
+        and residual.shape == (*x.shape[:-1], 4, x.shape[-1])
+        and post.shape == (*x.shape[:-1], 4)
+        and comb.shape == (*x.shape[:-1], 4, 4)
+        and pre.shape == (*x.shape[:-1], 4)
+        and post.dtype == mx.float32
+        and comb.dtype == mx.float32
+        and pre.dtype == mx.float32
+        and weight.shape == (x.shape[-1],)
+        and weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        and mx.default_device() == mx.gpu
+    ):
+        return fused_hc_post_pre_norm(x, residual, post, comb, pre, weight, eps)
+    h_out = hc_post(x, residual, post, comb)
+    return h_out, hc_pre_norm(h_out, pre, weight, eps)
+
+
 class Block(nn.Module):
     # Set on tensor-parallel ranks, whose sublayers return partial sums.
     _tensor_group = None
@@ -1132,7 +1157,9 @@ class Block(nn.Module):
         group = self._tensor_group
         return x if group is None else mx.distributed.all_sum(x, group=group)
 
-    def __call__(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
+    def __call__(
+        self, h, pre, cache, shared, start, image_mask, ced_tail=None, *, next_attn_norm=None
+    ):
         if (
             ced_tail is None
             and image_mask is None
@@ -1142,19 +1169,25 @@ class Block(nn.Module):
             and ("_sink_penalty" not in self.ffn.gate or start > 0)
             and decode_fused.supported(self, self._config)
         ):
+            shared.pop("_precomputed_attn_x", None)
             return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
         if (
-            shared.get("_verify_rows")
+            (shared.get("_verify_rows") or shared.get("_fused_short_prefill"))
             and ced_tail is None
             and image_mask is None
-            and getattr(cache, "_mtp_verify_state", None) is not None
         ):
-            verify_tree = shared.get("_verify_tree")
+            shared.pop("_precomputed_attn_x", None)
+            verify_tree = (
+                shared.get("_verify_tree")
+                if getattr(cache, "_mtp_verify_state", None) is not None
+                else None
+            )
             if verify_tree is not None:
                 return decode_fused.decode_block_verify_tree(
                     self, h, pre, cache, shared, start, self._config, verify_tree
                 )
             return decode_fused.decode_block_verify(self, h, pre, cache, shared, start, self._config)
+        pre_x = shared.pop("_precomputed_attn_x", None)
         ced_kv = ced_kv_start = None
         if ced_tail is not None:
             # CED bounded replay: queries, SWA KV and MoE run on the tail
@@ -1170,8 +1203,10 @@ class Block(nn.Module):
                     self.hc_attn_base,
                     self._config,
                 )
-                x = hc_pre_norm(
-                    h, pre, self.attn_norm.weight, self.attn_norm.eps
+                x = (
+                    pre_x
+                    if pre_x is not None and pre_x.shape[1] == full_len
+                    else hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
                 )
                 ced_kv, ced_kv_start = x, start
                 ap, ao, ac = ap[:, -tail:], ao[:, -tail:], ac[:, -tail:]
@@ -1197,32 +1232,30 @@ class Block(nn.Module):
             ap, ao, ac = hc_mixes(
                 h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
             )
-            x = hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
-        h = hc_post(
-            self.sum_ranks(
-                self.attn(
-                    x, cache, shared, start, ced_kv=ced_kv, ced_kv_start=ced_kv_start
-                )
-            ),
-            h,
-            ao,
-            ac,
+            x = (
+                pre_x
+                if pre_x is not None and pre_x.shape[1] == h.shape[1]
+                else hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
+            )
+        attn_out = self.sum_ranks(
+            self.attn(
+                x, cache, shared, start, ced_kv=ced_kv, ced_kv_start=ced_kv_start
+            )
+        )
+        h, fx = hc_post_pre_norm(
+            attn_out, h, ao, ac, ap, self.ffn_norm.weight, self.ffn_norm.eps
         )
         fp, fo, fc = hc_mixes(
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
-        h = hc_post(
-            self.sum_ranks(
-                self.ffn(
-                    hc_pre_norm(h, ap, self.ffn_norm.weight, self.ffn_norm.eps),
-                    image_mask,
-                    start == 0,
-                )
-            ),
-            h,
-            fo,
-            fc,
-        )
+        ffn_out = self.sum_ranks(self.ffn(fx, image_mask, start == 0))
+        if next_attn_norm is not None:
+            h, next_x = hc_post_pre_norm(
+                ffn_out, h, fo, fc, fp, next_attn_norm.weight, next_attn_norm.eps
+            )
+            shared["_precomputed_attn_x"] = next_x
+        else:
+            h = hc_post(ffn_out, h, fo, fc)
         return h, fp
 
 
@@ -1572,11 +1605,14 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         together = callable(shared_rows) and shared_rows() > 0
         prefetch = getattr(self, "_engram_prefetch", None)
         with prefetch.forward() if prefetch is not None else nullcontext():
-            first = self._next_engram(stage, -1)
-            if prefetch is not None and first is not None:
-                prefetch.submit(
-                    self.layers[first].engram.embed, hashes[:, :, engram_ids.index(first)]
-                )
+            if prefetch is not None and hashes is not None:
+                plan = [
+                    (layer.engram.embed, hashes[:, :, engram_ids.index(i)])
+                    for i, layer in stage
+                    if "engram" in layer
+                ]
+                if plan:
+                    prefetch.submit_plan(plan)
             for j, (i, layer) in enumerate(stage):
                 if "engram" in layer:
                     flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
@@ -1586,12 +1622,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     if prefetch is not None:
                         mx.async_eval(h, pre)
                     h = layer.engram(h, hashes[:, :, ix], None)
-                    following = self._next_engram(stage, i)
-                    if prefetch is not None and following is not None:
-                        prefetch.submit(
-                            self.layers[following].engram.embed,
-                            hashes[:, :, engram_ids.index(following)],
-                        )
+                    if prefetch is not None:
+                        prefetch.notify_consumed(layer.engram.embed)
                 if capture and i in c.dspark_target_layer_ids:
                     flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
                     if flushed is not None:
@@ -1656,22 +1688,55 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
 
+    def _batched_short_prefill_ok(self, input_ids, cache, masks, inputs_embeds, capture, kwargs):
+        """B >= 2 unpadded short-suffix prefill requests (2 <= R, B*R <= MAX_BATCH)
+        eligible for shared-weight fused verification kernels."""
+        b_n, r_n = input_ids.shape
+        if not (
+            b_n >= 2
+            and r_n >= 2
+            and b_n * r_n <= decode_fused.MAX_BATCH
+            and inputs_embeds is None
+            and kwargs.get("mtp_verify_states") is None
+            and not kwargs.get("_ced_prefill", False)
+            and self._stage()[0][1]._tensor_group is None
+        ):
+            return False
+        if capture:
+            targets = set(self._config.dspark_target_layer_ids)
+            if (
+                not targets
+                or self.pipeline_size > 1
+                or not targets <= {i for i, _ in self._stage()}
+            ):
+                return False
+        if masks is not None and not bool(np.all(np.asarray(masks))):
+            return False
+        if any(item.has_pending() for item in cache):
+            return False
+        if self._config.bos_sink_guard and any(
+            cache[0].extract(row).empty() for row in range(b_n)
+        ):
+            return False
+        return all(not item.empty() for item in cache) and self._stages_decode_fused()
+
     def _forward_verify_batched(self, input_ids, cache, verify_states, capture, skip_logits=False):
-        """_forward for B requests' verify blocks ([B, R] tokens): each request gets the
-        result of its own verify forward (decode_fused.decode_block_verify_nb), with the
-        weights read once for all B * R rows. verify_states[r] holds request r's per-layer
-        rollback states."""
+        """_forward for B requests' verify or short-suffix blocks ([B, R] tokens): each
+        request gets the result of its own verify forward (decode_fused.decode_block_verify_nb),
+        with weights read once for all B * R rows. When verify_states is provided,
+        verify_states[r] holds request r's per-layer rollback states."""
         c = self._config
         b_n, r_n = input_ids.shape
         rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
         starts = []
-        for rc, states in zip(rcs, verify_states):
+        for r, rc in enumerate(rcs):
             start = rc[0].size()
             if any(item.size() != start for item in rc):
                 raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
             starts.append(start)
-            for item, state in zip(rc, states):
-                item._mtp_verify_state = state
+            if verify_states is not None:
+                for item, state in zip(rc, verify_states[r]):
+                    item._mtp_verify_state = state
         hashes, histories = None, None
         if self._hasher is not None:
             per_row = [self._hasher(input_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
@@ -1688,11 +1753,14 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         stage = self._stage()
         prefetch = getattr(self, "_engram_prefetch", None)
         with prefetch.forward() if prefetch is not None else nullcontext():
-            first = self._next_engram(stage, -1)
-            if prefetch is not None and first is not None:
-                prefetch.submit(
-                    self.layers[first].engram.embed, hashes[:, :, engram_ids.index(first)]
-                )
+            if prefetch is not None and hashes is not None:
+                plan = [
+                    (layer.engram.embed, hashes[:, :, engram_ids.index(i)])
+                    for i, layer in stage
+                    if "engram" in layer
+                ]
+                if plan:
+                    prefetch.submit_plan(plan)
             for j, (i, layer) in enumerate(stage):
                 if "engram" in layer:
                     flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
@@ -1702,12 +1770,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     if prefetch is not None:
                         mx.async_eval(h, pre)
                     h = layer.engram(h, hashes[:, :, ix], None)
-                    following = self._next_engram(stage, i)
-                    if prefetch is not None and following is not None:
-                        prefetch.submit(
-                            self.layers[following].engram.embed,
-                            hashes[:, :, engram_ids.index(following)],
-                        )
+                    if prefetch is not None:
+                        prefetch.notify_consumed(layer.engram.embed)
                 if capture and i in c.dspark_target_layer_ids:
                     flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
                     if flushed is not None:
@@ -1746,9 +1810,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if flushed is not None:
             h = flushed
         logits = self._stage_output(h, pre, skip_logits)
-        for rc in rcs:
-            for item in rc:
-                del item._mtp_verify_state
+        if verify_states is not None:
+            for rc in rcs:
+                for item in rc:
+                    del item._mtp_verify_state
         for i, item in enumerate(cache):
             item.adopt_rows([rcs[r][i] for r in range(b_n)])
             item.advance(r_n)
@@ -1873,11 +1938,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 axis=1,
             )
 
-        h = hc_post(attn_out, h, ao, ac)
+        h, fx = hc_post_pre_norm(
+            attn_out, h, ao, ac, ap, layer.ffn_norm.weight, layer.ffn_norm.eps
+        )
         fp, fo, fc = hc_mixes(
             h, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, c
         )
-        fx = hc_pre_norm(h, ap, layer.ffn_norm.weight, layer.ffn_norm.eps)
         if len(active) == 1:
             ffn_out = layer.ffn(fx, None, active[0][3] == 0)
         elif all(e - b >= exact_min for _, b, e, _, _ in active):
@@ -1982,18 +2048,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             _prefill_cache_scope() if prefill_backpressure else nullcontext(),
             prefetch.forward() if prefetch is not None else nullcontext(),
         ):
-            first = self._next_engram(stage, -1)
             if (
                 prefetch is not None
-                and first is not None
+                and self._hasher is not None
                 and active
                 and all(e - b >= 64 for _, b, e, _, _ in active)
             ):
-                ix0 = engram_ids.index(first)
-                prefetch.submit(
-                    self.layers[first].engram.embed,
-                    np.concatenate([row_hashes[r][:, :, ix0] for r, *_ in active], axis=1),
-                )
+                plan = [
+                    (
+                        layer.engram.embed,
+                        np.concatenate(
+                            [row_hashes[r][:, :, engram_ids.index(i)] for r, *_ in active],
+                            axis=1,
+                        ),
+                    )
+                    for i, layer in stage
+                    if "engram" in layer
+                ]
+                if plan:
+                    prefetch.submit_plan(plan)
             for j, (i, layer) in enumerate(stage):
                 if "engram" in layer and active:
                     ix = engram_ids.index(i)
@@ -2004,16 +2077,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             [row_hashes[r][:, :, ix] for r, *_ in active], axis=1
                         )
                         h = layer.engram(h, packed_ids, None)
-                        following = self._next_engram(stage, i)
-                        if prefetch is not None and following is not None:
-                            ix_next = engram_ids.index(following)
-                            prefetch.submit(
-                                self.layers[following].engram.embed,
-                                np.concatenate(
-                                    [row_hashes[r][:, :, ix_next] for r, *_ in active],
-                                    axis=1,
-                                ),
-                            )
+                        if prefetch is not None:
+                            prefetch.notify_consumed(layer.engram.embed)
                     else:
                         h = mx.concatenate(
                             [
@@ -2180,6 +2245,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             if not self._batched_verify_ok(input_ids, cache, masks, inputs_embeds, kwargs):
                 raise ValueError("DeepSeek V4.1 cannot verify these requests together")
             return self._forward_verify_batched(input_ids, cache, verify_rows, capture, skip_logits)
+        if verify_rows is None and self._batched_short_prefill_ok(
+            input_ids, cache, masks, inputs_embeds, capture, kwargs
+        ):
+            return self._forward_verify_batched(input_ids, cache, None, capture, skip_logits)
         if capture and input_ids.shape[0] != 1:
             raise ValueError(
                 "DSpark target capture currently requires one unpadded row"
@@ -2261,16 +2330,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             shared = {} if stage_input is None else dict(stage_input["shared"])
             if verify_tree is not None:
                 shared["_verify_tree"] = verify_tree
-            # An MTP verify block runs through the fused decode kernels token-exactly
-            # (decode_fused.decode_block_verify: each token gets its single-token decode
-            # result, so speculation cannot change greedy output) when every layer has them.
-            if (
-                verify_states is not None
-                and inputs_embeds is None
-                and 1 <= end - begin <= decode_fused.MAX_BATCH
-                and all(decode_fused.supported(layer, c) for _, layer in stage)
-            ):
-                shared["_verify_rows"] = True
             # Only cache-only scheduler calls may omit decoder logits. A short
             # contiguous suffix retains its existing window rather than
             # pretending that a full replay window was present in this chunk.
@@ -2282,6 +2341,29 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and self.pipeline_size == 1
                 and stage[0][1]._tensor_group is None
                 and int(kwargs.get("next_prefill_tokens") or 0) > c.window_size
+            )
+            # An MTP verify block OR a short-suffix prefill (2 <= T <= MAX_BATCH, e.g.
+            # after KV prefix cache hit) runs through the fused decode kernels token-exactly
+            # (decode_fused.decode_block_verify) when every stage layer supports them.
+            if (
+                verify_states is not None
+                and inputs_embeds is None
+                and 1 <= end - begin <= decode_fused.MAX_BATCH
+                and all(decode_fused.supported(layer, c) for _, layer in stage)
+            ):
+                shared["_verify_rows"] = True
+            elif verify_states is None and decode_fused.short_prefill_fused_eligible(
+                end - begin,
+                inputs_embeds_is_none=(inputs_embeds is None),
+                ced_tail_is_none=(ced_tail is None),
+                skip_decoder=skip_decoder,
+                start=start,
+                has_sink_penalty=any("_sink_penalty" in layer.ffn.gate for _, layer in stage),
+                stages_supported=all(decode_fused.supported(layer, c) for _, layer in stage),
+            ):
+                shared["_fused_short_prefill"] = True
+            fused_block_rows = bool(
+                shared.get("_verify_rows") or shared.get("_fused_short_prefill")
             )
             prefetch = getattr(self, "_engram_prefetch", None)
             following_prefetch = getattr(self, "_engram_next_prefetch", None)
@@ -2304,20 +2386,19 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 if prefetch is not None
                 else nullcontext(),
             ):
-                first = self._next_engram(stage, -1)
-                if prefetch is not None and first is not None:
-                    prefetch.submit(
-                        self.layers[first].engram.embed,
-                        hashes[:, :, engram_ids.index(first)],
-                        verify=verify,
-                        on_done=(
-                            release_carry
-                            if self._next_engram(stage, first) is None
-                            else None
-                        ),
-                    )
+                if prefetch is not None and hashes is not None:
+                    plan = [
+                        (layer.engram.embed, hashes[:, :, engram_ids.index(i)])
+                        for i, layer in stage
+                        if "engram" in layer
+                    ]
+                    if plan:
+                        prefetch.submit_plan(
+                            plan, verify=verify, on_done=release_carry
+                        )
                 for j, (i, layer) in enumerate(stage):
                     if "engram" in layer:
+                        shared.pop("_precomputed_attn_x", None)
                         flushed = decode_fused.flush_pending_post(shared, h.shape, c)
                         if flushed is not None:
                             h = flushed
@@ -2325,18 +2406,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         if prefetch is not None:
                             mx.async_eval(h, pre)
                         h = layer.engram(h, hashes[:, :, ix], image_mask, verify=verify)
-                        following = self._next_engram(stage, i)
-                        if prefetch is not None and following is not None:
-                            prefetch.submit(
-                                self.layers[following].engram.embed,
-                                hashes[:, :, engram_ids.index(following)],
-                                verify=verify,
-                                on_done=(
-                                    release_carry
-                                    if self._next_engram(stage, following) is None
-                                    else None
-                                ),
-                            )
+                        if prefetch is not None:
+                            prefetch.notify_consumed(layer.engram.embed)
                     if (
                         capture
                         and i in c.dspark_target_layer_ids
@@ -2351,6 +2422,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         query_start = start + end - begin - h.shape[1]
                     if i <= ced_mid or not skip_decoder:
                         can_defer = False
+                        next_attn_norm = None
                         if (
                             ced_tail is None
                             and image_mask is None
@@ -2361,20 +2433,27 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             if (
                                 "engram" not in next_layer
                                 and not (capture and next_i in c.dspark_target_layer_ids)
-                                and (
-                                    shared.get("_verify_rows")
-                                    or (
+                            ):
+                                if fused_block_rows or (
+                                    h.shape[0] == 1
+                                    and h.shape[1] == 1
+                                    and getattr(rc[j + 1], "_mtp_verify_state", None) is None
+                                    and ("_sink_penalty" not in next_layer.ffn.gate or query_start > 0)
+                                    and decode_fused.supported(next_layer, c)
+                                ):
+                                    can_defer = True
+                                elif (
+                                    not (
                                         h.shape[0] == 1
                                         and h.shape[1] == 1
-                                        and getattr(rc[j + 1], "_mtp_verify_state", None) is None
-                                        and ("_sink_penalty" not in next_layer.ffn.gate or query_start > 0)
-                                        and decode_fused.supported(next_layer, c)
+                                        and getattr(rc[j], "_mtp_verify_state", None) is None
+                                        and ("_sink_penalty" not in layer.ffn.gate or query_start > 0)
+                                        and decode_fused.supported(layer, c)
                                     )
-                                )
-                            ):
-                                can_defer = True
+                                ):
+                                    next_attn_norm = next_layer.attn_norm
                         shared["_defer_post"] = can_defer
-                        if not shared.get("_verify_rows") and not (
+                        if not fused_block_rows and not (
                             ced_tail is None
                             and image_mask is None
                             and h.shape[0] == 1
@@ -2394,8 +2473,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             query_start,
                             image_mask,
                             ced_tail=ced_tail if i >= ced_mid else None,
+                            next_attn_norm=next_attn_norm,
                         )
                     if i == ced_mid and ced_tail is not None:
+                        shared.pop("_precomputed_attn_x", None)
                         h, pre = _ced_decoder_input(
                             h, pre, rc, j, shared, end - begin, ced_tail, skip_decoder
                         )
@@ -2404,17 +2485,23 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                 image_mask, [(0, 0), (h.shape[1] - (end - begin), 0)]
                             )
                     if prefill_backpressure:
-                        mx.async_eval(h, pre)
+                        pre_x = shared.get("_precomputed_attn_x")
+                        current_state = (h, pre) if pre_x is None else (h, pre, pre_x)
+                        mx.async_eval(*current_state)
                         if lagged is not None:
                             mx.eval(*lagged)
-                        lagged = (h, pre)
+                        lagged = current_state
                     else:
                         # The GPU runs this layer while the next one is built.
                         pending = shared.get("_pending_post")
                         if pending is not None:
                             mx.async_eval(*pending, pre)
                         else:
-                            mx.async_eval(h, pre)
+                            pre_x = shared.get("_precomputed_attn_x")
+                            if pre_x is not None:
+                                mx.async_eval(h, pre, pre_x)
+                            else:
+                                mx.async_eval(h, pre)
                     rc[j].set_offset(start + end - begin)
                     if history is not None and j == 0:
                         rc[j][6] = mx.array(history, mx.int64)
@@ -2432,6 +2519,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                 mx.zeros((1, 0), mx.int64) if slot == 6 else empty
                             )
                     rows[j].append(rc[j])
+            shared.pop("_precomputed_attn_x", None)
             flushed = decode_fused.flush_pending_post(shared, h.shape, c)
             if flushed is not None:
                 h = flushed
