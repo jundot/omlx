@@ -20,7 +20,7 @@ from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 
 from omlx import memory_monitor, scheduler
-from omlx.custom_kernels import matrix_rows_qmm
+from omlx.custom_kernels import fragments, matrix_rows_qmm
 from omlx.custom_kernels.attention import fast as attn_fast
 from omlx.patches import kv_roll, live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
@@ -1120,11 +1120,12 @@ def test_selected_blocks_match_a_stable_sort():
 
 
 @pytest.mark.parametrize("prompt", [False, True])
-def test_blocks_attended_in_place_match_float32_attention(prompt):
+def test_blocks_attended_in_place_match_float32_attention(monkeypatch, prompt):
+    monkeypatch.setattr(fragments, "get_apple_gpu_generation", lambda: 14)
     past, rows, width = 2998, 6, 3010
     queries = mx.random.normal((1, 16, rows, 256)).astype(mx.bfloat16)
     keys = mx.random.normal((1, 2, width, 256)).astype(mx.bfloat16)
-    values = mx.random.normal((1, 2, width, 256)).astype(mx.bfloat16)
+    values = (mx.random.normal((1, 2, width, 256)) * 4e4).astype(mx.bfloat16)
     picks = np.stack(
         [np.sort(np.random.default_rng(i).permutation(749)[:TOPK]) for i in range(rows)]
     )

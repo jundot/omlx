@@ -10,6 +10,7 @@ import mlx.core as mx
 import pytest
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
+from omlx.custom_kernels import fragments
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import m5_gather_qmm, prompt_tiles
 from omlx.patches import qwen35_moe_weighted_sum as weighted_sum
@@ -259,10 +260,11 @@ def test_expert_tiles_match_the_float32_experts(monkeypatch, bits):
 @pytest.mark.parametrize("inputs, outputs", [(256, 1024), (1024, 256)])
 def test_narrow_tiles_match_the_float32_product(monkeypatch, inputs, outputs):
     monkeypatch.setattr(prompt_tiles.matrix_rows_qmm, "runs_here", lambda: True)
+    monkeypatch.setattr(fragments, "get_apple_gpu_generation", lambda: 14)
     mx.random.seed(3)
     weights = mx.random.normal((outputs, inputs)) * 0.1
     codes, scales, biases = mx.quantize(weights, group_size=64, bits=8)
-    x = mx.random.normal((1, 77, inputs)).astype(mx.bfloat16)
+    x = (mx.random.normal((1, 77, inputs)) * 4e4).astype(mx.bfloat16)
     halves = [part.astype(mx.bfloat16) for part in (scales, biases)]
     got = prompt_tiles.narrow_product(x, codes, *halves, bits=8, group_size=64)
     dense = mx.dequantize(codes, *halves, 64, 8, dtype=mx.float32)

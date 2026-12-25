@@ -74,7 +74,7 @@ _SOURCE = (
                     right[j] = vec<W, 2>(fma(float2(q), s[j], b[j]));
                 }
                 UNROLL for (int i = 0; i < FILLED; i++) {
-                    const vec<W, 2> u = pair<T, W>(even[i][f / 2]), v = pair<T, W>(odd[i][f / 2]);
+                    const vec<W, 2> u = ranged<T, W>(even[i][f / 2]), v = ranged<T, W>(odd[i][f / 2]);
                     const vec<W, 2> left(u[f % 2], v[f % 2]);
                     UNROLL for (int j = 0; j < BLOCKS; j++) mma<W, W>(sums[i][j], left, right[j]);
                 }
@@ -88,6 +88,7 @@ _SOURCE = (
     UNROLL for (int i = 0; i < TILES; i++) {
         const int row = 8 * i + r;
         if (row >= count) continue;
+        UNROLL for (int j = 0; j < BLOCKS; j++) sums[i][j] *= RANGE<T, W>;
         device T* out = y + (size_t)(first + row) * (GATED ? N / 2 : N) + column + 2 * c;
         if (GATED) {
             const float2 value = sums[i][0] / (1.0f + exp(-sums[i][0])) * sums[i][1];

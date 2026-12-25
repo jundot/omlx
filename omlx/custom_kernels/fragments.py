@@ -5,7 +5,8 @@ A lane of a simdgroup holds two neighbouring columns of one row of every 8x8
 fragment: row ``4 * (lane >> 4) + (lane >> 1 & 3)``, columns ``2 * c`` and
 ``2 * c + 1`` with ``c = 2 * (lane >> 3 & 1) + (lane & 1)``. ``pair`` turns a
 32-bit word of two 16-bit floats into such an operand, ``mma`` adds the product
-of two fragments onto an fp32 one.
+of two fragments onto an fp32 one. ``ranged`` is ``pair`` for values of any size:
+divided by ``RANGE``, so that fp16 holds them, which the fp32 sum has to undo.
 """
 
 from __future__ import annotations
@@ -26,6 +27,15 @@ template <typename T, typename W>
 inline vec<W, 2> pair(uint word) {
     if (is_same_v<T, W>) return as_type<vec<W, 2>>(word);
     return vec<W, 2>(as_type<float2>(uint2(word << 16, word & 0xffff0000u)));
+}
+
+template <typename T, typename W>
+constant constexpr float RANGE = is_same_v<T, W> ? 1.0f : 16.0f;
+
+template <typename T, typename W>
+inline vec<W, 2> ranged(uint word) {
+    if (is_same_v<T, W>) return as_type<vec<W, 2>>(word);
+    return vec<W, 2>(as_type<float2>(uint2(word << 16, word & 0xffff0000u)) / RANGE<T, W>);
 }
 
 template <typename A, typename B>
