@@ -18,7 +18,10 @@ from ..moe_routes import sort_routes
 from .config import TextConfig
 from .kernels import (
     clamped_relu2_fast,
+    group_expert_routes,
     mxfp4_relu2,
+    mxfp4_relu2_grouped,
+    mxfp4_w2_grouped_weighted_sum,
     mxfp4_w2_weighted_sum,
     wide_read_rms_norm,
     wide_write,
@@ -172,10 +175,21 @@ class SwitchClampedReLU2MLP(nn.Module):
                 )
             x = x_tok[row_map]
         if fused:
-            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
             w2 = self.w2
             k_latent = x.shape[-1]
             n_inter = w.weight.shape[1]
+            use_grouped = (
+                indices.ndim == 3
+                and 2 <= indices.shape[0] * indices.shape[1] <= 16
+                and indices.size <= 256
+            )
+            grouped = group_expert_routes(indices) if use_grouped else None
+            if grouped is not None:
+                h = mxfp4_relu2_grouped(
+                    x, w.weight, w.scales, indices, self.clamp_scale, grouped=grouped
+                )
+            else:
+                h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
             if (
                 weighted_sum
                 and indices.ndim == 3
@@ -189,6 +203,10 @@ class SwitchClampedReLU2MLP(nn.Module):
                 and w2.weight.shape[1:] == (k_latent, n_inter // 8)
                 and "bias" not in w2
             ):
+                if grouped is not None and k_latent % 16 == 0:
+                    return mxfp4_w2_grouped_weighted_sum(
+                        h, w2.weight, w2.scales, indices, scores, grouped=grouped
+                    )
                 return mxfp4_w2_weighted_sum(h, w2.weight, w2.scales, indices, scores)
         else:
             if h is None:

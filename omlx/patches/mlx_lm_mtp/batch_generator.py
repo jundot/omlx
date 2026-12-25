@@ -5277,10 +5277,15 @@ def _context_copy_extension(
     mtp_depth: int,
 ) -> List[int]:
     """Return suffix-matched tokens extending a greedy MTP chain within the
-    target's declared verify window (e.g. 8 rows on GLM-5.3, 16 on Mistral-5)."""
-    cap = _max_verify_rows(gen_batch.model)
-    if cap is None or state.context_copy is None:
+    target's verify window (e.g. 8 rows on GLM-5.3, 16 on Mistral-5 & Qwen4)."""
+    if state.context_copy is None:
         return []
+    cap = _max_verify_rows(gen_batch.model)
+    if cap is None:
+        if state.context_copy.wide_window:
+            cap = _context_copy.MAX_COPY + 1
+        else:
+            return []
     room = (
         gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
     )

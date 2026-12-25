@@ -9,6 +9,7 @@ from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import CacheList, KVCache
 
 from .config import TextConfig
+from .kernels import dual_rms_norm_concat
 from .moe import ClampedReLU2FeedForward, MistralLatentMoE
 from .sparse_mqa import MistralSparseMQAAttention
 
@@ -118,10 +119,17 @@ class MistralLarge5MTP(nn.Module):
         cache: list[Any] | None = None,
     ) -> mx.array:
         if self.norm_e is not None and self.norm_h is not None:
-            inputs_embeds = self.norm_e(inputs_embeds)
-            hidden_states = self.norm_h(hidden_states)
+            fused_in = dual_rms_norm_concat(
+                inputs_embeds,
+                self.norm_e.weight,
+                hidden_states,
+                self.norm_h.weight,
+                self.norm_e.eps,
+            )
+        else:
+            fused_in = mx.concatenate([inputs_embeds, hidden_states], axis=-1)
 
-        x = self.eagle_linear(mx.concatenate([inputs_embeds, hidden_states], axis=-1))
+        x = self.eagle_linear(fused_in)
         first_kv = None
         if cache:
             first_kv = cache[0][0] if isinstance(cache[0], CacheList) else cache[0]

@@ -67,7 +67,13 @@ from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
 from .mistral_large5.config import TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
-from .mistral_large5.kernels import mxfp4_down, mxfp4_relu2
+from .mistral_large5.kernels import (
+    group_expert_routes,
+    mxfp4_down,
+    mxfp4_down_grouped,
+    mxfp4_relu2,
+    mxfp4_relu2_grouped,
+)
 from .mistral_large5.moe import (
     SwitchClampedReLU2MLP,
     _can_fuse_relu2,
@@ -1116,9 +1122,26 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         if not do_sort and _can_fuse_relu2(
             x, slots, w, scales, self.cache.qparams["w1"]
         ):
-            h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
+            use_grouped = (
+                2 <= slots.size <= 256
+                and (
+                    (slots.ndim == 3 and slots.shape[0] * slots.shape[1] >= 2)
+                    or (slots.ndim == 2 and slots.shape[0] >= 2)
+                )
+            )
+            grouped = group_expert_routes(slots) if use_grouped else None
+            if grouped is not None:
+                h = mxfp4_relu2_grouped(
+                    x, w, scales, slots, self.clamp_scale, grouped=grouped
+                )
+            else:
+                h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
             if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
                 down, down_scales, _ = self.cache.resident["w2"]
+                if grouped is not None and h.shape[-1] % 1024 == 0 and down.shape[1] % 16 == 0:
+                    return mxfp4_down_grouped(
+                        h, down, down_scales, slots, grouped=grouped
+                    )
                 if h.shape[-1] % 512 == 0 and down.shape[1] % 8 == 0:
                     return mxfp4_down(h, down, down_scales, slots)
         else:

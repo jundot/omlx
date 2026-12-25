@@ -241,6 +241,106 @@ METAL_FUNC void qmv_rows(
     result[row] = simd_sum(result[row]);
   }
 }
+
+template <typename T, int K, int NA, int NB, int MAX_C>
+METAL_FUNC void qmv_rows_multi(
+    const device uint8_t* wa,
+    const device uint8_t* sa,
+    const device uint8_t* ba,
+    size_t row_a,
+    const device uint8_t* wb,
+    const device uint8_t* sb,
+    const device uint8_t* bb,
+    size_t row_b,
+    const device T* x_base,
+    const thread size_t* x_offs,
+    int tc,
+    uint simd_lid,
+    thread float result[MAX_C][NA + NB]) {
+  (void)ba;
+  (void)bb;
+  constexpr int in_vec_size_w = K;
+  constexpr int in_vec_size_g = K / 32;
+  const int lane_w = int(simd_lid) * VALUES_PER_THREAD;
+  const int lane_g = int(simd_lid) / SCALE_STEP_PER_THREAD;
+  wa += row_a * size_t(in_vec_size_w) + lane_w;
+  sa += row_a * size_t(in_vec_size_g) + lane_g;
+  wb += row_b * size_t(in_vec_size_w) + lane_w;
+  sb += row_b * size_t(in_vec_size_g) + lane_g;
+
+  float x_thread[VALUES_PER_THREAD];
+  for (int c = 0; c < tc; c++) {
+    for (int row = 0; row < NA + NB; row++) {
+      result[c][row] = 0.0f;
+    }
+  }
+  int k = 0;
+  for (; k < (FAST ? K : K - BLOCK_SIZE); k += BLOCK_SIZE) {
+    float w_dq[NA + NB][VALUES_PER_THREAD];
+    float s_reg[NA + NB];
+    for (int row = 0; row < NA + NB; row++) {
+      const bool a = row < NA;
+      const int r = a ? row : row - NA;
+      const device uint8_t* wl = (a ? wa : wb) + r * in_vec_size_w;
+      s_reg[row] = omlx_e8m0_to_float((a ? sa : sb)[r * in_vec_size_g]);
+      for (int i = 0; i < VALUES_PER_THREAD; i++) {
+        w_dq[row][i] = omlx_e4m3_to_float(wl[i]);
+      }
+    }
+    for (int c = 0; c < tc; c++) {
+      const device T* xp = x_base + x_offs[c] + k + lane_w;
+      for (int i = 0; i < VALUES_PER_THREAD; i++) {
+        x_thread[i] = float(xp[i]);
+      }
+      for (int row = 0; row < NA + NB; row++) {
+        float accum = 0.0f;
+        for (int i = 0; i < VALUES_PER_THREAD; i++) {
+          accum += x_thread[i] * w_dq[row][i];
+        }
+        result[c][row] += s_reg[row] * accum;
+      }
+    }
+    wa += BLOCK_SIZE;
+    wb += BLOCK_SIZE;
+    sa += BLOCK_SIZE / 32;
+    sb += BLOCK_SIZE / 32;
+  }
+  if (!FAST) {
+    const int remaining = clamp(
+        int(K - k - int(simd_lid) * VALUES_PER_THREAD), 0, VALUES_PER_THREAD);
+    if (remaining > 0) {
+      float w_dq[NA + NB][VALUES_PER_THREAD];
+      float s_reg[NA + NB];
+      for (int row = 0; row < NA + NB; row++) {
+        const bool a = row < NA;
+        const int r = a ? row : row - NA;
+        const device uint8_t* wl = (a ? wa : wb) + r * in_vec_size_w;
+        s_reg[row] = omlx_e8m0_to_float((a ? sa : sb)[r * in_vec_size_g]);
+        for (int i = 0; i < remaining; i++) {
+          w_dq[row][i] = omlx_e4m3_to_float(wl[i]);
+        }
+      }
+      for (int c = 0; c < tc; c++) {
+        const device T* xp = x_base + x_offs[c] + k + lane_w;
+        for (int i = 0; i < remaining; i++) {
+          x_thread[i] = float(xp[i]);
+        }
+        for (int row = 0; row < NA + NB; row++) {
+          float accum = 0.0f;
+          for (int i = 0; i < remaining; i++) {
+            accum += x_thread[i] * w_dq[row][i];
+          }
+          result[c][row] += s_reg[row] * accum;
+        }
+      }
+    }
+  }
+  for (int c = 0; c < tc; c++) {
+    for (int row = 0; row < NA + NB; row++) {
+      result[c][row] = simd_sum(result[c][row]);
+    }
+  }
+}
 """
 
 # Dense bf16/fp16 rows matching MLX gemv_t (BN=1, SN=32, TN=4, K % 128 == 0).
@@ -289,6 +389,65 @@ METAL_FUNC void qmv_rows(
   for (int row = 0; row < NA + NB; row++) {
     for (ushort sn = 16; sn >= 1; sn >>= 1) {
       result[row] += simd_shuffle_down(result[row], sn);
+    }
+  }
+}
+
+template <typename T, int K, int NA, int NB, int MAX_C>
+METAL_FUNC void qmv_rows_multi(
+    const device uint8_t* wa_u8,
+    const constant T* sa,
+    const constant T* ba,
+    size_t row_a,
+    const device uint8_t* wb_u8,
+    const constant T* sb,
+    const constant T* bb,
+    size_t row_b,
+    const device T* x_base,
+    const thread size_t* x_offs,
+    int tc,
+    uint simd_lid,
+    thread float result[MAX_C][NA + NB]) {
+  (void)sa;
+  (void)ba;
+  (void)sb;
+  (void)bb;
+  const device T* wa = ((const device T*)wa_u8) + row_a * size_t(K);
+  const device T* wb = ((const device T*)wb_u8) + row_b * size_t(K);
+  for (int c = 0; c < tc; c++) {
+    for (int row = 0; row < NA + NB; row++) {
+      result[c][row] = 0.0f;
+    }
+  }
+  for (int i = 0; i < K / 128; i++) {
+    const int bn = int(simd_lid) * 4 + i * 128;
+    T inter[NA + NB][4];
+    for (int row = 0; row < NA + NB; row++) {
+      const bool a = row < NA;
+      const int r = a ? row : row - NA;
+      const device T* wl = (a ? wa : wb) + r * size_t(K) + bn;
+      for (int tn = 0; tn < 4; tn++) {
+        inter[row][tn] = wl[tn];
+      }
+    }
+    for (int c = 0; c < tc; c++) {
+      const device T* xc = x_base + x_offs[c] + bn;
+      float v_coeff[4];
+      for (int tn = 0; tn < 4; tn++) {
+        v_coeff[tn] = static_cast<float>(xc[tn]);
+      }
+      for (int row = 0; row < NA + NB; row++) {
+        for (int tn = 0; tn < 4; tn++) {
+          result[c][row] += inter[row][tn] * v_coeff[tn];
+        }
+      }
+    }
+  }
+  for (int c = 0; c < tc; c++) {
+    for (int row = 0; row < NA + NB; row++) {
+      for (ushort sn = 16; sn >= 1; sn >>= 1) {
+        result[c][row] += simd_shuffle_down(result[c][row], sn);
+      }
     }
   }
 }
@@ -349,6 +508,66 @@ METAL_FUNC void qmv_rows(
       total += acc[sgn];
     }
     result[row] = total;
+  }
+}
+
+template <typename T, int K, int NA, int NB, int MAX_C>
+METAL_FUNC void qmv_rows_multi(
+    const device uint8_t* wa_u8,
+    const constant T* sa,
+    const constant T* ba,
+    size_t row_a,
+    const device uint8_t* wb_u8,
+    const constant T* sb,
+    const constant T* bb,
+    size_t row_b,
+    const device T* x_base,
+    const thread size_t* x_offs,
+    int tc,
+    uint simd_lid,
+    thread float result[MAX_C][NA + NB]) {
+  (void)sa;
+  (void)ba;
+  (void)wb_u8;
+  (void)sb;
+  (void)bb;
+  (void)row_b;
+  const device T* wa = ((const device T*)wa_u8) + row_a * size_t(K);
+  for (int row = 0; row < NA; row++) {
+    const device T* wl = wa + row * size_t(K);
+    float acc[MAX_C][8];
+    for (int c = 0; c < tc; c++) {
+      for (int sgn = 0; sgn < 8; sgn++) {
+        acc[c][sgn] = 0.0f;
+      }
+    }
+    for (int i = 0; i < K / 1024; i++) {
+      for (int sgn = 0; sgn < 8; sgn++) {
+        const int bn = i * 1024 + (sgn * 32 + int(simd_lid)) * 4;
+        T inter[4];
+        for (int tn = 0; tn < 4; tn++) {
+          inter[tn] = wl[bn + tn];
+        }
+        for (int c = 0; c < tc; c++) {
+          const device T* xc = x_base + x_offs[c] + bn;
+          for (int tn = 0; tn < 4; tn++) {
+            acc[c][sgn] += inter[tn] * static_cast<float>(xc[tn]);
+          }
+        }
+      }
+    }
+    for (int c = 0; c < tc; c++) {
+      for (int sgn = 0; sgn < 8; sgn++) {
+        for (ushort sn = 16; sn >= 1; sn >>= 1) {
+          acc[c][sgn] += simd_shuffle_down(acc[c][sgn], sn);
+        }
+      }
+      float total = acc[c][0];
+      for (int sgn = 1; sgn < 8; sgn++) {
+        total += acc[c][sgn];
+      }
+      result[c][row] = total;
+    }
   }
 }
 """
@@ -424,6 +643,179 @@ METAL_FUNC void qmv_rows(
   }
   for (int row = 0; row < NA + NB; row++) {
     result[row] = simd_sum(result[row]);
+  }
+}
+
+inline float qdot_n_thread(
+    const thread uint8_t* w,
+    const thread float* x_thread,
+    float scale,
+    float bias,
+    float sum,
+    int N) {
+  float accum = 0;
+  if (BITS == 2) {
+    for (int i = 0; i < (N / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (w[i] & 0x03) +
+           x_thread[4 * i + 1] * (w[i] & 0x0c) +
+           x_thread[4 * i + 2] * (w[i] & 0x30) +
+           x_thread[4 * i + 3] * (w[i] & 0xc0));
+    }
+  } else if (BITS == 3) {
+    for (int i = 0; i < (N / 8); i++) {
+      const thread float* xt = x_thread + 8 * i;
+      const thread uint8_t* wt = w + 3 * i;
+      accum += (wt[0] & 0x07) * xt[0];
+      accum += (wt[0] & 0x38) * xt[1];
+      accum += (wt[0] & 0xc0) * xt[2];
+      accum += (wt[1] & 0x01) * (xt[2] * 256.0f);
+      accum += (wt[1] & 0x0e) * xt[3];
+      accum += (wt[1] & 0x70) * xt[4];
+      accum += (wt[1] & 0x80) * xt[5];
+      accum += (wt[2] & 0x03) * (xt[5] * 256.0f);
+      accum += (wt[2] & 0x1c) * xt[6];
+      accum += (wt[2] & 0xe0) * xt[7];
+    }
+  } else if (BITS == 4) {
+    for (int i = 0; i < (N / 4); i++) {
+      uint16_t wi = uint16_t(w[2 * i]) | (uint16_t(w[2 * i + 1]) << 8);
+      accum +=
+          (x_thread[4 * i] * (wi & 0x000f) +
+           x_thread[4 * i + 1] * (wi & 0x00f0) +
+           x_thread[4 * i + 2] * (wi & 0x0f00) +
+           x_thread[4 * i + 3] * (wi & 0xf000));
+    }
+  } else if (BITS == 5) {
+    for (int i = 0; i < (N / 8); i++) {
+      const thread float* xt = x_thread + 8 * i;
+      const thread uint8_t* wt = w + 5 * i;
+      accum += (wt[0] & 0x1f) * xt[0];
+      accum += (wt[0] & 0xe0) * xt[1];
+      accum += (wt[1] & 0x3) * (xt[1] * 256.0f);
+      accum += (wt[1] & 0x7c) * xt[2];
+      accum += (wt[1] & 0x80) * xt[3];
+      accum += (wt[2] & 0xf) * (xt[3] * 256.0f);
+      accum += (wt[2] & 0xf0) * xt[4];
+      accum += (wt[3] & 0x1) * (xt[4] * 256.0f);
+      accum += (wt[3] & 0x3e) * xt[5];
+      accum += (wt[3] & 0xc0) * xt[6];
+      accum += (wt[4] & 0x7) * (xt[6] * 256.0f);
+      accum += (wt[4] & 0xf8) * xt[7];
+    }
+  } else if (BITS == 6) {
+    for (int i = 0; i < (N / 4); i++) {
+      const thread float* xt = x_thread + 4 * i;
+      const thread uint8_t* wt = w + 3 * i;
+      accum += (wt[0] & 0x3f) * xt[0];
+      accum += (wt[0] & 0xc0) * xt[1];
+      accum += (wt[1] & 0x0f) * (xt[1] * 256.0f);
+      accum += (wt[1] & 0xf0) * xt[2];
+      accum += (wt[2] & 0x03) * (xt[2] * 256.0f);
+      accum += (wt[2] & 0xfc) * xt[3];
+    }
+  } else if (BITS == 8) {
+    for (int i = 0; i < N; i++) {
+      accum += x_thread[i] * w[i];
+    }
+  }
+  return scale * accum + sum * bias;
+}
+
+template <typename T, int K, int NA, int NB, int MAX_C>
+METAL_FUNC void qmv_rows_multi(
+    const device uint8_t* wa,
+    const device T* sa,
+    const device T* ba,
+    size_t row_a,
+    const device uint8_t* wb,
+    const device T* sb,
+    const device T* bb,
+    size_t row_b,
+    const device T* x_base,
+    const thread size_t* x_offs,
+    int tc,
+    uint simd_lid,
+    thread float result[MAX_C][NA + NB]) {
+  constexpr int in_vec_size_w = K * BYTES_PER_PACK / PACK_FACTOR;
+  constexpr int in_vec_size_g = K / GS;
+  constexpr int bytes_per_thread = PACKS_PER_THREAD * BYTES_PER_PACK;
+  const int lane_w = int(simd_lid) * bytes_per_thread;
+  const int lane_g = int(simd_lid) / SCALE_STEP_PER_THREAD;
+  const int lane_x = int(simd_lid) * VALUES_PER_THREAD;
+  wa += row_a * in_vec_size_w + lane_w;
+  sa += row_a * in_vec_size_g + lane_g;
+  ba += row_a * in_vec_size_g + lane_g;
+  wb += row_b * in_vec_size_w + lane_w;
+  sb += row_b * in_vec_size_g + lane_g;
+  bb += row_b * in_vec_size_g + lane_g;
+
+  float x_thread[VALUES_PER_THREAD];
+  for (int c = 0; c < tc; c++) {
+    for (int row = 0; row < NA + NB; row++) {
+      result[c][row] = 0;
+    }
+  }
+  int k = 0;
+  for (; k < (FAST ? K : K - BLOCK_SIZE); k += BLOCK_SIZE) {
+    thread uint8_t w_reg[NA + NB][bytes_per_thread];
+    float s_reg[NA + NB];
+    float b_reg[NA + NB];
+    for (int row = 0; row < NA + NB; row++) {
+      const bool a = row < NA;
+      const int r = a ? row : row - NA;
+      const device uint8_t* wl = (a ? wa : wb) + r * in_vec_size_w;
+      for (int j = 0; j < bytes_per_thread; j++) {
+        w_reg[row][j] = wl[j];
+      }
+      s_reg[row] = (a ? sa : sb)[r * in_vec_size_g];
+      b_reg[row] = (a ? ba : bb)[r * in_vec_size_g];
+    }
+    for (int c = 0; c < tc; c++) {
+      float sum = load_vector<T>(x_base + x_offs[c] + k + lane_x, x_thread);
+      for (int row = 0; row < NA + NB; row++) {
+        result[c][row] += qdot_n_thread(
+            w_reg[row], x_thread, s_reg[row], b_reg[row], sum, VALUES_PER_THREAD);
+      }
+    }
+    wa += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    wb += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    sa += BLOCK_SIZE / GS;
+    ba += BLOCK_SIZE / GS;
+    sb += BLOCK_SIZE / GS;
+    bb += BLOCK_SIZE / GS;
+  }
+  if (!FAST) {
+    const int remaining = clamp(
+        int(K - k - int(simd_lid) * VALUES_PER_THREAD), 0, VALUES_PER_THREAD);
+    if (remaining > 0) {
+      thread uint8_t w_reg[NA + NB][bytes_per_thread];
+      float s_reg[NA + NB];
+      float b_reg[NA + NB];
+      for (int row = 0; row < NA + NB; row++) {
+        const bool a = row < NA;
+        const int r = a ? row : row - NA;
+        const device uint8_t* wl = (a ? wa : wb) + r * in_vec_size_w;
+        for (int j = 0; j < bytes_per_thread; j++) {
+          w_reg[row][j] = wl[j];
+        }
+        s_reg[row] = (a ? sa : sb)[r * in_vec_size_g];
+        b_reg[row] = (a ? ba : bb)[r * in_vec_size_g];
+      }
+      for (int c = 0; c < tc; c++) {
+        float sum = load_vector_safe<T>(
+            x_base + x_offs[c] + k + lane_x, x_thread, remaining);
+        for (int row = 0; row < NA + NB; row++) {
+          result[c][row] += qdot_n_thread(
+              w_reg[row], x_thread, s_reg[row], b_reg[row], sum, remaining);
+        }
+      }
+    }
+  }
+  for (int c = 0; c < tc; c++) {
+    for (int row = 0; row < NA + NB; row++) {
+      result[c][row] = simd_sum(result[c][row]);
+    }
   }
 }
 """
@@ -657,6 +1049,293 @@ _GATE_UP_TOPK_ROUTED = _GATE_UP_ROUTED.replace(
 )
 
 
+def _group_routes_source(live: bool) -> str:
+    active_expr = (
+        "min(uint(S), uint(live_row_count[0]) * uint(TOPK))"
+        if live
+        else "uint(S)"
+    )
+    return f"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint active_s = {active_expr};
+    threadgroup uint64_t keys[NT];
+    if (tid < active_s) {{
+      uint exp_id = uint(indices[tid]);
+      keys[tid] = (uint64_t(exp_id) << 16) | uint64_t(tid);
+    }} else {{
+      keys[tid] = 0xFFFFFFFFFFFFFFFFULL;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint size = 2u; size <= uint(NT); size <<= 1) {{
+      const bool asc = ((tid & size) == 0u);
+      for (uint stride = size >> 1; stride > 0u; stride >>= 1) {{
+        const uint partner = tid ^ stride;
+        if (partner > tid) {{
+          uint64_t a = keys[tid];
+          uint64_t b = keys[partner];
+          if (asc ? (a > b) : (a < b)) {{
+            keys[tid] = b;
+            keys[partner] = a;
+          }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }}
+    }}
+
+    threadgroup uint is_start[NT];
+    uint my_exp = 0xFFFFFFFFu;
+    if (tid < active_s) {{
+      uint64_t kv = keys[tid];
+      my_exp = uint(kv >> 16);
+      sorted_slots[tid] = uint(kv & 0xFFFFu);
+      uint prev_exp = (tid == 0u) ? 0xFFFFFFFFu : uint(keys[tid - 1u] >> 16);
+      is_start[tid] = (tid == 0u || my_exp != prev_exp) ? 1u : 0u;
+    }} else {{
+      if (tid < uint(S)) {{
+        sorted_slots[tid] = 0u;
+      }}
+      is_start[tid] = 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint NSG = uint(NT) / 32u;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint v = is_start[tid];
+    const uint sg_incl = simd_prefix_inclusive_sum(v);
+    threadgroup uint sg_totals[8];
+    if (lane == 31u) {{
+      sg_totals[sg] = sg_incl;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_offset = 0u;
+    for (uint s = 0u; s < sg; ++s) {{
+      sg_offset += sg_totals[s];
+    }}
+    const uint incl = sg_offset + sg_incl;
+    uint total_groups = 0u;
+    for (uint s = 0u; s < NSG; ++s) {{
+      total_groups += sg_totals[s];
+    }}
+
+    if (tid < uint(S) && tid >= total_groups) {{
+      unique_experts[tid] = 0xFFFFFFFFu;
+      group_offsets[tid] = active_s;
+    }}
+    if (tid == 0u) {{
+      group_offsets[S] = active_s;
+      group_count[0] = total_groups;
+    }}
+    if (tid < active_s && v == 1u) {{
+      const uint g = incl - 1u;
+      unique_experts[g] = my_exp;
+      group_offsets[g] = tid;
+    }}
+"""
+
+
+def _gate_up_grouped_window_source(live: bool) -> str:
+    live_m = "min(M, int(live_row_count[0]))" if live else "M"
+    return f"""
+    constexpr int MAX_C = 4;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    constexpr int ROWS = NSG * RPS;
+    constexpr int YW = TOPK * NI + NS + 1;
+    const int live_m = {live_m};
+    int b = int(threadgroup_position_in_grid.y);
+
+    if (b == 0) {{
+      if (simd_gid == 0) {{
+        for (int t0 = 0; t0 < live_m; t0 += MAX_C) {{
+          const int tc = min(MAX_C, live_m - t0);
+          size_t x_offs[MAX_C];
+          float result[MAX_C][1];
+          for (int c = 0; c < tc; c++) {{
+            x_offs[c] = size_t(t0 + c) * K;
+          }}
+          gt::qmv_rows_multi<T, K, 1, 0, MAX_C>(
+              (const device uint8_t*)g_w, g_s, g_b, 0,
+              (const device uint8_t*)g_w, g_s, g_b, 0,
+              x, x_offs, tc, simd_lid, result);
+          if (simd_lid == 0) {{
+            for (int c = 0; c < tc; c++) {{
+              y[size_t(t0 + c) * YW + TOPK * NI + NS] = static_cast<T>(result[c][0]);
+            }}
+          }}
+        }}
+      }}
+      return;
+    }}
+
+    if (b <= NS / ROWS) {{
+      const int out_row = (b - 1) * ROWS + int(simd_gid) * RPS;
+      for (int t0 = 0; t0 < live_m; t0 += MAX_C) {{
+        const int tc = min(MAX_C, live_m - t0);
+        size_t x_offs[MAX_C];
+        float result[MAX_C][2 * RPS];
+        for (int c = 0; c < tc; c++) {{
+          x_offs[c] = size_t(t0 + c) * K;
+        }}
+        st::qmv_rows_multi<T, K, RPS, RPS, MAX_C>(
+            (const device uint8_t*)sg_w, sg_s, sg_b, out_row,
+            (const device uint8_t*)su_w, su_s, su_b, out_row,
+            x, x_offs, tc, simd_lid, result);
+        for (int c = 0; c < tc; c++) {{
+          swiglu_store<T, RPS>(
+              result[c], y + size_t(t0 + c) * YW + TOPK * NI + out_row, simd_lid);
+        }}
+      }}
+      return;
+    }}
+
+    const int rb = b - (1 + NS / ROWS);
+    const int g = rb % S;
+    if (uint(g) >= group_count[0]) return;
+    const int tile = rb / S;
+    const int out_row = tile * ROWS + int(simd_gid) * RPS;
+    const size_t expert = size_t(unique_experts[g]);
+    const int start = int(group_offsets[g]);
+    const int end = int(group_offsets[g + 1]);
+
+    for (int c0 = start; c0 < end; c0 += MAX_C) {{
+      const int tc = min(MAX_C, end - c0);
+      int tok_c[MAX_C];
+      int slot_c[MAX_C];
+      size_t x_offs[MAX_C];
+      float result[MAX_C][2 * RPS];
+      for (int c = 0; c < tc; c++) {{
+        const int sl = int(sorted_slots[c0 + c]);
+        const int tok = sl / TOPK;
+        tok_c[c] = tok;
+        slot_c[c] = sl - tok * TOPK;
+        x_offs[c] = size_t(tok) * K;
+      }}
+      rt::qmv_rows_multi<T, K, RPS, RPS, MAX_C>(
+          (const device uint8_t*)w, scales, biases, expert * (2 * NI) + out_row,
+          (const device uint8_t*)w, scales, biases, expert * (2 * NI) + NI + out_row,
+          x, x_offs, tc, simd_lid, result);
+      for (int c = 0; c < tc; c++) {{
+        swiglu_store<T, RPS>(
+            result[c],
+            y + size_t(tok_c[c]) * YW + size_t(slot_c[c]) * NI + out_row,
+            simd_lid);
+      }}
+    }}
+"""
+
+
+def _down_grouped_window_source(live: bool) -> str:
+    live_m = "min(M, int(live_row_count[0]))" if live else "M"
+    return f"""
+    constexpr int MAX_C = 4;
+    constexpr int NSG = 4;
+    constexpr int RPS = 4;
+    constexpr int YW = TOPK * K + KS + 1;
+    constexpr int OUT_RT = TOPK + 1;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const int z = int(threadgroup_position_in_grid.y);
+    const int tile = int(threadgroup_position_in_grid.z);
+    const int out_row = (tile * NSG + int(simd_gid)) * RPS;
+    const int live_m = {live_m};
+
+    if (z == S) {{
+      for (int t0 = 0; t0 < live_m; t0 += MAX_C) {{
+        const int tc = min(MAX_C, live_m - t0);
+        size_t x_offs[MAX_C];
+        float result[MAX_C][RPS];
+        for (int c = 0; c < tc; c++) {{
+          x_offs[c] = size_t(t0 + c) * YW + TOPK * K;
+        }}
+        sd::qmv_rows_multi<T, KS, RPS, 0, MAX_C>(
+            (const device uint8_t*)sd_w, sd_s, sd_b, out_row,
+            (const device uint8_t*)sd_w, sd_s, sd_b, out_row,
+            x, x_offs, tc, simd_lid, result);
+        if (simd_lid == 0) {{
+          for (int c = 0; c < tc; c++) {{
+            device T* o = slot_out + (size_t(t0 + c) * OUT_RT + TOPK) * N + out_row;
+            for (int row = 0; row < RPS; row++) {{
+              o[row] = static_cast<T>(result[c][row]);
+            }}
+          }}
+        }}
+      }}
+      return;
+    }}
+
+    if (uint(z) >= group_count[0]) return;
+    const size_t expert = size_t(unique_experts[z]);
+    const int start = int(group_offsets[z]);
+    const int end = int(group_offsets[z + 1]);
+
+    for (int c0 = start; c0 < end; c0 += MAX_C) {{
+      const int tc = min(MAX_C, end - c0);
+      int tok_c[MAX_C];
+      int slot_c[MAX_C];
+      size_t x_offs[MAX_C];
+      float result[MAX_C][RPS];
+      for (int c = 0; c < tc; c++) {{
+        const int sl = int(sorted_slots[c0 + c]);
+        const int tok = sl / TOPK;
+        tok_c[c] = tok;
+        slot_c[c] = sl - tok * TOPK;
+        x_offs[c] = size_t(tok) * YW + size_t(slot_c[c]) * K;
+      }}
+      rd::qmv_rows_multi<T, K, RPS, 0, MAX_C>(
+          (const device uint8_t*)w, scales, biases, expert * N + out_row,
+          (const device uint8_t*)w, scales, biases, expert * N + out_row,
+          x, x_offs, tc, simd_lid, result);
+      if (simd_lid == 0) {{
+        for (int c = 0; c < tc; c++) {{
+          device T* o =
+              slot_out + (size_t(tok_c[c]) * OUT_RT + slot_c[c]) * N + out_row;
+          for (int row = 0; row < RPS; row++) {{
+            o[row] = static_cast<T>(result[c][row]);
+          }}
+        }}
+      }}
+    }}
+"""
+
+
+_DOWN_COMBINE_WINDOW_SOURCE = r"""
+    const uint h = thread_position_in_grid.x;
+    const int window_row = int(threadgroup_position_in_grid.y);
+    if (h >= uint(N)) return;
+    constexpr int YW = TOPK * K + KS + 1;
+    constexpr int OUT_RT = TOPK + 1;
+    const device T* s_row = slot_out + size_t(window_row) * OUT_RT * N;
+    const device T* sc_row = scores + size_t(window_row) * TOPK;
+    T lane[8];
+    for (int l = 0; l < 8; ++l) {
+      lane[l] = T(0.0f);
+    }
+    for (int j = 0; j < TOPK; ++j) {
+      const T p = T(float(s_row[size_t(j) * N + h]) * float(sc_row[j]));
+      lane[j % 8] = T(float(p) + float(lane[j % 8]));
+    }
+    T acc = lane[0];
+    for (int l = 1; l < 8; ++l) {
+      acc = T(float(lane[l]) + float(acc));
+    }
+    const T gate_val = x[size_t(window_row) * YW + TOPK * K + KS];
+    T sg;
+    if (metal::is_same<T, half>::value) {
+      sg = omlx_mlx_sigmoid<T>(gate_val);
+    } else {
+      const float g = float(gate_val);
+      const T e = T(1.0f + float(T(metal::precise::exp(metal::abs(g)))));
+      const T sy = T(metal::precise::divide(1.0f, float(e)));
+      sg = g < 0.0f ? sy : T(1.0f - float(sy));
+    }
+    const T sh = T(float(sg) * float(s_row[size_t(TOPK) * N + h]));
+    y[size_t(window_row) * N + h] = T(float(acc) + float(sh));
+"""
+
+
 def _format_header(namespace: str, fmt: _Format) -> str:
     if fmt.mode == "mxfp8":
         body = _MXFP8_ROWS.replace("__FAST__", "1" if fmt.fast else "0")
@@ -776,6 +1455,92 @@ def _down_window_kernel(routed: _Format, shared: _Format):
         output_names=["y"],
         header=header,
         source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + tail + "    }\n",
+    )
+
+
+@cache
+def _group_expert_routes_kernel():
+    return live_rows.kernel(
+        name="omlx_qwen35_group_expert_routes",
+        input_names=["indices"],
+        output_names=["unique_experts", "group_offsets", "sorted_slots", "group_count"],
+        source=_group_routes_source(False),
+        live_source=_group_routes_source(True),
+        rows=live_rows.template_rows("M"),
+    )
+
+
+@cache
+def _gate_up_grouped_window_kernel(routed: _Format, shared: _Format, gate: _Format):
+    header = (
+        _COMMON
+        + _format_header("rt", routed)
+        + _format_header("st", shared)
+        + _format_header("gt", gate)
+    )
+    return live_rows.kernel(
+        name=(
+            f"omlx_qwen35_moe_gate_up_grouped_window_{_name(routed)}"
+            f"_shared_{_name(shared)}_gate_{_name(gate)}"
+        ),
+        input_names=[
+            "x", "w", "scales", "biases",
+            "unique_experts", "group_offsets", "sorted_slots", "group_count",
+            "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
+        ],
+        output_names=["y"],
+        header=header,
+        source=_gate_up_grouped_window_source(False),
+        live_source=_gate_up_grouped_window_source(True),
+        rows=live_rows.template_rows("M"),
+    )
+
+
+@cache
+def _down_grouped_window_kernel(routed: _Format, shared: _Format):
+    header = _COMMON + _format_header("rd", routed) + _format_header("sd", shared)
+    return live_rows.kernel(
+        name=(
+            f"omlx_qwen35_moe_down_grouped_window_{_name(routed)}"
+            f"_shared_{_name(shared)}"
+        ),
+        input_names=[
+            "x", "w", "scales", "biases",
+            "unique_experts", "group_offsets", "sorted_slots", "group_count",
+            "sd_w", "sd_s", "sd_b",
+        ],
+        output_names=["slot_out"],
+        header=header,
+        source=_down_grouped_window_source(False),
+        live_source=_down_grouped_window_source(True),
+        rows=live_rows.template_rows("M"),
+    )
+
+
+@cache
+def _down_combine_window_kernel():
+    return live_rows.kernel(
+        name="omlx_qwen35_moe_down_combine_slots_window",
+        input_names=["slot_out", "x", "scores"],
+        output_names=["y"],
+        header=_COMMON,
+        source=_DOWN_COMBINE_WINDOW_SOURCE,
+        row="int(threadgroup_position_in_grid.y)",
+        rows=live_rows.grid_rows(1),
+    )
+
+
+def _group_expert_routes(indices: mx.array, rows: int):
+    s = int(indices.size)
+    top_k = int(indices.shape[-1])
+    nt = 64 if s <= 64 else (128 if s <= 128 else 256)
+    return _group_expert_routes_kernel()(
+        inputs=[mx.contiguous(indices.reshape(-1).astype(mx.uint32))],
+        template=[("NT", nt), ("S", s), ("TOPK", top_k), ("M", rows)],
+        grid=(nt, 1, 1),
+        threadgroup=(nt, 1, 1),
+        output_shapes=[(s,), (s + 1,), (s,), (1,)],
+        output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32],
     )
 
 
@@ -900,6 +1665,10 @@ class _Plan(NamedTuple):
     router_logits: object = None  # qwen35_moe_router.router_gemv launcher
     window_gate_up_kernel: object = None  # verify-window launches (fold)
     window_down_kernel: object = None
+    grouped_gate_up_kernel: object = None  # zero-sync expert-grouped verify window
+    grouped_down_kernel: object = None
+    inter: int = 0
+    shared_width: int = 0
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
@@ -1101,6 +1870,10 @@ def _build_plan(block) -> _Plan | None:
         shared_down_operands=shared_down,
         window_gate_up_kernel=_gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt),
         window_down_kernel=_down_window_kernel(d_fmt, sd_fmt),
+        grouped_gate_up_kernel=_gate_up_grouped_window_kernel(gu_fmt, sgu_fmt, g_fmt),
+        grouped_down_kernel=_down_grouped_window_kernel(d_fmt, sd_fmt),
+        inter=inter,
+        shared_width=width,
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
@@ -1203,11 +1976,77 @@ def _window_down(plan: _Plan, h, indices, scores):
     )[0]
 
 
+def routed_window_grouped(plan: _Plan, x, indices, scores):
+    """Zero-sync GPU expert-grouped MoE deduplication for 2 <= M <= 16 (0.0-ULP)."""
+    rows = x.shape[0]
+    s = rows * plan.top_k
+    unique_experts, group_offsets, sorted_slots, group_count = _group_expert_routes(
+        indices, rows
+    )
+    gu_rows = _GATE_UP_ROWS * _GATE_UP_SIMDGROUPS
+    gu_blocks = 1 + plan.shared_width // gu_rows + s * (plan.inter // gu_rows)
+    h = plan.grouped_gate_up_kernel(
+        inputs=[
+            x,
+            *plan.gate_up_operands,
+            unique_experts,
+            group_offsets,
+            sorted_slots,
+            group_count,
+            *plan.shared_gate_up_operands,
+        ],
+        template=plan.gate_up_template + [("M", rows), ("S", s)],
+        grid=(32, _GATE_UP_SIMDGROUPS * gu_blocks, 1),
+        threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
+        output_shapes=[(rows, *plan.gate_up_output)],
+        output_dtypes=[plan.dtype],
+    )[0]
+    (slot_out,) = plan.grouped_down_kernel(
+        inputs=[
+            h,
+            *plan.down_operands,
+            unique_experts,
+            group_offsets,
+            sorted_slots,
+            group_count,
+            *plan.shared_down_operands,
+        ],
+        template=plan.down_template + [("M", rows), ("S", s)],
+        grid=(32, (s + 1) * 4, plan.hidden // 16),
+        threadgroup=(32, 4, 1),
+        output_shapes=[(rows, plan.top_k + 1, plan.hidden)],
+        output_dtypes=[plan.dtype],
+    )
+    grid_x = ((plan.hidden + 255) // 256) * 256
+    return _down_combine_window_kernel()(
+        inputs=[slot_out, h, scores],
+        template=[
+            ("T", plan.dtype),
+            ("K", plan.inter),
+            ("KS", plan.shared_width),
+            ("N", plan.hidden),
+            ("TOPK", plan.top_k),
+        ],
+        grid=(grid_x, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, plan.hidden)],
+        output_dtypes=[plan.dtype],
+    )[0]
+
+
 def routed_window(plan: _Plan, x, indices, scores):
     """``routed_decode`` for each row of ``x`` ([M, hidden], 2..M rows,
     ``indices`` / ``scores`` [M, top-k]) in the same two launches: row r
     runs the one-token arithmetic on its own routing. Needs a folded plan."""
     rows = x.shape[0]
+    if (
+        plan.grouped_gate_up_kernel is not None
+        and plan.grouped_down_kernel is not None
+        and 2 <= rows <= 16
+        and rows * plan.top_k <= 256
+        and plan.hidden % 16 == 0
+    ):
+        return routed_window_grouped(plan, x, indices, scores)
     h = plan.window_gate_up_kernel(
         inputs=[x, *plan.gate_up_operands, indices, *plan.shared_gate_up_operands],
         template=plan.gate_up_template + [("M", rows)],

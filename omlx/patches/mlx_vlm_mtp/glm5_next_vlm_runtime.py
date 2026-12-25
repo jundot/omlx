@@ -205,8 +205,13 @@ def _register_mtp_classes(g5_lang: Any) -> None:
             self.block = _MTPDecoderLayer(config)
 
         def __call__(self, h, embed_tokens, input_ids, mask, cache):
-            e = self.enorm(embed_tokens(input_ids))
-            x = self.eh_proj(mx.concatenate([e, self.hnorm(h)], axis=-1))
+            emb = embed_tokens(input_ids)
+            eh = g5_lang._decode_kernels.dual_rms_norm_concat(
+                emb, self.enorm.weight, h, self.hnorm.weight, self.enorm.eps
+            )
+            if eh is None:
+                eh = mx.concatenate([self.enorm(emb), self.hnorm(h)], axis=-1)
+            x = self.eh_proj(eh)
             return self.block(x, mask, cache)
 
     g5_lang._MTPDecoderLayer = _MTPDecoderLayer

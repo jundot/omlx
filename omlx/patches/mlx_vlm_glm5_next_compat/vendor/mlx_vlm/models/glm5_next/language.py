@@ -2482,18 +2482,35 @@ class Glm5NextMoE(nn.Module):
         # Separate gate/up projections, or one fused [gate; up] gate_up_proj
         # (MoE gate/up fusion); the kernels read either layout in place.
         routed_gate, routed_up, x_rot = _routed_projections(sw, x2)
+        grouped = (
+            dk.group_expert_routes(routes)
+            if (2 <= T <= 8 and routes.size <= 256)
+            else None
+        )
         if shared is not None and (T == 1 or _row_exact_armed()):
             # One token or row-exact verify: shared expert uses the exact
             # one-token qmv_fast arithmetic per row, fused with routed experts.
-            act = dk.moe_gate_up_swiglu(
-                x2, routes, limit, routed_gate, routed_up,
-                shared.gate_proj, shared.up_proj, x_rot=x_rot,
-            )
-            if act is not None:
-                y = dk.moe_down_combine(
-                    act, routes, weights, sw.down_proj, shared.down_proj,
-                    act_rot=_routed_act(sw, act, top_k),
+            if grouped is not None:
+                act = dk.moe_gate_up_swiglu_grouped(
+                    x2, routes, limit, routed_gate, routed_up,
+                    shared.gate_proj, shared.up_proj, x_rot=x_rot, grouped=grouped,
                 )
+            else:
+                act = dk.moe_gate_up_swiglu(
+                    x2, routes, limit, routed_gate, routed_up,
+                    shared.gate_proj, shared.up_proj, x_rot=x_rot,
+                )
+            if act is not None:
+                if grouped is not None:
+                    y = dk.moe_down_combine_grouped(
+                        act, routes, weights, sw.down_proj, shared.down_proj,
+                        act_rot=_routed_act(sw, act, top_k), grouped=grouped,
+                    )
+                else:
+                    y = dk.moe_down_combine(
+                        act, routes, weights, sw.down_proj, shared.down_proj,
+                        act_rot=_routed_act(sw, act, top_k),
+                    )
                 if y is not None:
                     return y.reshape(x.shape)
             if T == 1:
@@ -2507,35 +2524,61 @@ class Glm5NextMoE(nn.Module):
         ):
             # One dispatch also computes the shared expert's gate/up with
             # the multi-row qmv_wide arithmetic its own T > 1 call uses.
-            fused = dk.moe_gate_up_swiglu(
-                x2, routes, limit, routed_gate, routed_up,
-                shared.gate_proj, shared.up_proj, shared_wide=True, x_rot=x_rot,
-            )
+            if grouped is not None:
+                fused = dk.moe_gate_up_swiglu_grouped(
+                    x2, routes, limit, routed_gate, routed_up,
+                    shared.gate_proj, shared.up_proj, shared_wide=True,
+                    x_rot=x_rot, grouped=grouped,
+                )
+            else:
+                fused = dk.moe_gate_up_swiglu(
+                    x2, routes, limit, routed_gate, routed_up,
+                    shared.gate_proj, shared.up_proj, shared_wide=True, x_rot=x_rot,
+                )
         if fused is not None:
             act, shared_act = fused
             act_rot = _routed_act(sw, act, top_k)
             # The shared expert's down projection (qmv_wide rows) folds
             # into the combine kernel when covered.
-            y = dk.moe_down_combine(
-                act, routes, weights, sw.down_proj, shared.down_proj,
-                shared_act=shared_act, act_rot=act_rot,
-            )
+            if grouped is not None:
+                y = dk.moe_down_combine_grouped(
+                    act, routes, weights, sw.down_proj, shared.down_proj,
+                    shared_act=shared_act, act_rot=act_rot, grouped=grouped,
+                )
+            else:
+                y = dk.moe_down_combine(
+                    act, routes, weights, sw.down_proj, shared.down_proj,
+                    shared_act=shared_act, act_rot=act_rot,
+                )
             if y is not None:
                 return y.reshape(x.shape)
             shared_y = linear_forward(
                 shared.down_proj, shared_act.reshape(1, T, -1)
             ).reshape(T, D)
         else:
-            act = dk.moe_gate_up_swiglu(
-                x2, routes, limit, routed_gate, routed_up, x_rot=x_rot
-            )
+            if grouped is not None:
+                act = dk.moe_gate_up_swiglu_grouped(
+                    x2, routes, limit, routed_gate, routed_up,
+                    x_rot=x_rot, grouped=grouped,
+                )
+            else:
+                act = dk.moe_gate_up_swiglu(
+                    x2, routes, limit, routed_gate, routed_up, x_rot=x_rot
+                )
             if act is None:
                 return None
             act_rot = _routed_act(sw, act, top_k)
             shared_y = None if shared is None else shared(x).reshape(T, D)
-        y = dk.moe_down_combine(
-            act, routes, weights, sw.down_proj, shared_y=shared_y, act_rot=act_rot
-        )
+        if grouped is not None:
+            y = dk.moe_down_combine_grouped(
+                act, routes, weights, sw.down_proj,
+                shared_y=shared_y, act_rot=act_rot, grouped=grouped,
+            )
+        else:
+            y = dk.moe_down_combine(
+                act, routes, weights, sw.down_proj,
+                shared_y=shared_y, act_rot=act_rot,
+            )
         return None if y is None else y.reshape(x.shape)
 
 

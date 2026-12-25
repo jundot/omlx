@@ -265,6 +265,171 @@ inline void glm_oqh_rows(
   }
 }
 
+// Thread-register counterpart of glm_qdot for multi-token weight reuse (0.0-ULP).
+template <int values_per_thread, int bits>
+inline float glm_qdot_thread(
+    const thread uint8_t* w,
+    const thread float* x_thread,
+    float scale,
+    float bias,
+    float sum) {
+  float accum = 0;
+  if (bits == 3) {
+    for (int i = 0; i < (values_per_thread / 8); i++) {
+      const thread float* xt = x_thread + 8 * i;
+      const thread uint8_t* wt = w + 3 * i;
+      accum += (wt[0] & 0x07) * xt[0];
+      accum += (wt[0] & 0x38) * xt[1];
+      accum += (wt[0] & 0xc0) * xt[2];
+      accum += (wt[1] & 0x01) * (xt[2] * 256.0f);
+      accum += (wt[1] & 0x0e) * xt[3];
+      accum += (wt[1] & 0x70) * xt[4];
+      accum += (wt[1] & 0x80) * xt[5];
+      accum += (wt[2] & 0x03) * (xt[5] * 256.0f);
+      accum += (wt[2] & 0x1c) * xt[6];
+      accum += (wt[2] & 0xe0) * xt[7];
+    }
+  } else if (bits == 4) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      uint16_t wi = uint16_t(w[2 * i]) | (uint16_t(w[2 * i + 1]) << 8);
+      accum +=
+          (x_thread[4 * i] * (wi & 0x000f) +
+           x_thread[4 * i + 1] * (wi & 0x00f0) +
+           x_thread[4 * i + 2] * (wi & 0x0f00) +
+           x_thread[4 * i + 3] * (wi & 0xf000));
+    }
+  } else if (bits == 5) {
+    for (int i = 0; i < (values_per_thread / 8); i++) {
+      const thread float* xt = x_thread + 8 * i;
+      const thread uint8_t* wt = w + 5 * i;
+      accum += (wt[0] & 0x1f) * xt[0];
+      accum += (wt[0] & 0xe0) * xt[1];
+      accum += (wt[1] & 0x3) * (xt[1] * 256.0f);
+      accum += (wt[1] & 0x7c) * xt[2];
+      accum += (wt[1] & 0x80) * xt[3];
+      accum += (wt[2] & 0xf) * (xt[3] * 256.0f);
+      accum += (wt[2] & 0xf0) * xt[4];
+      accum += (wt[3] & 0x1) * (xt[4] * 256.0f);
+      accum += (wt[3] & 0x3e) * xt[5];
+      accum += (wt[3] & 0xc0) * xt[6];
+      accum += (wt[4] & 0x7) * (xt[6] * 256.0f);
+      accum += (wt[4] & 0xf8) * xt[7];
+    }
+  } else if (bits == 6) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      const thread float* xt = x_thread + 4 * i;
+      const thread uint8_t* wt = w + 3 * i;
+      accum += (wt[0] & 0x3f) * xt[0];
+      accum += (wt[0] & 0xc0) * xt[1];
+      accum += (wt[1] & 0x0f) * (xt[1] * 256.0f);
+      accum += (wt[1] & 0xf0) * xt[2];
+      accum += (wt[2] & 0x03) * (xt[2] * 256.0f);
+      accum += (wt[2] & 0xfc) * xt[3];
+    }
+  } else if (bits == 8) {
+    for (int i = 0; i < values_per_thread; i++) {
+      accum += x_thread[i] * w[i];
+    }
+  }
+  return scale * accum + sum * bias;
+}
+
+// Multi-token weight-reusing affine qmv_fast: loads RPS weight rows once per K
+// block and evaluates up to MAX_C tokens with identical 0.0-ULP arithmetic.
+template <typename T, int K, int group_size, int bits, int RPS, int MAX_C>
+inline void glm_qmv_rows_multi(
+    const device uint8_t* ws,
+    const device T* scales,
+    const device T* biases,
+    const device T* x_base,
+    const thread size_t* x_offs,
+    int tc,
+    uint simd_lid,
+    thread float result[MAX_C][RPS]) {
+  constexpr int packs_per_thread = bits == 2 ? 1 : 2;
+  constexpr int pack_factor = glm_pack_factor<bits>();
+  constexpr int bytes_per_pack = glm_bytes_per_pack<bits>();
+  constexpr int bytes_per_thread = packs_per_thread * bytes_per_pack;
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * 32;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+  constexpr int in_vec_size_w = K * bytes_per_pack / pack_factor;
+  constexpr int in_vec_size_g = K / group_size;
+
+  thread float x_thread[values_per_thread];
+  ws += simd_lid * bytes_per_thread;
+  scales += simd_lid / scale_step_per_thread;
+  biases += simd_lid / scale_step_per_thread;
+  const size_t x_lane = size_t(simd_lid) * values_per_thread;
+
+  for (int k = 0; k < K; k += block_size) {
+    thread uint8_t w_reg[RPS][bytes_per_thread];
+    float s_reg[RPS];
+    float b_reg[RPS];
+    for (int row = 0; row < RPS; row++) {
+      const device uint8_t* wl = ws + row * in_vec_size_w;
+      for (int j = 0; j < bytes_per_thread; j++) {
+        w_reg[row][j] = wl[j];
+      }
+      s_reg[row] = scales[row * in_vec_size_g];
+      b_reg[row] = biases[row * in_vec_size_g];
+    }
+    for (int c = 0; c < tc; c++) {
+      float sum = glm_load_vector<T, values_per_thread, bits>(
+          x_base + x_offs[c] + x_lane + k, x_thread);
+      for (int row = 0; row < RPS; row++) {
+        result[c][row] += glm_qdot_thread<values_per_thread, bits>(
+            w_reg[row], x_thread, s_reg[row], b_reg[row], sum);
+      }
+    }
+    ws += block_size * bytes_per_pack / pack_factor;
+    scales += block_size / group_size;
+    biases += block_size / group_size;
+  }
+}
+
+// Multi-token weight-reusing oQh row-scale projection (0.0-ULP).
+template <typename T, int K, int bits, int RPS, int MAX_C>
+inline void glm_oqh_rows_multi(
+    const device uint8_t* ws,
+    const device T* x_base,
+    const thread size_t* x_offs,
+    int tc,
+    uint simd_lid,
+    thread float result[MAX_C][RPS]) {
+  constexpr int packs_per_thread = bits == 2 ? 1 : 2;
+  constexpr int pack_factor = glm_pack_factor<bits>();
+  constexpr int bytes_per_pack = glm_bytes_per_pack<bits>();
+  constexpr int bytes_per_thread = packs_per_thread * bytes_per_pack;
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * 32;
+  constexpr int in_vec_size_w = K * bytes_per_pack / pack_factor;
+  constexpr float center = float((1 << bits) - 1) / 2.0f;
+
+  thread float x_thread[values_per_thread];
+  ws += simd_lid * bytes_per_thread;
+  const size_t x_lane = size_t(simd_lid) * values_per_thread;
+
+  for (int k = 0; k < K; k += block_size) {
+    thread uint8_t w_reg[RPS][bytes_per_thread];
+    for (int row = 0; row < RPS; row++) {
+      const device uint8_t* wl = ws + row * in_vec_size_w;
+      for (int j = 0; j < bytes_per_thread; j++) {
+        w_reg[row][j] = wl[j];
+      }
+    }
+    for (int c = 0; c < tc; c++) {
+      float sum = glm_load_vector<T, values_per_thread, bits>(
+          x_base + x_offs[c] + x_lane + k, x_thread);
+      for (int row = 0; row < RPS; row++) {
+        result[c][row] += glm_qdot_thread<values_per_thread, bits>(
+            w_reg[row], x_thread, 1.0f, -center, sum);
+      }
+    }
+    ws += block_size * bytes_per_pack / pack_factor;
+  }
+}
+
 // Verbatim copy of MLX quantized.h dequantize (U = float) for 4/5/6/8 bits.
 template <int N, int bits>
 inline void glm_dequantize(const device uint8_t* w, float scale, float bias, thread float* w_local) {
@@ -4280,3 +4445,905 @@ def rows_gemv(x: mx.array, weight: mx.array) -> Optional[mx.array]:
         output_dtypes=[x.dtype],
     )[0]
     return y.reshape(*x.shape[:-1], N)
+
+
+# ---------------------------------------------------------------------------
+# Zero-sync GPU expert-grouped MoE deduplication (T = 2..8, 0.0-ULP exact)
+# ---------------------------------------------------------------------------
+
+_GROUP_EXPERT_ROUTES_SOURCE = r"""
+  // Zero-sync single-threadgroup bitonic sort grouping route slots by expert.
+  // Grid: (NT, 1, 1), threadgroup: (NT, 1, 1), NT in {64, 128, 256}, S <= NT.
+  const uint tid = thread_position_in_threadgroup.x;
+  threadgroup uint64_t keys[NT];
+  if (tid < uint(S)) {
+    uint exp_id = uint(indices[tid]);
+    keys[tid] = (uint64_t(exp_id) << 16) | uint64_t(tid);
+  } else {
+    keys[tid] = 0xFFFFFFFFFFFFFFFFULL;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint size = 2u; size <= uint(NT); size <<= 1) {
+    const bool asc = ((tid & size) == 0u);
+    for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+      const uint partner = tid ^ stride;
+      if (partner > tid) {
+        uint64_t a = keys[tid];
+        uint64_t b = keys[partner];
+        if (asc ? (a > b) : (a < b)) {
+          keys[tid] = b;
+          keys[partner] = a;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  threadgroup uint is_start[NT];
+  uint my_exp = 0xFFFFFFFFu;
+  if (tid < uint(S)) {
+    uint64_t kv = keys[tid];
+    my_exp = uint(kv >> 16);
+    sorted_slots[tid] = uint(kv & 0xFFFFu);
+    uint prev_exp = (tid == 0u) ? 0xFFFFFFFFu : uint(keys[tid - 1u] >> 16);
+    is_start[tid] = (tid == 0u || my_exp != prev_exp) ? 1u : 0u;
+  } else {
+    is_start[tid] = 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr uint NSG = uint(NT) / 32u;
+  const uint sg = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint v = is_start[tid];
+  const uint sg_incl = simd_prefix_inclusive_sum(v);
+  threadgroup uint sg_totals[8];
+  if (lane == 31u) {
+    sg_totals[sg] = sg_incl;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint sg_offset = 0u;
+  for (uint s = 0u; s < sg; ++s) {
+    sg_offset += sg_totals[s];
+  }
+  const uint incl = sg_offset + sg_incl;
+  uint total_groups = 0u;
+  for (uint s = 0u; s < NSG; ++s) {
+    total_groups += sg_totals[s];
+  }
+
+  if (tid < uint(S) && tid >= total_groups) {
+    unique_experts[tid] = 0xFFFFFFFFu;
+    group_offsets[tid] = uint(S);
+  }
+  if (tid == 0u) {
+    group_offsets[S] = uint(S);
+    group_count[0] = total_groups;
+  }
+  if (tid < uint(S) && v == 1u) {
+    const uint g = incl - 1u;
+    unique_experts[g] = my_exp;
+    group_offsets[g] = tid;
+  }
+"""
+
+_GATE_UP_GROUPED_SOURCE = r"""
+  constexpr int MAX_C = 4;
+  const uint simd_lid = thread_index_in_simdgroup;
+  const uint simd_gid = simdgroup_index_in_threadgroup;
+  const int tile = int(threadgroup_position_in_grid.z);
+  const int z = int(threadgroup_position_in_grid.y);
+  const T lim = T(limit[0]);
+  const T neg_lim = T(-limit[0]);
+  const int out_row = (tile * NSG + int(simd_gid)) * RPS;
+#if SHARED_WIDE
+  if (z == NSLOTS) {
+    const int k_lane = int(simd_lid) % 8;
+    const int row = (tile * NSG + int(simd_gid)) * 4 + int(simd_lid) / 8;
+    constexpr int WB = K * SBITS / 8;
+    constexpr int G = K / SGS;
+    float g_res[NTOK];
+    float u_res[NTOK];
+    for (int v = 0; v < NTOK; v++) {
+      g_res[v] = 0.0f;
+      u_res[v] = 0.0f;
+    }
+    glm_qmv_wide_row<T, K, SGS, SBITS, NTOK>(
+        (const device uint8_t*)sh_gate_w + size_t(row) * WB, sh_gate_s + row * G,
+        sh_gate_b + row * G, x, NTOK, k_lane, g_res);
+    glm_qmv_wide_row<T, K, SGS, SBITS, NTOK>(
+        (const device uint8_t*)sh_up_w + size_t(row) * WB, sh_up_s + row * G,
+        sh_up_b + row * G, x, NTOK, k_lane, u_res);
+    for (int v = 0; v < NTOK; v++) {
+      g_res[v] += simd_shuffle_down(g_res[v], 4);
+      g_res[v] += simd_shuffle_down(g_res[v], 2);
+      g_res[v] += simd_shuffle_down(g_res[v], 1);
+      u_res[v] += simd_shuffle_down(u_res[v], 4);
+      u_res[v] += simd_shuffle_down(u_res[v], 2);
+      u_res[v] += simd_shuffle_down(u_res[v], 1);
+    }
+    if (k_lane == 0) {
+      for (int v = 0; v < NTOK; v++) {
+        shared_out[size_t(v) * N + row] = glm_clamped_swiglu<T>(
+            static_cast<T>(g_res[v]), static_cast<T>(u_res[v]), lim, neg_lim);
+      }
+    }
+    return;
+  }
+  constexpr int RT = TOPK;
+#else
+  constexpr int RT = TOPK + HAS_SHARED;
+#if HAS_SHARED
+  if (z == NSLOTS) {
+    constexpr int WB = K * SBITS / 8;
+    constexpr int G = K / SGS;
+    const size_t row0 = size_t(out_row);
+    for (int t0 = 0; t0 < NTOK; t0 += MAX_C) {
+      const int tc = min(MAX_C, NTOK - t0);
+      size_t x_offs[MAX_C];
+      float g_res[MAX_C][RPS];
+      float u_res[MAX_C][RPS];
+      for (int c = 0; c < tc; c++) {
+        x_offs[c] = size_t(t0 + c) * K;
+        for (int row = 0; row < RPS; row++) {
+          g_res[c][row] = 0.0f;
+          u_res[c][row] = 0.0f;
+        }
+      }
+      glm_qmv_rows_multi<T, K, SGS, SBITS, RPS, MAX_C>(
+          (const device uint8_t*)sh_gate_w + row0 * WB, sh_gate_s + row0 * G,
+          sh_gate_b + row0 * G, x, x_offs, tc, simd_lid, g_res);
+      glm_qmv_rows_multi<T, K, SGS, SBITS, RPS, MAX_C>(
+          (const device uint8_t*)sh_up_w + row0 * WB, sh_up_s + row0 * G,
+          sh_up_b + row0 * G, x, x_offs, tc, simd_lid, u_res);
+      for (int c = 0; c < tc; c++) {
+        device T* o = out + (size_t(t0 + c) * RT + TOPK) * N + out_row;
+        for (int row = 0; row < RPS; row++) {
+          float gv = simd_sum(g_res[c][row]);
+          float uv = simd_sum(u_res[c][row]);
+          if (simd_lid == 0) {
+            o[row] = glm_clamped_swiglu<T>(
+                static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
+          }
+        }
+      }
+    }
+    return;
+  }
+#endif
+#endif
+
+  if (uint(z) >= group_count[0]) return;
+  const int expert = int(unique_experts[z]);
+  const int start = int(group_offsets[z]);
+  const int end = int(group_offsets[z + 1]);
+
+  constexpr int WB = K * RBITS / 8;
+  const size_t row0 = size_t(expert) * ESTRIDE + out_row;
+  const size_t urow0 = row0 + UP_OFF;
+
+  for (int c0 = start; c0 < end; c0 += MAX_C) {
+    const int tc = min(MAX_C, end - c0);
+    int tok_c[MAX_C];
+    int r_c[MAX_C];
+    size_t x_offs[MAX_C];
+    float g_res[MAX_C][RPS];
+    float u_res[MAX_C][RPS];
+    for (int c = 0; c < tc; c++) {
+      const int sl = int(sorted_slots[c0 + c]);
+      const int tok = sl / TOPK;
+      tok_c[c] = tok;
+      r_c[c] = sl - tok * TOPK;
+      x_offs[c] = size_t(tok) * K;
+      for (int row = 0; row < RPS; row++) {
+        g_res[c][row] = 0.0f;
+        u_res[c][row] = 0.0f;
+      }
+    }
+#if ROUTED_OQH
+    glm_oqh_rows_multi<T, K, RBITS, RPS, MAX_C>(
+        (const device uint8_t*)gate_w + row0 * WB, x_rot, x_offs, tc, simd_lid, g_res);
+    glm_oqh_rows_multi<T, K, RBITS, RPS, MAX_C>(
+        (const device uint8_t*)up_w + urow0 * WB, x_rot, x_offs, tc, simd_lid, u_res);
+    for (int c = 0; c < tc; c++) {
+      for (int row = 0; row < RPS; row++) {
+        g_res[c][row] *= float(gate_rs[row0 + row]);
+        u_res[c][row] *= float(up_rs[urow0 + row]);
+      }
+    }
+#else
+    constexpr int G = K / RGS;
+#if ROUTED_ROT
+    const device T* xa = x_rot;
+#else
+    const device T* xa = x;
+#endif
+    glm_qmv_rows_multi<T, K, RGS, RBITS, RPS, MAX_C>(
+        (const device uint8_t*)gate_w + row0 * WB, gate_s + row0 * G,
+        gate_b + row0 * G, xa, x_offs, tc, simd_lid, g_res);
+    glm_qmv_rows_multi<T, K, RGS, RBITS, RPS, MAX_C>(
+        (const device uint8_t*)up_w + urow0 * WB, up_s + urow0 * G,
+        up_b + urow0 * G, xa, x_offs, tc, simd_lid, u_res);
+#endif
+    for (int c = 0; c < tc; c++) {
+      device T* o = out + (size_t(tok_c[c]) * RT + r_c[c]) * N + out_row;
+      for (int row = 0; row < RPS; row++) {
+        float gv = simd_sum(g_res[c][row]);
+        float uv = simd_sum(u_res[c][row]);
+        if (simd_lid == 0) {
+          o[row] = glm_clamped_swiglu<T>(
+              static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
+        }
+      }
+    }
+  }
+"""
+
+_DOWN_GROUPED_SOURCE = r"""
+  constexpr int MAX_C = 4;
+  const uint simd_lid = thread_index_in_simdgroup;
+  const uint simd_gid = simdgroup_index_in_threadgroup;
+  const int tile = int(threadgroup_position_in_grid.z);
+  const int z = int(threadgroup_position_in_grid.y);
+  const int out_row = (tile * NSG + int(simd_gid)) * RPS;
+  constexpr int OUT_RT = TOPK + HAS_SHARED;
+
+#if HAS_SHARED
+  if (z == NSLOTS) {
+    constexpr int SWB = K * SBITS / 8;
+    constexpr int SG = K / SGS;
+    const size_t row0 = size_t(out_row);
+    for (int t0 = 0; t0 < NTOK; t0 += MAX_C) {
+      const int tc = min(MAX_C, NTOK - t0);
+      size_t x_offs[MAX_C];
+      float res[MAX_C][RPS];
+      for (int c = 0; c < tc; c++) {
+        x_offs[c] = (size_t(t0 + c) * OUT_RT + TOPK) * K;
+        for (int row = 0; row < RPS; row++) {
+          res[c][row] = 0.0f;
+        }
+      }
+      glm_qmv_rows_multi<T, K, SGS, SBITS, RPS, MAX_C>(
+          (const device uint8_t*)sh_down_w + row0 * SWB, sh_down_s + row0 * SG,
+          sh_down_b + row0 * SG, act, x_offs, tc, simd_lid, res);
+      for (int c = 0; c < tc; c++) {
+        device T* o = slot_out + (size_t(t0 + c) * OUT_RT + TOPK) * N + out_row;
+        for (int row = 0; row < RPS; row++) {
+          float v = simd_sum(res[c][row]);
+          if (simd_lid == 0) {
+            o[row] = static_cast<T>(v);
+          }
+        }
+      }
+    }
+    return;
+  }
+#endif
+
+  if (uint(z) >= group_count[0]) return;
+  const int expert = int(unique_experts[z]);
+  const int start = int(group_offsets[z]);
+  const int end = int(group_offsets[z + 1]);
+  constexpr int WB = K * RBITS / 8;
+  const size_t row0 = size_t(expert) * N + out_row;
+
+  for (int c0 = start; c0 < end; c0 += MAX_C) {
+    const int tc = min(MAX_C, end - c0);
+    int tok_c[MAX_C];
+    int r_c[MAX_C];
+    size_t x_offs[MAX_C];
+    float res[MAX_C][RPS];
+    for (int c = 0; c < tc; c++) {
+      const int sl = int(sorted_slots[c0 + c]);
+      const int tok = sl / TOPK;
+      tok_c[c] = tok;
+      r_c[c] = sl - tok * TOPK;
+#if ROUTED_OQH || ROUTED_ROT
+      x_offs[c] = (size_t(tok) * TOPK + r_c[c]) * K;
+#else
+      x_offs[c] = (size_t(tok) * OUT_RT + r_c[c]) * K;
+#endif
+      for (int row = 0; row < RPS; row++) {
+        res[c][row] = 0.0f;
+      }
+    }
+#if ROUTED_OQH
+    glm_oqh_rows_multi<T, K, RBITS, RPS, MAX_C>(
+        (const device uint8_t*)down_w + row0 * WB, act_rot, x_offs, tc, simd_lid, res);
+    for (int c = 0; c < tc; c++) {
+      for (int row = 0; row < RPS; row++) {
+        res[c][row] *= float(down_rs[row0 + row]);
+      }
+    }
+#else
+    constexpr int G = K / RGS;
+#if ROUTED_ROT
+    const device T* xa = act_rot;
+#else
+    const device T* xa = act;
+#endif
+    glm_qmv_rows_multi<T, K, RGS, RBITS, RPS, MAX_C>(
+        (const device uint8_t*)down_w + row0 * WB, down_s + row0 * G,
+        down_b + row0 * G, xa, x_offs, tc, simd_lid, res);
+#endif
+    for (int c = 0; c < tc; c++) {
+      device T* o = slot_out + (size_t(tok_c[c]) * OUT_RT + r_c[c]) * N + out_row;
+      for (int row = 0; row < RPS; row++) {
+        float v = simd_sum(res[c][row]);
+        if (simd_lid == 0) {
+          o[row] = static_cast<T>(v);
+        }
+      }
+    }
+  }
+"""
+
+_DOWN_COMBINE_SLOTS_SOURCE = r"""
+#if SHARED_WIDE_DOWN
+  // Shared expert down projection read ONCE for all NTOK tokens (qmv_wide),
+  // combined with exact slot-order weighted sum of routed down outputs.
+  const uint simd_lid = thread_index_in_simdgroup;
+  const uint simd_gid = simdgroup_index_in_threadgroup;
+  const int tile = int(threadgroup_position_in_grid.y);
+  const int k_lane = int(simd_lid) % 8;
+  const int srow = (tile * NSG + int(simd_gid)) * 4 + int(simd_lid) / 8;
+  constexpr int SWB = K * SBITS / 8;
+  constexpr int SG = K / SGS;
+  float sv[NTOK];
+  for (int v = 0; v < NTOK; v++) {
+    sv[v] = 0.0f;
+  }
+  glm_qmv_wide_row<T, K, SGS, SBITS, NTOK>(
+      (const device uint8_t*)sh_down_w + size_t(srow) * SWB, sh_down_s + srow * SG,
+      sh_down_b + srow * SG, sh_act, NTOK, k_lane, sv);
+  for (int v = 0; v < NTOK; v++) {
+    sv[v] += simd_shuffle_down(sv[v], 4);
+    sv[v] += simd_shuffle_down(sv[v], 2);
+    sv[v] += simd_shuffle_down(sv[v], 1);
+  }
+  if (k_lane == 0) {
+    for (int v = 0; v < NTOK; v++) {
+      float acc = 0.0f;
+      for (int r = 0; r < TOPK; r++) {
+        volatile float weighted =
+            static_cast<float>(slot_out[(size_t(v) * TOPK + r) * N + srow]) *
+            scores[v * TOPK + r];
+        acc += weighted;
+      }
+      out[size_t(v) * N + srow] = static_cast<T>(acc) + static_cast<T>(sv[v]);
+    }
+  }
+#else
+  const uint col = thread_position_in_grid.x;
+  const int token = int(threadgroup_position_in_grid.y);
+  if (col >= uint(N)) return;
+  constexpr int OUT_RT = TOPK + HAS_SHARED;
+  float acc = 0.0f;
+  for (int r = 0; r < TOPK; r++) {
+    volatile float weighted =
+        static_cast<float>(slot_out[(size_t(token) * OUT_RT + r) * N + col]) *
+        scores[token * TOPK + r];
+    acc += weighted;
+  }
+#if HAS_SHARED
+  out[size_t(token) * N + col] =
+      static_cast<T>(acc) + slot_out[(size_t(token) * OUT_RT + TOPK) * N + col];
+#elif ADD_SHARED_Y
+  out[size_t(token) * N + col] =
+      static_cast<T>(acc) + shared_y[size_t(token) * N + col];
+#else
+  out[size_t(token) * N + col] = static_cast<T>(acc);
+#endif
+#endif
+"""
+
+_DUAL_RMS_NORM_CONCAT_SOURCE = r"""
+  // Exact MLX rms_single_row / rms_looped dual RMSNorm + concat for MTP:
+  // out = [rms_norm(a, wa, eps) || rms_norm(b, wb, eps)].
+  // Grid: (256, NROWS, 1), threadgroup: (256, 1, 1); D % 1024 == 0, D <= 8192.
+  const uint lid = thread_position_in_threadgroup.x;
+  const uint simd_lid = thread_index_in_simdgroup;
+  const uint simd_gid = simdgroup_index_in_threadgroup;
+  const int row = int(threadgroup_position_in_grid.y);
+  constexpr int VTHREADS = (D / 4 < 1024) ? (D / 4) : 1024;
+  constexpr int VPASSES = VTHREADS / 256;
+  constexpr int KSTRIDE = VTHREADS * 4;
+  constexpr int KSTEPS = D / KSTRIDE;
+
+  const device T* ar = a + size_t(row) * D;
+  const device T* br = b + size_t(row) * D;
+  device T* orow = out + size_t(row) * (2 * D);
+
+  threadgroup float local_inv_a[1];
+  threadgroup float local_inv_b[1];
+  threadgroup float sums_a[32];
+  threadgroup float sums_b[32];
+
+  if (simd_gid == 0) {
+    sums_a[simd_lid] = 0.0f;
+    sums_b[simd_lid] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int v = 0; v < VPASSES; v++) {
+    const uint vt = uint(v) * 256 + lid;
+    float acc_a = 0.0f;
+    float acc_b = 0.0f;
+    for (int s = 0; s < KSTEPS; s++) {
+      const uint off = uint(s) * KSTRIDE + vt * 4;
+      for (int i = 0; i < 4; i++) {
+        float av = static_cast<float>(ar[off + i]);
+        float bv = static_cast<float>(br[off + i]);
+        acc_a += av * av;
+        acc_b += bv * bv;
+      }
+    }
+    acc_a = simd_sum(acc_a);
+    acc_b = simd_sum(acc_b);
+    if (simd_lid == 0) {
+      sums_a[v * 8 + int(simd_gid)] = acc_a;
+      sums_b[v * 8 + int(simd_gid)] = acc_b;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    float tot_a = simd_sum(sums_a[simd_lid]);
+    float tot_b = simd_sum(sums_b[simd_lid]);
+    if (simd_lid == 0) {
+      local_inv_a[0] = metal::precise::rsqrt(tot_a / float(D) + eps[0]);
+      local_inv_b[0] = metal::precise::rsqrt(tot_b / float(D) + eps[0]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_a = local_inv_a[0];
+  const float inv_b = local_inv_b[0];
+
+  for (int v = 0; v < VPASSES; v++) {
+    const uint vt = uint(v) * 256 + lid;
+    for (int s = 0; s < KSTEPS; s++) {
+      const uint off = uint(s) * KSTRIDE + vt * 4;
+      for (int i = 0; i < 4; i++) {
+        const uint col = off + i;
+        orow[col] = static_cast<T>(static_cast<float>(ar[col]) * inv_a) * wa[col];
+        orow[D + col] = static_cast<T>(static_cast<float>(br[col]) * inv_b) * wb[col];
+      }
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=None)
+def _group_expert_routes_kernel():
+    return mx.fast.metal_kernel(
+        name="glm5_group_expert_routes",
+        input_names=["indices"],
+        output_names=["unique_experts", "group_offsets", "sorted_slots", "group_count"],
+        source=_GROUP_EXPERT_ROUTES_SOURCE,
+    )
+
+
+def group_expert_routes(
+    indices: mx.array,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Group route slots by expert ID on GPU without host synchronization."""
+    s = int(indices.size)
+    if not 1 <= s <= 256:
+        raise ValueError(f"group_expert_routes expects 1 <= S <= 256, got {s}")
+    nt = 64 if s <= 64 else (128 if s <= 128 else 256)
+    STATS["moe_group_routes"] += 1
+    unique_experts, group_offsets, sorted_slots, group_count = (
+        _group_expert_routes_kernel()(
+            inputs=[mx.contiguous(indices.reshape(-1).astype(mx.uint32))],
+            template=[("NT", nt), ("S", s)],
+            grid=(nt, 1, 1),
+            threadgroup=(nt, 1, 1),
+            output_shapes=[(s,), (s + 1,), (s,), (1,)],
+            output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32],
+        )
+    )
+    return unique_experts, group_offsets, sorted_slots, group_count
+
+
+@lru_cache(maxsize=None)
+def _gate_up_grouped_kernel(
+    has_shared: bool,
+    shared_wide: bool = False,
+    oqh: Optional[str] = None,
+):
+    if oqh == "rows":
+        routed = ["gate_w", "gate_rs", "up_w", "up_rs"]
+    else:
+        routed = ["gate_w", "gate_s", "gate_b", "up_w", "up_s", "up_b"]
+    inputs = (
+        ["x"]
+        + (["x_rot"] if oqh else [])
+        + ["unique_experts", "group_offsets", "sorted_slots", "group_count", "limit"]
+        + routed
+    )
+    if has_shared or shared_wide:
+        inputs += ["sh_gate_w", "sh_gate_s", "sh_gate_b", "sh_up_w", "sh_up_s", "sh_up_b"]
+    suffix = "_widesh" if shared_wide else ("_shared" if has_shared else "")
+    suffix += f"_oqh_{oqh}" if oqh else ""
+    outputs = ["out", "shared_out"] if shared_wide else ["out"]
+    return mx.fast.metal_kernel(
+        name=f"glm5_moe_gate_up_swiglu_grouped{suffix}",
+        input_names=inputs,
+        output_names=outputs,
+        header=_QMV_HEADER,
+        source=_source(
+            _GATE_UP_GROUPED_SOURCE,
+            HAS_SHARED=int(has_shared and not shared_wide),
+            SHARED_WIDE=int(shared_wide),
+            ROUTED_OQH=int(oqh == "rows"),
+            ROUTED_ROT=int(oqh == "groups"),
+        ),
+    )
+
+
+@lru_cache(maxsize=None)
+def _down_grouped_kernel(
+    has_shared: bool,
+    oqh: Optional[str] = None,
+):
+    routed = ["down_w", "down_rs"] if oqh == "rows" else ["down_w", "down_s", "down_b"]
+    inputs = (
+        ["act"]
+        + (["act_rot"] if oqh else [])
+        + ["unique_experts", "group_offsets", "sorted_slots", "group_count"]
+        + routed
+    )
+    if has_shared:
+        inputs += ["sh_down_w", "sh_down_s", "sh_down_b"]
+    suffix = "_shared" if has_shared else ""
+    suffix += f"_oqh_{oqh}" if oqh else ""
+    return mx.fast.metal_kernel(
+        name=f"glm5_moe_down_grouped{suffix}",
+        input_names=inputs,
+        output_names=["slot_out"],
+        header=_QMV_HEADER,
+        source=_source(
+            _DOWN_GROUPED_SOURCE,
+            HAS_SHARED=int(has_shared),
+            ROUTED_OQH=int(oqh == "rows"),
+            ROUTED_ROT=int(oqh == "groups"),
+        ),
+    )
+
+
+@lru_cache(maxsize=None)
+def _down_combine_slots_kernel(
+    has_shared: bool,
+    add_shared_y: bool,
+    shared_wide: bool = False,
+):
+    inputs = ["slot_out", "scores"]
+    if shared_wide:
+        inputs += ["sh_down_w", "sh_down_s", "sh_down_b", "sh_act"]
+    elif add_shared_y and not has_shared:
+        inputs += ["shared_y"]
+    suffix = "_widesh" if shared_wide else (
+        "_shared" if has_shared else ("_add" if add_shared_y else "")
+    )
+    return mx.fast.metal_kernel(
+        name=f"glm5_moe_combine_slots{suffix}",
+        input_names=inputs,
+        output_names=["out"],
+        header=_QMV_HEADER if shared_wide else "",
+        source=_source(
+            _DOWN_COMBINE_SLOTS_SOURCE,
+            HAS_SHARED=int(has_shared and not shared_wide),
+            ADD_SHARED_Y=int(add_shared_y and not has_shared),
+            SHARED_WIDE_DOWN=int(shared_wide),
+        ),
+    )
+
+
+def moe_gate_up_swiglu_grouped(
+    x: mx.array,
+    indices: mx.array,
+    limit: float,
+    routed_gate,
+    routed_up,
+    shared_gate=None,
+    shared_up=None,
+    *,
+    rps: int = 4,
+    nsg: int = 2,
+    shared_wide: bool = False,
+    x_rot: Optional[mx.array] = None,
+    grouped: Optional[tuple[mx.array, mx.array, mx.array, mx.array]] = None,
+):
+    """Zero-sync expert-grouped gate/up + clamped SwiGLU for 2 <= T <= 8 (0.0-ULP)."""
+    oqh = _oqh_mode(routed_gate, x_rot)
+    fused_gu = routed_up is None
+    routed = (routed_gate,) if fused_gu else (routed_gate, routed_up)
+    parts = [_ROUTED_PARTS[oqh](m) for m in routed]
+    if any(p is None for p in parts) or x.ndim != 2 or indices.ndim != 2:
+        return None
+    if fused_gu:
+        parts = parts * 2
+    if oqh and (x_rot.shape != x.shape or x_rot.dtype != x.dtype):
+        return None
+    if oqh == "rows":
+        (gw, gs, rbits), (uw, us, ubits) = parts
+        gb = ub = None
+        rgs = ugs = 128
+    else:
+        (gw, gs, gb, rbits, rgs), (uw, us, ub, ubits, ugs) = parts
+    if (rbits, rgs) != (ubits, ugs) or gw.shape != uw.shape or gw.ndim != 3:
+        return None
+    T, K = x.shape
+    if not 2 <= T <= 8:
+        return None
+    E, N, _ = gw.shape
+    estride, up_off = N, 0
+    if fused_gu:
+        if N % 2:
+            return None
+        N //= 2
+        estride, up_off = 2 * N, N
+    topk = indices.shape[1]
+    nslots = T * topk
+    if nslots > 256:
+        return None
+    if x.dtype not in (mx.bfloat16, mx.float16) or gs.dtype != x.dtype or us.dtype != x.dtype:
+        return None
+    if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
+        return None
+    has_shared = shared_gate is not None
+    if shared_wide and (
+        not fused_decode_wide_supported()
+        or not has_shared
+        or rps != 4
+    ):
+        return None
+    if grouped is None:
+        grouped = group_expert_routes(indices)
+    unique_experts, group_offsets, sorted_slots, group_count = grouped
+    limits = [mx.array([limit], dtype=mx.float32)]
+    if oqh == "rows":
+        g_views = _cached_expert_views(routed_gate, (gw, gs))
+        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us))
+        rows = g_views + u_views
+    else:
+        g_views = _cached_expert_views(routed_gate, (gw, gs, gb))
+        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us, ub))
+        rows = g_views + u_views
+    inputs = (
+        [x]
+        + ([x_rot] if oqh else [])
+        + [unique_experts, group_offsets, sorted_slots, group_count]
+        + limits
+        + rows
+    )
+    template = [
+        ("T", x.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
+        ("RPS", rps), ("NSG", nsg), ("ESTRIDE", estride), ("UP_OFF", up_off),
+        ("NSLOTS", nslots), ("NTOK", T),
+    ]
+    if oqh != "rows":
+        template.append(("RGS", rgs))
+    if has_shared:
+        sparts = [_affine_parts(m) for m in (shared_gate, shared_up)]
+        if any(p is None for p in sparts):
+            return None
+        (sgw, sgs, sgb, sbits, sgsz), (suw, sus, sub, subits, susz) = sparts
+        if (sbits, sgsz) != (subits, susz) or sgw.shape[0] != N or suw.shape[0] != N:
+            return None
+        if sgs.dtype != x.dtype or sus.dtype != x.dtype:
+            return None
+        if shared_wide:
+            if sbits not in (4, 5, 6, 8) or sgsz % 8 or K % sgsz or (K // sgsz) < 1:
+                return None
+        elif not _qmv_fast_ok(sbits, sgsz, N, K):
+            return None
+        inputs += [sgw, sgs, sgb, suw, sus, sub]
+        template += [("SBITS", sbits), ("SGS", sgsz)]
+    kernel = _gate_up_grouped_kernel(has_shared, shared_wide, oqh)
+    STATS["moe_gate_up_grouped"] += 1
+    tiles = N // (rps * nsg)
+    z_slices = nslots + (1 if (has_shared or shared_wide) else 0)
+    grid = (32, z_slices * nsg, tiles)
+    if shared_wide:
+        routed_out, shared_out = kernel(
+            inputs=inputs,
+            template=template,
+            grid=grid,
+            threadgroup=(32, nsg, 1),
+            output_shapes=[(T, topk, N), (T, N)],
+            output_dtypes=[x.dtype, x.dtype],
+        )
+        STATS["moe_shared_wide"] += 1
+        return routed_out, shared_out
+    rt = topk + int(has_shared)
+    return kernel(
+        inputs=inputs,
+        template=template,
+        grid=grid,
+        threadgroup=(32, nsg, 1),
+        output_shapes=[(T, rt, N)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def moe_down_combine_grouped(
+    act: mx.array,
+    indices: mx.array,
+    scores: mx.array,
+    routed_down,
+    shared_down=None,
+    shared_y: Optional[mx.array] = None,
+    *,
+    shared_act: Optional[mx.array] = None,
+    rps: int = 4,
+    nsg: int = 2,
+    act_rot: Optional[mx.array] = None,
+    grouped: Optional[tuple[mx.array, mx.array, mx.array, mx.array]] = None,
+) -> Optional[mx.array]:
+    """Zero-sync expert-grouped down projection + exact slot-order weighted sum (0.0-ULP)."""
+    oqh = _oqh_mode(routed_down, act_rot)
+    p = _ROUTED_PARTS[oqh](routed_down)
+    if p is None or act.ndim != 3 or scores.dtype != mx.float32:
+        return None
+    if oqh == "rows":
+        dw, ds, rbits = p
+        db, rgs = None, 128
+    else:
+        dw, ds, db, rbits, rgs = p
+    T, rt, K = act.shape
+    if not 2 <= T <= 8:
+        return None
+    E, N, _ = dw.shape
+    topk = indices.shape[1]
+    nslots = T * topk
+    if nslots > 256:
+        return None
+    has_shared = shared_down is not None
+    shared_wide = shared_act is not None
+    if shared_wide and (
+        not fused_decode_wide_supported()
+        or not has_shared
+        or shared_y is not None
+        or rps != 4
+    ):
+        return None
+    if rt != topk + int(has_shared and not shared_wide) or ds.dtype != act.dtype:
+        return None
+    if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
+        return None
+    if oqh and (act_rot.shape != (T, topk, K) or act_rot.dtype != act.dtype):
+        return None
+    if grouped is None:
+        grouped = group_expert_routes(indices)
+    unique_experts, group_offsets, sorted_slots, group_count = grouped
+    if oqh == "rows":
+        rows = _cached_expert_views(routed_down, (dw, ds))
+    else:
+        rows = _cached_expert_views(routed_down, (dw, ds, db))
+    down_shared = has_shared and not shared_wide
+    down_inputs = (
+        [act]
+        + ([act_rot] if oqh else [])
+        + [unique_experts, group_offsets, sorted_slots, group_count]
+        + rows
+    )
+    down_template = [
+        ("T", act.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
+        ("RPS", rps), ("NSG", nsg), ("NSLOTS", nslots), ("NTOK", T),
+    ]
+    if oqh != "rows":
+        down_template.append(("RGS", rgs))
+    combine_inputs = []
+    combine_template = [("T", act.dtype), ("N", N), ("TOPK", topk)]
+    if has_shared:
+        sp = _affine_parts(shared_down)
+        if sp is None:
+            return None
+        sdw, sds, sdb, sbits, sgsz = sp
+        if sdw.shape[0] != N or sds.dtype != act.dtype:
+            return None
+        if shared_wide:
+            if shared_act.shape != (T, K) or shared_act.dtype != act.dtype:
+                return None
+            if sbits not in (4, 5, 6, 8) or sgsz % 8 or K % sgsz or K in (64, 128):
+                return None
+            combine_inputs += [sdw, sds, sdb, shared_act]
+            combine_template += [
+                ("K", K), ("SBITS", sbits), ("SGS", sgsz), ("NSG", nsg), ("NTOK", T),
+            ]
+        else:
+            if not _qmv_fast_ok(sbits, sgsz, N, K):
+                return None
+            down_inputs += [sdw, sds, sdb]
+            down_template += [("SBITS", sbits), ("SGS", sgsz)]
+    elif shared_y is not None:
+        if shared_y.shape != (T, N) or shared_y.dtype != act.dtype:
+            return None
+        combine_inputs.append(shared_y)
+
+    tiles = N // (rps * nsg)
+    out_rt = topk + int(down_shared)
+    down_kernel = _down_grouped_kernel(down_shared, oqh)
+    (slot_out,) = down_kernel(
+        inputs=down_inputs,
+        template=down_template,
+        grid=(32, (nslots + int(down_shared)) * nsg, tiles),
+        threadgroup=(32, nsg, 1),
+        output_shapes=[(T, out_rt, N)],
+        output_dtypes=[act.dtype],
+    )
+    combine_kernel = _down_combine_slots_kernel(
+        down_shared, shared_y is not None, shared_wide
+    )
+    STATS["moe_down_grouped"] += 1
+    if shared_wide:
+        STATS["moe_down_shared_wide"] += 1
+        return combine_kernel(
+            inputs=[slot_out, scores, *combine_inputs],
+            template=combine_template,
+            grid=(32, tiles * nsg, 1),
+            threadgroup=(32, nsg, 1),
+            output_shapes=[(T, N)],
+            output_dtypes=[act.dtype],
+        )[0]
+    grid_x = ((N + 255) // 256) * 256
+    return combine_kernel(
+        inputs=[slot_out, scores, *combine_inputs],
+        template=combine_template,
+        grid=(grid_x, T, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(T, N)],
+        output_dtypes=[act.dtype],
+    )[0]
+
+
+@lru_cache(maxsize=None)
+def _dual_rms_norm_concat_kernel():
+    return mx.fast.metal_kernel(
+        name="glm5_dual_rms_norm_concat",
+        input_names=["a", "wa", "b", "wb", "eps"],
+        output_names=["out"],
+        source=_DUAL_RMS_NORM_CONCAT_SOURCE,
+    )
+
+
+def dual_rms_norm_concat(
+    a: mx.array,
+    wa: mx.array,
+    b: mx.array,
+    wb: mx.array,
+    eps: float,
+) -> Optional[mx.array]:
+    """Exact single-pass ``concat([rms_norm(a, wa, eps), rms_norm(b, wb, eps)])``."""
+    if (
+        not fused_decode_supported()
+        or a.shape != b.shape
+        or a.dtype != b.dtype
+        or a.dtype not in (mx.bfloat16, mx.float16)
+        or wa.dtype != a.dtype
+        or wb.dtype != a.dtype
+        or a.size == 0
+    ):
+        return None
+    D = a.shape[-1]
+    if D % 1024 != 0 or D > 8192:
+        return None
+    rows = a.size // D
+    STATS["dual_rms_norm_concat"] += 1
+    (out,) = _dual_rms_norm_concat_kernel()(
+        inputs=[
+            mx.contiguous(a.reshape(rows, D)),
+            mx.contiguous(wa),
+            mx.contiguous(b.reshape(rows, D)),
+            mx.contiguous(wb),
+            mx.array([eps], dtype=mx.float32),
+        ],
+        template=[("T", a.dtype), ("D", D)],
+        grid=(256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, 2 * D)],
+        output_dtypes=[a.dtype],
+    )
+    return out.reshape(*a.shape[:-1], 2 * D)

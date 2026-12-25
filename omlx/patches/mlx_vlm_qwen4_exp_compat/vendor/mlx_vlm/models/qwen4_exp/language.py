@@ -4464,6 +4464,44 @@ _PLE_MINCORE = ctypes.CFUNCTYPE(
 )(("mincore", ctypes.CDLL(None)))
 
 
+def _ple_configure_fd(fd: int) -> None:
+    """Disable macOS sequential speculative read-ahead for random PLE I/O."""
+    if os.environ.get("OMLX_PLE_RDAHEAD", "0") != "0":
+        return
+    try:
+        import fcntl
+        import sys
+
+        if sys.platform == "darwin":
+            f_rdahead = getattr(fcntl, "F_RDAHEAD", 45)
+            fcntl.fcntl(fd, f_rdahead, 0)
+    except (ImportError, OSError):
+        pass
+
+
+def _ple_advise_page_runs(mapping, pages: np.ndarray) -> None:
+    """Issue coalesced MADV_WILLNEED calls over contiguous page runs."""
+    if pages.size == 0:
+        return
+    unique_pages = np.unique(pages)
+    if unique_pages.size == 1:
+        mapping.madvise(
+            mmap.MADV_WILLNEED, int(unique_pages[0]) * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
+        )
+        return
+    breaks = np.flatnonzero(np.diff(unique_pages) > 1) + 1
+    starts = np.concatenate(([0], breaks))
+    stops = np.concatenate((breaks, [unique_pages.size]))
+    for start_idx, stop_idx in zip(starts.tolist(), stops.tolist()):
+        first_page = int(unique_pages[start_idx])
+        page_count = int(unique_pages[stop_idx - 1]) - first_page + 1
+        mapping.madvise(
+            mmap.MADV_WILLNEED,
+            first_page * _PLE_PAGE_SIZE,
+            page_count * _PLE_PAGE_SIZE,
+        )
+
+
 def _ple_plan_row_runs(fd, rows, base_offset, row_bytes):
     unique, inverse = np.unique(rows, return_inverse=True)
     index = np.arange(unique.size)
@@ -4529,6 +4567,7 @@ class _SafeTensorMMap:
             try:
                 # FileIO has no buffered-reader mutex inherited from another thread.
                 self._file = path.open("rb", buffering=0)
+                _ple_configure_fd(self._file.fileno())
                 header_size = struct.unpack("<Q", self._file.read(8))[0]
                 self._header = json.loads(self._file.read(header_size))
                 self._data_start = 8 + header_size
@@ -4643,6 +4682,10 @@ class _SafeTensorMMap:
     @staticmethod
     def to_mx(copied: np.ndarray, dtype: str) -> mx.array:
         if dtype == "BF16":
+            arr = mx.array(copied)
+            view = getattr(arr, "view", None)
+            if view is not None:
+                return view(mx.bfloat16)
             values = (copied.astype(np.uint32) << np.uint32(16)).view(np.float32)
             return mx.array(values).astype(mx.bfloat16)
         if dtype == "F8_E4M3":
@@ -4656,8 +4699,8 @@ class _SafeTensorMMap:
         """Ask the kernel to start reading these rows' pages now.
 
         Copying the rows faults their missing pages in one at a time. Advised
-        first, the kernel reads all of them concurrently; resident pages cost
-        one system call.
+        first, the kernel reads all of them concurrently; contiguous pages are
+        coalesced into single madvise calls.
         """
         self._require_owner()
         with self._resource_lock:
@@ -4667,9 +4710,12 @@ class _SafeTensorMMap:
             start, end = entry["data_offsets"]
             row_bytes = (end - start) // entry["shape"][0]
             offsets = self._data_start + start + np.asarray(rows, np.int64) * row_bytes
-            pages = offsets // _PLE_PAGE_SIZE * _PLE_PAGE_SIZE
-            for page, row_end in zip(pages.tolist(), (offsets + row_bytes).tolist()):
-                self._mapping.madvise(mmap.MADV_WILLNEED, page, row_end - page)
+            if offsets.size == 0:
+                return
+            pages = np.concatenate(
+                (offsets // _PLE_PAGE_SIZE, (offsets + row_bytes - 1) // _PLE_PAGE_SIZE)
+            )
+            _ple_advise_page_runs(self._mapping, pages)
 
     def _prefetch_missing_pages(self, row_indices, base_offset, row_bytes) -> bool:
         """Prefetch unmarked pages; return whether all were already marked."""
@@ -5029,31 +5075,31 @@ class DiskBackedShardedEmbedding(nn.Module):
             with reader._resource_lock:
                 if reader._mapping is None:
                     raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-                pages = np.unique(
-                    np.concatenate(
-                        (
-                            row_offsets // _PLE_PAGE_SIZE,
-                            (row_offsets + width - 1) // _PLE_PAGE_SIZE,
-                        )
+                pages = np.concatenate(
+                    (
+                        row_offsets // _PLE_PAGE_SIZE,
+                        (row_offsets + width - 1) // _PLE_PAGE_SIZE,
                     )
                 )
-                for page in pages.tolist():
-                    reader._mapping.madvise(
-                        mmap.MADV_WILLNEED, page * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
-                    )
+                _ple_advise_page_runs(reader._mapping, pages)
         buffers: dict[int, np.ndarray] = {}
         for family, reader, mask, row_offsets, width in reads:
             out = buffers.setdefault(family, np.empty((host.size, width), dtype=np.uint8))
             with reader._resource_lock:
                 if reader._mapping is None:
                     raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-                mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
+                mm_view = memoryview(reader._mapping)
+                dst_view = memoryview(out).cast("B")
+                dst_indices = np.flatnonzero(mask).tolist()
                 try:
-                    out[mask] = mapped[
-                        row_offsets[:, None] + np.arange(width, dtype=np.int64)
-                    ]
+                    for dst_i, off in zip(dst_indices, row_offsets.tolist()):
+                        dst_start = dst_i * width
+                        dst_view[dst_start : dst_start + width] = mm_view[
+                            off : off + width
+                        ]
                 finally:
-                    del mapped
+                    dst_view.release()
+                    mm_view.release()
         return {family: out.view(np_types[dtypes[family]]) for family, out in buffers.items()}
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
@@ -5202,11 +5248,14 @@ class DiskBackedShardedEmbedding(nn.Module):
             raise IndexError("embedding index is outside the sharded vocabulary")
         return host
 
-    def prefetch(self, indices: mx.array) -> None:
-        """Assemble a chunk's rows on the prefetch worker; a later call with the same indices consumes them."""
-        host = self._host_indices(indices)
+    def prefetch_host(self, host: np.ndarray, *, small: bool = False) -> None:
+        """Assemble host-known row indices on the prefetch worker (zero MLX calls)."""
+        self._require_owner()
+        host = np.asarray(host, dtype=np.int64).reshape(-1)
         if host.size == 0:
             return
+        if int(host.min()) < 0 or int(host.max()) >= self.shard_offsets[-1]:
+            raise IndexError("embedding index is outside the sharded vocabulary")
         with self._prefetch_lock:
             if self._prefetch_closed:
                 return
@@ -5220,10 +5269,24 @@ class DiskBackedShardedEmbedding(nn.Module):
             while len(self._pending) >= 2:
                 _, future = self._pending.pop(next(iter(self._pending)))
                 future.cancel()
+            worker_fn = (
+                self._assemble_small_or_full
+                if (small and host.size <= _PLE_SMALL_GATHER_ROWS)
+                else self._assemble
+            )
             self._pending[key] = (
                 plan,
-                self._prefetch_executor.submit(self._assemble, host, plan),
+                self._prefetch_executor.submit(worker_fn, host, plan),
             )
+
+    def _assemble_small_or_full(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
+        buffers = self._assemble_small(host, plan)
+        return buffers if buffers is not None else self._assemble(host, plan)
+
+    def prefetch(self, indices: mx.array) -> None:
+        """Assemble a chunk's rows on the prefetch worker; a later call with the same indices consumes them."""
+        host = self._host_indices(indices)
+        self.prefetch_host(host, small=False)
 
     def __call__(self, indices: mx.array) -> mx.array:
         self._require_owner()
@@ -5252,23 +5315,31 @@ class DiskBackedShardedEmbedding(nn.Module):
     def _gather_owned(self, host, shape, small=False):
         if host.size == 0:
             return mx.zeros((*shape, self.dims), dtype=self.weight_scale.dtype)
+        inverse = None
+        gather_host = host
         pending = self._pending.pop(host.tobytes(), None)
         if pending is not None:
             plan, buffers = pending[0], pending[1].result()
             self.last_prefetch_hit = True
         else:
             self.last_prefetch_hit = False
-            plan = self._plan(host)
+            if host.size > 8:
+                unique_host, inv = np.unique(host, return_inverse=True)
+                if unique_host.size < host.size:
+                    gather_host = unique_host
+                    inverse = inv
+            plan = self._plan(gather_host)
             if plan is None:
                 return self._gather_per_shard([int(index) for index in host], shape)
             buffers = None
-            if small and host.size <= _PLE_SMALL_GATHER_ROWS:
-                buffers = self._assemble_small(host, plan)
+            if small and gather_host.size <= _PLE_SMALL_GATHER_ROWS:
+                buffers = self._assemble_small(gather_host, plan)
             if buffers is None:
-                buffers = self._assemble(host, plan)
+                buffers = self._assemble(gather_host, plan)
         _, _, touched, _, families, dtypes, bits, group_size, mode = plan
         self.last_touched_shards = tuple(touched)
         self.rows_read = int(host.size)
+        self.unique_rows_read = int(gather_host.size)
         arrays = [_SafeTensorMMap.to_mx(buffers[family], dtypes[family]) for family in families]
         self.last_uploads = len(arrays)
         values = arrays[0]
@@ -5284,6 +5355,8 @@ class DiskBackedShardedEmbedding(nn.Module):
         # Decode in the checkpoint's scale dtype. bf16 rows times an fp16
         # scale promote to fp32.
         values = values.astype(self.weight_scale.dtype) * self.weight_scale
+        if inverse is not None:
+            values = mx.take(values, mx.array(inverse.astype(np.int32)), axis=0)
         return values.reshape(*shape, self.dims)
 
     def _gather_per_shard(self, host_indices: list[int], shape) -> mx.array:
@@ -5387,18 +5460,19 @@ def _shard_gather_kernel(window: int):
             for k in range(window)
         )
         source = f"""
-        uint n = thread_position_in_grid.x;
-        uint rows = threads_per_grid.x;
+        uint lane = thread_position_in_threadgroup.x;
+        uint n = threadgroup_position_in_grid.y;
+        uint rows = threadgroups_per_grid.y;
         int64_t row = idx[n];
         const device uint32_t* w;
         const device T* sc;
         const device T* bi;
         int64_t local;
 {select}
-        for (int j = 0; j < WORDS; ++j) {{
+        for (int j = int(lane); j < WORDS; j += 32) {{
             packed[n * WORDS + j] = w[local * WORDS + j];
         }}
-        for (int g = 0; g < GROUPS; ++g) {{
+        for (int g = int(lane); g < GROUPS; g += 32) {{
             sb[n * GROUPS + g] = sc[local * GROUPS + g];
             sb[(rows + n) * GROUPS + g] = bi[local * GROUPS + g];
         }}
@@ -5427,12 +5501,13 @@ def _dense_shard_gather_kernel(window: int):
             for k in range(window)
         )
         source = f"""
-        uint n = thread_position_in_grid.x;
+        uint lane = thread_position_in_threadgroup.x;
+        uint n = threadgroup_position_in_grid.y;
         int64_t row = idx[n];
         const device T* w;
         int64_t local;
 {select}
-        for (int j = 0; j < DIMS; ++j) {{
+        for (int j = int(lane); j < DIMS; j += 32) {{
             out[n * DIMS + j] = w[local * DIMS + j];
         }}
 """
@@ -5601,8 +5676,8 @@ class ShardedEmbedding(nn.Module):
                 gathered = _dense_shard_gather_kernel(stop - start)(
                     inputs=[columns[column], offsets, *(view[0] for view in views)],
                     template=[("T", weight_dtype), ("DIMS", self.dims)],
-                    grid=(rows, 1, 1),
-                    threadgroup=(min(rows, 64), 1, 1),
+                    grid=(32, rows, 1),
+                    threadgroup=(32, 1, 1),
                     output_shapes=[(rows, self.dims)],
                     output_dtypes=[weight_dtype],
                 )[0]
@@ -5632,8 +5707,8 @@ class ShardedEmbedding(nn.Module):
                     ("WORDS", words),
                     ("GROUPS", groups),
                 ],
-                grid=(rows, 1, 1),
-                threadgroup=(min(rows, 64), 1, 1),
+                grid=(32, rows, 1),
+                threadgroup=(32, 1, 1),
                 output_shapes=[(rows, words), (2, rows, groups)],
                 output_dtypes=[first.weight.dtype, first.scales.dtype],
             )
@@ -6043,6 +6118,17 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             )
         return np.asarray(cache[3]).astype(np.int64)
 
+    def prefetch_host(self, tokens: np.ndarray, cache: Optional[ArraysCache]) -> None:
+        """Start assembling rows for host-known tokens on the background worker."""
+        prefetch_fn = getattr(self.ngram_embedding, "prefetch_host", None)
+        if prefetch_fn is None:
+            return
+        history = np.concatenate(
+            [self._host_previous_context(tokens, cache), tokens], axis=-1
+        )
+        indices = self._host_ngram_indices(history, tokens.shape[1]).reshape(-1)
+        prefetch_fn(indices, small=True)
+
     def _call_host(self, input_ids: mx.array, cache: Optional[ArraysCache]):
         """``__call__`` for an SSD-backed table, hashing the rows on the host.
 
@@ -6052,6 +6138,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         them; hashing on the device would also wait for the layers queued
         before this one (and one more device round trip)."""
         tokens = np.asarray(input_ids).astype(np.int64)
+        chained = getattr(self, "_pending_ple_prefetch", None)
+        if chained:
+            object.__setattr__(self, "_pending_ple_prefetch", None)
+            for next_emb, next_cache in chained:
+                next_emb.prefetch_host(tokens, next_cache)
         history = np.concatenate(
             [self._host_previous_context(tokens, cache), tokens], axis=-1
         )
@@ -6466,11 +6557,22 @@ class Qwen4ExpModel(nn.Module):
             and hidden_states.shape[0] * hidden_states.shape[1]
             <= _EAGER_DISPATCH_MAX_ROWS
         )
-        if inputs is not None:
+        if inputs is not None and self._ple_layer_ids:
             for index in self._ple_layer_ids:
                 self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
                     inputs, cache[index]
                 )
+            if len(self._ple_layer_ids) > 1:
+                first_emb = self.layers[self._ple_layer_ids[0]]["ple"].ple_embedding
+                if hasattr(first_emb.ngram_embedding, "gather_host"):
+                    object.__setattr__(
+                        first_emb,
+                        "_pending_ple_prefetch",
+                        [
+                            (self.layers[idx]["ple"].ple_embedding, cache[idx])
+                            for idx in self._ple_layer_ids[1:]
+                        ],
+                    )
         write = None
         block = hidden_states
         layout = packed_rows.current()

@@ -548,6 +548,61 @@ _RMS_NORM_GATED_64_SOURCE = """
     out[base + lane + 32] = T_IO(v1 * inv_rms * float(weight[wbase + lane + 32]));
 """
 
+_DUAL_RMS_NORM_CONCAT_SOURCE = """
+    // Single-pass dual RMSNorm + last-axis concat for MTP (enorm(a) || hnorm(b)).
+    // a, b: [N, D], wa, wb: [D] -> out: [N, 2 * D]
+    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint N = a_shape[0];
+    const uint D = a_shape[1];
+    if (row >= N) return;
+
+    const size_t in_base = size_t(row) * D;
+    float a_buf[MAX_K];
+    float b_buf[MAX_K];
+    float sum_a = 0.0f;
+    float sum_b = 0.0f;
+    uint k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        float av = float(a[in_base + col]);
+        float bv = float(b[in_base + col]);
+        a_buf[k] = av;
+        b_buf[k] = bv;
+        sum_a = fma(av, av, sum_a);
+        sum_b = fma(bv, bv, sum_b);
+    }
+
+    threadgroup float sg_a[8];
+    threadgroup float sg_b[8];
+    float sa = simd_sum(sum_a);
+    float sb = simd_sum(sum_b);
+    if ((tid & 31) == 0) {
+        sg_a[tid >> 5] = sa;
+        sg_b[tid >> 5] = sb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot_a = (tid < 8) ? sg_a[tid] : 0.0f;
+    float tot_b = (tid < 8) ? sg_b[tid] : 0.0f;
+    tot_a = simd_sum(tot_a);
+    tot_b = simd_sum(tot_b);
+    if (tid == 0) {
+        sg_a[0] = rsqrt(tot_a / float(D) + eps[0]);
+        sg_b[0] = rsqrt(tot_b / float(D) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_a = sg_a[0];
+    const float inv_b = sg_b[0];
+
+    const size_t out_base = size_t(row) * (2 * D);
+    k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        out[out_base + col] = T_IO(a_buf[k] * inv_a * float(wa[col]));
+        out[out_base + D + col] = T_IO(b_buf[k] * inv_b * float(wb[col]));
+    }
+"""
+
 _CLAMPED_RELU2_SOURCE = """
     const uint idx = thread_position_in_grid.x;
     const uint total = x_shape[0];
@@ -978,6 +1033,43 @@ inline float dot32_fp4_f4(
     return (s.x + s.y) + (s.z + s.w);
 }
 
+inline void decode8_fp4_f4(uint word, thread float4 &lo, thread float4 &hi) {
+    uint u0 = word;
+    ushort4 h0 = ushort4(
+        ushort(((u0 & 0x0007u) << 9) | ((u0 & 0x0008u) << 12)),
+        ushort(((u0 & 0x0070u) << 5) | ((u0 & 0x0080u) <<  8)),
+        ushort(((u0 & 0x0700u) << 1) | ((u0 & 0x0800u) <<  4)),
+        ushort(((u0 & 0x7000u) >> 3) |  (u0 & 0x8000u))
+    );
+    uint u1 = word >> 16;
+    ushort4 h1 = ushort4(
+        ushort(((u1 & 0x0007u) << 9) | ((u1 & 0x0008u) << 12)),
+        ushort(((u1 & 0x0070u) << 5) | ((u1 & 0x0080u) <<  8)),
+        ushort(((u1 & 0x0700u) << 1) | ((u1 & 0x0800u) <<  4)),
+        ushort(((u1 & 0x7000u) >> 3) |  (u1 & 0x8000u))
+    );
+    lo = float4(as_type<half4>(h0));
+    hi = float4(as_type<half4>(h1));
+}
+
+inline float dot32_decoded_f4(
+    float4 d0, float4 d1, float4 d2, float4 d3,
+    float4 d4, float4 d5, float4 d6, float4 d7,
+    float4 a0, float4 a1, float4 a2, float4 a3,
+    float4 a4, float4 a5, float4 a6, float4 a7
+) {
+    float4 s = float4(0.0f);
+    s = fma(a0, d0, s);
+    s = fma(a1, d1, s);
+    s = fma(a2, d2, s);
+    s = fma(a3, d3, s);
+    s = fma(a4, d4, s);
+    s = fma(a5, d5, s);
+    s = fma(a6, d6, s);
+    s = fma(a7, d7, s);
+    return (s.x + s.y) + (s.z + s.w);
+}
+
 inline void unpack_bf16x8(uint4 u, thread float4 &lo, thread float4 &hi) {
     lo = float4(
         as_type<float>(u.x << 16),
@@ -1269,6 +1361,509 @@ def mxfp4_w2_weighted_sum(
         output_shapes=[(b, t, n_out)],
         output_dtypes=[mx.bfloat16],
     )[0]
+
+
+_GROUP_EXPERT_ROUTES_SOURCE = """
+    // Zero-sync single-threadgroup bitonic sort grouping route slots by expert.
+    // Grid: (NT, 1, 1), threadgroup: (NT, 1, 1), NT in {64, 128, 256}, S <= NT.
+    const uint tid = thread_position_in_threadgroup.x;
+    threadgroup uint64_t keys[NT];
+    if (tid < uint(S)) {
+        uint exp_id = uint(indices[tid]);
+        keys[tid] = (uint64_t(exp_id) << 16) | uint64_t(tid);
+    } else {
+        keys[tid] = 0xFFFFFFFFFFFFFFFFULL;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint size = 2u; size <= uint(NT); size <<= 1) {
+        const bool asc = ((tid & size) == 0u);
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            const uint partner = tid ^ stride;
+            if (partner > tid) {
+                uint64_t a = keys[tid];
+                uint64_t b = keys[partner];
+                if (asc ? (a > b) : (a < b)) {
+                    keys[tid] = b;
+                    keys[partner] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    threadgroup uint is_start[NT];
+    uint my_exp = 0xFFFFFFFFu;
+    if (tid < uint(S)) {
+        uint64_t kv = keys[tid];
+        my_exp = uint(kv >> 16);
+        sorted_slots[tid] = uint(kv & 0xFFFFu);
+        uint prev_exp = (tid == 0u) ? 0xFFFFFFFFu : uint(keys[tid - 1u] >> 16);
+        is_start[tid] = (tid == 0u || my_exp != prev_exp) ? 1u : 0u;
+    } else {
+        is_start[tid] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint NSG = uint(NT) / 32u;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint v = is_start[tid];
+    const uint sg_incl = simd_prefix_inclusive_sum(v);
+    threadgroup uint sg_totals[8];
+    if (lane == 31u) {
+        sg_totals[sg] = sg_incl;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_offset = 0u;
+    for (uint s = 0u; s < sg; ++s) {
+        sg_offset += sg_totals[s];
+    }
+    const uint incl = sg_offset + sg_incl;
+    uint total_groups = 0u;
+    for (uint s = 0u; s < NSG; ++s) {
+        total_groups += sg_totals[s];
+    }
+
+    if (tid < uint(S) && tid >= total_groups) {
+        unique_experts[tid] = 0xFFFFFFFFu;
+        group_offsets[tid] = uint(S);
+    }
+    if (tid == 0u) {
+        group_offsets[S] = uint(S);
+        group_count[0] = total_groups;
+    }
+    if (tid < uint(S) && v == 1u) {
+        const uint g = incl - 1u;
+        unique_experts[g] = my_exp;
+        group_offsets[g] = tid;
+    }
+"""
+
+_MXFP4_RELU2_GROUPED_SOURCE = """
+    // Zero-sync expert-grouped MXFP4 w1 + clamped ReLU2 across co-activated tokens.
+    // Loads each unique expert's quantized weight once per tile of up to TILE_C=4 tokens.
+    // 0.0-ULP bit-identical to _MXFP4_RELU2.
+    constexpr uint TILE_C = 4;
+    constexpr uint NUM_SG = 4;
+    constexpr uint R_PER_LG = 2;
+    constexpr uint TGS = NUM_SG * 32;
+    constexpr uint ROWS_PER_TG = NUM_SG * 4 * R_PER_LG;
+    constexpr uint G = K / 32;
+    constexpr uint X_F4 = K / 4;
+    constexpr uint G_ITERS = G / 8;
+
+    const uint g_idx_tg = threadgroup_position_in_grid.y;
+    if (g_idx_tg >= group_count[0]) return;
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_x = threadgroup_position_in_grid.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31;
+    const uint lg = lane >> 3;
+    const uint rlane = lane & 7;
+
+    const uint expert = unique_experts[g_idx_tg];
+    const uint start = group_offsets[g_idx_tg];
+    const uint end = group_offsets[g_idx_tg + 1u];
+
+    const uint row_base = tg_x * ROWS_PER_TG + (sg * 4 + lg) * R_PER_LG;
+    const size_t exp_row_base = size_t(expert) * N + row_base;
+    const device uint4* w4 = (const device uint4*)weight;
+    const float lim = limit[0];
+    const float inv_lim = 1.0f / lim;
+
+    threadgroup bfloat4 x_sh[TILE_C][G][8];
+
+    for (uint c0 = start; c0 < end; c0 += TILE_C) {
+        const uint tc = min(TILE_C, end - c0);
+        uint slots_c[TILE_C];
+        for (uint c = 0; c < tc; ++c) {
+            const uint sl = sorted_slots[c0 + c];
+            slots_c[c] = sl;
+            const uint tok = sl / TOPK;
+            const device bfloat4* x4 = (const device bfloat4*)(x + size_t(tok) * K);
+            for (uint idx4 = tid; idx4 < X_F4; idx4 += TGS) {
+                x_sh[c][idx4 >> 3][idx4 & 7] = x4[idx4];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float acc[R_PER_LG][TILE_C];
+        #pragma unroll
+        for (uint r = 0; r < R_PER_LG; ++r) {
+            #pragma unroll
+            for (uint c = 0; c < TILE_C; ++c) {
+                acc[r][c] = 0.0f;
+            }
+        }
+
+        #pragma unroll
+        for (uint gi = 0; gi < G_ITERS; ++gi) {
+            const uint g = rlane + gi * 8;
+            #pragma unroll
+            for (uint r = 0; r < R_PER_LG; ++r) {
+                const size_t idx = (exp_row_base + r) * G + g;
+                const uint4 w = w4[idx];
+                const float scale = e8m0_to_float(uint(scales[idx]));
+                float4 d0, d1, d2, d3, d4, d5, d6, d7;
+                decode8_fp4_f4(w.x, d0, d1);
+                decode8_fp4_f4(w.y, d2, d3);
+                decode8_fp4_f4(w.z, d4, d5);
+                decode8_fp4_f4(w.w, d6, d7);
+                for (uint c = 0; c < tc; ++c) {
+                    const float dot = dot32_decoded_f4(
+                        d0, d1, d2, d3, d4, d5, d6, d7,
+                        float4(x_sh[c][g][0]), float4(x_sh[c][g][1]),
+                        float4(x_sh[c][g][2]), float4(x_sh[c][g][3]),
+                        float4(x_sh[c][g][4]), float4(x_sh[c][g][5]),
+                        float4(x_sh[c][g][6]), float4(x_sh[c][g][7])
+                    );
+                    acc[r][c] = fma(dot * 16384.0f, scale, acc[r][c]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (uint r = 0; r < R_PER_LG; ++r) {
+            for (uint c = 0; c < tc; ++c) {
+                float v = acc[r][c];
+                v += simd_shuffle_xor(v, 4);
+                v += simd_shuffle_xor(v, 2);
+                v += simd_shuffle_xor(v, 1);
+                if (rlane == 0) {
+                    float z = float(bfloat(v));
+                    const size_t out_pos = size_t(slots_c[c]) * N + row_base + r;
+                    if (z > 0.0f) {
+                        z = float(bfloat(lim * tanh(z * inv_lim)));
+                        out[out_pos] = bfloat(z * z);
+                    } else {
+                        out[out_pos] = bfloat(0.0f);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+_MXFP4_DOWN_GROUPED_SOURCE = """
+    // Zero-sync expert-grouped MXFP4 w2 down-projection across co-activated tokens.
+    // Streams K_IN in 32-group (1024-bf16) TG-cached tiles, loading w2 once per
+    // tile of up to TILE_C=4 co-activated tokens.
+    constexpr uint TILE_C = 4;
+    constexpr uint NUM_SG = 4;
+    constexpr uint R_PER_SG = 4;
+    constexpr uint ROWS_PER_TG = NUM_SG * R_PER_SG;
+    constexpr uint G_IN = K_IN / 32;
+    constexpr uint G_ITERS = G_IN / 32;
+
+    const uint g_idx_tg = threadgroup_position_in_grid.y;
+    if (g_idx_tg >= group_count[0]) return;
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_x = threadgroup_position_in_grid.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31;
+
+    const uint expert = unique_experts[g_idx_tg];
+    const uint start = group_offsets[g_idx_tg];
+    const uint end = group_offsets[g_idx_tg + 1u];
+
+    const uint row_base = tg_x * ROWS_PER_TG + sg * R_PER_SG;
+    const size_t exp_row_base = size_t(expert) * N_OUT + row_base;
+    const device uint4* w4 = (const device uint4*)weight;
+
+    threadgroup uint4 h_sh[TILE_C][32][4];
+
+    for (uint c0 = start; c0 < end; c0 += TILE_C) {
+        const uint tc = min(TILE_C, end - c0);
+        uint slots_c[TILE_C];
+        for (uint c = 0; c < tc; ++c) {
+            slots_c[c] = sorted_slots[c0 + c];
+        }
+
+        float acc[R_PER_SG][TILE_C];
+        #pragma unroll
+        for (uint r = 0; r < R_PER_SG; ++r) {
+            #pragma unroll
+            for (uint c = 0; c < TILE_C; ++c) {
+                acc[r][c] = 0.0f;
+            }
+        }
+
+        #pragma unroll
+        for (uint gi = 0; gi < G_ITERS; ++gi) {
+            for (uint c = 0; c < tc; ++c) {
+                const device uint4* hu4 = (const device uint4*)(h + size_t(slots_c[c]) * K_IN);
+                h_sh[c][tid >> 2][tid & 3] = hu4[gi * 128 + tid];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint g = lane + gi * 32;
+            #pragma unroll
+            for (uint r = 0; r < R_PER_SG; ++r) {
+                const size_t idx = (exp_row_base + r) * G_IN + g;
+                const uint4 w = w4[idx];
+                const float scale = e8m0_to_float(uint(scales[idx]));
+                float4 d0, d1, d2, d3, d4, d5, d6, d7;
+                decode8_fp4_f4(w.x, d0, d1);
+                decode8_fp4_f4(w.y, d2, d3);
+                decode8_fp4_f4(w.z, d4, d5);
+                decode8_fp4_f4(w.w, d6, d7);
+                for (uint c = 0; c < tc; ++c) {
+                    float4 a0, a1, a2, a3, a4, a5, a6, a7;
+                    unpack_bf16x8(h_sh[c][lane][0], a0, a1);
+                    unpack_bf16x8(h_sh[c][lane][1], a2, a3);
+                    unpack_bf16x8(h_sh[c][lane][2], a4, a5);
+                    unpack_bf16x8(h_sh[c][lane][3], a6, a7);
+                    const float dot = dot32_decoded_f4(
+                        d0, d1, d2, d3, d4, d5, d6, d7,
+                        a0, a1, a2, a3, a4, a5, a6, a7
+                    );
+                    acc[r][c] = fma(dot * 16384.0f, scale, acc[r][c]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        #pragma unroll
+        for (uint r = 0; r < R_PER_SG; ++r) {
+            for (uint c = 0; c < tc; ++c) {
+                const float v = simd_sum(acc[r][c]);
+                if (lane == 0) {
+                    y_slots[size_t(slots_c[c]) * N_OUT + row_base + r] = bfloat(v);
+                }
+            }
+        }
+    }
+"""
+
+_MXFP4_SLOT_WEIGHTED_SUM_SOURCE = """
+    // Exact slot-order weighted sum over top_k routed outputs [M, TOPK, N_OUT].
+    // Grid: (ceil(N_OUT / 256) * 256, M, 1), threadgroup: (256, 1, 1).
+    const uint col = thread_position_in_grid.x;
+    const uint tok = threadgroup_position_in_grid.y;
+    if (col >= uint(N_OUT)) return;
+
+    float total = 0.0f;
+    const size_t base = size_t(tok) * TOPK;
+    for (uint k = 0; k < uint(TOPK); ++k) {
+        const float yv = float(y_slots[(base + k) * N_OUT + col]);
+        const float sv = float(scores[base + k]);
+        total = fma(yv, sv, total);
+    }
+    out[size_t(tok) * N_OUT + col] = bfloat(total);
+"""
+
+
+def group_expert_routes(
+    indices: mx.array,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Group route slots by expert ID on GPU without host synchronization.
+
+    Returns ``(unique_experts [S], group_offsets [S+1], sorted_slots [S],
+    group_count [1])`` for ``S = indices.size <= 256``.
+    """
+    s = int(indices.size)
+    if not 1 <= s <= 256:
+        raise ValueError(f"group_expert_routes expects 1 <= S <= 256, got {s}")
+    nt = 64 if s <= 64 else (128 if s <= 128 else 256)
+    kernel = _get_kernel(
+        "ml5_group_expert_routes",
+        ["indices"],
+        ["unique_experts", "group_offsets", "sorted_slots", "group_count"],
+        _GROUP_EXPERT_ROUTES_SOURCE,
+    )
+    unique_experts, group_offsets, sorted_slots, group_count = kernel(
+        inputs=[mx.contiguous(indices.reshape(-1).astype(mx.uint32))],
+        template=[("NT", nt), ("S", s)],
+        grid=(nt, 1, 1),
+        threadgroup=(nt, 1, 1),
+        output_shapes=[(s,), (s + 1,), (s,), (1,)],
+        output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32],
+    )
+    return unique_experts, group_offsets, sorted_slots, group_count
+
+
+def mxfp4_relu2_grouped(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    indices: mx.array,
+    limit: float,
+    grouped: tuple[mx.array, mx.array, mx.array, mx.array] | None = None,
+) -> mx.array:
+    """Zero-sync expert-grouped MXFP4 w1 + clamped ReLU2 for T=2..16 verify rows."""
+    if grouped is None:
+        grouped = group_expert_routes(indices)
+    unique_experts, group_offsets, sorted_slots, group_count = grouped
+    k = x.shape[-1]
+    n = weight.shape[1]
+    top_k = indices.shape[-1]
+    s = int(indices.size)
+    kernel = _get_kernel(
+        "ml5_mxfp4_relu2_grouped",
+        [
+            "x",
+            "weight",
+            "scales",
+            "unique_experts",
+            "group_offsets",
+            "sorted_slots",
+            "group_count",
+            "limit",
+        ],
+        ["out"],
+        _MXFP4_RELU2_GROUPED_SOURCE,
+        header=_MXFP4_HEADER,
+    )
+    return kernel(
+        inputs=[
+            x,
+            weight,
+            scales,
+            unique_experts,
+            group_offsets,
+            sorted_slots,
+            group_count,
+            mx.array([limit], dtype=mx.float32),
+        ],
+        template=[("K", k), ("N", n), ("TOPK", top_k)],
+        grid=((n // 32) * 128, s, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(*indices.shape, 1, n)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+def mxfp4_down_grouped(
+    h: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    indices: mx.array,
+    grouped: tuple[mx.array, mx.array, mx.array, mx.array] | None = None,
+) -> mx.array:
+    """Zero-sync expert-grouped MXFP4 w2 down-projection returning (*indices.shape, 1, n_out)."""
+    if grouped is None:
+        grouped = group_expert_routes(indices)
+    unique_experts, group_offsets, sorted_slots, group_count = grouped
+    s = int(indices.size)
+    k_in = h.shape[-1]
+    n_out = weight.shape[1]
+    down_kernel = _get_kernel(
+        "ml5_mxfp4_down_grouped",
+        [
+            "h",
+            "weight",
+            "scales",
+            "unique_experts",
+            "group_offsets",
+            "sorted_slots",
+            "group_count",
+        ],
+        ["y_slots"],
+        _MXFP4_DOWN_GROUPED_SOURCE,
+        header=_MXFP4_HEADER,
+    )
+    (y_slots,) = down_kernel(
+        inputs=[
+            h,
+            weight,
+            scales,
+            unique_experts,
+            group_offsets,
+            sorted_slots,
+            group_count,
+        ],
+        template=[("K_IN", k_in), ("N_OUT", n_out)],
+        grid=((n_out // 16) * 128, s, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(*indices.shape, 1, n_out)],
+        output_dtypes=[mx.bfloat16],
+    )
+    return y_slots
+
+
+def mxfp4_w2_grouped_weighted_sum(
+    h: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    indices: mx.array,
+    scores: mx.array,
+    grouped: tuple[mx.array, mx.array, mx.array, mx.array] | None = None,
+) -> mx.array:
+    """Zero-sync expert-grouped MXFP4 w2 + exact slot-order weighted sum."""
+    if grouped is None:
+        grouped = group_expert_routes(indices)
+    b, t, top_k = indices.shape
+    m = b * t
+    n_out = weight.shape[1]
+    y_slots = mxfp4_down_grouped(h, weight, scales, indices, grouped=grouped)
+    sum_kernel = _get_kernel(
+        "ml5_mxfp4_slot_weighted_sum",
+        ["y_slots", "scores"],
+        ["out"],
+        _MXFP4_SLOT_WEIGHTED_SUM_SOURCE,
+    )
+    grid_x = ((n_out + 255) // 256) * 256
+    (out,) = sum_kernel(
+        inputs=[y_slots, mx.contiguous(scores.astype(mx.float32))],
+        template=[("N_OUT", n_out), ("TOPK", top_k)],
+        grid=(grid_x, m, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, t, n_out)],
+        output_dtypes=[mx.bfloat16],
+    )
+    return out
+
+
+def dual_rms_norm_concat(
+    a: mx.array,
+    wa: mx.array,
+    b: mx.array,
+    wb: mx.array,
+    eps: float,
+) -> mx.array:
+    """Fused RMSNorm(a, wa) || RMSNorm(b, wb) along the last axis in one pass."""
+    orig_shape = a.shape
+    hidden = orig_shape[-1]
+    num_rows = a.size // hidden
+    if (
+        mx.default_device() != mx.gpu
+        or hidden > 8192
+        or num_rows == 0
+        or a.dtype != b.dtype
+        or a.shape != b.shape
+    ):
+        return mx.concatenate(
+            [mx.fast.rms_norm(a, wa, eps), mx.fast.rms_norm(b, wb, eps)], axis=-1
+        )
+    kernel = _get_kernel(
+        "ml5_dual_rms_norm_concat",
+        ["a", "wa", "b", "wb", "eps"],
+        ["out"],
+        _DUAL_RMS_NORM_CONCAT_SOURCE,
+    )
+    (out,) = kernel(
+        inputs=[
+            mx.contiguous(a.reshape(num_rows, hidden)),
+            mx.contiguous(wa),
+            mx.contiguous(b.reshape(num_rows, hidden)),
+            mx.contiguous(wb),
+            mx.array([eps], dtype=mx.float32),
+        ],
+        template=[
+            ("T_IO", a.dtype),
+            ("MAX_K", 16 if hidden <= 4096 else 32),
+        ],
+        grid=(256, num_rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(num_rows, 2 * hidden)],
+        output_dtypes=[a.dtype],
+    )
+    return out.reshape(*orig_shape[:-1], 2 * hidden)
 
 
 _AFFINE_HEAD_M1_U4 = """

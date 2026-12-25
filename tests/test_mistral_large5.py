@@ -2268,3 +2268,90 @@ def test_flash_affine_q4_decode_head_and_verify_window_cap() -> None:
     lm.attach_mtp()
     lm.configure_mtp(True, depth=3)
     assert lm._omlx_mtp_max_verify_rows == 16
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    "k_lat,n_inter",
+    [(768, 4096), (1536, 3072), (1536, 7168)],
+)
+@pytest.mark.parametrize("seq_len", [2, 4, 8, 16])
+def test_mxfp4_grouped_relu2_and_w2_parity_nano_and_flash(
+    k_lat: int, n_inter: int, seq_len: int
+) -> None:
+    """Zero-sync GPU expert-grouped MXFP4 w1 matches mxfp4_relu2 at 0.0 ULP and w2 matches mxfp4_down/weighted_sum."""
+    from omlx.patches.mistral_large5.kernels import (
+        group_expert_routes,
+        mxfp4_down,
+        mxfp4_down_grouped,
+        mxfp4_relu2,
+        mxfp4_relu2_grouped,
+        mxfp4_w2_grouped_weighted_sum,
+        mxfp4_w2_weighted_sum,
+    )
+
+    experts, top_k = 16, 10
+    mlp = SwitchClampedReLU2MLP(k_lat, n_inter, experts, clamp_scale=16.0)
+    mx.random.seed(1500 + k_lat + n_inter + seq_len)
+    mlp.w1.weight = (mx.random.normal((experts, n_inter, k_lat)) * 0.04).astype(mx.bfloat16)
+    mlp.w2.weight = (mx.random.normal((experts, k_lat, n_inter)) * 0.04).astype(mx.bfloat16)
+    nn.quantize(mlp, group_size=32, bits=4, mode="mxfp4")
+    x = (mx.random.normal((1, seq_len, k_lat)) * 0.5).astype(mx.bfloat16)
+    # Co-activated expert routes across verify rows.
+    logits = mx.random.normal((1, seq_len, experts))
+    indices = mx.argpartition(-logits, kth=top_k - 1, axis=-1)[..., :top_k].astype(mx.uint32)
+    scores = mx.softmax(mx.random.normal((1, seq_len, top_k)), axis=-1).astype(mx.float32)
+    mx.eval(mlp.parameters(), x, indices, scores)
+
+    x5 = mx.expand_dims(x, (-2, -3))
+    grouped = group_expert_routes(indices)
+    h_ref = mxfp4_relu2(x5, mlp.w1.weight, mlp.w1.scales, indices, 16.0)
+    h_grp = mxfp4_relu2_grouped(
+        x5, mlp.w1.weight, mlp.w1.scales, indices, 16.0, grouped=grouped
+    )
+    y_ref = mxfp4_down(h_ref, mlp.w2.weight, mlp.w2.scales, indices)
+    y_grp = mxfp4_down_grouped(
+        h_ref, mlp.w2.weight, mlp.w2.scales, indices, grouped=grouped
+    )
+    sum_ref = mxfp4_w2_weighted_sum(h_ref, mlp.w2.weight, mlp.w2.scales, indices, scores)
+    sum_grp = mxfp4_w2_grouped_weighted_sum(
+        h_ref, mlp.w2.weight, mlp.w2.scales, indices, scores, grouped=grouped
+    )
+    mx.eval(h_ref, h_grp, y_ref, y_grp, sum_ref, sum_grp)
+    # w1 grouped kernel is bit-for-bit identical (0.0 ULP) to mxfp4_relu2.
+    assert mx.array_equal(h_grp, h_ref).item()
+    assert mx.allclose(y_grp, y_ref, rtol=1e-2, atol=2e-2).item()
+    assert mx.allclose(sum_grp, sum_ref, rtol=1e-2, atol=2e-2).item()
+
+
+@needs_metal
+@pytest.mark.parametrize("hidden", [3072, 6144])
+@pytest.mark.parametrize("seq_len", [1, 4])
+def test_dual_rms_norm_concat_and_wide_lm_head_burst(hidden: int, seq_len: int) -> None:
+    """dual_rms_norm_concat matches RMSNorm+concat and affine_decode_head covers 16-row bursts."""
+    from omlx.patches.mistral_large5.kernels import (
+        affine_decode_head,
+        dual_rms_norm_concat,
+    )
+
+    keys = mx.random.split(mx.random.key(hidden + seq_len * 13), 4)
+    a = (mx.random.normal((1, seq_len, hidden), key=keys[0]) * 0.5).astype(mx.bfloat16)
+    b = (mx.random.normal((1, seq_len, hidden), key=keys[1]) * 0.5).astype(mx.bfloat16)
+    wa = (mx.ones((hidden,)) + 0.1 * mx.random.normal((hidden,), key=keys[2])).astype(mx.bfloat16)
+    wb = (mx.ones((hidden,)) + 0.1 * mx.random.normal((hidden,), key=keys[3])).astype(mx.bfloat16)
+    ref = mx.concatenate(
+        [mx.fast.rms_norm(a, wa, 1e-5), mx.fast.rms_norm(b, wb, 1e-5)], axis=-1
+    )
+    got = dual_rms_norm_concat(a, wa, b, wb, 1e-5)
+    mx.eval(ref, got)
+    assert mx.allclose(got, ref, rtol=1e-2, atol=1e-2).item()
+
+    if seq_len == 1 and hidden == 3072:
+        linear = nn.Linear(hidden, 2048, bias=False)
+        linear.set_dtype(mx.bfloat16)
+        q8 = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8)
+        x16 = mx.random.normal((1, 16, hidden), key=mx.random.key(999))
+        got16 = affine_decode_head(x16, q8.weight, q8.scales, q8.biases)
+        ref16 = q8(x16)
+        mx.eval(got16, ref16)
+        assert mx.allclose(got16, ref16, rtol=1e-5, atol=3e-5).item()

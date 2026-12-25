@@ -352,7 +352,7 @@ class LanguageModel(nn.Module):
                 not self.training
                 and h.dtype == mx.float32
                 and h.ndim == 3
-                and h.shape[0] * h.shape[1] <= 10
+                and h.shape[0] * h.shape[1] <= 16
                 and h.shape[2] % 512 == 0
                 and type(head) is nn.QuantizedLinear
                 and head.mode == "affine"

@@ -6284,3 +6284,116 @@ def test_kda_decode_step_5bit_row_exact_verify_bit_exact(tokens):
     assert mx.array_equal(got_y, ref_y).item()
     assert mx.array_equal(got_c, c_cur).item()
     assert mx.array_equal(got_s, s_cur).item()
+
+
+@pytest.mark.parametrize("tokens", [2, 4, 8])
+@pytest.mark.parametrize("bits", [4, 5, 8])
+@pytest.mark.parametrize("mode", ["row_exact_shared", "shared_wide", "no_shared"])
+def test_glm5_grouped_moe_gate_up_and_down_bit_exact(tokens: int, bits: int, mode: str):
+    """Zero-sync GPU expert-grouped MoE matches ungrouped decode_kernels at 0.0 ULP."""
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal GPU")
+    from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels as dk
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    if mode == "shared_wide" and not dk.fused_decode_wide_supported():
+        pytest.skip("shared_wide requires gen-15+ GPU")
+
+    mx.random.seed(2100 + tokens * 17 + bits * 5)
+    K, N, E, top_k = 1024, 512, 12, 8
+    x = (mx.random.normal((tokens, K)) * 0.3).astype(mx.bfloat16)
+    # Co-activated expert routes across tokens.
+    logits = mx.random.normal((tokens, E))
+    indices = mx.argpartition(-logits, kth=top_k - 1, axis=-1)[:, :top_k].astype(mx.uint32)
+    scores = mx.softmax(mx.random.normal((tokens, top_k)), axis=-1).astype(mx.float32)
+
+    gate_sw = SwitchLinear(K, N, E, bias=False)
+    up_sw = SwitchLinear(K, N, E, bias=False)
+    down_sw = SwitchLinear(N, K, E, bias=False)
+    gate_sw.weight = (mx.random.normal((E, N, K)) * 0.04).astype(mx.bfloat16)
+    up_sw.weight = (mx.random.normal((E, N, K)) * 0.04).astype(mx.bfloat16)
+    down_sw.weight = (mx.random.normal((E, K, N)) * 0.04).astype(mx.bfloat16)
+    gate_q = gate_sw.to_quantized(group_size=64, bits=bits, mode="affine")
+    up_q = up_sw.to_quantized(group_size=64, bits=bits, mode="affine")
+    down_q = down_sw.to_quantized(group_size=64, bits=bits, mode="affine")
+
+    sh_gate = nn.Linear(K, N, bias=False)
+    sh_up = nn.Linear(K, N, bias=False)
+    sh_down = nn.Linear(N, K, bias=False)
+    sh_gate.weight = (mx.random.normal((N, K)) * 0.04).astype(mx.bfloat16)
+    sh_up.weight = (mx.random.normal((N, K)) * 0.04).astype(mx.bfloat16)
+    sh_down.weight = (mx.random.normal((K, N)) * 0.04).astype(mx.bfloat16)
+    sh_gate_q = nn.QuantizedLinear.from_linear(sh_gate, group_size=64, bits=4)
+    sh_up_q = nn.QuantizedLinear.from_linear(sh_up, group_size=64, bits=4)
+    sh_down_q = nn.QuantizedLinear.from_linear(sh_down, group_size=64, bits=4)
+    mx.eval(
+        x, indices, scores,
+        gate_q.parameters(), up_q.parameters(), down_q.parameters(),
+        sh_gate_q.parameters(), sh_up_q.parameters(), sh_down_q.parameters(),
+    )
+
+    grouped = dk.group_expert_routes(indices)
+    if mode == "row_exact_shared":
+        ref_act = dk.moe_gate_up_swiglu(x, indices, 7.0, gate_q, up_q, sh_gate_q, sh_up_q)
+        got_act = dk.moe_gate_up_swiglu_grouped(
+            x, indices, 7.0, gate_q, up_q, sh_gate_q, sh_up_q, grouped=grouped
+        )
+        ref_y = dk.moe_down_combine(ref_act, indices, scores, down_q, sh_down_q)
+        got_y = dk.moe_down_combine_grouped(
+            got_act, indices, scores, down_q, sh_down_q, grouped=grouped
+        )
+        mx.eval(ref_act, got_act, ref_y, got_y)
+        assert mx.array_equal(got_act, ref_act).item()
+        assert mx.array_equal(got_y, ref_y).item()
+    elif mode == "shared_wide":
+        ref_r, ref_s = dk.moe_gate_up_swiglu(
+            x, indices, 7.0, gate_q, up_q, sh_gate_q, sh_up_q, shared_wide=True
+        )
+        got_r, got_s = dk.moe_gate_up_swiglu_grouped(
+            x, indices, 7.0, gate_q, up_q, sh_gate_q, sh_up_q,
+            shared_wide=True, grouped=grouped,
+        )
+        ref_y = dk.moe_down_combine(
+            ref_r, indices, scores, down_q, sh_down_q, shared_act=ref_s
+        )
+        got_y = dk.moe_down_combine_grouped(
+            got_r, indices, scores, down_q, sh_down_q, shared_act=got_s, grouped=grouped
+        )
+        mx.eval(ref_r, ref_s, got_r, got_s, ref_y, got_y)
+        assert mx.array_equal(got_r, ref_r).item()
+        assert mx.array_equal(got_s, ref_s).item()
+        assert mx.array_equal(got_y, ref_y).item()
+    else:
+        ref_act = dk.moe_gate_up_swiglu(x, indices, 7.0, gate_q, up_q)
+        got_act = dk.moe_gate_up_swiglu_grouped(
+            x, indices, 7.0, gate_q, up_q, grouped=grouped
+        )
+        ref_y = dk.moe_down_combine(ref_act, indices, scores, down_q)
+        got_y = dk.moe_down_combine_grouped(
+            got_act, indices, scores, down_q, grouped=grouped
+        )
+        mx.eval(ref_act, got_act, ref_y, got_y)
+        assert mx.array_equal(got_act, ref_act).item()
+        assert mx.array_equal(got_y, ref_y).item()
+
+
+@pytest.mark.parametrize("hidden", [2048, 4096])
+@pytest.mark.parametrize("rows", [1, 4])
+def test_glm5_dual_rms_norm_concat_bit_exact(hidden: int, rows: int):
+    """dual_rms_norm_concat matches MLX rms_norm + concat bit-for-bit (0.0 ULP)."""
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal GPU")
+    from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels as dk
+
+    mx.random.seed(3300 + hidden + rows)
+    a = (mx.random.normal((1, rows, hidden)) * 0.5).astype(mx.bfloat16)
+    b = (mx.random.normal((1, rows, hidden)) * 0.5).astype(mx.bfloat16)
+    wa = (mx.ones((hidden,)) + 0.1 * mx.random.normal((hidden,))).astype(mx.bfloat16)
+    wb = (mx.ones((hidden,)) + 0.1 * mx.random.normal((hidden,))).astype(mx.bfloat16)
+    ref = mx.concatenate(
+        [mx.fast.rms_norm(a, wa, 1e-6), mx.fast.rms_norm(b, wb, 1e-6)], axis=-1
+    )
+    got = dk.dual_rms_norm_concat(a, wa, b, wb, 1e-6)
+    mx.eval(ref, got)
+    assert got is not None
+    assert mx.array_equal(got, ref).item()
