@@ -550,7 +550,7 @@ def test_live_window_rows_equal_one_token_decode(live, engaged):
 
 def test_rows_past_the_window_run_the_block_itself(monkeypatch):
     monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: None)
-    monkeypatch.setattr(routed, "routed_grouped_rows", lambda *a: None)
+    monkeypatch.setattr(routed, "routed_grouped_rows", lambda *a, **k: None)
     block = _block(0)
     x = _inputs(65, 1)
     got = _verify(block, x, window=False, row_exact=False)
@@ -645,22 +645,33 @@ def test_row_exact_windows_and_odd_widths_keep_the_one_row_kernels(
 
 
 @pytest.mark.parametrize(
-    "nax,generation,rows,experts,verify,prompt",
+    "nax,generation,rows,experts,verify,sampled,prompt",
     [
-        (False, 14, 7, 256, False, False),
-        (False, 14, 8, 256, True, True),
-        (True, 17, 9, 256, False, False),
-        (True, 17, 512, 256, True, True),
-        (True, 17, 321, 384, False, False),
-        (False, 15, 24, 256, False, True),
-        (False, 16, 24, 256, False, False),
+        (False, 14, 7, 256, False, False, False),
+        (False, 14, 8, 256, False, True, True),
+        (True, 17, 9, 256, False, False, False),
+        (True, 17, 15, 256, False, True, True),
+        (True, 17, 512, 256, True, True, True),
+        (True, 17, 321, 384, False, False, False),
+        (False, 15, 24, 256, False, False, True),
+        (False, 16, 24, 256, False, False, False),
     ],
 )
 def test_grouped_rows_run_where_they_are_faster(
-    monkeypatch, nax, generation, rows, experts, verify, prompt
+    monkeypatch, nax, generation, rows, experts, verify, sampled, prompt
 ):
+    monkeypatch.setattr(grouped, "get_gpu_core_count", lambda: 80)
     monkeypatch.setattr(grouped, "is_nax_available", lambda: nax)
     for module in (grouped, matrix_rows_qmm):
         monkeypatch.setattr(module, "get_apple_gpu_generation", lambda: generation)
     assert grouped.beats_stock_kernels(rows, experts) is verify
+    assert grouped.beats_stock_kernels(rows, experts, sampled=True) is sampled
     assert grouped.beats_stock_kernels(rows, experts, prompt=True) is prompt
+
+
+@pytest.mark.parametrize("cores,rows", [(40, 8), (80, 10)])
+def test_smaller_tensor_unit_gpus_group_fewer_rows(monkeypatch, cores, rows):
+    monkeypatch.setattr(grouped, "is_nax_available", lambda: True)
+    monkeypatch.setattr(grouped, "get_gpu_core_count", lambda: cores)
+    assert grouped.beats_stock_kernels(rows, 256, sampled=True)
+    assert not grouped.beats_stock_kernels(rows - 1, 256, sampled=True)

@@ -7355,9 +7355,11 @@ class Scheduler:
         return self._current_usage_bytes() >= self._memory_limit_bytes
 
     def _should_clear_prompt_pool(self, prompt_tokens: int) -> bool:
+        limit = self._memory_limit_bytes
         if (
             prompt_tokens <= self.config.prefill_step_size
             and mx.get_cache_memory() <= self._SHORT_PROMPT_POOL_BYTES
+            and (limit <= 0 or self._current_usage_bytes() < limit)
         ):
             return False
         return self._should_clear_after_chunk()

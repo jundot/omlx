@@ -24,7 +24,7 @@ import mlx.core as mx
 from omlx.custom_kernels import matrix_rows_qmm
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
-from omlx.utils.hardware import get_apple_gpu_generation
+from omlx.utils.hardware import get_apple_gpu_generation, get_gpu_core_count
 
 from . import live_rows
 from .qwen35_moe_router import TOPK_HEADER
@@ -32,12 +32,14 @@ from .qwen35_moe_router import TOPK_HEADER
 _M2_ROWS = 8
 _M3_ROWS = 16
 _NAX_ROWS = 10
+_ANY_VERIFY_ROWS = 16
 _M3_GENERATION = 15
 _ROUTE_WORDS = 4096
 _NAX_TILE_ROWS = 16
 _MATRIX_TILE_ROWS = 8
 _TILE_THREADS = 256
 _SIMDGROUPS = 4
+_ULTRA_CORES = 60
 _GROUP_COLUMNS = 32 * _SIMDGROUPS
 _WAITS = 1024
 _BITS = (4, 5, 6, 8)
@@ -567,19 +569,26 @@ def _kernels(nax: bool):
     )
 
 
-def beats_stock_kernels(rows: int, experts: int, prompt: bool = False) -> bool:
+def beats_stock_kernels(
+    rows: int, experts: int, prompt: bool = False, sampled: bool = False
+) -> bool:
     """Whether this GPU runs ``rows`` rows faster with the grouped launch.
 
-    The M3 has faster kernels for verify steps, but none for a ``prompt``.
+    The M3 has faster kernels for verify steps, but none for a ``prompt``. A verify
+    step that is not known to be ``sampled`` keeps the bits of one-row decode below
+    ``_ANY_VERIFY_ROWS`` rows.
     """
     if is_nax_available():
-        fewest = _NAX_ROWS
+        ultra = (get_gpu_core_count() or 0) >= _ULTRA_CORES
+        fewest = _NAX_ROWS if ultra else _M2_ROWS
     elif matrix_rows_qmm.runs_here():
         fewest = _M2_ROWS
     elif prompt and get_apple_gpu_generation() == _M3_GENERATION:
         fewest = _M3_ROWS
     else:
         return False
+    if not (prompt or sampled):
+        fewest = max(fewest, _ANY_VERIFY_ROWS)
     return fewest <= rows <= _ROUTE_WORDS // experts * 32
 
 

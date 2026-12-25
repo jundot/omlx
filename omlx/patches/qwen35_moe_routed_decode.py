@@ -1294,11 +1294,11 @@ def routed_verify_window(block, x):
     return y
 
 
-def routed_grouped_rows(block, x, prompt: bool = False):
+def routed_grouped_rows(block, x, prompt: bool = False, sampled: bool = False):
     """The block's output for ``x`` ([B, L, hidden]) with each expert read once
     for all of its rows, or None outside ``qwen35_moe_grouped_rows``' layout."""
     rows = x.size // x.shape[-1]
-    if not beats_stock_kernels(rows, block.num_experts, prompt):
+    if not beats_stock_kernels(rows, block.num_experts, prompt, sampled):
         return None
     plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
     if plan is None or plan.grouped_formats is None or plan.dtype != x.dtype:
@@ -1335,7 +1335,10 @@ def _ensure_verify_window_patch(cls) -> None:
     def verify_window(self, feed_forward, x):
         row_exact = is_row_exact_armed()
         if (row_exact or is_verify_armed()) and isinstance(feed_forward, cls):
-            y = None if row_exact else routed_grouped_rows(feed_forward, x)
+            y = None
+            if not row_exact:
+                sampled = getattr(self, "greedy_is_row_exact", False)
+                y = routed_grouped_rows(feed_forward, x, sampled=sampled)
             if y is None and not row_exact:
                 y = routed_nax_moe(feed_forward, x)
             if y is None:

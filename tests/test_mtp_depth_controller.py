@@ -663,6 +663,34 @@ def test_wide_blocks_follow_the_running_mean_of_accepted_drafts():
     assert not sizer.sizes_next
 
 
+def test_sampled_requests_keep_the_wide_block_where_it_gives_more_tokens_per_ms():
+    stats = SizerStats()
+    assert not ConfidenceSizer(stats, 7, 3).sizes_next
+    fixed, wide = stats.table(0)
+    fixed.update({1: [10.0, 4], 2: [11.0, 4], 3: [13.0, 4]})
+    wide.update({d: [10.0 + d, 4] for d in range(1, 8)})
+    accepts, rejects = ConfidenceSizer(stats, 7, 3), ConfidenceSizer(stats, 7, 3)
+    assert accepts.sizes_next and rejects.sizes_next
+    for _ in range(12):
+        accepts.note(7, 5)
+        rejects.note(1, 0)
+    assert accepts.sizes_next and not rejects.sizes_next
+    wide.update({d: [30.0 + d, 4] for d in range(1, 8)})
+    accepts.note(7, 5)
+    assert not accepts.sizes_next
+
+
+def test_a_sampled_request_times_the_wide_block_again_before_it_leaves_it():
+    stats = _priced_stats(row_ms=9.0, fixed=True)
+    stats.table(0)[0].update({d: [10.0 + d, 16] for d in range(1, 4)})
+    sizer = ConfidenceSizer(stats, 7, 3)
+    kept = []
+    for _ in range(ConfidenceSizer.WIDE_TRIALS + 1):
+        kept.append(sizer.sizes_next)
+        sizer.note(3, 1)
+    assert kept == [True] * ConfidenceSizer.WIDE_TRIALS + [False]
+
+
 def test_accepted_drafts_past_the_fixed_depth_count_no_more_than_it():
     deep = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
     full = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
