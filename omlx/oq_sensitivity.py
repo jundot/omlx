@@ -229,6 +229,11 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         lambda m: _while_measuring(_ngram_gate, m._ngram_gate),
     ),
     (
+        "omlx.patches.prompt_tiles",
+        "narrow_product",
+        lambda m: _while_measuring(lambda *args, **layout: None, m.narrow_product),
+    ),
+    (
         "mlx_vlm.models.glm5_next.hc_prefill",
         "_DISABLED",
         lambda m: _Flag(True, m._DISABLED),

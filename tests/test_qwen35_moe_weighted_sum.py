@@ -7,12 +7,14 @@ import concurrent.futures
 import types
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
+from omlx import oq_sensitivity
 from omlx.custom_kernels import fragments
 from omlx.custom_kernels.nax import is_nax_available
-from omlx.patches import m5_gather_qmm, prompt_tiles
+from omlx.patches import half_products, m5_gather_qmm, prompt_tiles
 from omlx.patches import qwen35_moe_weighted_sum as weighted_sum
 from omlx.patches.moe_routes import sort_routes
 from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
@@ -270,6 +272,21 @@ def test_narrow_tiles_match_the_float32_product(monkeypatch, inputs, outputs):
     dense = mx.dequantize(codes, *halves, 64, 8, dtype=mx.float32)
     want = x.astype(mx.float32) @ dense.T
     assert mx.abs(got - want).max().item() < 0.02 * mx.abs(want).max().item()
+
+
+def test_the_sensitivity_pass_goes_through_narrow_products(monkeypatch):
+    for module in (fragments, half_products, prompt_tiles.matrix_rows_qmm):
+        monkeypatch.setattr(module, "get_apple_gpu_generation", lambda: 14)
+    linear = nn.QuantizedLinear(1024, 256, bias=False, group_size=64, bits=4)
+    linear.set_dtype(mx.bfloat16)
+
+    def loss(x):
+        with half_products.scope(256):
+            return linear(x).astype(mx.float32).sum()
+
+    x = mx.random.normal((1, 256, 1024)).astype(mx.bfloat16)
+    with oq_sensitivity._differentiable(linear):
+        assert mx.grad(loss)(x).shape == x.shape
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="requires tensor units")
