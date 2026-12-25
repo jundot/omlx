@@ -7568,12 +7568,12 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {"gemma-req"}
         assert outputs[-1].finished is True
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         full_stream = "".join(output.new_text for output in outputs)
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
-        assert full_stream == "<think>\nreasoning</think>\nanswer"
+        assert full_stream == "<think>reasoning</think>answer"
 
     def test_gemma4_session_reports_one_logprob_per_token(self, mock_model):
         mock_model.config.model_type = "gemma4"
@@ -7666,9 +7666,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>reasoning</think>\nanswer"
+            "<think>reasoning</think>answer"
         )
-        assert outputs[-1].output_text == "<think>reasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",
