@@ -16,8 +16,8 @@ PACKAGING_BUILD = Path(__file__).resolve().parents[4] / "packaging" / "build.py"
 )
 def test_sync_min_macos_version(tmp_path, tag, expected):
     for dist, wheel_tag in (
-        ("mlx-0.32.5", f"cp311-cp311-macosx_{tag}_arm64"),
-        ("mlx_metal-0.32.5", f"py3-none-macosx_{tag}_arm64"),
+        ("mlx-0.33.0", f"cp311-cp311-macosx_{tag}_arm64"),
+        ("mlx_metal-0.33.0", f"py3-none-macosx_{tag}_arm64"),
     ):
         dist_info = tmp_path / f"{dist}.dist-info"
         dist_info.mkdir()
