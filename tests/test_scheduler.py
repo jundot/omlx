@@ -3028,6 +3028,19 @@ class TestSchedulerSuppressTokens:
         assert len(processors) == int(verifies_rows)
         assert step.tolist() == verify.tolist() == [[expected]]
 
+    def test_vlm_adapter_masks_the_logits_of_a_logits_and_hidden_pair(self):
+        language_model = MagicMock(spec=[])
+        language_model.side_effect = lambda *args, **kwargs: (
+            mx.array([[[5.0, 4.0, 9.0, 2.0]]]),
+            mx.zeros((1, 1, 2)),
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+        adapter.suppress_token_ids = (0, 2)
+
+        logits, _ = adapter(mx.array([[1]]), return_hidden=True)
+
+        assert logits.tolist() == [[[-mx.inf, 4.0, -mx.inf, 2.0]]]
+
     def test_vlm_mtp_first_bonus_uses_suppressing_sampler(
         self, mock_model, mock_tokenizer
     ):

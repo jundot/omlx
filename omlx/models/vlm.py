@@ -778,7 +778,12 @@ class VLMModelAdapter(nn.Module):
                 result = self._language_model(input_ids, cache=cache, **kwargs)
 
         if self.suppress_token_ids and not skip_lm_head:
-            logits = result.logits if hasattr(result, "logits") else result
+            # Some language models return (logits, hidden) for return_hidden.
+            logits = (
+                result[0]
+                if isinstance(result, tuple)
+                else getattr(result, "logits", result)
+            )
             logits[..., list(self.suppress_token_ids)] = -mx.inf
         if return_hidden and hasattr(result, "logits"):
             return result
