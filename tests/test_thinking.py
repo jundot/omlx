@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for thinking/reasoning content parser."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ from omlx.api.thinking import (
     leading_thinking_only,
     prompt_opens_thinking,
 )
+from omlx.api.tool_calling import ToolCallStreamFilter, parse_tool_calls
 
 class TestExtractThinking:
     """Tests for non-streaming extract_thinking()."""
@@ -392,6 +394,24 @@ class TestThinkingParser:
         t, c = parser.finish()
         assert t == ""
         assert c == "open but never closed"
+
+
+def test_think_tags_in_tool_arguments_are_not_reasoning():
+    value = 'x = t.split("</think>")\nA = "<think></think></tool_call>"'
+    body = json.dumps({"name": "write", "arguments": {"content": value}})
+    call = f"<tool_call>\n{body}\n</tool_call>"
+    text = f"<think>plan <tool_call></think>{call}"
+    tokenizer = SimpleNamespace(has_tool_calling=False)
+
+    _, calls = parse_tool_calls(call, tokenizer)
+    assert json.loads(calls[0].function.arguments) == {"content": value}
+
+    thinking, content = extract_thinking(text, calls=ToolCallStreamFilter(tokenizer))
+    parser = ThinkingParser(calls=ToolCallStreamFilter(tokenizer))
+    deltas = [parser.feed(char) for char in text] + [parser.finish()]
+
+    assert (thinking, content) == ("plan <tool_call>", call)
+    assert tuple("".join(part) for part in zip(*deltas)) == (thinking, call)
 
 
 class TestCleanSpecialTokens:

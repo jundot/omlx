@@ -5741,6 +5741,7 @@ async def create_chat_completion(
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
+                calls=_tool_call_filter(engine.tokenizer, tools_for_template),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
@@ -6944,6 +6945,7 @@ def _nonstream_recovery_text(
         truncated=output.finish_reason == "length",
         start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
+        calls=_tool_call_filter(tokenizer, tools),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
     probe.feed(generated)
@@ -6956,6 +6958,13 @@ def _nonstream_recovery_text(
     if recovered:
         return raw_text, False
     return None, False
+
+
+def _tool_call_filter(tokenizer: object, tools: object) -> ToolCallStreamFilter | None:
+    if not tools:
+        return None
+    calls = ToolCallStreamFilter(tokenizer, tools=tools)
+    return calls if calls.active else None
 
 
 def _registered_tool_names(tools: object) -> set[str]:
@@ -7084,7 +7093,9 @@ async def stream_chat_completion(
         logger.debug("Could not detect chat stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
     thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking, leading_only=leading_only
+        start_in_thinking=start_in_thinking,
+        leading_only=leading_only,
+        calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
     )
 
     def mark_visible_delta() -> None:
@@ -7448,6 +7459,7 @@ async def stream_chat_completion(
         thinking_content, regular_content = extract_thinking(
             accumulated_text,
             leading_only=leading_only,
+            calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
         extraction = extract_tool_calls_with_thinking(
@@ -7819,7 +7831,9 @@ async def stream_anthropic_messages(
         logger.debug("Could not detect Anthropic stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
     thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking, leading_only=leading_only
+        start_in_thinking=start_in_thinking,
+        leading_only=leading_only,
+        calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
     )
     thinking_block_started = False
     text_block_started = False
@@ -8066,6 +8080,7 @@ async def stream_anthropic_messages(
         thinking_content, regular_content = extract_thinking(
             accumulated_text,
             leading_only=leading_only,
+            calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
         extraction = extract_tool_calls_with_thinking(
@@ -8657,6 +8672,7 @@ async def create_anthropic_message(
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
+                calls=_tool_call_filter(engine.tokenizer, internal_tools),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
@@ -9520,6 +9536,7 @@ async def create_response(
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
+                calls=_tool_call_filter(engine.tokenizer, parser_tools),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
@@ -9706,7 +9723,9 @@ async def stream_responses_api(
         logger.debug("Could not detect Responses stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
     thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking, leading_only=leading_only
+        start_in_thinking=start_in_thinking,
+        leading_only=leading_only,
+        calls=_tool_call_filter(engine.tokenizer, parser_tools),
     )
     stream_state = stream_state or _ResponsesStreamState()
     seq = 0
@@ -10086,6 +10105,7 @@ async def stream_responses_api(
         thinking_content, regular_content = extract_thinking(
             accumulated_text,
             leading_only=leading_only,
+            calls=_tool_call_filter(engine.tokenizer, parser_tools),
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
         extraction = extract_tool_calls_with_thinking(

@@ -33,7 +33,7 @@ from jsonschema.exceptions import UndefinedTypeCheck
 
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
-from .thinking import extract_thinking, leading_thinking_only
+from .thinking import extract_thinking, leading_thinking_only, strip_thinking_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -714,6 +714,10 @@ def _quoted_tool_call_end(text: str, index: int) -> int | None:
         return None
     end = _quoted_tool_call_stretch(text, start)[0]
     return None if end is None or end < 0 else end
+
+
+# An opener with no payload character before a think tag is quoted in prose.
+_QUOTED_OPENER_RE = re.compile(r"[^<{\[(=]*</?think>")
 
 
 def _next_call_opener(text: str, pos: int) -> re.Match[str] | None:
@@ -2315,8 +2319,8 @@ def _parse_tool_calls_impl(
         # Only a leading block is thinking; later tags are answer text.
         cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
     else:
-        cleaned_text = re.sub(
-            r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
+        cleaned_text = strip_thinking_blocks(
+            cleaned_text, ToolCallStreamFilter(tokenizer, tools=tools)
         ).strip()
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
@@ -3295,6 +3299,63 @@ class ToolCallStreamFilter:
             or self._suppressing_until is not None
             or self._ifm_pending_parts is not None
         )
+
+    @property
+    def in_call(self) -> bool:
+        """Whether the text fed so far left a tool call open."""
+        if self._suppressing_until == "__suppress_permanently__":
+            return False
+        return bool(
+            self._suppressing_until is not None
+            or self._ifm_pending_parts is not None
+            or self._bracket_args_open_re.match(self._buffer)
+        )
+
+    def quotes_opener(self, tag: str) -> bool:
+        """Whether ``tag``, coming next, shows the open call to be quoted prose."""
+        if self._suppressing_until is None:
+            return False
+        head = "".join(self._pending_envelope_parts) + self._buffer + tag
+        return bool(_QUOTED_OPENER_RE.match(head, len(self._pending_start_marker)))
+
+    def call_spans(self, text: str) -> Iterator[tuple[int, int]]:
+        """Yield the span of each complete tool call outside a think block."""
+        cache: dict[Any, Any] = {}
+        pos = 0
+        while found := self._find_start_envelope(text, pos, cache):
+            index, consume_len, close = found
+            start = index + consume_len
+            thought = text.find("<think>", pos, index)
+            if thought >= 0 and (closed := text.find("</think>", thought)) >= 0:
+                pos = closed + len("</think>")
+                continue
+            if _QUOTED_OPENER_RE.match(text, start):
+                pos = start
+                continue
+            if close == "__suppress_permanently__":
+                return
+            if close is None:
+                end = start
+            elif close == _XML_FUNCTION_CLOSE:
+                end = _naked_function_end(text, start)
+            else:
+                span = _find_marker_span_end(text, start, close)
+                end = span and span[1]
+            # Stop at the first unclosed call, so many openers stay linear.
+            if end is None:
+                return
+            # With no <think> in sight, "</think>" followed by the same opener
+            # means the first one was only mentioned in reasoning.
+            closed = text.find("</think>", start, end)
+            if (
+                closed >= 0
+                and text.find("<think>", 0, index) < 0
+                and text.find(text[index:start], closed, end) >= 0
+            ):
+                pos = start
+                continue
+            yield index, end
+            pos = end
 
     @property
     def call_markup_seen(self) -> bool:
