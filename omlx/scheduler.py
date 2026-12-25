@@ -11759,13 +11759,19 @@ class Scheduler:
     def _should_defer_for_live_prefix(self, request: Request) -> bool:
         if self._pending_prefill_eviction_request is not None:
             return False
+        packed = Scheduler._packed_prefill_ready(self)
         for state in self._prefill_states.values():
             length = self._live_prefix_len(request, state.request)
-            if length and (
-                0
-                < self._prefill_tokens_before_publish(state, length)
-                < length + len(request.prompt_token_ids)
-            ):
+            if not length:
+                continue
+            missing = self._prefill_tokens_before_publish(state, length)
+            queued = sum(
+                other.tokens_remaining.shape[1]
+                for other in self._prefill_states.values()
+                if not packed and other.request.prefill_due < state.request.prefill_due
+            )
+            own = length + len(request.prompt_token_ids)
+            if missing > 0 and missing + queued < own:
                 return True
         return False
 

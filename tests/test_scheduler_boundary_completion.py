@@ -1069,6 +1069,40 @@ def test_ready_prefix_used_during_turboquant_prefill(mock_tokenizer, tmp_path):
         scheduler.shutdown()
 
 
+def test_request_does_not_wait_for_a_prefix_queued_behind_a_long_prompt(
+    mock_tokenizer, tmp_path
+):
+    _, scheduler, _ = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    scheduler._packed_prefill_disabled = "test"
+    common = [3 + i % 11 for i in range(40)]
+    prompts = {
+        "long": [15 + i % 13 for i in range(100)],
+        "producer": common + [4 + i % 23 for i in range(120)],
+        "waiter": common + list(range(20, 28)),
+    }
+    started = []
+    try:
+        for rid, prompt in prompts.items():
+            if rid == "waiter":
+                scheduler.step()
+            scheduler.add_request(
+                Request(
+                    request_id=rid,
+                    prompt=prompt,
+                    sampling_params=SamplingParams(max_tokens=200, temperature=0),
+                )
+            )
+        for _ in range(200):
+            started += scheduler.step().scheduled_request_ids
+            if len(started) == len(prompts):
+                break
+        assert started == ["waiter", "long", "producer"]
+    finally:
+        scheduler.shutdown()
+
+
 def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path):
     _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "rotating")
     request = Request(
