@@ -501,3 +501,18 @@ def test_skip_cache_store_keeps_full_prefill_chunks(boundary_scheduler, path):
     assert context.snapshots == []
     assert tails == []
     assert [e[1] for e in context.events if e[0] == "forward"] == [6, 4]
+
+
+def test_external_prefill_empties_the_pool_before_it_cuts_a_chunk(boundary_scheduler):
+    scheduler = boundary_scheduler.scheduler
+    events = boundary_scheduler.events
+    request = Request(request_id="r", prompt=[1], sampling_params=SamplingParams())
+    with (
+        patch.object(Scheduler, "_clear_cache", lambda _: events.append(("clear", 0))),
+        patch.object(Scheduler, "_prefill_peak_target", lambda _: 100),
+        patch.object(scheduler, "_current_usage_bytes", return_value=90),
+        patch.object(scheduler, "_predicted_chunk_transient", return_value=20),
+        patch.object(scheduler, "_should_clear_after_chunk", return_value=False),
+    ):
+        scheduler._do_external_prefill(request, [1, 2, 3, 4], [KVCache()])
+    assert [name for name, _ in events[:2]] == ["clear", "adaptive"]
