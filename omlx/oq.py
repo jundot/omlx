@@ -5729,7 +5729,7 @@ _METAL_MAX_BUFFER = _metal_max_buffer_bytes()
 _QUANTIZE_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 4)
 _LOAD_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 2)
 # The weighted search holds about 60 bytes per element.
-_WEIGHTED_QUANTIZE_CHUNK_ELEMS = 1 << 27
+_WEIGHTED_QUANTIZE_CHUNK_ELEMS = 1 << 23
 
 
 class _VirtualTensor(NamedTuple):
@@ -6561,6 +6561,9 @@ def _source_imatrix_signature(
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
     elif model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE):
         signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
+    elif str(config.get("model_type", "")).lower() == "muse_glimmer":
+        # Older caches have no entry for the untied output head.
+        signature["layer_walk"] = "muse_glimmer_lm_head_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
