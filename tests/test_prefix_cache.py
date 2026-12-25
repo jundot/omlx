@@ -5449,8 +5449,8 @@ def test_bounded_restore_keeps_non_arrays_layers_intact(tmp_path, monkeypatch):
     ssd.close()
 
 
-def _store_windows(cache, request_id="store"):
-    types = ["RotatingKVCache", "KVCache"]
+def _store_windows(cache, request_id="store", rotating="RotatingKVCache"):
+    types = [rotating, "KVCache"]
     total = NUM_BLOCKS * BLOCK_SIZE
 
     def data(n):
@@ -5478,9 +5478,14 @@ def _assert_restored_windows(restored, tokens):
     assert mx.array_equal(restored[1].keys, _position_kv(tokens)[0]).item()
 
 
-def test_hot_restore_converts_only_the_final_rotating_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "rotating", ["RotatingKVCache", "PrefillReadyRotatingKVCache"]
+)
+def test_hot_restore_converts_only_the_final_rotating_window(
+    tmp_path, monkeypatch, rotating
+):
     cache, ssd = _make_cache(tmp_path / "ssd", num_layers=2)
-    total = _store_windows(cache)
+    total = _store_windows(cache, rotating=rotating)
 
     lengths = []
 
