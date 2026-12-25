@@ -2,13 +2,91 @@
 """Offload visibility and validation share checkpoint eligibility."""
 
 import json
+import math
 from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
 from fastapi import HTTPException
 
+from omlx.custom_kernels.trellis import codes
+from omlx.oqh import offload as oqh_offload
+from omlx.oqh import quantize as oqh_quantize
+from omlx.oqh import targets as oqh_targets
+from omlx.oqh.format import CONFIG_KEY
+from omlx.patches import moe_expert_offload, moe_offload_compat
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
+
+
+def _inkling2_small_oqh_layout(first_trellis_layer):
+    count, hidden, intermediate, layers = 384, 4608, 2304, 48
+    text = {
+        "num_hidden_layers": layers,
+        "n_routed_experts": count,
+        "num_experts_per_tok": 8,
+        "hidden_size": hidden,
+        "intermediate_size": intermediate,
+    }
+    raw = {"model_type": "inkling2", "text_config": text}
+    store_specs = {}
+    tensors = {}
+    quantization = {}
+    for layer in range(first_trellis_layer):
+        prefix = f"model.layers.{layer}.mlp.experts"
+        quant = {"bits": 4, "group_size": 16, "mode": "nvfp4"}
+        for proj, output, width in (
+            ("w13", 2 * intermediate, hidden),
+            ("w2", hidden, intermediate),
+        ):
+            quantization[f"{prefix}.{proj}"] = quant
+            store_specs[f"{prefix}.{proj}.weight"] = (
+                (count, output, width // 8),
+                "U32",
+            )
+            store_specs[f"{prefix}.{proj}.scales"] = (
+                (count, output, width // 16),
+                "U8",
+            )
+            store_specs[f"{prefix}.{proj}.global_scale"] = ((count,), "F32")
+    for layer in range(first_trellis_layer, layers):
+        prefix = f"model.layers.{layer}.mlp.experts"
+        for proj, output, width in (
+            ("gate_up_proj", 2 * intermediate, hidden),
+            ("down_proj", hidden, intermediate),
+        ):
+            tensors[f"{prefix}.{proj}"] = {"code": "t3"}
+            rot = min(width & -width, 4096)
+            shapes = {
+                "tq_words": (count, output, width * codes.SPEC["t3"]["W"] // 256),
+                "tq_rscale": (count, output),
+                "tq_osign": (count, output // 128, 4),
+                "tq_isign": (
+                    (width // rot, rot // 32)
+                    if proj == "gate_up_proj"
+                    else (count, width // rot, rot // 32)
+                ),
+            }
+            for name, shape in shapes.items():
+                store_specs[f"{prefix}.{proj}.{name}"] = (
+                    shape,
+                    "F32" if name == "tq_rscale" else "U32",
+                )
+    raw["quantization"] = quantization
+    raw[CONFIG_KEY] = {"version": 2, "tensors": tensors}
+
+    class HeaderStore:
+        def has(self, name):
+            return name in store_specs
+
+        def spec(self, name):
+            return store_specs[name]
+
+        def plan_tensor(self, name):
+            shape, dtype = self.spec(name)
+            itemsize = {"F32": 4, "U32": 4, "U8": 1}[dtype]
+            return SimpleNamespace(nbytes=math.prod(shape) * itemsize)
+
+    return raw, HeaderStore()
 
 
 def _checkpoint(path, kind="qwen4_exp", per_expert=False):
@@ -120,6 +198,66 @@ def test_inkling2_nvfp4_and_affine_experts(tmp_path):
     del tensors["model.layers.0.mlp.experts.w2.global_scale"]
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
     assert moe_offload_compatibility(tmp_path)[0] is False
+
+
+def test_inkling2_small_oqh_targets_and_expert_geometry():
+    config = {
+        "model_type": "inkling2",
+        "text_config": {
+            "num_hidden_layers": 48,
+            "n_routed_experts": 384,
+            "hidden_size": 4608,
+            "intermediate_size": 2304,
+        },
+    }
+    assert oqh_targets.supports(config)
+    assert oqh_targets.trellis_fits((384, 4608, 4608))
+    assert oqh_targets.trellis_fits((384, 4608, 2304))
+    assert oqh_quantize.rot_in_for(4608) == 512
+    assert oqh_quantize.rot_in_for(2304) == 256
+
+
+@pytest.mark.parametrize(
+    "first_trellis_layer",
+    [40, 0],
+    ids=["mixed_nvfp4_trellis", "all_trellis"],
+)
+def test_inkling2_small_oqh_offload_layout(tmp_path, monkeypatch, first_trellis_layer):
+    raw, store = _inkling2_small_oqh_layout(first_trellis_layer)
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setattr(
+        moe_expert_offload, "CheckpointExpertStore", lambda _path: store
+    )
+
+    count, hidden, intermediate, paths = oqh_offload.switch_geometry(raw)
+    assert (count, hidden, intermediate) == (384, 4608, 2304)
+    assert paths == [f"model.layers.{i}.mlp.experts" for i in range(48)]
+    expert_size = oqh_offload.expert_bytes(
+        raw, paths[-1], count, hidden, intermediate, store.spec
+    )
+    width_bits = codes.SPEC["t3"]["W"]
+    expected_expert_size = (
+        4 * (2 * intermediate) * (hidden * width_bits // 256)
+        + 4 * (2 * intermediate)
+        + 4 * ((2 * intermediate) // 128) * 4
+        + 4 * hidden * (intermediate * width_bits // 256)
+        + 4 * hidden
+        + 4 * (hidden // 128) * 4
+        + 4 * (intermediate // 256) * (256 // 32)
+    )
+    assert expert_size == expected_expert_size
+    count, sizes = moe_offload_compat.oqh_switch_layout(raw, store)
+    assert count == 384
+    assert set(sizes) == set(paths)
+    assert all(size > 0 for size in sizes.values())
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    capacity = 192
+    total_expert_bytes = count * sum(sizes.values())
+    full_size = total_expert_bytes + 12_345
+    assert moe_expert_offload.estimate_offload_admission_bytes(
+        tmp_path, full_size, 0.5
+    ) == full_size - (count - capacity) * sum(sizes.values())
 
 
 def test_bailing_hybrid_rejects_per_expert_layout(tmp_path):

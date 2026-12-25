@@ -1497,7 +1497,7 @@ def apply_moe_expert_offload(
                 fields,
             )
             object.__setattr__(glu, "cache", cache)
-            if kind == "inkling2_loop":
+            if kind in ("inkling2", "inkling2_loop"):
                 layer = modules[target.rsplit(".", 2)[0]]
                 layer.compile_around_experts()
             wrapped += 1
@@ -1519,7 +1519,7 @@ def apply_moe_expert_offload(
     wrapped += apply_deepseek_v4_moe_expert_offload(
         model, model_dir, resident_fraction, mtp_resident=mtp_resident or bool(layout)
     )
-    if kind == "inkling2_loop":
+    if kind in ("inkling2", "inkling2_loop"):
         from .inkling2.moe_offload import apply_inkling2_moe_expert_offload
 
         wrapped += apply_inkling2_moe_expert_offload(
@@ -1648,9 +1648,15 @@ def estimate_offload_admission_bytes(
                         if name.startswith("language_model.mtp.")
                     )
                 return full_size - saved
-            if kind == "inkling2_loop":
+            if kind in ("inkling2", "inkling2_loop"):
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
+            if kind in (
+                "qwen3_5_moe",
+                "qwen4_moe",
+                "inkling2",
+                "inkling2_loop",
+                "flint",
+            ):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:

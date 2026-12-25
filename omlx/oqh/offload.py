@@ -19,6 +19,7 @@ SWITCH_TYPES = frozenset(
         "hy_v4_vl",
         "hy_v4_flash",
         "ernie5_5_moe",
+        "inkling2",
         "inkling2_loop",
         "flint",
         "mistral_large5",
@@ -88,7 +89,7 @@ def switch_geometry(config):
     inter = text.get("moe_intermediate_size")
     if kind == "flint":
         indices = sorted(flint_expert_layers(text, layers))
-    elif kind == "inkling2_loop":
+    elif kind in ("inkling2", "inkling2_loop"):
         inter, path = text["intermediate_size"], "mlp.experts"
     elif kind == "ernie5_5_moe":
         hidden, path = text["moe_latent_size"], "ffn.switch_mlp"
