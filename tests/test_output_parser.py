@@ -635,6 +635,28 @@ class TestGemma4OutputParserSession:
 
         assert "".join(parts) == "<think>\n</think>\nanswer"
 
+    def test_only_the_leading_thought_block_gets_think_tags(self):
+        token_map = {
+            1: "<|channel>thought\n",
+            2: "plan",
+            3: "<channel|>",
+            4: "Write <think> literally.",
+            5: "<|channel>thought\n",
+            6: "<channel|>",
+            7: "<|channel>thought\n",
+            8: " Late.",
+            9: "<channel|>",
+            10: "<|channel>thought\n",
+        }
+        session = Gemma4OutputParserSession(GemmaTokenizer(token_map))
+
+        results = [session.process_token(token_id) for token_id in token_map]
+        results.append(session.finalize())
+
+        expected = "<think>\nplan</think>\nWrite <think> literally. Late."
+        assert "".join(r.stream_text for r in results) == expected
+        assert "".join(r.visible_text for r in results) == expected
+
     def test_partial_marker_across_tokens(self):
         token_map = {
             1: "<|chan",
