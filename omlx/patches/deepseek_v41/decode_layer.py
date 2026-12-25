@@ -819,6 +819,108 @@ _GEMV_FP8_NB_TGX_PAIR_FP32 = _GEMV_FP8_NB_TGX_PAIR_BF16.replace(
                             xs + uint(b) * uint(KT) + ks + lane * 8u + 4u);""",
 )
 
+# K-tiled threadgroup-cached 2-row-paired wq_b MXFP8 GEMV with fused RoPE epilogue.
+# Each simdgroup computes exactly one RoPE pair (row0, row0 + 1) across NB = 2..16 vectors
+# with all 8 simdgroups sharing a cooperative load of xs[NB * KT] (<= 16 KB TG SRAM) and
+# 2*NB accumulators (<= 32 floats -> zero register spill at NB=16; 0.0 ULP bit-exact with
+# single-token wqb_rope).
+_WQB_ROPE_NB_TGX_PAIR_BF16 = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;
+    alignas(16) threadgroup bfloat16_t xs[NB * KT];
+    const uint row0 = (threadgroup_position_in_grid.x * 8u + sg) * 2u;
+    const bool valid = row0 < uint(N);
+
+    float acc[2 * NB];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 2 * NB; ++i) acc[i] = 0.0f;
+
+    for (uint kb = 0u; kb < uint(K); kb += uint(KT)) {
+        if (kb > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid * 8u; i < uint(NB * KT); i += 256u * 8u) {
+            const uint b_i = i / uint(KT);
+            const uint k_l = i % uint(KT);
+            *reinterpret_cast<threadgroup uint4*>(xs + i) =
+                dl_load_u4(x + size_t(b_i) * uint(K) + kb + k_l);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid) {
+            for (uint ks = 0u; ks < uint(KT); ks += 256u) {
+                const uint k = kb + ks + lane * 8u;
+                const uint2 p0 = dl_load_u2(w + size_t(row0) * uint(K / 4) + k / 4u);
+                const uint2 p1 = dl_load_u2(w + size_t(row0 + 1u) * uint(K / 4) + k / 4u);
+                float w0[8], w1[8];
+                fp8_decode4(p0.x, w0); fp8_decode4(p0.y, w0 + 4);
+                fp8_decode4(p1.x, w1); fp8_decode4(p1.y, w1 + 4);
+                const float sc0 = e8m0(sc[size_t(row0) * uint(K / 32) + k / 32u]);
+                const float sc1 = e8m0(sc[size_t(row0 + 1u) * uint(K / 32) + k / 32u]);
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < NB; ++b) {
+                    const uint4 raw = *reinterpret_cast<const threadgroup uint4*>(
+                        xs + uint(b) * uint(KT) + ks + lane * 8u);
+                    const float4 x0 = float4(as_type<bfloat4>(raw.xy));
+                    const float4 x1 = float4(as_type<bfloat4>(raw.zw));
+                    float d0 = 0.0f, d1 = 0.0f;
+                    d0 += w0[0] * x0.x; d0 += w0[1] * x0.y; d0 += w0[2] * x0.z; d0 += w0[3] * x0.w;
+                    d0 += w0[4] * x1.x; d0 += w0[5] * x1.y; d0 += w0[6] * x1.z; d0 += w0[7] * x1.w;
+                    acc[b] += (d0 * 256.0f) * sc0;
+                    d1 += w1[0] * x0.x; d1 += w1[1] * x0.y; d1 += w1[2] * x0.z; d1 += w1[3] * x0.w;
+                    d1 += w1[4] * x1.x; d1 += w1[5] * x1.y; d1 += w1[6] * x1.z; d1 += w1[7] * x1.w;
+                    acc[NB + b] += (d1 * 256.0f) * sc1;
+                }
+            }
+        }
+    }
+    if (!valid) return;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 2 * NB; ++i) acc[i] = simd_sum(acc[i]);
+    if (lane == 0u) {
+        const uint d = row0 % uint(HD);
+        const bool do_rope = d >= uint(HD - RD);
+        const uint p = do_rope ? ((d - uint(HD - RD)) >> 1) : 0u;
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < NB; ++b) {
+            float a = float(bfloat16_t(acc[b]));
+            float c = float(bfloat16_t(acc[NB + b]));
+            if (do_rope) {
+                const float cs = cosv[b * (RD / 2) + p], sn = sinv[b * (RD / 2) + p];
+                const float ra = a * cs - c * sn, rc = a * sn + c * cs;
+                a = ra; c = rc;
+            }
+            *reinterpret_cast<device uint*>(y + size_t(b) * uint(N) + row0) =
+                as_type<uint>(bfloat2(bfloat16_t(a), bfloat16_t(c)));
+        }
+    }
+"""
+
+_WQB_ROPE_NB_TGX_PAIR_FP32 = _WQB_ROPE_NB_TGX_PAIR_BF16.replace(
+    "alignas(16) threadgroup bfloat16_t xs[NB * KT];",
+    "alignas(16) threadgroup float xs[NB * KT];",
+).replace(
+    """        for (uint i = tid * 8u; i < uint(NB * KT); i += 256u * 8u) {
+            const uint b_i = i / uint(KT);
+            const uint k_l = i % uint(KT);
+            *reinterpret_cast<threadgroup uint4*>(xs + i) =
+                dl_load_u4(x + size_t(b_i) * uint(K) + kb + k_l);
+        }""",
+    """        for (uint i = tid * 4u; i < uint(NB * KT); i += 256u * 4u) {
+            const uint b_i = i / uint(KT);
+            const uint k_l = i % uint(KT);
+            *reinterpret_cast<threadgroup float4*>(xs + i) =
+                dl_load_f4(x + size_t(b_i) * uint(K) + kb + k_l);
+        }""",
+).replace(
+    """                    const uint4 raw = *reinterpret_cast<const threadgroup uint4*>(
+                        xs + uint(b) * uint(KT) + ks + lane * 8u);
+                    const float4 x0 = float4(as_type<bfloat4>(raw.xy));
+                    const float4 x1 = float4(as_type<bfloat4>(raw.zw));""",
+    """                    const float4 x0 = *reinterpret_cast<const threadgroup float4*>(
+                        xs + uint(b) * uint(KT) + ks + lane * 8u);
+                    const float4 x1 = *reinterpret_cast<const threadgroup float4*>(
+                        xs + uint(b) * uint(KT) + ks + lane * 8u + 4u);""",
+)
+
 # Batched projections on simdgroup matrices (fp8_mma8; used from decode_moe.MMA_MIN_BATCH
 # vectors). Epilogues are the fp8_rows_nb kernels' own.
 _GEMV_FP8_MMA = r"""
@@ -963,6 +1065,8 @@ def kernel(name, formats=()):
         "gemv_fp8_nb_tgx_pair_bf16": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_NB_TGX_PAIR_BF16),
         "gemv_fp8_nb_tgx_pair_fp32": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_NB_TGX_PAIR_FP32),
         "wqb_rope_nb": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB),
+        "wqb_rope_nb_tgx_pair_bf16": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB_TGX_PAIR_BF16),
+        "wqb_rope_nb_tgx_pair_fp32": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB_TGX_PAIR_FP32),
         "woa_nb": (["x", "w", "sc"], ["yq"], _WOA_NB),
         "woa_nb_tgx_pair_bf16": (["x", "w", "sc"], ["yq"], _WOA_NB_TGX_PAIR_BF16),
         "woa_nb_tgx_pair_fp32": (["x", "w", "sc"], ["yq"], _WOA_NB_TGX_PAIR_FP32),

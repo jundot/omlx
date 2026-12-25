@@ -29,6 +29,14 @@ import mlx.core as mx
 from . import decode_nax as DN
 
 _HEADER = "#include <metal_simdgroup_matrix>\n" + DN.ACT_QUANT_HEADER + r"""
+template <typename T>
+inline float4 dm_load_f4(const device T* p) { return *reinterpret_cast<const device float4*>(p); }
+template <typename T>
+inline float4 dm_load_f4(const constant T* p) { return *reinterpret_cast<const constant float4*>(p); }
+template <typename T>
+inline uint2 dm_load_u2(const device T* p) { return *reinterpret_cast<const device uint2*>(p); }
+template <typename T>
+inline uint2 dm_load_u2(const constant T* p) { return *reinterpret_cast<const constant uint2*>(p); }
 // ROWS rows of an MXFP8 matrix ([*, K] bytes as uint32, one e8m0 scale per 32) dotted with an
 // fp32 vector; each lane covers 8 contiguous values per step (MLX qmv_fast layout), x is
 // loaded once per step and reused for all ROWS rows. fp32 accumulation order is free.
@@ -969,6 +977,411 @@ _DOWN_S_NB_MMA = r"""
 
 
 
+# Route + group NB tokens by unique routed expert in one threadgroup (zero host sync).
+# Runs topk_select once per token (instead of once per (slot, 32-row block)) and maps all
+# NB * TOPK (token, slot) pairs to deterministic unique-expert groups for coalesced weight reuse.
+_ROUTE_GROUP = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    constexpr int PER = (NE + 31) / 32;
+    threadgroup int chosen[NB][TOPK];
+    threadgroup float rw_tg[NB][TOPK];
+    threadgroup short e_to_u[NE];
+    threadgroup uint gl_tg[NB * TOPK];
+
+    for (uint e = tid; e < uint(NE); e += 256u) e_to_u[e] = short(-1);
+
+    for (uint b = sg; b < uint(NB); b += 8u) {
+        const auto sc_b = scores + size_t(b) * uint(NE);
+        float v[PER];
+        for (int i = 0; i < PER; ++i) {
+            const uint e = lane + 32u * uint(i);
+            v[i] = e < uint(NE) ? (sc_b[e] + bias[e]) : -INFINITY;
+        }
+        for (int k = 0; k < TOPK; ++k) {
+            float best = -INFINITY;
+            int bi = 0x7FFFFFFF;
+            for (int i = 0; i < PER; ++i) {
+                const int e = int(lane) + 32 * i;
+                if (e < NE && (v[i] > best || (v[i] == best && e < bi))) { best = v[i]; bi = e; }
+            }
+            for (uint off = 16u; off > 0u; off >>= 1) {
+                const float ov = simd_shuffle_xor(best, off);
+                const int oi = simd_shuffle_xor(bi, off);
+                if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+            }
+            if (lane == 0u) chosen[b][k] = bi;
+            for (int i = 0; i < PER; ++i) {
+                if (int(lane) + 32 * i == bi) v[i] = -INFINITY;
+            }
+        }
+        if (lane == 0u) {
+            float wsum = 0.0f;
+            for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[b][j]];
+            const float rs = route_scale[0];
+            for (int j = 0; j < TOPK; ++j) {
+                const float rw = sc_b[chosen[b][j]] / (wsum + 1e-20f) * rs;
+                out_idx[b * uint(TOPK) + uint(j)] = chosen[b][j];
+                out_w[b * uint(TOPK) + uint(j)] = rw;
+                rw_tg[b][j] = rw;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint n_uniq = 0u;
+        for (uint b = 0u; b < uint(NB); ++b) {
+            for (uint s = 0u; s < uint(TOPK); ++s) {
+                const int e = chosen[b][s];
+                short u = e_to_u[e];
+                if (u < 0) {
+                    u = short(n_uniq++);
+                    e_to_u[e] = u;
+                    uniq_expert[uint(u)] = e;
+                    gl_tg[uint(u)] = 0u;
+                }
+                const uint pos = gl_tg[uint(u)]++;
+                group_tok[uint(u) * uint(NB) + pos] = uchar(b);
+                group_slot[uint(u) * uint(NB) + pos] = uchar(s);
+                group_rw[uint(u) * uint(NB) + pos] = rw_tg[b][s];
+            }
+        }
+        num_unique[0] = n_uniq;
+        for (uint u = 0u; u < n_uniq; ++u) group_len[u] = gl_tg[u];
+    }
+"""
+
+# Expert-grouped MXFP4 routed w1+w3 up projection (0.0-ULP exact with fp4_rows):
+# Each active TG handles one unique expert across all co-activated tokens in chunks of
+# CH = min(NB, 4), caching their exact act_quant bfloat16 activations in <= 4 KB TG SRAM
+# and fusing w1 + w3 in a single K-loop (eliminating redundant DRAM reads and FP4 decodes).
+_UP_NB_GROUPED_ROUTED_BODY = r"""
+        if (ys >= num_unique[0]) return;
+        const uint e = uint(uniq_expert[ys]);
+        const uint cnt = group_len[ys];
+        constexpr int NW = (DIM % 512 == 0) ? 2 : 1;
+        constexpr uint K_STEP = uint(256 * NW);
+        constexpr int CH = (NB < 4) ? NB : 4;
+        alignas(16) threadgroup bfloat16_t xs[CH * K_STEP];
+
+        const auto w1e = w1 + size_t(e) * uint(INTER) * uint(DIM / 8);
+        const auto s1e = s1p + size_t(e) * uint(INTER) * uint(DIM / 32);
+        const auto w3e = w3 + size_t(e) * uint(INTER) * uint(DIM / 8);
+        const auto s3e = s3p + size_t(e) * uint(INTER) * uint(DIM / 32);
+
+        for (uint t0 = 0u; t0 < cnt; t0 += uint(CH)) {
+            const uint tn = min(uint(CH), cnt - t0);
+            uint tok_b[CH];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < CH; ++c) {
+                tok_b[c] = (uint(c) < tn) ? uint(group_tok[ys * uint(NB) + t0 + uint(c)]) : 0u;
+            }
+            float ag[4 * CH], au[4 * CH];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4 * CH; ++i) { ag[i] = 0.0f; au[i] = 0.0f; }
+
+            for (uint kb = 0u; kb < uint(DIM); kb += K_STEP) {
+                if (kb > 0u || t0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint elems = tn * K_STEP;
+                for (uint idx_l = tid * 4u; idx_l < elems; idx_l += 256u * 4u) {
+                    const uint c_i = idx_l / K_STEP;
+                    const uint k_l = idx_l % K_STEP;
+                    const float4 xv4 = dm_load_f4(xq + size_t(tok_b[c_i]) * uint(DIM) + kb + k_l);
+                    *reinterpret_cast<threadgroup packed_bfloat4*>(xs + idx_l) = packed_bfloat4(xv4);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint k = kb + lane * uint(8 * NW);
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                    const auto wr1 = w1e + size_t(row0 + uint(r)) * uint(DIM / 8) + k / 8u;
+                    float wv[8 * NW];
+                    if constexpr (NW == 2) {
+                        const uint2 p = dm_load_u2(wr1);
+                        fp4_decode8(p.x, wv);
+                        fp4_decode8(p.y, wv + 8);
+                    } else {
+                        fp4_decode8(wr1[0], wv);
+                    }
+                    const float sc1 = e8m0(s1e[size_t(row0 + uint(r)) * uint(DIM / 32) + k / 32u]);
+                    #pragma clang loop unroll(full)
+                    for (int c = 0; c < CH; ++c) {
+                        if (uint(c) < tn) {
+                            const threadgroup bfloat16_t* xp = xs + uint(c) * K_STEP + lane * uint(8 * NW);
+                            float a = 0.0f;
+                            #pragma clang loop unroll(full)
+                            for (int q = 0; q < NW; ++q) {
+                                const float4 x0 = float4(*reinterpret_cast<const threadgroup packed_bfloat4*>(xp + q * 8));
+                                const float4 x1 = float4(*reinterpret_cast<const threadgroup packed_bfloat4*>(xp + q * 8 + 4));
+                                a += wv[8 * q + 0] * x0.x; a += wv[8 * q + 1] * x0.y;
+                                a += wv[8 * q + 2] * x0.z; a += wv[8 * q + 3] * x0.w;
+                                a += wv[8 * q + 4] * x1.x; a += wv[8 * q + 5] * x1.y;
+                                a += wv[8 * q + 6] * x1.z; a += wv[8 * q + 7] * x1.w;
+                            }
+                            ag[r * CH + c] += (a * 16384.0f) * sc1;
+                        }
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                    const auto wr3 = w3e + size_t(row0 + uint(r)) * uint(DIM / 8) + k / 8u;
+                    float wv[8 * NW];
+                    if constexpr (NW == 2) {
+                        const uint2 p = dm_load_u2(wr3);
+                        fp4_decode8(p.x, wv);
+                        fp4_decode8(p.y, wv + 8);
+                    } else {
+                        fp4_decode8(wr3[0], wv);
+                    }
+                    const float sc3 = e8m0(s3e[size_t(row0 + uint(r)) * uint(DIM / 32) + k / 32u]);
+                    #pragma clang loop unroll(full)
+                    for (int c = 0; c < CH; ++c) {
+                        if (uint(c) < tn) {
+                            const threadgroup bfloat16_t* xp = xs + uint(c) * K_STEP + lane * uint(8 * NW);
+                            float a = 0.0f;
+                            #pragma clang loop unroll(full)
+                            for (int q = 0; q < NW; ++q) {
+                                const float4 x0 = float4(*reinterpret_cast<const threadgroup packed_bfloat4*>(xp + q * 8));
+                                const float4 x1 = float4(*reinterpret_cast<const threadgroup packed_bfloat4*>(xp + q * 8 + 4));
+                                a += wv[8 * q + 0] * x0.x; a += wv[8 * q + 1] * x0.y;
+                                a += wv[8 * q + 2] * x0.z; a += wv[8 * q + 3] * x0.w;
+                                a += wv[8 * q + 4] * x1.x; a += wv[8 * q + 5] * x1.y;
+                                a += wv[8 * q + 6] * x1.z; a += wv[8 * q + 7] * x1.w;
+                            }
+                            au[r * CH + c] += (a * 16384.0f) * sc3;
+                        }
+                    }
+                }
+            }
+
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < CH; ++c) {
+                if (uint(c) < tn) {
+                    const float rw = group_rw[ys * uint(NB) + t0 + uint(c)];
+                    float g4[4], u4[4];
+                    #pragma clang loop unroll(full)
+                    for (int r = 0; r < 4; ++r) {
+                        g4[r] = simd_sum(ag[r * CH + c]);
+                        u4[r] = simd_sum(au[r * CH + c]);
+                    }
+                    if (lane == 0u) {
+                        #pragma clang loop unroll(full)
+                        for (int r = 0; r < 4; ++r) {
+                            float gate = float(bfloat16_t(g4[r])), up = float(bfloat16_t(u4[r]));
+                            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+                            float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
+                            h = rw * h;
+                            hblock[c][sg * 4u + uint(r)] = float(bfloat16_t(h));
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < tn) {
+                const uint b = uint(group_tok[ys * uint(NB) + t0 + sg]);
+                const uint slot = uint(group_slot[ys * uint(NB) + t0 + sg]);
+                const float v = hblock[sg][lane];
+                const uint at = (b * uint(TOPK) + slot) * uint(INTER) + rb * 32u + lane;
+                hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
+            }
+        }
+"""
+
+_UP_NB_GROUPED = r"""
+    threadgroup float hblock[NB][32];
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
+    const uint row0 = rb * 32u + sg * 4u;
+    if (ys < uint(NB * TOPK)) {
+""" + _UP_NB_GROUPED_ROUTED_BODY + r"""
+    } else {
+        float g4[4 * NB], u4[4 * NB];
+        S1_ROWS_NB(DIM, 4, NB, sw1, ss1, sb1, row0, xq, uint(DIM), lane, g4);
+        S3_ROWS_NB(DIM, 4, NB, sw3, ss3, sb3, row0, xq, uint(DIM), lane, u4);
+        if (lane < 4u)
+            for (int b = 0; b < NB; ++b) {
+                float gate = float(bfloat16_t(g4[lane * NB + b])), up = float(bfloat16_t(u4[lane * NB + b]));
+                if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+                hblock[b][sg * 4u + lane] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+            }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint v = sg; v < uint(NB); v += 8u) {
+            const float y = hblock[v][lane];
+            const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+            hqs[v * uint(INTER) + rb * 32u + lane] = act_quant_value(y, s);
+        }
+    }
+"""
+
+_UP_NB_GROUPED_MMA = r"""
+    threadgroup float hblock[NB][32];
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
+    const uint row0 = rb * 32u + sg * 4u;
+    if (ys < uint(NB * TOPK)) {
+""" + _UP_NB_GROUPED_ROUTED_BODY + r"""
+    } else {
+        constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
+        threadgroup float red[4][CT * 2 * 64], tg_g[CT][4][64], tg_u[CT][4][64];
+        const uint t = sg / 2u, ks = sg % 2u, r0 = rb * 32u + t * 8u;
+        if (CT > 1) {
+            S1_MMA16(DIM, 2, NB16, sw1, ss1, sb1, r0, xq, uint(DIM), lane, ks, red[t], tg_g[0][t], tg_g[CT - 1][t]);
+            S3_MMA16(DIM, 2, NB16, sw3, ss3, sb3, r0, xq, uint(DIM), lane, ks, red[t], tg_u[0][t], tg_u[CT - 1][t]);
+        } else {
+            S1_MMA8(DIM, 2, NB0, sw1, ss1, sb1, r0, xq, uint(DIM), lane, ks, red[t], tg_g[0][t]);
+            S3_MMA8(DIM, 2, NB0, sw3, ss3, sb3, r0, xq, uint(DIM), lane, ks, red[t], tg_u[0][t]);
+        }
+        for (uint i = tid; i < uint(32 * NB); i += 256u) {
+            const uint r = i % 32u, b = i / 32u;
+            const uint e_idx = (r % 8u) * 8u + b % 8u;
+            float gate = float(bfloat16_t(tg_g[b / 8u][r / 8u][e_idx])), up = float(bfloat16_t(tg_u[b / 8u][r / 8u][e_idx]));
+            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+            hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint v = sg; v < uint(NB); v += 8u) {
+            const float y = hblock[v][lane];
+            const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+            hqs[v * uint(INTER) + rb * 32u + lane] = act_quant_value(y, s);
+        }
+    }
+"""
+
+# Expert-grouped MXFP4 routed w2 down projection (0.0-ULP exact with fp4_rows):
+# Each active TG computes 32 output rows for one unique expert across up to CH = min(NB, 8)
+# co-activated (token, slot) entries per pass, caching their exact act_quant bfloat16 inputs
+# in <= 8 KB TG SRAM and writing bf16 per-slot outputs for exact slot-order reduction.
+_DOWN_R_NB_GROUPED = r"""
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
+    if (ys >= num_unique[0]) return;
+    const uint e = uint(uniq_expert[ys]);
+    const uint cnt = group_len[ys];
+    const uint row0 = rb * 32u + sg * 4u;
+    constexpr int NW = (INTER % 512 == 0) ? 2 : 1;
+    constexpr uint K_STEP = uint(256 * NW);
+    constexpr int CH = (NB < 8) ? NB : 8;
+    alignas(16) threadgroup bfloat16_t hs[CH * K_STEP];
+
+    const auto w2e = w2 + size_t(e) * uint(DIM) * uint(INTER / 8);
+    const auto s2e = s2p + size_t(e) * uint(DIM) * uint(INTER / 32);
+
+    for (uint t0 = 0u; t0 < cnt; t0 += uint(CH)) {
+        const uint tn = min(uint(CH), cnt - t0);
+        uint slot_idx[CH];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < CH; ++c) {
+            if (uint(c) < tn) {
+                const uint b = uint(group_tok[ys * uint(NB) + t0 + uint(c)]);
+                const uint sl = uint(group_slot[ys * uint(NB) + t0 + uint(c)]);
+                slot_idx[c] = b * uint(TOPK) + sl;
+            } else {
+                slot_idx[c] = 0u;
+            }
+        }
+        float acc[4 * CH];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4 * CH; ++i) acc[i] = 0.0f;
+
+        for (uint kb = 0u; kb < uint(INTER); kb += K_STEP) {
+            if (kb > 0u || t0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint elems = tn * K_STEP;
+            for (uint idx_l = tid * 4u; idx_l < elems; idx_l += 256u * 4u) {
+                const uint c_i = idx_l / K_STEP;
+                const uint k_l = idx_l % K_STEP;
+                if (kb + k_l < uint(INTER)) {
+                    const float4 hv4 = dm_load_f4(hq + size_t(slot_idx[c_i]) * uint(INTER) + kb + k_l);
+                    *reinterpret_cast<threadgroup packed_bfloat4*>(hs + idx_l) = packed_bfloat4(hv4);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint k = kb + lane * uint(8 * NW);
+            if (k < uint(INTER)) {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                    const auto wr = w2e + size_t(row0 + uint(r)) * uint(INTER / 8) + k / 8u;
+                    float wv[8 * NW];
+                    if constexpr (NW == 2) {
+                        const uint2 p = dm_load_u2(wr);
+                        fp4_decode8(p.x, wv);
+                        fp4_decode8(p.y, wv + 8);
+                    } else {
+                        fp4_decode8(wr[0], wv);
+                    }
+                    const float sc = e8m0(s2e[size_t(row0 + uint(r)) * uint(INTER / 32) + k / 32u]);
+                    #pragma clang loop unroll(full)
+                    for (int c = 0; c < CH; ++c) {
+                        if (uint(c) < tn) {
+                            const threadgroup bfloat16_t* hp = hs + uint(c) * K_STEP + lane * uint(8 * NW);
+                            float a = 0.0f;
+                            #pragma clang loop unroll(full)
+                            for (int q = 0; q < NW; ++q) {
+                                const float4 h0 = float4(*reinterpret_cast<const threadgroup packed_bfloat4*>(hp + q * 8));
+                                const float4 h1 = float4(*reinterpret_cast<const threadgroup packed_bfloat4*>(hp + q * 8 + 4));
+                                a += wv[8 * q + 0] * h0.x; a += wv[8 * q + 1] * h0.y;
+                                a += wv[8 * q + 2] * h0.z; a += wv[8 * q + 3] * h0.w;
+                                a += wv[8 * q + 4] * h1.x; a += wv[8 * q + 5] * h1.y;
+                                a += wv[8 * q + 6] * h1.z; a += wv[8 * q + 7] * h1.w;
+                            }
+                            acc[r * CH + c] += (a * 16384.0f) * sc;
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < CH; ++c) {
+            if (uint(c) < tn) {
+                float o0 = simd_sum(acc[0 * CH + c]);
+                float o1 = simd_sum(acc[1 * CH + c]);
+                float o2 = simd_sum(acc[2 * CH + c]);
+                float o3 = simd_sum(acc[3 * CH + c]);
+                if (lane == 0u) {
+                    *reinterpret_cast<device packed_bfloat4*>(
+                        slot_out + size_t(slot_idx[c]) * uint(DIM) + row0) =
+                        packed_bfloat4(bfloat16_t(o0), bfloat16_t(o1), bfloat16_t(o2), bfloat16_t(o3));
+                }
+            }
+        }
+    }
+"""
+
+# Shared down + exact slot-order reduction over grouped per-slot bf16 outputs.
+_DOWN_S_NB_SLOTS = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
+    float acc[4 * NB];
+    S2_ROWS_NB(INTER, 4, NB, sw2, ss2, sb2, row0, hqs, uint(INTER), lane, acc);
+    if (lane < 4)
+        for (int b = 0; b < NB; ++b) {
+            float total = 0.0f;
+            for (int s = 0; s < TOPK; ++s) total += float(slot_out[size_t(b * TOPK + s) * uint(DIM) + row0 + lane]);
+            out[b * DIM + row0 + lane] = bfloat16_t(total + float(bfloat16_t(acc[lane * NB + b])));
+        }
+"""
+
+_DOWN_S_NB_MMA_SLOTS = r"""
+    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
+    threadgroup float red[CT * 2 * 64], tile[CT][64];
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
+    const uint r0 = threadgroup_position_in_grid.x * 8;
+    if (CT > 1) S2_MMA16(INTER, 2, NB16, sw2, ss2, sb2, r0, hqs, uint(INTER), lane, sg, red, tile[0], tile[CT - 1]);
+    else S2_MMA8(INTER, 2, NB0, sw2, ss2, sb2, r0, hqs, uint(INTER), lane, sg, red, tile[0]);
+    for (uint i = tid; i < uint(8 * NB); i += 64) {
+        const uint r = i % 8, b = i / 8;
+        float total = 0.0f;
+        for (int s = 0; s < TOPK; ++s) total += float(slot_out[size_t(b * TOPK + s) * uint(DIM) + r0 + r]);
+        out[b * DIM + r0 + r] = bfloat16_t(total + float(bfloat16_t(tile[b / 8][r * 8 + b % 8])));
+    }
+"""
+
+
 # Batched FP8 GEMVs run on simdgroup matrices from MMA_MIN_BATCH vectors: a request's result
 # then agrees with decoding it alone within fp32 summation rounding (see fp8_mma8), an order
 # the reference leaves free. Fewer vectors run the fp8_rows_nb kernels, bit for bit per
@@ -1135,6 +1548,83 @@ def _routed_up_kernel(formats):
 
 
 @cache
+def _route_group_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_decode_moe_route_group",
+        input_names=["scores", "bias", "route_scale"],
+        output_names=[
+            "out_idx",
+            "out_w",
+            "uniq_expert",
+            "group_len",
+            "group_tok",
+            "group_slot",
+            "group_rw",
+            "num_unique",
+        ],
+        source=_ROUTE_GROUP,
+        header=_HEADER,
+    )
+
+
+@cache
+def _kernels_nb_grouped(mma, formats):
+    header = format_macros(zip(_ROLES, formats)) + _HEADER
+    tag = format_tag(formats)
+    up_inputs = [
+        "limit",
+        "xq",
+        "uniq_expert",
+        "group_len",
+        "group_tok",
+        "group_slot",
+        "group_rw",
+        "num_unique",
+        "w1",
+        "s1p",
+        "w3",
+        "s3p",
+        "sw1",
+        "ss1",
+        "sb1",
+        "sw3",
+        "ss3",
+        "sb3",
+    ]
+    up = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_up_grouped_nb_{'mma_' if mma else ''}{tag}",
+        input_names=up_inputs,
+        output_names=["hq", "hqs"],
+        source=_UP_NB_GROUPED_MMA if mma else _UP_NB_GROUPED,
+        header=header,
+    )
+    down_r = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_down_routed_grouped_nb_{tag}",
+        input_names=[
+            "hq",
+            "uniq_expert",
+            "group_len",
+            "group_tok",
+            "group_slot",
+            "num_unique",
+            "w2",
+            "s2p",
+        ],
+        output_names=["slot_out"],
+        source=_DOWN_R_NB_GROUPED,
+        header=header,
+    )
+    down_s = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_down_shared_slots_nb_{'mma_' if mma else ''}{tag}",
+        input_names=["hqs", "slot_out", "sw2", "ss2", "sb2"],
+        output_names=["out"],
+        source=_DOWN_S_NB_MMA_SLOTS if mma else _DOWN_S_NB_SLOTS,
+        header=header,
+    )
+    return up, down_r, down_s
+
+
+@cache
 def _kernels_nb(mma, formats):
     header = format_macros(zip(_ROLES, formats)) + _HEADER
     tag = format_tag(formats)
@@ -1200,6 +1690,82 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
             output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
         out = DN.shared_down_nax(hqs, partial, s, config)
+        return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
+    if (
+        2 <= nb <= DN.MAX_ROWS
+        and formats[:3] == (MXFP4, MXFP4, MXFP4)
+        and topk <= 8
+        and ne <= 2048
+        and inter % 32 == 0
+    ):
+        scores, xq = _gate(moe, x, config)
+        m_slots = nb * topk
+        idx, w, uniq_e, g_len, g_tok, g_slot, g_rw, n_uniq = _route_group_kernel()(
+            inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
+            template=[("NE", ne), ("TOPK", topk), ("NB", nb)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[
+                (m_slots,),
+                (m_slots,),
+                (m_slots,),
+                (m_slots,),
+                (m_slots * nb,),
+                (m_slots * nb,),
+                (m_slots * nb,),
+                (1,),
+            ],
+            output_dtypes=[
+                mx.int32,
+                mx.float32,
+                mx.int32,
+                mx.uint32,
+                mx.uint8,
+                mx.uint8,
+                mx.float32,
+                mx.uint32,
+            ],
+        )
+        up_k, down_r, down_s = _kernels_nb_grouped(mma, formats)
+        hq, hqs = up_k(
+            inputs=[
+                _const((config.swiglu_limit,)),
+                xq,
+                uniq_e,
+                g_len,
+                g_tok,
+                g_slot,
+                g_rw,
+                n_uniq,
+                e.w1.weight,
+                e.w1.scales,
+                e.w3.weight,
+                e.w3.scales,
+                *_parts(s.w1),
+                *_parts(s.w3),
+            ],
+            template=[("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+            grid=((m_slots + 1) * 256, inter // 32, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(m_slots * inter,), (nb * inter,)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        slot_out = down_r(
+            inputs=[hq, uniq_e, g_len, g_tok, g_slot, n_uniq, e.w2.weight, e.w2.scales],
+            template=[("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+            grid=(m_slots * 256, dim // 32, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(m_slots * dim,)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        out = down_s(
+            inputs=[hqs, slot_out, *_parts(s.w2)],
+            template=[("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+            grid=(dim // 8 * 64, 1, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(nb * dim,)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
         return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
     up_k, down_r, down_s = _kernels_nb(mma, formats)
     scores, xq = _gate(moe, x, config)

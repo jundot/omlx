@@ -57,12 +57,84 @@ def _key(a: int, b: int, c: int) -> int:
     return (a << (2 * _KEY_BITS)) | (b << _KEY_BITS) | c
 
 
+class SuffixAutomaton:
+    """Online O(1)-amortized Suffix Automaton (SAM) for exact longest suffix matching.
+
+    Tracks the exact longest suffix of the current sequence that occurred strictly earlier
+    in the prompt/generation history along with a valid earlier end position, regardless of
+    how many times the trailing 3-gram repeats (eliminating misses caused by bounded
+    candidate scans on long repetitive code, JSON, or log prompts).
+    """
+
+    __slots__ = ("_next", "_link", "_length", "_endpos", "_last", "_size", "_match_end", "_match_len")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._next: List[Dict[int, int]] = [{}]
+        self._link: List[int] = [-1]
+        self._length: List[int] = [0]
+        self._endpos: List[int] = [-1]
+        self._last: int = 0
+        self._size: int = 0
+        self._match_end: int = -1
+        self._match_len: int = 0
+
+    def append(self, token: int) -> None:
+        pos = self._size
+        self._size = pos + 1
+        cur = len(self._length)
+        self._next.append({})
+        self._link.append(0)
+        self._length.append(self._length[self._last] + 1)
+        self._endpos.append(pos)
+
+        p = self._last
+        nxt = self._next
+        lnk = self._link
+        while p != -1 and token not in nxt[p]:
+            nxt[p][token] = cur
+            p = lnk[p]
+
+        if p == -1:
+            lnk[cur] = 0
+            self._match_end = -1
+            self._match_len = 0
+        else:
+            q = nxt[p][token]
+            # Before linking cur, q represents substrings ending strictly before pos.
+            self._match_end = self._endpos[q]
+            self._match_len = self._length[p] + 1
+            if self._length[p] + 1 == self._length[q]:
+                lnk[cur] = q
+                self._endpos[q] = pos
+            else:
+                clone = len(self._length)
+                self._next.append(nxt[q].copy())
+                self._link.append(lnk[q])
+                self._length.append(self._length[p] + 1)
+                self._endpos.append(pos)
+                while p != -1 and nxt[p].get(token) == q:
+                    nxt[p][token] = clone
+                    p = lnk[p]
+                lnk[q] = clone
+                lnk[cur] = clone
+        self._last = cur
+
+    def longest_match(self, cap: int = _MAX_MATCH) -> tuple[int, int]:
+        """Return ``(end_pos, length)`` of the longest strictly earlier suffix match."""
+        if self._match_len <= 0 or self._match_end < 0:
+            return -1, 0
+        return self._match_end, min(self._match_len, cap)
+
+
 class ContextCopy:
     """Suffix lookup over one request's committed tokens.
 
-    The prompt (everything known when the index is built) is indexed once
-    with numpy: 3-gram keys sorted stably, so each key's end positions are a
-    contiguous ascending run. Tokens appended later go into a dict.
+    Combines a fast 3-gram recency index (for newest-occurrence tie-breaking)
+    with an online O(1) Suffix Automaton (SAM) so long repetitive prompts never
+    miss an earlier longest suffix match past the 32-candidate recency cap.
     """
 
     def __init__(
@@ -86,6 +158,7 @@ class ContextCopy:
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
         self._recent: Dict[int, List[int]] = {}
+        self._sam = SuffixAutomaton()
         self._misses = 0
         self._quiet = 0
         self._whole_copies = 0
@@ -97,6 +170,9 @@ class ContextCopy:
     def _rebuild(self, history: Sequence[int]) -> None:
         self._ids = list(history)
         self._recent = {}
+        self._sam.reset()
+        for tok in self._ids:
+            self._sam.append(int(tok))
         if len(history) < 3:
             self._sorted_keys = np.zeros(0, dtype=np.int64)
             self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -123,11 +199,14 @@ class ContextCopy:
             self._rebuild(history)
             ids = self._ids
         recent = self._recent
+        sam = self._sam
         for token in [*history[len(ids) :], *committed]:
-            ids.append(token)
+            tok_i = int(token)
+            ids.append(tok_i)
+            sam.append(tok_i)
             end = len(ids) - 1
             if end >= 2:
-                key = _key(ids[end - 2], ids[end - 1], token)
+                key = _key(ids[end - 2], ids[end - 1], tok_i)
                 bucket = recent.get(key)
                 if bucket is None:
                     recent[key] = [end]
@@ -169,6 +248,14 @@ class ContextCopy:
                 best_end, best_len = end, length
                 if length == _MAX_MATCH:
                     break
+        # Consult the exact O(1) Suffix Automaton so high-frequency 3-grams never miss
+        # a strictly longer earlier match past the 32-candidate recency window.
+        if best_len < _MAX_MATCH:
+            sam_end, sam_len = self._sam.longest_match(_MAX_MATCH)
+            if 0 <= sam_end < tail and (
+                sam_len > best_len or (sam_len == best_len and sam_end > best_end)
+            ):
+                best_end, best_len = sam_end, sam_len
         if best_len < self._enter_match:
             return []
         verbatim = (

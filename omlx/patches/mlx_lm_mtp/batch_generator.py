@@ -3513,6 +3513,20 @@ def _dspark_next_drafts(
     # bias (DFly2 re-projects a corrected hidden) supply dspark_step_logits;
     # dspark_forward's first result is then their opaque block state.
     step_logits = getattr(host, "dspark_step_logits", None)
+    greedy_draft = getattr(host, "dspark_greedy_draft", None)
+    if (
+        step_logits is None
+        and draft_procs is None
+        and _is_greedy(gen_batch)
+        and callable(greedy_draft)
+    ):
+        drafts, conf = greedy_draft(logits, anchor.reshape(1))
+        state.drafts = _ensure_uint32(drafts)
+        state.draft_lps = []
+        state.draft_accept_lps = _DraftConfidence(conf)
+        mx.async_eval(state.drafts, conf)
+        return
+
     for idx in range(depth):
         if step_logits is not None:
             logits_2d = step_logits(logits, idx, previous)
@@ -3587,6 +3601,17 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         step_logits = getattr(host, "dspark_step_logits", None)
         previous = mx.concatenate([anchor.reshape(1) for anchor in anchors])
         greedy = all(_is_greedy(job[0]) and _proc_list(job[0]) is None for job in group)
+        greedy_draft = getattr(host, "dspark_greedy_draft", None)
+        if greedy and step_logits is None and callable(greedy_draft):
+            for r, (gen_batch, state, _, _, _) in enumerate(group):
+                drafts_r, conf_r = greedy_draft(
+                    logits[r : r + 1], anchors[r].reshape(1)
+                )
+                state.drafts = _ensure_uint32(drafts_r)
+                state.draft_lps = []
+                state.draft_accept_lps = _DraftConfidence(conf_r)
+                mx.async_eval(state.drafts, conf_r)
+            continue
         samplers = [_resolve_sampler(job[0]) for job in group]
         procs = [_live_processors(_proc_list(job[0]), depth) for job in group]
         snaps = [_snap_snapshotable(p) for p in procs]
@@ -4667,21 +4692,37 @@ class SparseDraftQ:
         return [self.ids, self.logq]
 
 
+class _DraftConfidence:
+    """Lightweight holder for greedy block-draft confidences without dense logprobs."""
+
+    __slots__ = ("conf",)
+
+    def __init__(self, conf: Any) -> None:
+        self.conf = conf
+
+    def __bool__(self) -> bool:
+        return False
+
+
 def _dense_q_rows(draft_accept_lps) -> list:
     if isinstance(draft_accept_lps, SparseDraftQ):
         return [draft_accept_lps[i] for i in range(len(draft_accept_lps))]
+    if isinstance(draft_accept_lps, _DraftConfidence):
+        return []
     return list(draft_accept_lps)
 
 
 def _block_confidence(state: _MtpState) -> list | None:
+    import mlx.core as mx
+
     conf = getattr(state.draft_accept_lps, "conf", None)
     if conf is not None:
         return conf.tolist()
     width = int(state.drafts.shape[0])
     if not state.draft_lps or len(state.draft_lps) < width:
         return None
-    tops = [lp.max() for lp in state.draft_lps[:width]]
-    return [math.exp(float(top)) for top in tops]
+    tops = mx.exp(mx.stack([lp.max() for lp in state.draft_lps[:width]]))
+    return [float(v) for v in tops.tolist()]
 
 
 def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
@@ -4740,6 +4781,8 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
         if getattr(q, "conf", None) is not None:
             clipped.conf = q.conf[:limit]
         state.draft_accept_lps = clipped
+    elif isinstance(q, _DraftConfidence):
+        state.draft_accept_lps = _DraftConfidence(q.conf[:limit])
     elif q:
         state.draft_accept_lps = list(q)[:limit]
 
@@ -5261,8 +5304,13 @@ def _context_copy_drafts(
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
             ),
-            wide_after_one_window=getattr(
-                _drafter_for(gen_batch.model), "wide_after_one_window", False
+            wide_after_one_window=bool(
+                getattr(_drafter_for(gen_batch.model), "wide_after_one_window", False)
+                or getattr(
+                    _dspark_host(gen_batch.model),
+                    "_omlx_mtp_wide_after_one_window",
+                    False,
+                )
             ),
             block=block,
         )

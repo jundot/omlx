@@ -1547,6 +1547,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 )
             for j, (i, layer) in enumerate(stage):
                 if "engram" in layer:
+                    flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
+                    if flushed is not None:
+                        h = flushed
                     ix = engram_ids.index(i)
                     if prefetch is not None:
                         mx.async_eval(h, pre)
@@ -1558,12 +1561,24 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             hashes[:, :, engram_ids.index(following)],
                         )
                 if capture and i in c.dspark_target_layer_ids:
+                    flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
+                    if flushed is not None:
+                        h = flushed
                     captured[i] = mx.mean(h, axis=2)
+                shareds[0]["_defer_post"] = (
+                    j + 1 < len(stage)
+                    and "engram" not in stage[j + 1][1]
+                    and not (capture and stage[j + 1][0] in c.dspark_target_layer_ids)
+                )
                 h, pre = decode_fused.decode_block_nb(
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c, together
                 )
                 # Submit each layer: the GPU runs it while the next one is built.
-                mx.async_eval(h, pre)
+                pending = shareds[0].get("_pending_post")
+                if pending is not None:
+                    mx.async_eval(*pending, pre)
+                else:
+                    mx.async_eval(h, pre)
                 for r in range(b_n):
                     rc = rcs[r]
                     rc[j][0] = mx.array([starts[r] + 1], mx.int32)
@@ -1580,6 +1595,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             elif slot == 3:
                                 empty = pack_activation(empty, 4)
                             rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
+        flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
+        if flushed is not None:
+            h = flushed
         logits = self._stage_output(h, pre, skip_logits)
         for i, item in enumerate(cache):
             item.adopt_rows([rcs[r][i] for r in range(b_n)])
@@ -1645,6 +1663,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 )
             for j, (i, layer) in enumerate(stage):
                 if "engram" in layer:
+                    flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
+                    if flushed is not None:
+                        h = flushed
                     ix = engram_ids.index(i)
                     if prefetch is not None:
                         mx.async_eval(h, pre)
@@ -1656,11 +1677,23 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             hashes[:, :, engram_ids.index(following)],
                         )
                 if capture and i in c.dspark_target_layer_ids:
+                    flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
+                    if flushed is not None:
+                        h = flushed
                     captured[i] = mx.mean(h, axis=2)
+                shareds[0]["_defer_post"] = (
+                    j + 1 < len(stage)
+                    and "engram" not in stage[j + 1][1]
+                    and not (capture and stage[j + 1][0] in c.dspark_target_layer_ids)
+                )
                 h, pre = decode_fused.decode_block_verify_nb(
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c
                 )
-                mx.async_eval(h, pre)
+                pending = shareds[0].get("_pending_post")
+                if pending is not None:
+                    mx.async_eval(*pending, pre)
+                else:
+                    mx.async_eval(h, pre)
                 for r in range(b_n):
                     rc = rcs[r]
                     rc[j][0] = mx.array([starts[r] + r_n], mx.int32)
@@ -1677,6 +1710,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             elif slot == 3:
                                 empty = pack_activation(empty, 4)
                             rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
+        flushed = decode_fused.flush_pending_post(shareds[0], h.shape, c)
+        if flushed is not None:
+            h = flushed
         logits = self._stage_output(h, pre, skip_logits)
         for rc in rcs:
             for item in rc:
@@ -2242,6 +2278,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     )
                 for j, (i, layer) in enumerate(stage):
                     if "engram" in layer:
+                        flushed = decode_fused.flush_pending_post(shared, h.shape, c)
+                        if flushed is not None:
+                            h = flushed
                         ix = engram_ids.index(i)
                         if prefetch is not None:
                             mx.async_eval(h, pre)
@@ -2263,11 +2302,50 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         and i in c.dspark_target_layer_ids
                         and not (skip_decoder and i > ced_mid)
                     ):
+                        flushed = decode_fused.flush_pending_post(shared, h.shape, c)
+                        if flushed is not None:
+                            h = flushed
                         captured[i] = mx.mean(h, axis=2)
                     query_start = start
                     if ced_tail is not None and i > ced_mid:
                         query_start = start + end - begin - h.shape[1]
                     if i <= ced_mid or not skip_decoder:
+                        can_defer = False
+                        if (
+                            ced_tail is None
+                            and image_mask is None
+                            and not skip_decoder
+                            and j + 1 < len(stage)
+                        ):
+                            next_i, next_layer = stage[j + 1]
+                            if (
+                                "engram" not in next_layer
+                                and not (capture and next_i in c.dspark_target_layer_ids)
+                                and (
+                                    shared.get("_verify_rows")
+                                    or (
+                                        h.shape[0] == 1
+                                        and h.shape[1] == 1
+                                        and getattr(rc[j + 1], "_mtp_verify_state", None) is None
+                                        and ("_sink_penalty" not in next_layer.ffn.gate or query_start > 0)
+                                        and decode_fused.supported(next_layer, c)
+                                    )
+                                )
+                            ):
+                                can_defer = True
+                        shared["_defer_post"] = can_defer
+                        if not shared.get("_verify_rows") and not (
+                            ced_tail is None
+                            and image_mask is None
+                            and h.shape[0] == 1
+                            and h.shape[1] == 1
+                            and getattr(rc[j], "_mtp_verify_state", None) is None
+                            and ("_sink_penalty" not in layer.ffn.gate or query_start > 0)
+                            and decode_fused.supported(layer, c)
+                        ):
+                            flushed = decode_fused.flush_pending_post(shared, h.shape, c)
+                            if flushed is not None:
+                                h = flushed
                         h, pre = layer(
                             h,
                             pre,
@@ -2292,7 +2370,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         lagged = (h, pre)
                     else:
                         # The GPU runs this layer while the next one is built.
-                        mx.async_eval(h, pre)
+                        pending = shared.get("_pending_post")
+                        if pending is not None:
+                            mx.async_eval(*pending, pre)
+                        else:
+                            mx.async_eval(h, pre)
                     rc[j][0] = mx.array([start + end - begin], mx.int32)
                     if history is not None and j == 0:
                         rc[j][6] = mx.array(history, mx.int64)
@@ -2310,6 +2392,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                 mx.zeros((1, 0), mx.int64) if slot == 6 else empty
                             )
                     rows[j].append(rc[j])
+            flushed = decode_fused.flush_pending_post(shared, h.shape, c)
+            if flushed is not None:
+                h = flushed
             stage_capture = kwargs.get("_stage_capture")
             if stage_capture is not None:
                 stage_capture.update(h=h, pre=pre, shared=shared)

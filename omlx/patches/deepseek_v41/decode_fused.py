@@ -31,6 +31,7 @@ from .kernels import (
 from ...oqh.modules import exact_rows
 from ...oqh.trellis import TrellisExperts, TrellisLinear
 from .activation import rope_activation
+from .gemv import mxfp8_gemv_each
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
 
@@ -438,7 +439,20 @@ def _rows(p, v):
     if isinstance(p, TrellisLinear):
         with exact_rows():
             return p(v)
-    return mx.concatenate([p(v[:, j : j + 1]) for j in range(v.shape[1])], 1)
+    r_n = int(v.shape[1])
+    if (
+        isinstance(p, QuantizedProjection)
+        and p.mode == "mxfp8"
+        and p.group_size == 32
+        and r_n <= MAX_BATCH
+        and v.dtype in (mx.bfloat16, mx.float16)
+    ):
+        flat = v.reshape(r_n, -1)
+        x = quantize_activation(flat) if p.quantize_input else flat
+        y = mxfp8_gemv_each(x, p.weight, p.scales)
+        if y is not None:
+            return y.reshape(1, r_n, -1)
+    return mx.concatenate([p(v[:, j : j + 1]) for j in range(r_n)], 1)
 
 
 def _index_queries(idx, x, qr, positions):
@@ -886,6 +900,23 @@ def wqb_rope_nb(att, qrq, cos, sin, c, mma):
             inputs=[qrq, *_wb(att.wq_b), cos, sin], template=tmpl + [("KS", ks)],
             grid=(nq // 8 * ks * 32, 1, 1), threadgroup=(ks * 32, 1, 1),
             output_shapes=[(b_n * nq,)], output_dtypes=[mx.bfloat16])[0].reshape(b_n, nq)
+    if (
+        fmt == DM.MXFP8
+        and qrq.dtype in (mx.bfloat16, mx.float32)
+        and 2 <= b_n <= MAX_BATCH
+        and c.q_lora_rank % 256 == 0
+        and nq % 16 == 0
+    ):
+        is_bf16 = qrq.dtype == mx.bfloat16
+        elem_b = 2 if is_bf16 else 4
+        kt = 512 if (is_bf16 and c.q_lora_rank % 512 == 0 and b_n * 512 * elem_b <= 16384) else 256
+        if b_n * kt * elem_b <= 24576:
+            kname = "wqb_rope_nb_tgx_pair_bf16" if is_bf16 else "wqb_rope_nb_tgx_pair_fp32"
+            return DL.kernel(kname, (fmt,))(
+                inputs=[qrq, *_wb(att.wq_b), cos, sin],
+                template=tmpl + [("KT", kt)],
+                grid=(nq // 16 * 256, 1, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(b_n * nq,)], output_dtypes=[mx.bfloat16])[0].reshape(b_n, nq)
     return DL.kernel("wqb_rope_nb", (fmt,))(
         inputs=[qrq, *_wb(att.wq_b), cos, sin], template=tmpl,
         grid=(nq // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
@@ -1039,6 +1070,17 @@ def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None, wi
         output_shapes=[(b_n * h * d,)], output_dtypes=[_aq_dtype()])[0].reshape(b_n, h * d)
 
 
+def flush_pending_post(shared, shape, c):
+    """Materialize a deferred inter-layer hc_post into ``h`` (0.0 ULP bit-exact)."""
+    pending = shared.pop("_pending_post", None)
+    if pending is None:
+        return None
+    f, h2, fo, fc = pending
+    if f.ndim == 1:
+        return hc_post(f, h2, fo, fc, c).reshape(shape)
+    return hc_post_nb(f, h2, fo, fc, c).reshape(shape)
+
+
 def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     """decode_block for B requests at their own positions. h: [B, 1, hc, dim] bf16, pre:
     [B, 1, hc]; caches / shareds / starts: per request. Weight-streaming kernels run once for
@@ -1047,8 +1089,16 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     hc, dim = c.hc_mult, c.dim
     att = blk.attn
     ratio = c.compress_ratios[att._layer]
-    hf = h.reshape(b_n, hc * dim)
-    coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(b_n, hc))
+    pending = shareds[0].pop("_pending_post", None)
+    if pending is not None:
+        sub_p, h_p, post_p, comb_p = pending
+        coef_a, x, xq, hf = mix_nb(
+            blk, "attn", c, h_p, pre.reshape(b_n, hc),
+            sub=sub_p, post=post_p, comb=comb_p,
+        )
+    else:
+        hf = h.reshape(b_n, hc * dim)
+        coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(b_n, hc))
     ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
     tiles = DM.use_mma(b_n) or getattr(blk, "_omlx_verify_exact", False)
     # Below MMA_MIN_BATCH, MXFP8 projections take matrix tiles only where requests verify
@@ -1070,6 +1120,9 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
     f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    if shareds[0].get("_defer_post"):
+        shareds[0]["_pending_post"] = (f, h2, fo, fc)
+        return h2.reshape(b_n, 1, hc, dim), fp.reshape(b_n, 1, hc)
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, 1, hc, dim), fp.reshape(b_n, 1, hc)
 
@@ -1166,8 +1219,16 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     hc, dim = c.hc_mult, c.dim
     att = blk.attn
     ratio = c.compress_ratios[att._layer]
-    hf = h.reshape(t_n, hc * dim)
-    coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
+    pending = shareds[0].pop("_pending_post", None)
+    if pending is not None:
+        sub_p, h_p, post_p, comb_p = pending
+        coef_a, x, xq, hf = mix_nb(
+            blk, "attn", c, h_p, pre.reshape(t_n, hc),
+            sub=sub_p, post=post_p, comb=comb_p,
+        )
+    else:
+        hf = h.reshape(t_n, hc * dim)
+        coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
     ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
     tiles = getattr(blk, "_omlx_verify_exact", False)
     # One request keeps one-token decode's MXFP8 row kernels; several requests run on matrix
@@ -1225,6 +1286,9 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
     f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    if shareds[0].get("_defer_post"):
+        shareds[0]["_pending_post"] = (f, h2, fo, fc)
+        return h2.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
@@ -1237,8 +1301,16 @@ def draft_block_nb(blk, h, pre, items, c):
     t_n = b_n * r_n
     hc, dim, w = c.hc_mult, c.dim, c.window_size
     att = blk.attn
-    hf = h.reshape(t_n, hc * dim)
-    coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
+    pending = shareds[0].pop("_pending_post", None)
+    if pending is not None:
+        sub_p, h_p, post_p, comb_p = pending
+        coef_a, x, xq, hf = mix_nb(
+            blk, "attn", c, h_p, pre.reshape(t_n, hc),
+            sub=sub_p, post=post_p, comb=comb_p,
+        )
+    else:
+        hf = h.reshape(t_n, hc * dim)
+        coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
     ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
     mma = DM.use_mma(t_n)
     qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)
@@ -1287,8 +1359,16 @@ def supported(blk, c):
 def decode_block(blk, h, pre, cache, shared, start, c):
     """Block.__call__ for one token. h: [1, 1, hc, dim] bf16, pre: [1, 1, hc] fp32."""
     hc, dim = c.hc_mult, c.dim
-    hf = h.reshape(-1)
-    coef_a, x, xq, _ = mix(blk, "attn", c, hf, pre.reshape(-1))
+    pending = shared.pop("_pending_post", None)
+    if pending is not None:
+        sub_p, h_p, post_p, comb_p = pending
+        coef_a, x, xq, hf = mix(
+            blk, "attn", c, h_p, pre.reshape(-1),
+            sub=sub_p, post=post_p, comb=comb_p,
+        )
+    else:
+        hf = h.reshape(-1)
+        coef_a, x, xq, _ = mix(blk, "attn", c, hf, pre.reshape(-1))
     ap, ao, ac = coef_a[:hc], coef_a[hc:2 * hc], coef_a[2 * hc:]
     tiles = getattr(blk, "_omlx_verify_exact", False)
     a = blk.sum_ranks(decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles))
@@ -1299,5 +1379,8 @@ def decode_block(blk, h, pre, cache, shared, start, c):
     else:
         f = DM.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c)[0].reshape(-1)
     f = blk.sum_ranks(f)
+    if shared.get("_defer_post"):
+        shared["_pending_post"] = (f, h2, fo, fc)
+        return h2.reshape(1, 1, hc, dim), fp.reshape(1, 1, hc)
     h3 = hc_post(f, h2, fo, fc, c)
     return h3.reshape(1, 1, hc, dim), fp.reshape(1, 1, hc)

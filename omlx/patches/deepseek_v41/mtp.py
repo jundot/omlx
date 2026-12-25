@@ -76,6 +76,7 @@ class ConfidenceCut:
 
 class DSparkMixin:
     _omlx_mtp_multi_request = True
+    _omlx_mtp_wide_after_one_window = True
 
     def _omlx_prefill(self, input_ids, cache=None, next_prefill_tokens=0, **kwargs):
         """Scheduler cache-only entry; normal forward retains full logits."""
@@ -126,10 +127,23 @@ class DSparkMixin:
         return self.make_dspark_cache()
 
     def dspark_append_context(self, main_hidden, cache, *, start_offset=None):
+        from .dspark import fused_append_context_stages
+
         first = self.mtp[0]
         projected = first.main_norm(first.main_proj(main_hidden))
+        if fused_append_context_stages(
+            self.mtp, projected, cache, self._config, start_offset=start_offset
+        ):
+            return
         for stage, item in zip(self.mtp, cache):
             stage.attn.append_context(projected, item, start_offset=start_offset)
+
+    def dspark_greedy_draft(self, base_logits, anchor_u32):
+        """Fused 0.0-ULP pruned Markov greedy draft loop returning (drafts, conf)."""
+        drafts, _, conf = self.mtp[-1].markov_head.greedy_draft_loop(
+            base_logits, anchor_u32, return_conf=True
+        )
+        return drafts, conf
 
     def dspark_forward(self, main_hidden, anchor_ids, cache=None, *, draft_length=None):
         from .dspark import proposal_forward

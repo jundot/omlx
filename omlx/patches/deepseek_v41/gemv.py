@@ -209,14 +209,14 @@ def mxfp8_gemv(x, weight, scales):
 
 
 def mxfp8_gemv_each(x, weight, scales):
-    """Rows of x ([M, K], M <= 8) projected one by one with MLX's one-row arithmetic
+    """Rows of x ([M, K], M <= 16) projected one by one with MLX's one-row arithmetic
     (fp_qmv_fast): row r equals ``mx.quantized_matmul(x[r : r + 1], ...)`` bit for bit,
     while the weights are read once for all rows. None when the layout does not fit."""
     k = x.shape[-1]
     n = weight.shape[0]
     if (
         x.ndim != 2
-        or not 1 <= x.shape[0] <= 8
+        or not 1 <= x.shape[0] <= 16
         or x.dtype not in (mx.bfloat16, mx.float16)
         or weight.ndim != 2
         or weight.dtype != mx.uint32

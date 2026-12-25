@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Token-normalized Engram lookup with request-local lookback."""
 
+from functools import cache
 import math
 
 import mlx.core as mx
@@ -10,6 +11,83 @@ import numpy as np
 from .gemv import mxfp8_gemv_each
 from .quantization import QuantizedProjection, quantize_activation
 from .storage import DECODE_ROWS, dedupe_tuple_ids
+
+
+# Fused Engram normalized-dot gate + residual add: replaces ~20 separate MLX dispatches
+# and multi-MB FP32 intermediate buffers with one Metal kernel per Engram layer, strictly
+# batch-invariant across B=1..16 (one 256-thread TG per (token, hc_stream)).
+_ENGRAM_GATE_ADD_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tok = threadgroup_position_in_grid.y;
+    const uint stream = threadgroup_position_in_grid.z;
+    const size_t h_base = (size_t(tok) * uint(HC) + stream) * uint(DIM);
+    const size_t k_base = (size_t(tok) * uint(HC + 1) + stream) * uint(DIM);
+    const size_t v_base = (size_t(tok) * uint(HC + 1) + uint(HC)) * uint(DIM);
+    const size_t w_base = size_t(stream) * uint(DIM);
+
+    float sx = 0.0f, sk = 0.0f, sd = 0.0f;
+    for (uint d = tid; d < uint(DIM); d += 256u) {
+        const float xv = float(h[h_base + d]);
+        const float kv_i = float(kv[k_base + d]);
+        const float wt = float(qw[w_base + d]) * float(kw[w_base + d]);
+        sx += xv * xv;
+        sk += kv_i * kv_i;
+        sd += xv * wt * kv_i;
+    }
+    sx = simd_sum(sx);
+    sk = simd_sum(sk);
+    sd = simd_sum(sd);
+    threadgroup float red[3][8];
+    if (lane == 0u) {
+        red[0][sg] = sx;
+        red[1][sg] = sk;
+        red[2][sg] = sd;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tx = 0.0f, tk = 0.0f, td = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            tx += red[0][s];
+            tk += red[1][s];
+            td += red[2][s];
+        }
+        const float inv = (1.0f / metal::precise::sqrt(tx / float(DIM) + eps[0]))
+                        * (1.0f / metal::precise::sqrt(tk / float(DIM) + eps[0]));
+        const float dot = td * inv * (1.0f / metal::precise::sqrt(float(DIM)));
+        float arg;
+        if (dot == 0.0f) {
+            arg = 0.001f;
+        } else {
+            const float mag = metal::precise::sqrt(max(abs(dot), 1e-6f));
+            arg = (dot > 0.0f) ? mag : -mag;
+        }
+        red[0][0] = 1.0f / (1.0f + metal::precise::exp(-arg));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gate = red[0][0];
+    for (uint d = tid; d < uint(DIM); d += 256u) {
+        out[h_base + d] = T(float(h[h_base + d]) + gate * float(kv[v_base + d]));
+    }
+"""
+
+
+@cache
+def _engram_gate_add_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_engram_gate_add",
+        input_names=["h", "kv", "qw", "kw", "eps"],
+        output_names=["out"],
+        source=_ENGRAM_GATE_ADD_SRC,
+    )
+
+
+@cache
+def _eps_arr(eps: float):
+    a = mx.array([float(eps)], dtype=mx.float32)
+    mx.eval(a)
+    return a
 
 
 def build_compressed_token_map(tokenizer) -> tuple[list[int], int]:
@@ -141,7 +219,7 @@ def _project_each(p, flat):
     if not (isinstance(p, QuantizedProjection) and p.mode == "mxfp8" and p.group_size == 32):
         return None
     x = quantize_activation(flat) if p.quantize_input else flat
-    parts = [mxfp8_gemv_each(x[i : i + 8], p.weight, p.scales) for i in range(0, x.shape[0], 8)]
+    parts = [mxfp8_gemv_each(x[i : i + 16], p.weight, p.scales) for i in range(0, x.shape[0], 16)]
     if any(part is None for part in parts):
         return None
     return parts[0] if len(parts) == 1 else mx.concatenate(parts, 0)
@@ -186,6 +264,25 @@ class Engram(nn.Module):
             kv = self.wkv(rows)
         if inverse is not None:
             kv = kv[mx.array(inverse, dtype=mx.int32)]
+        if (
+            image_mask is None
+            and mx.default_device() == mx.gpu
+            and h.ndim == 4
+            and h.size > 0
+            and h.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and kv.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and self.q_weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and self.k_weight.dtype == self.q_weight.dtype
+        ):
+            n_tok = int(h.shape[0]) * int(h.shape[1])
+            return _engram_gate_add_kernel()(
+                inputs=[h, kv, self.q_weight, self.k_weight, _eps_arr(c.norm_eps)],
+                template=[("T", h.dtype), ("HC", c.hc_mult), ("DIM", c.dim)],
+                grid=(256, n_tok, c.hc_mult),
+                threadgroup=(256, 1, 1),
+                output_shapes=[h.shape],
+                output_dtypes=[h.dtype],
+            )[0]
         key, value = mx.split(kv, [c.dim * c.hc_mult], axis=-1)
         key = key.astype(mx.float32).reshape(*h.shape)
         x = h.astype(mx.float32)
