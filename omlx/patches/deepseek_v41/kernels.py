@@ -1245,10 +1245,17 @@ def packed_index_topk(
     if count < 0 or block_count < 0 or query_chunk_size <= 0:
         raise ValueError("Invalid index selection budget")
     if chunk_size is None:
-        chunk_size = min(
-            524288 if q.shape[1] == 1 else 262144,
-            1048576 // max(1, min(q.shape[1], query_chunk_size)),
-        )
+        if q.shape[1] == 1:
+            chunk_size = 524288
+        elif q.shape[1] <= 16:
+            # Keep NB=2..16 verify blocks / speculative trees on a single lazy
+            # tile up to 256k context (~16 MiB scores max) with zero host syncs.
+            chunk_size = min(262144, (4 * 1048576) // max(1, int(q.shape[1])))
+        else:
+            chunk_size = min(
+                262144,
+                1048576 // max(1, min(q.shape[1], query_chunk_size)),
+            )
     if chunk_size <= 0:
         raise ValueError("Invalid index selection budget")
     if block_count and block_size <= 0:
@@ -1262,7 +1269,7 @@ def packed_index_topk(
         block_count = min(block_count, (width + block_size - 1) // block_size)
         chunk_size = max(block_size, chunk_size // block_size * block_size)
     if (
-        q.shape[1] > 8
+        q.shape[1] > 16
         and count
         and block_count <= 2048
         and visible >= max(_RADIX_MIN_KEYS, count, block_count * block_size)
@@ -1300,8 +1307,9 @@ def packed_index_topk(
                 ratio,
                 key_start=first,
             )
-            if single_tile and q.shape[1] <= 8:
-                # Decode and verify rows: one selection kernel, already in the final form.
+            if single_tile and q.shape[1] <= 16:
+                # Decode and verify rows (up to NB=16): one lazy selection kernel,
+                # already in final sorted form with zero per-layer host syncs.
                 running = None
                 selected = index_select(scores, count)
             else:

@@ -294,9 +294,40 @@ def hc_post(f, h, post, comb, c):
         output_shapes=[(hc * dim,)], output_dtypes=[mx.bfloat16])[0]
 
 
+def _flash_split_count(h: int, count: int) -> int:
+    """Deterministic Split-K partition count for Flash-Decoding MLA attention.
+
+    Depends ONLY on ``(h, count)`` — never on batch/tree width ``B`` — so
+    single-token decode and ``B=2..16`` linear/tree verification execute
+    identical splits and deterministic ascending-split LSE merges (0.0 ULP).
+    Tuned to saturate 76-core Gen-14 (M2 Ultra) across both short SWA windows
+    and 16k-96k long-context spans while bounding scratch to <= 64 splits.
+    """
+    n_tiles = max(1, (int(count) + 7) // 8)
+    if n_tiles <= 1:
+        return 1
+    hg = max(1, int(h) // 8)
+    if n_tiles <= 32:
+        target = (152 + hg - 1) // hg
+    elif n_tiles <= 512:
+        target = max(32, (228 + hg - 1) // hg)
+    else:
+        target = max(64, (456 + hg - 1) // hg)
+    return min(n_tiles, min(target, 64))
+
+
+def _flash_splitk_supported(h: int, d: int) -> bool:
+    return d in (256, 512) and h >= 8 and h % 8 == 0
+
+
 def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
-    """Single-query sparse attention + o epilogue (see decode_layer._ATTN_SCORES / _ATTN_PV /
-    _O_MERGE). q: [H*D] bf16; window / pooled: packed rows; wi / ci: [1, 1, W] / [1, 1, C]."""
+    """Single-query sparse attention + o epilogue.
+
+    Uses Single-Pass Split-K Flash-Decoding MLA (attn_flash_splitk +
+    o_merge_flash_splitk) for D in (256, 512) on non-NAX GPUs (1x KV read,
+    zero S DRAM buffer, bounded Split-K scratch, 76-core occupancy).
+    q: [H*D] bf16; window / pooled: packed rows; wi / ci: [1, 1, W] / [1, 1, C].
+    """
     h, d = c.n_heads, c.head_dim
     nw, nc, w, cc = window.shape[1], pooled.shape[1], wi.shape[-1], ci.shape[-1]
     wi = wi.reshape(-1).astype(mx.int32) if wi.size else _dummy(mx.int32)
@@ -312,6 +343,25 @@ def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
             q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, c.rope_head_dim,
             nb, _const((d**-0.5,)),
         ).reshape(h * d)
+    if _flash_splitk_supported(h, d):
+        ns = _flash_split_count(h, w + cc)
+        meta = mx.array([w, cc, nw, nc, ns], mx.int32)
+        pv_part, m_part, d_part = DL.kernel("attn_flash_splitk")(
+            inputs=[q, window, pooled, wi, ci, meta, _const((d**-0.5,))],
+            template=[("D", d)],
+            grid=(h // 8 * 512, ns, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(h * ns * d,), (h * ns,), (h * ns,)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        return DL.kernel("o_merge_flash_splitk")(
+            inputs=[pv_part, m_part, d_part, sink, meta, cos, sin],
+            template=[("NH", h), ("HD", d), ("RD", c.rope_head_dim), ("TPG", 256)],
+            grid=((h * d // 32 + 7) // 8 * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(h * d,)],
+            output_dtypes=[_aq_dtype()],
+        )[0]
     nb = max(1, (w + cc + 63) // 64)
     meta = mx.array([w, cc, nw, nc, nb], mx.int32)
     grid = (h // 8 * 1024, nb, 1)
@@ -867,6 +917,24 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
 
 
 def _cos_sin_nb(c, compressed, starts):
+    n = len(starts)
+    if n == 0:
+        half = c.rope_head_dim // 2
+        return _empty((0, half), mx.float32), _empty((0, half), mx.float32)
+    start0 = int(starts[0])
+    if n == 1 or all(int(starts[j]) == start0 + j for j in range(1, n)):
+        from .language import _rope_table
+
+        params = (
+            c.rope_head_dim,
+            c.compress_rope_theta if compressed else c.rope_theta,
+            c.original_seq_len if compressed else 0,
+            c.rope_factor,
+            c.beta_fast,
+            c.beta_slow,
+        )
+        cos, sin = _rope_table(params, (start0, start0 + n, 1))
+        return cos.reshape(n, -1), sin.reshape(n, -1)
     trig = [_cos_sin(c, compressed, s) for s in starts]
     return mx.stack([t[0] for t in trig]), mx.stack([t[1] for t in trig])
 
@@ -986,14 +1054,19 @@ def batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, 
     return window_attention_bq(att, q, win, parts, shareds[0], cos, sin, c)
 
 
-def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None, window=None):
-    """Split attention of B queries with a query grid axis: query b attends to `window` rows
-    (default window_size) starting at row offset win_offs[b] inside win (default b * window
-    for [B, window, row bytes], oldest first) and to its compressed rows and selected
-    indices parts[b] (None for a layer without compression). Per query the keys, their order
-    and the arithmetic are attention_core's. memo (a dict that lives for the forward) keeps
-    the kernels' compressed rows for the layers that reuse a source layer's arrays. Returns
-    act_quant(o) [B, H*D] (bf16 on NAX, fp32 otherwise)."""
+def window_attention_bq(
+    att, q, win, parts, memo, cos, sin, c, win_offs=None, window=None, win_idx=None
+):
+    """Split attention of B queries with a query grid axis.
+
+    Query b attends to ``window`` rows (default ``window_size``) either via a
+    contiguous slice starting at ``win_offs[b]`` (``win_idx is None``) or via
+    explicit per-query row indices ``win_idx[b]`` (``[B, window]`` int32, used
+    for multi-branch speculative trees), plus its compressed rows and selected
+    indices ``parts[b]``. Uses Single-Pass Split-K Flash-Decoding MLA with
+    query-invariant split counts so every query is 0.0-ULP bit-identical to
+    ``split_attention``.
+    """
     b_n, w = q.shape[0], window or c.window_size
     h, d = c.n_heads, c.head_dim
     if parts is not None:
@@ -1039,28 +1112,59 @@ def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None, wi
         _, pooled, ncs, cs_, offs, ci, cmax = cat
     else:
         pooled, ncs, cs_, offs, ci, cmax = _dummy(mx.uint8), [0] * b_n, [0] * b_n, [0] * b_n, _dummy(mx.int32), 1
-    if win_offs is None:
-        win_offs = [r * w for r in range(b_n)]
-    if DN.sparse_attention_supported(h, d):
+    use_tree_wi = win_idx is not None
+    if use_tree_wi:
+        wi_arr = win_idx.reshape(-1).astype(mx.int32)
+        wis = w
+        nw_bound = int(win.shape[1]) if win.ndim >= 2 else int(win.size // (d + d // 32))
+        win_offs = [0] * b_n
+    else:
+        wi_arr = _arange_i32(w)
+        wis = 0
+        nw_bound = w
+        if win_offs is None:
+            win_offs = [r * w for r in range(b_n)]
+    if not use_tree_wi and DN.sparse_attention_supported(h, d):
         bk = DN.ATTN_BLOCK_KEYS
         nbs = [max(1, (w + cr + bk - 1) // bk) for cr in cs_]
         nbmax = max(nbs)
-        meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
+        meta = mx.array([[w, cs_[r], nw_bound, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
         return DN.sparse_attention_nax(
-            q, win, pooled, _arange_i32(w), ci, att.attn_sink, cos, sin, meta, d, h,
+            q, win, pooled, wi_arr, ci, att.attn_sink, cos, sin, meta, d, h,
             c.rope_head_dim, nbmax, _const((d**-0.5,)),
         )
+    if _flash_splitk_supported(h, d):
+        nss = [_flash_split_count(h, w + cr) for cr in cs_]
+        nsmax = max(nss)
+        meta = mx.array([[w, cs_[r], nw_bound, ncs[r], nss[r], offs[r], cmax, nsmax, win_offs[r]] for r in range(b_n)], mx.int32)
+        tmpl = [("D", d), ("H", h), ("WIS", wis)]
+        pv_part, m_part, d_part = DL.kernel("attn_flash_splitk_bq")(
+            inputs=[q, win, pooled, wi_arr, ci, meta, _const((d**-0.5,))],
+            template=tmpl,
+            grid=(h // 8 * 512, nsmax, b_n),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(b_n * h * nsmax * d,), (b_n * h * nsmax,), (b_n * h * nsmax,)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        return DL.kernel("o_merge_flash_splitk_bq")(
+            inputs=[pv_part, m_part, d_part, att.attn_sink, meta, cos, sin],
+            template=[("NH", h), ("HD", d), ("RD", c.rope_head_dim), ("TPG", 256)],
+            grid=((h * d // 32 + 7) // 8 * 256, b_n, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(b_n * h * d,)],
+            output_dtypes=[_aq_dtype()],
+        )[0].reshape(b_n, h * d)
     nbs = [max(1, (w + cr + 63) // 64) for cr in cs_]
     nbmax = max(nbs)
-    meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
-    tmpl = [("D", d), ("H", h), ("WIS", 0)]
+    meta = mx.array([[w, cs_[r], nw_bound, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
+    tmpl = [("D", d), ("H", h), ("WIS", wis)]
     grid = (h // 8 * 1024, nbmax, b_n)
     s, bmax = DL.kernel("attn_scores_bq")(
-        inputs=[q, win, pooled, _arange_i32(w), ci, meta, _const((d**-0.5,))],
+        inputs=[q, win, pooled, wi_arr, ci, meta, _const((d**-0.5,))],
         template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(b_n * h * nbmax * 64,), (b_n * h * nbmax,)], output_dtypes=[mx.float32, mx.float32])
     pv, den = DL.kernel("attn_pv_bq")(
-        inputs=[win, pooled, _arange_i32(w), ci, meta, s, bmax],
+        inputs=[win, pooled, wi_arr, ci, meta, s, bmax],
         template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(b_n * h * nbmax * d,), (b_n * h * nbmax,)], output_dtypes=[mx.float32, mx.float32])
     return DL.kernel("o_merge_bq")(
@@ -1293,6 +1397,298 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
 
+def compress_index_tree(att, x, qr, cache, shared, start, c, tree):
+    """Exact CSA2 compressor and indexer over an N-node speculative tree (N <= 16).
+
+    Handles both ratio == 1 and ratio > 1, candidate pre-filtering, and exact
+    logical-to-physical ID remapping so every tree node attends ONLY to the
+    committed prefix plus compressed groups completed along its own ancestor
+    spine. Records spine-compaction tensors in ``cache._mtp_verify_state``
+    without polluting ``cache[2]`` / ``cache[3]`` with side-branch rows.
+    """
+    from .language import rope
+    from .speculative_tree import build_tree_compressed_plan
+
+    layer = att._layer
+    ratio = c.compress_ratios[layer]
+    if not ratio:
+        return None
+    kv_source = layer in c.kv_source_layers
+    index_source = layer in c.index_source_layers
+    if not (kv_source or index_source):
+        return shared["tree_parts"]
+
+    r_n = int(x.shape[0])
+    x3 = x.reshape(1, r_n, -1)
+    state = getattr(cache, "_mtp_verify_state", None)
+
+    if kv_source:
+        plan = build_tree_compressed_plan(tree.parent_idx, start, ratio)
+        if cache[2] is None:
+            cache[2] = pack_activation(
+                mx.zeros((1, 0, c.head_dim), x.dtype),
+                bits=4,
+                group_size=16,
+                e4m3_scale=True,
+            )
+        prefix_kv = cache[2][:, : plan.prefix_groups]
+        if cache[3] is None:
+            cache[3] = pack_activation(
+                mx.zeros((1, 0, c.index_head_dim), x.dtype), bits=4
+            )
+        prefix_idx_k = cache[3][:, : plan.prefix_groups]
+
+        comp = att.compressor
+        proj = _compress_proj_nax(comp, x3)
+        m_groups = len(plan.completing_nodes)
+        if ratio == 1:
+            kv_raw = proj[0] if proj is not None else _rows(comp.wkv, x3)
+            group_latent = comp.norm(kv_raw) if m_groups > 0 else None
+        else:
+            if proj is not None:
+                kv_p, gate_p = proj
+            else:
+                x32 = x3.astype(mx.float32)
+                kv_p, gate_p = _rows(comp.wkv, x32), _rows(comp.wgate, x32)
+            if plan.rem:
+                full_kv = mx.concatenate([cache[4][:, : plan.rem], kv_p], 1)
+                full_gate = mx.concatenate([cache[5][:, : plan.rem], gate_p], 1)
+            else:
+                full_kv, full_gate = kv_p, gate_p
+            if state is not None:
+                state["compressor"] = (full_kv, full_gate)
+            if m_groups > 0:
+                g_idx = mx.array(plan.group_gather_indices.reshape(-1), mx.int32)
+                g_kv = mx.take(full_kv[0], g_idx, axis=0).reshape(1, m_groups, ratio, -1)
+                g_gate = mx.take(full_gate[0], g_idx, axis=0).reshape(1, m_groups, ratio, -1)
+                pooled_l = mx.sum(g_kv * mx.softmax(g_gate, axis=2), axis=2)
+                group_latent = comp.norm(pooled_l.astype(x.dtype))
+            else:
+                group_latent = None
+
+        if group_latent is not None:
+            tree_group_kv = pack_activation(
+                rope(group_latent, plan.group_positions, c, True),
+                bits=4,
+                group_size=16,
+                e4m3_scale=True,
+            )
+            if hasattr(att, "indexer"):
+                tree_group_idx_k = pack_activation(
+                    rope(
+                        att.indexer.k_norm(_index_wk(att.indexer, group_latent)),
+                        plan.group_positions,
+                        c,
+                        True,
+                    ),
+                    bits=4,
+                )
+            else:
+                tree_group_idx_k = _empty(
+                    (1, 0, c.index_head_dim // 2 + c.index_head_dim // 32), mx.uint8
+                )
+            pooled_all = (
+                mx.concatenate([prefix_kv, tree_group_kv], 1)
+                if plan.prefix_groups
+                else tree_group_kv
+            )
+        else:
+            tree_group_kv = _empty((1, 0, c.head_dim // 2 + c.head_dim // 16), mx.uint8)
+            tree_group_idx_k = _empty(
+                (1, 0, c.index_head_dim // 2 + c.index_head_dim // 32), mx.uint8
+            )
+            pooled_all = prefix_kv
+
+        if state is not None:
+            state["tree_prefix_kv"] = prefix_kv
+            state["tree_group_kv"] = tree_group_kv
+            state["tree_prefix_idx_k"] = prefix_idx_k
+            state["tree_group_idx_k"] = tree_group_idx_k
+            state["tree_compress_plan"] = plan
+        shared["tree_kv"] = pooled_all
+        shared["tree_prefix_idx_k"] = prefix_idx_k
+        shared["tree_group_idx_k"] = tree_group_idx_k
+        shared["tree_compress_plan"] = plan
+
+    if index_source:
+        idx = att.indexer
+        plan = shared["tree_compress_plan"]
+        prefix_idx_k = shared["tree_prefix_idx_k"]
+        tree_group_idx_k = shared["tree_group_idx_k"]
+        q_positions = [start + p for p in tree.pos_offsets]
+        q_idx, w_idx = _index_queries(idx, x3, qr.reshape(1, r_n, -1), q_positions)
+        pg = plan.prefix_groups
+        m_groups = len(plan.completing_nodes)
+        total_w = pg + plan.max_new_groups
+
+        if 0 <= c.candidate_source_layer < layer:
+            cand_logical = idx.candidate_rows(shared["tree_candidates"])
+            full_idx_k = (
+                mx.concatenate([prefix_idx_k, tree_group_idx_k], 1)
+                if pg and m_groups
+                else (tree_group_idx_k if m_groups else prefix_idx_k)
+            )
+            if plan.max_new_groups > 0:
+                is_new = cand_logical >= pg
+                step = mx.where(
+                    is_new, mx.minimum(cand_logical - pg, plan.max_new_groups - 1), 0
+                )
+                in_range = cand_logical < pg + plan.max_new_groups
+                qlg_mx = mx.array(plan.query_local_groups, mx.int32)
+                mapped_loc = mx.take_along_axis(qlg_mx[None], step, axis=-1)
+                phys_cand = mx.where(
+                    is_new,
+                    mx.where(in_range & (mapped_loc >= 0), pg + mapped_loc, -1),
+                    cand_logical,
+                )
+            else:
+                phys_cand = mx.where(cand_logical < pg, cand_logical, -1)
+            n_full = int(full_idx_k.shape[1])
+            if n_full > 0 and phys_cand.shape[-1] > 0:
+                scores = packed_index_scores(
+                    q_idx, full_idx_k, w_idx, n_full - 1, 1, phys_cand
+                )
+                phys_ids = index_select(
+                    scores, min(c.index_topk, int(phys_cand.shape[-1])), phys_cand
+                )
+            else:
+                phys_ids = _empty((1, r_n, 0), mx.int32)
+        else:
+            if pg > 0:
+                prefix_scores = packed_index_scores(
+                    q_idx, prefix_idx_k, w_idx, pg - 1, 1
+                )
+            else:
+                prefix_scores = _empty((1, r_n, 0), mx.float32)
+
+            if plan.max_new_groups > 0 and m_groups > 0:
+                raw_tree_scores = packed_index_scores(
+                    q_idx, tree_group_idx_k, w_idx, m_groups - 1, 1
+                )
+                qlg = plan.query_local_groups
+                qlg_arr = mx.array(np.maximum(qlg, 0), mx.int32)
+                qlg_valid = mx.array(qlg >= 0, mx.bool_)
+                gathered = mx.take_along_axis(raw_tree_scores[0], qlg_arr, axis=-1)
+                tree_scores = mx.where(qlg_valid, gathered, -mx.inf)[None]
+                scores = (
+                    mx.concatenate([prefix_scores, tree_scores], axis=-1)
+                    if pg > 0
+                    else tree_scores
+                )
+            else:
+                scores = prefix_scores
+
+            if total_w > 0:
+                k_sel = min(c.index_topk, total_w)
+                logical_ids = index_select(scores, k_sel)
+                if layer == c.candidate_source_layer:
+                    bs = c.candidate_block_size
+                    n_blocks = (total_w + bs - 1) // bs
+                    pad_w = n_blocks * bs - total_w
+                    padded = (
+                        mx.pad(scores, [(0, 0), (0, 0), (0, pad_w)], constant_values=-mx.inf)
+                        if pad_w
+                        else scores
+                    )
+                    block_scores = padded.reshape(1, r_n, n_blocks, bs).max(-1)
+                    latest_b = mx.array(
+                        [(v - 1) // bs if v > 0 else -1 for v in plan.query_visible_groups],
+                        mx.int32,
+                    )[None, :, None]
+                    block_scores = mx.where(
+                        mx.arange(n_blocks, dtype=mx.int32)[None, None, :] == latest_b,
+                        mx.inf,
+                        block_scores,
+                    )
+                    shared["tree_candidates"] = index_select(
+                        block_scores, min(c.candidate_topk_blocks, n_blocks)
+                    )
+                if plan.max_new_groups > 0:
+                    is_new = logical_ids >= pg
+                    step = mx.where(is_new, logical_ids - pg, 0)
+                    qlg_mx = mx.array(plan.query_local_groups, mx.int32)
+                    mapped_loc = mx.take_along_axis(qlg_mx[None], step, axis=-1)
+                    phys_ids = mx.where(
+                        is_new,
+                        mx.where(mapped_loc >= 0, pg + mapped_loc, -1),
+                        logical_ids,
+                    )
+                else:
+                    phys_ids = logical_ids
+            else:
+                phys_ids = _empty((1, r_n, 0), mx.int32)
+                if layer == c.candidate_source_layer:
+                    shared["tree_candidates"] = _empty((1, r_n, 0), mx.int32)
+        shared["tree_idx"] = phys_ids
+
+    kv, ids = shared["tree_kv"], shared["tree_idx"]
+    shared["tree_parts"] = [(kv, ids[:, j : j + 1]) for j in range(r_n)]
+    return shared["tree_parts"]
+
+
+def decode_block_verify_tree(blk, h, pre, cache, shared, start, c, tree):
+    """Block.__call__ for an N-node speculative verification tree (N <= 16).
+
+    Reuses all weight-streaming fused kernels (mix_nb, wq_a+wkv, attn_mid_nb,
+    TG-cached wq_b+RoPE, expert-grouped MXFP4 MoE, inter-layer hc_post deferral)
+    with exact per-node RoPE positions, causal tree window attention indices,
+    and causal CSA2 tree compression/indexing. Strictly 0.0-ULP bit-identical
+    to decode_block_verify when tree.is_linear is True.
+    """
+    from .speculative_tree import build_tree_window_indices
+
+    r_n = int(h.shape[1])
+    hc, dim = c.hc_mult, c.dim
+    att = blk.attn
+    ratio = c.compress_ratios[att._layer]
+    pending = shared.pop("_pending_post", None)
+    if pending is not None:
+        sub_p, h_p, post_p, comb_p = pending
+        coef_a, x, xq, hf = mix_nb(
+            blk, "attn", c, h_p, pre.reshape(r_n, hc),
+            sub=sub_p, post=post_p, comb=comb_p,
+        )
+    else:
+        hf = h.reshape(r_n, hc * dim)
+        coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(r_n, hc))
+    ap, ao, ac = coef_a[:, :hc], coef_a[:, hc : 2 * hc], coef_a[:, 2 * hc :]
+    tiles = getattr(blk, "_omlx_verify_exact", False)
+    qa, kv_in = _qa_kv_nb(att, x, xq, False, True)
+    positions = [start + p for p in tree.pos_offsets]
+    cos, sin = _cos_sin_nb(c, bool(ratio), positions)
+    qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
+    q = _q_nb(att, qr, qrq, cos, sin, c, False, True)
+
+    old = cache[1]
+    old_len = min(start, c.window_size, 0 if old is None else int(old.shape[1]))
+    new = packed.reshape(1, r_n, -1)
+    full = mx.concatenate([old[:, :old_len], new], 1) if old_len else new
+    state = getattr(cache, "_mtp_verify_state", None)
+    if state is not None:
+        state["window"] = full
+        state["tree"] = tree
+        state["old_len"] = old_len
+    # Leave cache[1] valid for inspection until mtp_tree_commit compacts onto accept_path.
+    cache[1] = full[:, -c.window_size :]
+
+    win_idx_np = build_tree_window_indices(tree.parent_idx, c.window_size, old_len)
+    win_idx = mx.array(win_idx_np, mx.int32)
+    parts = compress_index_tree(att, x, qr, cache, shared, start, c, tree) if ratio else None
+    memo = shared.setdefault("_verify_tree_memo", {})
+    oq = window_attention_bq(
+        att, q, full, parts, memo, cos, sin, c, win_idx=win_idx
+    )
+    a = blk.sum_ranks(_out_nb(att, oq, c, tiles, False, True))
+    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    fp, fo, fc = coef_f[:, :hc], coef_f[:, hc : 2 * hc], coef_f[:, 2 * hc :]
+    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    if shared.get("_defer_post"):
+        shared["_pending_post"] = (f, h2, fo, fc)
+        return h2.reshape(1, r_n, hc, dim), fp.reshape(1, r_n, hc)
+    h3 = hc_post_nb(f, h2, fo, fc, c)
+    return h3.reshape(1, r_n, hc, dim), fp.reshape(1, r_n, hc)
+
+
 def draft_block_nb(blk, h, pre, items, c):
     """A DSpark stage over B requests' draft blocks (h: [B, R, hc, dim], pre: [B, R, hc]):
     every block row attends to its request's full context ring (items) and its whole block,
@@ -1301,16 +1697,8 @@ def draft_block_nb(blk, h, pre, items, c):
     t_n = b_n * r_n
     hc, dim, w = c.hc_mult, c.dim, c.window_size
     att = blk.attn
-    pending = shareds[0].pop("_pending_post", None)
-    if pending is not None:
-        sub_p, h_p, post_p, comb_p = pending
-        coef_a, x, xq, hf = mix_nb(
-            blk, "attn", c, h_p, pre.reshape(t_n, hc),
-            sub=sub_p, post=post_p, comb=comb_p,
-        )
-    else:
-        hf = h.reshape(t_n, hc * dim)
-        coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
+    hf = h.reshape(t_n, hc * dim)
+    coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
     ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
     mma = DM.use_mma(t_n)
     qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)

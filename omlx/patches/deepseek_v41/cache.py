@@ -28,6 +28,7 @@ class DeepseekV41Cache(ArraysCache):
         self._dense = None
         self._lp = None    # host mirror of left_padding (row-backed batches)
         self._len = None   # host mirror of lengths (row-backed batches)
+        self._size_host = None  # host mirror of single-row scalar offset (zero-.item() decode)
         super().__init__(7)
         self.compress_ratio = compress_ratio
         self.replay_span = (0, 0, 0)
@@ -44,6 +45,17 @@ class DeepseekV41Cache(ArraysCache):
     def cache(self, value):
         self._rows = None
         self._dense = value
+        self._size_host = None
+
+    def set_offset(self, offset: int) -> None:
+        """Set a single-row cache offset while mirroring it on the host (zero .item() sync)."""
+        end = int(offset)
+        if self._rows is not None:
+            dense = self.cache
+            self._rows = None
+            self._dense = dense
+        self._dense[0] = mx.array([end], mx.int32)
+        self._size_host = end
 
     def __setitem__(self, idx, value):
         if self._rows is not None:
@@ -54,6 +66,8 @@ class DeepseekV41Cache(ArraysCache):
             self._rows = None
             self._dense = dense
         self._dense[idx] = value
+        if idx == 0:
+            self._size_host = None
 
     def _materialize(self):
         """Padded dense arrays of a row-backed batch (same layout extend() builds).
@@ -86,6 +100,7 @@ class DeepseekV41Cache(ArraysCache):
         if getattr(self, "_ds41_buffers", None) is None:
             self._ds41_buffers = {}
         row.cache = list(self.cache)
+        row._size_host = self._size_host
         row.deferred = self.deferred
         row._ds41_buffers = self._ds41_buffers
         return row
@@ -111,11 +126,13 @@ class DeepseekV41Cache(ArraysCache):
         """Take back the rows a forward pass ran on (the rows extract() handed out)."""
         if self._rows is None and len(rows) == 1:
             self.cache = list(rows[0].cache)
+            self._size_host = rows[0]._size_host
             self.deferred = rows[0].deferred
             if getattr(rows[0], "_ds41_buffers", None) is not None:
                 self._ds41_buffers = rows[0]._ds41_buffers
             return
         self._rows, self._dense = list(rows), None
+        self._size_host = None
 
     @property
     def batch_size(self):
@@ -161,11 +178,17 @@ class DeepseekV41Cache(ArraysCache):
     def size(self):
         if self._rows is not None:
             return max(row.size() for row in self._rows)
+        if self._size_host is not None:
+            return self._size_host
         offsets = self.cache[0]
         if offsets is None:
             return 0
-        # A single row already contains its maximum; avoid a GPU reduction.
-        return int(offsets.item() if offsets.size == 1 else mx.max(offsets).item())
+        # A single row already contains its maximum; cache on host to avoid repeated .item() syncs.
+        if offsets.size == 1:
+            val = int(offsets.item())
+            self._size_host = val
+            return val
+        return int(mx.max(offsets).item())
 
     @property
     def meta_state(self):
@@ -255,6 +278,7 @@ class DeepseekV41Cache(ArraysCache):
     def state(self, v):
         self.cache, self.left_padding, self.lengths = v
         self._lp = self._len = None
+        self._size_host = None
 
     def extract(self, idx):
         if self._rows is not None:

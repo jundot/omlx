@@ -400,8 +400,14 @@ class Attention(nn.Module):
     def __call__(self, x, cache, shared, start, ced_kv=None, ced_kv_start=None):
         c, layer = self._config, self._layer
         ratio, length = c.compress_ratios[layer], x.shape[1]
-        positions = mx.arange(start, start + length)
-        rope_positions = range(start, start + length)
+        verify_tree = shared.get("_verify_tree")
+        if verify_tree is not None:
+            from .speculative_tree import build_tree_window_indices
+
+            rope_positions = [start + p for p in verify_tree.pos_offsets]
+        else:
+            positions = mx.arange(start, start + length)
+            rope_positions = range(start, start + length)
         query, kv_input = self._input_projections(x)
         qr = self.q_norm(query)
         q = rope(
@@ -418,18 +424,33 @@ class Attention(nn.Module):
         verify_state = getattr(cache, "_mtp_verify_state", None)
         if verify_state is not None:
             verify_state["window"] = kv
+            if verify_tree is not None:
+                verify_state["tree"] = verify_tree
+                verify_state["old_len"] = old_len
         cache[1] = kv[:, -c.window_size :]
         # List only the causal local window, including the current token.
-        if start == 0:
+        if verify_tree is not None:
+            idx = mx.array(
+                build_tree_window_indices(verify_tree.parent_idx, c.window_size, old_len),
+                mx.int32,
+            )[None]
+        elif start == 0:
             local = mx.maximum(positions[:, None] - c.window_size + 1, 0)
             local = local + mx.arange(min(length, c.window_size))
+            valid = (local >= max(0, start - old_len)) & (local <= positions[:, None])
+            idx = mx.where(valid, local - (start - old_len), -1)[None]
         else:
             local = positions[:, None] - c.window_size + 1 + mx.arange(c.window_size)
-        valid = (local >= max(0, start - old_len)) & (local <= positions[:, None])
-        idx = mx.where(valid, local - (start - old_len), -1)[None]
+            valid = (local >= max(0, start - old_len)) & (local <= positions[:, None])
+            idx = mx.where(valid, local - (start - old_len), -1)[None]
         pooled = mx.zeros((1, 0, c.head_dim // 2 + c.head_dim // 16), mx.uint8)
         ci = mx.zeros((1, length, 0), mx.int32)
-        if ratio:
+        if ratio and verify_tree is not None:
+            decode_fused.compress_index_tree(
+                self, x[0], qr[0], cache, shared, start, c, verify_tree
+            )
+            pooled, ci = shared["tree_kv"], shared["tree_idx"]
+        elif ratio:
             latent = None
             if layer in c.kv_source_layers:
                 # CED: global KV projects the full encoder-final hidden state
@@ -463,43 +484,49 @@ class Attention(nn.Module):
                     cache, 2, shared["kv"], compressed, kv_start // ratio
                 )
             ci, pooled = shared["idx"], shared["kv"]
-        out = nax_packed_sparse_attention(
-            q,
-            kv,
-            pooled,
-            ci,
-            self.attn_sink,
-            c.head_dim**-0.5,
-            start,
-            ratio,
-            c.window_size,
-        )
-        if out is not None:
-            heads_major = True
-        elif (
-            length > 8
-            and c.n_heads == 64
-            and c.head_dim == 512
-            and q.dtype == mx.bfloat16
-            and attention_fast.has_symbol("packed_sparse_attention")
-        ):
-            out = attention_fast.packed_sparse_attention(
-                q.transpose(0, 2, 1, 3),
-                kv[:, None],
-                pooled,
-                ci[:, None].astype(mx.uint32),
-                self.attn_sink,
-                c.head_dim**-0.5,
-                start,
-                max(ratio, 1),
-                c.window_size,
-            )
-            heads_major = True
-        else:
+        if verify_tree is not None:
             out = packed_sparse_attention(
                 q, kv, pooled, idx, ci, self.attn_sink, c.head_dim**-0.5
             )
             heads_major = False
+        else:
+            out = nax_packed_sparse_attention(
+                q,
+                kv,
+                pooled,
+                ci,
+                self.attn_sink,
+                c.head_dim**-0.5,
+                start,
+                ratio,
+                c.window_size,
+            )
+            if out is not None:
+                heads_major = True
+            elif (
+                length > 8
+                and c.n_heads == 64
+                and c.head_dim == 512
+                and q.dtype == mx.bfloat16
+                and attention_fast.has_symbol("packed_sparse_attention")
+            ):
+                out = attention_fast.packed_sparse_attention(
+                    q.transpose(0, 2, 1, 3),
+                    kv[:, None],
+                    pooled,
+                    ci[:, None].astype(mx.uint32),
+                    self.attn_sink,
+                    c.head_dim**-0.5,
+                    start,
+                    max(ratio, 1),
+                    c.window_size,
+                )
+                heads_major = True
+            else:
+                out = packed_sparse_attention(
+                    q, kv, pooled, idx, ci, self.attn_sink, c.head_dim**-0.5
+                )
+                heads_major = False
         # DeepSeek-V4.1-Flash model.py Attention.forward (1017, and the current Flash repo):
         # "quantize/dequantize o before einsum", act_quant(o, 32, ue8m0, inplace=True) over
         # each group's values. At df42c109 it fed bf16 o to wo_a directly, as upstream oMLX did.
@@ -1122,6 +1149,11 @@ class Block(nn.Module):
             and image_mask is None
             and getattr(cache, "_mtp_verify_state", None) is not None
         ):
+            verify_tree = shared.get("_verify_tree")
+            if verify_tree is not None:
+                return decode_fused.decode_block_verify_tree(
+                    self, h, pre, cache, shared, start, self._config, verify_tree
+                )
             return decode_fused.decode_block_verify(self, h, pre, cache, shared, start, self._config)
         ced_kv = ced_kv_start = None
         if ced_tail is not None:
@@ -1581,7 +1613,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     mx.async_eval(h, pre)
                 for r in range(b_n):
                     rc = rcs[r]
-                    rc[j][0] = mx.array([starts[r] + 1], mx.int32)
+                    rc[j].set_offset(starts[r] + 1)
                     if histories is not None and j == 0:
                         rc[j][6] = mx.array(histories[r], mx.int64)
                     for slot in range(1, 7):
@@ -1696,7 +1728,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     mx.async_eval(h, pre)
                 for r in range(b_n):
                     rc = rcs[r]
-                    rc[j][0] = mx.array([starts[r] + r_n], mx.int32)
+                    rc[j].set_offset(starts[r] + r_n)
                     if histories is not None and j == 0:
                         rc[j][6] = mx.array(histories[r], mx.int64)
                     for slot in range(1, 7):
@@ -1728,7 +1760,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
     def _finalize_cache_layer(self, item, new_end, dtype, history=None):
         c = self._config
-        item[0] = mx.array([new_end], mx.int32)
+        item.set_offset(new_end)
         if history is not None:
             item[6] = mx.array(history, mx.int64)
         for slot in range(1, 7):
@@ -2202,6 +2234,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
             ids = input_ids[row : row + 1, begin:end]
             image_mask = ids == c.image_token_id if inputs_embeds is not None else None
+            verify_tree = kwargs.get("_verify_tree") if verify_states is not None else None
             h = (
                 self.embed(ids)
                 if inputs_embeds is None
@@ -2209,7 +2242,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
             hashes, history = (None, None)
             if self._hasher is not None:
-                hashes, history = self._hasher(ids, rc[0][6], image_mask)
+                hashes, history = self._hasher(
+                    ids,
+                    rc[0][6],
+                    image_mask,
+                    parent_idx=verify_tree.parent_idx if verify_tree is not None else None,
+                )
             h = mx.repeat(h[..., None, :], c.hc_mult, -2)
             pre = mx.broadcast_to(
                 (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
@@ -2221,6 +2259,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             elif self.pipeline_rank < self.pipeline_size - 1:
                 h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
             shared = {} if stage_input is None else dict(stage_input["shared"])
+            if verify_tree is not None:
+                shared["_verify_tree"] = verify_tree
             # An MTP verify block runs through the fused decode kernels token-exactly
             # (decode_fused.decode_block_verify: each token gets its single-token decode
             # result, so speculation cannot change greedy output) when every layer has them.
@@ -2375,7 +2415,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             mx.async_eval(*pending, pre)
                         else:
                             mx.async_eval(h, pre)
-                    rc[j][0] = mx.array([start + end - begin], mx.int32)
+                    rc[j].set_offset(start + end - begin)
                     if history is not None and j == 0:
                         rc[j][6] = mx.array(history, mx.int64)
                     for slot in range(1, 7):

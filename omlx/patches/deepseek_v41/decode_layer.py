@@ -1034,6 +1034,246 @@ _O_MERGE_B = r"""
     auto oq = oq_all + size_t(REQ) * size_t(NH * HD);
 """ + _O_MERGE
 
+# Single-pass Split-K Flash-Decoding MLA attention kernel tuned for Gen-14 76-core M2 Ultra.
+# Processes 8 heads x [t_start, t_end) 8-key tiles in ONE pass over packed KV:
+# - Holds each simdgroup's D/16-dim slice of Q permanently in registers (zero Q re-reads).
+# - Decodes each 8-key tile ONCE into 8 KB bfloat16 TG SRAM (exact for FP8*2^e and FP4*FP8),
+#   eliminating the second KV DRAM pass and the entire intermediate S score buffer.
+# - Keeps total TG SRAM at ~12.7 KB (<16 KB) with 512 threads (16 simdgroups) per TG,
+#   allowing 2 concurrent TGs per core while filling all 76 cores across 16k-96k contexts.
+# - Split count NS depends ONLY on (H, W+C), never on B, so single-token decode and B=2..16
+#   linear/tree verification execute identical splits and deterministic LSE merge (0.0 ULP).
+_ATTN_FLASH_SPLITK_BODY = r"""
+    constexpr int NSG = 16;
+    constexpr int V_TILES = D / (NSG * 8);
+    constexpr uint GROUPS_PER_ROW = uint(D / 8);
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint hg = threadgroup_position_in_grid.x;
+    const uint sp = threadgroup_position_in_grid.y;
+    const int W = meta[0], C = meta[1], NW = meta[2], NC = meta[3], NS = meta[4];
+    if (int(sp) >= NS) return;
+    const int count = W + C;
+    const int n_tiles = (count + 7) / 8;
+    const int t_start = (n_tiles * int(sp)) / NS;
+    const int t_end = (n_tiles * int(sp + 1u)) / NS;
+
+    const uint fm = ((lane >> 2) & 4u) + ((lane >> 1) & 3u);
+    const uint fn = (((lane >> 2) & 2u) << 1) + ((lane & 1u) << 1);
+    const uint d_base = sg * uint(D / NSG);
+    const float scale = scalep[0];
+
+    const size_t q_row = size_t(hg * 8u + fm) * uint(D) + d_base;
+    float q0[V_TILES], q1[V_TILES];
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < V_TILES; ++v) {
+        q0[v] = float(q[q_row + uint(v * 8) + fn]);
+        q1[v] = float(q[q_row + uint(v * 8) + fn + 1u]);
+    }
+
+    simdgroup_matrix<float, 8, 8> acc[V_TILES];
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < V_TILES; ++v) {
+        acc[v].thread_elements()[0] = 0.0f;
+        acc[v].thread_elements()[1] = 0.0f;
+    }
+
+    threadgroup bfloat16_t tile[8 * D];
+    threadgroup float dots[NSG * 64];
+    threadgroup float prob[64];
+    threadgroup float m_run[8], den_run[8], corr_tg[8];
+    threadgroup int rowidx[8];
+    threadgroup uchar iscomp[8];
+    threadgroup uint any_valid_tg;
+
+    if (tid < 8u) {
+        m_run[tid] = -INFINITY;
+        den_run[tid] = 0.0f;
+    }
+
+    for (int t = t_start; t < t_end; ++t) {
+        if (t > t_start) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            bool ok = false;
+            if (lane < 8u) {
+                const int j = t * 8 + int(lane);
+                const bool compressed = j >= W;
+                const int row = (j >= count) ? -1 : (compressed ? ci[j - W] : wi[j]);
+                ok = row >= 0 && row < (compressed ? NC : NW);
+                rowidx[lane] = ok ? row : -1;
+                iscomp[lane] = compressed ? 1 : 0;
+            }
+            const uint vmask = uint(simd_vote::vote_t(simd_ballot(ok))) & 0xFFu;
+            if (lane == 0u) any_valid_tg = vmask;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (any_valid_tg == 0u) continue;
+
+        if (tid < 8u * GROUPS_PER_ROW) {
+            const uint key = tid / GROUPS_PER_ROW;
+            const uint d0 = (tid % GROUPS_PER_ROW) * 8u;
+            const int r = rowidx[key];
+            float kv[8];
+            if (r >= 0) read_kv_run<8>(window, pooled, r, int(d0), D, iscomp[key] != 0, kv);
+            else {
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 8; ++j) kv[j] = 0.0f;
+            }
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 8; ++j) tile[key * uint(D) + d0 + uint(j)] = bfloat16_t(kv[j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> score, a, bm;
+        score.thread_elements()[0] = 0.0f;
+        score.thread_elements()[1] = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int v = 0; v < V_TILES; ++v) {
+            a.thread_elements()[0] = q0[v];
+            a.thread_elements()[1] = q1[v];
+            const uint d_k = d_base + uint(v * 8) + fm;
+            bm.thread_elements()[0] = float(tile[fn * uint(D) + d_k]);
+            bm.thread_elements()[1] = float(tile[(fn + 1u) * uint(D) + d_k]);
+            simdgroup_multiply_accumulate(score, a, bm, score);
+        }
+        dots[sg * 64u + fm * 8u + fn] = score.thread_elements()[0];
+        dots[sg * 64u + fm * 8u + fn + 1u] = score.thread_elements()[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < 8u) {
+            const uint key = lane & 7u;
+            float sv = -INFINITY;
+            if (lane < 8u && rowidx[key] >= 0) {
+                float sum = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint s = 0u; s < uint(NSG); ++s) sum += dots[s * 64u + sg * 8u + key];
+                sv = sum * scale;
+            }
+            float rmax = sv;
+            rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+            rmax = max(rmax, simd_shuffle_xor(rmax, 2u));
+            rmax = max(rmax, simd_shuffle_xor(rmax, 4u));
+            const float m_prev = m_run[sg];
+            const float m_new = max(m_prev, rmax);
+            const float corr = (m_prev == -INFINITY) ? 0.0f : exp(m_prev - m_new);
+            const float p = (lane < 8u && rowidx[key] >= 0) ? exp(sv - m_new) : 0.0f;
+            float psum = p;
+            psum += simd_shuffle_xor(psum, 1u);
+            psum += simd_shuffle_xor(psum, 2u);
+            psum += simd_shuffle_xor(psum, 4u);
+            if (lane < 8u) prob[sg * 8u + key] = float(bfloat16_t(p));
+            if (lane == 0u) {
+                corr_tg[sg] = corr;
+                den_run[sg] = den_run[sg] * corr + psum;
+                m_run[sg] = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float corr_m = corr_tg[fm];
+        a.thread_elements()[0] = prob[fm * 8u + fn];
+        a.thread_elements()[1] = prob[fm * 8u + fn + 1u];
+        #pragma clang loop unroll(full)
+        for (int v = 0; v < V_TILES; ++v) {
+            const uint d_v = d_base + uint(v * 8) + fn;
+            bm.thread_elements()[0] = float(tile[fm * uint(D) + d_v]);
+            bm.thread_elements()[1] = float(tile[fm * uint(D) + d_v + 1u]);
+            acc[v].thread_elements()[0] *= corr_m;
+            acc[v].thread_elements()[1] *= corr_m;
+            simdgroup_multiply_accumulate(acc[v], a, bm, acc[v]);
+        }
+    }
+
+    const size_t head_m = size_t(hg * 8u + fm);
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < V_TILES; ++v) {
+        const size_t o = (head_m * ns_stride + size_t(sp)) * uint(D) + d_base + uint(v * 8) + fn;
+        PV_PART[o] = acc[v].thread_elements()[0];
+        PV_PART[o + 1u] = acc[v].thread_elements()[1];
+    }
+    if (sg == 0u && lane < 8u) {
+        const size_t hm = size_t(hg * 8u + lane) * ns_stride + size_t(sp);
+        M_PART[hm] = m_run[lane];
+        D_PART[hm] = den_run[lane];
+    }
+"""
+
+_ATTN_FLASH_SPLITK = r"""
+    const size_t ns_stride = size_t(meta[4]);
+""" + _ATTN_FLASH_SPLITK_BODY
+
+_ATTN_FLASH_SPLITK_B = r"""
+    const uint REQ = threadgroup_position_in_grid.z;
+    const device int* meta = meta_all + REQ * 9;
+    if (int(threadgroup_position_in_grid.y) >= meta[4]) return;
+    const size_t cmax = size_t(meta[6]), ns_stride = size_t(meta[7]);
+    auto window = window_all + size_t(meta[8]) * size_t(D + D / 32);
+    auto pooled = pooled_all + size_t(meta[5]) * size_t(D / 2 + D / 16);
+    auto wi = wi_all + size_t(REQ) * size_t(WIS);
+    auto ci = ci_all + size_t(REQ) * cmax;
+    auto q = q_all + size_t(REQ) * size_t(H * D);
+    auto PV_PART = PV_PART_all + size_t(REQ) * size_t(H) * ns_stride * size_t(D);
+    auto M_PART = M_PART_all + size_t(REQ) * size_t(H) * ns_stride;
+    auto D_PART = D_PART_all + size_t(REQ) * size_t(H) * ns_stride;
+""" + _ATTN_FLASH_SPLITK_BODY
+
+# Deterministic ascending-split online-LSE reduction + sink + inverse RoPE + act_quant.
+# Runs at TPG=256 (8 simdgroups/TG -> 128 TGs for H=64, D=512 at B=1) for full 76-core occupancy.
+_O_MERGE_FLASH_SPLITK_BODY = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint grp = threadgroup_position_in_grid.x * (TPG / 32) + simdgroup_index_in_threadgroup;
+    if (grp * 32 >= uint(NH * HD)) return;
+    const int NS = meta[4];
+    const uint idx = grp * 32 + lane, head = idx / HD, d = idx % HD;
+    float m = -INFINITY, den = 0.0f, acc = 0.0f;
+    for (int sp = 0; sp < NS; ++sp) {
+        const size_t hm = size_t(head) * ns_stride + size_t(sp);
+        const float ms = M_PART[hm];
+        const float ds = D_PART[hm];
+        if (ds <= 0.0f) continue;
+        const float m_new = max(m, ms);
+        const float c_old = (den > 0.0f) ? exp(m - m_new) : 0.0f;
+        const float c_new = exp(ms - m_new);
+        den = den * c_old + ds * c_new;
+        acc = acc * c_old + PV_PART[hm * size_t(HD) + d] * c_new;
+        m = m_new;
+    }
+    float v = 0.0f;
+    if (den > 0.0f) {
+        const float sk = float(sink[head]);
+        const float m_final = max(m, sk);
+        const float c_acc = exp(m - m_final);
+        den = den * c_acc + exp(sk - m_final);
+        v = float(bfloat16_t((acc * c_acc) / den));
+    }
+    const float partner = simd_shuffle_xor(v, 1u);
+    if (d >= uint(HD - RD)) {
+        const uint p = (d - (HD - RD)) / 2;
+        const float cs = cosv[p], sn = -sinv[p];
+        const float a = (lane & 1u) ? partner : v, b = (lane & 1u) ? v : partner;
+        v = float(bfloat16_t((lane & 1u) ? a * sn + b * cs : a * cs - b * sn));
+    }
+    const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
+    store_aq(oq[idx], act_quant_value(v, s));
+"""
+
+_O_MERGE_FLASH_SPLITK = r"""
+    const size_t ns_stride = size_t(meta[4]);
+""" + _O_MERGE_FLASH_SPLITK_BODY
+
+_O_MERGE_FLASH_SPLITK_B = r"""
+    const uint REQ = threadgroup_position_in_grid.y;
+    const device int* meta = meta_all + REQ * 9;
+    const size_t ns_stride = size_t(meta[7]);
+    auto PV_PART = PV_PART_all + size_t(REQ) * size_t(NH) * ns_stride * size_t(HD);
+    auto M_PART = M_PART_all + size_t(REQ) * size_t(NH) * ns_stride;
+    auto D_PART = D_PART_all + size_t(REQ) * size_t(NH) * ns_stride;
+    auto cosv = cosv_all + REQ * (RD / 2);
+    auto sinv = sinv_all + REQ * (RD / 2);
+    auto oq = oq_all + size_t(REQ) * size_t(NH * HD);
+""" + _O_MERGE_FLASH_SPLITK_BODY
+
 # Per-request kernels in a batch: request b = threadgroup_position_in_grid.y reads and writes
 # its own slice (stride per buffer) and otherwise runs the single-request source unchanged.
 _BATCHED_STRIDES = {
@@ -1082,6 +1322,14 @@ def kernel(name, formats=()):
                        ["PV_all", "DEN_all"], _ATTN_PV_B),
         "o_merge_bq": (["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
                        ["oq_all"], _O_MERGE_B),
+        "attn_flash_splitk": (["q", "window", "pooled", "wi", "ci", "meta", "scalep"],
+                              ["PV_PART", "M_PART", "D_PART"], _ATTN_FLASH_SPLITK),
+        "attn_flash_splitk_bq": (["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
+                                 ["PV_PART_all", "M_PART_all", "D_PART_all"], _ATTN_FLASH_SPLITK_B),
+        "o_merge_flash_splitk": (["PV_PART", "M_PART", "D_PART", "sink", "meta", "cosv", "sinv"],
+                                 ["oq"], _O_MERGE_FLASH_SPLITK),
+        "o_merge_flash_splitk_bq": (["PV_PART_all", "M_PART_all", "D_PART_all", "sink", "meta_all", "cosv_all", "sinv_all"],
+                                    ["oq_all"], _O_MERGE_FLASH_SPLITK_B),
     }
     batched = name.endswith("_b") and name[:-2] in _BATCHED_STRIDES
     base = name[:-2] if batched else name

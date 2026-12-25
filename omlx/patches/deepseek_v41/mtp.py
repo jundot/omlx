@@ -77,6 +77,8 @@ class ConfidenceCut:
 class DSparkMixin:
     _omlx_mtp_multi_request = True
     _omlx_mtp_wide_after_one_window = True
+    _omlx_mtp_head_cache_only = True
+    _omlx_mtp_tree_verify = True
 
     def _omlx_prefill(self, input_ids, cache=None, next_prefill_tokens=0, **kwargs):
         """Scheduler cache-only entry; normal forward retains full logits."""
@@ -144,6 +146,15 @@ class DSparkMixin:
             base_logits, anchor_u32, return_conf=True
         )
         return drafts, conf
+
+    def dspark_greedy_draft_tree(self, base_logits, anchor_u32):
+        """Fused 0.0-ULP exact top-2 pruned Markov draft loop for tree branching.
+
+        Returns ``(top1_toks, top2_toks, top1_conf, top2_conf)`` each of shape ``(depth,)``.
+        """
+        return self.mtp[-1].markov_head.greedy_draft_tree_candidates(
+            base_logits, anchor_u32
+        )
 
     def dspark_forward(self, main_hidden, anchor_ids, cache=None, *, draft_length=None):
         from .dspark import proposal_forward
@@ -245,6 +256,8 @@ class DSparkMixin:
         stash = getattr(cache[0], "_mtp_draft_stash", None)
         if stash is None:
             return accepted == num_drafts
+        if len(stash) == 5:
+            return self.mtp_tree_commit(cache, list(range(accepted + 1)))
         inputs, snapshots, before, verify_states = stash
         if inputs.shape[1] != num_drafts + 1:
             return False
@@ -278,12 +291,102 @@ class DSparkMixin:
                     cutoff = projected_end // ratio * ratio
                     item[4] = kv[:, cutoff:projected_end]
                     item[5] = gate[:, cutoff:projected_end]
-            item[0] = mx.array([end], mx.int32)
+            item.set_offset(end)
             if i == 0 and history is not None:
                 item[6] = mx.array(history, mx.int64)
             item.left_padding, item.lengths = padding, lengths
             item.advance(count)
-        mx.eval([item.state for item in cache])
+        mx.async_eval([item.state for item in cache])
+        return True
+
+    def mtp_tree_commit(self, cache, accept_path):
+        """Compact KV, compressed-KV, indexer, compressor, and Engram caches onto ``accept_path``.
+
+        Ensures rejected side branches in a verified speculative tree never pollute
+        any backbone cache slot. Runs asynchronously via ``mx.async_eval`` (zero
+        host sync). Returns True on success.
+        """
+        from .speculative_tree import build_spine_compaction_indices
+
+        stash = getattr(cache[0], "_mtp_draft_stash", None)
+        if stash is None:
+            return False
+        if len(stash) == 5:
+            inputs, snapshots, before, verify_states, tree = stash
+        else:
+            inputs, snapshots, before, verify_states = stash
+            tree = None
+        if tree is None:
+            # Linear verify stash: delegate directly when accept_path is a linear prefix.
+            path = [int(u) for u in accept_path]
+            if path == list(range(len(path))):
+                return self.mtp_partial_rollback(
+                    cache, len(path) - 1, int(inputs.shape[1]) - 1
+                )
+            return False
+        n_nodes = int(inputs.shape[1])
+        if any(item.size() != before + n_nodes for item in cache):
+            return False
+        cache[0]._mtp_draft_stash = None
+
+        path = [int(u) for u in accept_path]
+        count = len(path)
+        end = before + count
+        path_idx = mx.array(path, mx.int32)
+        spine_inputs = mx.take(inputs, path_idx, axis=1)
+        history = None
+        if self._hasher is not None:
+            _, history = self._hasher(spine_inputs, snapshots[0][0][6])
+
+        for i, (item, snapshot, state) in enumerate(
+            zip(cache, snapshots, verify_states)
+        ):
+            _, padding, lengths = snapshot
+            old_len = int(state.get("old_len", min(before, self._config.window_size)))
+            ratio = item.compress_ratio
+            plan = build_spine_compaction_indices(
+                tree,
+                path,
+                window_size=self._config.window_size,
+                old_len=old_len,
+                start=before,
+                ratio=ratio,
+            )
+            win_gather = mx.array(plan.window_indices, mx.int32)
+            item[1] = mx.take(state["window"], win_gather, axis=1)
+            if ratio:
+                prefix_kv = state["tree_prefix_kv"]
+                tree_group_kv = state["tree_group_kv"]
+                prefix_idx_k = state["tree_prefix_idx_k"]
+                tree_group_idx_k = state["tree_group_idx_k"]
+                if plan.accepted_local_groups:
+                    g_idx = mx.array(list(plan.accepted_local_groups), mx.int32)
+                    acc_kv = mx.take(tree_group_kv, g_idx, axis=1)
+                    acc_idx_k = mx.take(tree_group_idx_k, g_idx, axis=1)
+                    item[2] = growth.append(
+                        item, 2, prefix_kv, acc_kv, before // ratio
+                    )
+                    item[3] = growth.append(
+                        item, 3, prefix_idx_k, acc_idx_k, before // ratio
+                    )
+                else:
+                    growth.truncate(item, 2, before // ratio)
+                    growth.truncate(item, 3, before // ratio)
+                if ratio > 1:
+                    kv, gate = state["compressor"]
+                    if plan.partial_compressor_indices.size:
+                        p_idx = mx.array(plan.partial_compressor_indices, mx.int32)
+                        item[4] = mx.take(kv, p_idx, axis=1)
+                        item[5] = mx.take(gate, p_idx, axis=1)
+                    else:
+                        item[4] = kv[:, :0]
+                        item[5] = gate[:, :0]
+            item.set_offset(end)
+            if i == 0 and history is not None:
+                item[6] = mx.array(history, mx.int64)
+            item.left_padding, item.lengths = padding, lengths
+            item.advance(count)
+        mx.async_eval([item.state for item in cache])
         return True
 
     def __call__(
@@ -297,7 +400,8 @@ class DSparkMixin:
         return_hidden = bool(kwargs.pop("return_hidden", False))
         target_verify = kwargs.pop("target_verify", False)
         n_confirmed = kwargs.pop("n_confirmed", 0)
-        verify = bool(target_verify or n_confirmed)
+        tree_parent_idx = kwargs.pop("tree_parent_idx", None)
+        verify = bool(target_verify or n_confirmed or tree_parent_idx is not None)
         verify_only = getattr(self, "_omlx_mtp_verify_only", False)
         active = getattr(self, "_omlx_dspark_decode_enabled", False) and not verify_only
         capture_dspark = kwargs.pop("return_dspark_hidden", False)
@@ -310,10 +414,23 @@ class DSparkMixin:
                 raise ValueError("CED prefill cannot supply full hidden/verify states")
         prime = active and not capture and not verify and input_ids.shape[0] == 1
         verify_states = None
+        verify_tree = None
         rows = input_ids.shape[0]
         if verify:
             if inputs_embeds is not None:
                 raise ValueError("DSpark verification requires text decode rows")
+            if tree_parent_idx is not None:
+                from .speculative_tree import SpeculativeTree
+
+                if rows != 1:
+                    raise ValueError("Speculative tree verification requires batch size 1")
+                n_nodes = int(input_ids.shape[1])
+                if len(tree_parent_idx) != n_nodes:
+                    raise ValueError("tree_parent_idx length must match input_ids width")
+                # Token values are only used for topology/greedy walk; avoid forcing a GPU sync here.
+                verify_tree = SpeculativeTree.from_parents(
+                    range(n_nodes), tree_parent_idx
+                )
             if rows == 1:
                 before = cache[0].size()
                 snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in cache]
@@ -335,11 +452,21 @@ class DSparkMixin:
             token_types=token_types,
             return_dspark_hidden=capture or prime,
             mtp_verify_states=verify_states,
+            _verify_tree=verify_tree,
             _dspark_prime=prime,
             **kwargs,
         )
         if verify and rows == 1:
-            cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
+            if verify_tree is not None:
+                cache[0]._mtp_draft_stash = (
+                    input_ids,
+                    snapshots,
+                    before,
+                    verify_states,
+                    verify_tree,
+                )
+            else:
+                cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
         elif verify:
             cache[0]._mtp_row_stashes = [
                 (input_ids[r : r + 1], snapshots[r], before[r], verify_states[r])

@@ -273,6 +273,82 @@ class ContextCopy:
         copied = ids[best_end + 1 : best_end + 1 + take]
         return copied if len(copied) >= _MIN_COPY else []
 
+    def propose_branches(
+        self,
+        limit: int,
+        *,
+        wide_limit: int | None = None,
+        max_branches: int = 3,
+        min_match: int | None = None,
+    ) -> List[tuple[int, List[int]]]:
+        """Return up to ``max_branches`` distinct earlier suffix continuations.
+
+        Each entry is ``(match_len, tokens)`` ordered by descending ``match_len``
+        (newest occurrence first on ties) and deduplicated by continuation tokens.
+        Combines the 3-gram recency index with the online Suffix Automaton so
+        competing earlier continuations can be verified simultaneously in a
+        speculative tree.
+        """
+        if self._quiet or max_branches <= 0:
+            return []
+        ids = self._ids
+        n = len(ids)
+        enter = self._enter_match if min_match is None else max(3, int(min_match))
+        if limit < _MIN_COPY or n <= enter:
+            return []
+        key = _key(ids[-3], ids[-2], ids[-1])
+        candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
+        if len(candidates) < _CANDIDATES:
+            lo = int(np.searchsorted(self._sorted_keys, key, "left"))
+            hi = int(np.searchsorted(self._sorted_keys, key, "right"))
+            lo = max(lo, hi - (_CANDIDATES - len(candidates)))
+            candidates.extend(reversed(self._sorted_ends[lo:hi].tolist()))
+        tail = n - 1
+        scored: List[tuple[int, int]] = []
+        seen_ends = set()
+        for end in candidates[:_CANDIDATES]:
+            if end >= tail or end in seen_ends:
+                continue
+            seen_ends.add(end)
+            length = 3
+            cap = min(_MAX_MATCH, end + 1)
+            while length < cap and ids[end - length] == ids[tail - length]:
+                length += 1
+            if length >= enter:
+                scored.append((length, end))
+        sam_end, sam_len = self._sam.longest_match(_MAX_MATCH)
+        if 0 <= sam_end < tail and sam_len >= enter and sam_end not in seen_ends:
+            scored.append((sam_len, sam_end))
+        if not scored:
+            return []
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        branches: List[tuple[int, List[int]]] = []
+        seen_cont: set[tuple[int, ...]] = set()
+        for match_len, end in scored:
+            verbatim = (
+                self._wide_window and self._whole_copies and match_len >= self._wide_match
+            )
+            if verbatim:
+                widest = max(
+                    width
+                    for matched, width in _WIDE_COPIES[: self._whole_copies]
+                    if match_len >= matched
+                )
+                take = min(limit if wide_limit is None else wide_limit, widest)
+            else:
+                take = min(limit, self._narrow_copy)
+            copied = ids[end + 1 : end + 1 + take]
+            if len(copied) < _MIN_COPY:
+                continue
+            sig = tuple(copied)
+            if sig in seen_cont:
+                continue
+            seen_cont.add(sig)
+            branches.append((match_len, copied))
+            if len(branches) >= max_branches:
+                break
+        return branches
+
     def observe(self, accepted: int, drafted: int) -> None:
         """Allow a wide copy after one accepted whole; pause copies after
         several rounds whose first token missed."""

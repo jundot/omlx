@@ -1008,6 +1008,9 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    draft_alt_toks: Optional[Any] = None
+    draft_alt_conf: Optional[Any] = None
+    draft_sam_branches: Optional[List[List[int]]] = None
     block_drafts: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
@@ -2457,10 +2460,17 @@ def _call_backbone(
     cache: List[Any],
     n_confirmed: int = 0,
     skip_logits: bool = False,
+    tree_parent_idx: Optional[List[int]] = None,
 ) -> Tuple[Any, Any, Optional[list]]:
     """Backbone forward without layer captures; see ``_call_backbone_impl``."""
     return _call_backbone_impl(
-        model, inputs, cache, n_confirmed, None, skip_logits=skip_logits
+        model,
+        inputs,
+        cache,
+        n_confirmed,
+        None,
+        skip_logits=skip_logits,
+        tree_parent_idx=tree_parent_idx,
     )[:3]
 
 
@@ -2472,6 +2482,7 @@ def _call_backbone_captured(
     capture_layer_ids: Optional[List[int]] = None,
     sampled: bool = False,
     skip_logits: bool = False,
+    tree_parent_idx: Optional[List[int]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """``_call_backbone`` plus the drafter's layer captures as a 4th entry.
 
@@ -2479,9 +2490,14 @@ def _call_backbone_captured(
     plain forward keeps one entry point.
     """
     if not capture_layer_ids:
-        if skip_logits:
+        if skip_logits or tree_parent_idx is not None:
             plain = _call_backbone(
-                model, inputs, cache, n_confirmed=n_confirmed, skip_logits=True
+                model,
+                inputs,
+                cache,
+                n_confirmed=n_confirmed,
+                skip_logits=skip_logits,
+                tree_parent_idx=tree_parent_idx,
             )
         elif n_confirmed:
             plain = _call_backbone(model, inputs, cache, n_confirmed=n_confirmed)
@@ -2496,6 +2512,7 @@ def _call_backbone_captured(
         capture_layer_ids,
         sampled,
         skip_logits=skip_logits,
+        tree_parent_idx=tree_parent_idx,
     )
 
 
@@ -2507,6 +2524,7 @@ def _call_backbone_impl(
     capture_layer_ids: Optional[List[int]],
     sampled: bool = False,
     skip_logits: bool = False,
+    tree_parent_idx: Optional[List[int]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """Run the backbone with ``return_hidden=True`` and normalise the result.
 
@@ -2537,6 +2555,8 @@ def _call_backbone_impl(
         kwargs["skip_logits"] = True
     if n_confirmed:
         kwargs["n_confirmed"] = n_confirmed
+    if tree_parent_idx is not None:
+        kwargs["tree_parent_idx"] = list(tree_parent_idx)
     if capture_layer_ids:
         kwargs["capture_layer_ids"] = list(capture_layer_ids)
     # Decode-exact verify: embedded DSpark hosts and Lightning heads on
@@ -3513,7 +3533,24 @@ def _dspark_next_drafts(
     # bias (DFly2 re-projects a corrected hidden) supply dspark_step_logits;
     # dspark_forward's first result is then their opaque block state.
     step_logits = getattr(host, "dspark_step_logits", None)
+    greedy_draft_tree = getattr(host, "dspark_greedy_draft_tree", None)
     greedy_draft = getattr(host, "dspark_greedy_draft", None)
+    if (
+        step_logits is None
+        and draft_procs is None
+        and _is_greedy(gen_batch)
+        and getattr(host, "_omlx_mtp_tree_verify", False)
+        and state.verifies_alone
+        and callable(greedy_draft_tree)
+    ):
+        drafts, alt_toks, conf, alt_conf = greedy_draft_tree(logits, anchor.reshape(1))
+        state.drafts = _ensure_uint32(drafts)
+        state.draft_alt_toks = _ensure_uint32(alt_toks)
+        state.draft_alt_conf = alt_conf
+        state.draft_lps = []
+        state.draft_accept_lps = _DraftConfidence(conf)
+        mx.async_eval(state.drafts, state.draft_alt_toks, conf, alt_conf)
+        return
     if (
         step_logits is None
         and draft_procs is None
@@ -3522,10 +3559,14 @@ def _dspark_next_drafts(
     ):
         drafts, conf = greedy_draft(logits, anchor.reshape(1))
         state.drafts = _ensure_uint32(drafts)
+        state.draft_alt_toks = None
+        state.draft_alt_conf = None
         state.draft_lps = []
         state.draft_accept_lps = _DraftConfidence(conf)
         mx.async_eval(state.drafts, conf)
         return
+    state.draft_alt_toks = None
+    state.draft_alt_conf = None
 
     for idx in range(depth):
         if step_logits is not None:
@@ -3608,6 +3649,9 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
                     logits[r : r + 1], anchors[r].reshape(1)
                 )
                 state.drafts = _ensure_uint32(drafts_r)
+                state.draft_alt_toks = None
+                state.draft_alt_conf = None
+                state.draft_sam_branches = None
                 state.draft_lps = []
                 state.draft_accept_lps = _DraftConfidence(conf_r)
                 mx.async_eval(state.drafts, conf_r)
@@ -4695,10 +4739,11 @@ class SparseDraftQ:
 class _DraftConfidence:
     """Lightweight holder for greedy block-draft confidences without dense logprobs."""
 
-    __slots__ = ("conf",)
+    __slots__ = ("conf", "cached_list")
 
-    def __init__(self, conf: Any) -> None:
+    def __init__(self, conf: Any, cached_list: Optional[List[float]] = None) -> None:
         self.conf = conf
+        self.cached_list = cached_list
 
     def __bool__(self) -> bool:
         return False
@@ -4715,6 +4760,9 @@ def _dense_q_rows(draft_accept_lps) -> list:
 def _block_confidence(state: _MtpState) -> list | None:
     import mlx.core as mx
 
+    cached = getattr(state.draft_accept_lps, "cached_list", None)
+    if cached is not None:
+        return list(cached)
     conf = getattr(state.draft_accept_lps, "conf", None)
     if conf is not None:
         return conf.tolist()
@@ -4773,6 +4821,10 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
     if drafts is None or limit >= int(drafts.shape[0]):
         return
     state.drafts = drafts[:limit]
+    if state.draft_alt_toks is not None:
+        state.draft_alt_toks = state.draft_alt_toks[:limit]
+    if state.draft_alt_conf is not None:
+        state.draft_alt_conf = state.draft_alt_conf[:limit]
     if state.draft_lps:
         state.draft_lps = state.draft_lps[:limit]
     q = state.draft_accept_lps
@@ -4782,7 +4834,8 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
             clipped.conf = q.conf[:limit]
         state.draft_accept_lps = clipped
     elif isinstance(q, _DraftConfidence):
-        state.draft_accept_lps = _DraftConfidence(q.conf[:limit])
+        cached = q.cached_list[:limit] if q.cached_list is not None else None
+        state.draft_accept_lps = _DraftConfidence(q.conf[:limit], cached)
     elif q:
         state.draft_accept_lps = list(q)[:limit]
 
@@ -5325,19 +5378,52 @@ def _context_copy_drafts(
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
+    dspark_host = _dspark_host(gen_batch.model)
+    tree_host = bool(
+        dspark_host is not None
+        and getattr(dspark_host, "_omlx_mtp_tree_verify", False)
+        and state.verifies_alone
+        and _is_greedy(gen_batch)
+    )
+    state.draft_sam_branches = None
     if block is None:
         return copier.propose(wide_room)
     if copier.wide_window:
         copied = copier.propose(min(room, block), wide_limit=wide_room)
         if len(copied) > block:
+            if tree_host and hasattr(copier, "propose_branches"):
+                alt_branches = [
+                    b for _, b in copier.propose_branches(min(room, block), wide_limit=wide_room, max_branches=3)
+                    if b != copied
+                ]
+                if alt_branches:
+                    state.draft_sam_branches = alt_branches
             return copied
     else:
         copied = copier.propose(min(room, block))
-    return copied if len(copied) == block else []
+    if len(copied) == block:
+        if tree_host and hasattr(copier, "propose_branches"):
+            alt_branches = [
+                b for _, b in copier.propose_branches(min(room, block), wide_limit=wide_room, max_branches=3)
+                if b != copied
+            ]
+            if alt_branches:
+                state.draft_sam_branches = alt_branches
+        return copied
+    if tree_host and hasattr(copier, "propose_branches"):
+        # Retain competing SAM branches to merge with DSpark's primary + top-2 tree.
+        sam_cands = [
+            b for _, b in copier.propose_branches(min(room, block), wide_limit=wide_room, max_branches=2)
+        ]
+        if sam_cands:
+            state.draft_sam_branches = sam_cands
+    return []
 
 
 def _draft_from_copy(gen_batch, state, copied, vocab):
     state.drafts = mx.array(copied, dtype=mx.uint32)
+    state.draft_alt_toks = None
+    state.draft_alt_conf = None
     state.draft_lps = []
     # Invariant: q puts all its mass on the copied token.
     state.draft_accept_lps = (
@@ -5374,6 +5460,299 @@ def _share_cycle_inputs(sync: Any, state: _MtpState) -> None:
     if follower:
         state.next_main = mx.array(main_ids, dtype=mx.uint32)
         state.drafts = mx.array(shared_drafts, dtype=mx.uint32)
+
+
+def _try_run_verify_cycle_tree(
+    gen_batch: Any,
+    state: _MtpState,
+    *,
+    sampler: Any,
+    procs: Any,
+    is_greedy: bool,
+    drafter: Any,
+    sync: Any,
+    follower: bool,
+    verify_result: Any,
+    commit_cache: Any,
+    defer_commit: bool,
+    greedy_result: Any,
+    draft_jobs: Any,
+) -> bool:
+    """Attempt multi-branch speculative tree verification (NB <= 16) for DSpark / SAM.
+
+    Returns True if a non-linear tree was verified and committed, or False to
+    fall through cleanly to the zero-overhead linear verify path (preserving
+    already-read confidence values on ``_DraftConfidence`` to avoid a second sync).
+    """
+    import time
+    from copy import copy
+
+    import mlx.core as mx
+
+    if (
+        verify_result is not None
+        or greedy_result is not None
+        or not is_greedy
+        or follower
+        or procs is not None
+        or sync is not None
+        or drafter is not None
+        or commit_cache is not None
+        or defer_commit
+        or draft_jobs is not None
+        or not state.verifies_alone
+    ):
+        return False
+    host = _dspark_host(gen_batch.model)
+    if (
+        host is None
+        or not getattr(host, "_omlx_mtp_tree_verify", False)
+        or not callable(getattr(host, "mtp_tree_commit", None))
+    ):
+        return False
+
+    k = int(state.drafts.shape[0])
+    sam_branches = state.draft_sam_branches or []
+    state.draft_sam_branches = None
+    has_alts = state.draft_alt_toks is not None and state.draft_alt_conf is not None
+    if k <= 0 or (not has_alts and not sam_branches):
+        return False
+
+    from ..deepseek_v41.speculative_tree import (
+        MAX_TREE_NODES,
+        build_dspark_branching_tree,
+        verify_tree_greedy,
+    )
+
+    cap = _max_verify_rows(gen_batch.model)
+    max_nodes = min(MAX_TREE_NODES, int(cap) if cap is not None else MAX_TREE_NODES)
+    if max_nodes < 3:
+        return False
+
+    if has_alts:
+        conf_arr = getattr(state.draft_accept_lps, "conf", None)
+        if conf_arr is None:
+            return False
+        int_pack = mx.concatenate(
+            [
+                state.next_main.reshape(1).astype(mx.int32),
+                state.drafts.astype(mx.int32),
+                state.draft_alt_toks.astype(mx.int32),
+            ]
+        )
+        flt_pack = mx.concatenate(
+            [
+                conf_arr.astype(mx.float32),
+                state.draft_alt_conf.astype(mx.float32),
+            ]
+        )
+        mx.eval(int_pack, flt_pack)
+        ints = int_pack.tolist()
+        flts = flt_pack.tolist()
+        root_id = int(ints[0])
+        top1_ids = ints[1 : 1 + k]
+        top2_ids = ints[1 + k : 1 + 2 * k]
+        conf1 = flts[:k]
+        conf2 = flts[k : 2 * k]
+        if isinstance(state.draft_accept_lps, _DraftConfidence):
+            state.draft_accept_lps.cached_list = conf1
+    else:
+        int_pack = mx.concatenate(
+            [
+                state.next_main.reshape(1).astype(mx.int32),
+                state.drafts.astype(mx.int32),
+            ]
+        )
+        ints = int_pack.tolist()
+        root_id = int(ints[0])
+        top1_ids = ints[1 : 1 + k]
+        top2_ids = []
+        conf1 = []
+        conf2 = []
+
+    tree = build_dspark_branching_tree(
+        root_id,
+        top1_ids,
+        conf1,
+        top2_ids,
+        conf2,
+        sam_branches=sam_branches,
+        max_nodes=max_nodes,
+    )
+    if tree.is_linear:
+        return False
+
+    cycle_t0 = time.perf_counter()
+    copy_cycle = state.copy_drafts
+    if state.depth_sizer is not None:
+        state.depth_sizer.interrupt()
+        state.earlier_conf = None
+    state.draft_sam_branches = None
+
+    inputs = mx.array(tree.tokens, dtype=mx.uint32)
+    no_lp_uids = getattr(gen_batch.model, "_omlx_no_logprobs_uids", None)
+    uids_batch = getattr(gen_batch, "uids", None)
+    use_fused_head_argmax = bool(
+        no_lp_uids
+        and uids_batch
+        and len(uids_batch) == 1
+        and uids_batch[0] in no_lp_uids
+        and callable(getattr(gen_batch.model, "project_argmax", None))
+        and (
+            sampler is None
+            or (
+                getattr(sampler, "temp", None) == 0.0
+                and not getattr(sampler, "_mtp_sampling_logits", None)
+                and not getattr(sampler, "_mtp_sampling_density", None)
+            )
+        )
+    )
+
+    t0 = time.perf_counter()
+    logits, hidden, gdn_states, _ = _call_backbone_captured(
+        gen_batch.model,
+        inputs[None, :],
+        gen_batch.prompt_cache,
+        n_confirmed=1,
+        capture_layer_ids=None,
+        sampled=False,
+        skip_logits=use_fused_head_argmax,
+        tree_parent_idx=list(tree.parent_idx),
+    )
+    if use_fused_head_argmax:
+        targets = gen_batch.model.project_argmax(logits)[0].astype(mx.int32)
+        combined_lp = None
+    else:
+        rows = logits[0]
+        combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)
+        targets = _greedy_targets(combined_lp)
+    target_ids = targets.tolist()
+    state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
+
+    t0 = time.perf_counter()
+    accept_path, emit_last_id = verify_tree_greedy(tree, target_ids)
+    draft_ids = [tree.tokens[u] for u in accept_path[1:]]
+    m = len(draft_ids)
+    m_gpu = m
+
+    def _lp_row(row_idx: int):
+        return None if combined_lp is None else combined_lp[row_idx]
+
+    emit_last_lp = _lp_row(accept_path[-1])
+
+    to_boundary = _tokens_to_commit_boundary(gen_batch)
+    if 0 < to_boundary < m:
+        m = to_boundary
+        accept_path = accept_path[: m + 1]
+        emit_last_id = draft_ids[m]
+        emit_last_lp = _lp_row(accept_path[-1])
+
+    remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
+    limit = max(0, remaining - 1)
+    matcher = copy(gen_batch._matchers[0])
+    for j, token in enumerate(draft_ids[:m] + [emit_last_id]):
+        if matcher.advance(token):
+            limit = min(limit, j)
+            break
+    if limit < m:
+        m = limit
+        accept_path = accept_path[: m + 1]
+        emit_last_id = draft_ids[m]
+        emit_last_lp = _lp_row(accept_path[-1])
+
+    materialize_boundary_emit = to_boundary == m + 1
+    state.boundary_emit_pending = materialize_boundary_emit
+
+    state.stats.cycles += 1
+    if copy_cycle:
+        state.stats.copy_cycles += 1
+        state.stats.copy_drafted += tree.max_depth
+        state.stats.copy_accepted += m
+        state.context_copy.observe(m_gpu, k)
+    else:
+        depth = max(state.depth, tree.max_depth)
+        if len(state.stats.depth_drafted) < depth:
+            pad = depth - len(state.stats.depth_drafted)
+            state.stats.depth_drafted.extend([0] * pad)
+            state.stats.depth_accepted.extend([0] * pad)
+        for j in range(tree.max_depth):
+            state.stats.depth_drafted[j] += 1
+            if j < m:
+                state.stats.depth_accepted[j] += 1
+            else:
+                break
+        state.stats.accepts += m
+    if m < tree.max_depth:
+        state.stats.rejects += 1
+    state.stats.sample_ms += (time.perf_counter() - t0) * 1000
+    accept_ms = (time.perf_counter() - cycle_t0) * 1000
+
+    for j in range(m):
+        state.queue.append((int(draft_ids[j]), _lp_row(accept_path[j]), "draft"))
+    is_leaf = not tree.children[accept_path[-1]]
+    state.queue.append((int(emit_last_id), emit_last_lp, "bonus" if is_leaf else "verify"))
+
+    def draft_next():
+        t_d0 = time.perf_counter()
+        if not state.head_clone:
+            _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+        committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
+        committed = mx.array(committed_ids, dtype=mx.uint32)
+        next_main = committed[-1:]
+        # Spine-only hidden gather: rejected side branches never enter DSpark's sliding ring.
+        hidden_rows = mx.take(hidden, mx.array(accept_path, dtype=mx.int32), axis=1)
+        state.copy_drafts = False
+        copied = _context_copy_drafts(gen_batch, state, committed_ids)
+        _chain_next_drafts(
+            gen_batch,
+            state,
+            hidden_rows,
+            committed,
+            None,
+            depth=0 if copied else None,
+            prepared_block=None,
+        )
+        if copied:
+            vocab_n = (
+                combined_lp.shape[-1]
+                if combined_lp is not None
+                else int(
+                    getattr(getattr(gen_batch.model, "args", None), "vocab_size", 0)
+                    or 0
+                )
+            )
+            _draft_from_copy(gen_batch, state, copied, vocab_n)
+        state.next_main = next_main
+        state.stats.mtp_head_ms += (time.perf_counter() - t_d0) * 1000
+
+    finish_t0 = time.perf_counter()
+    draft_first = _drafts_before_commit(gen_batch.model)
+    if draft_first:
+        draft_next()
+    t_c0 = time.perf_counter()
+    if not host.mtp_tree_commit(gen_batch.prompt_cache, accept_path):
+        raise _MtpStepFallback("cache layer rejects tree spine commit")
+    state.stats.cache_ops_ms += (time.perf_counter() - t_c0) * 1000
+    if not draft_first:
+        draft_next()
+    if materialize_boundary_emit:
+        _materialize_mtp_boundary_emit(gen_batch, state)
+        state.boundary_emit_pending = False
+    untimed = state.copy_untimed or state.draft_untimed
+    state.copy_untimed = state.draft_untimed = False
+    if state.controller is not None and not copy_cycle:
+        was_warmup = bool(state.controller._warmup)
+        keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))
+        if keepalive:
+            state.mtp_cache.fold_keepalive = False
+        state.controller.observe(
+            tree.max_depth,
+            m,
+            accept_ms + (time.perf_counter() - finish_t0) * 1000,
+            time_sample=not keepalive and not untimed,
+        )
+        _maybe_finish_mtp_reentry_probe(gen_batch, state, was_warmup=was_warmup)
+    return True
 
 
 def _run_verify_cycle_chain(
@@ -5415,6 +5794,22 @@ def _run_verify_cycle_chain(
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
     state.live_depth = None
+    if _try_run_verify_cycle_tree(
+        gen_batch,
+        state,
+        sampler=sampler,
+        procs=procs,
+        is_greedy=is_greedy,
+        drafter=drafter,
+        sync=sync,
+        follower=follower,
+        verify_result=verify_result,
+        commit_cache=commit_cache,
+        defer_commit=defer_commit,
+        greedy_result=greedy_result,
+        draft_jobs=draft_jobs,
+    ):
+        return
     sizer = state.depth_sizer
     reads = sizer is not None and sizer.reads
     clipped = (

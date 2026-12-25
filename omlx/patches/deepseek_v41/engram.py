@@ -186,7 +186,7 @@ class NgramHash:
         if list(flat.sum(-1)) != list(config.engram_num_embeddings):
             raise ValueError("Engram table rows do not match the official prime layout")
 
-    def __call__(self, ids, history=None, image_mask=None):
+    def __call__(self, ids, history=None, image_mask=None, parent_idx=None):
         ids = np.asarray(ids, dtype=np.int64)
         if ids.min() < 0 or ids.max() >= len(self.token_map):
             raise ValueError("Token id outside Engram tokenizer vocabulary")
@@ -196,7 +196,20 @@ class NgramHash:
         depth = self.config.engram_max_ngram_size - 1
         if history is None:
             history = np.full((len(ids), depth), -1, dtype=np.int64)
-        joined = np.concatenate([np.asarray(history), tokens], axis=1)
+        hist_arr = np.asarray(history, dtype=np.int64)
+        if parent_idx is not None:
+            from .speculative_tree import build_tree_engram_lookback
+
+            lookback_arr = build_tree_engram_lookback(
+                tokens, parent_idx, hist_arr, depth, self.pad_id
+            )
+            product = lookback_arr[:, :, None, :] * self.multipliers
+            rolling, hashes = product[..., 0], []
+            for shift in range(1, depth + 1):
+                rolling = np.bitwise_xor(rolling, product[..., shift])
+                hashes.append(rolling[..., None] % self.primes[:, shift - 1])
+            return np.concatenate(hashes, -1) + self.offsets, hist_arr
+        joined = np.concatenate([hist_arr, tokens], axis=1)
         positions = np.arange(tokens.shape[1]) + depth
         blocked = np.zeros_like(tokens, dtype=bool)
         lookback = []

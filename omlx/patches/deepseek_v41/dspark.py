@@ -29,6 +29,19 @@ template <typename T>
 inline uint4 ds_load_u4(const constant T* p) {
     return *reinterpret_cast<const constant uint4*>(p);
 }
+inline void ds_merge_top2(
+    thread float& v1, thread uint& i1,
+    thread float& v2, thread uint& i2,
+    float cv, uint ci
+) {
+    if (ci == 0xFFFFFFFFu) return;
+    if (cv > v1 || (cv == v1 && ci < i1)) {
+        if (ci != i1) { v2 = v1; i2 = i1; }
+        v1 = cv; i1 = ci;
+    } else if (ci != i1 && (cv > v2 || (cv == v2 && ci < i2))) {
+        v2 = cv; i2 = ci;
+    }
+}
 """
 
 _MARKOV_STAGE1_NSG = 8
@@ -226,6 +239,197 @@ _MARKOV_ARGMAX_STAGE2_SRC = r"""
     }
 """
 
+# Stage 0 (top-2): 1-simdgroup (32-lane) seed evaluation for Cauchy-Schwarz exact 0.0-ULP
+# top-2 Markov pruning. Evaluates two distinct base_logits seeds (sid0, sid1) and sets
+# global_lb = min(v0, v1) so any row with ub < global_lb is strictly below BOTH top-1 and top-2.
+_MARKOV_SEED_TOP2_LB_SRC = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint prev_id = prev_tok[0];
+    const uint sid0 = seed_ids[0];
+    const uint sid1 = seed_ids[1];
+    const uint k = lane * 8u;
+    const uint4 xr = ds_load_u4(embed_w + size_t(prev_id) * 256u + k);
+    *reinterpret_cast<device uint4*>(emb_out + k) = xr;
+    const float4 x0 = float4(as_type<bfloat4>(xr.xy));
+    const float4 x1 = float4(as_type<bfloat4>(xr.zw));
+    const float e_sq = simd_sum(dot(x0, x0) + dot(x1, x1));
+
+    const uint4 wr0 = ds_load_u4(head_w + size_t(sid0) * 256u + k);
+    const float bias0 = simd_sum(
+        dot(float4(as_type<bfloat4>(wr0.xy)), x0)
+        + dot(float4(as_type<bfloat4>(wr0.zw)), x1)
+    );
+    const uint4 wr1 = ds_load_u4(head_w + size_t(sid1) * 256u + k);
+    const float bias1 = simd_sum(
+        dot(float4(as_type<bfloat4>(wr1.xy)), x0)
+        + dot(float4(as_type<bfloat4>(wr1.zw)), x1)
+    );
+    if (lane == 0u) {
+        const float v0 = base_logits[sid0] + bias0;
+        const float v1 = base_logits[sid1] + bias1;
+        seed_meta[0] = min(v0, v1);
+        seed_meta[1] = sqrt(e_sq) * 1.001f;
+    }
+"""
+
+# Stage 1 (top-2): Cauchy-Schwarz exact 0.0-ULP pruned top-2 + online-softmax statistics.
+# Tracks (v1, i1, v2, i2) with lowest-index tie-breaking and dynamic ub_r < v2 pruning.
+_MARKOV_TOP2_PRUNED_STAGE1_SRC = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint k = lane * 8u;
+    const uint4 xr = ds_load_u4(emb_in + k);
+    const float4 x0 = float4(as_type<bfloat4>(xr.xy));
+    const float4 x1 = float4(as_type<bfloat4>(xr.zw));
+
+    const float global_lb = seed_meta[0];
+    const float norm_e_safe = seed_meta[1];
+
+    const uint row_base = (tg_id * uint(NSG) + sg) * 32u;
+    const uint my_row = row_base + lane;
+    const bool valid = my_row < uint(N);
+    const float bl_mine = valid ? base_logits[my_row] : -INFINITY;
+    const float wn_mine = valid ? w_norm[my_row] : 0.0f;
+    const float margin = max(1e-4f, abs(bl_mine) * 1e-5f);
+    const float ub_mine = fma(norm_e_safe, wn_mine, bl_mine) + margin;
+
+    uint active_mask = uint(simd_vote::vote_t(simd_ballot(valid && !(ub_mine < global_lb))));
+
+    float eff_mine = bl_mine;
+    float best1_val = -INFINITY, best2_val = -INFINITY;
+    uint best1_idx = 0xFFFFFFFFu, best2_idx = 0xFFFFFFFFu;
+    while (active_mask != 0u) {
+        const uint r = ctz(active_mask);
+        active_mask &= active_mask - 1u;
+        const float ub_r = simd_broadcast(ub_mine, ushort(r));
+        if (ub_r < best2_val) continue;
+        const uint row = row_base + r;
+        const float bl = simd_broadcast(bl_mine, ushort(r));
+        const uint4 wr = ds_load_u4(head_w + size_t(row) * 256u + k);
+        const float bias = simd_sum(
+            dot(float4(as_type<bfloat4>(wr.xy)), x0)
+            + dot(float4(as_type<bfloat4>(wr.zw)), x1)
+        );
+        const float v = bl + bias;
+        if (lane == r) eff_mine = v;
+        ds_merge_top2(best1_val, best1_idx, best2_val, best2_idx, v, row);
+    }
+
+    const float sg_m = simd_max(eff_mine);
+    const float sg_l = simd_sum((valid && sg_m > -INFINITY) ? exp(eff_mine - sg_m) : 0.0f);
+
+    threadgroup float tg_v1[NSG], tg_v2[NSG], tg_m[NSG], tg_l[NSG];
+    threadgroup uint tg_i1[NSG], tg_i2[NSG];
+    if (lane == 0u) {
+        tg_v1[sg] = best1_val; tg_i1[sg] = best1_idx;
+        tg_v2[sg] = best2_val; tg_i2[sg] = best2_idx;
+        tg_m[sg] = sg_m; tg_l[sg] = sg_l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v1 = (lane < uint(NSG)) ? tg_v1[lane] : -INFINITY;
+        uint i1 = (lane < uint(NSG)) ? tg_i1[lane] : 0xFFFFFFFFu;
+        float v2 = (lane < uint(NSG)) ? tg_v2[lane] : -INFINITY;
+        uint i2 = (lane < uint(NSG)) ? tg_i2[lane] : 0xFFFFFFFFu;
+        for (uint off = uint(NSG) >> 1; off > 0u; off >>= 1) {
+            const float ov1 = simd_shuffle_down(v1, off);
+            const uint oi1 = simd_shuffle_down(i1, off);
+            const float ov2 = simd_shuffle_down(v2, off);
+            const uint oi2 = simd_shuffle_down(i2, off);
+            ds_merge_top2(v1, i1, v2, i2, ov1, oi1);
+            ds_merge_top2(v1, i1, v2, i2, ov2, oi2);
+        }
+        const float mi = (lane < uint(NSG)) ? tg_m[lane] : -INFINITY;
+        const float li = (lane < uint(NSG)) ? tg_l[lane] : 0.0f;
+        const float m_all = simd_max(mi);
+        const float l_all = simd_sum((lane < uint(NSG) && mi > -INFINITY) ? (li * exp(mi - m_all)) : 0.0f);
+        if (lane == 0u) {
+            out_v1[tg_id] = v1; out_i1[tg_id] = i1;
+            out_v2[tg_id] = v2; out_i2[tg_id] = i2;
+            out_m[tg_id] = m_all; out_l[tg_id] = l_all;
+        }
+    }
+"""
+
+# Stage 2 (top-2): single-TG reduction of [NTG] -> [1] (tok1, tok2, conf1, conf2).
+_MARKOV_TOP2_STAGE2_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    float v1 = -INFINITY, v2 = -INFINITY;
+    uint i1 = 0xFFFFFFFFu, i2 = 0xFFFFFFFFu;
+    float m_acc = -INFINITY;
+    float l_acc = 0.0f;
+    for (uint i = tid; i < uint(NTG); i += 256u) {
+        ds_merge_top2(v1, i1, v2, i2, in_v1[i], in_i1[i]);
+        ds_merge_top2(v1, i1, v2, i2, in_v2[i], in_i2[i]);
+        const float cm = in_m[i];
+        const float cl = in_l[i];
+        if (cm > -INFINITY && cl > 0.0f) {
+            const float nm = max(m_acc, cm);
+            l_acc = (m_acc > -INFINITY ? l_acc * exp(m_acc - nm) : 0.0f) + cl * exp(cm - nm);
+            m_acc = nm;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float ov1 = simd_shuffle_down(v1, off);
+        const uint oi1 = simd_shuffle_down(i1, off);
+        const float ov2 = simd_shuffle_down(v2, off);
+        const uint oi2 = simd_shuffle_down(i2, off);
+        ds_merge_top2(v1, i1, v2, i2, ov1, oi1);
+        ds_merge_top2(v1, i1, v2, i2, ov2, oi2);
+        const float om = simd_shuffle_down(m_acc, off);
+        const float ol = simd_shuffle_down(l_acc, off);
+        if (om > -INFINITY && ol > 0.0f) {
+            const float nm = max(m_acc, om);
+            l_acc = (m_acc > -INFINITY ? l_acc * exp(m_acc - nm) : 0.0f) + ol * exp(om - nm);
+            m_acc = nm;
+        }
+    }
+    threadgroup float tg_v1[8], tg_v2[8], tg_m[8], tg_l[8];
+    threadgroup uint tg_i1[8], tg_i2[8];
+    if (lane == 0u) {
+        tg_v1[sg] = v1; tg_i1[sg] = i1;
+        tg_v2[sg] = v2; tg_i2[sg] = i2;
+        tg_m[sg] = m_acc; tg_l[sg] = l_acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float sv1 = (lane < 8u) ? tg_v1[lane] : -INFINITY;
+        uint si1 = (lane < 8u) ? tg_i1[lane] : 0xFFFFFFFFu;
+        float sv2 = (lane < 8u) ? tg_v2[lane] : -INFINITY;
+        uint si2 = (lane < 8u) ? tg_i2[lane] : 0xFFFFFFFFu;
+        float sm = (lane < 8u) ? tg_m[lane] : -INFINITY;
+        float sl = (lane < 8u) ? tg_l[lane] : 0.0f;
+        for (uint off = 4u; off > 0u; off >>= 1) {
+            const float ov1 = simd_shuffle_down(sv1, off);
+            const uint oi1 = simd_shuffle_down(si1, off);
+            const float ov2 = simd_shuffle_down(sv2, off);
+            const uint oi2 = simd_shuffle_down(si2, off);
+            ds_merge_top2(sv1, si1, sv2, si2, ov1, oi1);
+            ds_merge_top2(sv1, si1, sv2, si2, ov2, oi2);
+            const float om = simd_shuffle_down(sm, off);
+            const float ol = simd_shuffle_down(sl, off);
+            if (om > -INFINITY && ol > 0.0f) {
+                const float nm = max(sm, om);
+                sl = (sm > -INFINITY ? sl * exp(sm - nm) : 0.0f) + ol * exp(om - nm);
+                sm = nm;
+            }
+        }
+        if (lane == 0u) {
+            out_tok1[0] = si1;
+            out_tok2[0] = (si2 != 0xFFFFFFFFu) ? si2 : si1;
+            const float c1 = (sl > 0.0f && isfinite(sv1) && isfinite(sm))
+                ? clamp(exp(sv1 - sm) / sl, 0.0f, 1.0f) : 0.0f;
+            const float c2 = (sl > 0.0f && isfinite(sv2) && isfinite(sm))
+                ? clamp(exp(sv2 - sm) / sl, 0.0f, 1.0f) : 0.0f;
+            out_conf1[0] = c1;
+            out_conf2[0] = c2;
+        }
+    }
+"""
+
 # Fused DSpark append_context epilogue: kv_norm + RoPE tail + FP8 act_quant + pack.
 # Uses simd_shuffle_xor(normed, 1u) for adjacent RoPE pairs (zero kvn[HD] TG SRAM and only
 # 2 barriers total) while staying 0.0 ULP bit-exact with pack_activation(rope(kv_norm(kv))).
@@ -355,6 +559,39 @@ def _markov_argmax_stage2_kernel():
         input_names=["in_val", "in_idx", "in_m", "in_l"],
         output_names=["out_tok", "out_conf"],
         source=_MARKOV_ARGMAX_STAGE2_SRC,
+    )
+
+
+@lru_cache(maxsize=1)
+def _markov_seed_top2_lb_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_markov_seed_top2_lb",
+        input_names=["prev_tok", "seed_ids", "embed_w", "head_w", "base_logits"],
+        output_names=["seed_meta", "emb_out"],
+        header=_DSPARK_VEC_HEADER,
+        source=_MARKOV_SEED_TOP2_LB_SRC,
+    )
+
+
+@lru_cache(maxsize=1)
+def _markov_top2_pruned_stage1_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_markov_top2_pruned_stage1",
+        input_names=["emb_in", "head_w", "w_norm", "base_logits", "seed_meta"],
+        output_names=["out_v1", "out_i1", "out_v2", "out_i2", "out_m", "out_l"],
+        header=_DSPARK_VEC_HEADER,
+        source=_MARKOV_TOP2_PRUNED_STAGE1_SRC,
+    )
+
+
+@lru_cache(maxsize=1)
+def _markov_top2_stage2_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_markov_top2_stage2",
+        input_names=["in_v1", "in_i1", "in_v2", "in_i2", "in_m", "in_l"],
+        output_names=["out_tok1", "out_tok2", "out_conf1", "out_conf2"],
+        header=_DSPARK_VEC_HEADER,
+        source=_MARKOV_TOP2_STAGE2_SRC,
     )
 
 
@@ -858,6 +1095,137 @@ class MarkovHead(nn.Module):
         if return_conf:
             return drafts, mx.stack(markov_embs, axis=1), mx.concatenate(confs)
         return drafts, mx.stack(markov_embs, axis=1)
+
+    def greedy_draft_tree_candidates(self, base_logits, anchor_u32):
+        """Run exact top-2 Cauchy-Schwarz pruned Markov drafting along the primary spine.
+
+        Returns ``(top1_toks, top2_toks, top1_conf, top2_conf)`` each of shape ``(depth,)``
+        (uint32, uint32, float32, float32). Top-1 tokens are 0.0-ULP bit-identical to
+        ``greedy_draft_loop``; top-2 tokens & confidences feed low-confidence tree branching
+        with zero extra head_w DRAM passes.
+        """
+        depth = int(base_logits.shape[1])
+        anchor_1 = anchor_u32.reshape(1).astype(mx.uint32)
+        prev = anchor_1
+        embed_w = getattr(self.embed, "weight", None)
+        head_w = getattr(self.head, "weight", None)
+        use_fused = (
+            mx.default_device() == mx.gpu
+            and depth >= 1
+            and embed_w is not None
+            and head_w is not None
+            and not hasattr(self.embed, "scales")
+            and not hasattr(self.head, "scales")
+            and embed_w.ndim == 2
+            and head_w.ndim == 2
+            and int(head_w.shape[0]) >= 2
+            and int(head_w.shape[1]) == 256
+            and int(embed_w.shape[1]) == 256
+            and embed_w.dtype == mx.bfloat16
+            and head_w.dtype == mx.bfloat16
+            and base_logits.ndim == 3
+            and int(base_logits.shape[0]) == 1
+            and int(base_logits.shape[2]) == int(head_w.shape[0])
+            and base_logits.dtype == mx.float32
+        )
+        if use_fused:
+            n_vocab = int(head_w.shape[0])
+            w_norm = self._row_norms(head_w)
+            nsg = _MARKOV_STAGE1_NSG
+            rps = _MARKOV_STAGE1_RPS
+            n_tgs = (n_vocab + nsg * rps - 1) // (nsg * rps)
+            seed_kern = _markov_seed_top2_lb_kernel()
+            stage1_kern = _markov_top2_pruned_stage1_kernel()
+            stage2_kern = _markov_top2_stage2_kernel()
+            top2_seeds = mx.argpartition(-base_logits[0], kth=1, axis=-1)[:, :2].astype(
+                mx.uint32
+            )
+            t1_list, t2_list, c1_list, c2_list = [], [], [], []
+            for idx in range(depth):
+                bl_row = base_logits[0, idx]
+                seed_meta, emb_row = seed_kern(
+                    inputs=[prev, top2_seeds[idx], embed_w, head_w, bl_row],
+                    grid=(32, 1, 1),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[(2,), (256,)],
+                    output_dtypes=[mx.float32, mx.bfloat16],
+                )
+                ov1, oi1, ov2, oi2, om, ol = stage1_kern(
+                    inputs=[emb_row, head_w, w_norm, bl_row, seed_meta],
+                    template=[("N", n_vocab), ("NSG", nsg)],
+                    grid=(n_tgs * nsg * 32, 1, 1),
+                    threadgroup=(nsg * 32, 1, 1),
+                    output_shapes=[
+                        (n_tgs,),
+                        (n_tgs,),
+                        (n_tgs,),
+                        (n_tgs,),
+                        (n_tgs,),
+                        (n_tgs,),
+                    ],
+                    output_dtypes=[
+                        mx.float32,
+                        mx.uint32,
+                        mx.float32,
+                        mx.uint32,
+                        mx.float32,
+                        mx.float32,
+                    ],
+                )
+                tok1, tok2, conf1, conf2 = stage2_kern(
+                    inputs=[ov1, oi1, ov2, oi2, om, ol],
+                    template=[("NTG", n_tgs)],
+                    grid=(256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(1,), (1,), (1,), (1,)],
+                    output_dtypes=[mx.uint32, mx.uint32, mx.float32, mx.float32],
+                )
+                t1_list.append(tok1)
+                t2_list.append(tok2)
+                c1_list.append(conf1)
+                c2_list.append(conf2)
+                prev = tok1
+            if depth == 1:
+                return t1_list[0], t2_list[0], c1_list[0], c2_list[0]
+            return (
+                mx.concatenate(t1_list),
+                mx.concatenate(t2_list),
+                mx.concatenate(c1_list),
+                mx.concatenate(c2_list),
+            )
+
+        t1_list, t2_list, c1_list, c2_list = [], [], [], []
+        n_vocab = int(base_logits.shape[-1])
+        for idx in range(depth):
+            bias, _ = self(prev)
+            logits_2d = base_logits[:, idx, :] + bias
+            lse = mx.logsumexp(logits_2d, axis=-1, keepdims=True)
+            tok1 = mx.argmax(logits_2d, axis=-1).astype(mx.uint32)
+            v1 = mx.take_along_axis(logits_2d, tok1[:, None], axis=-1)
+            conf1 = mx.exp(v1 - lse).reshape(1).astype(mx.float32)
+            if n_vocab >= 2:
+                masked = mx.where(
+                    mx.arange(n_vocab, dtype=mx.uint32)[None, :] == tok1[:, None],
+                    -mx.inf,
+                    logits_2d,
+                )
+                tok2 = mx.argmax(masked, axis=-1).astype(mx.uint32)
+                v2 = mx.take_along_axis(logits_2d, tok2[:, None], axis=-1)
+                conf2 = mx.exp(v2 - lse).reshape(1).astype(mx.float32)
+            else:
+                tok2 = tok1
+                conf2 = mx.zeros((1,), dtype=mx.float32)
+            t1_list.append(tok1)
+            t2_list.append(tok2)
+            c1_list.append(conf1)
+            c2_list.append(conf2)
+            prev = tok1.reshape(1)
+        return (
+            mx.concatenate(t1_list),
+            mx.concatenate(t2_list),
+            mx.concatenate(c1_list),
+            mx.concatenate(c2_list),
+        )
 
 
 class ConfidenceHead(nn.Module):
