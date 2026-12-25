@@ -18,7 +18,7 @@ from tokenizers.models import WordLevel
 
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
-from omlx.api.thinking import prompt_opens_thinking
+from omlx.api.thinking import ThinkingParser, prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels.nax import is_nax_available
@@ -1401,9 +1401,9 @@ def test_output_parser_normalizes_mistral5_think_tokens() -> None:
     assert factory is not None
     assert factory.kind == "mistral_large5"
     session = factory.create_session(tok)
-    assert session.process_token(34).stream_text == "<think>\n"
-    assert session.process_token(100).stream_text == "hi"
-    assert session.process_token(35).stream_text == "</think>"
+    stream = "".join(session.process_token(i).stream_text for i in (34, 100, 35))
+    assert stream == "<think>hi</think>"
+    assert ThinkingParser().feed(stream) == ("hi", "")
 
 
 @pytest.mark.parametrize("accepted", [0, 1, 3])

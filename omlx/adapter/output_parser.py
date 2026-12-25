@@ -1394,8 +1394,10 @@ class Ernie55OutputParserSession:
         *,
         open_marker: str = _ERNIE55_THINK_START,
         close_marker: str = _ERNIE55_THINK_END,
+        open_text: str = "<think>\n",
     ):
         self._tokenizer = tokenizer
+        self._open_text = open_text
         self._open_id = _token_id_for_text(tokenizer, open_marker)
         self._close_id = _token_id_for_text(tokenizer, close_marker)
         self._in_reasoning = False
@@ -1425,7 +1427,9 @@ class Ernie55OutputParserSession:
             if opens == self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = opens
-            return self._emit(self._flush() + ("<think>\n" if opens else "</think>"))
+            return self._emit(
+                self._flush() + (self._open_text if opens else "</think>")
+            )
         return self._emit(
             _decode_output_token(self._tokenizer, self._detokenizer, token_id)
         )
@@ -1516,6 +1520,7 @@ def detect_output_parser(
                 model_path=session_model_path,
                 open_marker=_MISTRAL5_THINK_START,
                 close_marker=_MISTRAL5_THINK_END,
+                open_text="<think>",
             ),
             thinking_start_text=_MISTRAL5_THINK_START,
             thinking_start_output_text="<think>",
