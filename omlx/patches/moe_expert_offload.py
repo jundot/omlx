@@ -59,7 +59,7 @@ from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
 from .mistral_large5.config import TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
-from .mistral_large5.kernels import mxfp4_down, mxfp4_relu2
+from .mistral_large5.kernels import mxfp4_down, mxfp4_relu2, mxfp4_w2_weighted_sum
 from .mistral_large5.moe import (
     SwitchClampedReLU2MLP,
     _can_fuse_relu2,
@@ -981,11 +981,30 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
 
-    def _glu(self, x, slots, do_sort=False):
+    def _can_fuse(self, x5: mx.array, slots: mx.array) -> bool:
         w, scales, _ = self.cache.resident["w1"]
-        if not do_sort and _can_fuse_relu2(
-            x, slots, w, scales, self.cache.qparams["w1"]
-        ):
+        return not self.training and _can_fuse_relu2(
+            x5, slots, w, scales, self.cache.qparams["w1"]
+        )
+
+    def _can_fuse_w2_sum(self) -> bool:
+        down, _, _ = self.cache.resident["w2"]
+        return (
+            self.cache.qparams["w2"] == (32, 4, "mxfp4")
+            and down.shape[1:] == (768, 512)
+        )
+
+    def _fused_weighted_sum(
+        self, x5: mx.array, slots: mx.array, scores: mx.array
+    ) -> mx.array:
+        w, scales, _ = self.cache.resident["w1"]
+        down, down_scales, _ = self.cache.resident["w2"]
+        h = mxfp4_relu2(x5, w, scales, slots, self.clamp_scale)
+        return mxfp4_w2_weighted_sum(h, down, down_scales, slots, scores)
+
+    def _glu(self, x, slots, do_sort=False):
+        if not do_sort and self._can_fuse(x, slots):
+            w, scales, _ = self.cache.resident["w1"]
             h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
             if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
                 down, down_scales, _ = self.cache.resident["w2"]
@@ -994,19 +1013,86 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
             h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)
         return self.cache.qmm("w2", h, slots, do_sort)
 
+    def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
+        x5 = mx.expand_dims(x, (-2, -3))
+        if self._can_fuse(x5, indices):
+            c = self.cache
+            if (
+                self._overlap
+                and not c.warm
+                and indices.size < _SORT_MIN_ROUTES
+                and _io_pool() is not None
+            ):
+                return self._forward_overlap(x, indices)
+            c.ensure(indices)
+            slots = mx.take(c.map, indices)
+            return self._glu(x5, slots, do_sort=False).squeeze(-2)
+        return super()._forward(x, indices)
+
+    def _forward_overlap_weighted(
+        self, x: mx.array, x5: mx.array, indices: mx.array, scores: mx.array
+    ) -> mx.array:
+        c = self.cache
+        flat = indices.reshape(-1).tolist()
+        hit = [e in c.slot_of for e in flat]
+        hit_pos = [p for p, h in enumerate(hit) if h]
+        flat_x = x.reshape(-1, x.shape[-1])
+        k = indices.shape[-1]
+        y_hit = None
+
+        def on_slow_read():
+            nonlocal y_hit
+            if hit_pos:
+                y_hit = self._glu_routes(flat_x, flat, hit_pos, k)
+                mx.async_eval(y_hit)
+            return y_hit
+
+        slow = c._ensure_ids(flat, on_slow_read)
+        if y_hit is None:
+            out = self._fused_weighted_sum(x5, mx.take(c.map, indices), scores)
+        else:
+            miss_pos = [p for p, h in enumerate(hit) if not h]
+            y = mx.concatenate([y_hit, self._glu_routes(flat_x, flat, miss_pos, k)])
+            back = [0] * len(flat)
+            for row, p in enumerate(hit_pos + miss_pos):
+                back[p] = row
+            out = mx.take(y, mx.array(back, dtype=mx.int32), axis=0)
+            out = _combine_experts(out.reshape(indices.shape + (y.shape[-1],)), scores)
+        if slow:
+            mx.async_eval(out)
+        return out
+
     def __call__(self, x, indices, scores=None, weighted_sum=False):
+        x5 = mx.expand_dims(x, (-2, -3))
+        if (
+            weighted_sum
+            and scores is not None
+            and self._can_fuse(x5, indices)
+            and self._can_fuse_w2_sum()
+        ):
+            c = self.cache
+            flat_i = indices.reshape(-1, indices.shape[-1])
+            n_tok, k = flat_i.shape
+            if k > c.capacity:
+                raise ValueError("Expert cache capacity is smaller than routing top-k")
+            fits = n_tok * k <= c.capacity or n_tok == 1
+            if not fits:
+                fits = len(set(flat_i.reshape(-1).tolist())) <= c.capacity
+            if fits:
+                if (
+                    self._overlap
+                    and not c.warm
+                    and indices.size < _SORT_MIN_ROUTES
+                    and _io_pool() is not None
+                ):
+                    return self._forward_overlap_weighted(x, x5, indices, scores)
+                c.ensure(indices)
+                return self._fused_weighted_sum(x5, mx.take(c.map, indices), scores)
         out = super().__call__(x, indices)
         if not weighted_sum:
             return out
         if _sort_experts(indices) and _can_sum_routes(out, indices):
-            w, scales, _ = self.cache.resident["w1"]
-            if self.training or not _can_fuse_relu2(
-                mx.expand_dims(x, (-2, -3)),
-                indices,
-                w,
-                scales,
-                self.cache.qparams["w1"],
-            ):
+            if not self._can_fuse(x5, indices):
                 # Invariant: slot outputs are already in route order.
                 return quant_fast.moe_weighted_sum(
                     out.reshape(indices.size, 1, -1),

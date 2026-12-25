@@ -443,6 +443,37 @@ def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch)
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
+@needs_metal
+def test_offloaded_weighted_sum_matches_resident_mxfp4_fused(tmp_path, monkeypatch):
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 20
+    cfg.text_config.num_experts_per_tok = 10
+    cfg.text_config.moe_latent_size = 768
+    cfg.text_config.moe_intermediate_size = 4096
+    model = Model(cfg)
+    mlp = model.language_model.model.layers[2].mlp
+    _save_offload_checkpoint(model, tmp_path)
+    model.eval()
+    resident = mlp.switch_mlp
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+
+    def unexpected_fallback(name, *args):
+        pytest.fail(f"{name} fell back to gather_qmm")
+
+    monkeypatch.setattr(mlp.switch_mlp.cache, "qmm", unexpected_fallback)
+    x = mx.random.normal((2, 8, 768), key=mx.random.key(43)).astype(mx.bfloat16)
+    scores = mx.softmax(mx.random.normal((2, 8, 10), key=mx.random.key(44)), axis=-1)
+    for b, t in ((1, 1), (1, 4), (2, 4), (2, 8)):
+        ids = (
+            (mx.arange(b * t * 10).reshape(b, t, 10) * 7) % 10 + 10 * ((b + t) % 2)
+        ).astype(mx.uint32)
+        expected = resident(x[:b, :t], ids, scores=scores[:b, :t], weighted_sum=True)
+        actual = mlp.switch_mlp(
+            x[:b, :t], ids, scores=scores[:b, :t], weighted_sum=True
+        )
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+
 @needs_nax
 def test_compact_switch_preserves_score_precision(
     monkeypatch: pytest.MonkeyPatch,
