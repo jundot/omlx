@@ -51,12 +51,13 @@ from mlx_lm.models.switch_layers import (
     _scatter_unsort,
 )
 
-from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
+from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging, load_routes
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
+from . import moe_verify_gather
 from .mistral_large5.config import TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
 from .mistral_large5.kernels import mxfp4_down, mxfp4_relu2
@@ -443,7 +444,10 @@ class ExpertCache:
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self._allocate(self.full_capacity)
-        self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
+        layout = self._plans(0)
+        self.expert_bytes = sum(plan.nbytes for _, _, plan in layout)
+        self.fields = [(name, field) for name, field, _ in layout]
+        self.slabs = [(p.fd, p.offset, p.nbytes) for _, _, p in layout]
 
     def _allocate(self, capacity: int) -> None:
         """Replace the slots with ``capacity`` empty ones, dropping every expert."""
@@ -766,12 +770,26 @@ def _expert_route_chunks(
 class OffloadSwitchGLU(nn.Module):
     """SwitchGLU whose experts live in an :class:`ExpertCache`."""
 
+    _verify_dtype = None
+
     def __init__(
         self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
     ):
         super().__init__()
         self.cache = ExpertCache(glu, capacity, disk, floor)
         self.activation = glu.activation
+        dtype = glu.gate_proj["scales"].dtype
+        if not disk._per_expert and all(
+            moe_verify_gather.supported(glu[name], dtype) for name in _PROJS
+        ):
+            # Native reads write raw bytes, without the cast used by slot assignment.
+            types = {np.uint32: mx.uint32, np.float16: mx.float16}
+            if all(
+                (plan.mx_view or types.get(plan.np_dtype))
+                == self.cache.resident[name][field].dtype
+                for name, field, plan in self.cache._plans(0)
+            ):
+                self._verify_dtype = dtype
         # Fetch/compute overlap in decode: the GPU stays busy while slow
         # reads of missing experts are pending.
         self._overlap = True
@@ -847,6 +865,17 @@ class OffloadSwitchGLU(nn.Module):
 
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
         c = self.cache
+        reads = moe_verify_gather.pending_reads.get()
+        if (
+            reads is not None
+            and x.dtype == self._verify_dtype
+            and not c.warm
+            and indices.size <= c.capacity
+            and mx.default_device() == mx.gpu
+        ):
+            slots = self._schedule_reads(indices, reads)
+            if slots is not None:
+                return self._masked_gather(x, indices, slots)
         if (
             self._overlap
             and not c.warm
@@ -967,6 +996,80 @@ class OffloadSwitchGLU(nn.Module):
         do_sort = _sorted_qmm(indices.size, c.n_experts)
         out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
+
+    def _schedule_reads(self, indices, reads):
+        if load_routes is None:
+            return None
+        c = self.cache
+        decay = (c._calls + 1) % _SCORE_DECAY_EVERY == 0
+        batch = load_routes(
+            mx.contiguous(indices),
+            [c.resident[name][field] for name, field in c.fields],
+            c.slabs,
+            c.slot_expert.tolist(),
+            c.free,
+            c.score.tobytes(),
+            _SCORE_DECAY if decay else 1.0,
+        )
+        if batch is None:
+            return None
+        slots, result = batch
+        reads.callback(self._finish_reads, slots, result)
+        mx.async_eval(slots)
+        return slots
+
+    def _finish_reads(self, slots, result):
+        c = self.cache
+        try:
+            mx.eval(slots)
+            outcome = result()
+            if outcome is not None:
+                scores, hits, misses, update, error = outcome
+                if update is not None:
+                    c.free, c.slot_expert[:], c.slot_of, c.map = update
+                    c.warm = len(c.slot_of) == c.n_experts
+                c.score[:] = np.frombuffer(scores, dtype=np.float32)
+        except BaseException:
+            # A failed handoff can leave old mappings pointing to new weights.
+            c._allocate(c.capacity)
+            raise
+        if outcome is None:
+            raise ValueError("Invalid expert index")
+        c._calls += 1
+        c.hits += hits
+        c.misses += misses
+        c.fetched_bytes += misses * c.expert_bytes
+        if error:
+            raise OSError(error, os.strerror(error))
+
+    def _gather_slots(self, x, slots):
+        c = self.cache
+        flat = slots.reshape(-1)
+        order = moe_verify_gather.pair_order(flat)
+
+        def project(name, inputs, per_row):
+            group, bits, _ = c.qparams[name]
+            return moe_verify_gather.gather_arrays(
+                *c.resident[name], group, bits, inputs, flat, per_row, order
+            )
+
+        rows = x.reshape(-1, x.shape[-1])
+        up = project("up_proj", rows, slots.shape[-1])
+        gate = project("gate_proj", rows, slots.shape[-1])
+        return project("down_proj", self.activation(up, gate), 1).reshape(
+            *slots.shape, -1
+        )
+
+    def _masked_gather(self, x, indices, slots):
+        c = self.cache
+        # Native reads protect every routed hit before writing any slot.
+        # Keep the old map lookup in bounds until the loader reports bad IDs.
+        old = mx.take(c.map, mx.minimum(indices.astype(mx.uint32), c.n_experts - 1))
+        resident = self._gather_slots(x, old)
+        missing = old < 0
+        mx.async_eval(resident, missing)
+        loaded = self._gather_slots(x, mx.where(missing, slots, -1))
+        return mx.where(missing[..., None], loaded, resident)
 
 
 class OffloadSwitchReLU2(OffloadSwitchGLU):

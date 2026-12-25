@@ -17,6 +17,8 @@ so each output equals the ``gather_qmm`` output bit for bit.
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from functools import cache
 
 import mlx.core as mx
@@ -24,6 +26,22 @@ import mlx.core as mx
 MAX_ROWS = 8
 _BITS = (2, 3, 4, 5, 6, 8)
 _GROUP_SIZES = (32, 64, 128)
+pending_reads: ContextVar[ExitStack | None] = ContextVar("moe_reads", default=None)
+
+
+@contextmanager
+def read_scope(enabled: bool):
+    """Finish offloaded expert reads before returning from decode or verification."""
+    if not enabled:
+        yield
+        return
+    with ExitStack() as reads:
+        token = pending_reads.set(reads)
+        try:
+            yield
+        finally:
+            pending_reads.reset(token)
+
 
 _HEADER = r"""
 using namespace metal;
@@ -283,6 +301,11 @@ _SOURCE = r"""
     const int out_row = int(threadgroup_position_in_grid.z) * BN +
         int(simd_gid) * RESULTS_PER_SIMDGROUP;
 
+    if (int(rhs[pair]) < 0) {
+      if (simd_lid < RESULTS_PER_SIMDGROUP)
+        y[pair * N_SIZE + out_row + int(simd_lid)] = static_cast<T>(0);
+      return;
+    }
     const device uint8_t* ws = (const device uint8_t*)w +
         expert * (N_SIZE * in_vec_size_w) + out_row * in_vec_size_w +
         int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;
@@ -458,11 +481,28 @@ def gather_qmv(
     weight = linear["weight"]
     scales = linear["oqh_scales"] if "oqh_scales" in linear else linear["scales"]
     biases = linear["oqh_biases"] if "oqh_biases" in linear else linear["biases"]
+    return gather_arrays(
+        weight,
+        scales,
+        biases,
+        linear.group_size,
+        linear.bits,
+        x,
+        rhs,
+        pairs_per_row,
+        order,
+    )
+
+
+def gather_arrays(
+    weight, scales, biases, group_size, bits, x, rhs, pairs_per_row, order
+):
+    """Gather affine expert rows, writing zeros for masked slots (-1)."""
     k = int(x.shape[-1])
     n = int(weight.shape[-2])
     pairs = int(rhs.shape[0])
-    fast = qmv_fast_layout(k, n, int(linear.bits), gathered=True)
-    kernel = _kernel(int(linear.bits), int(linear.group_size), fast)
+    fast = qmv_fast_layout(k, n, int(bits), gathered=True)
+    kernel = _kernel(int(bits), int(group_size), fast)
     return kernel(
         inputs=[x, weight, scales, biases, rhs, order],
         template=[
