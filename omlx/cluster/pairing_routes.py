@@ -5,9 +5,10 @@ Two routers, both under ``/api/cluster``:
 
 * ``pair_router`` — unauthenticated joiner-facing endpoints. The pair request
   carries a salted PBKDF2 verifier binding the node and both SSH identities,
-  and the coordinator binds enrollment to the HTTP source address. The served
-  cluster key is separately encrypted under a code-derived key, so the admin's
-  approve step remains the sole trust decision.
+  and the coordinator always enrolls the HTTP source address. Addresses the
+  joiner advertises are only enrolled after its node_id probe answers for the
+  same node. The served cluster key is separately encrypted under a
+  code-derived key, so the admin's approve step remains the sole trust decision.
 * ``pair_admin_router`` — admin-facing approve/deny.  Mounted with
   ``Depends(require_admin)`` exactly like the existing cluster router.
 
@@ -162,15 +163,9 @@ async def cluster_pair_request(body: PairRequestBody, request: Request):
     if not pair_request_rate_limiter.allow(source or "unknown"):
         raise HTTPException(status_code=429, detail="pair request rate limit exceeded")
     try:
-        ipaddress.ip_address(source.split("%", 1)[0])
-    except ValueError:
-        payload["addrs"] = []
-    else:
-        # Never enroll an arbitrary address supplied in the public JSON body.
-        # The HTTP source is the only coordinator-observed endpoint.
-        payload["addrs"] = [source]
-    try:
-        snapshot = await asyncio.to_thread(manager.handle_join_request, payload)
+        snapshot = await asyncio.to_thread(
+            manager.handle_join_request, payload, source=source
+        )
     except PairingError as exc:
         raise _pairing_http_error(exc) from exc
     return snapshot

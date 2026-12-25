@@ -4025,7 +4025,7 @@ class TestInlineLRUUnlinks:
         # 2 tensors (K+V) per layer, batch=1, float32=4
         return num_layers * 2 * 1 * heads * seq_len * head_dim * 4
 
-    def _save_block(self, mgr, mx, block_hash, num_layers=2):
+    def _save_block(self, mgr, mx, block_hash, num_layers=2, parent_hash=None):
         cache_data = [
             (mx.zeros((1, 2, 16, 16)), mx.zeros((1, 2, 16, 16)))
             for _ in range(num_layers)
@@ -4036,6 +4036,7 @@ class TestInlineLRUUnlinks:
             token_count=16,
             model_name="test-model",
             layer_cache_types=["KVCache"] * num_layers,
+            parent_hash=parent_hash,
         )
 
     def test_save_waits_on_full_queue_before_inline_fallback(self, tmp_path, mx):
@@ -4135,6 +4136,159 @@ class TestInlineLRUUnlinks:
                 f"Eviction failed to keep total_size ({mgr._index.total_size}) "
                 f"near cap ({max_bytes})"
             )
+        finally:
+            mgr.close()
+
+    def test_eviction_trims_an_older_chain_and_spares_the_one_being_stored(
+        self, tmp_path, mx
+    ):
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "chains",
+            max_size_bytes=1 << 30,
+        )
+        blocks = (b"old_0", b"old_1", b"new_0", b"new_1", b"new_2")
+        try:
+            assert self._save_block(mgr, mx, b"old_0")
+            assert self._save_block(mgr, mx, b"old_1", parent_hash=b"old_0")
+            mgr._max_size = mgr._index.total_size * 5 // 4
+            assert self._save_block(mgr, mx, b"new_0")
+            assert [mgr._index.contains(h) for h in blocks[:2]] == [True, False]
+            assert self._save_block(mgr, mx, b"new_1", parent_hash=b"new_0")
+            assert not self._save_block(mgr, mx, b"new_2", parent_hash=b"new_1")
+
+            assert [mgr._index.contains(h) for h in blocks] == [
+                False,
+                False,
+                True,
+                True,
+                False,
+            ]
+        finally:
+            mgr.close()
+
+    def test_hot_cache_spill_never_evicts_the_chain_it_extends(self, tmp_path, mx):
+        hot_bytes = self._entry_size() * 7 // 2
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "spill",
+            max_size_bytes=1 << 30,
+            hot_cache_max_bytes=hot_bytes,
+            hot_cache_budget=SharedHotCacheBudget(hot_bytes),
+        )
+        chain = [b"spill_%02d" % i for i in range(9)]
+        try:
+            for index, block_hash in enumerate(chain):
+                if index == 4:
+                    block_bytes = mgr._index.total_size
+                    mgr._index.add(
+                        PagedSSDBlockMetadata(
+                            block_hash=b"older",
+                            file_path=tmp_path / "older.safetensors",
+                            file_size=block_bytes,
+                            token_count=16,
+                            created_at=0,
+                            last_access=0,
+                            num_layers=2,
+                        )
+                    )
+                    mgr._index.sort_lru_by_last_access()
+                    mgr._max_size = block_bytes * 7 // 2
+                parent = chain[index - 1] if index else None
+                assert self._save_block(mgr, mx, block_hash, parent_hash=parent)
+
+            assert not mgr._index.contains(b"older")
+            assert [mgr._index.contains(h) for h in chain] == [
+                False,
+                False,
+                False,
+                True,
+                True,
+                True,
+                False,
+                False,
+                False,
+            ]
+        finally:
+            mgr.close()
+
+    def test_nothing_is_evicted_for_a_chain_that_lost_a_block(self, tmp_path, mx):
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "broken_chain",
+            max_size_bytes=1 << 30,
+        )
+        chain = [b"broken_%02d" % i for i in range(6)]
+        fail_second_write = threading.Event()
+        writes = []
+
+        def write(*args, **kwargs):
+            writes.append(args)
+            if len(writes) == 2:
+                assert fail_second_write.wait(timeout=5)
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return _write_safetensors_no_mx(*args, **kwargs)
+
+        try:
+            with patch(
+                "omlx.cache.paged_ssd_cache._write_safetensors_no_mx",
+                side_effect=write,
+            ):
+                assert self._save_block(mgr, mx, chain[0])
+                mgr._max_size = mgr._index.total_size * 9 // 2
+                for parent, block_hash in zip(chain, chain[1:4]):
+                    assert self._save_block(mgr, mx, block_hash, parent_hash=parent)
+                fail_second_write.set()
+                assert mgr.wait_for_pending_writes(5)
+                assert self._save_block(mgr, mx, chain[4], parent_hash=chain[3])
+                assert not self._save_block(mgr, mx, chain[5], parent_hash=chain[4])
+
+            assert [mgr._index.contains(h) for h in chain] == [
+                True,
+                False,
+                True,
+                True,
+                True,
+                False,
+            ]
+        finally:
+            fail_second_write.set()
+            mgr.close()
+
+    def test_rewriting_a_block_does_not_evict_for_the_copy_it_replaces(
+        self, tmp_path, mx
+    ):
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "rewrite",
+            max_size_bytes=1 << 30,
+        )
+        old = [b"rewrite_0", b"rewrite_1", b"rewrite_2"]
+        new = [b"later_0", b"later_1"]
+        try:
+            for parent, block_hash in zip([None, *old], old):
+                assert self._save_block(mgr, mx, block_hash, parent_hash=parent)
+            mgr._max_size = mgr._index.total_size * 16 // 15
+
+            assert mgr.wait_for_pending_writes(5)
+            mgr.forget_block(old[1])
+            assert self._save_block(mgr, mx, old[1], parent_hash=old[0])
+            assert [mgr._index.contains(h) for h in old] == [True, True, True]
+
+            mgr._max_size = mgr._index.total_size // 2
+            assert mgr.wait_for_pending_writes(5)
+            mgr.forget_block(old[1])
+            assert self._save_block(
+                mgr, mx, old[1], num_layers=1, parent_hash=old[0]
+            )
+            assert [mgr._index.contains(h) for h in old] == [True, True, True]
+
+            mgr._max_size = mgr._index.total_size * 16 // 15
+            for parent, block_hash in zip([None, *new], new):
+                assert self._save_block(mgr, mx, block_hash, parent_hash=parent)
+            assert [mgr._index.contains(h) for h in old + new] == [
+                False,
+                False,
+                False,
+                True,
+                True,
+            ]
         finally:
             mgr.close()
 

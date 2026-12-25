@@ -151,7 +151,7 @@ brew services info omlx     # 查看状态
 
 源码构建版本可通过基于 Ring 或雷雳（Thunderbolt）RDMA/JACCL 的 MLX 流水线秩，将已下载的单一语言模型拆分并运行在多台内存规格不等的 Mac 上。集群仪表盘支持只读节点发现、严格的 SSH/运行时校验、感知字节级差异的分片规划、实测算力与链路负载均衡、感知内存余量的执行调优、激活，并在两台 Mac 上提供实时的分片与性能图谱。交互模式、均衡模式与吞吐量配置模式公开了合并批处理、提示词缓存亲和性、轮换 KV 限制、Ring 连接调优以及受能力门禁控制的实验性纯 Token 输出路径。有关安装设置、安全边界、当前限制以及物理硬件验证清单，请参阅[跨 Mac 分布式推理](docs/experimental/distributed-cluster.md)。
 
-配对的 Mac 也可以在不拆分模型的情况下加速预填充（prefill）：[Prefill Accelerator](docs/experimental/prefill-accelerator.md) 会在另一台 Mac 上运行长提示词的前几层，同时模型本体、其缓存和解码仍保留在本地 Mac 上（支持 DeepSeek V4.1、GLM-5.3、Qwen3.8 Flash-Next、Qwen3.8 27B、MiniMax M3 和 Inkling 2）。辅助节点也可以是运行 [omlx-cuda-helper](apps/omlx-cuda-helper/README.md) 的配备 NVIDIA GPU 的 Linux 机器。
+配对的 Mac 也可以在不拆分模型的情况下加速预填充（prefill）：[Prefill Accelerator](docs/experimental/prefill-accelerator.md) 会在另一台 Mac 上运行长提示词的前几层，同时模型本体、其缓存和解码仍保留在本地 Mac 上（支持 DeepSeek V4.1、GLM-5.3、Qwen3.8 Flash-Next、Qwen3.8 27B、MiniMax M3、Inkling 2 和 Muse Glimmer 1.5）。辅助节点也可以是运行 [omlx-cuda-helper](apps/omlx-cuda-helper/README.md) 的配备 NVIDIA GPU 的 Linux 机器。
 
 ### 视觉语言模型
 

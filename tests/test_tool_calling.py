@@ -3661,6 +3661,26 @@ class TestEnrichToolParamsForGemma4:
         result = enrich_tool_params_for_gemma4(tools)
         assert result[0]["function"]["name"] == "get_time"
 
+    def test_boolean_parameter_schemas(self):
+        tools = [
+            {
+                "function": {
+                    "name": "set_setting",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"value": True, "blocked": False},
+                        "required": ["value"],
+                    },
+                }
+            }
+        ]
+        result = enrich_tool_params_for_gemma4(tools)
+        props = result[0]["function"]["parameters"]["properties"]
+        assert props["value"] == {
+            "description": "REQUIRED. The 'value' value (type: string)"
+        }
+        assert props["blocked"] is False
+
 
 class TestRestoreGemma4ParamNames:
     """Tests for restore_gemma4_param_names()."""

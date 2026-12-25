@@ -82,6 +82,7 @@ from .model_discovery import (
 )
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
+    InitialSettingsResult,
     ModelSettings,
     a8_prefill_on,
     ced_prefill_on,
@@ -1717,11 +1718,10 @@ class EnginePool:
         for model_id, info in discovered.items():
             existing = self._entries.get(model_id)
             if existing is not None and (
-                existing.engine is not None or existing.is_loading
+                existing.engine is not None
+                or existing.is_loading
+                or model_id in self._unloading_models
             ):
-                # Loaded or loading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
                 existing.profile_load_failures.clear()
             else:
@@ -1752,7 +1752,6 @@ class EnginePool:
             if model_id in pinned_set:
                 logger.info(f"Pinned model: {model_id}")
 
-        # Remove entries no longer discovered and neither loaded nor loading
         discovered_ids = set(discovered.keys())
         stale = [
             mid
@@ -1761,6 +1760,7 @@ class EnginePool:
             and self._entries[mid].source_type != "cluster"
             and self._entries[mid].engine is None
             and not self._entries[mid].is_loading
+            and mid not in self._unloading_models
         ]
         for mid in stale:
             del self._entries[mid]
@@ -1802,12 +1802,14 @@ class EnginePool:
 
     def apply_settings_overrides(
         self, settings_manager: ModelSettingsManager
-    ) -> None:
+    ) -> InitialSettingsResult:
         """Apply persisted settings to discovered entries.
 
         Applies model_type_override, then saves the recommended sampling
         settings of generation models that have no saved settings yet. A
         new checkpoint with Lightning MTP weights also starts with MTP on.
+        Returns the initial-settings result, including any models whose
+        settings could not be saved.
         """
         for model_id, entry in self._entries.items():
             settings = settings_manager.get_settings(model_id)
@@ -1830,13 +1832,16 @@ class EnginePool:
                 values["mtp_enabled"] = True
             if values:
                 initial[model_id] = values
-        try:
-            added = settings_manager.add_initial_settings(initial)
-        except OSError as e:
-            logger.warning(f"Could not save initial model settings: {e}")
-            return
-        for model_id in added:
+        result = settings_manager.add_initial_settings(initial)
+        for model_id in result.added:
             logger.info(f"Applied initial settings for {model_id}: {initial[model_id]}")
+        if result.pending:
+            logger.warning(
+                "Could not save initial model settings for %s: %s",
+                ", ".join(result.pending),
+                result.error,
+            )
+        return result
 
     @classmethod
     def _starts_with_lightning_mtp(cls, entry: EngineEntry) -> bool:
@@ -2662,6 +2667,7 @@ class EnginePool:
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
+                exact_cached_states=integrations.splash_exact_cached_states,
                 lora_adapter=lora_adapter,
             ),
         )

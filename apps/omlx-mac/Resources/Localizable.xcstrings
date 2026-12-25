@@ -12363,31 +12363,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vom Modell benötigte Dateien bleiben ausgewählt. Entfernen Sie das Häkchen bei zusätzlichen Dateien, die Sie nicht benötigen."
+            "value" : "Vom Modell benötigte Dateien sind ausgewählt. Entfernen Sie das Häkchen bei zusätzlichen Dateien, die Sie nicht benötigen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Files the model needs stay checked. Uncheck the extras you do not want."
+            "value" : "Files the model needs are checked. Uncheck the extras you do not want."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "I file necessari al modello restano selezionati. Deseleziona gli extra che non vuoi."
+            "value" : "I file necessari al modello sono selezionati. Deseleziona gli extra che non vuoi."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Файлы, нужные модели, остаются отмеченными. Снимите отметку с ненужных дополнительных файлов."
+            "value" : "Файлы, нужные модели, отмечены. Снимите отметку с ненужных дополнительных файлов."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型所需的文件始终保持勾选。取消勾选不需要的其他文件。"
+            "value" : "模型所需的文件已勾选。取消勾选不需要的其他文件。"
           }
         }
       }
@@ -12496,6 +12496,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "必需"
+          }
+        }
+      }
+    },
+    "downloads.card.files.weights_unchecked" : {
+      "comment" : "Warning above the model card sheet's buttons when a weight file in the Files tab is unchecked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie haben eine Gewichtsdatei abgewählt. Ohne sie funktioniert das Modell möglicherweise nicht. Wählen Sie nur Dateien ab, die das Modell sicher nicht benötigt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You unchecked a weight file. The model may not work without it. Only uncheck files you know it does not need."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hai deselezionato un file di pesi. Il modello potrebbe non funzionare senza. Deseleziona solo i file che sai che non gli servono."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вы сняли отметку с файла весов. Без него модель может не работать. Снимайте отметку только с тех файлов, которые модели точно не нужны."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "您取消勾选了权重文件。缺少该文件，模型可能无法正常工作。请仅取消勾选您确定模型不需要的文件。"
           }
         }
       }
@@ -16538,6 +16574,66 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此大小按每个 Splash 模型分别计算，模型卸载后缓存仍会保留，因此总占用最多可达此大小乘以使用过的 Splash 模型数量。使用多个 Splash 模型时请设置一个大小。"
+          }
+        }
+      }
+    },
+    "integrations.splash.exact_cached_states" : {
+      "comment" : "Row label for Splash exact cached states",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exakte gecachte Zustände"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exact Cached States"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stati in cache esatti"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精确缓存状态"
+          }
+        }
+      }
+    },
+    "integrations.splash.exact_cached_states.sub" : {
+      "comment" : "Sublabel for Splash exact cached states",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stellt gecachte Unterhaltungen Bit für Bit wieder her statt aus 8-Bit-Codes. Jeder gecachte Zustand braucht etwa viermal so viel Arbeitsspeicher und SSD-Platz. Benötigt Splash 1.7.0 oder neuer und gilt ab dem nächsten Laden des Modells."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restore cached conversations bit for bit instead of from 8-bit codes. Each cached state takes about four times the memory and SSD space. Needs Splash 1.7.0 or later and applies the next time the model loads."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina le conversazioni in cache bit per bit anziché da codici a 8 bit. Ogni stato in cache occupa circa quattro volte la memoria e lo spazio SSD. Richiede Splash 1.7.0 o successivo e si applica al prossimo caricamento del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "逐位还原缓存的对话，而不是从 8 位编码还原。每个缓存状态占用的内存和 SSD 空间约为原来的四倍。需要 Splash 1.7.0 或更高版本，并在下次加载模型时生效。"
           }
         }
       }
@@ -38897,6 +38993,42 @@
         }
       }
     },
+    "settings.acceleration.prefill_helper.update_required" : {
+      "comment" : "Red warning when the chosen helper is older than this oMLX needs; it keeps working",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update des Helfers erforderlich. Dieser Helfer läuft mit %@; dieses oMLX braucht %@ für volle Geschwindigkeit. Führe docker pull jundot/omlx-cuda-helper aus, entferne den Container omlx-helper und starte ihn mit demselben docker-run-Befehl neu."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Helper update required. This helper runs %@; this oMLX needs %@ for full speed. Run docker pull jundot/omlx-cuda-helper, remove the omlx-helper container, and start it again with the same docker run command."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiornamento dell'helper richiesto. Questo helper usa la versione %@; questo oMLX richiede la %@ per la massima velocità. Esegui docker pull jundot/omlx-cuda-helper, rimuovi il container omlx-helper e riavvialo con lo stesso comando docker run."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Требуется обновить помощника. На этом помощнике версия %@; для полной скорости этой версии oMLX нужна %@. Выполните docker pull jundot/omlx-cuda-helper, удалите контейнер omlx-helper и запустите его снова той же командой docker run."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要更新辅助设备。此辅助设备运行 %@；此 oMLX 需要 %@ 才能达到全速。请运行 docker pull jundot/omlx-cuda-helper，删除 omlx-helper 容器，然后用相同的 docker run 命令重新启动。"
+          }
+        }
+      }
+    },
     "settings.acceleration.prefill_helper.waits_for_search" : {
       "comment" : "Warning when the chosen helper runs an oQh search for another Mac and helps once it ends",
       "extractionState" : "manual",
@@ -58649,7 +58781,7 @@
       }
     },
     "askai.panel.drag.help" : {
-      "comment" : "Tooltip on the Ask AI panel icon that moves the panel",
+      "comment" : "Tooltip on the Ask AI panel drag area",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {

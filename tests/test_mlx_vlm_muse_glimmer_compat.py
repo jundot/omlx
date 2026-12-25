@@ -19,7 +19,8 @@ try:
     import mlx.core as mx
     from mlx_vlm.models import cache as vlm_cache
 
-    from omlx.patches.mlx_lm_mtp import cache_rollback
+    from omlx.custom_kernels import launch
+    from omlx.patches.mlx_lm_mtp import cache_rollback, packed_rows
     from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
@@ -1112,20 +1113,54 @@ def test_fused_norms_match_the_separate_norms(applied):
         assert mx.allclose(one, separate, rtol=2**-7, atol=0).item()
 
 
+@pytest.mark.parametrize(
+    "staged,width", [(False, 128), (True, 64), (True, 96), (True, 128), (True, 160)]
+)
 @pytest.mark.parametrize("window", [None, 512])
-def test_span_attention_reads_each_rows_own_keys(applied, window):
-    if not span_attention.available():
+def test_span_attention_reads_each_rows_own_keys(
+    applied, monkeypatch, window, staged, width
+):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    if not staged and not span_attention.available():
         pytest.skip("needs a tensor-unit GPU")
+    monkeypatch.setattr(span_attention, "is_nax_available", lambda: not staged)
     mx.random.seed(5)
-    q = (3 * mx.random.normal((2, 32, 9, 128))).astype(mx.bfloat16)
-    k, v = (mx.random.normal((2, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    q = (3 * mx.random.normal((2, 32, 9, width))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((2, 2, 600, width)).astype(mx.bfloat16) for _ in range(2))
     spans = span_attention.query_spans(((0, 600), (77, 594)), 9, window)
     columns = mx.arange(600)
-    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:]))[:, None]
+    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:2]))[:, None]
     exact = mx.fast.scaled_dot_product_attention(
         *(x.astype(mx.float32) for x in (q, k, v)), scale=128**-0.5, mask=mask
     )
     got = span_attention.span_attention(q, k, v, 128**-0.5, spans)
+    assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
+
+
+@pytest.mark.parametrize("window", [None, 512])
+def test_span_attention_reads_the_keys_of_each_packed_rows_request(applied, window):
+    counts, ends = [3, 8, 2, 4], (560, 300, 77, 591)
+    layout = packed_rows.RowLayout(
+        mx.array([row for row, n in enumerate(counts) for _ in range(n)]),
+        mx.array([depth for n in counts for depth in range(n)]),
+        requests=4,
+        cap=8,
+    )
+    mx.random.seed(5)
+    q = (3 * mx.random.normal((1, 32, 17, 128))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((4, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    spans = layout.spans((0, 9, 0, 40), ends, window)
+    columns = mx.arange(600)
+    mask = (columns >= spans[:, :1]) & (columns < spans[:, 1:2])
+    exact = mx.fast.scaled_dot_product_attention(
+        q.transpose(2, 1, 0, 3).astype(mx.float32),
+        k[layout.request].astype(mx.float32),
+        v[layout.request].astype(mx.float32),
+        scale=128**-0.5,
+        mask=mask[:, None, None],
+    ).transpose(2, 1, 0, 3)
+    got = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads)
     assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
 
 
@@ -1149,11 +1184,47 @@ def test_batch_spans_hold_the_keys_the_mask_shows(applied, cache_cls):
         if rows is not None:
             spans = span_attention.query_spans(tuple(rows), length, window).tolist()
             for held, shown, row in zip(keys, mask, spans):
-                for query, (start, end) in zip(shown, row):
+                for query, (start, end, _) in zip(shown, row):
                     visible = sorted(key for key, on in zip(held, query) if on)
                     assert sorted(held[start:end]) == visible
         if length in drops:
             cache.trim_rows(drops[length])
+
+
+def test_span_attention_takes_what_the_split_kernel_cannot(applied, monkeypatch):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    monkeypatch.setattr(span_attention, "is_nax_available", lambda: False)
+
+    def fits(batch, rows, keys, window=None):
+        q = mx.zeros((batch, 32, rows, 128), dtype=mx.bfloat16)
+        k = mx.zeros((batch, 2, keys, 128), dtype=mx.bfloat16)
+        return span_attention.fits(q, k, window)
+
+    assert not fits(1, 8, 1500) and not fits(1, 8, 1500, window=2048)
+    assert fits(1, 8, 2056, window=2048)
+    assert not fits(1, 2, 2056, window=2048)
+    assert fits(1, 9, 1500) and not fits(1, 33, 1500)
+    assert fits(2, 8, 1500)
+    monkeypatch.setattr(launch, "_LAUNCHES", {})
+    monkeypatch.setattr(span_attention, "span_attention", _oversized_launch)
+    assert not fits(2, 8, 1500) and not fits(1, 9, 1500)
+
+
+def _oversized_launch(queries, *args):
+    kernel = mx.fast.metal_kernel(
+        name="omlx_test_oversized",
+        input_names=["x"],
+        output_names=["y"],
+        source="y[thread_position_in_grid.x] = x[0];",
+    )
+    return kernel(
+        inputs=[queries],
+        grid=(4096, 1, 1),
+        threadgroup=(4096, 1, 1),
+        output_shapes=[(4096,)],
+        output_dtypes=[queries.dtype],
+    )
 
 
 @pytest.mark.parametrize("window", [None, 24])
@@ -1166,7 +1237,7 @@ def test_row_ranges_match_the_dense_mask(applied, monkeypatch, window):
     ranges = [(0, 40), (7, 35)]
     spans = span_attention.query_spans(tuple(ranges), 9, window)
     columns = mx.arange(40)
-    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:]))[:, None]
+    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:2]))[:, None]
     want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.25, mask=mask)
     got = muse_lang._attention_sdpa(
         q, k, v, cache=None, scale=0.25, mask=ranges, sliding_window=window
@@ -1175,7 +1246,7 @@ def test_row_ranges_match_the_dense_mask(applied, monkeypatch, window):
 
 
 def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied, monkeypatch):
-    monkeypatch.setattr(span_attention, "available", lambda: False)
+    monkeypatch.setattr(span_attention, "fits", lambda *args: False)
     muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
     rng = mx.random.key(7)
     q = mx.random.normal((1, 32, 13, 128), dtype=mx.bfloat16, key=rng)

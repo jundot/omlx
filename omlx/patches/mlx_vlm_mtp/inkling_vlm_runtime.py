@@ -420,9 +420,8 @@ def _patch_language_model(inkling_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
-            self.mtp = inkling_lang.InklingMTPModule(config)
         if self._omlx_mtp_decode_enabled:
+            self.mtp = inkling_lang.InklingMTPModule(config)
             import weakref
 
             from ..mlx_lm_mtp import get_mtp_depth, is_mtp_depth_fixed
