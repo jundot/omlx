@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from omlx.patches import qwen35_oq_a8
 from omlx.patches import qwen35_q4_mlp as q4
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 
@@ -1441,3 +1442,11 @@ def test_muse_a8_patch_waits_for_vendored_module(monkeypatch):
 
     assert dispatch._patch_muse_glimmer_a8() is False
     assert "mlx_vlm.models.muse_glimmer" not in sys.modules
+
+
+def test_a8_prefill_leaves_the_last_prompt_token_to_the_decode_kernels(monkeypatch):
+    monkeypatch.setattr(qwen35_oq_a8, "_kernels_available", lambda: True)
+    language_model = SimpleNamespace(prefills_last_token=True)
+    model = SimpleNamespace(language_model=language_model, named_modules=lambda: [])
+    qwen35_oq_a8.apply_qwen35_oq_a8_patch(model)
+    assert language_model.prefills_last_token is False
