@@ -576,7 +576,8 @@ def test_overlap_matches_serial_cache_state(tmp_path, reference, monkeypatch):
 
     monkeypatch.setattr(dsv4, "STAGING_AVAILABLE", False)
     mx.random.seed(17)
-    steps = [(_x(2, 1, D), _routes((2, 1, K), seed=20 + s)) for s in range(6)]
+    # 1 token x K=6 routes fits within capacity=8 (single-token decode overlap).
+    steps = [(_x(1, 1, D), _routes((1, 1, K), seed=20 + s)) for s in range(6)]
     refs = [reference(x, i) for x, i in steps]
     mx.eval(*refs)
     real_read = meo.CheckpointExpertStore.read
@@ -735,8 +736,10 @@ def test_glm5_next_decode_experts_on_offloaded_slots_bit_exact(
     from omlx.patches import moe_expert_offload as meo
     from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels as dk
 
-    if not dk.fused_decode_supported():
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
         pytest.skip("fused GLM-5.3 decode kernels require Metal GPU")
+    if length > 1 and not dk.fused_decode_supported():
+        pytest.skip("multi-row qmv_wide shared expert requires M3+ (gen-15+) GPU")
 
     monkeypatch.setattr(dsv4, "STAGING_AVAILABLE", False)
     monkeypatch.setattr(meo, "_IO_WORKERS", 4)

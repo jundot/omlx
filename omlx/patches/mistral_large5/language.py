@@ -173,8 +173,9 @@ class MistralLarge5DecoderLayer(nn.Module):
             self.mlp.switch_mlp.offloaded
             or getattr(self, "_compile_around_experts", False)
         )
+        prefix = "_gdp_block_around" if around else "_gdp_block"
         key = (
-            f"_gdp_block_{int(armed)}_{int(capture)}_{int(around)}"
+            f"{prefix}_{int(armed)}_{int(capture)}"
             f"_{streams.shape[0]}_{streams.shape[1]}"
         )
         block = getattr(self, key, None)

@@ -649,7 +649,7 @@ def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path, monke
     ]
     assert moe_gdp
     assert all(
-        any(k.startswith("_gdp_block_0_1_1_") for k in layer.__dict__)
+        any(k.startswith("_gdp_block_around_0_1_") for k in layer.__dict__)
         for layer in moe_gdp
     )
     assert len(compiled) >= 2 * len(moe_gdp)
@@ -661,7 +661,7 @@ def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path, monke
 )
 def test_offloaded_gdp_single_token_compiles_around_experts(tmp_path):
     mx.random.seed(127)
-    cfg = _tiny_config(pattern="M-ME")
+    cfg = _tiny_config(pattern="M-MME")
     cfg.text_config.n_routed_experts = 16
     model = Model(cfg)
     model.set_dtype(mx.bfloat16)
@@ -695,7 +695,7 @@ def test_offloaded_gdp_single_token_compiles_around_experts(tmp_path):
     ]
     assert moe_gdp
     assert all(
-        any(k.startswith("_gdp_block_0_0_1_") for k in layer.__dict__)
+        any(k.startswith("_gdp_block_around_0_0_") for k in layer.__dict__)
         for layer in moe_gdp
     )
 
