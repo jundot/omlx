@@ -331,6 +331,10 @@ def load(
                     bias_key=spec.get("bias_key"),
                     bits=spec.get("bits"),
                     group_size=spec.get("group_size", 32),
+                    uncached_rows=bool(
+                        engram_ssd_offload
+                        and moe_expert_offload_resident_fraction is not None
+                    ),
                 ),
             )
         if format_spec.get("engram_tables"):

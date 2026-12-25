@@ -2,6 +2,7 @@
 """Resident/SSD equivalence and bounded Engram prefetch lifecycle."""
 
 import json
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
 from types import SimpleNamespace
@@ -1141,3 +1142,39 @@ def test_slow_warm_gather_rearms_page_prefetch(tmp_path, monkeypatch):
         assert reader._seen_pages is not None
     finally:
         reader.close()
+
+
+def test_uncached_rows_reads_via_dedicated_fd(tmp_path, monkeypatch):
+    path = tmp_path / "uncached.safetensors"
+    raw = np.arange(512 * 64, dtype=np.uint8).reshape(512, 64)
+    raw_safetensors(path, {"w": (raw, "U8")})
+    fcntl_calls, pread_fds = [], []
+    orig_fcntl, orig_pread = storage.fcntl.fcntl, storage.os.pread
+
+    def rec_fcntl(fd, cmd, arg):
+        fcntl_calls.append((fd, cmd, arg))
+        return orig_fcntl(fd, cmd, arg)
+
+    def rec_pread(fd, count, offset):
+        pread_fds.append(fd)
+        return orig_pread(fd, count, offset)
+
+    monkeypatch.setattr(storage.fcntl, "fcntl", rec_fcntl)
+    monkeypatch.setattr(storage.os, "pread", rec_pread)
+    reader = storage.TensorFile(path, uncached_rows=True)
+    try:
+        nc_fd = reader._nocache_fd
+        assert nc_fd is not None and nc_fd != reader._file.fileno()
+        if sys.platform == "darwin":
+            assert (nc_fd, 48, 1) in fcntl_calls and (nc_fd, 45, 0) in fcntl_calls
+        reader.advise_rows("w", np.array([0, 1, 2]))
+        ids = np.array([[511, 0, 17, 17, 256, 3]])
+        actual, dtype = reader.read("w", ids)
+        assert dtype == "U8" and set(pread_fds) == {nc_fd}
+        assert reader._seen_pages is None
+        np.testing.assert_array_equal(actual, raw[ids])
+        empty, empty_dtype = reader.read("w", np.empty((1, 0), dtype=np.intp))
+        assert empty.shape == (1, 0, 64) and empty_dtype == "U8"
+    finally:
+        reader.close()
+    assert reader._nocache_fd is None

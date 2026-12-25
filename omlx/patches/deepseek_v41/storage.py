@@ -13,9 +13,10 @@ import math
 import mmap
 import os
 import struct
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import RLock
 
@@ -58,9 +59,15 @@ _MINCORE = ctypes.CDLL(None).mincore
 _MINCORE.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
 _MINCORE.restype = ctypes.c_int
 
+# macOS <sys/fcntl.h> values; Python's fcntl module does not expose F_RDAHEAD.
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45 if sys.platform == "darwin" else None)
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48 if sys.platform == "darwin" else None)
+
 
 def _read_row_runs(fd, rows, base, row_bytes):
     """Copy rows in input order, one positional read per run of nearby rows."""
+    if rows.size == 0:
+        return np.empty((0, row_bytes), dtype=np.uint8)
     unique, inverse = np.unique(rows, return_inverse=True)
     index = np.arange(unique.size)
     first = np.ones(unique.size, dtype=bool)
@@ -136,9 +143,11 @@ def _resident_buffer(shape, dtype):
 
 
 class TensorFile:
-    def __init__(self, path):
+    def __init__(self, path, *, uncached_rows=False):
         self._lock = RLock()
         self._file = Path(path).open("rb")  # noqa: SIM115 -- owned until close()
+        self._nocache_fd = None
+        self._uncached_rows = bool(uncached_rows)
         try:
             length = struct.unpack("<Q", self._file.read(8))[0]
             self.header = json.loads(self._file.read(length))
@@ -153,7 +162,21 @@ class TensorFile:
             # resident reads use readinto below and do not use this mapping.
             if hasattr(self._mapping, "madvise"):
                 self._mapping.madvise(mmap.MADV_RANDOM)
+            if self._uncached_rows:
+                # Dedicated uncached fd keeps sparse Engram gathers from
+                # polluting the macOS UBC page cache alongside offloaded MoE.
+                self._nocache_fd = os.open(path, os.O_RDONLY)
+                if _F_NOCACHE is not None:
+                    with suppress(OSError):
+                        fcntl.fcntl(self._nocache_fd, _F_NOCACHE, 1)
+                if _F_RDAHEAD is not None:
+                    with suppress(OSError):
+                        fcntl.fcntl(self._nocache_fd, _F_RDAHEAD, 0)
         except Exception:
+            if self._nocache_fd is not None:
+                with suppress(OSError):
+                    os.close(self._nocache_fd)
+                self._nocache_fd = None
             mapping = getattr(self, "_mapping", None)
             if mapping is not None:
                 mapping.close()
@@ -162,6 +185,8 @@ class TensorFile:
 
     def advise_rows(self, key, rows):
         """Start reading the pages of ``rows`` of ``key`` in the background."""
+        if self._uncached_rows:
+            return
         with self._lock:
             entry = self.header[key]
             start, end = entry["data_offsets"]
@@ -222,10 +247,24 @@ class TensorFile:
                 rows = np.asarray(rows, dtype=np.intp)
                 if rows.size and (rows.min() < 0 or rows.max() >= view.shape[0]):
                     raise IndexError("Engram row outside table")
+                row_bytes = (end - start) // view.shape[0] if view.shape[0] else 0
+                if self._uncached_rows and row_bytes > 0:
+                    if not rows.size:
+                        return np.empty(rows.shape + view.shape[1:], dtype=dt), dtype
+                    exact = (
+                        _read_row_runs(
+                            self._nocache_fd,
+                            rows.reshape(-1),
+                            self._start + start,
+                            row_bytes,
+                        )
+                        .view(dt)
+                        .reshape(rows.shape + view.shape[1:])
+                    )
+                    return exact, dtype
                 gather_start = None
                 gather_rows = rows.size
                 copied = None
-                row_bytes = (end - start) // view.shape[0] if view.shape[0] else 0
                 if rows.size <= ADVISE_MAX_ROWS and 0 < row_bytes <= PAGE_SIZE:
                     # _read_rows advised these pages, so the copy waits about one read.
                     fresh, _ = self._unseen_rows(
@@ -323,10 +362,19 @@ class TensorFile:
         with self._lock:
             self._seen_pages = None
             self._row_reads_until.clear()
+            if self._nocache_fd is not None:
+                with suppress(OSError):
+                    os.close(self._nocache_fd)
+                self._nocache_fd = None
             if self._mapping is not None:
                 self._mapping.close()
                 self._mapping = None
             self._file.close()
+
+
+with np.errstate(over="ignore"):
+    _E8M0_LUT = np.exp2(np.arange(256, dtype=np.float32) - 127.0)
+_E8M0_LUT.flags.writeable = False
 
 
 def decode_array(raw, dtype):
@@ -339,7 +387,7 @@ def decode_array(raw, dtype):
     if dtype.startswith("F8_E8M0"):
         if np.any(raw == 255):
             raise ValueError("NaN E8M0 scale in checkpoint")
-        return mx.array(np.exp2(raw.astype(np.float32) - 127))
+        return mx.array(_E8M0_LUT[raw])
     return mx.array(raw)
 
 
@@ -405,15 +453,16 @@ class DiskEngramEmbedding(nn.Module):
         bias_key=None,
         bits=None,
         group_size=32,
+        uncached_rows=False,
     ):
         super().__init__()
         self._lock = RLock()
-        self._weights = TensorFile(path)
+        self._weights = TensorFile(path, uncached_rows=uncached_rows)
         try:
             self._scales = (
                 self._weights
                 if scale_path is None or Path(scale_path) == Path(path)
-                else TensorFile(scale_path)
+                else TensorFile(scale_path, uncached_rows=uncached_rows)
             )
         except Exception:
             self._weights.close()

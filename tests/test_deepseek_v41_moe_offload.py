@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.engine.vlm import wire_moe_offload_slot_hooks
 from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
+from omlx.patches.deepseek_v41 import moe_offload
 from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.moe_offload import OffloadedExpert
@@ -60,6 +62,10 @@ def test_checkpoint_offload_matches_prefill_decode_and_closes(
         assert plan.capacity == 2 and plan.count == 8
         assert plan.resident_bytes * 4 == plan.full_bytes
         assert isinstance(disk.language_model.layers[0].ffn.experts, OffloadedExpert)
+        if engram:
+            res_w = resident.language_model.layers[1].engram.embed._weights
+            disk_w = disk.language_model.layers[1].engram.embed._weights
+            assert not res_w._uncached_rows and disk_w._uncached_rows
         caches = [m.language_model.make_cache() for m in (resident, disk)]
         # Include the caller's sorted expert path and several eviction rounds.
         for ids in (mx.array([[3, 4] * 17]), mx.array([[5]]), mx.array([[6, 7]])):
@@ -1319,3 +1325,91 @@ def test_oqh_checkpoint_loads_and_streams_its_experts(tmp_path):
     finally:
         resident.close()
         disk.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS F_RDAHEAD/F_NOCACHE check")
+def test_expert_fd_disables_readahead_and_supports_nocache_on_macos(tmp_path, monkeypatch):
+    calls, orig = [], moe_offload.fcntl.fcntl
+
+    def rec_fcntl(fd, cmd, arg):
+        calls.append((fd, cmd, arg))
+        return orig(fd, cmd, arg)
+
+    monkeypatch.setattr(moe_offload.fcntl, "fcntl", rec_fcntl)
+    monkeypatch.setenv("OMLX_V41_NOCACHE", "0")
+    default_dir = tmp_path / "default"
+    default_dir.mkdir()
+    _, _, plan = _synthetic_affine_experts(default_dir, 0.375)
+    try:
+        assert plan._fds
+        assert all((fd, 45, 0) in calls for fd in plan._fds.values())
+        assert all((fd, 48, 1) not in calls for fd in plan._fds.values())
+    finally:
+        plan.close()
+
+    calls.clear()
+    monkeypatch.setenv("OMLX_V41_NOCACHE", "1")
+    nocache_dir = tmp_path / "nocache"
+    nocache_dir.mkdir()
+    _, _, nc_plan = _synthetic_affine_experts(nocache_dir, 0.375)
+    try:
+        assert nc_plan._fds
+        assert all((fd, 45, 0) in calls for fd in nc_plan._fds.values())
+        assert all((fd, 48, 1) in calls for fd in nc_plan._fds.values())
+    finally:
+        nc_plan.close()
+
+
+def test_async_hot_init_preloads_sync_and_async_tail_with_exact_parity(
+    tmp_path, monkeypatch
+):
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    source, _ = write_checkpoint(
+        src_dir, vision=False, n_routed_experts=8, n_activated_experts=2
+    )
+    converted = tmp_path / "converted"
+    convert(source, converted)
+    manifest = tmp_path / "hot_experts.json"
+    monkeypatch.setenv("OMLX_V41_HOT_MANIFEST", str(manifest))
+    monkeypatch.setenv("OMLX_V41_HOT_INIT_K", "6")
+    monkeypatch.setenv("OMLX_V41_HOT_INIT_SYNC_K", "2")
+    monkeypatch.setenv("OMLX_V41_HOT_INIT_ASYNC", "1")
+    monkeypatch.setenv("OMLX_V41_HOT_INIT_BATCH", "2")
+
+    # Seed manifest with 6 hot experts per layer.
+    manifest.write_text(
+        json.dumps(
+            {
+                "count": 8,
+                "layers": {
+                    f"language_model.layers.{layer}.ffn.experts": [5, 2, 7, 1, 4, 0]
+                    for layer in range(5)
+                },
+            }
+        )
+    )
+    resident, _ = load(converted)
+    disk, _ = load(converted, moe_expert_offload_resident_fraction=0.75)
+    plan = disk._moe_offload_plan
+    try:
+        # First sync_k=2 experts are immediately resident; wait for async tail.
+        plan.wait_warm_fill(timeout=10.0)
+        bank0 = disk.language_model.layers[0].ffn.experts.slots
+        assert bank0.capacity == 6
+        assert set(bank0.slot_of) == {5, 2, 7, 1, 4, 0}
+        assert not bank0.free
+        assert bank0.misses == 0
+        caches = [m.language_model.make_cache() for m in (resident, disk)]
+        for ids in (mx.array([[3, 4, 5]]), mx.array([[6]]), mx.array([[7]])):
+            out = [m(ids, cache=c) for m, c in zip((resident, disk), caches)]
+            mx.eval(out)
+            np.testing.assert_allclose(out[0], out[1], rtol=2e-4, atol=2e-5)
+        # Advance clock >= 16 to verify save_hot_manifest round-trips on close().
+        bank0._clock = 20
+    finally:
+        resident.close()
+        disk.close()
+    saved = json.loads(manifest.read_text())
+    assert saved["count"] == 8
+    assert "language_model.layers.0.ffn.experts" in saved["layers"]
