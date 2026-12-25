@@ -86,6 +86,7 @@ def _make_qwen_moe_block(
             )
 
     block = _Block()
+    block.eval()
     mx.eval(block.parameters())
     return block
 

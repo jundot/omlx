@@ -6095,12 +6095,12 @@ def test_glm5_next_row_exact_verify_fuses_shared_moe_mlp_and_multi_qmv(
     ref = mx.concatenate(ref_rows, axis=1)
     qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
     try:
-        before_gu = _stats()["moe_gate_up"]
-        before_dn = _stats()["moe_down"]
+        before_gu = _stats()["moe_gate_up"] + _stats().get("moe_gate_up_grouped", 0)
+        before_dn = _stats()["moe_down"] + _stats().get("moe_down_grouped", 0)
         fused = moe._decode_experts(x, indices, scores)
         assert fused is not None
-        assert _stats()["moe_gate_up"] == before_gu + 1
-        assert _stats()["moe_down"] == before_dn + 1
+        assert (_stats()["moe_gate_up"] + _stats().get("moe_gate_up_grouped", 0)) == before_gu + 1
+        assert (_stats()["moe_down"] + _stats().get("moe_down_grouped", 0)) == before_dn + 1
         assert _mismatches(fused, ref) == 0
     finally:
         qwen35_verify_qmm.set_verify_qmm_armed(False)
@@ -6173,9 +6173,9 @@ def test_multi_row_mla_head_qmv_row_exact_bit_exact(tokens, bits):
 
     mx.random.seed(520 + tokens * 10 + bits)
     heads, k_dim, n_dim = 8, 512, 128
-    layer = MultiLinear(k_dim, n_dim, heads)
-    layer.weight = (mx.random.normal(layer.weight.shape) * 0.1).astype(mx.bfloat16)
-    nn.quantize(layer, group_size=64, bits=bits)
+    base = MultiLinear(k_dim, n_dim, heads)
+    base.weight = (mx.random.normal(base.weight.shape) * 0.1).astype(mx.bfloat16)
+    layer = base.to_quantized(group_size=64, bits=bits)
     x = (mx.random.normal((1, heads, tokens, k_dim)) * 0.5).astype(mx.bfloat16)
     mx.eval(layer.parameters(), x)
 

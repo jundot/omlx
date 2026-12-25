@@ -500,7 +500,7 @@ def test_offloaded_switch_glu_expert_major_resident_first_and_read_ahead(
     meo._shutdown_io_pool()
     try:
         wrapped = _wrapped(tmp_path, reference, 0.5)  # capacity = 16, E = 32
-        idx = mx.tile(mx.arange(E, dtype=mx.int32), 2).reshape(1, -1, K)
+        idx = mx.tile(mx.arange(E, dtype=mx.int32), 3).reshape(1, -1, K)
         x = _x(1, idx.shape[1], D)
         first = wrapped(x, idx)
         mx.eval(first)

@@ -3160,10 +3160,10 @@ _HC_EXPAND1_SOURCE = r"""
     return;
   }
   const int tok = int(threadgroup_position_in_grid.y);
-  const device T* xt = x + size_t(tok) * D;
-  const device T* res = residual + size_t(tok) * HC * D;
-  const device float* post_t = post + size_t(tok) * HC;
-  const device float* comb_t = comb + size_t(tok) * HC * HC;
+  const auto xt = x + size_t(tok) * D;
+  const auto res = residual + size_t(tok) * HC * D;
+  const auto post_t = post + size_t(tok) * HC;
+  const auto comb_t = comb + size_t(tok) * HC * HC;
   device T* out_t = out + size_t(tok) * HC * D;
   const short qid = lane >> 2;
   const short fm = ((qid & 4) | ((lane >> 1) & 3));
@@ -3216,9 +3216,9 @@ _SIMD_COMB_HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;
 
-template <int HC, int D, typename CombPtr, typename T>
+template <int HC, int D, typename CombPtr, typename ResPtr>
 inline void glm_hc_comb_simd_mma(
-    CombPtr comb, const device T* residual, int tile, ushort lane,
+    CombPtr comb, ResPtr residual, int tile, ushort lane,
     thread short& fm, thread short& fn, thread float (&mm)[4][2]) {
   const short qid = lane / 4;
   fm = (qid & 4) + ((lane / 2) % 4);
@@ -3251,10 +3251,10 @@ _HC_EXPAND1_SIMD_SOURCE = r"""
     return;
   }
   const int tok = int(threadgroup_position_in_grid.y);
-  const device T* xt = x + size_t(tok) * D;
-  const device T* res = residual + size_t(tok) * HC * D;
-  const device float* post_t = post + size_t(tok) * HC;
-  const device float* comb_t = comb + size_t(tok) * HC * HC;
+  const auto xt = x + size_t(tok) * D;
+  const auto res = residual + size_t(tok) * HC * D;
+  const auto post_t = post + size_t(tok) * HC;
+  const auto comb_t = comb + size_t(tok) * HC * HC;
   device T* out_t = out + size_t(tok) * HC * D;
   short fm, fn;
   float mm[4][2];
