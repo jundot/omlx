@@ -1058,8 +1058,29 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         return indices, scores, slots
 
     def decode(self, shared_experts, ffn_input, x, indices, scores, slots):
-        """Run shared experts while routed experts are being read."""
+        """Run shared and resident experts while missing experts are being read."""
         c = self.cache
+        if (
+            slots is not None
+            and qwen35_verify_qmm.is_row_exact_armed()
+            and c.qparams["w2"] == (32, 4, "mxfp4")
+            and _can_fuse_relu2(
+                mx.expand_dims(x, (-2, -3)),
+                indices,
+                *c.resident["w1"][:2],
+                c.qparams["w1"],
+            )
+        ):
+            shared = shared_experts(ffn_input)
+            # Native reads protect every routed hit before writing any slot.
+            # Keep the old map lookup in bounds until the loader reports bad IDs.
+            old = mx.take(c.map, mx.minimum(indices.astype(mx.uint32), c.n_experts - 1))
+            resident = self._gather_slots(x, old)
+            missing = old < 0
+            mx.async_eval(shared, resident, missing)
+            loaded = self._gather_slots(x, mx.where(missing, slots, -1))
+            out = mx.where(missing[..., None], loaded, resident)
+            return self._weighted_sum(x, indices, scores, out), shared
         if slots is None:
             mx.async_eval(ffn_input)
             ids = indices.reshape(-1).tolist()
@@ -1315,7 +1336,7 @@ def _resolve_store_view(
     return view, None
 
 
-def _mistral_capacities(layout, count, capacity, minimum):
+def _mistral_capacities(layout, count, capacity, minimum, *, mtp_resident=False):
     layers = len(layout)
     target = count // 4
     if (
@@ -1325,8 +1346,10 @@ def _mistral_capacities(layout, count, capacity, minimum):
         or not minimum < target < capacity < count
     ):
         return [capacity] * layers
-    # Nano's early layers miss most often. Spend the slots above a quarter
-    # residency on full layers, retaining at least top-k slots in the rest.
+    # MTP routes several rows at once. Reserve half the surplus for the
+    # wider working sets in the partial layers.
+    if mtp_resident:
+        target = (capacity + target) // 2
     full = round(layers * (capacity - target) / (count - target))
     full = min(full, layers * (capacity - minimum) // (count - minimum))
     slots, extra = divmod(layers * capacity - full * count, layers - full)
@@ -1380,7 +1403,9 @@ def apply_moe_expert_offload(
     if kind == "mistral_large5":
         count, layout = mistral_expert_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
-        capacities = _mistral_capacities(layout, count, capacity, minimum)
+        capacities = _mistral_capacities(
+            layout, count, capacity, minimum, mtp_resident=mtp_resident
+        )
         modules = dict(model.named_modules())
         for path, slots in zip(layout, capacities, strict=True):
             mlp = modules[path.rsplit(".", 1)[0]]

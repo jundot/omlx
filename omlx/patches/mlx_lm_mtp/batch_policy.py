@@ -12,6 +12,36 @@ _CLEAR_LOSS = 0.9
 _PRIOR = 0.8
 
 
+class ConfidenceCut:
+    """Keep the longest draft prefix whose joint confidence meets a threshold."""
+
+    reads = True
+    sizes_next = False
+
+    def __init__(self, threshold: float, max_depth: int):
+        self.threshold = float(threshold)
+        self.max_depth = max(1, int(max_depth))
+
+    def begin(self, earlier, drafts: int | None = None) -> None:
+        """Start a cycle whose block ``choose`` clips."""
+
+    def choose(self, conf) -> int:
+        """Verify depth for the block whose confidences the host read."""
+        reach, depth = 1.0, 0
+        for share in conf[: self.max_depth]:
+            reach *= float(share)
+            if reach < self.threshold:
+                break
+            depth += 1
+        return max(1, depth)
+
+    def note(self, verified: int, accepted: int) -> None:
+        """The cycle verified ``verified`` drafts and accepted ``accepted``."""
+
+    def interrupt(self) -> None:
+        """A cycle ran whose block was not clipped."""
+
+
 class BatchPolicy:
     """A policy belongs to one UID cohort, never to a model or single row.
 

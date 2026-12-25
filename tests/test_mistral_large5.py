@@ -4,6 +4,7 @@ import base64
 import errno
 import json
 import tempfile
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -51,6 +52,7 @@ from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     affine_q4_decode_head,
     clamped_relu2_fast,
+    decode_exact_linear,
     indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
@@ -429,6 +431,24 @@ def test_verify_dense_logits_match_serial_decode(tied):
 
 
 @needs_metal
+def test_q8_verify_projection_matches_serial_decode() -> None:
+    head = nn.Linear(3072, 768, bias=False)
+    head.set_dtype(mx.bfloat16)
+    proj = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
+    x = mx.random.normal((1, 8, 3072), key=mx.random.key(23)).astype(mx.bfloat16)
+    serial = mx.concatenate([proj(x[:, i : i + 1]) for i in range(8)], axis=1)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        for rows in range(3, 9):
+            actual = decode_exact_linear(proj, x[:, :rows])
+            assert mx.array_equal(
+                actual.view(mx.uint16), serial[:, :rows].view(mx.uint16)
+            ).item()
+    finally:
+        set_verify_qmm_armed(False)
+
+
+@needs_metal
 @pytest.mark.parametrize("hidden", [3072, 5632])
 def test_decode_logits_match_fp32_quantized_head(
     monkeypatch: pytest.MonkeyPatch, hidden: int
@@ -438,7 +458,7 @@ def test_decode_logits_match_fp32_quantized_head(
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((4, 8, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
+    h = mx.random.normal((4, 10, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
     shapes = ((1, 1), (1, 2), (2, 1), (1, 4), (4, 1), (2, 4), (2, 5), (4, 3))
     expected = [lm.lm_head(h[:b, :t].astype(mx.float32)) for b, t in shapes]
     mx.eval(expected)
@@ -460,11 +480,11 @@ def test_decode_logits_match_fp32_quantized_head(
     assert fallback_rows == [12]
     h = h[:1]
     serial = mx.concatenate(
-        [lm._project_logits(h[:, i : i + 1]) for i in range(8)], axis=1
+        [lm._project_logits(h[:, i : i + 1]) for i in range(h.shape[1])], axis=1
     )
     set_verify_qmm_armed(True, row_exact=True)
     try:
-        for n in range(2, 9):
+        for n in range(2, h.shape[1] + 1):
             actual = lm._project_logits(h[:, :n])
             assert mx.array_equal(
                 actual.view(mx.uint8), serial[:, :n].view(mx.uint8)
@@ -560,6 +580,54 @@ def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch)
 
 
 @needs_nax
+def test_offloaded_verify_mixes_resident_and_loaded_mxfp4_routes(tmp_path):
+    if moe_staging.load_routes is None:
+        pytest.skip("native route reads not built")
+    mx.random.seed(5)
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 40
+    cfg.text_config.num_experts_per_tok = 10
+    cfg.text_config.moe_latent_size = 768
+    cfg.text_config.moe_intermediate_size = 4096
+    model = Model(cfg)
+    mlp = model.language_model.model.layers[2].mlp
+    _save_offload_checkpoint(model, tmp_path)
+    model.eval()
+    stock = mlp.switch_mlp
+    apply_moe_expert_offload(model, tmp_path, 0.5)
+    switch = mlp.switch_mlp
+    cache = switch.cache
+    cache.ensure(mx.arange(20))
+    mx.eval(cache.resident, cache.map)
+    mx.synchronize()
+
+    x = mx.random.normal((1, 2, 768), key=mx.random.key(42)).astype(mx.bfloat16)
+    ids = mx.array(
+        [
+            [
+                [19, 20, 18, 21, 17, 22, 16, 23, 15, 24],
+                [24, 14, 21, 12, 22, 10, 23, 19, 20, 18],
+            ]
+        ],
+        dtype=mx.uint32,
+    )
+    scores = mx.arange(1, 21, dtype=mx.float32).reshape(ids.shape) / 100
+    h = stock.w1(mx.expand_dims(x, (-2, -3)), ids)
+    y = stock.w2(clamped_relu2(h, stock.clamp_scale), ids).squeeze(-2)
+    expected = mistral5_moe._combine_experts(y, scores)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        with ExitStack() as reads:
+            routes = switch.prepare_routes(ids, scores, reads)
+            assert routes[2] is not None
+            actual, _ = switch.decode(lambda z: z, x, x, *routes)
+    finally:
+        set_verify_qmm_armed(False)
+    assert (cache.hits, cache.misses) == (8, 25)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@needs_nax
 def test_compact_switch_preserves_score_precision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -603,10 +671,14 @@ def test_nano_residency_preserves_admitted_bytes():
     assert (
         _mistral_capacities(layout, 512, 256, 10) == [512] * 9 + [135] * 14 + [134] * 5
     )
-    for capacity in range(10, 513):
-        slots = _mistral_capacities(layout, 512, capacity, 10)
-        assert min(slots) >= 10 and max(slots) <= 512
-        assert sum(slots) == 28 * capacity
+    assert _mistral_capacities(layout, 512, 256, 10, mtp_resident=True) == (
+        [512] * 6 + [187] * 4 + [186] * 18
+    )
+    for mtp in (False, True):
+        for capacity in range(10, 513):
+            slots = _mistral_capacities(layout, 512, capacity, 10, mtp_resident=mtp)
+            assert min(slots) >= 10 and max(slots) <= 512
+            assert sum(slots) == 28 * capacity
     layout[0] *= 2
     assert _mistral_capacities(layout, 512, 256, 10) == [256] * 28
 

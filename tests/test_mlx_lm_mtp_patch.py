@@ -3599,6 +3599,32 @@ def generate(
         gen.close()
 
 
+def test_boundary_redraft_keeps_only_committed_head_history():
+    class HistoryModel(CountingModel):
+        _omlx_mtp_depth_fixed = True
+        _omlx_mtp_commit_align = 8
+
+        def make_mtp_cache(self):
+            self.history = KVCache()
+            return [self.history]
+
+        def mtp_forward(self, hidden, tokens, cache, return_hidden=False, **kwargs):
+            values = tokens[:, None, :, None].astype(mx.float32)
+            cache[0].update_and_fetch(values, values)
+            return super().mtp_forward(
+                hidden,
+                mx.where(tokens == 8, 41, tokens),
+                cache,
+                return_hidden,
+                **kwargs,
+            )
+
+    model = HistoryModel()
+    output, _ = generate(model, [[1, 2, 3]], [11])
+    assert output[0] == list(range(4, 15))
+    assert model.history.keys[0, 0, :10, 0].tolist() == list(range(5, 15))
+
+
 @pytest.mark.parametrize("recovery_fails", [False, True])
 def test_singleton_rollback_requires_successful_cache_recovery(
     monkeypatch, recovery_fails
@@ -6935,6 +6961,18 @@ def test_context_copy_index_catches_up_without_a_rebuild():
     assert behind.propose(7) == fresh.propose(7) == list(range(20, 27))
 
 
+def test_context_copy_extends_a_draft_only_through_agreeing_tokens():
+    copier = bg._context_copy.ContextCopy(consensus=True)
+    source = list(range(20))
+    history = source + [80] + source[:17] + [90] + source[:12]
+    copier.extend(history, [])
+    assert copier.propose(7) == []
+    assert copier.propose(7, prefix=[12, 13]) == [12, 13, 14, 15, 16]
+    assert copier.propose(4, prefix=[12, 13]) == [12, 13, 14, 15]
+    assert copier.propose(7, prefix=[12, 99]) == []
+    assert copier.propose(7) == []
+
+
 @pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
 def test_cancel_restores_surviving_head_cache(monkeypatch, family):
     from mlx_lm.generate import BatchGenerator
@@ -7770,6 +7808,49 @@ def test_coarse_draft_head_rescores_candidates_with_exact_weights(packed):
     del head, lang, original
     gc.collect()
     assert key not in bg._COARSE_HEADS
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_greedy_drafts_follow_request_vocab_without_restricting_verification(
+    monkeypatch, fixed
+):
+    class Head(nn.Module):
+        def __call__(self, hidden, tokens, embed_tokens, cache):
+            scale = mx.where(tokens == 3000, 0.001, 1.0)
+            return mx.broadcast_to(scale[..., None], (*tokens.shape, 128))
+
+    class Model(CountingModel):
+        _omlx_mtp_greedy_coarse = True
+        _omlx_mtp_depth_fixed = fixed
+
+        def __init__(self):
+            super().__init__()
+            self.config = self.args = SimpleNamespace(
+                hidden_size=3072, tie_word_embeddings=False
+            )
+            self.model.embed_tokens = None
+            self.mtp = Head()
+            self.verifications = []
+            projection = nn.Linear(128, 4096, bias=False)
+            ids = mx.arange(4096)
+            scores = mx.where(ids == 4000, 3.0, mx.where(ids == 3000, 2.0, 1.0))
+            projection.weight = mx.broadcast_to(scores[:, None], (4096, 128))
+            self.lm_head = nn.QuantizedLinear.from_linear(projection, bits=8)
+
+        def _logits(self, tokens):
+            if tokens.shape[1] > 1:
+                self.verifications.append(tokens[0].tolist())
+            ids = mx.arange(4096)
+            target = mx.where(tokens == 5, 3500, tokens + 1)
+            logits = mx.where(ids == target[..., None], 10.0, -ids.astype(mx.float32))
+            return mx.where((tokens[..., None] == 5) & (ids == 4000), 9.0, logits)
+
+    monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 4096)
+    model = Model()
+    output, _ = generate(model, [[3000, 3]], [8])
+    assert output[0] == [4, 5, 3500, 3501, 3502, 3503, 3504, 3505]
+    first = [5, 3000, 3000] if fixed else [5, 3000]
+    assert model.verifications[:2] == [first, [3500, 4000, 4000]]
 
 
 def test_coarse_draft_head_splits_qwen4_logits_source_from_chain_hidden():

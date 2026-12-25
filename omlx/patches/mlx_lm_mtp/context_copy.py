@@ -43,6 +43,7 @@ _WIDE_COPIES = ((15, MAX_COPY), (30, 63), (64, 255), (64, 511))
 _NARROW_COPY = 7
 _MAX_MATCH = 64
 _ENTER_MATCH = 12
+_PREFIX_MATCH = 5
 _DRAFTER_ENTER_MATCH = 8
 _MIN_COPY = 2
 _CANDIDATES = 32
@@ -71,12 +72,16 @@ class ContextCopy:
         *,
         wide_after_one_window: bool = False,
         block: int | None = None,
+        consensus: bool = False,
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1).
 
         ``block``: tokens of the drafter's block, which a narrow copy fills.
+        ``consensus``: require a full window to replace the head's draft and
+        stop at the first disagreement between the two best matches.
         """
         self._wide_window = wide_window
+        self._consensus = consensus
         self._narrow_copy = block or _NARROW_COPY
         self._enter_match, self._wide_match = _ENTER_MATCH, _MAX_MATCH
         if wide_after_one_window:
@@ -135,20 +140,32 @@ class ContextCopy:
                     bucket.append(end)
         return bool(rebuilt)
 
-    def propose(self, limit: int, wide_limit: int | None = None) -> List[int]:
+    def propose(
+        self,
+        limit: int,
+        wide_limit: int | None = None,
+        *,
+        prefix: list[int] | None = None,
+    ) -> list[int]:
         """Tokens that followed the longest earlier match of the tail.
 
         ``wide_limit`` (default ``limit``) caps a verbatim wide copy, so a
         block drafter's caller can let one run past its block.
+        ``prefix`` counts toward the limit but never enters committed history.
         """
         if self._quiet:
-            self._quiet -= 1
+            if not prefix:
+                self._quiet -= 1
             return []
         ids = self._ids
         n = len(ids)
-        if limit < _MIN_COPY or n <= self._enter_match:
+        entry = _PREFIX_MATCH if prefix else self._enter_match
+        if prefix:
+            limit = min(limit, self._narrow_copy) - len(prefix)
+        if limit < _MIN_COPY or n <= entry:
             return []
-        key = _key(ids[-3], ids[-2], ids[-1])
+        tail = ids[-_MAX_MATCH:] + prefix if prefix else ids
+        key = _key(tail[-3], tail[-2], tail[-1])
         # Newest first; the tail's own entry is skipped below.
         candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
         if len(candidates) < _CANDIDATES:
@@ -157,19 +174,22 @@ class ContextCopy:
             lo = max(lo, hi - (_CANDIDATES - len(candidates)))
             candidates.extend(reversed(self._sorted_ends[lo:hi].tolist()))
         best_end, best_len = -1, 0
-        tail = n - 1
+        second, second_len = -1, 0
         for end in candidates[:_CANDIDATES]:
-            if end >= tail:
+            if end >= n - 1:
                 continue
             length = 3
             cap = min(_MAX_MATCH, end + 1)
-            while length < cap and ids[end - length] == ids[tail - length]:
+            while length < cap and ids[end - length] == tail[-1 - length]:
                 length += 1
             if length > best_len:
+                second, second_len = best_end, best_len
                 best_end, best_len = end, length
-                if length == _MAX_MATCH:
+                if length == _MAX_MATCH and not self._consensus:
                     break
-        if best_len < self._enter_match:
+            elif length > second_len:
+                second, second_len = end, length
+        if best_len < entry:
             return []
         verbatim = (
             self._wide_window and self._whole_copies and best_len >= self._wide_match
@@ -184,6 +204,18 @@ class ContextCopy:
         else:
             take = min(limit, self._narrow_copy)
         copied = ids[best_end + 1 : best_end + 1 + take]
+        if self._consensus and second_len >= entry:
+            other = ids[second + 1 : second + 1 + take]
+            shared = 0
+            for a, b in zip(copied, other):
+                if a != b:
+                    break
+                shared += 1
+            copied = copied[:shared]
+        if prefix:
+            return prefix + copied if copied else []
+        if self._consensus and len(copied) != take:
+            return []
         return copied if len(copied) >= _MIN_COPY else []
 
     def observe(self, accepted: int, drafted: int) -> None:

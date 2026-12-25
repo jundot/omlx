@@ -18,23 +18,25 @@ import logging
 import math
 import time
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from itertools import islice
 from statistics import median
 from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from omlx.prefill_progress import get_prefill_tracker
-from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
+from omlx.utils.sampling import fused_topk_logprobs, top_k_indices, top_k_indices_wide
 
 from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
-from .batch_policy import BatchPolicy, ParkMemory, StepPolicy
+from .batch_policy import BatchPolicy, ConfidenceCut, ParkMemory, StepPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -1003,6 +1005,7 @@ class _MtpState:
     # Pending draft tokens for the next verify forward: (depth,) uint32 array.
     # Host-side ids are read in the verify cycle's single sync, not here.
     drafts: Optional[Any] = None
+    draft_vocab: _DraftVocab | None = None
     # Per-draft raw logprob rows (vocab,) — emitted as the accepted drafts'
     # logprobs (PR 990 contract) — and sampler-filtered rows for stochastic
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
@@ -2077,14 +2080,48 @@ def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
     )[0]
 
 
+class _DraftVocab:
+    size = 2048
+
+    def __init__(self, prompt, first_lp, next_lp):
+        self.recent: OrderedDict[int, None] = OrderedDict()
+        self.predicted: OrderedDict[int, None] = OrderedDict()
+        seed = mx.stack([first_lp, next_lp])
+        ids, _ = fused_topk_logprobs(seed, self.size, normalize=False)
+        self.update(
+            (t for t in prompt if 0 <= t < seed.shape[-1]), ids.T.reshape(-1).tolist()
+        )
+
+    def update(self, committed, suggestions):
+        for tokens, history, limit in (
+            (committed, self.recent, self.size // 2),
+            (reversed(suggestions), self.predicted, self.size),
+        ):
+            for token in tokens:
+                history[token] = None
+                history.move_to_end(token)
+                if len(history) > limit:
+                    history.popitem(last=False)
+
+    def ids(self):
+        recent = self.recent
+        other = (t for t in reversed(self.predicted) if t not in recent)
+        ids = [*reversed(recent), *islice(other, self.size - len(recent))]
+        return mx.array(ids, dtype=mx.uint32)
+
+
 class _CoarseDraftHead:
     """MTP chain head that rescores a few coarse candidates per step."""
 
-    def __init__(self, lang, mtp, coarse, w_view=None):
+    def __init__(self, lang, mtp, coarse, w_view=None, shortlist=None):
         self.lang = lang
         self.mtp = mtp
         self.coarse = coarse
         self._w_view = w_view
+        self.shortlist = shortlist
+        self.weights = (
+            _head_rows(lang.lm_head, shortlist) if shortlist is not None else None
+        )
 
     def hidden(self, hidden_states, tokens, cache):
         """The head's ``(logits source, chain hidden)``.
@@ -2095,21 +2132,20 @@ class _CoarseDraftHead:
         return out if isinstance(out, tuple) else (out, out)
 
     def _candidate_logits(self, h):
-        import mlx.core as mx
-        import mlx.nn as nn
-
-        from omlx.utils.sampling import top_k_indices
-
         head = self.lang.lm_head
         h_row = h[:, -1, :]
-        approx = self.coarse(h_row).astype(mx.float32)
-        ids = top_k_indices(approx, _COARSE_CANDIDATES)
+        if self.shortlist is None:
+            approx = self.coarse(h_row).astype(mx.float32)
+            ids = top_k_indices(approx, _COARSE_CANDIDATES)
+        else:
+            ids = self.shortlist[None]
         if type(head) is nn.Linear:
             exact = _dense_rescore(h_row, head, ids, self._w_view)
         else:
+            weights = self.weights or _head_rows(head, ids.reshape(-1))
             exact = mx.quantized_matmul(
                 h_row,
-                *_head_rows(head, ids.reshape(-1)),
+                *weights,
                 transpose=True,
                 group_size=head.group_size,
                 bits=head.bits,
@@ -2296,15 +2332,8 @@ def _quantize_mtp_fc(mtp) -> None:
     mx.eval(mtp.fc.parameters())
 
 
-def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
-    """The coarse chain head for models with shared vocabulary projections.
-
-    The first call builds a 3-bit copy of the vocabulary projection and
-    quantizes eligible dense MTP ``fc`` projections to 4 bits.
-    """
-    import mlx.core as mx
-    import mlx.nn as nn
-
+def _coarse_draft_head(model, *, greedy=False, vocab=None) -> _CoarseDraftHead | None:
+    """Score request-local rows or rescore candidates from a cached 3-bit head."""
     lang = _mtp_language_model(model)
     head = getattr(lang, "lm_head", None)
     mtp = _mtp_module(lang)
@@ -2328,6 +2357,8 @@ def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
         or _head_vocab(head) < _COARSE_MIN_VOCAB
     ):
         return None
+    if greedy and vocab is not None:
+        return _CoarseDraftHead(lang, mtp, None, shortlist=vocab.ids())
     cached = _COARSE_HEADS.get(id(head))
     if cached is None:
         if is_dense:
@@ -3404,9 +3435,14 @@ def _make_depth_sizer(gen_batch, drafter, depth: int):
 
 def _next_draft_depth(state) -> int:
     sizer = state.depth_sizer
+    controller = state.controller
+    if controller is None:
+        return state.depth
+    if state.draft_vocab is not None and (controller._warmup or controller.cur == 0):
+        return controller.cur
     if sizer is not None and sizer.reads and state.verifies_alone:
         return state.depth
-    return state.controller.cur if state.controller is not None else state.depth
+    return controller.cur
 
 
 def _dspark_draft_depth(host, state, depth=None):
@@ -3708,7 +3744,7 @@ def _chain_next_drafts(
     is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
     sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
     coarse = (
-        _coarse_draft_head(model, greedy=is_greedy_draft)
+        _coarse_draft_head(model, greedy=is_greedy_draft, vocab=state.draft_vocab)
         if (is_greedy_draft or 0 < sparse_k <= 32)
         else None
     )
@@ -3746,7 +3782,11 @@ def _chain_next_drafts(
     sparse_ids: List[Any] = []
     for j in range(depth):
         if coarse is not None:
-            if is_greedy_draft:
+            if is_greedy_draft and state.depth_sizer is not None:
+                cand_ids, cand_lp = coarse.candidates(source)
+                tok = mx.take(cand_ids.reshape(-1), mx.argmax(cand_lp, axis=-1))
+                draft_lps.append(cand_lp.squeeze(0))
+            elif is_greedy_draft:
                 tok = coarse.greedy_token(source)
             else:
                 # Emitted drafts then report the target's own log-probabilities.
@@ -3961,6 +4001,23 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             state.head_history_primed = True
         else:
             state.mtp_cache = gen_batch.model.make_mtp_cache()
+        lang = _mtp_language_model(gen_batch.model)
+        if (
+            getattr(lang, "_omlx_mtp_greedy_coarse", False)
+            and lang.config.hidden_size == 3072
+            and isinstance(lang.lm_head, nn.QuantizedLinear)
+            and lang.lm_head.bits == 8
+            and lang.lm_head.mode == "affine"
+            and _head_vocab(lang.lm_head) >= _COARSE_MIN_VOCAB
+            and _is_greedy(gen_batch)
+            and _live_processors(procs, depth) is None
+        ):
+            state.draft_vocab = _DraftVocab(
+                gen_batch.tokens[0], main_lp, next_main_lp[0]
+            )
+            if state.controller is not None and sync is None:
+                state.depth_sizer = ConfidenceCut(0.35, depth)
+                state.context_copy = _context_copy.ContextCopy(consensus=True)
         state.next_main = _ensure_uint32(next_main_tok)
         state.queue.append((int(main_tok.tolist()[0]), main_lp, "init"))
         state.queue.append(
@@ -4671,8 +4728,8 @@ def _block_confidence(state: _MtpState) -> list | None:
     width = int(state.drafts.shape[0])
     if not state.draft_lps or len(state.draft_lps) < width:
         return None
-    tops = [lp.max() for lp in state.draft_lps[:width]]
-    return [math.exp(float(top)) for top in tops]
+    tops = mx.stack([lp.max() for lp in state.draft_lps[:width]])
+    return [math.exp(top) for top in tops.tolist()]
 
 
 def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
@@ -5360,9 +5417,16 @@ def _run_verify_cycle_chain(
     state.live_depth = None
     sizer = state.depth_sizer
     reads = sizer is not None and sizer.reads
-    clipped = (
-        reads and verify_result is None and _read_block_depth(state, sizer, sync)
-    )
+    clipped = reads and verify_result is None and _read_block_depth(state, sizer, sync)
+    if (
+        clipped
+        and state.draft_vocab is not None
+        and math.prod(state.earlier_conf[: state.drafts.size]) >= 0.8
+    ):
+        room = gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - 1
+        copied = state.context_copy.propose(room, prefix=state.drafts.tolist())
+        if copied:
+            _draft_from_copy(gen_batch, state, copied, 0)
     if (
         not clipped
         and drafter is not None
@@ -5484,6 +5548,7 @@ def _run_verify_cycle_chain(
         dspark = _dspark_host(gen_batch.model)
         prepare_block = getattr(dspark, "dspark_prepare_block", None)
 
+    predicted_ids = []
     if k == 0:
         # Depth-0 cycle (controller escape hatch): the forward above was a
         # plain 1-token step at [next_main]; sample its next token and emit
@@ -5508,6 +5573,10 @@ def _run_verify_cycle_chain(
                 matches = matches * (mx.arange(k) < state.live_depth).astype(mx.int32)
                 tail = [state.live_depth]
             m_arr = mx.cumprod(matches).sum().reshape(1)
+            if state.draft_vocab is not None:
+                # Even rows beyond a rejection can suggest useful draft tokens.
+                suggestions, _ = fused_topk_logprobs(rows, 64, normalize=False)
+                tail.append(suggestions.T.reshape(-1))
             host_arr = mx.concatenate(
                 [m_arr, targets, state.drafts.astype(mx.int32), *tail]
             )
@@ -5533,6 +5602,9 @@ def _run_verify_cycle_chain(
                     greedy=True,
                 )
             host = host_arr.tolist()
+            if state.draft_vocab is not None:
+                predicted_ids = host[-suggestions.size :]
+                del host[-suggestions.size :]
             if state.live_depth is not None:
                 verified = int(host.pop())
         else:
@@ -5731,6 +5803,8 @@ def _run_verify_cycle_chain(
         if draft_jobs is None and not state.head_clone:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
+        if state.draft_vocab is not None:
+            state.draft_vocab.update(committed_ids, predicted_ids)
         committed = mx.array(committed_ids, dtype=mx.uint32)
         next_main = committed[-1:]
         hidden_rows = hidden[:, : m + 1]
@@ -5770,7 +5844,7 @@ def _run_verify_cycle_chain(
                 hidden_rows,
                 committed,
                 prev_buf,
-                depth=0 if copied else None,
+                depth=0 if copied or materialize_boundary_emit else None,
                 prepared_block=prepared_block if m == m_gpu and not copied else None,
             )
         else:

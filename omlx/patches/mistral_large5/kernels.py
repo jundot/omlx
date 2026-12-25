@@ -7,7 +7,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from .. import qwen35_verify_qmm, row_exact_gemv
+from .. import qwen35_verify_qmm, row_exact_gemv, row_exact_qmv
 
 _WIDE_READ_RMS_SOURCE = """
     // Grid: (256, N, 1), threadgroup: (256, 1, 1)
@@ -428,11 +428,17 @@ def _get_kernel(
 
 def decode_exact_linear(proj: Callable[[mx.array], mx.array], x: mx.array) -> mx.array:
     """Run a bias-free dense projection with one-token arithmetic during verification."""
-    if (
-        type(proj) is nn.QuantizedLinear
-        or x.shape[1] == 1
-        or not qwen35_verify_qmm.is_row_exact_armed()
-    ):
+    if x.shape[1] == 1 or not qwen35_verify_qmm.is_row_exact_armed():
+        return proj(x)
+    if type(proj) is nn.QuantizedLinear:
+        rows = x.size // x.shape[-1]
+        if proj.bits == 8 and 3 <= rows <= 8:
+            tile, columns = (rows, 2) if 5 <= rows <= 7 else (min(rows, 4), 4)
+            outputs = row_exact_qmv.quantized_linears_tiled(
+                (proj,), x, tile, columns, unrolled=True
+            )
+            if outputs is not None:
+                return outputs[0]
         return proj(x)
     if type(proj) is nn.Linear:
         out = row_exact_gemv.linear(proj.weight, x)
@@ -857,6 +863,10 @@ _MXFP4_PROJECT = """
     const uint lane = thread_position_in_grid.x % 32;
     const uint slot = thread_position_in_grid.y + 10 * thread_position_in_grid.z;
     const uint base = thread_position_in_grid.x / 32 * R;
+    if (int(indices[slot]) < 0) {
+        if (lane < R) out[slot * N + base + lane] = bfloat(0);
+        return;
+    }
     const uint row = uint(indices[slot]) * N + base;
     float acc[R] = {};
     for (uint p = lane * V; p < K; p += 32 * V) {
@@ -982,12 +992,11 @@ def mxfp4_w2_weighted_sum(
     )[0]
 
 
-_AFFINE_HEAD_M1_U4 = """
-    constexpr uint R = 2;
+_AFFINE_HEAD_U4 = """
     constexpr uint P_END = K / 16;
     constexpr uint N_GRP = K / 64;
     const uint tid = thread_position_in_grid.x;
-    const uint m = thread_position_in_grid.y;
+    const uint start = thread_position_in_grid.y * M;
     const uint lane = tid & 31u;
     const uint base = (tid >> 5) * R;
     const uint vocab = uint(weight_shape[0]);
@@ -996,36 +1005,52 @@ _AFFINE_HEAD_M1_U4 = """
     const device uint4 *packed4 = (const device uint4 *)weight;
     const device float4 *x4 = (const device float4 *)x;
 
-    float acc[R] = {};
+    float acc[R][M] = {};
 
     for (uint p = lane; p < P_END; p += 32) {
         const uint g = p >> 2;
-        uint xm = m * (K / 4) + p * 4;
-        float4 a0 = x4[xm + 0];
-        float4 a1 = x4[xm + 1];
-        float4 a2 = x4[xm + 2];
-        float4 a3 = x4[xm + 3];
-        float4 s = (a0 + a1) + (a2 + a3);
-        float sx = (s.x + s.y) + (s.z + s.w);
-
+        float4 d0[R], d1[R], d2[R], d3[R];
+        float sc[R], bi[R];
         #pragma unroll
         for (uint r = 0; r < R; ++r) {
             size_t row = size_t(base + r);
             uint4 u = packed4[row * P_END + p];
-            float4 d0 = float4(as_type<uchar4>(u.x));
-            float4 d1 = float4(as_type<uchar4>(u.y));
-            float4 d2 = float4(as_type<uchar4>(u.z));
-            float4 d3 = float4(as_type<uchar4>(u.w));
-            float dp = (dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3));
+            d0[r] = float4(as_type<uchar4>(u.x));
+            d1[r] = float4(as_type<uchar4>(u.y));
+            d2[r] = float4(as_type<uchar4>(u.z));
+            d3[r] = float4(as_type<uchar4>(u.w));
             size_t sb = row * N_GRP + g;
-            acc[r] = fma(float(scales[sb]), dp, fma(float(biases[sb]), sx, acc[r]));
+            sc[r] = float(scales[sb]);
+            bi[r] = float(biases[sb]);
+        }
+        #pragma unroll
+        for (uint j = 0; j < M; ++j) {
+            uint m = start + j;
+            if constexpr (ROWS % M != 0) m = min(m, uint(ROWS - 1));
+            uint xm = m * (K / 4) + p * 4;
+            float4 a0 = x4[xm + 0];
+            float4 a1 = x4[xm + 1];
+            float4 a2 = x4[xm + 2];
+            float4 a3 = x4[xm + 3];
+            float4 s = (a0 + a1) + (a2 + a3);
+            float sx = (s.x + s.y) + (s.z + s.w);
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                float dp = (dot(a0, d0[r]) + dot(a1, d1[r]))
+                         + (dot(a2, d2[r]) + dot(a3, d3[r]));
+                acc[r][j] = fma(sc[r], dp, fma(bi[r], sx, acc[r][j]));
+            }
         }
     }
 
     #pragma unroll
     for (uint r = 0; r < R; ++r) {
-        float val = simd_sum(acc[r]);
-        if (lane == 0) out[m * vocab + base + r] = val;
+        #pragma unroll
+        for (uint j = 0; j < M; ++j) {
+            float val = simd_sum(acc[r][j]);
+            if (lane == 0 && start + j < ROWS)
+                out[(start + j) * vocab + base + r] = val;
+        }
     }
 """
 
@@ -1203,32 +1228,30 @@ def affine_decode_head(
 ) -> mx.array:
     """Project one decode block with BF16 metadata and FP32 accumulation."""
     rows, hidden, vocab = x.shape[1], x.shape[2], weight.shape[0]
-    grid_x = (((vocab // 2) * 32 + 127) // 128) * 128
     if rows == 1 or qwen35_verify_qmm.is_row_exact_armed():
+        columns = 2 if rows <= 2 else 4
+        tile = 1 if rows <= 2 else rows if rows <= 5 else (rows + 1) // 2
         kernel = _get_kernel(
-            "ml5_affine_head_m1_u4",
+            "ml5_affine_head_u4",
             ["x", "weight", "scales", "biases"],
             ["out"],
-            _AFFINE_HEAD_M1_U4,
+            _AFFINE_HEAD_U4,
         )
-        return kernel(
-            inputs=[x, weight, scales, biases],
-            template=[("K", hidden)],
-            grid=(grid_x, rows, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(1, rows, vocab)],
-            output_dtypes=[mx.float32],
-        )[0]
-    kernel = _get_kernel(
-        "ml5_affine_head_multi_u2",
-        ["x", "weight", "scales", "biases"],
-        ["out"],
-        _AFFINE_HEAD_MULTI_U2,
-    )
+        template = [("M", tile), ("K", hidden), ("R", columns), ("ROWS", rows)]
+    else:
+        columns, tile = 2, rows
+        kernel = _get_kernel(
+            "ml5_affine_head_multi_u2",
+            ["x", "weight", "scales", "biases"],
+            ["out"],
+            _AFFINE_HEAD_MULTI_U2,
+        )
+        template = [("M", rows), ("K", hidden)]
+    grid_x = (((vocab // columns) * 32 + 127) // 128) * 128
     return kernel(
         inputs=[x, weight, scales, biases],
-        template=[("M", rows), ("K", hidden)],
-        grid=(grid_x, 1, 1),
+        template=template,
+        grid=(grid_x, (rows + tile - 1) // tile, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(1, rows, vocab)],
         output_dtypes=[mx.float32],
