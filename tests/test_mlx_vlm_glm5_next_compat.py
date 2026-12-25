@@ -6093,7 +6093,8 @@ def test_glm5_next_row_exact_verify_fuses_shared_moe_mlp_and_multi_qmv(
         for t in range(tokens)
     ]
     ref = mx.concatenate(ref_rows, axis=1)
-    with qwen35_verify_qmm.row_exact_verify_context():
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+    try:
         before_gu = _stats()["moe_gate_up"]
         before_dn = _stats()["moe_down"]
         fused = moe._decode_experts(x, indices, scores)
@@ -6101,6 +6102,8 @@ def test_glm5_next_row_exact_verify_fuses_shared_moe_mlp_and_multi_qmv(
         assert _stats()["moe_gate_up"] == before_gu + 1
         assert _stats()["moe_down"] == before_dn + 1
         assert _mismatches(fused, ref) == 0
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
 
     # 2. Dense MLP multi-row gate/up + clamped SwiGLU.
     mlp = moe.shared_experts
@@ -6126,9 +6129,12 @@ def test_glm5_next_row_exact_verify_fuses_shared_moe_mlp_and_multi_qmv(
         )
         for i in range(len(layers))
     ]
-    with qwen35_verify_qmm.row_exact_verify_context():
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+    try:
         before_mq = _stats()["multi_qmv"]
         fused_mq = language._multi_linear(x, layers)
         assert fused_mq is not None and _stats()["multi_qmv"] == before_mq + 1
         for r_i, f_i in zip(ref_mq, fused_mq):
             assert _mismatches(f_i.reshape(tokens, -1), r_i) == 0
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
