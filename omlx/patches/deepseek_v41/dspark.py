@@ -6,15 +6,401 @@ never enter that ring. Server acceptance/rollback is a separate integration.
 """
 
 from dataclasses import replace
+from functools import lru_cache
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
-from . import decode_fused
+from . import decode_fused, decode_layer as DL, decode_moe as DM
 from .head import project_logits
-from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
-from .quantization import quantize_activation
+from .language import Attention, Block, RMSNorm, _rope_table, hc_mixes, hc_post, hc_pre, rope
+from .quantization import QuantizedProjection, pack_activation, quantize_activation
+
+# Address-space-agnostic 128-bit vector load helpers for DSpark Metal kernels.
+_DSPARK_VEC_HEADER = r"""
+template <typename T>
+inline uint4 ds_load_u4(const device T* p) {
+    return *reinterpret_cast<const device uint4*>(p);
+}
+template <typename T>
+inline uint4 ds_load_u4(const constant T* p) {
+    return *reinterpret_cast<const constant uint4*>(p);
+}
+"""
+
+_MARKOV_STAGE1_NSG = 8
+_MARKOV_STAGE1_RPS = 32
+
+# Stage 0: 1-simdgroup (32-lane) seed evaluation for Cauchy-Schwarz exact 0.0-ULP Markov
+# pruning. Reads embed_w[prev_tok] (256 BF16s), writes emb_out[256] (eliminating a separate
+# embed gather), computes ||e||_2 * 1.001f, and evaluates exact lower bound
+# lb = base_logits[seed_idx] + dot(e, head_w[seed_idx]).
+_MARKOV_SEED_LB_SRC = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint prev_id = prev_tok[0];
+    const uint sid = seed_idx[0];
+    const uint k = lane * 8u;
+    const uint4 xr = ds_load_u4(embed_w + size_t(prev_id) * 256u + k);
+    *reinterpret_cast<device uint4*>(emb_out + k) = xr;
+    const float4 x0 = float4(as_type<bfloat4>(xr.xy));
+    const float4 x1 = float4(as_type<bfloat4>(xr.zw));
+    const float e_sq = simd_sum(dot(x0, x0) + dot(x1, x1));
+    const uint4 wr = ds_load_u4(head_w + size_t(sid) * 256u + k);
+    const float s = dot(float4(as_type<bfloat4>(wr.xy)), x0)
+                  + dot(float4(as_type<bfloat4>(wr.zw)), x1);
+    const float bias_s = simd_sum(s);
+    if (lane == 0u) {
+        seed_meta[0] = base_logits[sid] + bias_s;
+        seed_meta[1] = sqrt(e_sq) * 1.001f;
+    }
+"""
+
+# Stage 1: Cauchy-Schwarz exact 0.0-ULP pruned Markov bias + base_logits + per-TG argmax.
+# All 32 lanes of a simdgroup load base_logits[row_base..+31] and w_norm[row_base..+31]
+# coalesced, compute exact strict upper bounds ub = bl + ||e||_2 * 1.001 * ||w_r||_2 + margin,
+# and use simd_ballot to skip 512-byte head_w[r] DRAM reads for every provably non-winning row.
+# Surviving candidates execute bit-identical dot(float4, float4) + simd_sum + lowest-index
+# tie-breaking. NaN/Inf fail closed (never pruned).
+_MARKOV_ARGMAX_PRUNED_STAGE1_SRC = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint k = lane * 8u;
+    const uint4 xr = ds_load_u4(emb_in + k);
+    const float4 x0 = float4(as_type<bfloat4>(xr.xy));
+    const float4 x1 = float4(as_type<bfloat4>(xr.zw));
+
+    const float global_lb = seed_meta[0];
+    const float norm_e_safe = seed_meta[1];
+
+    const uint row_base = (tg_id * uint(NSG) + sg) * 32u;
+    const uint my_row = row_base + lane;
+    const bool valid = my_row < uint(N);
+    const float bl_mine = valid ? base_logits[my_row] : -INFINITY;
+    const float wn_mine = valid ? w_norm[my_row] : 0.0f;
+    const float margin = max(1e-4f, abs(bl_mine) * 1e-5f);
+    const float ub_mine = fma(norm_e_safe, wn_mine, bl_mine) + margin;
+
+    // Bit r is 1 iff row_base + r is in-bounds and cannot be strictly ruled out by global_lb.
+    // Using !(ub < lb) guarantees NaN/Inf fail closed (never falsely pruned).
+    uint active_mask = uint(simd_vote::vote_t(simd_ballot(valid && !(ub_mine < global_lb))));
+
+    float best_val = -INFINITY;
+    uint best_idx = 0xFFFFFFFFu;
+    while (active_mask != 0u) {
+        const uint r = ctz(active_mask);
+        active_mask &= active_mask - 1u;
+        const float ub_r = simd_broadcast(ub_mine, ushort(r));
+        if (ub_r < best_val) continue;
+        const uint row = row_base + r;
+        const float bl = simd_broadcast(bl_mine, ushort(r));
+        const uint4 wr = ds_load_u4(head_w + size_t(row) * 256u + k);
+        const float bias = simd_sum(
+            dot(float4(as_type<bfloat4>(wr.xy)), x0)
+            + dot(float4(as_type<bfloat4>(wr.zw)), x1)
+        );
+        const float v = bl + bias;
+        if (v > best_val || (v == best_val && row < best_idx)) {
+            best_val = v;
+            best_idx = row;
+        }
+    }
+
+    threadgroup float tg_val[NSG];
+    threadgroup uint tg_idx[NSG];
+    if (lane == 0u) {
+        tg_val[sg] = best_val;
+        tg_idx[sg] = best_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < uint(NSG)) ? tg_val[lane] : -INFINITY;
+        uint idx = (lane < uint(NSG)) ? tg_idx[lane] : 0xFFFFFFFFu;
+        for (uint off = uint(NSG) >> 1; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_down(v, off);
+            const uint oidx = simd_shuffle_down(idx, off);
+            if (ov > v || (ov == v && oidx < idx)) {
+                v = ov; idx = oidx;
+            }
+        }
+        if (lane == 0u) {
+            out_val[tg_id] = v;
+            out_idx[tg_id] = idx;
+        }
+    }
+"""
+
+# Stage 2: single-TG reduction of [NTG] (val, idx) pairs -> [1] uint32 argmax token.
+_MARKOV_ARGMAX_STAGE2_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    float v = -INFINITY;
+    uint idx = 0xFFFFFFFFu;
+    for (uint i = tid; i < uint(NTG); i += 256u) {
+        const float cv = in_val[i];
+        const uint ci = in_idx[i];
+        if (cv > v || (cv == v && ci < idx)) {
+            v = cv; idx = ci;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float ov = simd_shuffle_down(v, off);
+        const uint oidx = simd_shuffle_down(idx, off);
+        if (ov > v || (ov == v && oidx < idx)) {
+            v = ov; idx = oidx;
+        }
+    }
+    threadgroup float tg_val[8];
+    threadgroup uint tg_idx[8];
+    if (lane == 0u) {
+        tg_val[sg] = v;
+        tg_idx[sg] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float sv = (lane < 8u) ? tg_val[lane] : -INFINITY;
+        uint sidx = (lane < 8u) ? tg_idx[lane] : 0xFFFFFFFFu;
+        for (uint off = 4u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_down(sv, off);
+            const uint oidx = simd_shuffle_down(sidx, off);
+            if (ov > sv || (ov == sv && oidx < sidx)) {
+                sv = ov; sidx = oidx;
+            }
+        }
+        if (lane == 0u) {
+            out_tok[0] = sidx;
+        }
+    }
+"""
+
+# Fused DSpark append_context epilogue: kv_norm + RoPE tail + FP8 act_quant + pack.
+# Uses simd_shuffle_xor(normed, 1u) for adjacent RoPE pairs (zero kvn[HD] TG SRAM and only
+# 2 barriers total) while staying 0.0 ULP bit-exact with pack_activation(rope(kv_norm(kv))).
+_DSPARK_KV_NORM_ROPE_PACK_3_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint st = threadgroup_position_in_grid.z;
+    const float x0 = float(((st == 0u) ? kv0 : (st == 1u) ? kv1 : kv2)[size_t(row) * uint(HD) + tid]);
+    const float wt = float((st == 0u) ? w0[tid] : (st == 1u) ? w1[tid] : w2[tid]);
+    const uint p_base = row * uint(RD / 2);
+    device uchar* out_row = ((st == 0u) ? pk0 : (st == 1u) ? pk1 : pk2) + size_t(row) * uint(HD + HD / 32);
+
+    threadgroup float red[16];
+    float sq = simd_sum(x0 * x0);
+    if (lane == 0u) red[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float t = (lane < uint(HD / 32)) ? red[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0u) red[0] = rsqrt_mean_eps(t, float(HD), eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rk = red[0];
+    const float normed = float(bfloat16_t(wt * (x0 * rk)));
+    const float partner = simd_shuffle_xor(normed, 1u);
+
+    float v = normed;
+    if (tid >= uint(HD - RD)) {
+        const uint p = (tid - uint(HD - RD)) >> 1;
+        const float a = (lane & 1u) ? partner : normed;
+        const float b = (lane & 1u) ? normed : partner;
+        const float cs = cosv[p_base + p];
+        const float sn = sinv[p_base + p];
+        v = float(bfloat16_t((lane & 1u) ? (a * sn + b * cs) : (a * cs - b * sn)));
+    }
+    const float sc = act_scale(max(simd_max(abs(v)), 1e-4f));
+    const float q = round_e4m3(clamp(v / sc, -448.0f, 448.0f));
+    out_row[tid] = e4m3_code(q);
+    if (lane == 0u) out_row[uint(HD) + sg] = uchar(int((as_type<uint>(sc) >> 23) & 255u));
+"""
+
+_DSPARK_KV_NORM_ROPE_PACK_1_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const float x0 = float(kv[size_t(row) * uint(HD) + tid]);
+    const float wt = float(w[tid]);
+    const uint p_base = row * uint(RD / 2);
+    device uchar* out_row = pk + size_t(row) * uint(HD + HD / 32);
+
+    threadgroup float red[16];
+    float sq = simd_sum(x0 * x0);
+    if (lane == 0u) red[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float t = (lane < uint(HD / 32)) ? red[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0u) red[0] = rsqrt_mean_eps(t, float(HD), eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rk = red[0];
+    const float normed = float(bfloat16_t(wt * (x0 * rk)));
+    const float partner = simd_shuffle_xor(normed, 1u);
+
+    float v = normed;
+    if (tid >= uint(HD - RD)) {
+        const uint p = (tid - uint(HD - RD)) >> 1;
+        const float a = (lane & 1u) ? partner : normed;
+        const float b = (lane & 1u) ? normed : partner;
+        const float cs = cosv[p_base + p];
+        const float sn = sinv[p_base + p];
+        v = float(bfloat16_t((lane & 1u) ? (a * sn + b * cs) : (a * cs - b * sn)));
+    }
+    const float sc = act_scale(max(simd_max(abs(v)), 1e-4f));
+    const float q = round_e4m3(clamp(v / sc, -448.0f, 448.0f));
+    out_row[tid] = e4m3_code(q);
+    if (lane == 0u) out_row[uint(HD) + sg] = uchar(int((as_type<uint>(sc) >> 23) & 255u));
+"""
+
+
+@lru_cache(maxsize=1)
+def _markov_seed_lb_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_markov_seed_lb",
+        input_names=["prev_tok", "seed_idx", "embed_w", "head_w", "base_logits"],
+        output_names=["seed_meta", "emb_out"],
+        header=_DSPARK_VEC_HEADER,
+        source=_MARKOV_SEED_LB_SRC,
+    )
+
+
+@lru_cache(maxsize=1)
+def _markov_argmax_pruned_stage1_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_markov_argmax_pruned_stage1",
+        input_names=["emb_in", "head_w", "w_norm", "base_logits", "seed_meta"],
+        output_names=["out_val", "out_idx"],
+        header=_DSPARK_VEC_HEADER,
+        source=_MARKOV_ARGMAX_PRUNED_STAGE1_SRC,
+    )
+
+
+@lru_cache(maxsize=1)
+def _markov_argmax_stage2_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_markov_argmax_stage2",
+        input_names=["in_val", "in_idx"],
+        output_names=["out_tok"],
+        source=_MARKOV_ARGMAX_STAGE2_SRC,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kv_norm_rope_pack_3_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_kv_norm_rope_pack_3",
+        input_names=["kv0", "kv1", "kv2", "w0", "w1", "w2", "cosv", "sinv", "eps"],
+        output_names=["pk0", "pk1", "pk2"],
+        header=DL._HEADER,
+        source=_DSPARK_KV_NORM_ROPE_PACK_3_SRC,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kv_norm_rope_pack_1_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_dspark_kv_norm_rope_pack_1",
+        input_names=["kv", "w", "cosv", "sinv", "eps"],
+        output_names=["pk"],
+        header=DL._HEADER,
+        source=_DSPARK_KV_NORM_ROPE_PACK_1_SRC,
+    )
+
+
+@lru_cache(maxsize=8)
+def _eps_f32(eps: float):
+    a = mx.array([float(eps)], dtype=mx.float32)
+    mx.eval(a)
+    return a
+
+
+@lru_cache(maxsize=32)
+def _pre_init(hc_mult: int, batch: int, width: int):
+    a = mx.broadcast_to(
+        (mx.arange(hc_mult) == 0).astype(mx.float32), (batch, width, hc_mult)
+    )
+    mx.eval(a)
+    return a
+
+
+def _noise_embed_rows(model, batch: int, count: int):
+    """Cached materialized noise-token embeddings of shape (batch, count, dim)."""
+    c = model._config
+    w = model.embed.weight
+    noise_id = int(c.dspark_noise_token_id)
+    cached = getattr(model, "_v41_dspark_noise_emb", None)
+    if cached is None or cached[0] is not w or cached[1] != noise_id:
+        row = model.embed(mx.array([[noise_id]], dtype=mx.uint32))
+        mx.eval(row)
+        cached = (w, noise_id, row)
+        object.__setattr__(model, "_v41_dspark_noise_emb", cached)
+    return mx.broadcast_to(cached[2], (batch, count, cached[2].shape[-1]))
+
+
+def fused_kv_pack_stages(stages, pq_2d, cos_ctx, sin_ctx, c):
+    """Project wkv (paired via gemv_fp8_nb) and fuse kv_norm + RoPE + act_quant + pack
+    across DSpark stages into a single Metal dispatch (for 3 stages)."""
+    r = int(pq_2d.shape[0])
+    mma = r >= 2
+    kv_raws = []
+    n_stages = len(stages)
+    idx = 0
+    while idx < n_stages:
+        if idx + 1 < n_stages:
+            ya, yb = decode_fused.gemv_fp8_nb(
+                pq_2d, stages[idx].attn.wkv, stages[idx + 1].attn.wkv, mma=mma
+            )
+            kv_raws.append(ya)
+            kv_raws.append(yb)
+            idx += 2
+        else:
+            ya, _ = decode_fused.gemv_fp8_nb(pq_2d, stages[idx].attn.wkv, mma=mma)
+            kv_raws.append(ya)
+            idx += 1
+    hd = int(c.head_dim)
+    rd = int(c.rope_head_dim)
+    pdim = hd + hd // 32
+    eps_arr = _eps_f32(c.norm_eps)
+    cos_2d = cos_ctx.reshape(r, rd // 2).astype(mx.float32)
+    sin_2d = sin_ctx.reshape(r, rd // 2).astype(mx.float32)
+    if n_stages == 3:
+        return list(
+            _kv_norm_rope_pack_3_kernel()(
+                inputs=[
+                    kv_raws[0],
+                    kv_raws[1],
+                    kv_raws[2],
+                    stages[0].attn.kv_norm.weight,
+                    stages[1].attn.kv_norm.weight,
+                    stages[2].attn.kv_norm.weight,
+                    cos_2d,
+                    sin_2d,
+                    eps_arr,
+                ],
+                template=[("HD", hd), ("RD", rd)],
+                grid=(hd, r, 3),
+                threadgroup=(hd, 1, 1),
+                output_shapes=[(r, pdim), (r, pdim), (r, pdim)],
+                output_dtypes=[mx.uint8, mx.uint8, mx.uint8],
+            )
+        )
+    k1 = _kv_norm_rope_pack_1_kernel()
+    return [
+        k1(
+            inputs=[kv_raws[s], stages[s].attn.kv_norm.weight, cos_2d, sin_2d, eps_arr],
+            template=[("HD", hd), ("RD", rd)],
+            grid=(hd, r, 1),
+            threadgroup=(hd, 1, 1),
+            output_shapes=[(r, pdim)],
+            output_dtypes=[mx.uint8],
+        )[0]
+        for s in range(n_stages)
+    ]
 
 
 class DSparkAttention(Attention):
@@ -118,6 +504,110 @@ class MarkovHead(nn.Module):
             project_logits(embedding, self.head.weight),
             embedding,
         )
+
+    def _row_norms(self, head_w):
+        """Lazily cached FP32 per-row L2 norms of head_w for exact Cauchy-Schwarz pruning."""
+        cached = getattr(self, "_v41_markov_row_norms", None)
+        if cached is not None and cached[0] is head_w:
+            return cached[1]
+        # Compute in FP32 so ||w_r||_2 is never underestimated by BF16 rounding.
+        w32 = head_w.astype(mx.float32)
+        norms = mx.sqrt(mx.sum(w32 * w32, axis=-1))
+        mx.eval(norms)
+        object.__setattr__(self, "_v41_markov_row_norms", (head_w, norms))
+        return norms
+
+    def greedy_draft_loop(self, base_logits, anchor_u32):
+        """Run the greedy Markov draft loop over ``base_logits`` ([1, depth, V]).
+
+        Uses exact Cauchy-Schwarz 0.0-ULP pruning with simd_ballot to skip DRAM
+        reads of head_w rows whose provable upper bound lies strictly below the
+        running lower bound, while executing bit-identical FP32 dot + simd_sum
+        and lowest-index tie-breaking on all surviving candidates.
+
+        Returns ``(drafts, markov_embs)`` with shapes ``(depth,)`` uint32 and
+        ``(1, depth, markov_rank)``.
+        """
+        depth = int(base_logits.shape[1])
+        anchor_1 = anchor_u32.reshape(1).astype(mx.uint32)
+        prev = anchor_1
+        embed_w = getattr(self.embed, "weight", None)
+        head_w = getattr(self.head, "weight", None)
+        use_fused = (
+            mx.default_device() == mx.gpu
+            and depth >= 1
+            and embed_w is not None
+            and head_w is not None
+            and not hasattr(self.embed, "scales")
+            and not hasattr(self.head, "scales")
+            and embed_w.ndim == 2
+            and head_w.ndim == 2
+            and int(head_w.shape[0]) > 0
+            and int(head_w.shape[1]) == 256
+            and int(embed_w.shape[1]) == 256
+            and embed_w.dtype == mx.bfloat16
+            and head_w.dtype == mx.bfloat16
+            and base_logits.ndim == 3
+            and int(base_logits.shape[0]) == 1
+            and int(base_logits.shape[2]) == int(head_w.shape[0])
+            and base_logits.dtype == mx.float32
+        )
+        if use_fused:
+            n_vocab = int(head_w.shape[0])
+            w_norm = self._row_norms(head_w)
+            nsg = _MARKOV_STAGE1_NSG
+            rps = _MARKOV_STAGE1_RPS
+            n_tgs = (n_vocab + nsg * rps - 1) // (nsg * rps)
+            s0 = _markov_seed_lb_kernel()
+            s1 = _markov_argmax_pruned_stage1_kernel()
+            s2 = _markov_argmax_stage2_kernel()
+            # One batched argmax over base_logits gives tight global lower-bound seeds.
+            seed_ids = mx.argmax(base_logits[0], axis=-1).astype(mx.uint32)
+            draft_toks = []
+            embs = []
+            for idx in range(depth):
+                bl_row = base_logits[0, idx]
+                seed_meta, emb_row = s0(
+                    inputs=[prev, seed_ids[idx : idx + 1], embed_w, head_w, bl_row],
+                    grid=(32, 1, 1),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[(2,), (256,)],
+                    output_dtypes=[mx.float32, mx.bfloat16],
+                )
+                ov, oi = s1(
+                    inputs=[emb_row, head_w, w_norm, bl_row, seed_meta],
+                    template=[("N", n_vocab), ("NSG", nsg)],
+                    grid=(n_tgs * nsg * 32, 1, 1),
+                    threadgroup=(nsg * 32, 1, 1),
+                    output_shapes=[(n_tgs,), (n_tgs,)],
+                    output_dtypes=[mx.float32, mx.uint32],
+                )
+                token = s2(
+                    inputs=[ov, oi],
+                    template=[("NTG", n_tgs)],
+                    grid=(256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(1,)],
+                    output_dtypes=[mx.uint32],
+                )[0]
+                draft_toks.append(token)
+                embs.append(emb_row)
+                prev = token
+            drafts = draft_toks[0] if depth == 1 else mx.concatenate(draft_toks)
+            markov_embs = mx.stack(embs, axis=0)[None, :, :]
+            return drafts, markov_embs
+
+        draft_toks = []
+        markov_embs = []
+        for idx in range(depth):
+            bias, emb_m = self(prev)
+            markov_embs.append(emb_m)
+            logits_2d = base_logits[:, idx, :] + bias
+            token = mx.argmax(logits_2d, axis=-1).astype(mx.uint32)
+            draft_toks.append(token)
+            prev = token.reshape(1)
+        drafts = mx.concatenate(draft_toks)
+        return drafts, mx.stack(markov_embs, axis=1)
 
 
 class ConfidenceHead(nn.Module):
@@ -240,6 +730,82 @@ def forward_spec(model, input_ids, main_hidden, cache, *, temperature=0.0):
     )
 
 
+def _fused_stages_forward(model, h, pre, items_per_stage, cos, sin):
+    """Run all DSpark stages via fused decode kernels with shared RoPE and
+    stage-to-stage hc_post -> mix_nb fusion (0.0 ULP bit-exact with draft_block_nb)."""
+    b_n, r_n = h.shape[0], h.shape[1]
+    t_n = b_n * r_n
+    c0 = model.mtp[0]._config
+    hc, dim = c0.hc_mult, c0.dim
+    w = int(items_per_stage[0][0].keys.shape[2])
+    span = w + r_n
+    win_offs = [b * span for b in range(b_n) for _ in range(r_n)]
+    mma = DM.use_mma(t_n)
+    hf = h.reshape(t_n, hc * dim)
+    pre_f = pre.reshape(t_n, hc)
+    pending = None
+    n_stages = len(model.mtp)
+    for s, (blk, items) in enumerate(zip(model.mtp, items_per_stage)):
+        c = blk._config
+        att = blk.attn
+        if pending is not None:
+            coef_a, x, xq, hf = decode_fused.mix_nb(
+                blk,
+                "attn",
+                c,
+                hf,
+                pre_f,
+                sub=pending[0],
+                post=pending[1],
+                comb=pending[2],
+            )
+        else:
+            coef_a, x, xq, _ = decode_fused.mix_nb(blk, "attn", c, hf, pre_f)
+        ap, ao, ac = coef_a[:, :hc], coef_a[:, hc : 2 * hc], coef_a[:, 2 * hc :]
+        qa, kv_in = decode_fused.gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)
+        _, qrq, packed = decode_fused.attn_mid_nb(att, qa, kv_in, cos, sin, c)
+        q = decode_fused.wqb_rope_nb(att, qrq, cos, sin, c, mma)
+        block = packed.reshape(b_n, r_n, -1)
+        parts = []
+        for b, item in enumerate(items):
+            cached = getattr(item, "_v41_packed_keys", None)
+            if cached is not None and cached[0] is item.keys and cached[1] == item.offset:
+                pk = cached[2]
+            else:
+                pk = pack_activation(item.keys[0, 0])
+                item._v41_packed_keys = (item.keys, item.offset, pk)
+            parts.append(pk)
+            parts.append(block[b])
+        win = mx.concatenate(parts)
+        oq = decode_fused.window_attention_bq(
+            att,
+            q,
+            win,
+            None,
+            {},
+            cos,
+            sin,
+            c,
+            win_offs=win_offs,
+            window=span,
+        )
+        a = decode_fused.gemv_fp8_nb(
+            decode_fused.woa_nb(att, oq, c, mma), att.wo_b, mma=mma
+        )[0]
+        coef_f, x2, _, h2 = decode_fused.mix_nb(
+            blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac
+        )
+        fp, fo, fc = coef_f[:, :hc], coef_f[:, hc : 2 * hc], coef_f[:, 2 * hc :]
+        f = DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=mma)[0]
+        if s + 1 < n_stages:
+            pending = (f, fo, fc)
+            hf = h2
+            pre_f = fp
+        else:
+            h3 = decode_fused.hc_post_nb(f, h2, fo, fc, c)
+            return hc_pre(h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc))
+
+
 def proposal_forward(model, input_ids, cache, draft_length=None):
     """Compute parallel draft logits; the shared loop applies Markov biases."""
     h = proposal_hidden(model, input_ids, cache, draft_length)
@@ -253,19 +819,39 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     c = model._config
     width = max(1, min(draft_length or c.dspark_block_size, c.dspark_block_size))
     input_ids = input_ids.reshape(input_ids.shape[0], -1)[:, -1:]
-    ids = mx.concatenate(
-        [
-            input_ids,
-            mx.full(
-                (input_ids.shape[0], width - 1),
-                c.dspark_noise_token_id,
-                dtype=input_ids.dtype,
-            ),
-        ],
-        axis=1,
-    )
-    h = mx.repeat(model.embed(ids)[..., None, :], c.hc_mult, -2)
-    pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+    batch = input_ids.shape[0]
+    anchor_emb = model.embed(input_ids)
+    if width > 1:
+        emb = mx.concatenate(
+            [anchor_emb, _noise_embed_rows(model, batch, width - 1)], axis=1
+        )
+    else:
+        emb = anchor_emb
+    h = mx.repeat(emb[..., None, :], c.hc_mult, -2)
+    pre = _pre_init(c.hc_mult, batch, width)
+    items_per_stage = [item if isinstance(item, list) else [item] for item in cache]
+    if (
+        batch * width <= decode_fused.MAX_BATCH
+        and all(
+            decode_fused.supported(stage, stage._config)
+            and all(
+                item.keys is not None and item.keys.shape[2] == stage._config.window_size
+                for item in items
+            )
+            for stage, items in zip(model.mtp, items_per_stage)
+        )
+        and all(
+            items[b].offset == items_per_stage[0][b].offset
+            for items in items_per_stage[1:]
+            for b in range(batch)
+        )
+    ):
+        cos, sin = decode_fused._cos_sin_nb(
+            model.mtp[0]._config,
+            False,
+            [item.offset + j for item in items_per_stage[0] for j in range(width)],
+        )
+        return _fused_stages_forward(model, h, pre, items_per_stage, cos, sin)
     for stage, item in zip(model.mtp, cache):
         h, pre = stage(h, pre, item)
     return hc_pre(h, pre)

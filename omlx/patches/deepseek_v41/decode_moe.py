@@ -128,6 +128,12 @@ inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
         acc.thread_elements()[0] += part.thread_elements()[0] * sc;
         acc.thread_elements()[1] += part.thread_elements()[1] * sc;
     }
+    if constexpr (KS == 1) {
+        tile[fm * 8 + fn] = acc.thread_elements()[0];
+        tile[fm * 8 + fn + 1] = acc.thread_elements()[1];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        return;
+    }
     red[ks * 64 + fm * 8 + fn] = acc.thread_elements()[0];
     red[ks * 64 + fm * 8 + fn + 1] = acc.thread_elements()[1];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -482,6 +488,14 @@ inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
         acc[2] += part1.thread_elements()[0] * sc;
         acc[3] += part1.thread_elements()[1] * sc;
     }
+    if constexpr (KS == 1) {
+        tile0[fm * 8 + fn] = acc[0];
+        tile0[fm * 8 + fn + 1] = acc[1];
+        tile1[fm * 8 + fn] = acc[2];
+        tile1[fm * 8 + fn + 1] = acc[3];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        return;
+    }
     for (int e = 0; e < 4; ++e) red[(e / 2) * (KS * 64) + ks * 64 + fm * 8 + fn + e % 2] = acc[e];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ks == 0) {
@@ -542,6 +556,14 @@ inline void aff_mma16(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
         acc[1] = fma(sc, part0.thread_elements()[1], fma(bi, xs[1], acc[1]));
         acc[2] = fma(sc, part1.thread_elements()[0], fma(bi, xs[2], acc[2]));
         acc[3] = fma(sc, part1.thread_elements()[1], fma(bi, xs[3], acc[3]));
+    }
+    if constexpr (KS == 1) {
+        tile0[fm * 8 + fn] = acc[0];
+        tile0[fm * 8 + fn + 1] = acc[1];
+        tile1[fm * 8 + fn] = acc[2];
+        tile1[fm * 8 + fn + 1] = acc[3];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        return;
     }
     for (int e = 0; e < 4; ++e) red[(e / 2) * (KS * 64) + ks * 64 + fm * 8 + fn + e % 2] = acc[e];
     threadgroup_barrier(mem_flags::mem_threadgroup);

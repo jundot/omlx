@@ -802,7 +802,7 @@ _UID_ROW_DRIFT_WARNING_INTERVAL_S = 60.0
 _uid_row_drift_last_warning = float("-inf")
 
 
-def _register_uid_rows(model, uids, samplers, lps_rows) -> None:
+def _register_uid_rows(model, uids, samplers, lps_rows, *, no_logprobs: bool = False) -> None:
     """Record the sampler and logits processors each freshly-inserted uid must run.
 
     Each (model, uid) key is inserted exactly once per request, so plain
@@ -815,6 +815,16 @@ def _register_uid_rows(model, uids, samplers, lps_rows) -> None:
             )
         while len(_uid_row_registry) > _UID_ROW_REGISTRY_MAX:
             _uid_row_registry.popitem(last=False)
+        if no_logprobs:
+            no_lp = getattr(model, "_omlx_no_logprobs_uids", None)
+            if no_lp is None:
+                no_lp = set()
+                try:
+                    object.__setattr__(model, "_omlx_no_logprobs_uids", no_lp)
+                except Exception:
+                    no_lp = None
+            if no_lp is not None:
+                no_lp.update(uids)
 
 
 def _unregister_uid_row(model, uid) -> None:
@@ -822,6 +832,9 @@ def _unregister_uid_row(model, uid) -> None:
     until FIFO eviction; the bounded size stays as the backstop."""
     with _uid_row_registry_lock:
         _uid_row_registry.pop((id(model), uid), None)
+        no_lp = getattr(model, "_omlx_no_logprobs_uids", None)
+        if no_lp is not None:
+            no_lp.discard(uid)
 
 
 def _unregister_uid_rows_for_model(model) -> None:
@@ -836,6 +849,9 @@ def _unregister_uid_rows_for_model(model) -> None:
     with _uid_row_registry_lock:
         for key in [key for key in _uid_row_registry if key[0] == model_id]:
             del _uid_row_registry[key]
+        no_lp = getattr(model, "_omlx_no_logprobs_uids", None)
+        if no_lp is not None:
+            no_lp.clear()
 
 
 def _row_drifted(current_lps, expected_lps) -> bool:
@@ -8323,7 +8339,13 @@ class Scheduler:
             request.prompt_cache = None
             uid = uids[0]
             try:
-                _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
+                _register_uid_rows(
+                    self.model,
+                    uids,
+                    [state.sampler],
+                    [per_row_lps],
+                    no_logprobs=not bool(request.sampling_params.logprobs),
+                )
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 if hasattr(self.model, "register_rope_delta"):

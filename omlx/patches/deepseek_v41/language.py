@@ -34,7 +34,7 @@ from .activation import (
 )
 from .cache import DeepseekV41Cache
 from .engram import Engram, NgramHash, build_compressed_token_map
-from .head import project_logits
+from .head import project_argmax, project_logits
 from .hyper_connection import (
     PROJECTION_WIDTH_MULTIPLE,
     fused_hc_post,
@@ -1369,6 +1369,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if self.pipeline_size > 1:
             x = _gather_stage(x)
         return x if skip_logits else project_logits(x, self.head.weight)
+
+    def project_argmax(self, x, *, return_max=False):
+        """Fused top-1 vocabulary argmax from normed hidden states (0.0 ULP)."""
+        return project_argmax(x, self.head.weight, return_max=return_max)
 
     def _batched_decode_ok(self, shape, cache, masks, inputs_embeds, capture, kwargs):
         """One token per request at a valid position, through supported fused layers.

@@ -222,15 +222,35 @@ def _trellis_out(att, oq, c, tiles=False, exact=False):
         ys = [DN.woa_nax(oq, wq, ws, c, quantize=False)]
     else:
         rows = c.o_groups * c.o_lora_rank
+        k = c.n_heads * c.head_dim // c.o_groups
         step = DM.MMA_MIN_BATCH - 1
-        ys = [
-            DL.kernel("woa_bf16_nb")(
-                inputs=[part, wq, ws],
-                template=[("R", c.o_lora_rank), ("K", c.n_heads * c.head_dim // c.o_groups), ("G", c.o_groups), ("NB", part.shape[0])],
-                grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
-                output_shapes=[(part.shape[0], rows)], output_dtypes=[mx.bfloat16])[0]
-            for part in (oq[i : i + step] for i in range(0, oq.shape[0], step))
-        ]
+        ys = []
+        for part in (oq[i : i + step] for i in range(0, oq.shape[0], step)):
+            pb = int(part.shape[0])
+            if (
+                2 <= pb <= MAX_BATCH
+                and part.dtype in (mx.bfloat16, mx.float32)
+                and k % 256 == 0
+                and c.o_lora_rank % 32 == 0
+            ):
+                is_bf16 = part.dtype == mx.bfloat16
+                kt = 512 if (is_bf16 and k % 512 == 0 and pb * 512 * 2 <= 16384) else 256
+                kname = "woa_bf16_nb_tgx_pair_bf16" if is_bf16 else "woa_bf16_nb_tgx_pair_fp32"
+                ys.append(
+                    DL.kernel(kname)(
+                        inputs=[part, wq, ws],
+                        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", pb), ("KT", kt)],
+                        grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+                        output_shapes=[(pb, rows)], output_dtypes=[mx.bfloat16])[0]
+                )
+            else:
+                ys.append(
+                    DL.kernel("woa_bf16_nb")(
+                        inputs=[part, wq, ws],
+                        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", pb)],
+                        grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+                        output_shapes=[(pb, rows)], output_dtypes=[mx.bfloat16])[0]
+                )
     y = ys[0] if len(ys) == 1 else mx.concatenate(ys)
     return _trellis_proj(att.wo_b, y, exact)
 
@@ -801,6 +821,29 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
             grid=(tiles * ks * 32, 1, 1), threadgroup=(ks * 32, 1, 1),
             output_shapes=[(b_n * na,), (b_n * max(nb, 1),)], output_dtypes=[mx.bfloat16, mx.bfloat16])
         return ya.reshape(b_n, na), (yb.reshape(b_n, nb) if b is not None else None)
+    if (
+        formats == (DM.MXFP8, DM.MXFP8)
+        and x.dtype in (mx.bfloat16, mx.float32)
+        and 2 <= b_n <= MAX_BATCH
+        and (na + nb) >= 1024
+        and k % 256 == 0
+    ):
+        is_bf16 = x.dtype == mx.bfloat16
+        elem_b = 2 if is_bf16 else 4
+        kt = 512 if (is_bf16 and k % 512 == 0 and b_n * 512 * elem_b <= 16384) else 256
+        if b_n * kt * elem_b <= 24576:
+            if (na + nb) < 2048:
+                # 1792 rows (wq_a+wkv): R=2, NSG=4 -> 224 TGs = ~3 waves on 76-core G14.
+                r, nsg = 2, 4
+            else:
+                r, nsg = (4, 8) if b_n <= 6 else (2, 8) if b_n <= 8 else (2, 4)
+            kname = "gemv_fp8_nb_tgx_pair_bf16" if is_bf16 else "gemv_fp8_nb_tgx_pair_fp32"
+            ya, yb = DL.kernel(kname)(
+                inputs=_pair_inputs(x, a, b),
+                template=[("NA", na), ("NB_ROWS", nb), ("K", k), ("NB", b_n), ("R", r), ("NSG", nsg), ("KT", kt)],
+                grid=((na + nb + nsg * r - 1) // (nsg * r) * (nsg * 32), 1, 1), threadgroup=(nsg * 32, 1, 1),
+                output_shapes=[(b_n * na,), (b_n * max(nb, 1),)], output_dtypes=[mx.bfloat16, mx.bfloat16])
+            return ya.reshape(b_n, na), (yb.reshape(b_n, nb) if b is not None else None)
     ya, yb = DL.kernel("gemv_fp8_nb", formats)(
         inputs=_pair_inputs(x, a, b),
         template=[("NA", na), ("NB_ROWS", nb), ("K", k), ("NB", b_n)],
@@ -858,7 +901,20 @@ def woa_nb(att, oq, c, mma):
     if mma and DN.nax_enabled():
         return DN.woa_nax(oq, wq, ws, c)
     tmpl = [("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", b_n)]
-    name, tmpl = ("woa_mma", tmpl + [("KS", 2)]) if mma else ("woa_nb", tmpl)
+    if mma:
+        name, tmpl = "woa_mma", tmpl + [("KS", 2)]
+    elif (
+        2 <= b_n <= MAX_BATCH
+        and oq.dtype in (mx.bfloat16, mx.float32)
+        and k % 256 == 0
+        and c.o_lora_rank % 32 == 0
+    ):
+        is_bf16 = oq.dtype == mx.bfloat16
+        kt = 512 if (is_bf16 and k % 512 == 0 and b_n * 512 * 2 <= 16384) else 256
+        name = "woa_nb_tgx_pair_bf16" if is_bf16 else "woa_nb_tgx_pair_fp32"
+        tmpl = tmpl + [("KT", kt)]
+    else:
+        name = "woa_nb"
     return DL.kernel(name)(
         inputs=[oq, wq, ws], template=tmpl, grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(b_n * rows,)], output_dtypes=[_aq_dtype()])[0].reshape(b_n, rows)

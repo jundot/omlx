@@ -2456,9 +2456,12 @@ def _call_backbone(
     inputs: Any,
     cache: List[Any],
     n_confirmed: int = 0,
+    skip_logits: bool = False,
 ) -> Tuple[Any, Any, Optional[list]]:
     """Backbone forward without layer captures; see ``_call_backbone_impl``."""
-    return _call_backbone_impl(model, inputs, cache, n_confirmed, None)[:3]
+    return _call_backbone_impl(
+        model, inputs, cache, n_confirmed, None, skip_logits=skip_logits
+    )[:3]
 
 
 def _call_backbone_captured(
@@ -2468,6 +2471,7 @@ def _call_backbone_captured(
     n_confirmed: int = 0,
     capture_layer_ids: Optional[List[int]] = None,
     sampled: bool = False,
+    skip_logits: bool = False,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """``_call_backbone`` plus the drafter's layer captures as a 4th entry.
 
@@ -2475,13 +2479,23 @@ def _call_backbone_captured(
     plain forward keeps one entry point.
     """
     if not capture_layer_ids:
-        if n_confirmed:
+        if skip_logits:
+            plain = _call_backbone(
+                model, inputs, cache, n_confirmed=n_confirmed, skip_logits=True
+            )
+        elif n_confirmed:
             plain = _call_backbone(model, inputs, cache, n_confirmed=n_confirmed)
         else:
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
     return _call_backbone_impl(
-        model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+        model,
+        inputs,
+        cache,
+        n_confirmed,
+        capture_layer_ids,
+        sampled,
+        skip_logits=skip_logits,
     )
 
 
@@ -2492,6 +2506,7 @@ def _call_backbone_impl(
     n_confirmed: int,
     capture_layer_ids: Optional[List[int]],
     sampled: bool = False,
+    skip_logits: bool = False,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """Run the backbone with ``return_hidden=True`` and normalise the result.
 
@@ -2518,6 +2533,8 @@ def _call_backbone_impl(
     a rotated RotatingKVCache; non-MTP forwards keep stock trim semantics.
     """
     kwargs = {"cache": cache, "return_hidden": True}
+    if skip_logits:
+        kwargs["skip_logits"] = True
     if n_confirmed:
         kwargs["n_confirmed"] = n_confirmed
     if capture_layer_ids:
@@ -4492,6 +4509,8 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
         return False
     if len(state.queue) == 1:
         token_id, logprobs_1d, _src = state.queue[0]
+        if logprobs_1d is None:
+            return False
         gen_batch._next_tokens = mx.array([int(token_id)], dtype=mx.uint32)
         gen_batch._next_logprobs = [logprobs_1d]
         _clear_rollback(gen_batch.prompt_cache)
@@ -5410,6 +5429,30 @@ def _run_verify_cycle_chain(
     deferred_procs = [p for p in procs or [] if p not in (verify_procs or [])]
 
     # --- backbone verify forward + single host sync ---
+    no_lp_uids = getattr(gen_batch.model, "_omlx_no_logprobs_uids", None)
+    uids_batch = getattr(gen_batch, "uids", None)
+    use_fused_head_argmax = bool(
+        verify_result is None
+        and greedy_result is None
+        and is_greedy
+        and not follower
+        and verify_procs is None
+        and sync is None
+        and drafter is None
+        and no_lp_uids
+        and uids_batch
+        and len(uids_batch) == 1
+        and uids_batch[0] in no_lp_uids
+        and callable(getattr(gen_batch.model, "project_argmax", None))
+        and (
+            sampler is None
+            or (
+                getattr(sampler, "temp", None) == 0.0
+                and not getattr(sampler, "_mtp_sampling_logits", None)
+                and not getattr(sampler, "_mtp_sampling_density", None)
+            )
+        )
+    )
     t0 = time.perf_counter()
     if verify_result is None:
         with _verify_window(state.live_depth, k + 1):
@@ -5420,6 +5463,7 @@ def _run_verify_cycle_chain(
                 n_confirmed=1,
                 capture_layer_ids=_drafter_capture_ids(gen_batch.model),
                 sampled=not is_greedy,
+                skip_logits=use_fused_head_argmax,
             )
     verified = k
     logits, hidden, gdn_states = verify_result[:3]
@@ -5431,23 +5475,31 @@ def _run_verify_cycle_chain(
     if drafter is not None and captured is None:
         raise _MtpStepFallback("block drafter verify returned no layer captures")
     state.stats.backbone_ms += verify_ms
-    rows = logits[0]  # (k+1, vocab)
     row_snaps: List[Optional[Any]] = [None] * (k + 1)
-    if verify_procs is not None:
-        applied = []
-        for j in range(k + 1):
-            applied.append(
-                _apply_processors(verify_procs, prev_rows[j], rows[j : j + 1]).squeeze(
-                    0
+    fused_targets = None
+    if use_fused_head_argmax:
+        fused_targets = gen_batch.model.project_argmax(logits)[0].astype(mx.int32)
+        combined_lp = None
+    else:
+        rows = logits[0]  # (k+1, vocab)
+        if verify_procs is not None:
+            applied = []
+            for j in range(k + 1):
+                applied.append(
+                    _apply_processors(
+                        verify_procs, prev_rows[j], rows[j : j + 1]
+                    ).squeeze(0)
                 )
-            )
-            # Checkpoint after each row: rows 0..m correspond to the m+1
-            # tokens actually emitted this cycle (m accepted drafts + the
-            # bonus/verify correction). Rows m+1..k are speculative — they
-            # predict rejected drafts and are re-verified next cycle.
-            row_snaps[j] = _snap_snapshotable(verify_procs)
-        rows = mx.stack(applied)
-    combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
+                # Checkpoint after each row: rows 0..m correspond to the m+1
+                # tokens actually emitted this cycle (m accepted drafts + the
+                # bonus/verify correction). Rows m+1..k are speculative — they
+                # predict rejected drafts and are re-verified next cycle.
+                row_snaps[j] = _snap_snapshotable(verify_procs)
+            rows = mx.stack(applied)
+        combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
+
+    def _lp_row(row_idx: int):
+        return None if combined_lp is None else combined_lp[row_idx]
     # A block drafter can start the next block on the GPU while the host
     # settles this cycle; plain single-row cycles only.
     can_predraft = (
@@ -5479,11 +5531,14 @@ def _run_verify_cycle_chain(
         # plain 1-token step at [next_main]; sample its next token and emit
         # it as the bonus. No drafts to accept, nothing to roll back —
         # per-cycle cost is the baseline step the controller tracks as t[0].
-        step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
+        if fused_targets is not None:
+            step_tok = _ensure_uint32(fused_targets[:1].reshape(1))
+        else:
+            step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
         m = 0
         draft_ids: List[int] = []
         emit_last_id = int(step_tok.tolist()[0])
-        emit_last_lp = combined_lp[0]
+        emit_last_lp = _lp_row(0)
         state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter()
         state.stats.zero_cycles += 1
@@ -5491,7 +5546,11 @@ def _run_verify_cycle_chain(
         # A follower has no draft distribution; this sync only completes its
         # forward before rank zero's result replaces the outcome.
         if greedy_result is None:
-            targets = _greedy_targets(combined_lp)  # (k+1,)
+            targets = (
+                fused_targets
+                if fused_targets is not None
+                else _greedy_targets(combined_lp)
+            )  # (k+1,)
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
             tail = []
             if state.live_depth is not None:
@@ -5533,7 +5592,7 @@ def _run_verify_cycle_chain(
         state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter()
         emit_last_id = target_ids[m] if m < k else target_ids[k]
-        emit_last_lp = combined_lp[m if m < k else k]
+        emit_last_lp = _lp_row(m if m < k else k)
     else:
         # Stochastic: batched Leviathan/Chen acceptance computed in-graph —
         # per-position ratios of the filtered target rows (p) against the
@@ -5627,7 +5686,7 @@ def _run_verify_cycle_chain(
             if clamped < m:
                 m = clamped
                 emit_last_id = draft_ids[m]
-                emit_last_lp = combined_lp[m]
+                emit_last_lp = _lp_row(m)
 
     # Apply boundary alignment after the rollback clamp so its final accepted
     # count remains authoritative. If alignment itself requires more rollback,
@@ -5640,7 +5699,7 @@ def _run_verify_cycle_chain(
             if clamped < m:
                 m = clamped
         emit_last_id = draft_ids[m]
-        emit_last_lp = combined_lp[m]
+        emit_last_lp = _lp_row(m)
 
     remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
     limit = max(0, remaining - 1)
@@ -5654,12 +5713,12 @@ def _run_verify_cycle_chain(
     if limit < m:
         m = limit
         emit_last_id = draft_ids[m]
-        emit_last_lp = combined_lp[m]
+        emit_last_lp = _lp_row(m)
 
     if sync is not None:
         m, emit_last_id, seed = sync.share_cycle_result(m, emit_last_id)
         # Every branch above emits from row m.
-        emit_last_lp = combined_lp[m]
+        emit_last_lp = _lp_row(m)
 
     # Rewind budget-capable processors to the last emitted position.
     # Rows 0..m produced the m+1 emitted tokens (m accepted drafts + the
@@ -5766,7 +5825,15 @@ def _run_verify_cycle_chain(
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if copied:
-            _draft_from_copy(gen_batch, state, copied, combined_lp.shape[-1])
+            vocab_n = (
+                combined_lp.shape[-1]
+                if combined_lp is not None
+                else int(
+                    getattr(getattr(gen_batch.model, "args", None), "vocab_size", 0)
+                    or 0
+                )
+            )
+            _draft_from_copy(gen_batch, state, copied, vocab_n)
         state.next_main = next_main
         state.stats.mtp_head_ms += (time.perf_counter() - t0) * 1000
 
@@ -5785,7 +5852,7 @@ def _run_verify_cycle_chain(
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
             # Report the target row each accepted draft was verified against.
-            state.queue.append((int(draft_ids[j]), combined_lp[j], "draft"))
+            state.queue.append((int(draft_ids[j]), _lp_row(j), "draft"))
         state.queue.append(
             (int(emit_last_id), emit_last_lp, "bonus" if m == k else "verify")
         )
