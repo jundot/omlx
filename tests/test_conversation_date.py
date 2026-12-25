@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The date a chat template prints must not change inside a conversation."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -47,9 +47,9 @@ def clock(monkeypatch):
 
     monkeypatch.setattr(conversation_date, "datetime", Clock)
     monkeypatch.setattr("transformers.utils.chat_template_utils.datetime", Clock)
-    conversation_date._date_by_prompt_digest.clear()
+    conversation_date._rendered_prompts.clear()
     yield Clock
-    conversation_date._date_by_prompt_digest.clear()
+    conversation_date._rendered_prompts.clear()
 
 
 def make_tokenizer(template=TEMPLATE):
@@ -78,13 +78,31 @@ def test_conversation_keeps_its_date_and_new_ones_get_today(clock, template):
     assert render(SECOND) == (
         "Date: 2026-12-23[system]Be brief.[user]one[assistant]ok[user]two"
     )
-    clock.current = datetime(2026, 12, 25, 9, 0)
     third = SECOND + [
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": "three"},
     ]
+    clock.current = datetime(2026, 12, 24, 1, 5)
     assert render(third).startswith("Date: 2026-12-23[")
-    assert render(FIRST).startswith("Date: 2026-12-25[")
+    assert render(FIRST).startswith("Date: 2026-12-24[")
+
+
+def test_conversation_gets_today_after_a_pause(clock):
+    render = make_render()
+    render(FIRST)
+    clock.current = datetime(2026, 12, 24, 8, 0)
+    assert render(SECOND).startswith("Date: 2026-12-24[")
+
+
+def test_date_of_a_conversation_without_pauses_is_at_most_a_day_old(clock):
+    render = make_render()
+    messages = list(FIRST)
+    for _ in range(4 * 48):
+        prompt = render(messages)
+        printed = datetime.fromisoformat(prompt[6:16]).date()
+        assert clock.current.date() - printed <= timedelta(days=1)
+        clock.current += timedelta(minutes=30)
+        messages += SECOND[2:]
 
 
 def test_repeated_prompt_with_example_turns_gets_today(clock):

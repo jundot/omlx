@@ -5212,6 +5212,7 @@ class VLMBatchedEngine(BaseEngine):
             if chat_template_kwargs:
                 template_kwargs.update(chat_template_kwargs)
             _apply_template_thinking_mode(self.model_type, template_kwargs)
+            keep_conversation_date(self._tokenizer, messages, template_kwargs)
 
             try:
                 return apply_chat_template_with_reasoning_effort_fallback(
