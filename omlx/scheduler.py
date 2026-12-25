@@ -17246,6 +17246,7 @@ class Scheduler:
         ):
             should_clear = (
                 should_clear
+                or len(self.running) <= 1
                 or self._should_clear_after_chunk()
                 or mx.get_cache_memory() > self._PRE_STORE_POOL_CLEAR_FLOOR_BYTES
             )
