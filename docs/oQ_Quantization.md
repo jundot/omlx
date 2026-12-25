@@ -129,14 +129,14 @@ Qwen3.8-Flash-Next text-only exports use the mlx-vlm engine to serve text reques
 ## Memory and disk
 
 - Writing needs little memory. Tensors are handled one at a time.
-- Calibration needs the model in memory.
-- If the model does not fit, oQ calibrates on a temporary 4-bit copy. This needs extra disk space while it runs.
+- Calibration usually needs the model in memory. Inkling 2 Small streams one text layer at a time from its original packed checkpoint, carrying AttnRes state between layers; its weights do not need to fit in RAM together.
+- Models without streamed calibration that do not fit use a temporary 4-bit copy. This needs extra disk space while it runs.
 - MiniMax M3 and Qwen4-Exp calibrate one layer at a time.
 - If the model does not fit, some models skip oQe's output check. `oq_imatrix_report.json` records it.
 
 ## Supported models
 
-oQ works with models that mlx-lm or mlx-vlm can load. The source must be the original BF16, FP16, FP8, MXFP8 or Gemma 4 QAT checkpoint. Already quantized MLX models do not work.
+oQ works with models that mlx-lm or mlx-vlm can load. The source must be the original BF16, FP16, FP8, MXFP8 or Gemma 4 QAT checkpoint. Inkling 2's original packed NVFP4/MXFP8 expert checkpoint is also supported. Already quantized MLX models do not work.
 
 - **DeepSeek V4.1:** oQ3, oQ3e, oQ4 and oQ4e, bfloat16 output. oQ4 keeps the original FP4 and FP8 projections.
 - **DeepSeek V4:** no float16 output.

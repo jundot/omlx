@@ -10418,6 +10418,7 @@ class TestStreamedCalibration:
             (None, "qwen3_5_moe", True, False, True),
             (None, "qwen3_5_text", True, False, True),
             (None, "muse_glimmer", True, False, True),
+            (None, "inkling2", True, False, True),
         ],
     )
     def test_selection(self, explicit, kind, over_budget, block_fp8, expected):
@@ -11599,6 +11600,107 @@ class TestInkling2OQ:
         assert mx.allclose(
             logits[..., :120], expected[..., :120], rtol=1e-4, atol=1e-4
         ).item()
+
+    def test_streamed_imatrix_matches_resident(self, inkling2_source, monkeypatch):
+        tokens = mx.array(
+            np.random.default_rng(1).integers(1, 120, (2, 12)), mx.int32
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr(
+            model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+        )
+        model = _inkling2_model(inkling2_source)
+        config = json.loads((inkling2_source / "config.json").read_text())
+        resident, _ = oq._collect_imatrix_from_model(
+            model,
+            object(),
+            config,
+            calib_dataset=oq._OQE_CALIB_DATASET,
+            num_samples=2,
+            seq_length=12,
+        )
+        streamed, metadata = oq._collect_imatrix_streaming(
+            inkling2_source,
+            object(),
+            json.loads(json.dumps(config)),
+            num_samples=2,
+            seq_length=12,
+            calib_data=tokens,
+            require_mtp_entries=False,
+        )
+        assert metadata["load_kind"] == "streaming"
+        assert streamed.keys() == resident.keys()
+        assert any(".mlp.experts." in key for key in streamed)
+        for key, entry in resident.items():
+            np.testing.assert_array_equal(streamed[key].counts, entry.counts)
+            np.testing.assert_allclose(
+                streamed[key].in_sum2, entry.in_sum2, rtol=1e-5, atol=1e-6
+            )
+
+    def test_streamed_sensitivity_matches_resident(self, inkling2_source, monkeypatch):
+        tokens = mx.array(
+            np.random.default_rng(2).integers(1, 120, (2, 12)), mx.int32
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+        monkeypatch.setattr(
+            model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+        )
+        model = _inkling2_model(inkling2_source)
+        config = json.loads((inkling2_source / "config.json").read_text())
+        resident = oq._measure_sensitivity_from_model(
+            model,
+            object(),
+            json.loads(json.dumps(config)),
+            4,
+            calib_dataset="test",
+            num_samples=2,
+            seq_length=12,
+        )
+        streamed = oq._measure_sensitivity_streaming(
+            inkling2_source,
+            json.loads(json.dumps(config)),
+            4,
+            calib_dataset="test",
+            num_samples=2,
+            seq_length=12,
+        )
+        assert streamed.keys() == resident.keys()
+        for layer, score in resident.items():
+            assert streamed[layer] == pytest.approx(score, rel=0.03, abs=0.005)
+
+    def test_streamed_refine_collects_inkling2_expert_grams(
+        self, inkling2_source, monkeypatch
+    ):
+        tokens = mx.array(
+            np.random.default_rng(3).integers(1, 120, (2, 24)), mx.int32
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+        config = json.loads((inkling2_source / "config.json").read_text())
+        experts = int(config["text_config"]["n_routed_experts"])
+        grams, done = {}, []
+
+        class Writer:
+            def process(self, collector, modules, stats):
+                for name in modules:
+                    if name.endswith((".mlp.experts.w13", ".mlp.experts.w2")):
+                        grams[name] = collector.switch_gram(name, 0, experts)
+
+            def layer_done(self, layer_idx):
+                done.append(layer_idx)
+
+        oq._refine_oqe_streamed(
+            str(inkling2_source),
+            config,
+            Writer(),
+            {"skipped_layers": 0},
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+        assert done == list(range(_INK2_LAYERS))
+        assert len(grams) == 2 * _INK2_LAYERS
+        assert all(mx.isfinite(gram).all().item() for gram in grams.values())
 
     def test_looped_sensitivity_is_per_layer(self, inkling2_loop_source, monkeypatch):
         tokens = mx.array(np.random.default_rng(1).integers(1, 120, (2, 24)), mx.int32)
