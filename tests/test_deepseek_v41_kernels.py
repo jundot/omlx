@@ -14,7 +14,7 @@ from omlx.patches.deepseek_v41 import (
     kernels,
     routing,
 )
-from omlx.patches.deepseek_v41.gemv import mxfp8_gemv
+from omlx.patches.deepseek_v41.gemv import mxfp8_gemv, mxfp8_gemv_each
 from omlx.patches.deepseek_v41.kernels import (
     packed_index_scores,
     packed_sparse_attention,
@@ -628,6 +628,38 @@ def test_mxfp8_gemv_matches_quantized_matmul(n, k, dtype):
         )
     # Rows spread over a batch axis are separate MLX GEMVs.
     assert mxfp8_gemv(mx.zeros((5, 1, k), dtype), weight, scales) is None
+
+
+@pytest.mark.parametrize(
+    "n,k,dtype",
+    [
+        (256, 1024, mx.bfloat16),
+        (512, 1024, mx.bfloat16),
+        (1280, 5120, mx.bfloat16),
+        (1280, 5120, mx.float16),
+    ],
+)
+@pytest.mark.parametrize("rows", [1, 2, 5, 8, 12, 13, 16])
+def test_mxfp8_gemv_each_matches_single_row_quantized_matmul(n, k, dtype, rows):
+    mx.random.seed(n + k + rows)
+    weight, scales = mx.quantize(
+        mx.random.normal((n, k)) * 0.02, group_size=32, bits=8, mode="mxfp8"
+    )
+    x = mx.random.normal((rows, k)).astype(dtype)
+    actual = mxfp8_gemv_each(x, weight, scales)
+    expected = mx.concatenate(
+        [
+            mx.quantized_matmul(
+                x[r : r + 1], weight, scales, group_size=32, bits=8, mode="mxfp8"
+            )
+            for r in range(rows)
+        ],
+        axis=0,
+    )
+    mx.eval(actual, expected)
+    np.testing.assert_array_equal(
+        actual.astype(mx.float32), expected.astype(mx.float32)
+    )
 
 
 @pytest.mark.parametrize("width,distinct", [(4096, 0), (70000, 0), (9000, 3)])

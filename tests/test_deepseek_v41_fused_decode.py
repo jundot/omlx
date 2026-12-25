@@ -1640,3 +1640,171 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
     mx.eval(b2_lg)
     assert mx.array_equal(b2_lg[0], solo_all).item()
     assert mx.array_equal(b2_lg[1], solo_all).item()
+
+
+def test_verify_rows_uses_project_each_and_reuses_window(monkeypatch):
+    model = verify_exact(build(fmt="mxfp", vocab_size=4096))
+    c = model._config
+    idx = model.layers[1].attn.indexer
+    mx.random.seed(11)
+    qr = mx.random.normal((1, 5, c.q_lora_rank)).astype(mx.bfloat16)
+    each_calls = []
+    real_each = decode_fused._project_each
+
+    def record_each(p, flat):
+        each_calls.append(p)
+        return real_each(p, flat)
+
+    monkeypatch.setattr(decode_fused, "_project_each", record_each)
+    got = decode_fused._rows(idx.wq_b, qr)
+    ref = mx.concatenate([idx.wq_b(qr[:, j : j + 1]) for j in range(5)], 1)
+    mx.eval(got, ref)
+    assert mx.array_equal(got, ref).item()
+    assert each_calls == [idx.wq_b]
+
+    f32_in = mx.random.normal((1, 4, c.q_lora_rank)).astype(mx.float32)
+    got32 = decode_fused._rows(idx.wq_b, f32_in)
+    ref32 = mx.concatenate([idx.wq_b(f32_in[:, j : j + 1]) for j in range(4)], 1)
+    mx.eval(got32, ref32)
+    assert mx.array_equal(got32, ref32).item()
+    assert each_calls == [idx.wq_b]
+
+    cache = model.make_cache()
+    mx.eval(model(mx.array([[3, 5, 7, 9, 11, 13, 15, 17]]), cache=cache))
+    layer_cache = cache[0]
+    layer_cache._mtp_verify_state = {}
+    att = model.layers[0].attn
+    r_n = 3
+    x = mx.random.normal((r_n, c.dim)).astype(mx.bfloat16)
+    q = mx.random.normal((r_n, c.n_heads * c.head_dim)).astype(mx.bfloat16)
+    packed = mx.zeros((r_n, layer_cache[1].shape[-1]), dtype=mx.uint8)
+    cos = mx.ones((r_n, c.rope_head_dim // 2), dtype=mx.float32)
+    sin = mx.zeros((r_n, c.rope_head_dim // 2), dtype=mx.float32)
+    prepared = decode_fused._verify_prepare(
+        att, x, qr[0, :r_n], q, packed, cos, sin, layer_cache, {}, 8, c
+    )
+    assert prepared[0] == "bq"
+    assert layer_cache._mtp_verify_state["window"] is prepared[1]
+
+
+@pytest.mark.parametrize("nb", [2, 5, 8])
+def test_g14_tgx_h2_and_mix_partial_nb_bit_exact(shared_build, nb):
+    """Non-NAX TG-cached half2 GEMVs, wq_b+RoPE, and shared-fn mix_partial_nb_v2
+    must match single-row decode kernels bit-for-bit (0.0 ULP)."""
+    from omlx.patches.deepseek_v41 import decode_moe
+    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+
+    model = shared_build(fmt="mxfp")
+    c = model._config
+    blk = model.layers[0]
+    att = blk.attn
+    rng = np.random.default_rng(70 + nb)
+
+    # 1. Wide MXFP8 gemv_fp8_nb (na >= 2048 -> gemv_fp8_nb_tgx_h2 / pair) vs 1-row gemv_fp8.
+    w_q, w_s = mx.quantize(
+        mx.array(rng.normal(0, 0.05, (2048, 1024)).astype(np.float32)).astype(mx.bfloat16),
+        group_size=32,
+        bits=8,
+        mode="mxfp8",
+    )
+    wide_proj = QuantizedProjection(w_q, w_s, 8, "mxfp8")
+    x_bf = _aq(rng, nb, 1024).astype(mx.bfloat16)
+    got_y, _ = decode_fused.gemv_fp8_nb(x_bf, wide_proj, mma=False)
+    ref_y = mx.stack([decode_fused.gemv_fp8(x_bf[i], wide_proj)[0] for i in range(nb)], 0)
+    mx.eval(got_y, ref_y)
+    assert mx.array_equal(got_y, ref_y).item()
+
+    # 2. wqb_rope_nb (wqb_rope_nb_tgx_h2) vs 1-row wqb_rope.
+    qrq = _aq(rng, nb, c.q_lora_rank).astype(mx.bfloat16)
+    cos = mx.array(rng.normal(0, 1, (nb, c.rope_head_dim // 2)).astype(np.float32))
+    sin = mx.array(rng.normal(0, 1, (nb, c.rope_head_dim // 2)).astype(np.float32))
+    got_q = decode_fused.wqb_rope_nb(att, qrq, cos, sin, c, mma=False)
+    ref_q = mx.stack(
+        [decode_fused.wqb_rope(att, qrq[i], cos[i], sin[i], c) for i in range(nb)], 0
+    )
+    mx.eval(got_q, ref_q)
+    assert mx.array_equal(got_q, ref_q).item()
+
+    # 3. mix_nb (mix_partial_nb_v2 + TPG=256 mix_final_b) vs 1-row mix().
+    res = mx.array(rng.normal(0, 0.5, (nb, c.hc_mult * c.dim)).astype(np.float32)).astype(mx.bfloat16)
+    pre = mx.array(rng.normal(0, 0.5, (nb, c.hc_mult)).astype(np.float32))
+    sub = mx.array(rng.normal(0, 0.5, (nb, c.dim)).astype(np.float32)).astype(mx.bfloat16)
+    post = mx.array(rng.normal(0, 0.5, (nb, c.hc_mult)).astype(np.float32))
+    comb = mx.array(rng.normal(0, 0.5, (nb, c.hc_mult * c.hc_mult)).astype(np.float32))
+    got_m = decode_fused.mix_nb(blk, "ffn", c, res, pre, sub=sub, post=post, comb=comb)
+    ref_m = [
+        decode_fused.mix(blk, "ffn", c, res[i], pre[i], sub=sub[i], post=post[i], comb=comb[i])
+        for i in range(nb)
+    ]
+    for idx_t in range(4):
+        ref_stacked = mx.stack([r[idx_t] for r in ref_m], 0)
+        mx.eval(got_m[idx_t], ref_stacked)
+        assert mx.array_equal(got_m[idx_t], ref_stacked).item()
+
+    # 4. Shiftless half2 decoders fp8_decode4_h2 & fp4_decode8_h2 match fp8_decode4 & fp4_decode8.
+    source = r"""
+        const uint i = thread_position_in_grid.x;
+        half2 h02, h13;
+        fp8_decode4_h2(words8[i], h02, h13);
+        const float2 f02 = float2(h02), f13 = float2(h13);
+        out8[i * 4 + 0] = f02.x; out8[i * 4 + 1] = f13.x;
+        out8[i * 4 + 2] = f02.y; out8[i * 4 + 3] = f13.y;
+        if (i < 2) {
+            half2 p0, p1, p2, p3;
+            fp4_decode8_h2(words4[i], p0, p1, p2, p3);
+            const float2 q0 = float2(p0), q1 = float2(p1), q2 = float2(p2), q3 = float2(p3);
+            out4[i * 8 + 0] = q0.x; out4[i * 8 + 4] = q0.y;
+            out4[i * 8 + 1] = q1.x; out4[i * 8 + 5] = q1.y;
+            out4[i * 8 + 2] = q2.x; out4[i * 8 + 6] = q2.y;
+            out4[i * 8 + 3] = q3.x; out4[i * 8 + 7] = q3.y;
+        }
+    """
+    ref_source = r"""
+        const uint i = thread_position_in_grid.x;
+        float v[8];
+        fp8_decode4(words8[i], v);
+        for (int j = 0; j < 4; ++j) out8[i * 4 + j] = v[j];
+        if (i < 2) {
+            fp4_decode8(words4[i], v);
+            for (int j = 0; j < 8; ++j) out4[i * 8 + j] = v[j];
+        }
+    """
+    k_h2 = mx.fast.metal_kernel(
+        name="v41_test_h2_decoders",
+        input_names=["words8", "words4"],
+        output_names=["out8", "out4"],
+        source=source,
+        header=decode_moe._HEADER,
+    )
+    k_ref = mx.fast.metal_kernel(
+        name="v41_test_ref_decoders",
+        input_names=["words8", "words4"],
+        output_names=["out8", "out4"],
+        source=ref_source,
+        header=decode_moe._HEADER,
+    )
+    codes = np.arange(256, dtype=np.uint8)
+    words8 = mx.array(codes.view(np.uint32))
+    words4 = mx.array(
+        np.array(
+            [sum(n << (4 * j) for j, n in enumerate(range(8 * w, 8 * w + 8))) for w in range(2)],
+            np.uint32,
+        )
+    )
+    o8_h2, o4_h2 = k_h2(
+        inputs=[words8, words4],
+        grid=(64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(256,), (16,)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    o8_ref, o4_ref = k_ref(
+        inputs=[words8, words4],
+        grid=(64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(256,), (16,)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    mx.eval(o8_h2, o4_h2, o8_ref, o4_ref)
+    assert mx.array_equal(o8_h2, o8_ref).item()
+    assert mx.array_equal(o4_h2, o4_ref).item()
