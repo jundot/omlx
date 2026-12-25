@@ -4685,18 +4685,18 @@ class TestSchedulerRotatingBlockAlignment:
             )
 
     @pytest.mark.parametrize(
-        "others,usage_gb,pool_gb,clears",
-        [(1, 10, 1, False), (0, 10, 1, True), (1, 41, 1, True), (1, 10, 3, True)],
+        "requests,usage_gb,pool_gb,clears",
+        [(2, 10, 1, False), (1, 10, 1, True), (2, 41, 1, True), (2, 10, 3, True)],
     )
     def test_deferred_clear_keeps_a_small_pool_while_others_decode(
-        self, mock_model, mock_tokenizer, others, usage_gb, pool_gb, clears
+        self, mock_model, mock_tokenizer, requests, usage_gb, pool_gb, clears
     ):
         gib = 1024**3
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         scheduler._memory_limit_bytes = 40 * gib
         scheduler._current_usage_bytes = MagicMock(return_value=usage_gb * gib)
         scheduler._deferred_clear_at = scheduler._step_counter + 1
-        scheduler.running = {str(i): MagicMock() for i in range(others)}
+        scheduler.running = {str(i): MagicMock() for i in range(requests)}
         with (
             patch.object(mx, "get_cache_memory", return_value=pool_gb * gib),
             patch("omlx.scheduler._sync_and_clear_cache") as clear,
