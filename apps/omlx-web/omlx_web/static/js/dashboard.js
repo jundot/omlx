@@ -594,6 +594,7 @@
             hfModelDetail: null,
             hfModelDetailLoading: false,
             hfDetailTab: 'card',
+            modelDetailController: null,
             // File name -> picked for download, for the detail modal's Files tab.
             hfSelectedFiles: {},
 
@@ -9661,12 +9662,20 @@
 
             // Model detail modal
             async openModelDetail(repoId, tab = 'card') {
+                this.modelDetailController?.abort();
+                const controller = new AbortController();
+                this.modelDetailController = controller;
                 this.hfModelDetailLoading = true;
                 this.hfModelDetail = null;
+                this.msModelDetail = null;
+                this.msModelDetailLoading = false;
                 this.hfDetailTab = tab;
                 this.hfSelectedFiles = {};
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
+                let timedOut = false;
+                const timeoutId = setTimeout(() => {
+                    timedOut = true;
+                    controller.abort();
+                }, 15000);
                 // A download still starts when the file list does not load.
                 const unavailable = (message) => {
                     if (tab !== 'files') {
@@ -9681,28 +9690,39 @@
                 try {
                     const params = new URLSearchParams({ repo_id: repoId });
                     const response = await fetch(`/admin/api/hf/model-info?${params}`, { signal: controller.signal });
+                    if (this.modelDetailController !== controller) return;
                     if (response.ok) {
-                        this.hfModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (this.modelDetailController !== controller) return;
+                        this.hfModelDetail = detail;
                         this.resetHfSelection();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
+                        if (this.modelDetailController !== controller) return;
                         unavailable(data.detail || window.t('js.error.fetch_model_info_failed'));
                     }
                 } catch (err) {
-                    unavailable(err.name === 'AbortError'
+                    if (this.modelDetailController !== controller) return;
+                    unavailable(err.name === 'AbortError' && timedOut
                         ? window.t('js.error.hf_timeout') : window.t('js.error.hf_connect_failed'));
                     console.error('Failed to fetch model info:', err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.hfModelDetailLoading = false;
+                    if (this.modelDetailController === controller) {
+                        this.modelDetailController = null;
+                        this.hfModelDetailLoading = false;
+                    }
                 }
             },
 
             closeModelDetail() {
+                this.modelDetailController?.abort();
+                this.modelDetailController = null;
                 this.hfModelDetail = null;
                 this.hfModelDetailLoading = false;
+                this.hfSelectedFiles = {};
                 this.msModelDetail = null;
                 this.msModelDetailLoading = false;
             },
@@ -10098,24 +10118,38 @@
 
             // MS Model detail modal
             async openMsModelDetail(repoId) {
+                this.modelDetailController?.abort();
+                const controller = new AbortController();
+                this.modelDetailController = controller;
                 this.msModelDetailLoading = true;
                 this.msModelDetail = null;
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 20000);
+                this.hfModelDetail = null;
+                this.hfModelDetailLoading = false;
+                this.hfSelectedFiles = {};
+                let timedOut = false;
+                const timeoutId = setTimeout(() => {
+                    timedOut = true;
+                    controller.abort();
+                }, 20000);
                 try {
                     const params = new URLSearchParams({ model_id: repoId });
                     const response = await fetch(`/admin/api/ms/model-info?${params}`, { signal: controller.signal });
+                    if (this.modelDetailController !== controller) return;
                     if (response.ok) {
-                        this.msModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (this.modelDetailController !== controller) return;
+                        this.msModelDetail = detail;
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
+                        if (this.modelDetailController !== controller) return;
                         this.msError = data.detail || window.t('js.error.fetch_model_info_failed');
                         setTimeout(() => { this.msError = ''; }, 5000);
                     }
                 } catch (err) {
-                    if (err.name === 'AbortError') {
+                    if (this.modelDetailController !== controller) return;
+                    if (err.name === 'AbortError' && timedOut) {
                         this.msError = window.t('js.error.ms_timeout');
                     } else {
                         this.msError = window.t('js.error.ms_connect_failed');
@@ -10124,7 +10158,10 @@
                     console.error('Failed to fetch MS model info:', err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.msModelDetailLoading = false;
+                    if (this.modelDetailController === controller) {
+                        this.modelDetailController = null;
+                        this.msModelDetailLoading = false;
+                    }
                 }
             },
         }
