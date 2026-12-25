@@ -17,6 +17,8 @@ from .head import project_logits
 from .language import Attention, Block, RMSNorm, _rope_table, hc_mixes, hc_post, hc_pre, rope
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
+_DEFAULT_DRAFT_BLOCK_NB = decode_fused.draft_block_nb
+
 # Address-space-agnostic 128-bit vector load helpers for DSpark Metal kernels.
 _DSPARK_VEC_HEADER = r"""
 template <typename T>
@@ -193,10 +195,10 @@ _DSPARK_KV_NORM_ROPE_PACK_3_SRC = r"""
     float sq = simd_sum(x0 * x0);
     if (lane == 0u) red[sg] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float t = (lane < uint(HD / 32)) ? red[lane] : 0.0f;
-        t = simd_sum(t);
-        if (lane == 0u) red[0] = rsqrt_mean_eps(t, float(HD), eps[0]);
+    if (sg == 0u && lane == 0u) {
+        float t = 0.0f;
+        for (uint s = 0u; s < uint(HD / 32); ++s) t += red[s];
+        red[0] = rsqrt_mean_eps(t, float(HD), eps[0]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float rk = red[0];
@@ -232,10 +234,10 @@ _DSPARK_KV_NORM_ROPE_PACK_1_SRC = r"""
     float sq = simd_sum(x0 * x0);
     if (lane == 0u) red[sg] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float t = (lane < uint(HD / 32)) ? red[lane] : 0.0f;
-        t = simd_sum(t);
-        if (lane == 0u) red[0] = rsqrt_mean_eps(t, float(HD), eps[0]);
+    if (sg == 0u && lane == 0u) {
+        float t = 0.0f;
+        for (uint s = 0u; s < uint(HD / 32); ++s) t += red[s];
+        red[0] = rsqrt_mean_eps(t, float(HD), eps[0]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float rk = red[0];
@@ -831,7 +833,8 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     pre = _pre_init(c.hc_mult, batch, width)
     items_per_stage = [item if isinstance(item, list) else [item] for item in cache]
     if (
-        batch * width <= decode_fused.MAX_BATCH
+        decode_fused.draft_block_nb is _DEFAULT_DRAFT_BLOCK_NB
+        and batch * width <= decode_fused.MAX_BATCH
         and all(
             decode_fused.supported(stage, stage._config)
             and all(

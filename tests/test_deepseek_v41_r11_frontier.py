@@ -36,6 +36,12 @@ from omlx.patches.deepseek_v41.quantization import (
 )
 
 
+def _assert_bit_equal(a: mx.array, b: mx.array) -> None:
+    """Bitwise equality check supporting mx.bfloat16 (no NumPy PEP 3118 failure)."""
+    assert a.shape == b.shape and a.dtype == b.dtype
+    assert bool(mx.array_equal(a, b).item())
+
+
 def _make_mxfp8_proj(out_dim: int, in_dim: int, seed: int) -> QuantizedProjection:
     mx.random.seed(seed)
     w = (mx.random.normal((out_dim, in_dim)) * 0.05).astype(mx.bfloat16)
@@ -128,7 +134,7 @@ def test_woa_nb_tgx_pair_exact_0ulp_parity(nb, x_dtype):
         output_dtypes=[x_dtype],
     )[0].reshape(nb, rows)
     mx.eval(out_tgx, out_ref)
-    np.testing.assert_array_equal(out_tgx, out_ref)
+    _assert_bit_equal(out_tgx, out_ref)
 
     # Also verify _WOA_BF16_NB_TGX_PAIR (Trellis path) is 0.0 ULP bit-exact.
     bf_name = (
@@ -153,7 +159,7 @@ def test_woa_nb_tgx_pair_exact_0ulp_parity(nb, x_dtype):
         output_dtypes=[mx.bfloat16],
     )[0]
     mx.eval(y_tgx, y_ref)
-    np.testing.assert_array_equal(y_tgx, y_ref)
+    _assert_bit_equal(y_tgx, y_ref)
 
 
 @pytest.mark.parametrize("nb", [2, 6, 8])
@@ -176,8 +182,8 @@ def test_gemv_fp8_nb_tgx_qakv_3wave_exact_0ulp(nb, x_dtype):
         output_dtypes=[mx.bfloat16, mx.bfloat16],
     )
     mx.eval(ya, yb, ref_a, ref_b)
-    np.testing.assert_array_equal(ya, ref_a.reshape(nb, 1280))
-    np.testing.assert_array_equal(yb, ref_b.reshape(nb, 512))
+    _assert_bit_equal(ya, ref_a.reshape(nb, 1280))
+    _assert_bit_equal(yb, ref_b.reshape(nb, 512))
 
 
 @pytest.mark.parametrize("nb", [1, 6, 8, 12])
@@ -200,21 +206,24 @@ def test_wqb_rope_mma_ks1_fast_path_batch_invariant(nb):
         axis=0,
     )
     mx.eval(out, singles)
-    np.testing.assert_array_equal(out, singles)
+    _assert_bit_equal(out, singles)
 
 
 def test_dspark_fused_kv_norm_rope_pack3_parity():
     mx.random.seed(1108)
     hd, rd, r = 512, 64, 5
-    c = ModelConfig(head_dim=hd, rope_head_dim=rd, norm_eps=1e-6)
+    c = ModelConfig(q_lora_rank=256, head_dim=hd, rope_head_dim=rd, norm_eps=1e-6)
     stages = []
     for s in range(3):
         wkv = _make_mxfp8_proj(hd, 256, seed=1110 + s)
+        qn = RMSNorm(c.q_lora_rank, c.norm_eps)
         kn = RMSNorm(hd, c.norm_eps)
         kn.weight = (mx.ones((hd,)) + mx.random.normal((hd,)) * 0.05).astype(
             mx.bfloat16
         )
-        stages.append(SimpleNamespace(attn=SimpleNamespace(wkv=wkv, kv_norm=kn)))
+        stages.append(
+            SimpleNamespace(attn=SimpleNamespace(wkv=wkv, q_norm=qn, kv_norm=kn))
+        )
     pq = quantize_activation(mx.random.normal((r, 256)).astype(mx.bfloat16))
     rope_params = (
         c.rope_head_dim,
@@ -228,22 +237,17 @@ def test_dspark_fused_kv_norm_rope_pack3_parity():
     pks = dspark.fused_kv_pack_stages(stages, pq, cos_t, sin_t, c)
     mx.eval(*pks)
     assert len(pks) == 3
+    qa_dummy = mx.zeros((r, c.q_lora_rank), dtype=mx.bfloat16)
+    cos_2d = cos_t.reshape(r, rd // 2)
+    sin_2d = sin_t.reshape(r, rd // 2)
     for s in range(3):
         kv_raw = decode_fused.gemv_fp8_nb(pq, stages[s].attn.wkv, mma=(r >= 2))[0]
-        kv_ref = quantize_activation(
-            rope(
-                stages[s].attn.kv_norm(kv_raw[None]),
-                range(10, 10 + r),
-                c,
-                False,
-            )
-        )[0]
-        pk_ref = pack_activation(kv_ref)
-        mx.eval(pk_ref)
-        assert pks[s].shape == pk_ref.shape
-        np.testing.assert_array_equal(
-            np.asarray(pks[s])[:, hd:], np.asarray(pk_ref)[:, hd:]
+        # Bit-exact 0.0 ULP comparison against decode_fused.attn_mid_nb (single-pass pack).
+        _, _, pk_mid = decode_fused.attn_mid_nb(
+            stages[s].attn, qa_dummy, kv_raw, cos_2d, sin_2d, c
         )
+        mx.eval(pk_mid)
+        _assert_bit_equal(pks[s], pk_mid)
 
 
 @pytest.mark.parametrize("mode", ["peaked", "flat", "ties", "large_range"])
@@ -303,8 +307,8 @@ def test_markov_cauchy_schwarz_pruned_exact_0ulp(mode, depth):
     ref_embs_arr = mx.stack(ref_embs, axis=1)
     mx.eval(ref_drafts_arr, ref_embs_arr)
 
-    np.testing.assert_array_equal(drafts, ref_drafts_arr)
-    np.testing.assert_array_equal(embs, ref_embs_arr)
+    _assert_bit_equal(drafts, ref_drafts_arr)
+    _assert_bit_equal(embs, ref_embs_arr)
     if mode == "ties":
         np.testing.assert_array_equal(
             np.asarray(drafts), np.full((depth,), 17, dtype=np.uint32)
