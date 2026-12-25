@@ -179,7 +179,9 @@ class BaseBenchmark(ABC):
         if all_matches:
             return all_matches[-1]
 
-        if stripped[0].upper() in valid_upper:
+        if stripped[0].upper() in valid_upper and not re.match(
+            r"[A-Za-z]{2}", stripped
+        ):
             return stripped[0].upper()
 
         ascii_matches = re.findall(
