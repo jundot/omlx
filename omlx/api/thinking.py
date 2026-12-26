@@ -12,9 +12,12 @@ their chain-of-thought reasoning in <think>...</think> tags.
 import json
 import re
 from collections.abc import Callable, Sequence
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 from ..utils.tokenizer import is_gemma4_model, is_qwen3_model
+
+if TYPE_CHECKING:
+    from .tool_calling import ToolCallStreamFilter
 
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
@@ -204,12 +207,39 @@ def prompt_opens_thinking(
     return True, think_tag
 
 
+_THINK_TAG_LT = re.compile(r"<(?=/?think>)")
+_MASKED_LT = "<\0"
+
+
+def _mask_call_tags(text: str, calls: "ToolCallStreamFilter", start: int = 0) -> str:
+    """Return ``text[start:]`` with the think tags inside tool calls hidden."""
+    parts = []
+    pos = start
+    for begin, end in calls.call_spans(text):
+        if end <= pos:
+            continue
+        begin = max(begin, pos)
+        parts.append(text[pos:begin])
+        parts.append(_THINK_TAG_LT.sub(_MASKED_LT, text[begin:end]))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def strip_thinking_blocks(text: str, calls: "ToolCallStreamFilter") -> str:
+    """Remove think blocks, keeping the think tags inside tool calls."""
+    masked = _mask_call_tags(text, calls)
+    stripped = re.sub(r"<think>.*?</think>", "", masked, flags=re.DOTALL)
+    return stripped.replace(_MASKED_LT, "<")
+
+
 def extract_thinking(
     text: str,
     *,
     truncated: bool = False,
     start_in_thinking: bool = False,
     leading_only: bool = False,
+    calls: Optional["ToolCallStreamFilter"] = None,
 ) -> Tuple[str, str]:
     """Extract thinking and content from complete text.
 
@@ -243,13 +273,14 @@ def extract_thinking(
 
     With ``leading_only=True`` (see ``leading_thinking_only``) only a block at
     the start of ``text`` is thinking, up to its first close tag; every later
-    tag is content.
+    tag is content. Without it, ``calls`` keeps the tags inside tool calls.
 
     Args:
         text: Complete model output text.
         truncated: Keep unfinished thinking in its channel on length termination.
         start_in_thinking: The prompt opened a think block before ``text``.
         leading_only: Only a block at the start of ``text`` is thinking.
+        calls: Recognizes the tool calls, when the request has tools.
 
     Returns:
         Tuple of (thinking_content, regular_content).
@@ -264,6 +295,15 @@ def extract_thinking(
 
     if leading_only:
         return _extract_leading_thinking(text, truncated, start_in_thinking)
+
+    if calls is not None:
+        thinking, content = extract_thinking(
+            _mask_call_tags(text, calls), truncated=truncated
+        )
+        return (
+            thinking.replace(_MASKED_LT, "<"),
+            content.replace(_MASKED_LT, "<"),
+        )
 
     thinking_parts = []
     remaining = text
@@ -346,7 +386,12 @@ class ThinkingParser:
         t, c = parser.finish()
     """
 
-    def __init__(self, start_in_thinking: bool = False, leading_only: bool = False):
+    def __init__(
+        self,
+        start_in_thinking: bool = False,
+        leading_only: bool = False,
+        calls: Optional["ToolCallStreamFilter"] = None,
+    ):
         self._in_thinking: bool = start_in_thinking
         self._buffer: str = ""  # Buffer for potential partial tags
         # Leading-only (see ``leading_thinking_only``): tags count until the
@@ -363,6 +408,11 @@ class ThinkingParser:
         self._close_seen: bool = False
         self._thinking_accumulated: List[str] = []
         self._content_emitted: bool = False
+        # Follows the content, so a think tag inside an open tool call is held
+        # until the call closes or the stream ends.
+        self._calls = None if leading_only else calls
+        self._content_parts: list[str] = []
+        self._held: list[str] = []
 
     def feed(self, text: str) -> Tuple[str, str]:
         """Feed a text chunk, return (thinking_delta, content_delta).
@@ -382,15 +432,38 @@ class ThinkingParser:
 
         thinking_out = []
         content_out = []
+        tracked = 0
 
         i = 0
         while i < len(text):
+            if self._held:
+                self._calls.feed(text[i])
+                self._held.append(text[i])
+                i += 1
+                if not self._calls.in_call:
+                    content_out.extend(self._held)
+                    tracked = len(content_out)
+                    self._held = []
+                continue
             if self._tags_done:
                 content_out.append(text[i:])
                 break
             if text[i] == '<':
                 # Check if this could be a tag start
                 remaining = text[i:]
+
+                if (
+                    self._calls is not None
+                    and not self._in_thinking
+                    and remaining.startswith((_OPEN_TAG, _CLOSE_TAG))
+                ):
+                    self._calls.feed("".join(content_out[tracked:]))
+                    tracked = len(content_out)
+                    if self._calls.in_call and not self._calls.quotes_opener(remaining):
+                        self._calls.feed("<")
+                        self._held.append("<")
+                        i += 1
+                        continue
 
                 # Leading-only output opens its block only before any text,
                 # which also takes the scheduler's prefix of a prompt-opened block.
@@ -445,6 +518,9 @@ class ThinkingParser:
 
         thinking_delta = "".join(thinking_out)
         content_delta = "".join(content_out)
+        if self._calls is not None:
+            self._calls.feed("".join(content_out[tracked:]))
+            self._content_parts.append(content_delta)
         if thinking_delta:
             self._thinking_accumulated.append(thinking_delta)
         if content_delta:
@@ -470,6 +546,20 @@ class ThinkingParser:
             Tuple of (thinking_text, content_text) from remaining buffer
             (plus recovered content if applicable).
         """
+        if self._held:
+            # The call never closed live; split it as non-streaming does.
+            content = "".join(self._content_parts)
+            text = content + "".join(self._held) + self._buffer
+            masked = _mask_call_tags(text, self._calls, len(content))
+            self._calls, self._held, self._buffer = None, [], ""
+            released = self.feed(masked)
+            rest = self.finish(truncated=truncated, has_tool_calls=has_tool_calls)
+            thinking, answer = (
+                (first + last).replace(_MASKED_LT, "<")
+                for first, last in zip(released, rest)
+            )
+            return (thinking, answer)
+
         partial = self._buffer
         self._buffer = ""
 
