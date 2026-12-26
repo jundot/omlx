@@ -5510,6 +5510,20 @@ def _try_run_verify_cycle_tree(
         or not callable(getattr(host, "mtp_tree_commit", None))
     ):
         return False
+    # Under SSD MoE expert offload, expanding verify width from 6 -> 12..16
+    # multiplies cold-expert union misses per cycle unless explicitly opted in.
+    import os
+
+    if os.environ.get("OMLX_V41_TREE_VERIFY", "") != "1":
+        layers = getattr(host, "layers", None) or getattr(
+            getattr(host, "model", None), "layers", ()
+        )
+        if any(
+            type(getattr(getattr(layer, "ffn", None), "experts", None)).__name__
+            == "OffloadedExpert"
+            for layer in layers
+        ):
+            return False
 
     k = int(state.drafts.shape[0])
     sam_branches = state.draft_sam_branches or []
