@@ -52,7 +52,13 @@
 
 ### App macOS
 
-Scarica il file `.dmg` da [Releases](https://github.com/jundot/omlx/releases), trascina l'app in Applicazioni e il gioco è fatto. L'app integra l'aggiornamento automatico, quindi per le versioni successive basta un clic. L'app macOS installa anche `~/.omlx/bin/omlx`, un leggero shim della CLI che permette ai comandi da terminale e a Comandi Rapidi di Apple di controllare il server gestito dall'app.
+Installa con Homebrew (senza aggiungere tap):
+
+```bash
+brew install --cask omlx
+```
+
+Oppure scarica il file `.dmg` da [Releases](https://github.com/jundot/omlx/releases), trascina l'app in Applicazioni e il gioco è fatto. L'app integra l'aggiornamento automatico, quindi per le versioni successive basta un clic. L'app macOS installa anche `~/.omlx/bin/omlx`, un leggero shim della CLI che permette ai comandi da terminale e a Comandi Rapidi di Apple di controllare il server gestito dall'app.
 
 ### Homebrew
 
