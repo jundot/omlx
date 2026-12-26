@@ -3,15 +3,20 @@
 
 import logging
 import uuid
+from typing import Any
 
 from pydantic import ValidationError
 
 from .openai_models import FunctionCall, ToolCall
+from .tool_calling import normalize_tool_call_numeric_arguments
 
 logger = logging.getLogger(__name__)
 
 
-def convert_parser_tool_calls(tool_calls: list[dict] | None) -> list[ToolCall]:
+def convert_parser_tool_calls(
+    tool_calls: list[dict] | None,
+    tools: list[Any] | None = None,
+) -> list[ToolCall]:
     """Convert parser-emitted tool-call dicts into validated OpenAI ToolCalls.
 
     Parser output comes from model text and can contain malformed JSON
@@ -48,4 +53,5 @@ def convert_parser_tool_calls(tool_calls: list[dict] | None) -> list[ToolCall]:
                 snippet,
             )
             continue
+    normalize_tool_call_numeric_arguments(converted, tools)
     return converted
