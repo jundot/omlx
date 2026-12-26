@@ -22,7 +22,7 @@ from omlx.patches.glm_moe_dsa.indexer_nax import (
     nax_indexer_available,
 )
 
-from . import qsa_nax
+from . import qsa_nax, qsa_rows
 
 IndexKeyNorm = Callable[[mx.array], mx.array]
 IndexRoPE = Callable[[mx.array, mx.array], mx.array]
@@ -1808,6 +1808,27 @@ def _native_sparse_gqa_attention(
     """Consume Qwen's selected rows directly in the exact native GQA kernel."""
 
     global _NATIVE_QSA_MAIN_DISABLED, _NATIVE_QSA_MAIN_PROVEN
+    if (
+        isinstance(keys, mx.array)
+        and queries.dtype == keys.dtype == values.dtype
+        and queries.shape[0] == 1
+        and qsa_rows.takes(
+            queries.shape[1],
+            keys.shape[1],
+            queries.shape[-1],
+            qsa_nax.COMPRESS,
+            queries.dtype,
+        )
+    ):
+        return qsa_rows.attend_blocks(
+            queries,
+            keys,
+            values,
+            mx.contiguous(selected_blocks[0].astype(mx.uint32)),
+            q_offset,
+            queries.shape[-1] ** -0.5,
+            prompt=queries.shape[2] >= _NATIVE_MAIN_MIN_ROWS,
+        )
     if _NATIVE_QSA_MAIN_DISABLED:
         return None
     if (

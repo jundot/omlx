@@ -391,6 +391,11 @@ class ConfidenceSizer:
     up live. Text keeps its kind over many blocks and the drafts a cycle
     accepts tell the kinds apart, so the wide block is drafted while the
     running mean of accepted drafts is high and the fixed cycle runs otherwise.
+    A sampled request starts wide once the fixed cycle has been timed at its
+    context, and stays wide while the share of its drafts that is accepted gives
+    the most tokens per ms to a depth past the fixed one, and no fewer than each
+    fixed depth timed so far. ``CUT_GAIN`` is what cutting each block by its own
+    confidences adds to the best single depth.
     Where a live window at the fixed depth costs much more than the fixed
     cycle itself, as on a target whose attention computes every row of a long
     context, no acceptance pays for it and the fixed cycle stays.
@@ -433,6 +438,10 @@ class ConfidenceSizer:
     SHARP_RATE = 0.05
     SHARP_PRIOR = 16.0
     SHARP_MEMORY = 0.98
+    HIT_START = 0.65
+    HIT_RATE = 0.05
+    WIDE_TRIALS = 4
+    CUT_GAIN = 1.08
     ACCEPTED_RATE = 0.15
     ACCEPTED_START = 1.5
     WIDE_FROM = 1.9
@@ -463,7 +472,9 @@ class ConfidenceSizer:
         self.context = int(context)
         self.max_depth = max(1, int(max_depth))
         self.base_depth = max(1, min(int(base_depth), self.max_depth))
-        self.sizes_next = self.reads
+        self._hits = self.HIT_START
+        self._trials = self.WIDE_TRIALS
+        self.sizes_next = self.reads or (not self.greedy and self._window_pays())
         self.wide_block = False
         self._sparse = False
         self._accepted = self.ACCEPTED_START
@@ -590,8 +601,28 @@ class ConfidenceSizer:
                 and self._deep_affordable()
             )
             return
+        if not self.greedy:
+            for hit in (1.0,) * int(accepted) + (0.0,) * (accepted < verified):
+                self._hits += self.HIT_RATE * (hit - self._hits)
+            self._trials -= self.sizes_next
+            self.sizes_next = self._window_pays()
+            return
         bar = self.WIDE_UNTIL if self.sizes_next else self.WIDE_FROM
         self.sizes_next = self._accepted >= bar and self._affordable()
+
+    def _window_pays(self) -> bool:
+        fixed = self.stats.table(self.context)[0]
+        if self._trials > 0 or not fixed:
+            return bool(fixed)
+        expected = [1.0]
+        for depth in range(1, self.max_depth + 1):
+            expected.append(expected[-1] + self._hits**depth)
+        costs = self._costs()
+        rates = [expected[d] / costs[d] for d in range(1, self.max_depth + 1)]
+        best = max(rates)
+        return best > max(rates[: self.base_depth]) and self.CUT_GAIN * best >= max(
+            expected[d] / ms for d, (ms, _) in fixed.items()
+        )
 
     def _affordable(self) -> bool:
         fixed, wide = self.stats.table(self.context)

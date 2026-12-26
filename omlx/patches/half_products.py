@@ -15,6 +15,7 @@ from contextvars import ContextVar
 
 import mlx.core as mx
 
+from omlx.patches import prompt_tiles
 from omlx.utils.hardware import get_apple_gpu_generation
 
 _MIN_ROWS = 64
@@ -34,15 +35,26 @@ def _from_half(x):
     return x.astype(mx.bfloat16) * _RANGE
 
 
+def _narrow(x, w, scales, biases, transpose=True, mode="affine", **layout):
+    if not transpose or mode != "affine" or layout.keys() != {"bits", "group_size"}:
+        return None
+    return prompt_tiles.narrow_product(x, w, scales, biases, **layout)
+
+
 def _on_half_operands(product):
     @functools.wraps(product)
     def call(x, w, scales=None, biases=None, *args, **kwargs):
         if not (
             _ACTIVE.get()
-            and w.shape[-2] >= _MIN_OUTPUTS
             and isinstance(biases, mx.array)
             and x.dtype == scales.dtype == biases.dtype == mx.bfloat16
         ):
+            return product(x, w, scales, biases, *args, **kwargs)
+        if w.ndim == 2 and not args:
+            out = _narrow(x, w, scales, biases, **kwargs)
+            if out is not None:
+                return out
+        if w.shape[-2] < _MIN_OUTPUTS:
             return product(x, w, scales, biases, *args, **kwargs)
         out = product(
             _to_half(x),
