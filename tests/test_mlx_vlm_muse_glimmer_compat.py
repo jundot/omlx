@@ -14,6 +14,11 @@ import importlib
 from pathlib import Path
 
 import pytest
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.processors import TemplateProcessing
+from transformers import PreTrainedTokenizerFast
 
 try:
     import mlx.core as mx
@@ -182,6 +187,31 @@ def test_image_processor_patch_layout_and_grid(applied):
     # Temporal copies are adjacent within each flattened patch.
     first = output["pixel_values"][0].reshape(2, 3, 14, 14)
     np.testing.assert_array_equal(first[0], first[1])
+
+
+def test_image_prompt_keeps_the_single_template_bos(applied):
+    from mlx_vlm.models.muse_glimmer.processing_muse_glimmer import (
+        MuseGlimmerImageProcessor,
+        MuseGlimmerProcessor,
+    )
+    from mlx_vlm.utils import prepare_inputs
+
+    special = ["<bos>", "<|patch|>", "<|image_start|>", "<|image_end|>"]
+    vocab = {token: i for i, token in enumerate(["<unk>", *special, "hi"])}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    backend.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", vocab["<bos>"])]
+    )
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<unk>")
+    tokenizer.add_special_tokens({"additional_special_tokens": special})
+    processor = MuseGlimmerProcessor(MuseGlimmerImageProcessor(), tokenizer)
+
+    text = prepare_inputs(processor, prompts=["<bos>hi"])
+    image = prepare_inputs(
+        processor, images=[Image.new("RGB", (28, 28))], prompts=["<bos>hi<|patch|>"]
+    )
+    assert text["input_ids"].tolist() == [[1, 5]]
+    assert image["input_ids"].tolist() == [[1, 5, 3, 2, 4]]
 
 
 @pytest.mark.parametrize(
