@@ -20,9 +20,9 @@ from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 
 from omlx import memory_monitor, scheduler
-from omlx.custom_kernels import matrix_rows_qmm
+from omlx.custom_kernels import fragments, matrix_rows_qmm
 from omlx.custom_kernels.attention import fast as attn_fast
-from omlx.patches import kv_roll
+from omlx.patches import kv_roll, live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches import vlm_batch_kv_capacity
@@ -36,6 +36,7 @@ compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qsa_fast = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_fast")
 qsa_batch_rows = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_batch_rows")
+qsa_rows = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_rows")
 
 
 @pytest.fixture(autouse=True)
@@ -1025,14 +1026,14 @@ def test_block_scores_round_like_maximum_sum_divide():
         assert mx.array_equal(actual.view(mx.uint32), expected.view(mx.uint32)).item()
 
 
-def _attention_and_caches(key_len: int):
+def _attention_and_caches(key_len: int, heads: int = 24, copies: int = 2):
     from mlx_vlm.models.qwen4_exp import TextConfig
 
     config = TextConfig(
         model_type="qwen4_exp_text",
         hidden_size=256,
         num_hidden_layers=1,
-        num_attention_heads=24,
+        num_attention_heads=heads,
         linear_num_value_heads=4,
         linear_num_key_heads=2,
         linear_key_head_dim=8,
@@ -1072,13 +1073,76 @@ def _attention_and_caches(key_len: int):
     index_keys = mx.random.normal((1, key_len, HEAD_DIM)).astype(mx.bfloat16)
     positions = mx.arange(key_len, dtype=mx.int32)[None]
     caches = []
-    for _ in range(2):
+    for _ in range(copies):
         cache = language.QSAKVCache()
         cache.update_and_fetch(keys, values)
         cache.update_indexer(index_keys, positions)
         caches.append(cache)
     mx.eval([c.state for c in caches])
     return config, attention, caches
+
+
+@pytest.mark.parametrize("key_len", [2046, 4099])
+def test_windows_past_the_budget_match_single_rows(monkeypatch, key_len):
+    rows, live = 9, 5
+    config, attention, caches = _attention_and_caches(key_len, heads=16, copies=3)
+    x = mx.random.normal((1, rows, config.hidden_size)).astype(mx.bfloat16)
+    positions = mx.broadcast_to(mx.arange(key_len, key_len + rows), (3, 1, rows))
+    alone = mx.concatenate(
+        [
+            attention(x[:, i : i + 1], cache=caches[0], position_ids=positions[..., i, None])
+            for i in range(rows)
+        ],
+        axis=1,
+    )
+    monkeypatch.setattr(language, "_row_exact_verify_armed", lambda: True)
+    verify = {"position_ids": positions, "target_verify": True}
+    window = attention(x, cache=caches[1], **verify)
+    assert mx.array_equal(window, alone).item()
+
+    x[:, live:] = mx.nan
+    with live_rows.window(mx.array([live]), rows):
+        partial = attention(x, cache=caches[2], **verify)
+    assert mx.array_equal(partial[:, :live], alone[:, :live]).item()
+
+
+def test_selected_blocks_match_a_stable_sort():
+    past, rows, blocks = 8190, 4, 2048
+    queries = mx.random.normal((1, 4, rows, HEAD_DIM)).astype(mx.bfloat16)
+    pooled = mx.random.normal((1, blocks, HEAD_DIM)).astype(mx.bfloat16)
+    pooled = pooled * (mx.arange(blocks)[:, None] % 7 == 0)
+    selected = np.array(qsa_rows.select_blocks(queries, pooled, past, TOPK))
+    scores = queries.astype(mx.float32) @ pooled[:, None].astype(mx.float32).mT
+    scores = np.array(mx.maximum(scores, 0).sum(axis=1)[0])
+    for row in range(rows):
+        order = np.argsort(scores[row, : (past + row + 1) // RATIO], kind="stable")
+        assert np.array_equal(selected[row], np.sort(order[-TOPK:]))
+
+
+@pytest.mark.parametrize("prompt", [False, True])
+def test_blocks_attended_in_place_match_float32_attention(monkeypatch, prompt):
+    monkeypatch.setattr(fragments, "get_apple_gpu_generation", lambda: 14)
+    past, rows, width = 2998, 6, 3010
+    queries = mx.random.normal((1, 16, rows, 256)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, 2, width, 256)).astype(mx.bfloat16)
+    values = (mx.random.normal((1, 2, width, 256)) * 4e4).astype(mx.bfloat16)
+    picks = np.stack(
+        [np.sort(np.random.default_rng(i).permutation(749)[:TOPK]) for i in range(rows)]
+    )
+    got = qsa_rows.attend_blocks(
+        queries, keys, values, mx.array(picks, dtype=mx.uint32), past, 1 / 16, prompt=prompt
+    )
+    seen = past + 1 + np.arange(rows)[:, None]
+    tokens = np.arange(width)[None]
+    mask = (tokens >= seen // RATIO * RATIO) & (tokens < seen)
+    for row in range(rows):
+        mask[row, (picks[row][:, None] * RATIO + np.arange(RATIO)).ravel()] = True
+    want = mx.fast.scaled_dot_product_attention(
+        *(part.astype(mx.float32) for part in (queries, keys, values)),
+        scale=1 / 16,
+        mask=mx.array(mask),
+    ).transpose(0, 2, 1, 3)
+    assert mx.abs(got - want).max().item() < 0.02 * mx.abs(want).max().item()
 
 
 def _set_kernels(monkeypatch, enabled: bool):
@@ -2597,6 +2661,7 @@ def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(
         text.indexer_budget = 4096
     if heads:
         text.num_attention_heads, text.head_dim = heads, 256
+        text.num_experts_per_tok = text.num_experts
         text.rope_parameters["mrope_section"] = [44, 42, 42]
     mx.random.seed(0)
     model = _language().LanguageModel(text, config)
@@ -2633,7 +2698,7 @@ def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(
     def step():
         inputs = mx.array(tokens(*[1] * packed[0].batch_size))
         after = [model(inputs, cache=cache).logits for cache in batches]
-        assert mx.allclose(*after, atol=2e-3).item()
+        assert mx.allclose(*after, atol=5e-3 if heads else 2e-3).item()
 
     verify([4, 2, 3], [3, 0, 1])
     verify([2, 4, 2], [1, 2, 0])

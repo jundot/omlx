@@ -286,6 +286,16 @@ class TestConditionalChunkClear:
         s._current_usage_bytes = lambda: 100
         assert s._should_clear_after_chunk()
 
+    @pytest.mark.parametrize("usage, clears", [(99, False), (100, True)])
+    def test_a_short_prompt_keeps_a_small_pool_below_the_soft_watermark(
+        self, usage, clears
+    ):
+        s = _make_scheduler()
+        s._memory_limit_bytes = 100
+        s._current_usage_bytes = lambda: usage
+        with patch("omlx.scheduler.mx.get_cache_memory", return_value=1):
+            assert s._should_clear_prompt_pool(8) is clears
+
 
 class TestStepGating:
     def test_step_skips_chunk_advance_while_debt_outstanding(self):

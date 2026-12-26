@@ -2093,8 +2093,9 @@ class TestPrefillAbortInterrupt:
         result = scheduler._check_pending_aborts_for_uids([0])
         assert result == []
 
+    @pytest.mark.parametrize("step, clears", [(2, 2), (3, 1)])
     def test_external_prefill_abort_reclaims_metal_before_raise(
-        self, mock_model, mock_tokenizer
+        self, mock_model, mock_tokenizer, step, clears
     ):
         """Aborted external prefill must clear transients before unwinding."""
         from omlx.scheduler import _PrefillAbortedError
@@ -2102,7 +2103,7 @@ class TestPrefillAbortInterrupt:
         scheduler = Scheduler(
             model=mock_model,
             tokenizer=mock_tokenizer,
-            config=SchedulerConfig(prefill_step_size=2),
+            config=SchedulerConfig(prefill_step_size=step),
         )
         request = Request(
             request_id="req-prefill-abort",
@@ -2118,7 +2119,10 @@ class TestPrefillAbortInterrupt:
         scheduler.uid_to_request_id[uid] = request.request_id
         scheduler._pending_abort_ids.add(request.request_id)
 
-        with patch.object(scheduler_module, "_sync_and_clear_cache") as clear_cache:
+        with (
+            patch.object(scheduler_module, "_sync_and_clear_cache") as clear_cache,
+            patch.object(mx, "get_cache_memory", return_value=0),
+        ):
             with pytest.raises(_PrefillAbortedError):
                 scheduler._do_external_prefill(
                     request,
@@ -2126,10 +2130,7 @@ class TestPrefillAbortInterrupt:
                     cache,
                 )
 
-        assert clear_cache.call_args_list == [
-            call(scheduler._stream),
-            call(scheduler._stream),
-        ]
+        assert clear_cache.call_args_list == [call(scheduler._stream)] * clears
         assert request._prefill_saved_rope_deltas is None
 
     def test_prefill_abort_cleanup_removes_temp_uid_and_pending_abort(

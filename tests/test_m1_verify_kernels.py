@@ -426,7 +426,7 @@ def test_matrix_rows_match_fp32_and_ignore_the_row_count(
         x, w, scales, biases, bits=bits, group_size=group_size
     )
     assert mx.linalg.norm(whole - ref) < 2e-3 * mx.linalg.norm(ref)
-    for rows in (9, 17):
+    for rows in (6, 17):
         part = matrix_rows_qmm.multiply(
             x[:rows], w, scales, biases, bits=bits, group_size=group_size
         )

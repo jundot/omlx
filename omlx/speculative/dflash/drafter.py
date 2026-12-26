@@ -978,8 +978,7 @@ class DFlashDrafter:
             mx.array([(b + j) % capacity for j in range(n)], dtype=mx.int32)
             for b, n in zip(bases, lengths)
         ]
-        # Fresh wrappers: an index assignment rebinds the wrapped array, and a
-        # predraft must leave the cohort's rings untouched.
+        # Invariant: index assignment rebinds the array; a dropped predraft needs the old positions.
         pos = mx.stop_gradient(cohort.pos)
         for index, (b, n, slots_b) in enumerate(zip(bases, lengths, write_slots)):
             if not n:
@@ -1103,6 +1102,9 @@ class DFlashDrafter:
             ):
                 row.fed = b + n
                 self._remember(row, h_ctx[index : index + 1, :n])
+        elif width <= self.capacity - slots:
+            # Invariant: these rows went to slots whose old positions are never attended.
+            cohort.keys, cohort.values = new_keys, new_values
 
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h[:, 1:])
         if wide:
