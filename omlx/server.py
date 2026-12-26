@@ -2497,6 +2497,30 @@ def _get_ocr_defaults(model_id: str | None) -> dict | None:
     return None
 
 
+def _fallback_default_model_id(model_id: str | None) -> str | None:
+    """Model id that serves ``model_id`` through model_fallback, if any.
+
+    An unknown name has no catalog entry of its own; model_fallback serves it
+    with the current default model, so its context window must come from that
+    model instead of the server-level default.
+    """
+    if not model_id:
+        return None
+    pool = _server_state.engine_pool
+    settings = _server_state.global_settings
+    default_model = _server_state.default_model
+    if pool is None or settings is None or not default_model:
+        return None
+    if not settings.model.model_fallback or model_id == default_model:
+        return None
+    if pool.get_entry(model_id) is not None:
+        return None
+    resolved = resolve_model_id(model_id)
+    if resolved != model_id and pool.get_entry(resolved) is not None:
+        return None
+    return default_model
+
+
 def _configured_max_context_window(model_id: str | None = None) -> int | None:
     """
     Get the configured max context window limit.
@@ -2560,11 +2584,12 @@ def get_max_context_window(model_id: str | None = None) -> int | None:
     its memory budget, and a longer prompt should get the standard context
     overflow error here rather than a failure inside Splash.
     """
-    limit = _configured_max_context_window(model_id)
+    effective_model_id = _fallback_default_model_id(model_id) or model_id
+    limit = _configured_max_context_window(effective_model_id)
     pool = _server_state.engine_pool
-    if not model_id or pool is None:
+    if not effective_model_id or pool is None:
         return limit
-    entry = pool.get_entry(resolve_model_id(model_id))
+    entry = pool.get_entry(resolve_model_id(effective_model_id))
     planned = getattr(getattr(entry, "engine", None), "max_context_tokens", None)
     if isinstance(planned, int) and planned > 0 and (limit is None or planned < limit):
         return planned
