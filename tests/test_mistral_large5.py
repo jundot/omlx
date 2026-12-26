@@ -4,7 +4,7 @@ import base64
 import json
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -13,6 +13,7 @@ import pytest
 from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
@@ -21,6 +22,7 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.model_discovery import estimate_model_size
@@ -2072,3 +2074,43 @@ def test_stacked_images_are_encoded_one_at_a_time() -> None:
 
     assert batches == [1, 1]
     assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()
+
+
+def test_later_turn_encodes_only_the_new_image() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    img = model.config.image_token_index
+    pixels = mx.random.normal((3, 3, 56, 56), key=mx.random.key(0))
+    sizes = mx.array([[56, 56], [28, 56], [56, 28]])
+    ids = mx.array([[1] + [img] * 4 + [2] + [img] * 2 + [3] + [img] * 2])
+    images = [Image.new("RGB", (56, 56), (i, 0, 0)) for i in range(3)]
+    expected = model.get_input_embeddings(ids, pixels, image_sizes=sizes).inputs_embeds
+
+    engine = VLMBatchedEngine("mistral-large5-test")
+    engine._vlm_model = model
+    engine._processor = MagicMock()
+    engine._vision_cache = VisionFeatureSSDCache(cache_dir=None)
+    messages = [{"role": "user", "content": ""}]
+
+    def embed_turn(num_images: int, num_tokens: int) -> mx.array:
+        engine._format_messages_for_vlm_template = MagicMock(
+            return_value=(messages, [(0, num_images)])
+        )
+        inputs = {
+            "input_ids": ids[:, :num_tokens],
+            "pixel_values": pixels[:num_images],
+            "image_sizes": sizes[:num_images],
+        }
+        with patch("mlx_vlm.utils.prepare_inputs", return_value=inputs):
+            return engine._prepare_vision_inputs(messages, images[:num_images])[1]
+
+    embed_turn(2, 8)
+    tower = type(model.vision_tower)
+    with patch.object(
+        tower, "__call__", autospec=True, side_effect=tower.__call__
+    ) as encode:
+        embeds = embed_turn(3, 11)
+
+    assert [c.kwargs["image_sizes"][0].tolist() for c in encode.call_args_list] == [
+        [56, 28]
+    ]
+    assert mx.array_equal(embeds, expected).item()
