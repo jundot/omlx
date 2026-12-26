@@ -326,6 +326,19 @@ def test_fp16_recast_keeps_image_features(applied):
 
     assert bool(mx.array_equal(after, before))
     assert "fp16-recast-lm" in numerics_revision_for_model(model).split(",")
+    # The token only implies the LM recast; check the parameter dtypes directly.
+    from mlx.utils import tree_flatten
+
+    dtypes = {k: v.dtype for k, v in tree_flatten(model.parameters())}
+    lm = {k: d for k, d in dtypes.items() if k.startswith("language_model")}
+    vis = {
+        k: d
+        for k, d in dtypes.items()
+        if k.startswith(("vision_tower.", "vision_adapter.", "vision_projection."))
+    }
+    assert lm and vis
+    assert all(d == mx.float16 for d in lm.values())
+    assert all(d == mx.bfloat16 for d in vis.values())
 
 
 def test_centered_rms_norm_preserves_transformers_fp32_order(applied):
