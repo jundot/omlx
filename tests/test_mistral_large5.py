@@ -1273,6 +1273,146 @@ def test_nano_session_interleave_stops_only_finished_stream(nano_input_stage):
     assert [set(r.offsets) for r in results] == [{2}, {4}]
 
 
+def test_nano_session_priority_bounds_passes_and_preserves_refused_batch(
+    nano_input_stage,
+):
+    available = 0
+    s = NanoSession(*nano_input_stage, lambda: available, 256, None)
+    older = s.submit([3])
+    high = [s.submit([i], interactive=True) for i in (4, 5, 6)]
+    with pytest.raises(RuntimeError, match="Drain queued"):
+        s.generate([[3]], max_tokens=1)
+    with pytest.raises(MemoryError):
+        s.run_next(max_tokens=1)
+    available = 8 << 30
+    replies = iter(mx.array(x) for x in [1, 10, 1, 11, 1, 12, 1, 13])
+    with patch.object(s, "_send"), patch.object(s, "_receive", side_effect=replies):
+        first = s.run_next(max_tokens=1)
+        second = s.run_next(max_tokens=1)
+    assert [r for r, _ in first] == high[:2]
+    assert [r for r, _ in second] == [older, high[2]]
+    assert list(older.tokens()) == [12]
+    assert list(high[2].tokens()) == [13]
+    assert s.run_next(max_tokens=1) == []
+
+
+def test_nano_session_priority_finishes_before_peer_prefill(nano_input_stage):
+    s = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    bulk = s.submit([7, 8])
+    chat = s.submit([3], interactive=True)
+    replies = iter(mx.array(x) for x in [1, 9, 2, 2, 7, 8, 2])
+    frames = []
+    with (
+        patch.object(s, "_send", frames.append),
+        patch.object(s, "_receive", side_effect=replies),
+    ):
+        batch = s.run_next(max_tokens=3)
+    assert [r for r, _ in batch] == [chat, bulk]
+    assert [x.shape[1] for x in frames] == [1, 1, 2, 1, 1]
+    assert list(chat.tokens()) == [9, 2]
+    assert list(bulk.tokens()) == [7, 8, 2]
+    with pytest.raises(RuntimeError, match="one consumer"):
+        list(chat.tokens())
+
+
+def test_nano_session_stream_never_emits_rejected_draft(nano_input_stage, tmp_path):
+    s = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, tmp_path)
+    chat = s.submit([3, 4])
+    later = s.submit([7])
+    replies = iter(mx.array(x) for x in [2, 5, [2, 7, 10], 6, [1, 8, 0], 8, 9])
+    with patch.object(s, "_send"), patch.object(s, "_receive", side_effect=replies):
+        (row,) = s.run_next(max_tokens=4)
+    assert row[0] is chat and row[1].proposed == 3
+    assert list(chat.tokens()) == [5, 6, 8, 9]
+    s.cancel_pending()
+    with pytest.raises(RuntimeError, match="aborted"):
+        list(later.tokens())
+
+
+def test_nano_session_text_hides_reasoning(nano_input_stage):
+    s = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    tokenizer = Tokenizer(
+        WordLevel({"[THINK]": 0, "[/THINK]": 1, "</s>": 2, "private": 3, "41": 4})
+    )
+    tokenizer.add_special_tokens(["[THINK]", "[/THINK]", "</s>"])
+    chat = s.submit([6])
+    replies = iter(mx.array(x) for x in [1, 0, 3, 1, 4, 2])
+    with patch.object(s, "_send"), patch.object(s, "_receive", side_effect=replies):
+        s.run_next(max_tokens=6)
+    assert list(chat.text(tokenizer)) == ["41"]
+
+
+@pytest.mark.parametrize("boundary", ["[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"])
+def test_nano_session_stream_continued_thinking(nano_input_stage, boundary):
+    s = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    tokenizer = Tokenizer(
+        WordLevel({"[THINK]": 0, "[/THINK]": 1, "</s>": 2, "private": 3, "41": 4})
+    )
+    tokenizer.add_special_tokens(["[THINK]", "[/THINK]", "</s>", boundary])
+    continued = s.submit([0, 3])
+    new_turn = s.submit([0, 3, tokenizer.token_to_id(boundary)])
+    replies = iter(mx.array(x) for x in [2, 3, 3, 4, 1, 2, 4, 2])
+    with patch.object(s, "_send"), patch.object(s, "_receive", side_effect=replies):
+        s.run_next(max_tokens=4)
+    assert list(continued.text(tokenizer)) == ["41"]
+    assert list(new_turn.text(tokenizer)) == ["41"]
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_nano_session_closes_each_stream_on_eos(nano_input_stage, early):
+    s = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    first, second = s.submit([3]), s.submit([4])
+    replies = iter([1, 2, 1, 8, 9, 2] if early else [1, 7, 1, 8, 2, 9, 2])
+    closed = []
+
+    def receive():
+        closed.append(first._closed)
+        return mx.array(next(replies))
+
+    with patch.object(s, "_send"), patch.object(s, "_receive", side_effect=receive):
+        s.run_next(max_tokens=3)
+    assert closed.index(True) == (2 if early else 5)
+    assert list(first.tokens()) == ([2] if early else [7, 2])
+    assert list(second.tokens()) == [8, 9, 2]
+
+
+def test_nano_session_stream_guard_failure(nano_input_stage):
+    checks = iter([8 << 30, 8 << 30])
+
+    def check():
+        if (available := next(checks, None)) is None:
+            raise MemoryError("stopped")
+        return available
+
+    s = NanoSession(*nano_input_stage, check, 256, None)
+    request = s.submit([4])
+    replies = iter(mx.array(x) for x in [1, 5])
+    with (
+        patch.object(s, "_send"),
+        patch.object(s, "_receive", side_effect=replies),
+        pytest.raises(MemoryError, match="stopped"),
+    ):
+        s.run_next(max_tokens=1)
+    with pytest.raises(RuntimeError, match="aborted"):
+        list(request.tokens())
+
+
+def test_nano_session_aborts_waiters_on_bad_frame(nano_input_stage):
+    s = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    with pytest.raises(ValueError):
+        s.submit([1], interactive=1)
+    pending = [s.submit([4]) for _ in range(3)]
+    with (
+        patch.object(s, "_send"),
+        patch.object(s, "_receive", return_value=mx.array(5)),
+        pytest.raises(RuntimeError, match="Incomplete Nano prefill"),
+    ):
+        s.run_next(max_tokens=1)
+    for request in pending:
+        with pytest.raises(RuntimeError, match="aborted"):
+            list(request.tokens())
+
+
 def test_nano_session_rejected_draft_matches_serial(nano_input_stage, tmp_path):
     serial = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
     draft = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, tmp_path)

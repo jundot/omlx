@@ -5,17 +5,21 @@ from __future__ import annotations
 
 import struct
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+from queue import SimpleQueue
+from threading import Lock
 from time import perf_counter
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from tokenizers import Tokenizer
+from tokenizers.decoders import DecodeStream
 
 from .nano_mtp import NanoMTP
 
@@ -65,10 +69,62 @@ class NanoResult:
     offsets: tuple[int, ...] = ()
 
 
+class NanoRequest:
+    """Single-consumer stream for an admitted or queued Nano request."""
+
+    def __init__(self, prompt: list[int], interactive: bool, number: int):
+        self._prompt = prompt.copy()
+        self._interactive = interactive
+        self._number = number
+        self._passed = 0
+        self._events: SimpleQueue[int | None] = SimpleQueue()
+        self._reader = Lock()
+        self._closed = False
+
+    def _close(self, *, failed: bool = False) -> None:
+        if not self._closed:
+            self._closed = True
+            self._events.put(-1 if failed else None)
+
+    def tokens(self) -> Iterator[int]:
+        """Read committed IDs, including reasoning and EOS, on a consumer thread."""
+        if not self._reader.acquire(blocking=False):
+            raise RuntimeError("A Nano request has one consumer")
+        while (token := self._events.get()) is not None:
+            if token < 0:
+                raise RuntimeError("Nano request aborted")
+            yield token
+
+    def text(self, tokenizer: Tokenizer) -> Iterator[str]:
+        """Incrementally decode answer text for a Nano chat using a raw tokenizer."""
+        start = tokenizer.token_to_id("[THINK]")
+        stop = tokenizer.token_to_id("[/THINK]")
+        if start is None or stop is None:
+            raise ValueError("Expected Nano reasoning delimiters")
+        boundaries = {start, stop}
+        for name in ("[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"):
+            if (marker := tokenizer.token_to_id(name)) is not None:
+                boundaries.add(marker)
+        hidden = (
+            next((t for t in reversed(self._prompt) if t in boundaries), None) == start
+        )
+        decoder = DecodeStream(skip_special_tokens=True)
+        for token in self.tokens():
+            if token == start:
+                hidden = True
+            elif token == stop:
+                hidden = False
+            elif not hidden:
+                text = decoder.step(tokenizer, token)
+                if text:
+                    yield text
+
+
 @dataclass
 class _Stream:
     cache: list
     length: int
+    request: NanoRequest | None = None
     result: NanoResult = field(default_factory=NanoResult)
 
 
@@ -108,6 +164,8 @@ class NanoSession:
         self.eos = model.config.text_config.eos_token_id
         self.vocab = model.config.text_config.vocab_size
         self.prefixes: dict[int, tuple[list[int], _Checkpoint]] = {}
+        self._pending: list[NanoRequest] = []
+        self._sequence = 0
         self.head = None
         self.predict = mtp_path is not None
         self._agree([max_context, int(self.predict)], [])
@@ -183,8 +241,10 @@ class NanoSession:
             r.first = r.finished
         if len(r.tokens) % 8 == 0:
             self.check()
+        if job.request is not None:
+            job.request._events.put(token)
 
-    def _prefill(self, slot, ids, prefix):
+    def _prefill(self, slot, ids, prefix, request=None):
         previous = self.prefixes.pop(slot, None)
         hit = previous is not None and previous[0] == ids[:prefix]
         if hit:
@@ -197,7 +257,7 @@ class NanoSession:
             cache = self.model.make_cache()
             if self.head:
                 self.head.reset()
-        job = _Stream(cache, len(ids))
+        job = _Stream(cache, len(ids), request)
         offset = prefix if hit else 0
         job.result.reused = offset
         pending = 0
@@ -239,6 +299,8 @@ class NanoSession:
                 ids = pending.result.tokens
                 if len(ids) < limit and ids[-1] != self.eos:
                     ready.append(pending)
+                elif pending.request is not None:
+                    self._finish(pending)
             pending = job
             if job:
                 if self.output:
@@ -292,6 +354,84 @@ class NanoSession:
                     break
                 last = token
 
+    def submit(self, prompt: list[int], *, interactive: bool = False) -> NanoRequest:
+        """Enqueue on both ranks in the same order, on the generation thread."""
+        if type(interactive) is not bool or not isinstance(prompt, list):
+            raise ValueError("Invalid Nano request")
+        self._validate_prompt(prompt, 0, 1)
+        request = NanoRequest(prompt, interactive, self._sequence)
+        self._sequence += 1
+        self._pending.append(request)
+        return request
+
+    def cancel_pending(self) -> None:
+        """Abort all waiting streams on this rank between calls."""
+        for request in self._pending:
+            request._close(failed=True)
+        self._pending.clear()
+
+    def run_next(
+        self, *, max_tokens: int, prefix_length: int = 0
+    ) -> list[tuple[NanoRequest, NanoResult]]:
+        """Drain one batch on both ranks. Read the streams on separate threads.
+
+        Allow at most two newer requests to pass any waiting request. A session
+        with the prediction head uses fixed depth two for one request. Otherwise
+        pair requests, finishing a prioritized interactive request first.
+        Memory refusal before admission leaves the queue available for retry.
+        """
+        waiting = self._pending.copy()
+        passes = {r: r._passed for r in waiting}
+        batch = []
+        for _ in range(min(len(waiting), 1 if self.predict else 2)):
+            index = next(
+                (i for i, r in enumerate(waiting) if r._interactive or passes[r] >= 2),
+                0,
+            )
+            for older in waiting[:index]:
+                passes[older] += 1
+            batch.append(waiting.pop(index))
+        # Agree even on invalid limits before local validation can raise on
+        # one rank and strand its peer at the next collective.
+        plan = [len(self._pending)]
+        for value in (max_tokens, prefix_length):
+            plan.append(
+                value
+                if type(value) is int and 0 <= value <= self.limit
+                else self.limit + 1
+            )
+        for request in batch:
+            plan.extend(
+                [
+                    request._number,
+                    int(request._interactive),
+                    passes[request],
+                    len(request._prompt),
+                ]
+            )
+        self._agree(plan, [])
+        if not batch:
+            return []
+        alternate = len(batch) == 2 and batch[0]._interactive == batch[1]._interactive
+        results = self._generate(
+            [r._prompt for r in batch],
+            max_tokens,
+            prefix_length,
+            2 if self.predict else 0,
+            alternate,
+            batch,
+        )
+        for request in waiting:
+            request._passed = passes[request]
+        self._pending = waiting
+        return list(zip(batch, results, strict=True))
+
+    def _validate_prompt(self, ids, prefix_length, max_tokens):
+        if not prefix_length < len(ids) <= self.limit - max_tokens or any(
+            type(i) is not int or not 0 <= i < self.vocab for i in ids
+        ):
+            raise ValueError("Invalid Nano token or context length")
+
     def generate(
         self,
         prompts: list[list[int]],
@@ -307,6 +447,15 @@ class NanoSession:
         interleaving. All prompts must leave space for the output in max_context.
         Both prompts finish prefill before the serial or alternating decode loop.
         """
+        if self._pending:
+            raise RuntimeError("Drain queued Nano requests first")
+        return self._generate(
+            prompts, max_tokens, prefix_length, prediction_depth, interleave, []
+        )
+
+    def _generate(
+        self, prompts, max_tokens, prefix_length, prediction_depth, interleave, batch
+    ):
         if (
             len(prompts) not in (1, 2)
             or type(max_tokens) is not int
@@ -323,10 +472,7 @@ class NanoSession:
         ):
             raise ValueError("Invalid Nano session settings")
         for ids in prompts:
-            if not prefix_length < len(ids) <= self.limit - max_tokens or any(
-                type(i) is not int or not 0 <= i < self.vocab for i in ids
-            ):
-                raise ValueError("Invalid Nano token or context length")
+            self._validate_prompt(ids, prefix_length, max_tokens)
         keep = set(range(len(prompts)))
         for slot in self.prefixes.keys() - keep:
             del self.prefixes[slot]
@@ -355,25 +501,43 @@ class NanoSession:
             ):
                 raise MemoryError("Insufficient Nano cache budget")
         try:
-            jobs = [
-                self._prefill(i, ids, prefix_length) for i, ids in enumerate(prompts)
-            ]
+            jobs = []
+            for i, ids in enumerate(prompts):
+                job = self._prefill(i, ids, prefix_length, batch[i] if batch else None)
+                jobs.append(job)
+                if (
+                    batch
+                    and not self.predict
+                    and (job.result.tokens[-1] == self.eos or max_tokens == 1)
+                ):
+                    self._finish(job)
+                elif batch and not self.predict and not interleave:
+                    self._alternate([job], max_tokens)
             if self.predict:
                 self._speculate(jobs[0], max_tokens, prediction_depth)
             elif interleave:
                 self._alternate(jobs, max_tokens)
-            else:
+            elif not batch:
                 for job in jobs:
                     self._alternate([job], max_tokens)
-            for job in jobs:
-                end = job.length + len(job.result.tokens) - 1
-                job.result.offsets = tuple(
-                    c.offset for c in _Checkpoint(job.cache, end).attention
-                )
-                if self.head and self.head.position != end:
-                    raise RuntimeError("MTP position drift")
-            self.check()
+            if not batch or self.predict:
+                for job in jobs:
+                    self._finish(job)
+            if not batch:
+                self.check()
             return [job.result for job in jobs]
         except BaseException:
             self.prefixes.clear()
+            self.cancel_pending()
             raise
+
+    def _finish(self, job):
+        end = job.length + len(job.result.tokens) - 1
+        job.result.offsets = tuple(
+            c.offset for c in _Checkpoint(job.cache, end).attention
+        )
+        if self.head and self.head.position != end:
+            raise RuntimeError("MTP position drift")
+        if job.request is not None:
+            self.check()
+            job.request._close()
