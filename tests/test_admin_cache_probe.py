@@ -2,20 +2,75 @@
 """Tests for admin cache probe endpoint (POST /admin/api/cache/probe)."""
 
 import asyncio
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import mlx.core as mx
 import pytest
 from fastapi import HTTPException
 
 import omlx.admin.routes as admin_routes
 import omlx.server  # noqa: F401 — triggers set_admin_getters
-from omlx.cache.paged_cache import compute_block_hash
+from omlx.cache.paged_cache import PagedCacheManager, compute_block_hash
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.model_settings import ModelSettings, merge_chat_template_kwargs
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def test_imported_tail_extends_live_prefix(tmp_path):
+    paged = PagedCacheManager(block_size=4, model_name="m")
+    full = paged.allocate_block()
+    paged.register_block_hash(full, [1, 2, 3, 4], None)
+    full.token_count = 4
+    full.ref_count = 0
+    tail = compute_block_hash(full.block_hash, [5, 6], model_name="m")
+    with closing(PagedSSDCacheManager(tmp_path, 10**8)) as ssd:
+        paged.set_paged_ssd_cache_manager(ssd)
+        path = tmp_path / tail.hex()[0] / (tail.hex() + ".safetensors")
+        path.parent.mkdir(exist_ok=True)
+        mx.save_safetensors(
+            str(path),
+            {"x": mx.array([1.0])},
+            metadata={
+                "block_hash": tail.hex(),
+                "omlx_cache_format_version": "3",
+                "model_name": "m",
+                "token_count": "2",
+                "num_layers": "1",
+                "block_size": "4",
+                "parent_hash": full.block_hash.hex(),
+                "tail_terminal": "1",
+            },
+        )
+        scheduler = SimpleNamespace(
+            paged_ssd_cache_manager=ssd, paged_cache_manager=paged
+        )
+        request = admin_routes.RegisterCacheBlocksRequest(
+            model_id="m", block_hashes=[tail.hex()]
+        )
+        with patch.object(
+            admin_routes, "_iter_loaded_schedulers", return_value=[("m", scheduler)]
+        ):
+            missing = admin_routes.RegisterCacheBlocksRequest(
+                model_id="m", block_hashes=[tail.hex(), "0" * 64]
+            )
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(admin_routes.register_ssd_cache_blocks(missing, True))
+            assert exc.value.status_code == 400
+            assert not ssd.has_block(tail)
+            for indexed in (1, 0):
+                receipt = asyncio.run(
+                    admin_routes.register_ssd_cache_blocks(request, True)
+                )
+                assert receipt["indexed"] == indexed
+                assert ssd.has_block(tail)
+                assert paged.get_computed_blocks([1, 2, 3, 4, 5, 6, 7])[1] == 6
+                assert paged.get_computed_blocks([1, 2, 3, 4, 5, 9, 7])[1] == 4
+
 
 BLOCK_SIZE = 4  # Small block size for readable tests
 MODEL_ID = "test-model"

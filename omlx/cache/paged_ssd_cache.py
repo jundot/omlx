@@ -2596,6 +2596,116 @@ class PagedSSDCacheManager(CacheManager):
         """Return the count of tracked main-KV and GDN-sidecar files."""
         return self._directory_index.count + self._gdn_sidecar_index.count
 
+    def register_imported_blocks(self, hashes: list[str]) -> dict[str, int | list[str]]:
+        """Index precisely the already-published main KV files; never rescan.
+
+        File descriptors stay open across validation and index commit.  Only
+        canonical <hex>/<hash>.safetensors paths under this manager's root are
+        accepted; no client-provided path is followed.
+        """
+        if (
+            not hashes
+            or len(hashes) > 128
+            or any(
+                not isinstance(h, str)
+                or len(h) != 64
+                or any(c not in "0123456789abcdef" for c in h)
+                for h in hashes
+            )
+            or len(set(hashes)) != len(hashes)
+        ):
+            raise ValueError("invalid block hashes")
+        if self._cache_dir is None:
+            raise ValueError("cache root unavailable")
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+        def signature(st):
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+        with contextlib.ExitStack() as stack:
+            root_fd = os.open(self._cache_dir, directory_flags)
+            stack.callback(os.close, root_fd)
+            entries = []
+            parents = {}
+            for h in hashes:
+                if h[0] not in parents:
+                    parent_fd = os.open(h[0], directory_flags, dir_fd=root_fd)
+                    stack.callback(os.close, parent_fd)
+                    parents[h[0]] = (parent_fd, os.fstat(parent_fd))
+                parent_fd, parent_stat = parents[h[0]]
+                name = h + ".safetensors"
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                fileobj = stack.enter_context(os.fdopen(fd, "rb"))
+                before = os.fstat(fileobj.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    raise ValueError("not a regular cache block")
+                path = self._cache_dir / h[0] / name
+                meta = self._read_file_metadata(path, fileobj=fileobj)
+                if (
+                    meta is None
+                    or meta.block_hash != bytes.fromhex(h)
+                    or not self._is_compatible_block(meta)
+                    or signature(before) != signature(os.fstat(fileobj.fileno()))
+                ):
+                    raise ValueError("invalid or incompatible cache block")
+                entries.append((h, parent_fd, name, fileobj, before, meta, parent_stat))
+
+            def verify_path(entry):
+                h, parent_fd, name, fileobj, before, _, parent_stat = entry
+                current_parent = os.stat(h[0], dir_fd=root_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(current_parent.st_mode) or (
+                    current_parent.st_dev,
+                    current_parent.st_ino,
+                ) != (parent_stat.st_dev, parent_stat.st_ino):
+                    raise ValueError("cache directory changed during registration")
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(current.st_mode)
+                    or signature(before) != signature(current)
+                    or signature(before) != signature(os.fstat(fileobj.fileno()))
+                ):
+                    raise ValueError("cache block changed during registration")
+
+            with self._index._lock:
+                before_count = self._index.count
+                before_bytes = self._index.total_size
+                added = []
+                already = 0
+                try:
+                    for entry in entries:
+                        h, _, _, _, _, meta, _ = entry
+                        verify_path(entry)
+                        old = self._index.get(meta.block_hash)
+                        # Directory-only blocks are outside this manager's compatible view.
+                        shared = self._directory_index.get(meta.block_hash)
+                        if shared is not None and (
+                            old is None or not self._is_compatible_block(shared)
+                        ):
+                            raise ValueError("conflicting incompatible index entry")
+                        if old is not None:
+                            if (
+                                old.file_path != meta.file_path
+                                or old.file_size != meta.file_size
+                                or old.model_name != meta.model_name
+                                or getattr(old, "cache_signature", None)
+                                != getattr(meta, "cache_signature", None)
+                            ):
+                                raise ValueError("conflicting index entry")
+                            already += 1
+                        else:
+                            self._index.add(meta)
+                            added.append(meta.block_hash)
+                    for entry in entries:
+                        verify_path(entry)
+                except Exception:
+                    for block_hash in added:
+                        self._index.remove(block_hash)
+                    raise
+                return {'confirmed_hashes': hashes, 'indexed': len(added),
+                        'already_present': already, 'blocks_before': before_count,
+                        'blocks_after': self._index.count, 'bytes_before': before_bytes,
+                        'bytes_after': self._index.total_size}
+
     def _scan_existing_files(self) -> None:
         """Scan cache directory for existing files and build the compatible index.
 
@@ -3337,7 +3447,7 @@ class PagedSSDCacheManager(CacheManager):
             cachelist_subtypes=self._expected_cachelist_subtypes,
         )
 
-    def _read_file_metadata(self, file_path: Path) -> PagedSSDBlockMetadata | None:
+    def _read_file_metadata(self, file_path: Path, *, fileobj=None) -> PagedSSDBlockMetadata | None:
         """
         Read metadata from an existing cache file.
 
@@ -3352,7 +3462,11 @@ class PagedSSDCacheManager(CacheManager):
 
         try:
             # Load just the metadata without loading tensors
-            _, metadata = mx.load(str(file_path), return_metadata=True)
+            _, metadata = (
+                mx.load(fileobj, format="safetensors", return_metadata=True)
+                if fileobj is not None
+                else mx.load(str(file_path), return_metadata=True)
+            )
 
             block_hash_hex = metadata.get("block_hash", "")
             if not block_hash_hex:
@@ -3377,7 +3491,7 @@ class PagedSSDCacheManager(CacheManager):
                 )
                 return None
 
-            file_stat = file_path.stat()
+            file_stat = os.fstat(fileobj.fileno()) if fileobj is not None else file_path.stat()
 
             # Parse cache type information if present
             layer_cache_types = None
