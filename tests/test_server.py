@@ -18,6 +18,7 @@ from PIL import Image
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+from omlx.api.markitdown import MARKITDOWN_MODEL_ID
 from omlx.api.thinking import extract_thinking
 from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
@@ -33,6 +34,7 @@ from omlx.exceptions import (
 from omlx.mcp.tools import merge_tools
 from omlx.mcp.types import MCPTool
 from omlx.model_settings import ModelSettings, ModelSettingsManager
+from omlx.patches.specprefill import DEFAULT_KEEP_RATE
 from omlx.request import TokenLogprob
 from omlx.server import (
     EngineType,
@@ -2757,3 +2759,479 @@ def test_completions_grammar_reaches_the_engine(
     assert response.status_code == 200, response.text
     generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
     assert generated["compiled_grammar"] is compiled
+
+
+class TestModelsStatusSettings:
+    """Tests for effective per-model settings exposed by GET /v1/models/status."""
+
+    @pytest.fixture(autouse=True)
+    def setup_server_state(self):
+        state = ServerState()
+        with patch("omlx.server._server_state", state):
+            self._state = state
+            yield
+
+    @staticmethod
+    def _make_pool(tmp_path, entries: list[EngineEntry]):
+        pool = srv.EnginePool()
+        for entry in entries:
+            pool._entries[entry.model_id] = entry
+        return pool
+
+    @staticmethod
+    def _entry(
+        tmp_path,
+        model_id: str,
+        *,
+        model_type: str = "llm",
+        engine_type: str = "batched",
+        config_model_type: str = "qwen3",
+    ) -> EngineEntry:
+        return EngineEntry(
+            model_id=model_id,
+            model_path=str(tmp_path / model_id),
+            model_type=model_type,
+            engine_type=engine_type,
+            estimated_size=0,
+            config_model_type=config_model_type,
+        )
+
+    @staticmethod
+    def _status_by_id() -> dict[str, dict[str, object]]:
+        response = TestClient(app).get("/v1/models/status")
+        assert response.status_code == 200
+        return {model["id"]: model for model in response.json()["models"]}
+
+    def test_reports_global_and_default_settings_with_sampling_parity(self, tmp_path):
+        self._state.sampling = SamplingDefaults(
+            temperature=0.7,
+            top_p=0.9,
+            top_k=40,
+            repetition_penalty=1.05,
+            force_sampling=False,
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path, [self._entry(tmp_path, "base-llm")]
+        )
+        self._state.settings_manager = ModelSettingsManager(tmp_path)
+
+        model = self._status_by_id()["base-llm"]
+
+        assert model["settings"] == {
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 40,
+            "min_p": 0.0,
+            "repetition_penalty": 1.05,
+            "presence_penalty": 0.0,
+            "force_sampling": False,
+            "max_tool_result_tokens": None,
+            "specprefill_enabled": False,
+            "specprefill_keep_pct": None,
+            "chat_template_kwargs": None,
+            "forced_ct_kwargs": None,
+            "enable_thinking": None,
+            "turboquant_kv_enabled": False,
+            "turboquant_kv_bits": None,
+            "mtp_enabled": False,
+            "dflash_enabled": False,
+        }
+        assert model["settings_sources"] == {
+            "temperature": "global",
+            "top_p": "global",
+            "top_k": "global",
+            "min_p": "default",
+            "repetition_penalty": "global",
+            "presence_penalty": "default",
+            "force_sampling": "default",
+            "max_tool_result_tokens": "default",
+            "specprefill_enabled": "default",
+            "specprefill_keep_pct": "default",
+            "chat_template_kwargs": "default",
+            "forced_ct_kwargs": "default",
+            "enable_thinking": "default",
+            "turboquant_kv_enabled": "default",
+            "turboquant_kv_bits": "default",
+            "mtp_enabled": "default",
+            "dflash_enabled": "default",
+        }
+
+        temp, top_p, top_k, rep_pen, min_p, pres_pen, *_ = get_sampling_params(
+            None, None, model_id="base-llm"
+        )
+        assert (temp, top_p, top_k, rep_pen, min_p, pres_pen) == (
+            model["settings"]["temperature"],
+            model["settings"]["top_p"],
+            model["settings"]["top_k"],
+            model["settings"]["repetition_penalty"],
+            model["settings"]["min_p"],
+            model["settings"]["presence_penalty"],
+        )
+
+    def test_reports_per_model_overrides_and_exposed_profile_overlay(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "qwen-base",
+            ModelSettings(
+                temperature=0.6,
+                top_p=0.85,
+                top_k=20,
+                min_p=0.05,
+                repetition_penalty=1.1,
+                presence_penalty=0.2,
+                force_sampling=True,
+                max_tool_result_tokens=4096,
+                specprefill_enabled=True,
+                specprefill_keep_pct=0.35,
+                chat_template_kwargs={"reasoning_effort": "medium"},
+                forced_ct_kwargs=["reasoning_effort"],
+                enable_thinking=False,
+                turboquant_kv_enabled=True,
+                turboquant_kv_bits=3.5,
+                mtp_enabled=True,
+            ),
+        )
+        manager.save_profile(
+            model_id="qwen-base",
+            name="fast",
+            display_name="Fast",
+            description=None,
+            settings={
+                "temperature": 0.2,
+                "enable_thinking": True,
+                "specprefill_keep_pct": 0.25,
+                "turboquant_kv_bits": 4,
+                "mtp_enabled": False,
+                "dflash_enabled": True,
+            },
+            expose_as_model=True,
+        )
+        pool = self._make_pool(tmp_path, [self._entry(tmp_path, "qwen-base")])
+        pool.apply_settings_overrides(manager)
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+        base = models["qwen-base"]
+        profile = models["qwen-base:fast"]
+
+        assert base["settings"] == {
+            "temperature": 0.6,
+            "top_p": 0.85,
+            "top_k": 20,
+            "min_p": 0.05,
+            "repetition_penalty": 1.1,
+            "presence_penalty": 0.2,
+            "force_sampling": True,
+            "max_tool_result_tokens": 4096,
+            "specprefill_enabled": True,
+            "specprefill_keep_pct": 0.35,
+            "chat_template_kwargs": {"reasoning_effort": "medium"},
+            "forced_ct_kwargs": ["reasoning_effort"],
+            "enable_thinking": False,
+            "turboquant_kv_enabled": True,
+            "turboquant_kv_bits": 3.5,
+            "mtp_enabled": True,
+            "dflash_enabled": False,
+        }
+        assert all(
+            base["settings_sources"][k] == "model"
+            for k in base["settings"]
+            if k != "dflash_enabled"
+        )
+        assert base["settings_sources"]["dflash_enabled"] == "default"
+
+        assert profile["settings"]["temperature"] == 0.2
+        assert profile["settings"]["top_p"] == 0.85
+        assert profile["settings"]["enable_thinking"] is True
+        assert profile["settings"]["specprefill_keep_pct"] == 0.25
+        assert profile["settings"]["turboquant_kv_bits"] == 4.0
+        assert profile["settings"]["mtp_enabled"] is False
+        assert profile["settings"]["dflash_enabled"] is True
+        assert profile["settings_sources"]["mtp_enabled"] == "default"
+        assert profile["settings_sources"]["dflash_enabled"] == "model"
+
+    def test_exposed_profile_on_aliased_base_model(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "qwen-base",
+            ModelSettings(
+                model_alias="gpt-4",
+                temperature=0.8,
+                turboquant_kv_enabled=False,
+            ),
+        )
+        manager.save_profile(
+            model_id="qwen-base",
+            name="fast",
+            display_name="Fast",
+            description=None,
+            settings={
+                "temperature": 0.25,
+                "turboquant_kv_enabled": True,
+                "turboquant_kv_bits": 3.0,
+            },
+            expose_as_model=True,
+        )
+        pool = self._make_pool(tmp_path, [self._entry(tmp_path, "qwen-base")])
+        pool.apply_settings_overrides(manager)
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        profile = self._status_by_id()["gpt-4:fast"]
+        assert profile["source_model_id"] == "qwen-base"
+        assert profile["settings"]["temperature"] == 0.25
+        assert profile["settings_sources"]["temperature"] == "model"
+        assert profile["settings"]["turboquant_kv_enabled"] is True
+        assert profile["settings"]["turboquant_kv_bits"] == 3.0
+        assert profile["settings_sources"]["turboquant_kv_bits"] == "model"
+
+    def test_force_sampling_and_ocr_top_k_precedence(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "forced-model", ModelSettings(force_sampling=True, temperature=0.0)
+        )
+        manager.set_settings("normal-model", ModelSettings(force_sampling=False))
+        self._state.sampling = SamplingDefaults(top_k=50, force_sampling=True)
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "forced-model"),
+                self._entry(tmp_path, "normal-model"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        with patch("omlx.server._get_ocr_defaults", return_value={"top_k": 15}):
+            forced_models = self._status_by_id()
+            assert forced_models["forced-model"]["settings"]["force_sampling"] is True
+            assert (
+                forced_models["forced-model"]["settings_sources"]["force_sampling"]
+                == "model"
+            )
+            assert forced_models["forced-model"]["settings"]["temperature"] == 0.0
+            assert (
+                forced_models["forced-model"]["settings_sources"]["temperature"]
+                == "model"
+            )
+            assert forced_models["normal-model"]["settings"]["force_sampling"] is True
+            assert (
+                forced_models["normal-model"]["settings_sources"]["force_sampling"]
+                == "global"
+            )
+            assert forced_models["normal-model"]["settings"]["top_k"] == 50
+            assert (
+                forced_models["normal-model"]["settings_sources"]["top_k"] == "global"
+            )
+
+            self._state.sampling = SamplingDefaults(top_k=50, force_sampling=False)
+            unforced_models = self._status_by_id()
+            assert unforced_models["normal-model"]["settings"]["top_k"] == 15
+            assert (
+                unforced_models["normal-model"]["settings_sources"]["top_k"]
+                == "ocr_default"
+            )
+            assert unforced_models["forced-model"]["settings"]["top_k"] == 50
+            assert (
+                unforced_models["forced-model"]["settings_sources"]["top_k"]
+                == "global"
+            )
+
+    def test_ocr_defaults_and_override_precedence(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("glm-ocr-custom", ModelSettings(temperature=0.3))
+        self._state.sampling = SamplingDefaults(temperature=0.8, repetition_penalty=1.0)
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(
+                    tmp_path,
+                    "glm-ocr",
+                    model_type="vlm",
+                    engine_type="vlm",
+                    config_model_type="glm_ocr",
+                ),
+                self._entry(
+                    tmp_path,
+                    "glm-ocr-custom",
+                    model_type="vlm",
+                    engine_type="vlm",
+                    config_model_type="glm_ocr",
+                ),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        default_ocr = models["glm-ocr"]
+        assert default_ocr["settings"]["temperature"] == 0.0
+        assert default_ocr["settings_sources"]["temperature"] == "ocr_default"
+        assert default_ocr["settings"]["repetition_penalty"] == 1.1
+        assert default_ocr["settings_sources"]["repetition_penalty"] == "ocr_default"
+        assert default_ocr["settings"]["top_p"] == 0.95
+        assert default_ocr["settings_sources"]["top_p"] == "global"
+
+        custom_ocr = models["glm-ocr-custom"]
+        assert custom_ocr["settings"]["temperature"] == 0.3
+        assert custom_ocr["settings_sources"]["temperature"] == "model"
+        assert custom_ocr["settings"]["repetition_penalty"] == 1.1
+        assert custom_ocr["settings_sources"]["repetition_penalty"] == "ocr_default"
+
+        temp, top_p, top_k, rep_pen, min_p, pres_pen, *_ = get_sampling_params(
+            None, None, model_id="glm-ocr"
+        )
+        assert (temp, top_p, top_k, rep_pen, min_p, pres_pen) == (
+            default_ocr["settings"]["temperature"],
+            default_ocr["settings"]["top_p"],
+            default_ocr["settings"]["top_k"],
+            default_ocr["settings"]["repetition_penalty"],
+            default_ocr["settings"]["min_p"],
+            default_ocr["settings"]["presence_penalty"],
+        )
+
+    def test_chat_template_kwargs_and_thinking_precedence(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "toggle-wins",
+            ModelSettings(
+                chat_template_kwargs={
+                    "enable_thinking": False,
+                    "preserve_thinking": False,
+                    "foo": 1,
+                },
+                enable_thinking=True,
+                preserve_thinking=True,
+            ),
+        )
+        manager.set_settings(
+            "ct-only",
+            ModelSettings(
+                chat_template_kwargs={"enable_thinking": False},
+                forced_ct_kwargs=["enable_thinking"],
+            ),
+        )
+        manager.set_settings(
+            "budget-auto",
+            ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048),
+        )
+        manager.set_settings(
+            "budget-suppressed",
+            ModelSettings(
+                thinking_budget_enabled=True,
+                thinking_budget_tokens=2048,
+                enable_thinking=False,
+            ),
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "toggle-wins"),
+                self._entry(tmp_path, "ct-only"),
+                self._entry(tmp_path, "budget-auto"),
+                self._entry(tmp_path, "budget-suppressed"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        toggle_wins = models["toggle-wins"]
+        assert toggle_wins["settings"]["enable_thinking"] is True
+        assert toggle_wins["settings_sources"]["enable_thinking"] == "model"
+        assert toggle_wins["settings"]["chat_template_kwargs"] == {
+            "enable_thinking": True,
+            "preserve_thinking": True,
+            "foo": 1,
+        }
+
+        ct_only = models["ct-only"]
+        assert ct_only["settings"]["enable_thinking"] is False
+        assert ct_only["settings_sources"]["enable_thinking"] == "model"
+        assert ct_only["settings"]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert ct_only["settings"]["forced_ct_kwargs"] == ["enable_thinking"]
+
+        budget_auto = models["budget-auto"]
+        assert budget_auto["settings"]["enable_thinking"] is True
+        assert budget_auto["settings_sources"]["enable_thinking"] == "model"
+        assert budget_auto["settings"]["chat_template_kwargs"] is None
+        assert budget_auto["settings_sources"]["chat_template_kwargs"] == "default"
+
+        budget_suppressed = models["budget-suppressed"]
+        assert budget_suppressed["settings"]["enable_thinking"] is False
+        assert budget_suppressed["settings_sources"]["enable_thinking"] == "model"
+
+    def test_disabled_subfields_nonpositive_tool_limit_and_specprefill_default(
+        self, tmp_path
+    ):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "stale-disabled",
+            ModelSettings(
+                max_tool_result_tokens=0,
+                specprefill_enabled=False,
+                specprefill_keep_pct=0.4,
+                turboquant_kv_enabled=False,
+                turboquant_kv_bits=2.5,
+                chat_template_kwargs={},
+                forced_ct_kwargs=[],
+            ),
+        )
+        manager.set_settings(
+            "specprefill-default",
+            ModelSettings(specprefill_enabled=True, specprefill_keep_pct=None),
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "stale-disabled"),
+                self._entry(tmp_path, "specprefill-default"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        disabled = models["stale-disabled"]
+        assert disabled["settings"]["max_tool_result_tokens"] is None
+        assert disabled["settings_sources"]["max_tool_result_tokens"] == "default"
+        assert disabled["settings"]["specprefill_enabled"] is False
+        assert disabled["settings"]["specprefill_keep_pct"] is None
+        assert disabled["settings_sources"]["specprefill_keep_pct"] == "default"
+        assert disabled["settings"]["turboquant_kv_enabled"] is False
+        assert disabled["settings"]["turboquant_kv_bits"] is None
+        assert disabled["settings_sources"]["turboquant_kv_bits"] == "default"
+        assert disabled["settings"]["chat_template_kwargs"] is None
+        assert disabled["settings"]["forced_ct_kwargs"] is None
+
+        sp_default = models["specprefill-default"]
+        assert sp_default["settings"]["specprefill_enabled"] is True
+        assert sp_default["settings_sources"]["specprefill_enabled"] == "model"
+        assert sp_default["settings"]["specprefill_keep_pct"] == DEFAULT_KEEP_RATE
+        assert sp_default["settings_sources"]["specprefill_keep_pct"] == "default"
+
+    def test_markitdown_and_missing_settings_manager(self, tmp_path):
+        gs = GlobalSettings()
+        gs.integrations.markitdown_enabled = True
+        gs.integrations.markitdown_expose_model = True
+        self._state.global_settings = gs
+        self._state.settings_manager = None
+        self._state.engine_pool = self._make_pool(
+            tmp_path, [self._entry(tmp_path, "no-sm-model")]
+        )
+
+        models = self._status_by_id()
+
+        mkd = models[MARKITDOWN_MODEL_ID]
+        assert mkd["max_context_window"] is None
+        assert mkd["max_tokens"] is None
+        assert mkd["is_favorite"] is False
+        assert mkd["is_hidden"] is False
+        assert mkd["settings"] is None
+        assert mkd["settings_sources"] is None
+
+        no_sm = models["no-sm-model"]
+        assert no_sm["settings"]["temperature"] == 1.0
+        assert no_sm["settings_sources"]["temperature"] == "global"
+        assert no_sm["settings"]["min_p"] == 0.0
+        assert no_sm["settings_sources"]["min_p"] == "default"
