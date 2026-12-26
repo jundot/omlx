@@ -3098,18 +3098,23 @@ class BlockAwarePrefixCache(CacheManager):
                             ]
                             block_slices.append(("__nstate__", marker_class, cloned))
                         elif isinstance(state, (list, tuple)) and len(state) >= 2:
-                            conv_state = (
-                                state[0] if state[0] is not None else mx.array([])
-                            )
-                            ssm_state = (
-                                state[1] if state[1] is not None else mx.array([])
-                            )
-                            block_slices.append(
-                                (
-                                    self._clone_tensor(conv_state),
-                                    self._clone_tensor(ssm_state),
+                            if state[0] is None or state[1] is None:
+                                # An uninitialized (conv, ssm) pair cannot
+                                # round-trip: encoding None as an empty
+                                # tensor restores as non-None state and
+                                # breaks the model's conv path (#6687).
+                                # Store the placeholder so partial matches
+                                # reject instead.
+                                block_slices.append(
+                                    (mx.zeros((1,)), mx.zeros((1,)))
                                 )
-                            )
+                            else:
+                                block_slices.append(
+                                    (
+                                        self._clone_tensor(state[0]),
+                                        self._clone_tensor(state[1]),
+                                    )
+                                )
                         else:
                             logger.debug(
                                 f"Layer {layer_idx}: {cache_type_name} unexpected state format"

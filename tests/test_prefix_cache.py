@@ -1674,6 +1674,93 @@ class TestArraysCacheLastBlockOnly:
         assert keys.shape == (1,)
         assert values.shape == (1,)
 
+    def test_extract_block_arrays_cache_uninitialized_state_stores_placeholder(
+        self, prefix_cache, mx
+    ):
+        """Issue #6687: an ArraysCache still at (None, None) at the boundary
+        must not encode its slots as empty tensors -- restore would hand the
+        model non-None empty state and GatedDeltaNet's conv path fails.
+        The (1,) placeholder makes a partial match reject instead."""
+        cache_data = [
+            {
+                "state": (None, None),
+                "cache_type": "ArraysCache",
+                "class_name": "ArraysCache",
+            },
+        ]
+
+        result = prefix_cache._extract_block_tensor_slice(
+            cache_data,
+            0,
+            4,
+            model_cache_config=None,
+            is_last_block=True,
+            live_state_at_true_end=True,
+        )
+
+        assert result is not None
+        keys, values = result[0]
+        assert keys.shape == (1,)
+        assert values.shape == (1,)
+
+    def test_extract_block_arrays_cache_partially_uninitialized_state_placeholder(
+        self, prefix_cache, mx
+    ):
+        """A half-initialized (conv, ssm) pair has the same problem: the
+        None slot would come back as an empty tensor on restore."""
+        conv_state = mx.ones((1, 3, 64))
+        cache_data = [
+            {
+                "state": (conv_state, None),
+                "cache_type": "ArraysCache",
+                "class_name": "ArraysCache",
+            },
+        ]
+
+        result = prefix_cache._extract_block_tensor_slice(
+            cache_data,
+            0,
+            4,
+            model_cache_config=None,
+            is_last_block=True,
+            live_state_at_true_end=True,
+        )
+
+        assert result is not None
+        keys, values = result[0]
+        assert keys.shape == (1,)
+        assert values.shape == (1,)
+
+    def test_extract_block_arrays_cache_uninitialized_snapshot_placeholder(
+        self, prefix_cache, mx
+    ):
+        """Same guard when the (None, None) state arrives via a boundary
+        snapshot rather than the live cache_data."""
+        conv_state = mx.ones((1, 3, 64))
+        ssm_state = mx.ones((1, 32, 128, 128))
+        cache_data = [
+            {
+                "state": (conv_state, ssm_state),
+                "cache_type": "ArraysCache",
+                "class_name": "ArraysCache",
+            },
+        ]
+        snapshot_cache_data = [{"state": (None, None)}]
+
+        result = prefix_cache._extract_block_tensor_slice(
+            cache_data,
+            0,
+            4,
+            model_cache_config=None,
+            is_last_block=True,
+            snapshot_cache_data=snapshot_cache_data,
+        )
+
+        assert result is not None
+        keys, values = result[0]
+        assert keys.shape == (1,)
+        assert values.shape == (1,)
+
     def test_extract_block_hybrid_model_arrays_cache_and_kvcache(
         self, prefix_cache, mx
     ):
