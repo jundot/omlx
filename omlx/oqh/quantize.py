@@ -76,8 +76,9 @@ def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h[:, dead] = 0
         h[np.diag_indices_from(h)] += _DAMP * d[~dead].mean()
         h[dead, dead] = 1.0
-    upper = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
-    return np.linalg.inv(upper), dead
+    lower = mx.array(np.linalg.cholesky(h[::-1, ::-1]), dtype=mx.float64)
+    inverse = mx.linalg.tri_inv(lower, stream=mx.cpu)
+    return np.array(inverse)[::-1, ::-1], dead
 
 
 def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.ndarray]:
