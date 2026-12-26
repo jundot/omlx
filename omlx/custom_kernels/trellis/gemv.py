@@ -2,11 +2,9 @@
 """Decode-time trellis matrix-vector kernels (1 to 4 input rows a pass).
 
 One launch computes ``y = osign * H128(s_row * unit * (q - centre) @ x~)``
-with ``x~ = H_rot(isign * x)``: every threadgroup rotates its slice of the
-input (Kronecker split of the Hadamard block), decodes 128 output rows x KR
-inputs of trellis words, and the last threadgroup of a row block to finish
-sums the K splits and applies the row scale, output Hadamard and signs.
-More rows run as passes of one launch, each with its own threadgroups.
+with ``x~ = H_rot(isign * x)``: every threadgroup owns 128 output rows over
+its slice of K (adaptive 512-block split targeting full GPU occupancy),
+rotates each K chunk in place, and sums splits only when needed.
 """
 
 from __future__ import annotations
@@ -262,7 +260,7 @@ SOURCE = r"""
     constexpr int T = 256;
     constexpr int TR = 8;
     constexpr int ROWS = 128;
-    constexpr int NSPLIT = K / KR;
+    constexpr int NBLK_K = K / KR;
     constexpr int NBLK4 = (N / ROWS + 3) / 4 * 4;
     constexpr int MI = (KR + 511) / 512;
     constexpr int W4 = W / 4;
@@ -286,24 +284,35 @@ SOURCE = r"""
     const int prow = pass * MT;
     device float* scratch = (device float*)(y + RT * N)
         + size_t(pass) * (NBLK4 + N / ROWS * NSPLIT * MT * ROWS);
-    const int blk = tg / NSPLIT, split = tg % NSPLIT;
-    const int k0 = split * KR;
-    const int rbase = (k0 / ROT) * ROT;
-    const int kh = (k0 - rbase) / KR;
+    const int blk = NSPLIT > 1 ? tg / NSPLIT : tg;
+    const int split = NSPLIT > 1 ? tg % NSPLIT : 0;
+    const int base_b = NBLK_K / NSPLIT, rem_b = NBLK_K % NSPLIT;
+    const int b_begin = split * base_b + min(split, rem_b);
+    const int b_end = b_begin + base_b + (split < rem_b ? 1 : 0);
     const int tr = int(sg);
     const int R = blk * TR + tr;
-    const device uint4* tbase = (const device uint4*)w + size_t(R) * (K / 16) * W4 + (k0 >> 9) * (W4 * 32) + lane;
+    const device uint4* wrow = (const device uint4*)w + size_t(R) * (K / 16) * W4 + lane;
+
+    for (int bk = b_begin; bk < b_end; ++bk) {
+        const bool first_k = bk == b_begin;
+        const int k0 = bk * KR;
+        const int rbase = (k0 / ROT) * ROT;
+        const int kh = (k0 - rbase) / KR;
+        const device uint4* tbase = wrow + (k0 >> 9) * (W4 * 32);
 PREFETCH
 ROTATE
 MAIN
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     if (sg != 0u) return;
     const int rb = 4 * int(lane);
     float z[MT * 4];
     #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         #pragma unroll
-        for (int q = 0; q < 4; ++q) z[mt * 4 + q] = 64.0f * zp[mt * ROWS + rb + q] * 16777216.0f - CENTRE * xsum_t[mt];
+        for (int q = 0; q < 4; ++q)
+            z[mt * 4 + q] = 64.0f * zp[mt * ROWS + rb + q] * 16777216.0f - CENTRE * xsum_t[mt];
     }
     if (NSPLIT > 1) {
         device coherent(device) float4* slc =
@@ -374,6 +383,25 @@ _PART_OUTPUT = {
 }
 
 
+_TARGET_TGS = 192
+
+
+def part_output(parts: int, row: str, total: str) -> str:
+    """Metal output pointer expression for ``parts`` (2..4) stacked sibling matrices."""
+    return _PART_OUTPUT[parts].replace("prow + mt", row).replace("RT", total)
+
+
+def nsplit_for(n: int, k: int, kr: int) -> int:
+    """Balanced K-block split count targeting full GPU occupancy without excess scratch."""
+    nblk, nblk_k = n // 128, k // kr
+    want = min(nblk_k, max(1, (_TARGET_TGS + nblk - 1) // nblk))
+    if want == 1 or nblk_k % want == 0:
+        return want
+    lo, hi = max(2, want - 1), min(nblk_k, want + 2)
+    divisors = [s for s in range(lo, hi + 1) if nblk_k % s == 0]
+    return min(divisors, key=lambda s: abs(s - want)) if divisors else want
+
+
 def replace_once(source: str, old: str, new: str) -> str:
     """``source`` with ``new`` in place of ``old``, which must occur exactly once."""
     count = source.count(old)
@@ -392,10 +420,28 @@ def passes(rows: int) -> int:
 def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
     key = (code, rows, parts, small)
     if key not in _KERNELS:
-        main = MAIN_1 if rows == 1 else MAIN_M
+        zrow = "0" if rows == 1 else "mt"
+        main = replace_once(
+            MAIN_1 if rows == 1 else MAIN_M,
+            f"if ((lane & 7u) == 0u) zp[{zrow} * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u)] = r1;",
+            f"if ((lane & 7u) == 0u) {{ const int zi = {zrow} * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u); zp[zi] = first_k ? r1 : zp[zi] + r1; }}",
+        )
+        rot = (
+            replace_once(
+                ROTATE_SMALL,
+                "xsum_t[mt] = t;",
+                "xsum_t[mt] = first_k ? t : xsum_t[mt] + t;",
+            )
+            if small
+            else replace_once(
+                ROTATE,
+                "if (tid == 0) xsum_t[mt] = float(KR) * u[0];",
+                "if (tid == 0) { const float xs0 = float(KR) * u[0]; xsum_t[mt] = first_k ? xs0 : xsum_t[mt] + xs0; }",
+            )
+        )
         source = (
             SOURCE.replace("PREFETCH", PREFETCH)
-            .replace("ROTATE", ROTATE_SMALL if small else ROTATE)
+            .replace("ROTATE", rot)
             .replace("MAIN", main)
             .replace("CENTRE", codes.centre_literal(code))
         )
@@ -406,7 +452,7 @@ def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
                 _PART_OUTPUT[parts],
             )
         _KERNELS[key] = live_rows.kernel(
-            row="int(threadgroup_position_in_grid.x) / (N / 128 * (K / KR)) * MT",
+            row="int(threadgroup_position_in_grid.x) / (N / 128 * NSPLIT) * MT",
             rows=live_rows.template_rows("RT"),
             name=f"omlx_trellis_gemv_{code}_m{rows}_p{parts}{'_s' if small else ''}",
             input_names=["w", "x", "signs", "rs"],
@@ -458,6 +504,7 @@ class DenseDecode:
             )
         self.code, self.n, self.k, self.rot_in = code, n, k, rot_in
         self.kr = k if k % 512 else min(2048 if k >= 8192 else 1024, rot_in)
+        self.nsplit = nsplit_for(n, k, self.kr)
         self.words, self.rs = words, rs
         self.signs = mx.concatenate([isign, osign])
         mx.eval(self.signs)
@@ -470,7 +517,7 @@ class DenseDecode:
     def _plan(self, rows: int) -> tuple:
         plan = self._plans.get(rows)
         if plan is None:
-            nblk, nsplit = self.n // 128, self.k // self.kr
+            nblk, nsplit = self.n // 128, self.nsplit
             count = passes(rows)
             each = -(-rows // count)
             floats = (nblk + 3) // 4 * 4 + nblk * nsplit * each * 128
@@ -480,6 +527,7 @@ class DenseDecode:
                     ("N", self.n),
                     ("K", self.k),
                     ("KR", self.kr),
+                    ("NSPLIT", nsplit),
                     ("ROT", self.rot_in),
                     ("REM", self.k // 16 % 32),
                     ("W", codes.SPEC[self.code]["W"]),
@@ -505,7 +553,7 @@ class DenseDecode:
             threadgroup=(256, 1, 1),
             output_shapes=[(rows * self.n + 2 * floats,)],
             output_dtypes=[mx.bfloat16],
-            init_value=0 if floats else None,
+            init_value=0 if floats or live_rows.active(rows) else None,
         )
         lead = x.shape[:-1]
         return [

@@ -2759,3 +2759,37 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+
+def test_mixed_code_siblings_stack_by_code_and_share_nax_rotation():
+    rng = np.random.default_rng(17)
+    k = 6656
+    isign = _sign_bits(rng, k)
+    specs = [("q", "t4", 256), ("k", "t4", 128), ("v", "t4", 128), ("g", "t3", 256)]
+    mod = nn.Module()
+    for name, code, n in specs:
+        t, _ = _trellis_matrix(rng, code, n, k, isign)
+        setattr(
+            mod,
+            name,
+            TrellisLinear(name, {f"{name}.{p}": mx.array(v) for p, v in t.items()}),
+        )
+    xs = [mx.random.normal((1, rows, k)).astype(mx.bfloat16) for rows in (1, 8)]
+    want = [[getattr(mod, name)(x) for name, _, _ in specs] for x in xs]
+    mx.eval(want)
+    install(mod)
+    assert len({id(getattr(mod, name)._group[0]) for name in ("q", "k", "v")}) == 1
+    assert mod.g._group is None
+    assert len({getattr(mod, name)._input_key for name, _, _ in specs}) == 1
+    for x, expected in zip(xs, want):
+        for (name, _, _), y in zip(specs, expected):
+            assert _rel(getattr(mod, name)(x), y) < 1e-2
+    with exact_rows():
+        rows = [
+            mx.concatenate(
+                [getattr(mod, name)(xs[1][:, i : i + 1]) for i in range(8)], axis=1
+            )
+            for name, _, _ in specs
+        ]
+        for (name, _, _), y in zip(specs, rows):
+            assert mx.array_equal(getattr(mod, name)(xs[1]), y)
