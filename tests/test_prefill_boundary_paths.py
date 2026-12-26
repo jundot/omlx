@@ -296,7 +296,7 @@ def test_existing_final_snapshot_eligibility(
     assert emitted == {request.request_id: last_emitted}
 
 
-@pytest.mark.parametrize("path", ["external", "resumable"])
+@pytest.mark.parametrize("path", ["external", "whole_prompt", "resumable"])
 @pytest.mark.parametrize(
     "base_tokens,prefill_tokens,gen_start,system_end,"
     "expected_snapshots,expected_tails,expected_chunks",
@@ -368,8 +368,9 @@ def test_prefill_end_emits_tail_snapshot_off_the_grid(
         keys = mx.zeros((1, 1, base_tokens, 1))
         cache[0].update_and_fetch(keys, keys)
 
+    scheduler.model.prefills_last_token = path == "whole_prompt"
     with patch.object(scheduler, "_emit_prefill_tail_snapshot", side_effect=tail):
-        if path == "external":
+        if path != "resumable":
             scheduler._do_external_prefill(request, request.remaining_tokens, cache)
         else:
             state = scheduler._begin_prefill(request, request.remaining_tokens, cache)
@@ -380,8 +381,11 @@ def test_prefill_end_emits_tail_snapshot_off_the_grid(
                 pass
             scheduler._emit_final_boundary_if_needed(state)
 
-    assert context.snapshots == expected_snapshots
     assert tails == expected_tails
+    assert context.snapshots == expected_snapshots
+    if path == "whole_prompt" and len(tokens) % 4:
+        assert context.forwarded == request.remaining_tokens
+        return
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
 
 
@@ -453,3 +457,60 @@ def test_prefill_stops_at_the_branch_point(
     assert context.snapshots == expected_snapshots
     assert tails == expected_tails
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
+
+
+@pytest.mark.parametrize("path", ["external", "resumable"])
+def test_skip_cache_store_keeps_full_prefill_chunks(boundary_scheduler, path):
+    context = boundary_scheduler
+    scheduler = context.scheduler
+    tails = []
+    tokens = list(range(11))
+    request = Request(
+        request_id="skip-store",
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=8),
+        skip_cache_store=True,
+    )
+    request.prompt_token_ids = tokens
+    request.num_prompt_tokens = len(tokens)
+    request.cached_tokens = 0
+    request.remaining_tokens = tokens
+    request.generation_prompt_start = 7
+    request.system_prefix_end = 5
+    request.junction_end = 6
+    cache = [KVCache()]
+
+    with patch.object(
+        scheduler,
+        "_emit_prefill_tail_snapshot",
+        side_effect=lambda req, c, total: tails.append(total),
+    ):
+        if path == "external":
+            scheduler._do_external_prefill(request, request.remaining_tokens, cache)
+        else:
+            state = scheduler._begin_prefill(request, request.remaining_tokens, cache)
+            state.sampler = MagicMock()
+            state.sm = MagicMock()
+            state.per_row_lps = []
+            while not scheduler._step_prefill_chunk(state):
+                pass
+            scheduler._emit_final_boundary_if_needed(state)
+
+    assert context.snapshots == []
+    assert tails == []
+    assert [e[1] for e in context.events if e[0] == "forward"] == [6, 4]
+
+
+def test_external_prefill_empties_the_pool_before_it_cuts_a_chunk(boundary_scheduler):
+    scheduler = boundary_scheduler.scheduler
+    events = boundary_scheduler.events
+    request = Request(request_id="r", prompt=[1], sampling_params=SamplingParams())
+    with (
+        patch.object(Scheduler, "_clear_cache", lambda _: events.append(("clear", 0))),
+        patch.object(Scheduler, "_prefill_peak_target", lambda _: 100),
+        patch.object(scheduler, "_current_usage_bytes", return_value=90),
+        patch.object(scheduler, "_predicted_chunk_transient", return_value=20),
+        patch.object(scheduler, "_should_clear_after_chunk", return_value=False),
+    ):
+        scheduler._do_external_prefill(request, [1, 2, 3, 4], [KVCache()])
+    assert [name for name, _ in events[:2]] == ["clear", "adaptive"]

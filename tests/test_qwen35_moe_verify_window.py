@@ -13,9 +13,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+import omlx.patches.qwen35_moe_grouped_rows as grouped
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.custom_kernels import matrix_rows_qmm
+from omlx.patches import live_rows, qwen35_verify_qmm
 from omlx.patches import qwen35_moe_router as router
-from omlx.patches import qwen35_verify_qmm
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -61,14 +63,14 @@ def _patched(monkeypatch):
 _BLOCKS: dict = {}
 
 
-def _quantized_experts(experts, out_dims, in_dims, bits, dtype, chunk=32):
-    """Stacked gs64 expert weights, quantized a few experts at a time so the
-    FP32 draws never exceed one chunk."""
+def _quantized_experts(
+    experts, out_dims, in_dims, bits, dtype, chunk=32, group_size=64, mode="affine"
+):
     scale = in_dims**-0.5
     parts = []
     for _ in range(0, experts, chunk):
         w = mx.random.uniform(-scale, scale, (chunk, out_dims, in_dims)).astype(dtype)
-        parts.append(mx.quantize(w, 64, bits))
+        parts.append(mx.quantize(w, group_size, bits, mode=mode))
         mx.eval(parts[-1])
     return tuple(mx.concatenate(p) for p in zip(*parts, strict=True))
 
@@ -234,7 +236,7 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     _check(block, _inputs(4, 1, batch=2), engaged)
 
 
-@pytest.mark.parametrize("rows", [3, 8])
+@pytest.mark.parametrize("rows", [3, 32])
 def test_batched_decode_rows_equal_one_token_decode(rows, engaged):
     """Several requests' one-token decode ([B, 1, hidden], not a verify
     window) runs the window launches: every row equals its own fused
@@ -473,6 +475,21 @@ def test_fp32_window_router_equals_one_row_router():
         assert mx.array_equal(scores[r].view(mx.uint32), scores_r.view(mx.uint32)).item()
 
 
+def test_wide_row_exact_window_rows_equal_one_token_decode(engaged, monkeypatch):
+    sorted_calls = []
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: sorted_calls.append(a))
+    block = _block(0)
+    _check(block, _inputs(4, 1, batch=8), engaged)
+    assert not sorted_calls
+
+
+def test_quantized_router_window_stops_at_the_row_exact_cap():
+    layout = dict(bits=4, hidden=2048, inter=512, top_k=8, shared_bits=4)
+    block = _block(6, **layout, shared_group=64, router_bits=8)
+    x = _inputs(17, 1, hidden=2048)
+    assert routed.routed_verify_window(block, x) is None
+
+
 def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
@@ -492,7 +509,17 @@ def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     block.set_dtype(mx.bfloat16)
     sm = block.switch_mlp
     for name in ("gate_proj", "up_proj", "down_proj"):
-        setattr(sm, name, getattr(sm, name).to_quantized(32, 8, mode="mxfp8"))
+        layer = getattr(sm, name).to_quantized(32, 8, mode="mxfp8")
+        layer.weight, layer.scales = _quantized_experts(
+            experts,
+            layer.output_dims,
+            layer.input_dims,
+            8,
+            mx.bfloat16,
+            group_size=32,
+            mode="mxfp8",
+        )
+        setattr(sm, name, layer)
     block.eval()
     model = _FakeQwen4Model()
     model.named_modules = lambda: [("mlp.switch_mlp", sm)]
@@ -509,3 +536,94 @@ def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     ref = _serial(block, batched)
     assert engaged[count:] == [True]
     assert _same_bits(got, ref.reshape(got.shape))
+
+
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+def test_live_window_rows_equal_one_token_decode(live, engaged):
+    block = _block(0)
+    x = _inputs(8, 1)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        new = _verify(block, x, window=True)
+    assert engaged == [True]
+    assert _same_bits(new[:, :live], _serial(block, x[:, :live]))
+
+
+def test_rows_past_the_window_run_the_block_itself(monkeypatch):
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: None)
+    monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: False)
+    block = _block(0)
+    x = _inputs(65, 1)
+    got = _verify(block, x, window=False, row_exact=False)
+    assert _same_bits(got, block(x))
+
+
+def _fp32_block(block, x):
+    def weights(layer, expert=None):
+        parts = [layer[k] for k in ("weight", "scales", "biases")]
+        if expert is not None:
+            parts = [part[expert] for part in parts]
+        return mx.dequantize(*parts, layer.group_size, layer.bits).astype(mx.float32)
+
+    def expert(gate, up, down, row):
+        g, u = gate @ row, up @ row
+        return down @ (g * mx.sigmoid(g) * u)
+
+    logits = routed.routed_decode_plan(block, x[:1]).router_logits(x)
+    picks, scores = router.softmax_topk_rows(logits, block.top_k, x.shape[0])
+    switch, shared = block.switch_mlp, block.shared_expert
+    out = []
+    rows = zip(x.astype(mx.float32), picks.tolist(), scores.astype(mx.float32), strict=True)
+    for row, experts, share in rows:
+        total = mx.sigmoid(weights(block.shared_expert_gate) @ row) * expert(
+            *(weights(shared[name]) for name in ("gate_proj", "up_proj", "down_proj")), row
+        )
+        for e, s in zip(experts, share, strict=True):
+            gate, up = mx.split(weights(switch.gate_up_proj, e), 2)
+            total = total + s * expert(gate, up, weights(switch.down_proj, e), row)
+        mx.eval(total)
+        out.append(total)
+    return mx.stack(out)
+
+
+@pytest.mark.parametrize(
+    "bits,rows", [(4, 16), (4, 300), (5, 25), (5, 90), (6, 32), (8, 33)]
+)
+def test_grouped_rows_are_as_close_to_fp32_as_one_token_decode(
+    monkeypatch, bits, rows, engaged
+):
+    monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: True)
+    block = _block(20 + bits, bits=bits, hidden=2048, inter=512, top_k=8)
+    for step in (0, 1, 2):
+        x = _inputs(rows, step, hidden=2048)
+        got, one = _verify(block, x, window=True, row_exact=False), _serial(block, x)
+        want = _fp32_block(block, x[0])
+        assert mx.linalg.norm(got[0] - want) < 1.1 * mx.linalg.norm(one[0] - want)
+    assert not engaged
+
+
+@pytest.mark.parametrize("inter,row_exact", [(512, True), (576, False)])
+def test_row_exact_windows_and_odd_widths_keep_the_one_row_kernels(
+    monkeypatch, engaged, inter, row_exact
+):
+    monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: True)
+    block = _block(24, bits=4, hidden=2048, inter=inter, top_k=8, shared_group=64)
+    _check(block, _inputs(24, 1, hidden=2048), engaged, row_exact=row_exact)
+
+
+@pytest.mark.parametrize(
+    "generation,rows,experts,runs",
+    [
+        (14, 15, 256, False),
+        (14, 16, 256, True),
+        (14, 512, 256, True),
+        (14, 321, 384, False),
+        (15, 24, 256, False),
+    ],
+)
+def test_grouped_rows_run_where_they_are_faster(
+    monkeypatch, generation, rows, experts, runs
+):
+    monkeypatch.setattr(matrix_rows_qmm, "get_apple_gpu_generation", lambda: generation)
+    assert grouped.beats_stock_kernels(rows, experts) is runs
+    with live_rows.window(mx.array([5]), rows):
+        assert not grouped.beats_stock_kernels(rows, experts)

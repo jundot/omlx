@@ -38,7 +38,7 @@ final class ModelSettingsScreenVM {
         case alias, modelType, contextLength, maxTokens
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
-        case enableThinking, ssdNgramOffload
+        case enableThinking, ssdNgramOffload, skipVisionEncoder
         case deepseekV41CedPrefill, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
@@ -162,31 +162,6 @@ final class ModelSettingsScreenVM {
         ]
     }
 
-    static var dflashDraftQuantWeightBitsOptions: [(String, String)] {
-        [
-            ("2", String(localized: "settings.dflash.quant.weight.2",
-                         defaultValue: "2-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-            ("4", String(localized: "settings.dflash.quant.weight.4",
-                         defaultValue: "4-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-            ("8", String(localized: "settings.dflash.quant.weight.8",
-                         defaultValue: "8-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-        ]
-    }
-
-    static var dflashDraftQuantGroupSizeOptions: [(String, String)] {
-        [
-            ("", String(localized: "settings.dflash.quant.group.default",
-                        defaultValue: "default",
-                        comment: "DFlash draft quantization group size — use server default")),
-            ("32", "32"),
-            ("64", "64"),
-            ("128", "128"),
-        ]
-    }
-
     static var mtpDepthOptions: [(String, String)] {
         let adaptive = String(localized: "settings.acceleration.mtp.depth.adaptive",
                               defaultValue: "Model default",
@@ -196,23 +171,6 @@ final class ModelSettingsScreenVM {
                                 defaultValue: "\(depth) tokens",
                                 comment: "Lightning MTP depth option; placeholder is the maximum draft token count"))
         }
-    }
-
-    static var dflashVerifyModeOptions: [(String, String)] {
-        [
-            ("", String(localized: "settings.dflash.verify_mode.default",
-                        defaultValue: "default (adaptive)",
-                        comment: "DFlash verify mode option meaning the server default is used")),
-            ("adaptive", String(localized: "settings.dflash.verify_mode.adaptive",
-                                defaultValue: "adaptive",
-                                comment: "DFlash verify mode: shrinks block size when acceptance drops")),
-            ("dflash", String(localized: "settings.dflash.verify_mode.dflash",
-                              defaultValue: "dflash",
-                              comment: "DFlash verify mode: standard dflash verifier")),
-            ("off", String(localized: "settings.dflash.verify_mode.off",
-                           defaultValue: "off",
-                           comment: "DFlash verify mode: always verify the whole block")),
-        ]
     }
 
     /// `config_model_type` values that surface IndexCache in the HTML
@@ -268,6 +226,7 @@ final class ModelSettingsScreenVM {
     var deepseekV41EngramSsdOffload: Bool = false
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
+    var skipVisionEncoder: Bool = false
     var deepseekV41CedPrefillEnabled: Bool = false
     // Prefill Accelerator: per model, outside profiles, saved on change.
     var prefillHelperSupported: Bool = false
@@ -366,6 +325,9 @@ final class ModelSettingsScreenVM {
     var qwen35AnePrefillCpuThreads: String = "8"
     var qwen35AnePrefillCpuSharedResource: Bool = true
     var qwen35AnePrefillFusedDown: Bool = false
+    var qwen35AnePrefillCausalPipeline: Bool = false
+    var qwen35AnePrefillAttnMlpFraction: Double? = nil
+    var qwen35AnePrefillAttnQGate: Bool = false
     var aneTuningID: String?
     var aneTuningIsRunning: Bool = false
     var aneTuningStatus: ANETuningStatusResponse?
@@ -375,6 +337,7 @@ final class ModelSettingsScreenVM {
     var aneTuningAllowANEGDN: Bool = true
     var aneTuningAllowCPUGDN: Bool = true
     var aneTuningAllowCPUSharedResource: Bool = true
+    var aneTuningAllowCausalPipeline: Bool = true
 
     // Header snapshot actions: reset / optimal (omlx.ai) / custom recipe.
     var isApplyingSettings: Bool = false
@@ -397,7 +360,7 @@ final class ModelSettingsScreenVM {
     // Experimental: DFlash
     var dflashEnabled: Bool = false
     var dflashDraftModel: String = ""
-    var dflashDraftQuantEnabled: Bool = false
+    var dflashDraftQuantEnabled: Bool = true
     var dflashDraftQuantWeightBits: String = "4"
     var dflashDraftQuantGroupSize: String = ""
     var dflashVerifyMode: String = ""
@@ -553,6 +516,8 @@ final class ModelSettingsScreenVM {
         }
     }
 
+    var skipVisionEncoderSupported: Bool { model?.skipVisionEncoderSupported == true }
+
     var moeExpertOffloadSupported: Bool { model?.moeExpertOffloadSupported == true }
 
     /// Wire fraction for the resident share, or nil when an edited value is
@@ -586,7 +551,7 @@ final class ModelSettingsScreenVM {
         switch field {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
-        case .enableThinking, .ssdNgramOffload,
+        case .enableThinking, .ssdNgramOffload, .skipVisionEncoder,
              .deepseekV41CedPrefill, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
@@ -712,6 +677,7 @@ final class ModelSettingsScreenVM {
     }
 
     private var loadSequence = 0
+    private var appliedLoadSequence = 0
 
     func load(modelID: String, client: OMLXClient, preservingEdits: Bool = false) async {
         autoSaveClient = client
@@ -731,7 +697,8 @@ final class ModelSettingsScreenVM {
             let defaults = try await client.getGlobalSettings().sampling
             // Optional: a server without the endpoint lists no adapters.
             let adapters = (try? await client.listLoRAAdapters(id: modelID))?.adapters ?? []
-            guard sequence == loadSequence else { return }
+            guard sequence > appliedLoadSequence else { return }
+            appliedLoadSequence = sequence
             if preservingEdits && profileDirty { return }
             self.allModels = models
             if let m = models.first(where: { $0.id == modelID }) {
@@ -765,6 +732,7 @@ final class ModelSettingsScreenVM {
                     m.deepseekV41EngramSsdOffloadSupported ?? false
                 self.deepseekV41EngramSsdOffload = self.deepseekV41EngramSsdOffloadForced
                     || (s?.deepseekV41EngramSsdOffload ?? false)
+                self.skipVisionEncoder = s?.skipVisionEncoder ?? false
                 // Unset means on; only a saved false is off.
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
                 self.prefillHelperSupported = m.prefillHelperSupported ?? false
@@ -831,6 +799,9 @@ final class ModelSettingsScreenVM {
                 self.qwen35AnePrefillCpuThreads = s?.qwen35AnePrefillCpuThreads.map(String.init) ?? "8"
                 self.qwen35AnePrefillCpuSharedResource = s?.qwen35AnePrefillCpuSharedResource ?? true
                 self.qwen35AnePrefillFusedDown = s?.qwen35AnePrefillFusedDown ?? false
+                self.qwen35AnePrefillCausalPipeline = s?.qwen35AnePrefillCausalPipeline ?? false
+                self.qwen35AnePrefillAttnMlpFraction = s?.qwen35AnePrefillAttnMlpFraction
+                self.qwen35AnePrefillAttnQGate = s?.qwen35AnePrefillAttnQGate ?? false
                 self.indexCacheEnabled = s?.indexCacheFreq != nil
                 self.indexCacheFreq = s?.indexCacheFreq.map(String.init) ?? "4"
                 self.specprefillEnabled = s?.specprefillEnabled ?? false
@@ -839,7 +810,7 @@ final class ModelSettingsScreenVM {
                 self.specprefillThreshold = s?.specprefillThreshold.map(String.init) ?? "8192"
                 self.dflashEnabled = s?.dflashEnabled ?? false
                 self.dflashDraftModel = s?.dflashDraftModel ?? ""
-                self.dflashDraftQuantEnabled = s?.dflashDraftQuantEnabled ?? false
+                self.dflashDraftQuantEnabled = s?.dflashDraftQuantEnabled ?? true
                 self.dflashDraftQuantWeightBits = s?.dflashDraftQuantWeightBits.map(String.init) ?? "4"
                 self.dflashDraftQuantGroupSize = s?.dflashDraftQuantGroupSize.map(String.init) ?? ""
                 self.dflashVerifyMode = s?.dflashVerifyMode ?? ""
@@ -875,6 +846,7 @@ final class ModelSettingsScreenVM {
             resetWorkingBaseline()
             self.lastError = nil
         } catch {
+            if Task.isCancelled { return }
             self.lastError = error.omlxDescription
         }
     }
@@ -936,6 +908,7 @@ final class ModelSettingsScreenVM {
             } else {
                 patch.deepseekV41EngramSsdOffload = deepseekV41EngramSsdOffload
             }
+        case .skipVisionEncoder:       patch.skipVisionEncoder = skipVisionEncoder
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
@@ -1175,10 +1148,19 @@ final class ModelSettingsScreenVM {
             lastError = "ANE prompt block must be a number."
             return
         }
+        let target = modelID
+        aneTuningID = nil
         aneTuningIsRunning = true
         aneTuningStatus = nil
         lastError = nil
         do {
+            await waitForAutoSave()
+            if profileDirty { await saveWorkingToModel(client: client) }
+            guard modelID == target else { return }
+            guard qwen35AnePrefillEnabled, !profileDirty, lastError == nil else {
+                aneTuningIsRunning = false
+                return
+            }
             let started = try await client.startANETuning(
                 ANETuningStartRequest(
                     modelId: modelID,
@@ -1192,30 +1174,30 @@ final class ModelSettingsScreenVM {
                         && aneTuningAllowANEGDN
                         && aneTuningAllowCPUGDN,
                     allowCpuSharedResource: aneTuningAllowCPU
-                        && aneTuningAllowCPUSharedResource
+                        && aneTuningAllowCPUSharedResource,
+                    allowCausalPipeline: aneTuningAllowCausalPipeline
+                        && aneTuningAllowANEGDN
                 )
             )
+            guard modelID == target else { return }
             aneTuningID = started.tuningId
-            while aneTuningIsRunning {
+            while aneTuningIsRunning && aneTuningID == started.tuningId {
                 let snapshot = try await client.getANETuningResults(
                     tuningId: started.tuningId
                 )
+                guard aneTuningID == started.tuningId else { return }
                 aneTuningStatus = snapshot
                 if snapshot.status != "running" {
                     aneTuningIsRunning = false
-                    // Benchmark termination is rendered with its partial
-                    // matrix in the tuner row. Reserve lastError for transport
-                    // and settings failures so the reason is not duplicated.
-                    lastError = nil
+                    applyANETuningRecommendation()
                     break
                 }
                 try await Task.sleep(for: .seconds(1))
             }
-        } catch is CancellationError {
-            aneTuningIsRunning = false
         } catch {
+            guard modelID == target else { return }
             aneTuningIsRunning = false
-            lastError = error.omlxDescription
+            if !(error is CancellationError) { lastError = error.omlxDescription }
         }
     }
 
@@ -1228,16 +1210,17 @@ final class ModelSettingsScreenVM {
         }
     }
 
-    /// Stage the best tuner result like any other edit, so it auto-saves.
     func applyANETuningRecommendation() {
-        guard let recommendation = aneTuningStatus?.recommendation else { return }
+        guard let status = aneTuningStatus, status.status == "completed",
+              status.modelId == modelID, let recommendation = status.recommendation,
+              let rate = recommendation.processingTps, rate > 0 else { return }
         qwen35AnePrefillEnabled = recommendation.enabled
-        if recommendation.enabled {
-            // The two prefill accelerators are mutually exclusive, and the
-            // tuner's recommendation is the more specific answer here: it was
-            // measured on this model's own layers.
-            a8PrefillEnabled = false
+        guard recommendation.enabled else {
+            refreshProfileDirty()
+            return
         }
+        a8PrefillEnabled = false
+        if let dual = recommendation.dualAne { qwen35AnePrefillDualAne = dual }
         qwen35AnePrefillSequenceLength = String(recommendation.sequenceLength)
         if let fraction = recommendation.mlpFraction { qwen35AnePrefillFraction = String(fraction) }
         if recommendation.backend == "k2" {
@@ -1253,6 +1236,12 @@ final class ModelSettingsScreenVM {
             qwen35AnePrefillFraction = Self.formatPct(fraction)
         }
         qwen35AnePrefillFusedDown = recommendation.fusedDown ?? false
+        qwen35AnePrefillCausalPipeline = recommendation.causalPipeline ?? false
+        qwen35AnePrefillAttnMlpFraction = recommendation.causalPipeline == true
+            ? recommendation.attnMlpFraction
+            : nil
+        qwen35AnePrefillAttnQGate = recommendation.causalPipeline == true
+            && recommendation.attnQGate == true
         qwen35AnePrefillGdn = recommendation.gdnEnabled
         if let fraction = recommendation.gdnFraction {
             qwen35AnePrefillGdnFraction = Self.formatPct(fraction)
@@ -1311,7 +1300,7 @@ final class ModelSettingsScreenVM {
     func draftModelOptions() -> [(String, String)] {
         var out = [Self.draftModelPlaceholder]
         for m in allModels where m.id != modelID {
-            out.append((m.modelPath ?? m.id, m.id))
+            out.append((m.modelPath ?? m.id, m.displayTitle))
         }
         return out
     }
@@ -1329,7 +1318,7 @@ final class ModelSettingsScreenVM {
         }
         let drafters = base.filter(Self.isDflashDraftModel)
         return [Self.draftModelPlaceholder]
-            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.id) }
+            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.displayTitle) }
     }
 
     static func isDflashDraftModel(_ model: ModelDTO) -> Bool {
@@ -1363,7 +1352,7 @@ final class ModelSettingsScreenVM {
         ]
         for m in allModels
         where Self.isVlmMtpDraftModelCandidate(m, currentModelID: modelID) {
-            out.append((m.id, m.id))
+            out.append((m.id, m.displayTitle))
         }
         return out
     }
@@ -1434,7 +1423,7 @@ final class ModelSettingsScreenVM {
         // Exact matches: only these validated families have routed-expert A8.
         if isQwen4Exp || isDeepseekV41 { return true }
         let type = (model?.configModelType ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
-        if type == "minimax_m3" || type == "minimax_m3_vl" { return true }
+        if type == "minimax_m3" || type == "minimax_m3_vl" || type == "muse_glimmer" { return true }
         return ["qwen3_5", "qwen3_6", "qwen3_8"].contains { type.hasPrefix($0) }
     }
 
@@ -1709,6 +1698,11 @@ final class ModelSettingsScreenVM {
                                     defaultValue: "SSD N-gram Offload",
                                     comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"))
             }
+            if skipVisionEncoderSupported && skipVisionEncoder {
+                items.append(String(localized: "settings.memory.skip_vision_encoder.label",
+                                    defaultValue: "Skip Vision Encoder",
+                                    comment: "Row label for the toggle that loads a vision model without its vision encoder"))
+            }
             if moeExpertOffloadSupported && moeExpertOffloadEnabled {
                 let percent = Self.formatPct((moeExpertOffloadResidentFraction ?? loadedMoeResidentFraction) * 100)
                 items.append(String(localized: "settings.summary.moe_offload",
@@ -1947,6 +1941,13 @@ final class ModelSettingsScreenVM {
                 }
                 putBool(ProfileSettingsKey.qwen35AnePrefillCpuEnabled, qwen35AnePrefillCpuEnabled)
                 putBool(ProfileSettingsKey.qwen35AnePrefillFusedDown, qwen35AnePrefillFusedDown)
+                putBool(ProfileSettingsKey.qwen35AnePrefillCausalPipeline, qwen35AnePrefillCausalPipeline)
+                if qwen35AnePrefillCausalPipeline {
+                    if let attnMlp = qwen35AnePrefillAttnMlpFraction {
+                        out[ProfileSettingsKey.qwen35AnePrefillAttnMlpFraction] = AnyCodable(attnMlp)
+                    }
+                    putBool(ProfileSettingsKey.qwen35AnePrefillAttnQGate, qwen35AnePrefillAttnQGate)
+                }
                 if qwen35AnePrefillCpuEnabled {
                     putDouble(ProfileSettingsKey.qwen35AnePrefillCpuFraction, qwen35AnePrefillCpuFraction)
                     putDouble(ProfileSettingsKey.qwen35AnePrefillCpuDownFraction, qwen35AnePrefillCpuDownFraction)
@@ -1987,7 +1988,11 @@ final class ModelSettingsScreenVM {
                 putString(ProfileSettingsKey.vlmMtpDraftModel, vlmMtpDraftModel)
                 putInt(ProfileSettingsKey.vlmMtpDraftBlockSize, vlmMtpDraftBlockSize)
             }
-            putString(ProfileSettingsKey.loraAdapter, loraAdapter)
+            if loraAdapter.isEmpty {
+                out[ProfileSettingsKey.loraAdapter] = AnyCodable(NSNull())
+            } else {
+                out[ProfileSettingsKey.loraAdapter] = AnyCodable(loraAdapter)
+            }
         }
 
         return out
@@ -2398,7 +2403,8 @@ final class ModelSettingsScreenVM {
         }
         switch QwenAneSettingsValidator.mlpFraction(
             qwen35AnePrefillFraction,
-            cpuFraction: qwen35AnePrefillCpuEnabled ? qwen35AnePrefillCpuFraction : "0"
+            cpuFraction: qwen35AnePrefillCpuEnabled ? qwen35AnePrefillCpuFraction : "0",
+            causalPipeline: qwen35AnePrefillCausalPipeline
         ) {
         case .success: break
         case .failure(let error): lastError = error.message; return false
@@ -2530,9 +2536,10 @@ enum QwenAneSettingsValidator {
     }
 
     static func mlpFraction(
-        _ raw: String, cpuFraction: String
+        _ raw: String, cpuFraction: String, causalPipeline: Bool = false
     ) -> Result<Double, SamplingValidationError> {
-        switch fraction(raw, label: "MLP ANE fraction", range: 0.05...0.90) {
+        let upper = causalPipeline ? 1.0 : 0.90
+        switch fraction(raw, label: "MLP ANE fraction", range: 0.05...upper) {
         case .failure(let error): return .failure(error)
         case .success(let value):
             let cpu: Double
@@ -2540,8 +2547,10 @@ enum QwenAneSettingsValidator {
             case .failure(let error): return .failure(error)
             case .success(let parsed): cpu = parsed
             }
-            guard value + cpu < 1 else {
-                return .failure(.init(message: "MLP ANE and CPU fractions must total less than 1.0."))
+            if !causalPipeline || cpu > 0 {
+                guard value + cpu < 1 else {
+                    return .failure(.init(message: "MLP ANE and CPU fractions must total less than 1.0."))
+                }
             }
             return .success(value)
         }

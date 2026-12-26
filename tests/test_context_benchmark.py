@@ -227,15 +227,22 @@ class _FakePool:
         self.native = native
         self.loaded = list(loaded or [])
         self.unloaded = []
+        self.in_use = 0
+        self.in_use_at_unload = []
 
     def get_loaded_model_ids(self):
         return list(self.loaded)
 
-    async def get_engine(self, model_id, force_lm=False):
+    async def get_engine(self, model_id, force_lm=False, _lease=False):
+        self.in_use += _lease
         return self._engine
+
+    async def release_engine(self, model_id):
+        self.in_use -= 1
 
     async def _unload_engine(self, model_id):
         self.unloaded.append(model_id)
+        self.in_use_at_unload.append(self.in_use)
 
     def get_entry(self, model_id):
         return SimpleNamespace(model_context_length=self.native, model_type="llm")
@@ -295,6 +302,26 @@ class TestRunContextBenchmark:
         assert pool.unloaded == ["other-model", "test-model"]
         assert run.events[-1]["type"] == "done"
         assert run.terminal is True
+
+    @pytest.mark.asyncio
+    async def test_engine_is_leased_while_probing_and_released_before_unload(self):
+        scheduler = _FakeScheduler(boundary=50000)
+        pool = None
+
+        class _LeaseCheckingEngine(_FakeEngine):
+            async def stream_generate(self, **kwargs):
+                assert pool.in_use == 1
+                async for output in super().stream_generate(**kwargs):
+                    yield output
+
+        engine = _LeaseCheckingEngine(scheduler)
+        pool = _FakePool(engine)
+        run = _make_run()
+
+        await _run_bench(run, pool)
+
+        assert run.status == "completed"
+        assert pool.in_use_at_unload == [0]
 
     @pytest.mark.asyncio
     async def test_probes_carry_skip_cache_store(self):

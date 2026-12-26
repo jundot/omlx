@@ -525,8 +525,11 @@ async def test_distributed_generate_translates_backend_completion():
     assert engine.has_active_requests() is False
 
 
+@pytest.mark.parametrize("finish_reason", ["tool_calls", "length"])
 @pytest.mark.asyncio
-async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
+async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning(
+    finish_reason,
+):
     tools = [
         {
             "type": "function",
@@ -567,7 +570,7 @@ async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
                                 }
                             ],
                         },
-                        "finish_reason": "tool_calls",
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": {
@@ -589,7 +592,7 @@ async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
         await engine._client.aclose()
 
     assert output.text == ("<think>A weather lookup is required.</think>I'll check.")
-    assert output.finish_reason == "tool_calls"
+    assert output.finish_reason == finish_reason
     assert output.tool_calls == [
         {
             "id": "call_weather",
@@ -600,8 +603,9 @@ async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
     assert output.cached_tokens == 3
 
 
+@pytest.mark.parametrize("finish_reason", ["tool_calls", "length"])
 @pytest.mark.asyncio
-async def test_distributed_stream_chat_preserves_structured_tool_calls():
+async def test_distributed_stream_chat_preserves_structured_tool_calls(finish_reason):
     events = [
         {
             "choices": [
@@ -627,7 +631,7 @@ async def test_distributed_stream_chat_preserves_structured_tool_calls():
                             }
                         ]
                     },
-                    "finish_reason": "tool_calls",
+                    "finish_reason": finish_reason,
                 }
             ]
         },
@@ -677,7 +681,7 @@ async def test_distributed_stream_chat_preserves_structured_tool_calls():
     assert outputs[0].new_text == "<think>Need lookup."
     assert outputs[-1].new_text == ""
     assert outputs[-1].text == "<think>Need lookup.</think>"
-    assert outputs[-1].finish_reason == "tool_calls"
+    assert outputs[-1].finish_reason == finish_reason
     assert outputs[-1].tool_calls == [
         {
             "id": "call_weather",
@@ -943,6 +947,19 @@ async def test_distributed_engine_rejects_unimplemented_grammar():
     try:
         with pytest.raises(ValueError, match="guided grammar"):
             await engine.generate("hello", compiled_grammar=object())
+    finally:
+        await engine._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_distributed_engine_rejects_logit_bias_as_invalid_request():
+    def handler(request):
+        raise AssertionError("backend should not be called")
+
+    engine = _ready_engine(handler)
+    try:
+        with pytest.raises(InvalidRequestError, match="logit_bias"):
+            await engine.generate("hello", logit_bias={5: 1.0})
     finally:
         await engine._client.aclose()
 

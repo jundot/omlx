@@ -257,7 +257,9 @@ def _wired_limit_suggestion_bytes(desired_bytes: int) -> int:
     return suggestion // mib * mib
 
 
-def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
+def _apply_metal_wired_limit(
+    desired_bytes: int, wired_bytes: int = 0
+) -> tuple[int, int | None]:
     """Try to raise Metal wired limit for this process to `desired_bytes`.
 
     Returns (applied_bytes, previous_bytes). `applied_bytes` is what we
@@ -287,7 +289,7 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
         if effective_cap > 0 and effective_cap < suggestion:
             logger.warning(
                 "Metal cap (%s, Apple max_recommended_working_set_size) is "
-                "below the oMLX static ceiling (%s); leaving Apple's default "
+                "below the oMLX memory ceiling (%s); leaving Apple's default "
                 "Metal cap active because iogpu.wired_limit_mb is unset. "
                 "Raise it with: sudo sysctl iogpu.wired_limit_mb=%d",
                 _format_gb(effective_cap),
@@ -325,14 +327,15 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
                 (_total - _reserve) // (1024**2),
             )
 
+    wired = max(desired_bytes, wired_bytes)
     effective_cap = sysctl_cap
-    capped = effective_cap > 0 and effective_cap < desired_bytes
-    applied = effective_cap if capped else desired_bytes
+    capped = effective_cap > 0 and effective_cap < wired
+    applied = effective_cap if capped else wired
     try:
         previous = mx.set_wired_limit(applied)
         if capped and effective_cap < suggestion:
             logger.warning(
-                "Metal cap (%s, %s) is below the oMLX static ceiling (%s); "
+                "Metal cap (%s, %s) is below the oMLX memory ceiling (%s); "
                 "Metal will clamp allocations to the cap and panic if a "
                 "request exceeds it. Raise it with: sudo sysctl "
                 "iogpu.wired_limit_mb=%d",
@@ -565,7 +568,7 @@ class ProcessMemoryEnforcer:
                 # The kernel-cap banner compares against this; the MLX wired
                 # limit itself is re-armed on the next start.
                 self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                    self._get_static_ceiling()
+                    self._get_wired_limit_target()
                 )
             self._propagate_memory_limit()
         logger.info(f"Memory guard tier changed: {old} -> {new_tier}")
@@ -584,6 +587,9 @@ class ProcessMemoryEnforcer:
         if self._running:
             if self._prefill_memory_guard:
                 self._refresh_effective_metal_cap_bytes()
+                self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
+                    self._get_wired_limit_target()
+                )
             self._propagate_memory_limit()
         logger.info(
             "Memory guard custom ceiling changed: %s -> %s",
@@ -614,8 +620,10 @@ class ProcessMemoryEnforcer:
         ceiling = self._get_hard_limit_bytes()
 
         if self._prefill_memory_guard:
-            static_ceiling = self._get_static_ceiling()
-            applied, previous = _apply_metal_wired_limit(static_ceiling)
+            target = self._get_wired_limit_target()
+            applied, previous = _apply_metal_wired_limit(
+                target, wired_bytes=self._get_static_ceiling()
+            )
             # Store the *recommended* limit (static ceiling clamped below
             # physical RAM, see _wired_limit_suggestion_bytes) rather than
             # the post-clamp applied value. The admin UI compares this
@@ -623,16 +631,14 @@ class ProcessMemoryEnforcer:
             # the recommendation triggers the red sysctl-command banner;
             # clamping keeps the banner from telling users to wire nearly
             # all of physical RAM (#2184).
-            self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                static_ceiling
-            )
+            self._metal_wired_limit_request = _wired_limit_suggestion_bytes(target)
             if applied > 0:
                 logger.info(
                     "Metal wired limit raised: %s -> %s "
                     "(target=%s, iogpu sysctl cap=%s)",
                     _format_gb(previous or 0),
                     _format_gb(applied),
-                    _format_gb(static_ceiling),
+                    _format_gb(target),
                     _format_gb(get_iogpu_wired_limit_bytes()),
                 )
 
@@ -678,6 +684,13 @@ class ProcessMemoryEnforcer:
 
         system_bytes = get_system_memory()
         return max(0, system_bytes - self._tier_reserve_bytes(system_bytes))
+
+    def _get_wired_limit_target(self) -> int:
+        static_ceiling = self._get_static_ceiling()
+        custom = self._memory_guard_custom_ceiling_bytes
+        if self._memory_guard_tier == "custom" and custom > 0:
+            return min(static_ceiling, custom)
+        return static_ceiling
 
     def _tier_reserve_bytes(self, system_bytes: int | None = None) -> int:
         """Memory the current tier leaves for the OS and other apps."""
@@ -1396,11 +1409,11 @@ class ProcessMemoryEnforcer:
                     continue
                 requested += 1
         if requested:
+            freed = f"freed_hot={_format_gb(freed_hot)}, " if freed_hot > 0 else ""
             logger.info(
-                "Requested pressure cache reclaim on %d scheduler(s) "
-                "(freed_hot=%s, pool=%s)",
+                "Requested pressure cache reclaim on %d scheduler(s) (%spool=%s)",
                 requested,
-                _format_gb(freed_hot),
+                freed,
                 _format_gb(pool_bytes),
             )
         return requested
@@ -1935,8 +1948,8 @@ class ProcessMemoryEnforcer:
                             requeued = self._request_memory_requeue(entry)
                             if requeued > 0:
                                 logger.warning(
-                                    "Hard memory pressure: storing and requeueing "
-                                    "%d request(s) on '%s' instead of aborting",
+                                    "Hard memory pressure: keeping %d request(s) "
+                                    "on '%s' queued instead of aborting",
                                     requeued,
                                     busy_victim,
                                 )

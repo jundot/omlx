@@ -478,7 +478,7 @@ final class ServerProcess: @unchecked Sendable {
             try? await Task.sleep(for: .seconds(backoff))
             guard let self else { return }
             // If the user (or stop) intervened during backoff, abort.
-            guard case .starting = self.state else { return }
+            guard case .starting = self.state, self.process == nil else { return }
 
             do {
                 self.update(.stopped)

@@ -26,6 +26,7 @@ tests/integration/.
 """
 
 from typing import Any, Dict, List, Optional
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -314,6 +315,58 @@ class TestMCPMergeOrderingResponses:
         assert matching[0]["function"]["description"] == "client override"
 
 
+@pytest.mark.parametrize("endpoint", ["responses", "chat/completions"])
+@pytest.mark.parametrize("tools", [None, "unmarked", "marked"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_structured_output_prompt(
+    client_with_mcp, engine, monkeypatch, endpoint, tools, fallback
+):
+    compiled_grammar = None
+    if not fallback:
+        compiled_grammar = object()
+        compiler = Mock(spec_set=["compile_json_schema", "compile_structural_tag"])
+        compiler.compile_json_schema.return_value = compiled_grammar
+        compiler.compile_structural_tag.return_value = compiled_grammar
+        engine._grammar_compiler = compiler
+    if tools == "marked":
+        engine.tokenizer.tool_call_start = "<tool_call>"
+        engine.tokenizer.tool_call_end = "</tool_call>"
+
+    async def chat(messages, **kwargs):
+        engine.recorded_chat_kwargs.append(kwargs)
+        return MockGenerationOutput(text='{"answer":"done"}')
+
+    monkeypatch.setattr(engine, "chat", chat)
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    messages = [{"role": "user", "content": "Check the weather."}]
+    payload = {
+        "model": "test-model",
+        "tool_choice": "auto" if tools else "none",
+    }
+    format_spec = {"name": "answer", "schema": schema}
+    if endpoint == "responses":
+        payload["input"] = messages
+        payload["text"] = {"format": {"type": "json_schema", **format_spec}}
+    else:
+        payload["messages"] = messages
+        payload["response_format"] = {"type": "json_schema", "json_schema": format_spec}
+    response = client_with_mcp.post(f"/v1/{endpoint}", json=payload)
+    assert response.status_code == 200, response.text
+    prepared = engine.recorded_count_calls[-1]["messages"]
+    if tools == "marked" or fallback:
+        instruction = prepared[0]
+        assert instruction["role"] == "system"
+        assert "JSON Schema:" in instruction["content"]
+        prefix = "Your final answer" if tools else "You must respond"
+        assert instruction["content"].startswith(prefix)
+    else:
+        assert prepared == messages
+    kwargs = engine.recorded_chat_kwargs[-1]
+    assert bool(kwargs.get("tools")) == bool(tools)
+    assert kwargs.get("compiled_grammar") is compiled_grammar
+    assert ("Warning" in response.headers) == fallback
+
+
 class TestToolChoiceNoneSuppressesTemplateExposure:
     """Regression test for a real bug found in /v1/responses.
 
@@ -438,6 +491,68 @@ class TestAnthropicToolChoiceNone:
         assert engine.recorded_count_calls, "engine.count_chat_tokens was never called"
         tools = engine.recorded_count_calls[-1]["tools"] or []
         assert {t["function"]["name"] for t in tools} == expected
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "payload"),
+    [
+        (
+            "chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Summarize."}],
+                "tools": [{"type": "function", "function": {"name": "get_stock_price"}}],
+                "tool_choice": "none",
+            },
+        ),
+        (
+            "messages",
+            {
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Summarize."}],
+                "tools": [ANTHROPIC_STOCK_TOOL],
+                "tool_choice": {"type": "none"},
+            },
+        ),
+        (
+            "responses",
+            {
+                "input": "Summarize.",
+                "tools": [{"type": "function", "name": "get_stock_price"}],
+                "tool_choice": "none",
+            },
+        ),
+        (
+            "responses",
+            {
+                "input": [
+                    {"role": "user", "content": "Summarize."},
+                    {
+                        "type": "additional_tools",
+                        "tools": [{"type": "function", "name": "get_stock_price"}],
+                    },
+                ],
+                "tool_choice": "none",
+            },
+        ),
+    ],
+)
+def test_none_keeps_tools_in_the_prompt_when_the_engine_blocks_calls(
+    client_with_mcp, engine, endpoint, payload
+):
+    engine.handles_tool_choice = True
+
+    resp = client_with_mcp.post(
+        f"/v1/{endpoint}", json={"model": "test-model", **payload}
+    )
+
+    assert resp.status_code == 200, resp.text
+    kwargs = engine.recorded_chat_kwargs[-1]
+    assert "tools" not in kwargs
+    assert kwargs["uncallable_tools"] == engine.recorded_count_calls[-1]["tools"]
+    assert {t["function"]["name"] for t in kwargs["uncallable_tools"]} == {
+        "get_stock_price",
+        "weather__get_weather",
+    }
 
 
 class TestAnthropicCountTokensMatchesMessages:
