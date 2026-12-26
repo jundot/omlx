@@ -9,10 +9,12 @@ Note: Configuration validation tests are in test_config.py.
 import argparse
 import json
 import os
+import select
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -227,6 +229,82 @@ class TestLifecycleCommand:
         assert cli.lifecycle_command(self._args("start")) == 0
         send.assert_called_once_with("start", timeout=1.0)
         wait.assert_called_once_with({"running", "unresponsive"}, 1.0)
+
+    def test_app_restart_does_not_repeat_a_slow_control_command(self, monkeypatch):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            socket_path = os.path.join(directory, "control")
+            monkeypatch.setattr(cli, "_app_control_socket_path", lambda: socket_path)
+            monkeypatch.setattr(cli, "_open_macos_app", lambda: None)
+            commands = []
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(socket_path)
+                server.listen()
+                server.settimeout(8)
+
+                def serve():
+                    with server.accept()[0] as first:
+                        commands.append(json.loads(first.recv(4096))["command"])
+                        if select.select([server], [], [], 3)[0]:
+                            with server.accept()[0] as second:
+                                commands.append(
+                                    json.loads(second.recv(4096))["command"]
+                                )
+                                second.sendall(b'{"ok":true}\n')
+                        else:
+                            first.sendall(b'{"ok":true}\n')
+
+                worker = threading.Thread(target=serve)
+                worker.start()
+                try:
+                    response = cli._send_app_control_with_launch("restart", timeout=5)
+                finally:
+                    worker.join(timeout=9)
+
+            assert not worker.is_alive()
+            assert response == {"ok": True}
+            assert commands == ["restart"]
+
+    def test_app_control_retries_when_socket_is_not_ready(self, monkeypatch):
+        missing = MagicMock()
+        missing.__enter__.return_value = missing
+        missing.connect.side_effect = FileNotFoundError()
+        ready = MagicMock()
+        ready.__enter__.return_value = ready
+        ready.recv.return_value = b'{"ok":true}\n'
+        sockets = MagicMock(side_effect=[missing, ready])
+        monkeypatch.setattr(cli, "_open_macos_app", lambda: None)
+        with patch("socket.socket", sockets), patch("time.sleep"):
+            assert cli._send_app_control_with_launch("restart", timeout=5) == {
+                "ok": True
+            }
+        assert sockets.call_count == 2
+        ready.sendall.assert_called_once_with(b'{"command": "restart"}\n')
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (TimeoutError(), RuntimeError),
+            (FileNotFoundError(), FileNotFoundError),
+            (ConnectionRefusedError(), ConnectionRefusedError),
+        ],
+    )
+    @pytest.mark.parametrize("operation", ["sendall", "recv"])
+    def test_app_control_does_not_retry_after_connecting(
+        self, monkeypatch, error, expected, operation
+    ):
+        connected = MagicMock()
+        connected.__enter__.return_value = connected
+        getattr(connected, operation).side_effect = error
+        sockets = MagicMock(return_value=connected)
+        monkeypatch.setattr(cli, "_open_macos_app", lambda: None)
+        with (
+            patch("socket.socket", sockets),
+            patch("time.sleep"),
+            pytest.raises(expected),
+        ):
+            cli._send_app_control_with_launch("restart", timeout=5)
+        assert sockets.call_count == 1
+        connected.sendall.assert_called_once_with(b'{"command": "restart"}\n')
 
     def test_homebrew_start_delegates_to_brew_services(self, monkeypatch):
         """Homebrew installs use the Homebrew service supervisor."""

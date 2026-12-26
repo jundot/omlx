@@ -856,6 +856,10 @@ def _open_macos_app() -> None:
     )
 
 
+class _AppControlUnavailableError(OSError):
+    pass
+
+
 def _send_app_control(command: str, timeout: float = 2.0) -> dict:
     import json
     import socket
@@ -863,7 +867,10 @@ def _send_app_control(command: str, timeout: float = 2.0) -> dict:
     sock_path = _app_control_socket_path()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
-        sock.connect(str(sock_path))
+        try:
+            sock.connect(str(sock_path))
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise _AppControlUnavailableError(str(exc)) from exc
         sock.sendall(json.dumps({"command": command}).encode("utf-8") + b"\n")
         chunks: list[bytes] = []
         while True:
@@ -885,8 +892,12 @@ def _send_app_control_with_launch(command: str, timeout: float) -> dict:
     _open_macos_app()
     while time.monotonic() < deadline:
         try:
-            return _send_app_control(command)
-        except OSError as exc:
+            return _send_app_control(command, timeout=max(timeout, 2.0))
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"oMLX.app did not reply; the {command} may still finish"
+            ) from exc
+        except _AppControlUnavailableError as exc:
             last_error = exc
             time.sleep(0.2)
     raise RuntimeError(f"Could not reach oMLX.app control socket: {last_error}")
