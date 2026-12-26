@@ -2985,6 +2985,8 @@ class Scheduler:
         # default level even while it ran an order of magnitude slower; one
         # line per request keeps that visible without a line per chunk.
         self._throttle_notified_requests: set[str] = set()
+        # Charge that allowed the default step, and the tier's chunk without it.
+        self._default_step_fallback: tuple[float, int] = (0, 0)
         self._pending_prefill_eviction_request: PrefillEvictionRequest | None = None
         self._memory_admission_blocked_request_id: str | None = None
         self._memory_admission_blocked_since: float = 0.0
@@ -4836,6 +4838,15 @@ class Scheduler:
         ]
         return all(routes) if routes else predicted
 
+    def _spread_throttled_prefill(self, n_tokens: int, span: int) -> int:
+        """Split a throttled span evenly, and the tier behind a fallback alike."""
+        grid = self._prefill_min_chunk_tokens
+        charge, throttled = self._default_step_fallback
+        if charge:
+            throttled = spread_throttled_chunk(throttled, span, grid)
+            self._default_step_fallback = (charge, throttled)
+        return spread_throttled_chunk(n_tokens, span, grid)
+
     def _guard_prefill_chunk_route(
         self,
         n_tokens: int,
@@ -4843,6 +4854,14 @@ class Scheduler:
         **guard_kwargs: Any,
     ) -> tuple[int, bool]:
         """Guard a chunk, then guard again if the final width changes its route."""
+        # Usage may have risen since the default step was allowed at a higher
+        # charge than the guard's own. If that no longer fits, the tier applies.
+        charge, throttled = self._default_step_fallback
+        self._default_step_fallback = (0, 0)
+        if charge:
+            target = Scheduler._prefill_peak_target(self)
+            if self._current_usage_bytes() + charge > target:
+                n_tokens = min(n_tokens, throttled)
         gathered_core = route(n_tokens)
         n_tokens = self._guard_prefill_chunk(
             n_tokens, gathered_core=gathered_core, **guard_kwargs
@@ -5104,8 +5123,8 @@ class Scheduler:
                         block_size if boundary_enabled else 0,
                         (system_at, tail_at),
                     ):
-                        n_to_process = spread_throttled_chunk(
-                            n_to_process, span, self._prefill_min_chunk_tokens
+                        n_to_process = Scheduler._spread_throttled_prefill(
+                            self, n_to_process, span
                         )
                 # Check the predicted peak before submitting work to Metal.
                 n_to_process, gathered_core = Scheduler._guard_prefill_chunk_route(
@@ -6100,6 +6119,25 @@ class Scheduler:
 
         # The minimum chunk must not enlarge a short tail or boundary slice.
         n = min(requested, n)
+        fallback = (0, 0)
+        default_step = self.config.prefill_step_size
+        if n < default_step < requested:
+            # Before grid rounding, a wide chunk must not be cut below a default
+            # step that fits: the predicted-peak gate passes that one unchanged.
+            transient = self._predicted_chunk_transient(
+                default_step, kv_len, gathered_core=gathered_core
+            )
+            # A rate measured on a wider chunk hides that chunk's fixed cost,
+            # so charge its whole growth. Without a sample the tier applies.
+            tracker = self._prefill_transient_tracker
+            last_n = tracker.last_n_tokens_for(gathered_core)
+            if last_n > default_step:
+                transient = max(transient, tracker.last_delta_bytes_for(gathered_core))
+            if last_n > 0 and 0 < transient <= target - current:
+                fallback = (transient, self._snap_chunk_size(n, requested))
+                n = default_step
+        if not probe:
+            self._default_step_fallback = fallback
 
         n = self._snap_chunk_size(n, requested)
 
@@ -7871,9 +7909,7 @@ class Scheduler:
                 state.block_size if state.boundary_enabled else 0,
                 (state.system_at, state.tail_at),
             ):
-                n = spread_throttled_chunk(
-                    n, unthrottled, self._prefill_min_chunk_tokens
-                )
+                n = Scheduler._spread_throttled_prefill(self, n, unthrottled)
 
             # Pre-chunk safety guard (mirrors the external loop): never submit a
             # chunk whose predicted peak would trip the uncatchable async Metal OOM.

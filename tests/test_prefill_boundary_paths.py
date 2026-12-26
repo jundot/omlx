@@ -257,6 +257,56 @@ def test_throttled_span_is_split_evenly(
     ] == expected_chunks
 
 
+@pytest.mark.parametrize("path", ["external", "resumable"])
+@pytest.mark.parametrize("charge,expected_chunks", [(100, [13, 12]), (101, [7, 6, 12])])
+def test_default_step_and_its_tier_are_split_alike(
+    boundary_scheduler, path, charge, expected_chunks
+):
+    """When the charge no longer fits before the forward, the guard returns to
+    the tier's share of the span, not to the whole tier."""
+    context = boundary_scheduler
+    scheduler = context.scheduler
+    scheduler._prefill_min_chunk_tokens = 1
+    scheduler.block_aware_cache = None
+    scheduler.config.prefill_step_size = 25
+
+    def fall_back(token_count, **kwargs):
+        if token_count <= 16:
+            return token_count
+        scheduler._default_step_fallback = (charge, 8)
+        return 16
+
+    tokens = list(range(26))
+    request = Request(
+        request_id="fallback",
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=8),
+    )
+    request.prompt_token_ids = tokens
+    request.num_prompt_tokens = len(tokens)
+    request.remaining_tokens = tokens
+    cache = [KVCache()]
+    with (
+        patch.object(scheduler, "_adaptive_chunk_size", side_effect=fall_back),
+        patch.object(scheduler, "_current_usage_bytes", return_value=0),
+        patch.object(Scheduler, "_prefill_peak_target", return_value=100),
+    ):
+        if path == "external":
+            scheduler._do_external_prefill(request, tokens, cache)
+        else:
+            state = scheduler._begin_prefill(request, tokens, cache)
+            state.sampler = MagicMock()
+            state.sm = MagicMock()
+            state.per_row_lps = []
+            while not scheduler._step_prefill_chunk(state):
+                pass
+
+    assert context.forwarded == tokens[:-1]
+    assert [
+        event[1] for event in context.events if event[0] == "forward"
+    ] == expected_chunks
+
+
 @pytest.mark.parametrize(
     "total_tokens,last_emitted,boundaries,expected",
     [
