@@ -162,13 +162,10 @@ class DSparkMixin:
     def dspark_expect(self, cache, token):
         """Start reading the n-gram rows of ``token``, the next one this cache will see."""
         prefetch, stage = getattr(self, "_engram_prefetch", None), self._stage()
-        first = self._next_engram(stage, -1)
-        if prefetch is None or first is None:
+        if prefetch is None or self._next_engram(stage, -1) is None:
             return
         hashes, _ = self._hasher([[token]], cache[0][6])
-        if not self._start_engram(stage, hashes, tables=1):
-            ids = hashes[:, :, self._config.engram_layer_ids.index(first)]
-            prefetch.submit(self.layers[first].engram.embed, ids, verify=True)
+        self._start_engram(stage, hashes, tables=1)
 
     def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
         """The hidden dspark_forward returns, for several requests in one pass over the

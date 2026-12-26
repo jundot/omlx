@@ -118,7 +118,7 @@ def index_row_scores(q, keys, weights, start, ratio, candidates=None):
     meta = mx.array([keys.shape[1], width, start, 0, 0, 0, 0, 0], mx.int32)
     return _kernel()(
         inputs=[q, keys, weights, meta if candidates is None else candidates, meta],
-        template=[("H", heads), ("D", dim), ("NB", rows), ("RATIO", ratio), ("CAND", candidates is not None)],
+        template=[("H", heads), ("D", dim), ("NB", rows if candidates is None else 1), ("RATIO", ratio), ("CAND", candidates is not None)],
         grid=((width + _KEYS - 1) // _KEYS * 128, 1 if candidates is None else rows, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(1, rows, width)],

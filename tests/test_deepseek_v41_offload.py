@@ -119,6 +119,25 @@ def test_a_table_cut_short_fails_the_verify_even_when_its_read_ends_late(convert
         model.close()
 
 
+def test_a_drafted_cycle_leaves_another_requests_prefill_alone(converted, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_ROWS", None)
+    model, _ = load(converted, engram_ssd_offload=True)
+    lm = model.language_model
+    try:
+        running, filling = lm.make_cache(), lm.make_cache()
+        mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=running))
+        first, second, third = (mx.array([[i, i + 1, i + 2]]) for i in (7, 10, 13))
+        lm.prefetch_engram(first, first[:, :0], cache=filling)
+        lm.prefetch_engram(second, first, cache=filling)
+        mx.eval(lm(first, cache=filling))
+        lm.dspark_expect(running, 7)
+        lm.prefetch_engram(third, second, cache=filling)
+        mx.eval(lm(second, cache=filling))
+        assert filling[0].size() == 6
+    finally:
+        model.close()
+
+
 def test_prefetch_of_a_wide_verify_block_reads_the_rows_engram_asks_for(
     tmp_path, monkeypatch
 ):
