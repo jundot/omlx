@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from functools import cache
 
 import mlx.core as mx
+import numpy as np
 
 from ...patches import live_rows
 from ...patches.qwen35_moe_router import TOPK_HEADER
@@ -1061,6 +1062,8 @@ class MoEBlock:
             down.isign,
         )
         decode_scale = 1 / math.sqrt(128)
+        self._rs_scale_gu = decode_scale / math.sqrt(self.rot_gu)
+        self._rs_scale_dn = decode_scale / math.sqrt(self.rot_dn)
         rs_gu, rs_dn = [gate_up.rscale.reshape(-1)], [down.rscale.reshape(-1)]
         osd_gu, osd_dn = [self.os_gu.reshape(-1)], [self.os_dn.reshape(-1)]
         isd_dn = [self.is_dn.reshape(-1)]
@@ -1084,11 +1087,20 @@ class MoEBlock:
             self.ossh_gu, self.ossh_dn = self.os_gu, self.os_dn
             self.gw = mx.zeros((1,), dtype=mx.bfloat16)
             self.prssh_gu, self.prssh_dn = self.prs_gu, self.prs_dn
-        self.rs_gu = mx.concatenate(rs_gu) * (decode_scale / math.sqrt(self.rot_gu))
-        self.rs_dn = mx.concatenate(rs_dn) * (decode_scale / math.sqrt(self.rot_dn))
+        self.rs_gu = mx.concatenate(rs_gu) * self._rs_scale_gu
+        self.rs_dn = mx.concatenate(rs_dn) * self._rs_scale_dn
         self.osd_gu = mx.concatenate(osd_gu)
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
+        self._decode_scale = decode_scale
+        self._patch_sources = (
+            gate_up.rscale,
+            gate_up.osign,
+            down.rscale,
+            down.osign,
+            down.isign,
+        )
+        self._patch_views = None
         self.nax = is_nax_available()
         centres = [
             codes.threadgroup_centre(c, halves=not self.nax)
@@ -1128,6 +1140,48 @@ class MoEBlock:
             *(getattr(self, name) for name in names),
             self.cf_prefill,
         )
+
+    def _slot_patch_views(self):
+        sources = []
+        for array in self._patch_sources:
+            mx.eval(array)
+            sources.append(np.asarray(memoryview(array)))
+        targets = [
+            np.asarray(memoryview(getattr(self, name)))
+            for name in (
+                "prs_gu",
+                "rs_gu",
+                "osd_gu",
+                "prs_dn",
+                "rs_dn",
+                "osd_dn",
+                "isd_dn",
+            )
+        ]
+        return sources, targets
+
+    def patch_slot(self, slot: int) -> None:
+        """Refresh one slot's derived scales and signs from the bank arrays.
+
+        The derived arrays copy the bank's ``rscale`` and ``osign``/``isign``;
+        a slot installed in place patches them here instead of rebuilding the
+        block.
+        """
+        if self._patch_views is None:
+            self._patch_views = self._slot_patch_views()
+        sources, targets = self._patch_views
+        rscale_gu, osign_gu, rscale_dn, osign_dn, isign_dn = sources
+        prs_gu, rs_gu, osd_gu, prs_dn, rs_dn, osd_dn, isd_dn = targets
+        n_gu, n_dn = self.n_gu, self.hidden
+        n_os_gu, n_os_dn = osign_gu[0].size, osign_dn[0].size
+        n_is = isign_dn[0].size
+        prs_gu[slot] = rscale_gu[slot] * self._decode_scale
+        rs_gu[slot * n_gu : (slot + 1) * n_gu] = rscale_gu[slot] * self._rs_scale_gu
+        osd_gu[slot * n_os_gu : (slot + 1) * n_os_gu] = osign_gu[slot]
+        prs_dn[slot] = rscale_dn[slot] * self._decode_scale
+        rs_dn[slot * n_dn : (slot + 1) * n_dn] = rscale_dn[slot] * self._rs_scale_dn
+        osd_dn[slot * n_os_dn : (slot + 1) * n_os_dn] = osign_dn[slot]
+        isd_dn[slot * n_is : (slot + 1) * n_is] = isign_dn[slot]
 
     def _bm(self, m: int) -> int:
         if not self.nax:
