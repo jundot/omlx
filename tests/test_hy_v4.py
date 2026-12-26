@@ -579,7 +579,7 @@ def test_exact_block_index_selection_matches_one_row_decode():
         assert mx.array_equal(got, want).item()
 
 
-def _generate(model, prompts, count, use_mtp):
+def _generate(model, prompts, count, use_mtp, depth=3):
     """Greedy tokens per prompt from mlx-lm's BatchGenerator with the MTP loop."""
     from types import SimpleNamespace
 
@@ -588,7 +588,7 @@ def _generate(model, prompts, count, use_mtp):
     from omlx.models.vlm import VLMModelAdapter
 
     lm = model.language_model
-    lm.configure_mtp(use_mtp, 3)
+    lm.configure_mtp(use_mtp, depth)
     lm._omlx_mtp_depth_fixed = True
     adapter = VLMModelAdapter(
         SimpleNamespace(
@@ -637,6 +637,38 @@ def test_mtp_generation_matches_greedy(monkeypatch, kind, bits):
     expected = _generate(model, [prompt], 12, use_mtp=False)
     assert _generate(model, [prompt], 12, use_mtp=True) == expected
     assert drafts, "the MTP loop must draft"
+
+
+def test_dfly21_anchor_generation(monkeypatch):
+    """Exercise all seven anchor slots through generation, including rollback."""
+    assert apply_mlx_lm_mtp_patch()
+    monkeypatch.setattr(language, "EXACT_VERIFY", True)
+    config = _with_dfly(_flash_config())
+    config.update(
+        dfly_block_size=8,
+        dfly_sample_from_anchor=True,
+        dfly_enable_hidden_correction=False,
+        dfly_enable_logit_correction=True,
+        dfly_logit_correction_num_slots=7,
+        dfly_logit_correction_rank=16,
+        dfly_use_mtp_fuse012=True,
+        dfly_enable_lm_head_fp32=False,
+    )
+    model = _model(config)
+    model.set_dtype(mx.bfloat16)
+    lm = model.language_model
+    step = type(lm).dspark_step_logits
+    seen = set()
+
+    def track(self, block, index, previous):
+        seen.add((block.shape[1], index))
+        return step(self, block, index, previous)
+
+    monkeypatch.setattr(type(lm), "dspark_step_logits", track)
+    prompt = [_ids(12, n=26)]
+    expected = _generate(model, prompt, 16, use_mtp=False)
+    assert _generate(model, prompt, 16, use_mtp=True, depth=7) == expected
+    assert (7, 6) in seen
 
 
 @pytest.mark.parametrize("kind", ["hy4", "flash"])

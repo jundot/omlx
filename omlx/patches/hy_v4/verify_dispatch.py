@@ -21,8 +21,11 @@ def armed() -> bool:
 
 
 @cache
-def _supported_gpu() -> bool:
-    return mx.device_info().get("architecture") in ("applegpu_g17s", "applegpu_g17d")
+def _supported_gpu(*, draft_projection: bool = False) -> bool:
+    arch = mx.device_info().get("architecture")
+    return arch in ("applegpu_g17s", "applegpu_g17d") or (
+        draft_projection and arch == "applegpu_g15d"
+    )
 
 
 def short_gpu_verify(rows: int) -> bool:
