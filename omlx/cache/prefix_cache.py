@@ -3204,6 +3204,48 @@ class BlockAwarePrefixCache(CacheManager):
 
         return None  # No valid fallback -- fall through to existing rejection
 
+    def _load_final_windows(
+        self,
+        all_block_data: list[list[Any]],
+        block_table: BlockTable,
+        layer_cache_types: list[str],
+        promote_to_hot_cache: bool,
+    ) -> None:
+        """Load the rotating windows of the block a restore ends on.
+
+        Blocks before the last requested one were loaded without them. A shorter
+        chain, or a last block with placeholders, ends on one of those.
+        """
+        stateful = [
+            i
+            for i, kind in enumerate(layer_cache_types)
+            if not CacheTypeRegistry.get_handler_by_class_name(
+                kind
+            ).supports_block_slicing
+        ]
+        rotating = [
+            i
+            for i in stateful
+            if CacheTypeRegistry.is_rotating_family(layer_cache_types[i])
+        ]
+        if not rotating:
+            return
+        for idx in range(len(all_block_data) - 1, -1, -1):
+            block_data = all_block_data[idx]
+            if any(self._is_placeholder_state(block_data[i]) for i in stateful):
+                continue
+            if all(block_data[i][0] is not None for i in rotating):
+                return
+            block = self.paged_cache.allocated_blocks[block_table.block_ids[idx]]
+            loaded, _ = self.paged_ssd_cache.load_block_with_metadata(
+                block.block_hash, promote_to_hot_cache=promote_to_hot_cache
+            )
+            if loaded is not None:
+                all_block_data[idx] = list(loaded)
+                return
+            for i in rotating:
+                block_data[i] = (mx.zeros((1,)), mx.zeros((1,)))
+
     def _clone_tensor(self, tensor: Any) -> Any:
         """Clone a tensor slice to avoid holding the full backing buffer."""
         try:
@@ -3481,6 +3523,7 @@ class BlockAwarePrefixCache(CacheManager):
                 flush_bytes > 0 and block_table.num_tokens >= _RESTORE_BOUND_MIN_TOKENS
             )
             snapshot_drop_state: dict[str, Any] = {}
+            last_idx = len(block_table.block_ids) - 1
 
             for idx, block_id in enumerate(block_table.block_ids):
                 block = self.paged_cache.allocated_blocks.get(block_id)
@@ -3504,6 +3547,7 @@ class BlockAwarePrefixCache(CacheManager):
                     self.paged_ssd_cache.load_block_with_metadata(
                         block.block_hash,
                         promote_to_hot_cache=promote_to_hot_cache,
+                        skip_rotating=idx < last_idx,
                     )
                 )
                 if block_data is None:
@@ -3927,6 +3971,12 @@ class BlockAwarePrefixCache(CacheManager):
             # real state. This recovers intermediate blocks from multi-turn
             # conversations instead of rejecting the entire cache.
             if all_block_data and layer_cache_types:
+                self._load_final_windows(
+                    all_block_data,
+                    block_table,
+                    layer_cache_types,
+                    promote_to_hot_cache,
+                )
                 trunc_idx = self._find_walk_back_truncation_point(
                     all_block_data, layer_cache_types
                 )
