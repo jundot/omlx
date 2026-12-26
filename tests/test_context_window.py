@@ -190,6 +190,102 @@ class TestGetMaxContextWindow:
             assert get_max_context_window("splash-model") == 262_144
 
 
+class TestUnknownModelFallbackWindow:
+    """An unknown model name served through model_fallback takes the context
+    window of the default model that actually handles it, not the server-level
+    sampling default."""
+
+    def _make_state(self, *, fallback=True, default_model="default-model"):
+        from omlx.server import SamplingDefaults
+        from omlx.settings import GlobalSettings
+
+        state = MagicMock()
+        state.sampling = SamplingDefaults(max_context_window=32_768)
+        state.global_settings = GlobalSettings()
+        state.global_settings.model.model_fallback = fallback
+        state.default_model = default_model
+        state.settings_manager = MagicMock()
+        state.settings_manager.get_settings_for_request.return_value = ModelSettings(
+            max_context_window=None
+        )
+
+        mock_pool = MagicMock()
+        default_entry = MagicMock()
+        default_entry.model_context_length = 1_048_576
+        default_entry.engine.max_context_tokens = None
+        other_entry = MagicMock()
+        other_entry.model_context_length = 4096
+        other_entry.engine.max_context_tokens = None
+        entries = {"default-model": default_entry, "other-model": other_entry}
+        mock_pool.get_entry.side_effect = entries.get
+        mock_pool.resolve_model_id.side_effect = (
+            lambda mid, _sm, claude_tier_aliases=None: mid
+        )
+        state.engine_pool = mock_pool
+        return state, default_entry
+
+    def test_unknown_name_takes_default_model_window(self):
+        from omlx.server import get_max_context_window
+
+        state, _ = self._make_state()
+        with patch("omlx.server._server_state", state):
+            assert get_max_context_window("unknown-model") == 1_048_576
+            assert get_max_context_window("unknown-model") == get_max_context_window(
+                "default-model"
+            )
+
+    def test_fallback_disabled_keeps_server_default(self):
+        from omlx.server import get_max_context_window
+
+        state, _ = self._make_state(fallback=False)
+        with patch("omlx.server._server_state", state):
+            assert get_max_context_window("unknown-model") == 32_768
+
+    def test_no_default_model_keeps_server_default(self):
+        from omlx.server import get_max_context_window
+
+        state, _ = self._make_state(default_model=None)
+        with patch("omlx.server._server_state", state):
+            assert get_max_context_window("unknown-model") == 32_768
+
+    def test_known_model_keeps_its_own_window(self):
+        from omlx.server import get_max_context_window
+
+        state, _ = self._make_state()
+        with patch("omlx.server._server_state", state):
+            assert get_max_context_window("other-model") == 4096
+
+    def test_default_per_model_override_wins_over_server_default(self):
+        from omlx.server import get_max_context_window
+
+        state, _ = self._make_state()
+        state.settings_manager.get_settings_for_request.side_effect = (
+            lambda model_id, **kwargs: ModelSettings(
+                max_context_window=2_000_000 if model_id == "default-model" else None
+            )
+        )
+        with patch("omlx.server._server_state", state):
+            assert get_max_context_window("unknown-model") == 2_000_000
+
+    def test_loaded_engine_plan_lowers_default_window(self):
+        from omlx.server import get_max_context_window
+
+        state, default_entry = self._make_state()
+        default_entry.engine.max_context_tokens = 77_817
+        with patch("omlx.server._server_state", state):
+            assert get_max_context_window("unknown-model") == 77_817
+
+    def test_validate_context_window_uses_default_model_window(self):
+        from omlx.server import validate_context_window
+
+        state, _ = self._make_state()
+        with patch("omlx.server._server_state", state):
+            validate_context_window(300_000, "unknown-model")
+            with pytest.raises(HTTPException) as exc_info:
+                validate_context_window(1_048_577, "unknown-model")
+            assert "1048576 maximum context length" in exc_info.value.detail
+
+
 class TestValidateContextWindow:
     """Tests for validate_context_window()."""
 
