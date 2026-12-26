@@ -4168,8 +4168,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
-                    "Muse Glimmer models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                    "Muse Glimmer and Mistral Large 5 models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4538,8 +4538,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
-                "Muse Glimmer models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                "Muse Glimmer and Mistral Large 5 models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"

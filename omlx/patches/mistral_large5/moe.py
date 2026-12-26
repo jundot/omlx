@@ -15,6 +15,7 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
+from . import a8
 from .config import TextConfig
 from .kernels import (
     clamped_relu2_fast,
@@ -77,7 +78,12 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
+        h = a8.dense(self.w1, x)
+        if h is None:
+            h = self.w1(x)
+        h = clamped_relu2(h, self.clamp_scale)
+        y = a8.dense(self.w2, h)
+        return self.w2(h) if y is None else y
 
 
 def _can_fuse_relu2(x, indices, weight, scales, qparams):
@@ -137,18 +143,21 @@ class SwitchClampedReLU2MLP(nn.Module):
         if do_sort:
             x_tok, row_map, idx, inv_order = sort_routes(x, indices)
             if type(w) is QuantizedSwitchLinear:
-                h = sorted_gather_qmm_rows(
-                    x_tok,
-                    row_map,
-                    w.weight,
-                    w.scales,
-                    w.get("biases"),
-                    idx,
-                    group_size=w.group_size,
-                    bits=w.bits,
-                    mode=w.mode,
-                )
-            x = x_tok[row_map]
+                h = a8.routed_w1(self, x_tok, row_map, idx)
+                if h is None:
+                    h = sorted_gather_qmm_rows(
+                        x_tok,
+                        row_map,
+                        w.weight,
+                        w.scales,
+                        w.get("biases"),
+                        idx,
+                        group_size=w.group_size,
+                        bits=w.bits,
+                        mode=w.mode,
+                    )
+            if h is None:
+                x = x_tok[row_map]
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
             w2 = self.w2
@@ -301,10 +310,18 @@ class MistralLatentMoE(nn.Module):
 
     def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
         inds, weights = self._route(shortcut_input)
-        routed_in = self.routed_expert_down_proj(shortcut_input)
+        routed_in = a8.dense(self.routed_expert_down_proj, shortcut_input)
+        if routed_in is None:
+            routed_in = self.routed_expert_down_proj(shortcut_input)
         routed_out = self.switch_mlp(
             routed_in, inds, scores=weights, weighted_sum=True
         )
-        routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
+        routed_normed = self.routed_expert_norm(routed_out)
+        routed_up = a8.dense(self.routed_expert_up_proj, routed_normed)
+        routed_out = (
+            self.routed_expert_up_proj(routed_normed)
+            if routed_up is None
+            else routed_up
+        )
         shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out

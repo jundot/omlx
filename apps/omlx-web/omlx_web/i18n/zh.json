@@ -1509,7 +1509,7 @@
   "modal.model_settings.qwen_ane_tune_throughput": "提示词 tok/s",
   "modal.model_settings.qwen_oq_a8": "INT8 激活预填充",
   "modal.model_settings.qwen_oq_a8_quality_badge": "可能降低质量",
-  "modal.model_settings.qwen_oq_a8_hint": "在受支持的 Qwen、DeepSeek V4.1、MiniMax M3 和 Muse Glimmer 模型上使用 INT8 激活执行预填充。需要 M5 或更新的芯片以及原生内核。输出质量可能变化，且不能与 ANE 预填充同时使用。重新加载模型后生效。",
+  "modal.model_settings.qwen_oq_a8_hint": "在受支持的 Qwen、DeepSeek V4.1、MiniMax M3、Muse Glimmer 和 Mistral Large 5 模型上使用 INT8 激活执行预填充。需要 M5 或更新的芯片以及原生内核。输出质量可能变化，且不能与 ANE 预填充同时使用。重新加载模型后生效。",
   "modal.model_settings.qwen_oq_a8_helper_only": "这台 Mac 没有 INT8 张量单元，因此只有预填充加速器 Mac 上的层使用 INT8 激活。",
   "modal.model_settings.qwen_oq_a8_min_tokens": "最少提示词 Token",
   "modal.model_settings.moe_expert_offload": "MoE 专家卸载",

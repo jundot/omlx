@@ -445,11 +445,12 @@ def numerics_revision_for_model(model: Any) -> str | None:
         revisions.add("bos-sink-guard-1")
     # A8 prefill computes KV from INT8 activations. apply_qwen35_oq_a8_patch
     # tags the modules of a model; DeepSeek V4.1 keeps the flag in its config.
-    # MiniMax M3 tags its projections and expert banks (minimax_m3_compat.a8).
+    # MiniMax M3 and Mistral Large 5 tag their projections and expert banks.
     if any(
         getattr(module, "_omlx_oq_a8_config", None) is not None
         or hasattr(module, "_omlx_a8_plan")
         or hasattr(module, "_omlx_minimax_a8_min_tokens")
+        or hasattr(module, "_omlx_ml5_a8_min_tokens")
         or (
             type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
             and getattr(getattr(module, "_config", None), "a8_prefill", False)
