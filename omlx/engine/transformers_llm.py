@@ -241,6 +241,8 @@ class _PrefixCache:
             cache_dir=cache_dir,
             max_size_bytes=config.paged_ssd_cache_max_size,
             auto_size=config.paged_ssd_cache_auto_size,
+            ssd_cache_auto_ratio=config.paged_ssd_cache_auto_ratio,
+            ssd_cache_min_free_bytes=config.paged_ssd_cache_min_free_bytes,
             hot_cache_max_bytes=config.hot_cache_max_size,
             hot_cache_only=config.hot_cache_only,
             hot_cache_write_through=config.hot_cache_write_through,

@@ -46,6 +46,9 @@ class CacheConfig:
     max_paged_ssd_cache_size: int = 100 * 1024 * 1024 * 1024  # 100GB
     max_kv_cache_memory: Optional[int] = None
     model_name: str = ""
+    paged_ssd_cache_auto_size: bool = False
+    paged_ssd_cache_auto_ratio: float = 0.5
+    paged_ssd_cache_min_free_bytes: int = 0
 
 
 class CacheFactory:
@@ -124,6 +127,9 @@ class CacheFactory:
         return PagedSSDCacheManager(
             cache_dir=cache_dir,
             max_size_bytes=config.max_paged_ssd_cache_size,
+            auto_size=config.paged_ssd_cache_auto_size,
+            ssd_cache_auto_ratio=config.paged_ssd_cache_auto_ratio,
+            ssd_cache_min_free_bytes=config.paged_ssd_cache_min_free_bytes,
             expected_model_name=config.model_name or "",
             expected_block_size=config.block_size,
             expected_block_size_tokens=config.block_size,
