@@ -891,12 +891,13 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     """
     if not hasattr(gen_batch, "model"):
         return "GenerationBatch has no .model attribute"
-    if not hasattr(gen_batch.model, "mtp_forward"):
+    drafter = _drafter_for(gen_batch.model)
+    if drafter is None and not hasattr(gen_batch.model, "mtp_forward"):
         return (
             f"model {type(gen_batch.model).__module__}.{type(gen_batch.model).__name__} "
             "has no mtp_forward (qwen35 patch may not have applied to this class)"
         )
-    if not _model_has_mtp_module(gen_batch.model):
+    if drafter is None and not _model_has_mtp_module(gen_batch.model):
         return "model has no attached mtp head"
     if not _model_mtp_decode_enabled(gen_batch.model):
         return (

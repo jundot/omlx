@@ -4357,6 +4357,20 @@ def test_block_drafter_proposals_are_verified_under_the_grammar(kind, sampled):
     assert any(n_confirmed == 1 for _, n_confirmed in model.calls)
 
 
+def test_block_drafter_batch_logs_why_it_decodes_without_drafts(caplog):
+    with caplog.at_level("INFO", logger=bg.__name__):
+        generate(
+            _drafted_counting_model(2),
+            [[1, 2], [10, 11]],
+            [8, 8],
+            processors=[[_grammar_processor("forced", "stand-in")], []],
+        )
+    assert [m for m in caplog.messages if m.startswith("MTP inactive")] == [
+        "MTP inactive for 2-row batch: "
+        "grammar-constrained decoding is single-request only"
+    ]
+
+
 def test_block_drafter_serves_sampled_rows_with_draft_distribution():
     """A sampled row rides Leviathan acceptance against the drafter's q."""
     from omlx.utils.sampling import make_sampler
