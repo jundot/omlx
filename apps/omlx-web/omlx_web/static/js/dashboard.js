@@ -571,6 +571,8 @@
             hfSearchLoading: false,
             hfSearchLoaded: false,
             hfSearchDebounceTimer: null,
+            hfSearchController: null,
+            hfSearchSeq: 0,
             // Search filters
             hfSearchFiltersOpen: false,
             hfSearchMinParams: '',
@@ -899,6 +901,12 @@
                     localStorage.setItem('hfModelFormat', value);
                     this.hfRecommended = { trending: [], popular: [] };
                     this.hfRecommendedLoaded = false;
+                    this.hfSearchSeq++;
+                    if (this.hfSearchController) {
+                        this.hfSearchController.abort();
+                        this.hfSearchController = null;
+                    }
+                    this.hfSearchLoading = false;
                     this.hfSearchResults = [];
                     this.hfSearchLoaded = false;
                     this.loadRecommendedModels();
@@ -9514,9 +9522,9 @@
                     most_params:  { col: 'params',    dir: 'desc' },
                     least_params: { col: 'params',    dir: 'asc'  },
                     downloads:    { col: 'downloads', dir: 'desc' },
-                    trending:     { col: 'downloads', dir: 'desc' },
-                    created:      { col: 'downloads', dir: 'desc' },
-                    updated:      { col: 'downloads', dir: 'desc' },
+                    trending:     { col: 'rank',      dir: 'asc'  },
+                    created:      { col: 'rank',      dir: 'asc'  },
+                    updated:      { col: 'rank',      dir: 'asc'  },
                 };
                 const m = map[this.hfSearchSort];
                 if (m) {
@@ -9553,18 +9561,28 @@
 
             // Search
             async searchHFModels() {
-                if (!this.hfSearchQuery.trim()) return;
+                const query = this.hfSearchQuery.trim();
+                if (!query) return;
+                const seq = ++this.hfSearchSeq;
+                if (this.hfSearchController) {
+                    this.hfSearchController.abort();
+                }
+                const controller = new AbortController();
+                this.hfSearchController = controller;
                 this.hfSearchLoading = true;
                 this.hfRecommendedTab = 'search';
                 this.hfPage.search = 1;
                 // Sync table sort with dropdown choice so the frontend re-sort
                 // does not override what the backend returned
                 this.syncTableSortToDropdown();
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
+                let timedOut = false;
+                const timeoutId = setTimeout(() => {
+                    timedOut = true;
+                    controller.abort();
+                }, 15000);
                 try {
                     const params = new URLSearchParams({
-                        q: this.hfSearchQuery,
+                        q: query,
                         sort: this.hfSearchSort,
                         limit: '100',
                         model_format: this.hfModelFormat,
@@ -9587,22 +9605,26 @@
 
 
                     const response = await fetch(`/admin/api/hf/search?${params}`, { signal: controller.signal });
+                    if (seq !== this.hfSearchSeq) return;
                     if (response.ok) {
                         const data = await response.json();
+                        if (seq !== this.hfSearchSeq) return;
                         this.hfTokenInvalid = !!data.hf_token_invalid;
-                        this.hfSearchResults = data.models || [];
+                        this.hfSearchResults = (data.models || []).map((m, i) => ({ ...m, rank: i + 1 }));
                         this.hfSearchLoaded = true;
                         // Save to search history
-                        this.addSearchHistory(this.hfSearchQuery.trim());
+                        this.addSearchHistory(query);
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
+                        if (seq !== this.hfSearchSeq) return;
                         this.hfError = data.detail || window.t('js.error.search_failed');
                         setTimeout(() => { this.hfError = ''; }, 5000);
                     }
                 } catch (err) {
-                    if (err.name === 'AbortError') {
+                    if (seq !== this.hfSearchSeq) return;
+                    if (err.name === 'AbortError' && timedOut) {
                         this.hfError = window.t('js.error.hf_timeout');
                     } else {
                         this.hfError = window.t('js.error.hf_connect_failed');
@@ -9611,7 +9633,10 @@
                     console.error('Search failed:', err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.hfSearchLoading = false;
+                    if (seq === this.hfSearchSeq) {
+                        this.hfSearchController = null;
+                        this.hfSearchLoading = false;
+                    }
                 }
             },
 
