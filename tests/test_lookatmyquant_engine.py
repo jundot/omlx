@@ -2,13 +2,16 @@
 """Tests for LookAtMyQuantEngine with a mocked runtime_mlx."""
 
 import asyncio
+import gc
 import types
+import weakref
 from unittest.mock import MagicMock
 
 import pytest
 
 from omlx.engine import lookatmyquant as lookatmyquant_module
 from omlx.engine.lookatmyquant import LookAtMyQuantEngine
+from omlx.exceptions import RequestAbortedError
 
 
 def _chunk(text, finish=None, token_ids=(7,)):
@@ -203,11 +206,39 @@ class TestGeneration:
                 if len(seen) == 3:
                     assert await engine.abort_request("req-live") is True
 
-        # The pump fills the queue ahead of the consumer, so a few buffered
-        # chunks still arrive. What matters is that the stream ends at all:
-        # without the abort this generator never terminates.
-        await asyncio.wait_for(consume(), timeout=10)
+        with pytest.raises(RequestAbortedError):
+            await asyncio.wait_for(consume(), timeout=10)
         assert len(seen) >= 3
+
+    async def test_an_abort_error_does_not_keep_the_weights_alive(self, monkeypatch):
+        class EndlessRuntime:
+            def encode_messages(self, messages, *, thinking):
+                return [1]
+
+            def stream_tokens(self, prompt_ids, **_kwargs):
+                while True:
+                    yield _chunk("x")
+
+        monkeypatch.setattr(
+            lookatmyquant_module,
+            "Runtime",
+            MagicMock(load=lambda _path: EndlessRuntime()),
+        )
+        eng = LookAtMyQuantEngine("/fake/model")
+        await eng.start()
+        runtime = weakref.ref(eng._runtime)
+        request = asyncio.ensure_future(eng.generate("hi"))
+        while not eng._cancels:
+            await asyncio.sleep(0)
+
+        await eng.abort_all_requests()
+        with pytest.raises(RequestAbortedError):
+            await request
+        await eng.stop()
+
+        # The finished task still holds the exception, as the server's does.
+        gc.collect()
+        assert runtime() is None
 
     async def test_stop_ends_a_stream_that_has_no_request_id(self, engine):
         def endless(*_args, **_kwargs):

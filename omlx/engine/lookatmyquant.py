@@ -13,6 +13,7 @@ from typing import Any
 import mlx.core as mx
 
 from ..engine_core import get_mlx_executor
+from ..exceptions import RequestAbortedError
 from .base import (
     ActivityTrackingMixin,
     BaseEngine,
@@ -38,7 +39,6 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
 
     _prefill_memory_guard_managed_externally = True
     supports_request_scoped_abort = True
-    supports_tool_calling = False
 
     def __init__(self, model_name: str):
         super().__init__()
@@ -59,6 +59,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
     @property
     def unsupported_request_fields(self) -> tuple[str, ...]:
         return (
+            "tools",
             "stop",
             "logit_bias",
             "no_repeat_ngram_size",
@@ -216,7 +217,10 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
                     prompt_ids, max_tokens=max_tokens, temp=temperature, top_p=top_p
                 ):
                     if cancelled.is_set():
-                        break
+                        raise RequestAbortedError(
+                            "Request was aborted before it finished",
+                            request_id=request_id,
+                        )
                     put(chunk)
             except BaseException as exc:
                 put(exc)
@@ -244,6 +248,8 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
                     self._model_name,
                     exc_info=True,
                 )
+            # An abort error's traceback holds this frame; drop the weights from it.
+            runtime = None
 
     async def stream_chat(
         self,
