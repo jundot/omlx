@@ -49,6 +49,7 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_moe",
     "inkling2_loop",
+    "mistral_large5",
 )
 
 QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
@@ -123,16 +124,15 @@ def validate_moe_expert_offload(settings: dict, model_type: str | None = None) -
     # VLM MTP and DFlash have no offload-aware draft path at all.
     if any(settings.get(key) for key in ("vlm_mtp_enabled", "dflash_enabled")):
         raise ValueError(
-            "MoE expert offload cannot be combined with Lightning MTP, "
-            "VLM MTP, or DFlash; disable speculative decoding first."
+            "MoE expert offload cannot be combined with VLM MTP or DFlash."
         )
     # Settings can load before the checkpoint family is known.
     if settings.get("mtp_enabled") and model_type is not None:
         family = model_type.replace("-", "_").lower()
         if family not in MOE_OFFLOAD_MTP_MODEL_TYPES:
             raise ValueError(
-                "MoE expert offload cannot be combined with Lightning MTP, "
-                "VLM MTP, or DFlash; disable speculative decoding first."
+                "MoE expert offload cannot be combined with Lightning MTP "
+                "for this model family."
             )
 
 

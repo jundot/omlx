@@ -2317,11 +2317,11 @@ def _quantize_mtp_fc(mtp) -> None:
     mx.eval(mtp.fc.parameters())
 
 
-def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
-    """The coarse chain head for Qwen3.5/Qwen4 MTP.
+def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
+    """The coarse chain head for models with shared vocabulary projections.
 
-    The first call per head builds the 3-bit coarse copy and stores the MTP
-    ``fc`` at 4 bits.
+    The first call builds a 3-bit copy of the vocabulary projection and
+    quantizes eligible dense MTP ``fc`` projections to 4 bits.
     """
     import mlx.core as mx
     import mlx.nn as nn
@@ -2333,13 +2333,15 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
     is_quantized = (
         isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows")
     ) and getattr(head, "mode", "affine") == "affine"
-    is_dense = (
-        type(head) is nn.Linear
-        and head.weight.dtype in (mx.bfloat16, mx.float16)
-        and head.weight.shape[1] % _COARSE_HEAD_GROUP == 0
+    is_dense = type(head) is nn.Linear and head.weight.dtype in (
+        mx.bfloat16,
+        mx.float16,
     )
     if (
-        not getattr(forward, "_omlx_lm_head_logits", False)
+        not (
+            getattr(forward, "_omlx_lm_head_logits", False)
+            or (greedy and getattr(lang, "_omlx_mtp_greedy_coarse", False))
+        )
         or mtp is None
         or getattr(getattr(lang, "args", None), "tie_word_embeddings", True)
         or not (is_quantized or is_dense)
@@ -2349,6 +2351,14 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
         return None
     cached = _COARSE_HEADS.get(id(head))
     if cached is None:
+        if is_dense:
+            width = head.weight.shape[1]
+        elif isinstance(head, nn.QuantizedLinear):
+            width = head.scales.shape[1] * head.group_size
+        else:
+            width = head.input_dims
+        if width % _COARSE_HEAD_GROUP:
+            return None
         _quantize_mtp_fc(mtp)
         rows = _head_vocab(head)
         parts = []
@@ -2368,7 +2378,7 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
             mx.eval(part)
             parts.append(part)
         coarse = nn.QuantizedLinear(
-            int(weight.shape[1]),
+            width,
             rows,
             bias=False,
             group_size=_COARSE_HEAD_GROUP,
@@ -3719,7 +3729,7 @@ def _chain_next_drafts(
     is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
     sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
     coarse = (
-        _coarse_draft_head(model)
+        _coarse_draft_head(model, greedy=is_greedy_draft)
         if (is_greedy_draft or 0 < sparse_k <= 32)
         else None
     )

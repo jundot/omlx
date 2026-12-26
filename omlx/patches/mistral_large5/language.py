@@ -3,6 +3,7 @@
 
 import logging
 import weakref
+from contextlib import ExitStack
 from typing import Any
 
 import mlx.core as mx
@@ -16,7 +17,12 @@ from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
-from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
+from .kernels import (
+    affine_decode_head,
+    affine_q4_decode_head,
+    decode_exact_linear,
+    wide_read2_rms_norm,
+)
 from .moe import (
     ClampedReLU2FeedForward,
     MistralLatentMoE,
@@ -84,6 +90,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         cache: Any | None = None,
         shared_topk_idx: mx.array | None = None,
         gdn_sink: list[Any] | None = None,
+        expert_reads: ExitStack | None = None,
     ) -> tuple[mx.array, mx.array | None]:
         if (
             self.is_linear_attention
@@ -103,7 +110,9 @@ class MistralLarge5DecoderLayer(nn.Module):
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)
             return output, shared_topk_idx
-        return self._forward(streams, mask, cache, shared_topk_idx, gdn_sink)
+        return self._forward(
+            streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads
+        )
 
     def _verify_gdp(
         self, streams: mx.array, cache: ArraysCache, sink: list | None
@@ -141,8 +150,11 @@ class MistralLarge5DecoderLayer(nn.Module):
             mx.async_eval(y)
         return y
 
-    def _forward(self, streams, mask, cache, shared_topk_idx, gdn_sink):
+    def _forward(
+        self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
+    ):
         shortcut_in = None
+        routes = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
@@ -154,6 +166,16 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.mlp.shortcut_norm.weight,
                 self.input_layernorm.eps,
             )
+            switch = self.mlp.switch_mlp
+            if (
+                expert_reads is not None
+                and switch.offloaded
+                and switch.can_overlap(streams.shape, self.mlp.top_k)
+            ):
+                # The shortcut router does not depend on this layer's attention.
+                routes = switch.prepare_routes(
+                    *self.mlp._route(shortcut_in), expert_reads
+                )
         else:
             mixer_in = self.attention_wide_residual.read_normed(
                 streams, self.input_layernorm
@@ -179,7 +201,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
-                ffn_out = self.mlp(ffn_in, shortcut_in)
+                ffn_out = self.mlp(ffn_in, shortcut_in, routes)
             else:
                 ffn_out = self.mlp(ffn_in)
             streams = self.ffn_wide_residual.write(streams, ffn_out)
@@ -247,15 +269,19 @@ class MistralLarge5Model(nn.Module):
         )
 
         shared_topk: mx.array | None = None
-        for layer, layer_cache in zip(self.layers, layer_caches):
-            mask = ssm_mask if layer.is_linear_attention else fa_mask
-            streams, shared_topk = layer(
-                streams,
-                mask=mask,
-                cache=layer_cache,
-                shared_topk_idx=shared_topk,
-                gdn_sink=gdn_sink,
-            )
+        # Each layer owns separate slots. Check every read before exposing the
+        # forward result, including when a later layer raises.
+        with ExitStack() as expert_reads:
+            for layer, layer_cache in zip(self.layers, layer_caches):
+                mask = ssm_mask if layer.is_linear_attention else fa_mask
+                streams, shared_topk = layer(
+                    streams,
+                    mask=mask,
+                    cache=layer_cache,
+                    shared_topk_idx=shared_topk,
+                    gdn_sink=gdn_sink,
+                    expert_reads=expert_reads,
+                )
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 
@@ -350,14 +376,13 @@ class LanguageModel(nn.Module):
                 and head.scales.dtype == head.biases.dtype == mx.bfloat16
                 and "bias" not in head
                 and mx.default_device() == mx.gpu
-                and not qwen35_verify_qmm.is_row_exact_armed()
             ):
                 out = affine_decode_head(
                     h.reshape(1, -1, h.shape[2]), head.weight, head.scales, head.biases
                 )
                 return out.reshape(*h.shape[:2], -1)
-            return head(h)
-        return self.model.embed_tokens.as_linear(h)
+            return decode_exact_linear(head, h)
+        return decode_exact_linear(self.model.embed_tokens.as_linear, h)
 
     def _get_mtp_draft_lm_head(
         self,
@@ -438,8 +463,7 @@ class LanguageModel(nn.Module):
         """Run one sequential MTP draft step and project logits via shared lm_head."""
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
-        inputs_embeds = self.model.embed_tokens(input_ids)
-        out_h = self.mtp(inputs_embeds, h, cache=cache)
+        out_h = self.mtp(h, input_ids, self.model.embed_tokens, cache)
         logits_src = (
             out_h[:, -logits_keep:, :]
             if logits_keep and out_h.shape[1] > logits_keep
