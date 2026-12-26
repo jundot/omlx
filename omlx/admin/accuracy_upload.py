@@ -34,6 +34,7 @@ from ..utils.hardware import (
     parse_chip_info,
 )
 from .benchmark import (
+    OMLX_AI_HEADERS,
     _derive_feature_flags,
     _detect_quantization,
     _filter_uploaded_settings,
@@ -96,10 +97,14 @@ def build_upload_context(request: Any, engine_pool: Any) -> dict:
 
     feature_flags: list[dict] = []
     model_settings: dict | None = None
+    lora_adapter = None
     sm = getattr(engine_pool, "_settings_manager", None)
     if sm is not None:
         try:
             ms = sm.get_settings(request.model_id)
+            lora_adapter = getattr(ms, "lora_adapter", None) or getattr(
+                getattr(entry, "engine", None), "lora_adapters", None
+            )
             model_type = (
                 str(getattr(entry, "config_model_type", "") or "")
                 .replace("-", "_")
@@ -141,6 +146,8 @@ def build_upload_context(request: Any, engine_pool: Any) -> dict:
         "model_settings": model_settings,
         "submission_group": str(uuid.uuid4()),
         "owner_hash_full": owner_hash_full,
+        # Not uploaded: the leaderboard files scores under the base checkpoint.
+        "lora_adapter": lora_adapter,
     }
 
 
@@ -233,6 +240,16 @@ async def upload_intelligence_result(
     """Upload one suite result. Never raises; returns the outcome dict."""
     if result_data.get("total", 0) < _MIN_UPLOAD_QUESTIONS:
         return {"skipped": "min_questions"}
+    if ctx.get("lora_adapter"):
+        return {"skipped": "lora_adapter"}
+    errors = sum(
+        q.get("finish_reason") == "error" for q in result_data["question_results"]
+    )
+    if errors:
+        return {
+            "error": f"{errors} of {result_data['total']} questions failed "
+            "with an engine error"
+        }
     try:
         return await _do_upload(ctx, result_data)
     except Exception as e:  # noqa: BLE001
@@ -290,7 +307,11 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
         payload["owner_hash"] = ctx["owner_hash_full"]
 
     resp = await asyncio.to_thread(
-        requests.post, OMLX_AI_INTEL_API_URL, json=payload, timeout=15
+        requests.post,
+        OMLX_AI_INTEL_API_URL,
+        json=payload,
+        headers=OMLX_AI_HEADERS,
+        timeout=15,
     )
 
     if resp.status_code == 409:
@@ -320,7 +341,7 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
                 requests.put,
                 put_url,
                 data=raw_gzip,
-                headers={"Content-Type": "application/gzip"},
+                headers={**OMLX_AI_HEADERS, "Content-Type": "application/gzip"},
                 timeout=60,
             )
             outcome["raw_uploaded"] = resp2.status_code == 200

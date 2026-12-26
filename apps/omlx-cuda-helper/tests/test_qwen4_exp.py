@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 mx = pytest.importorskip("mlx.core")
 
+from omlx_cuda_helper import checkpoint, families, oqh  # noqa: E402
 from omlx_cuda_helper.families import qwen4_exp  # noqa: E402
+from omlx_cuda_helper.families.deepseek_v41 import layers as deepseek_v41  # noqa: E402
+from omlx_cuda_helper.families.glm5_next import model as glm5_next  # noqa: E402
+from omlx_cuda_helper.families.inkling2 import layers as inkling2  # noqa: E402
+from omlx_cuda_helper.families.minimax_m3_vl import stage as minimax_m3_vl  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp import kernels  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp.attention import Attention  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp.layers import (  # noqa: E402
@@ -42,12 +48,17 @@ def _group(arrays, tag):
 
 @needs_fixture
 @pytest.mark.parametrize(
-    "bounds",
-    [(0, 3), (0, 2, 3), (0, 4)],
-    ids=["one-stage", "two-stages", "fewer-layers-than-held"],
+    ("bounds", "mrope_prefix"),
+    [((0, 3), False), ((0, 2, 3), False), ((0, 4), False), ((0, 3), True)],
+    ids=["one-stage", "two-stages", "fewer-layers-than-held", "mrope-prefix"],
 )
-def test_stages_reproduce_the_contract_fixture(bounds):
+def test_stages_reproduce_the_contract_fixture(bounds, mrope_prefix):
     meta, arrays = _case()
+    if mrope_prefix:
+        # A host cache that decoded sends its QSA positions as MRoPE [3, 1, n].
+        for name, (data, dtype) in list(arrays.items()):
+            if name.startswith("p:") and name.endswith(".ip"):
+                arrays[name] = (np.broadcast_to(data, (3, *data.shape)).copy(), dtype)
     k, sizes, skip = meta["layers"], meta["sizes"], meta["prefix_chunks"]
     assert meta["contract"] == qwen4_exp.CONTRACT
     assert all(a >= qwen4_exp.FIRST_STAGE_MIN for a in bounds[1:-1])
@@ -119,8 +130,29 @@ def test_plan_counts_only_what_a_stage_loads():
     )
 
 
+def test_plan_counts_the_trellis_linears_a_stage_unpacks(tmp_path):
+    layer = "language_model.model.layers.0"
+    arrays = {}
+    for prefix, lead in (
+        (f"{layer}.linear_attn.out_proj", ()),
+        (f"{layer}.mlp.switch_mlp.gate_up_proj", (4,)),
+        (f"{layer}.mlp.shared_expert.gate_up_proj", ()),
+    ):
+        arrays[f"{prefix}.tq_words"] = mx.zeros((*lead, 256, 32), mx.uint32)
+        arrays[f"{prefix}.tq_rscale"] = mx.zeros((*lead, 256), mx.float32)
+        arrays[f"{prefix}.tq_isign"] = mx.zeros((4, 4), mx.uint32)
+        arrays[f"{prefix}.tq_osign"] = mx.zeros((*lead, 2, 4), mx.uint32)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), arrays)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 1}))
+    index = checkpoint.tensors(tmp_path)
+    growth = checkpoint.trellis_growth(index, f"{layer}.linear_attn.out_proj.tq_words")
+    files = checkpoint.memory_plan(tmp_path, qwen4_exp.resident)[1]
+    assert qwen4_exp.plan(tmp_path)[1] == [files[0] + growth]
+
+
 @pytest.mark.skipif(not kernels.available(), reason="CUDA kernels")
-def test_kernels_pass_their_self_checks_on_the_checkpoint_geometry():
+@pytest.mark.parametrize("bits", (2, 3, 4, 5, 6))
+def test_kernels_pass_their_self_checks_on_the_checkpoint_geometry(bits):
     # Qwen3.8 Flash-Next shapes with random bf16 weights: a kernel that fails
     # its check would only log a warning and leave the slow path in place.
     text = {
@@ -179,7 +211,7 @@ def test_kernels_pass_their_self_checks_on_the_checkpoint_geometry():
     connection.enable_kernels()
     linear = GatedDeltaNet(weights.at("gdn"), text)
     linear.enable_kernels()
-    # Eight experts of the checkpoint's widths, 4-bit in groups of 64.
+    # Eight experts of the checkpoint's widths in groups of 64.
     bank = {"router": (8, 2560), "shared_expert_gate": (1, 2560)}
     bank.update({f"shared_expert.{n}_proj": (640, 2560) for n in ("gate", "up")})
     bank["shared_expert.down_proj"] = (2560, 640)
@@ -190,13 +222,13 @@ def test_kernels_pass_their_self_checks_on_the_checkpoint_geometry():
     for name, shape in bank.items():
         dense = (0.02 * mx.random.normal(shape)).astype(mx.bfloat16)
         if name.startswith("switch_mlp"):
-            packed = mx.quantize(dense, group_size=64, bits=4)
+            packed = mx.quantize(dense, group_size=64, bits=bits)
             for part, value in zip(("weight", "scales", "biases"), packed):
                 arrays[f"{name}.{part}"] = value
         else:
             arrays[f"{name}.weight"] = dense
     arrays["gate.weight"] = arrays.pop("router.weight")
-    config = {"quantization": {"group_size": 64, "bits": 4, "mode": "affine"}}
+    config = {"quantization": {"group_size": 64, "bits": bits, "mode": "affine"}}
     moe = MoE(Weights(arrays, config, ""), text)
     moe.enable_kernels()
     assert attention.fused_prep and attention.selection is not None
@@ -204,3 +236,96 @@ def test_kernels_pass_their_self_checks_on_the_checkpoint_geometry():
     assert connection.fused and connection.write is kernels.hc_write
     assert linear.fused and linear.recurrence is kernels.gated_delta
     assert moe.expert_kernel
+
+
+@pytest.mark.skipif(not kernels.available(), reason="CUDA kernels")
+@pytest.mark.parametrize(
+    "bits, group, limit", [(2, 0, None), (3, 0, 2.0), (5, 128, None)]
+)
+def test_the_oqh_expert_kernel_matches_the_rebuilt_experts(bits, group, limit):
+    experts, k, inner, tokens, top = 8, 512, 128, 256, 4
+    key = mx.random.key(bits)
+
+    def bank(n, width):
+        w = mx.random.randint(0, 2**31, (experts, n, width * bits // 32), key=key)
+        w = w.astype(mx.uint32)
+        if not group:
+            s = mx.random.uniform(0.01, 0.02, (experts, n), key=key)
+            return w, s.astype(mx.bfloat16), None, {"bits": bits, "group_size": 0}
+        groups = (experts, n, width // group)
+        s = mx.random.uniform(0.01, 0.02, groups, key=key).astype(mx.bfloat16)
+        b = (mx.random.normal(groups, key=key) * 0.05).astype(mx.bfloat16)
+        return w, s, b, {"bits": bits, "group_size": group}
+
+    gate_up, down = bank(2 * inner, k), bank(k, inner)
+    assert kernels.expert_gemm_fits(gate_up, k, True)
+    assert kernels.expert_gemm_fits(down, inner, True)
+    x = mx.random.normal((tokens, k), key=key).astype(mx.bfloat16)
+    ids = mx.sort(mx.random.randint(0, experts, (tokens * top,), key=key))
+    ids = ids.astype(mx.uint32)
+    src = mx.random.randint(0, tokens, (tokens * top,), key=key).astype(mx.uint32)
+    offsets = kernels.expert_offsets(ids, experts)
+    act = kernels.expert_gemm(
+        x, gate_up, offsets, src, 2 if limit is None else 3, limit
+    )
+    both = oqh.bank_gather(x[src][:, None], gate_up, ids)[:, 0].astype(mx.float32)
+    gate, up = both[:, :inner], both[:, inner:]
+    if limit is not None:
+        gate, up = mx.minimum(gate, limit), mx.clip(up, -limit, limit)
+    want = (gate / (1 + mx.exp(-gate))) * up
+    hidden = act.astype(mx.bfloat16)
+    y = kernels.expert_gemm(hidden, down, offsets)
+    want_y = oqh.bank_gather(hidden[:, None], down, ids)[:, 0]
+    # Only the order of the float32 sums differs from the rebuilt experts.
+    for got, ref in ((act, want), (y, want_y)):
+        got, ref = got.astype(mx.float32), ref.astype(mx.float32)
+        assert (mx.linalg.norm(got - ref) / mx.linalg.norm(ref)).item() < 1e-3
+
+
+@pytest.mark.skipif(not kernels.available(), reason="CUDA kernels")
+@pytest.mark.parametrize("bits", (2, 3, 4, 5, 6))
+def test_the_expert_gather_gives_the_bits_of_the_mlx_gather(bits, monkeypatch):
+    keys = mx.random.split(mx.random.key(bits), 2)
+    quant = {"group_size": 64, "bits": bits}
+    dense = (0.02 * mx.random.normal((8, 256, 512), key=keys[0])).astype(mx.bfloat16)
+    bank = (*mx.quantize(dense, **quant), quant)
+    experts = mx.array([0] * 3 + [2] * 400 + [7] * 9, dtype=mx.uint32)
+    x = mx.random.normal((412, 1, 512), key=keys[1]).astype(mx.bfloat16)
+    want = kernels.mlx_gather(x, bank, experts)
+    assert kernels._gather_matches(bits)
+    with monkeypatch.context() as patched:
+        patched.setattr(kernels, "mlx_gather", None)
+        got = kernels.gather_experts(x, bank, experts)
+    assert mx.array_equal(got, want).item()
+    monkeypatch.setattr(kernels, "expert_gemm", None)
+    few = kernels.gather_experts(x[:7], bank, experts[:7])
+    assert mx.array_equal(few, kernels.mlx_gather(x[:7], bank, experts[:7])).item()
+    monkeypatch.setattr(kernels, "_gather_matches", lambda bits: False)
+    assert mx.array_equal(kernels.gather_experts(x, bank, experts), want).item()
+
+
+def test_every_family_sends_packed_experts_to_the_expert_kernel(monkeypatch):
+    quant = {"group_size": 64, "bits": 5, "mode": "affine"}
+    dense = mx.random.normal((2, 128, 64)).astype(mx.bfloat16)
+    packed = mx.quantize(dense, group_size=64, bits=5)
+    weights = dict(zip(("b.weight", "b.scales", "b.biases"), packed))
+    quantized = SimpleNamespace(quantized={"b": quant})
+    banks = [
+        glm5_next.ExpertBank.load(weights, "b", lambda name: quant),
+        minimax_m3_vl._Bank(weights, "b", {"quantization": quant}),
+        deepseek_v41.ExpertBank(weights, "b", quantized),
+        inkling2.Experts.Bank(weights, "b", quant),
+    ]
+    out = mx.ones((9, 128), mx.bfloat16)
+    monkeypatch.setattr(kernels, "available", lambda: True)
+    monkeypatch.setattr(kernels, "_gather_matches", lambda bits: True)
+    monkeypatch.setattr(kernels, "expert_gemm", lambda x, bank, offsets: out)
+    monkeypatch.setattr(kernels, "mlx_gather", None)
+    experts = mx.array([0] * 4 + [1] * 5, dtype=mx.uint32)
+    for bank in banks:
+        got = bank(mx.ones((9, 1, 64), mx.bfloat16), experts)
+        assert mx.array_equal(got, out[:, None])
+
+
+def test_qwen4_moe_shares_the_qwen4_exp_family():
+    assert families.FAMILIES["qwen4_moe"] == families.FAMILIES["qwen4_exp"]

@@ -17,9 +17,13 @@ from typing import Any
 
 import mlx.core as mx
 
-from .m5_gather_qmm import fused_gate_up_activation
+from omlx.custom_kernels.nax import is_nax_available
+
+from .m5_gather_qmm import fused_gate_up_activation, nax_sorted_switch
 from .m5_gather_qmm_a8 import try_routed_a8
 from .moe_routes import sort_routes
+from .prompt_tiles import sorted_switch
+from .qwen35_moe_router import softmax_topk_rows
 
 logger = logging.getLogger(__name__)
 
@@ -79,15 +83,27 @@ def _native_switch_weighted_sum(
     scores: mx.array,
     weighted_sum: Callable[..., mx.array],
 ) -> mx.array:
+    # oQh experts read the rotated token rows, with gate | up fused.
+    oqh_experts = getattr(switch_mlp, "oqh_experts", None)
+    if oqh_experts is not None:
+        x = switch_mlp.oqh_rotated_input(x)
     # mlx-lm's _gather_sort; the replicated rows stay lazy and are never
     # computed when the gate/up kernel reads the token rows in place.
     x_tok, row_map, idx, inv_order = sort_routes(mx.expand_dims(x, (-2, -3)), inds)
+    if oqh_experts is not None:
+        return weighted_sum(
+            mx.contiguous(oqh_experts(x_tok[row_map], idx, sorted_indices=True)),
+            mx.contiguous(inv_order.astype(mx.uint32)),
+            mx.contiguous(scores.astype(mx.float32)),
+        )
     if not switch_mlp.training:
         # Routed A8 (opt-in per model, see m5_gather_qmm_a8): the Gate+Up on
         # INT8 operands and the A16 Down; None keeps the A16 path below.
         routed = try_routed_a8(
             switch_mlp, (x_tok, row_map), idx, seq_len=int(x.shape[-2])
         )
+        if routed is None:
+            routed = sorted_switch(switch_mlp, x_tok, row_map, idx)
         if routed is not None:
             return weighted_sum(
                 mx.contiguous(routed),
@@ -161,6 +177,29 @@ def _fast_moe(self: Any, x: mx.array, target_verify: bool) -> mx.array:
         shared_y = mx.sigmoid(self.shared_expert_gate(x)) * shared_y
         y = y + shared_y
     return y
+
+
+def routed_nax_moe(block, x):
+    """The block's output for ``x`` ([B, L, hidden]) through the sorted
+    tensor-unit kernels, or None below one route per expert or off their layout."""
+    rows = x.size // x.shape[-1]
+    if rows * block.top_k < block.num_experts or not is_nax_available():
+        return None
+    weighted_sum = _native_weighted_sum()
+    routing = softmax_topk_rows(block.gate(x), block.top_k, rows)
+    if weighted_sum is None or routing is None:
+        return None
+    inds, scores = routing
+    x_tok, row_map, idx, inv_order = sort_routes(mx.expand_dims(x, (-2, -3)), inds)
+    routed = nax_sorted_switch(block.switch_mlp, x_tok, row_map, idx)
+    if routed is None:
+        return None
+    y = weighted_sum(
+        mx.contiguous(routed),
+        mx.contiguous(inv_order),
+        mx.contiguous(scores.astype(mx.float32)),
+    )
+    return y + mx.sigmoid(block.shared_expert_gate(x)) * block.shared_expert(x)
 
 
 def _make_patched_call(orig_call: Callable[..., mx.array], min_tokens: int):

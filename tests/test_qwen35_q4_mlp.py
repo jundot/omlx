@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx_vlm.models import cache as vlm_cache
+
+from omlx.patches import mlx_vlm_muse_glimmer_compat
+from omlx.patches import qwen35_q4_mlp as q4patch
+from omlx.patches.mlx_lm_mtp import cache_rollback, packed_rows
+from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
 
 
 def _require_q4_kernel():
@@ -47,6 +54,70 @@ def _quantized_bf16(linear, bits=4):
     if qlinear.biases is not None:
         qlinear.biases = qlinear.biases.astype(mx.bfloat16)
     return qlinear
+
+
+@pytest.mark.parametrize("bits,group_size", [(4, 64), (5, 128), (8, 64)])
+def test_half_tiles_keep_bf16_rows_past_the_fp16_range(monkeypatch, bits, group_size):
+    fast = _require_qmm_kernels((bits,))
+    monkeypatch.setattr(fast, "is_nax_available", lambda: False)
+    monkeypatch.setattr(fast, "_qmm_use_nax", lambda: False)
+    mx.random.seed(3)
+    x = mx.random.normal((1, 70, 256))
+    x[..., 5] = 90000.0
+    x = x.astype(mx.bfloat16)
+    weight, scales, biases = mx.quantize(
+        (mx.random.normal((128, 256)) * 0.05).astype(mx.bfloat16),
+        group_size=group_size,
+        bits=bits,
+    )
+    qmm = getattr(fast, f"affine_q{bits}_qmm_t")
+    exact = mx.quantized_matmul(
+        x.astype(mx.float32),
+        weight,
+        scales.astype(mx.float32),
+        biases.astype(mx.float32),
+        group_size=group_size,
+        bits=bits,
+    )
+    casts = []
+    monkeypatch.setattr(fast, "get_apple_gpu_generation", lambda: 14)
+    rows = fast._half_tile_rows
+    monkeypatch.setattr(
+        fast, "_half_tile_rows", lambda *args: casts.append(rows(*args)) or casts[-1]
+    )
+    half = qmm(x, weight, scales, biases, 8, group_size)
+    monkeypatch.setattr(fast, "get_apple_gpu_generation", lambda: 15)
+    native = qmm(x, weight, scales, biases, 8, group_size)
+    assert [rows.dtype for rows in casts] == [mx.float16, mx.bfloat16]
+    assert half.dtype == mx.bfloat16
+    errors = [mx.abs(y.astype(mx.float32) - exact).mean() for y in (half, native)]
+    assert mx.isfinite(errors[0]).item() and errors[0] <= 1.05 * errors[1]
+
+
+def test_an_extension_without_half_tiles_multiplies_bf16_rows(monkeypatch):
+    fast = _require_qmm_kernels((4,))
+    monkeypatch.setattr(fast, "is_nax_available", lambda: False)
+    monkeypatch.setattr(fast, "_qmm_use_nax", lambda: False)
+    monkeypatch.setattr(fast, "get_apple_gpu_generation", lambda: 14)
+    ext = fast._ext
+
+    class OldExtension:
+        @staticmethod
+        def affine_q4_qmm_t(x, weight, scales, *args, **kwargs):
+            if x.dtype != scales.dtype:
+                raise ValueError("expected uint32 weight and scale/bias dtype")
+            return ext.affine_q4_qmm_t(x, weight, scales, *args, **kwargs)
+
+    monkeypatch.setattr(fast, "_ext", OldExtension)
+    fast._ext_has_half_tiles.cache_clear()
+    linear = _quantized_bf16(nn.Linear(256, 128, bias=False))
+    x = mx.random.normal((1, 70, 256)).astype(mx.bfloat16)
+    try:
+        assert not fast.multiplies_half_tiles()
+        out = fast.affine_q4_qmm_t(x, linear.weight, linear.scales, linear.biases)
+    finally:
+        fast._ext_has_half_tiles.cache_clear()
+    assert mx.allclose(out, linear(x), rtol=2e-2, atol=2e-2).item()
 
 
 @pytest.mark.parametrize("bits", [4, 5, 6, 8])
@@ -319,6 +390,8 @@ def test_qwen35_q8_gdn_backend_has_first_refusal_before_gpu_threshold(
     ),
     [
         (64, True, True, True),
+        (64, True, False, False),
+        (64, False, False, True),
         (128, False, False, True),
         (128, False, True, True),
         (128, True, False, False),
@@ -897,6 +970,48 @@ def test_muse_glimmer_q4_attention_wrapper_matches_bf16_reference(monkeypatch):
     assert bool(mx.array_equal(patched, reference))
 
 
+def test_muse_prefill_route_leaves_packed_verify_rows_alone(monkeypatch):
+    mlx_vlm_muse_glimmer_compat.apply_mlx_vlm_muse_glimmer_compat_patch()
+    cache_rollback.apply()
+    apply_qwen35_deferred_realign_patch()
+    language = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    routed = []
+    for name in ("_can_route_affine_linear", "_can_route_affine_linear_shape"):
+        monkeypatch.setattr(q4patch, name, lambda *args: True)
+    monkeypatch.setattr(
+        q4patch, "_linear_qmm", lambda linear, x, _: routed.append(x) or linear(x)
+    )
+    attention = getattr(
+        language.Attention,
+        "_omlx_q4_muse_attn_original_call",
+        language.Attention.__call__,
+    )
+    monkeypatch.setattr(
+        language.Attention,
+        "__call__",
+        q4patch._make_patched_muse_attention(attention, 8, 64, 64),
+    )
+    mlp = getattr(language.MLP, "_omlx_q4_mlp_original_call", language.MLP.__call__)
+    monkeypatch.setattr(
+        language.MLP, "__call__", q4patch._make_patched_mlp(mlp, 8, 64, 64)
+    )
+    mx.random.seed(0)
+    model = language.LanguageModel(_tiny_muse_text_config())
+    layers = [vlm_cache.BatchRotatingKVCache, vlm_cache.BatchKVCache]
+    block = mx.arange(64).reshape(8, 8)
+    request, depth = block // 8, block % 8
+    layout = packed_rows.RowLayout(request.flatten(), depth.flatten(), 8, 8)
+
+    def verify(packed):
+        caches = [cls(*([64] if cls is layers[0] else []), [0] * 8) for cls in layers]
+        model(block[:, :5], cache=caches)
+        with packed_rows.window(layout if packed else None):
+            return model(block, cache=caches).logits.reshape(64, -1)
+
+    assert mx.allclose(verify(True), verify(False), atol=1e-4)
+    assert not routed
+
+
 def _assert_muse_qmm_close(actual, expected):
     # The native tile and mx.quantized_matmul use different BF16 reduction
     # orders. Real Muse oQ checkpoints store BF16 scales and biases, so allow
@@ -934,6 +1049,24 @@ def test_muse_glimmer_q4_patch_leaves_module_to_vendored_load(monkeypatch):
 
     assert q4patch.apply_muse_glimmer_q4_prefill_patch() is False
     assert "mlx_vlm.models.muse_glimmer" not in sys.modules
+
+
+@pytest.mark.parametrize("generation,rows", [(14, 64), (15, 2048)])
+def test_muse_prefill_starts_at_one_tile_where_bf16_is_emulated(
+    monkeypatch, generation, rows
+):
+    fast = _require_q4_kernel()
+    _muse_applied()
+    q4patch = sys.modules["omlx.patches.qwen35_q4_mlp"]
+    starts = []
+    monkeypatch.setattr(fast, "get_apple_gpu_generation", lambda: generation)
+    monkeypatch.setattr(fast, "_ext_has_half_tiles", lambda: True)
+    monkeypatch.setattr(q4patch, "_MUSE_PATCHED", False)
+    monkeypatch.setattr(
+        q4patch, "_patch_class", lambda *args: starts.append(args[3]) or True
+    )
+    assert q4patch.apply_muse_glimmer_q4_prefill_patch()
+    assert starts == [rows]
 
 
 def test_muse_glimmer_q4_mlp_patch_matches_bf16_reference(monkeypatch):

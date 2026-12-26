@@ -10,12 +10,22 @@ contract (dict tool arguments, to=self reasoning, reasoning_strength).
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import pytest
 
 try:
     import mlx.core as mx
+    from mlx_vlm.models import cache as vlm_cache
+
+    from omlx.custom_kernels import launch
+    from omlx.patches import qwen35_verify_qmm
+    from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+    from omlx.patches.qwen35_deferred_realign import (
+        apply_qwen35_deferred_realign_patch,
+    )
 
     HAS_MLX = True
 except ImportError:
@@ -52,7 +62,7 @@ def _tiny_config():
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=4,
+        head_dim=8,
         max_position_embeddings=128,
         sliding_window=8,
         layer_types=["sliding_attention", "full_attention"],
@@ -79,6 +89,32 @@ def _tiny_config():
         out_hidden_size=32,
         projector_hidden_size=16,
     )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch, lazy):
+    import json
+    from dataclasses import asdict
+
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.patches import muse_glimmer_loading as loading
+
+    config = _tiny_config()
+    full = Model(config)
+    full.eval()
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    weights = dict(tree_flatten(full.parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
+
+    text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
+    assert set(dict(tree_flatten(text.parameters()))) == {
+        key for key in weights if key.startswith("language_model.")
+    }
+    ids = mx.array([[1, 2, 3]])
+    assert mx.array_equal(full(ids).logits, text(ids).logits).item()
 
 
 def test_vendor_module_resolves(applied):
@@ -149,6 +185,27 @@ def test_image_processor_patch_layout_and_grid(applied):
     np.testing.assert_array_equal(first[0], first[1])
 
 
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, [0.5, 2.5, 10.5, 12.5, 20.5, 22.5, 30.5, 32.5]),
+        ({"use_ij_pos_encoding": True}, [5, 6, 7, 8, 25, 26, 27, 28]),
+    ],
+)
+def test_position_grid_for_non_square_images(applied, options, expected):
+    import mlx.core as mx
+    from mlx_vlm.models.muse_glimmer.config import ModelConfig
+    from mlx_vlm.models.muse_glimmer.vision import PatchEmbedder
+
+    vision = dict(hidden_size=1, pos_emb_height=4, pos_emb_width=4, **options)
+    config = ModelConfig.from_dict({"vision_config": vision})
+    embedder = PatchEmbedder(config.vision_config)
+    table = 10.0 * mx.arange(4)[:, None] + mx.arange(4)[None]
+    embedder.position_embedding_table.weight = table.reshape(16, 1)
+    actual = embedder._position_embeddings([(1, 2, 4)]).reshape(-1)
+    assert mx.allclose(actual, mx.array(expected)).item()
+
+
 def test_nope_layers_skip_rope(applied):
     from mlx_vlm.models.muse_glimmer import Model
 
@@ -188,6 +245,40 @@ def test_tiny_text_forward_and_logit_tail(applied):
     expected = expected * lm.final_logit_softcapping
     assert bool(mx.allclose(output.logits, expected))
     assert float(mx.abs(output.logits).max()) <= lm.final_logit_softcapping
+    last = model.language_model(ids, logits_to_keep=1).logits
+    assert mx.allclose(last, output.logits[:, -1:], atol=1e-5)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("seen", [3, 24])
+def test_a_lone_verify_takes_the_packed_step(applied, monkeypatch, seen):
+    muse_glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    cache_rollback.apply()
+    mx.random.seed(0)
+    model = muse_glimmer.Model(_tiny_config()).language_model
+    tokens = mx.array([[(7 * i) % 60 for i in range(seen + 9)]])
+
+    def run(armed, takes=True):
+        monkeypatch.setattr(type(model.model), "takes_spans", lambda self: takes)
+        cache = model.make_cache()
+        model(tokens[:, :seen], cache=cache)
+        qwen35_verify_qmm.set_verify_qmm_armed(armed)
+        cache_rollback.set_undo_armed(True)
+        try:
+            verified = model(tokens[:, seen : seen + 5], cache=cache).logits
+            banked = "_omlx_bank" in cache[0].__dict__
+            assert all(layer.trim(3) == 3 for layer in cache)
+            again = model(tokens[:, seen + 2 : seen + 6], cache=cache).logits
+        finally:
+            qwen35_verify_qmm.set_verify_qmm_armed(False)
+            cache_rollback.set_undo_armed(False)
+        step = model(tokens[:, seen + 6 : seen + 7], cache=cache).logits
+        assert cache[0].offset == cache[1].offset == seen + 7
+        return banked, mx.concatenate([verified, again, step], axis=1)
+
+    (banked, packed), (plain, separate) = run(True), run(False)
+    assert banked and not plain and not run(True, takes=False)[0]
+    assert mx.allclose(packed, separate, atol=1e-4)
 
 
 def test_sliding_window_decode_past_window(applied):
@@ -996,3 +1087,316 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+@pytest.mark.parametrize(
+    "tq, tkv, offset",
+    [
+        (2048, 2048, 0),
+        (2048, 4095, 2047),
+        (512, 2559, 2047),
+        (1, 2048, 2047),
+    ],
+)
+def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
+    applied, tq, tkv, offset
+):
+    from mlx_vlm.models.base import create_attention_mask
+    from mlx_vlm.models.cache import RotatingKVCache
+    from mlx_vlm.models.muse_glimmer import language as muse_lang
+
+    win = 2048
+    scale = 128**-0.5
+    rng = mx.random.key(42 + tq)
+    q = mx.random.normal((1, 4, tq, 128), dtype=mx.bfloat16, key=rng)
+    k = mx.random.normal((1, 2, tkv, 128), dtype=mx.bfloat16, key=rng)
+    v = mx.random.normal((1, 2, tkv, 128), dtype=mx.bfloat16, key=rng)
+    cache = RotatingKVCache(max_size=win)
+    cache.offset = offset
+    mask = create_attention_mask(
+        mx.zeros((1, tq, 128), dtype=mx.bfloat16), cache, window_size=win
+    )
+    ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    got = muse_lang._attention_sdpa(
+        q, k, v, cache=cache, scale=scale, mask=None, sliding_window=win
+    )
+    assert mx.array_equal(got, ref).item()
+
+
+def test_fused_norms_match_the_separate_norms(applied):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(3)
+    first, second = (muse_lang.CenteredRMSNorm(6656, eps) for eps in (1e-8, 1e-5))
+    for norm in (first, second):
+        norm.weight = (mx.random.normal((6656,)) * 0.3).astype(mx.bfloat16)
+    residual, y = (
+        (mx.random.normal((2, 9, 6656)) * size).astype(mx.bfloat16) for size in (20, 3)
+    )
+    fuse = norm_kernels.norm_add_norm
+    got = [*fuse(residual, y, first, second), fuse(residual, y, first), first(y)]
+    want = [
+        *muse_lang._prepare_mlp_input(
+            residual, y, first.weight, second.weight, first.eps, second.eps
+        ),
+        muse_lang._finish_mlp(residual, y, first.weight, first.eps),
+        muse_lang._centered_rms_norm(y, first.weight, first.eps),
+    ]
+    for one, separate in zip(got, want):
+        assert (one == separate).mean().item() > 0.999
+        assert mx.allclose(one, separate, rtol=2**-7, atol=0).item()
+
+
+@pytest.mark.parametrize(
+    "staged,width,heads",
+    [
+        (False, 128, 32),
+        (False, 256, 16),
+        (True, 64, 32),
+        (True, 96, 32),
+        (True, 128, 32),
+        (True, 160, 32),
+        (True, 256, 16),
+    ],
+)
+@pytest.mark.parametrize("window", [None, 512])
+def test_span_attention_reads_each_rows_own_keys(
+    applied, monkeypatch, window, staged, width, heads
+):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    if not staged and not span_attention.available():
+        pytest.skip("needs a tensor-unit GPU")
+    monkeypatch.setattr(span_attention, "is_nax_available", lambda: not staged)
+    mx.random.seed(5)
+    q = (3 * mx.random.normal((2, heads, 9, width))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((2, 2, 600, width)).astype(mx.bfloat16) for _ in range(2))
+    spans = span_attention.query_spans(((0, 600), (77, 594)), 9, window)
+    columns = mx.arange(600)
+    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:2]))[:, None]
+    exact = mx.fast.scaled_dot_product_attention(
+        *(x.astype(mx.float32) for x in (q, k, v)), scale=128**-0.5, mask=mask
+    )
+    got = span_attention.span_attention(q, k, v, 128**-0.5, spans)
+    assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
+
+
+@pytest.mark.parametrize("heads,width", [(32, 128), (16, 256)])
+@pytest.mark.parametrize("window", [None, 512])
+def test_span_attention_reads_the_keys_of_each_packed_rows_request(
+    applied, window, heads, width
+):
+    counts, ends = [3, 8, 2, 4], (560, 300, 77, 591)
+    layout = packed_rows.RowLayout(
+        mx.array([row for row, n in enumerate(counts) for _ in range(n)]),
+        mx.array([depth for n in counts for depth in range(n)]),
+        requests=4,
+        cap=8,
+    )
+    mx.random.seed(5)
+    q = (3 * mx.random.normal((1, heads, 17, width))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((4, 2, 600, width)).astype(mx.bfloat16) for _ in range(2))
+    spans = layout.spans((0, 9, 0, 40), ends, window)
+    columns = mx.arange(600)
+    mask = (columns >= spans[:, :1]) & (columns < spans[:, 1:2])
+    exact = mx.fast.scaled_dot_product_attention(
+        q.transpose(2, 1, 0, 3).astype(mx.float32),
+        k[layout.request].astype(mx.float32),
+        v[layout.request].astype(mx.float32),
+        scale=128**-0.5,
+        mask=mask[:, None, None],
+    ).transpose(2, 1, 0, 3)
+    got = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads)
+    assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
+    gate = mx.random.normal((1, 17, heads * width)).astype(mx.bfloat16)
+    gated = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads, gate)
+    want = got.transpose(0, 2, 1, 3).reshape(gate.shape) * mx.sigmoid(gate)
+    assert mx.allclose(gated, want, rtol=2**-5, atol=0)
+
+
+@pytest.mark.parametrize("theta", [500000.0, 0])
+def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(6)
+    positions = mx.array([4, 5, 6, 3000, 90001])
+    norm = muse_lang.RMSNormNoScale(1e-5)
+    rows = [
+        mx.random.normal((5, heads, 1, 128)).astype(mx.bfloat16) for heads in (32, 2)
+    ]
+    want = [muse_lang._rescale(norm(rows[0]), 3.87), norm(rows[1])]
+    if theta:
+        want = [
+            mx.fast.rope(
+                x, 128, traditional=False, base=theta, scale=1.0, offset=positions
+            )
+            for x in want
+        ]
+    queries, keys = norm_kernels.queries_keys(
+        *(x.reshape(5, -1) for x in rows), (32, 2), 1e-5, 3.87, positions, theta or None
+    )
+    assert mx.allclose(queries, want[0].transpose(2, 1, 0, 3), rtol=2**-6, atol=1e-3)
+    assert mx.allclose(keys, want[1].squeeze(2), rtol=2**-6, atol=1e-3)
+
+
+@pytest.mark.parametrize("window, end", [(None, 560), (512, 573)])
+def test_span_attention_hides_the_rows_beside_a_draft_trees_path(applied, window, end):
+    if not span_attention.takes(32, 2, 128, mx.bfloat16):
+        pytest.skip("needs a GPU that runs the kernels")
+    paths = [[0]]
+    for node, parent in enumerate([0, 1, 0, 3, 3, 5, 5], start=1):
+        paths.append([*paths[parent], node])
+    bits = [sum(1 << node for node in path) for path in paths]
+    layout = draft_tree.TreeLayout(
+        mx.array([len(path) - 1 for path in paths]), mx.array(bits, dtype=mx.uint32)
+    )
+    mask = mx.zeros((8, 600), dtype=mx.bool_)
+    for row, path in enumerate(paths):
+        first = max(0, end + len(path) - window) if window else 0
+        mask[row, first:end] = True
+        mask[row, end + mx.array(path)] = True
+    mx.random.seed(5)
+    q = (3 * mx.random.normal((1, 32, 8, 128))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((1, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    v[:, :, 63] *= 100
+    exact = mx.fast.scaled_dot_product_attention(
+        *(x.astype(mx.float32) for x in (q, k, v)), scale=128**-0.5, mask=mask
+    )
+    spans = layout.spans((0,), (end,), window)
+    got = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads)
+    assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
+
+
+@pytest.mark.parametrize("cache_cls", ["BatchKVCache", "BatchRotatingKVCache"])
+def test_batch_spans_hold_the_keys_the_mask_shows(applied, cache_cls):
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    cache_rollback.apply()
+    apply_qwen35_deferred_realign_patch()
+    sliding = cache_cls == "BatchRotatingKVCache"
+    window = 16 if sliding else None
+    cache = getattr(vlm_cache, cache_cls)(*([16] if sliding else []), [0, 9])
+    step = 0
+    drops = {4: (3, 1), 5: (0, 2)}
+    for length in (12, 1, 4, 5, 1, 1, 5, 4, 1):
+        block = mx.arange(step, step + length, dtype=mx.float32).reshape(1, 1, -1, 1)
+        block = mx.broadcast_to(block, (2, 1, length, 1))
+        rows = muse_lang._row_spans([cache], length)
+        mask = cache.make_mask(length, window_size=window)[:, 0].tolist()
+        keys = cache.update_and_fetch(block, block)[0][:, 0, :, 0].tolist()
+        step += length
+        if rows is not None:
+            spans = span_attention.query_spans(tuple(rows), length, window).tolist()
+            for held, shown, row in zip(keys, mask, spans):
+                for query, (start, end, *_) in zip(shown, row):
+                    visible = sorted(key for key, on in zip(held, query) if on)
+                    assert sorted(held[start:end]) == visible
+        if length in drops:
+            cache.trim_rows(drops[length])
+
+
+def test_span_attention_takes_what_the_split_kernel_cannot(applied, monkeypatch):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    monkeypatch.setattr(span_attention, "is_nax_available", lambda: False)
+
+    def fits(batch, rows, keys, window=None):
+        q = mx.zeros((batch, 32, rows, 128), dtype=mx.bfloat16)
+        k = mx.zeros((batch, 2, keys, 128), dtype=mx.bfloat16)
+        return span_attention.fits(q, k, window)
+
+    assert not fits(1, 8, 1500) and not fits(1, 8, 1500, window=2048)
+    assert fits(1, 8, 2056, window=2048)
+    assert not fits(1, 2, 2056, window=2048)
+    assert fits(1, 9, 1500) and not fits(1, 33, 1500)
+    assert fits(2, 8, 1500)
+    monkeypatch.setattr(launch, "_LAUNCHES", {})
+    monkeypatch.setattr(span_attention, "span_attention", _oversized_launch)
+    assert not fits(2, 8, 1500) and not fits(1, 9, 1500)
+
+
+def _oversized_launch(queries, *args):
+    kernel = mx.fast.metal_kernel(
+        name="omlx_test_oversized",
+        input_names=["x"],
+        output_names=["y"],
+        source="y[thread_position_in_grid.x] = x[0];",
+    )
+    return kernel(
+        inputs=[queries],
+        grid=(4096, 1, 1),
+        threadgroup=(4096, 1, 1),
+        output_shapes=[(4096,)],
+        output_dtypes=[queries.dtype],
+    )
+
+
+@pytest.mark.parametrize("window", [None, 24])
+def test_row_ranges_match_the_dense_mask(applied, monkeypatch, window):
+    monkeypatch.setattr(span_attention, "available", lambda: False)
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(5)
+    q = mx.random.normal((2, 32, 9, 16))
+    k, v = (mx.random.normal((2, 2, 40, 16)) for _ in range(2))
+    ranges = [(0, 40), (7, 35)]
+    spans = span_attention.query_spans(tuple(ranges), 9, window)
+    columns = mx.arange(40)
+    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:2]))[:, None]
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.25, mask=mask)
+    got = muse_lang._attention_sdpa(
+        q, k, v, cache=None, scale=0.25, mask=ranges, sliding_window=window
+    )
+    assert mx.allclose(got, want, atol=1e-5).item()
+
+
+def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied, monkeypatch):
+    monkeypatch.setattr(span_attention, "fits", lambda *args: False)
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    rng = mx.random.key(7)
+    q = mx.random.normal((1, 32, 13, 128), dtype=mx.bfloat16, key=rng)
+    k = mx.random.normal((1, 2, 600, 128), dtype=mx.bfloat16, key=rng)
+    v = mx.random.normal((1, 2, 600, 128), dtype=mx.bfloat16, key=rng)
+
+    def attend(rows, end):
+        return muse_lang._attention_sdpa(
+            q[:, :, rows],
+            k[:, :, :end],
+            v[:, :, :end],
+            cache=None,
+            scale=128**-0.5,
+            mask="causal",
+            sliding_window=None,
+        )
+
+    blocks = [attend(slice(8), 595), attend(slice(8, 13), 600)]
+    assert mx.array_equal(attend(slice(13), 600), mx.concatenate(blocks, axis=2)).item()
+
+
+def test_left_padded_batch_decode_matches_solo(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    mx.random.seed(0)
+    lm = Model(_tiny_config()).language_model
+    rows = [[1, 8, 15, 22, 29, 36], [3, 8, 13]]
+    steps = [11, 13, 17]
+
+    solo = []
+    for tokens in rows:
+        cache = lm.make_cache()
+        logits = [lm(mx.array([tokens]), cache=cache).logits[0, -1]]
+        for token in steps:
+            logits.append(lm(mx.array([[token]]), cache=cache).logits[0, -1])
+        solo.append(mx.stack(logits))
+
+    row_caches = [lm.make_cache() for _ in rows]
+    for tokens, cache in zip(rows, row_caches):
+        lm(mx.array([tokens[:-1]]), cache=cache)
+    batch_cache = [a.merge([a, b]) for a, b in zip(*row_caches)]
+    logits = [lm(mx.array([[t[-1]] for t in rows]), cache=batch_cache).logits]
+    for token in steps:
+        logits.append(lm(mx.array([[token]] * 2), cache=batch_cache).logits)
+    batched = mx.concatenate(logits, axis=1)
+
+    for i, expected in enumerate(solo):
+        assert mx.allclose(batched[i], expected, atol=1e-4).item()

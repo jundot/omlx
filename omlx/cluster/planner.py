@@ -3,15 +3,17 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import importlib
 import json
+import math
 import re
 import struct
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..model_discovery import _VISION_WEIGHT_PREFIXES
+from ..oqh import format as oqh_format
 from .node_role import ROLES
 from .performance import ExecutionProfileName, NodePerformanceProfile
 from .staging import DEFAULT_REMOTE_PYTHON, is_local_host, run_remote_python
@@ -28,7 +31,7 @@ from .tensor_strategies import (
 )
 
 _MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
-_MAX_SAFETENSORS_INDEX_BYTES = 16 * 1024 * 1024
+_MAX_SAFETENSORS_INDEX_BYTES = 64 * 1024 * 1024
 _MAX_METADATA_FILE_BYTES = 256 * 1024 * 1024
 _MAX_PIPELINE_LAYERS = 2048
 _LAYER_PATTERNS = (re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|$)"),)
@@ -112,10 +115,12 @@ class ModelLayout:
     # MLA models keep one latent cache per layer that every tensor-parallel
     # member holds whole; sharding divides the heads, not this cache.
     kv_replicated_across_tp: bool = False
+    kv_growth_slot_layers: tuple[tuple[tuple[int, int], ...], ...] = ()
     supports_tensor_parallel: bool = False
     # Whether mlx-lm can split this architecture into pipeline stages. False
     # means the model runs on one node or not at all, however well it fits.
     supports_pipeline: bool = False
+    unsupported_reason: str = ""
     # Layers a later stage may start at, for architectures whose layers read
     # state that an earlier layer keeps in its own cache. Empty means any.
     pipeline_stage_starts: tuple[int, ...] = ()
@@ -126,6 +131,13 @@ class ModelLayout:
     # The Lightning MTP draft head. Ranks load it only when a plan enables MTP,
     # and then only rank zero, which drafts. Absent from the layer bytes.
     mtp_weight_bytes: int = 0
+    # Architectures whose tensor-parallel ranks may hold uneven shares
+    # (DeepSeek V4.1): the whole units each split axis divides into, as
+    # (attention, experts), and the resident layer bytes each axis carries.
+    # The rest of a layer is replicated on every rank. Empty means the
+    # architecture only splits evenly.
+    tensor_parallel_split_units: tuple[int, ...] = ()
+    tensor_parallel_split_bytes: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if self.fixed_weight_bytes < 0:
@@ -150,6 +162,12 @@ class ModelLayout:
             raise ValueError("tensor_parallel_kv_heads must be non-negative")
         if self.kv_bytes_per_token_per_layer < 0:
             raise ValueError("kv_bytes_per_token_per_layer must be non-negative")
+        growth = self.kv_growth_slot_layers
+        if growth and (
+            len(growth) != len(self.layer_weight_bytes)
+            or any(min(slot) < 1 for layer in growth for slot in layer)
+        ):
+            raise ValueError("kv_growth_slot_layers must give each layer's slots")
         if self.tensor_parallel_kv_heads == 0:
             object.__setattr__(
                 self, "tensor_parallel_kv_heads", self.tensor_parallel_heads
@@ -183,6 +201,18 @@ class ModelLayout:
             )
         ):
             raise ValueError("tensor_parallel_ssd_layer_bytes must fit each layer")
+        units, split_bytes = (
+            self.tensor_parallel_split_units,
+            self.tensor_parallel_split_bytes,
+        )
+        if (units or split_bytes) and (
+            len(units) != 2
+            or len(split_bytes) != 2
+            or min(units) < 1
+            or min(split_bytes) < 0
+            or sum(split_bytes) > sum(self.tensor_parallel_layer_bytes)
+        ):
+            raise ValueError("tensor-parallel split units and bytes are malformed")
 
     @property
     def layer_count(self) -> int:
@@ -219,12 +249,23 @@ class ModelLayout:
         # Omitted when unrestricted so existing plan hashes stay the same.
         if self.pipeline_stage_starts:
             payload["pipeline_stage_starts"] = list(self.pipeline_stage_starts)
+        if self.kv_growth_slot_layers:
+            payload["kv_growth_slot_layers"] = [
+                [list(slot) for slot in layer] for layer in self.kv_growth_slot_layers
+            ]
         if any(self.tensor_parallel_ssd_layer_bytes):
             payload["tensor_parallel_ssd_layer_bytes"] = list(
                 self.tensor_parallel_ssd_layer_bytes
             )
         if self.mtp_weight_bytes:
             payload["mtp_weight_bytes"] = self.mtp_weight_bytes
+        if self.tensor_parallel_split_units:
+            payload["tensor_parallel_split_units"] = list(
+                self.tensor_parallel_split_units
+            )
+            payload["tensor_parallel_split_bytes"] = list(
+                self.tensor_parallel_split_bytes
+            )
         return payload
 
     @classmethod
@@ -265,6 +306,10 @@ class ModelLayout:
                 kv_replicated_across_tp=bool(
                     payload.get("kv_replicated_across_tp", False)
                 ),
+                kv_growth_slot_layers=tuple(
+                    tuple((int(row), int(tokens)) for row, tokens in layer)
+                    for layer in payload.get("kv_growth_slot_layers", ())
+                ),
                 supports_tensor_parallel=bool(
                     payload.get("supports_tensor_parallel", False)
                 ),
@@ -277,6 +322,14 @@ class ModelLayout:
                     for value in payload.get("tensor_parallel_ssd_layer_bytes", ())
                 ),
                 mtp_weight_bytes=int(payload.get("mtp_weight_bytes", 0)),
+                tensor_parallel_split_units=tuple(
+                    int(value)
+                    for value in payload.get("tensor_parallel_split_units", ())
+                ),
+                tensor_parallel_split_bytes=tuple(
+                    int(value)
+                    for value in payload.get("tensor_parallel_split_bytes", ())
+                ),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise PlanningError(f"model layout is malformed: {exc}") from exc
@@ -401,6 +454,10 @@ class PipelineAssignment:
     predicted_compute_seconds: float | None = None
     predicted_send_seconds: float | None = None
     predicted_stage_seconds: float | None = None
+    # Every rank's share of an uneven tensor-parallel split, in the model's
+    # whole units: ((attention per rank), (experts per rank)). Each rank reads
+    # its own entry. Empty means an equal split.
+    tensor_parallel_split: tuple[tuple[int, ...], ...] = ()
 
     def __post_init__(self) -> None:
         # Normalised on the way in, not read leniently on the way out: this
@@ -466,6 +523,11 @@ class PipelineAssignment:
             "kv_bytes_per_token": self.kv_bytes_per_token,
             "max_context_tokens": self.max_context_tokens,
         }
+        if self.tensor_parallel_split:
+            # Omitted for equal splits so existing plan hashes stay the same.
+            result["tensor_parallel_split"] = tensor_split_to_dict(
+                self.tensor_parallel_split
+            )
         if self.predicted_stage_seconds is not None:
             result["predicted_compute_seconds"] = self.predicted_compute_seconds
             result["predicted_send_seconds"] = self.predicted_send_seconds
@@ -488,7 +550,7 @@ class ShardPlan:
     # case the per-rank byte reservation is zero, but the operator's requested
     # runtime limit must still be visible and part of the plan identity.
     target_context_tokens: int = _DEFAULT_CONTEXT_TOKENS
-    # node_id → absolute model path on that node (cluster v2). Display and
+    # node_id → absolute model path on that node. Display and
     # staging metadata only: the layer split is path-independent, so the map
     # is deliberately excluded from ``plan_hash``. Empty means every node
     # loads the shared coordinator path — the legacy behavior.
@@ -682,6 +744,12 @@ def _supports_tensor_parallel(config: dict[str, Any]) -> bool:
     model_type = config.get("model_type")
     if not isinstance(model_type, str):
         return False
+    if oqh_format.is_oqh_config(config):
+        version = (config.get(oqh_format.CONFIG_KEY) or {}).get("version")
+        return (
+            model_type in oqh_format.TENSOR_PARALLEL_TYPES
+            and version == oqh_format.FORMAT_VERSION
+        )
     if supports_model_type(model_type):
         return True
     if not model_type.replace("_", "").isalnum():
@@ -718,7 +786,7 @@ def _mlx_lm_accepts_config(config: dict[str, Any]) -> bool:
         return True
     try:
         from_dict(config)
-    except (AssertionError, KeyError, TypeError, ValueError):
+    except (AssertionError, KeyError, TypeError):
         return False
     return True
 
@@ -737,6 +805,9 @@ def _tensor_parallel_divisors(config: dict[str, Any]) -> tuple[int, ...]:
     heads = _config_int(config, "num_attention_heads", 1)
     kv_heads = _config_int(config, "num_key_value_heads", heads)
     values = [heads, kv_heads]
+    if oqh_format.is_oqh_config(config):
+        # oQh input-split blocks fit this many ranks (see oqh.format.block_for).
+        values.append(oqh_format.TP_BLOCK_RANKS)
     model_type = config.get("model_type")
     if model_type == "deepseek_v41":
         return _deepseek_v41_tensor_divisors(config, heads)
@@ -755,7 +826,7 @@ def _tensor_parallel_divisors(config: dict[str, Any]) -> tuple[int, ...]:
         )
         if not tied:
             values.append(_config_int(config, "vocab_size", 1, maximum=10_000_000))
-    if model_type == "glm5_next":
+    if model_type in {"glm5_next", "kimi_k31"}:
         # KDA heads, read the way the model's TextConfig reads them.
         linear_heads = _config_int(config, "linear_num_heads", 64)
         text = config.get("text_config")
@@ -824,13 +895,14 @@ def _deepseek_v41_tensor_divisors(
     """
 
     groups = _config_int(config, "o_groups", 1)
+    oqh = [oqh_format.TP_BLOCK_RANKS] if oqh_format.is_oqh_config(config) else []
     widths = {
         "attn.wo_b": groups * _config_int(config, "o_lora_rank", 1),
         "experts.w2": _config_int(
             config, "moe_intermediate_size", 1, maximum=1_000_000
         ),
     }
-    values = [heads, groups]
+    values = [heads, groups, *oqh]
     spec = config.get("omlx_deepseek_v41")
     modules = spec.get("quantized_modules") if isinstance(spec, dict) else None
     for name, entry in (modules or {}).items():
@@ -839,6 +911,190 @@ def _deepseek_v41_tensor_divisors(
         if width and group_size and width % group_size == 0:
             values.append(width // group_size)
     return tuple(dict.fromkeys(values))
+
+
+# Expert widths per rank stay a multiple of at least this many neurons.
+_DEEPSEEK_V41_EXPERT_SPLIT_MIN = 64
+_DEEPSEEK_V41_ATTENTION_SPLIT = ("attn.wq_b", "attn.wo_a", "attn.wo_b")
+_DEEPSEEK_V41_EXPERT_SPLIT = ("experts.w1", "experts.w2", "experts.w3")
+
+
+def _tensor_split_units(config: dict[str, Any]) -> tuple[int, ...]:
+    """(attention, expert) units of an uneven TP split, or () if unsupported.
+
+    DeepSeek V4.1 ranks hold whole output groups (each a fixed run of heads)
+    and whole expert blocks. A block holds whole w2 quantization groups and
+    oQh rotation blocks, and two shared w2 groups, which the fused decode MoE
+    kernel needs on every rank.
+    """
+
+    if config.get("model_type") != "deepseek_v41":
+        return ()
+    heads = _config_int(config, "num_attention_heads", 0)
+    groups = _config_int(config, "o_groups", 0)
+    lora = _config_int(config, "o_lora_rank", 0)
+    width = _config_int(config, "moe_intermediate_size", 0, maximum=1_000_000)
+    if not (heads and groups and lora and width) or heads % groups:
+        return ()
+    unit = _DEEPSEEK_V41_EXPERT_SPLIT_MIN
+    spec = config.get("omlx_deepseek_v41")
+    modules = spec.get("quantized_modules") if isinstance(spec, dict) else None
+    inputs = [
+        (name, entry.get("group_size", 32))
+        for name, entry in (modules or {}).items()
+        if isinstance(entry, dict)
+    ]
+    oqh = oqh_format.oqh_paths(config)
+    if oqh_format.is_oqh_config(config) and not oqh:
+        return ()  # Unknown oQh format version: blocks are not known.
+    for name, entry in oqh.items():
+        inputs.append((name, math.lcm(entry["block"], entry.get("group_size", 1))))
+    for name, size in inputs:
+        if name.endswith("shared_experts.w2"):
+            unit = math.lcm(unit, 2 * size)
+        elif name.endswith("experts.w2"):
+            unit = math.lcm(unit, size)
+        elif name.endswith("attn.wo_b") and lora % size:
+            return ()
+    if width % unit:
+        return ()
+    return (groups, width // unit)
+
+
+def _tensor_split_kind(name: str) -> int | None:
+    """0 for attention-split, 1 for expert-split DeepSeek V4.1 tensors."""
+
+    if name.endswith("attn.attn_sink"):
+        return 0
+    module = name.rpartition(".")[0]
+    if module.endswith(_DEEPSEEK_V41_ATTENTION_SPLIT):
+        return 0
+    if module.endswith(_DEEPSEEK_V41_EXPERT_SPLIT):
+        return 1
+    return None
+
+
+def tensor_split_to_dict(
+    split: Sequence[Sequence[int]],
+) -> dict[str, list[int]]:
+    attention, experts = split
+    return {"attention": list(attention), "experts": list(experts)}
+
+
+def tensor_split_from_dict(payload: Any) -> tuple[tuple[int, ...], ...]:
+    """Decode ``{"attention": [...], "experts": [...]}``; empty for none."""
+
+    if not payload:
+        return ()
+    if not isinstance(payload, Mapping):
+        raise ValueError("tensor_parallel_split must be an object")
+    try:
+        split = tuple(
+            tuple(int(part) for part in payload[key])
+            for key in ("attention", "experts")
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("tensor_parallel_split is malformed") from exc
+    if len(split[0]) != len(split[1]) or any(
+        part < 1 for parts in split for part in parts
+    ):
+        raise ValueError("tensor_parallel_split is malformed")
+    return split
+
+
+def _split_rank_bytes(
+    model: ModelLayout, split: Sequence[Sequence[int]], tp_rank: int
+) -> int:
+    """Resident layer bytes ``tp_rank`` holds under an uneven split."""
+
+    total = sum(model.tensor_parallel_layer_bytes)
+    shared = total - sum(model.tensor_parallel_split_bytes)
+    held = shared
+    for axis_bytes, units, parts in zip(
+        model.tensor_parallel_split_bytes, model.tensor_parallel_split_units, split
+    ):
+        held += axis_bytes * parts[tp_rank] // units
+    return held
+
+
+def _apportion(units: int, weights: Sequence[float]) -> list[int]:
+    """Whole ``units`` in proportion to ``weights``, at least one each."""
+
+    total = sum(weights)
+    exact = [units * weight / total for weight in weights]
+    parts = [max(1, int(value)) for value in exact]
+    while sum(parts) > units:
+        index = max(
+            (i for i, part in enumerate(parts) if part > 1),
+            key=lambda i: parts[i] - exact[i],
+        )
+        parts[index] -= 1
+    while sum(parts) < units:
+        index = max(range(len(parts)), key=lambda i: exact[i] - parts[i])
+        parts[index] += 1
+    return parts
+
+
+def proportional_tensor_split(
+    model: ModelLayout,
+    group: Sequence[NodeBudget],
+    *,
+    resident_bytes: Sequence[int],
+) -> tuple[tuple[int, ...], ...]:
+    """An uneven split sized to each rank, refusing one that cannot fit.
+
+    Shares follow measured decode bandwidth when every rank has a profile, so
+    the ranks finish each layer together, and otherwise the memory each rank
+    has left for split weights. ``resident_bytes`` is what each rank holds
+    besides its share (fixed and replicated weights, KV cache). A rank that
+    would overflow gives expert units to the rank with the most room.
+    """
+
+    units = model.tensor_parallel_split_units
+    if not units:
+        raise PlanningError("this architecture only splits tensors evenly")
+    room = [
+        node.usable_bytes - resident for node, resident in zip(group, resident_bytes)
+    ]
+    if any(value <= 0 for value in room):
+        raise PlanningError("replicated weights leave no room for a tensor split")
+    if all(node.performance is not None for node in group):
+        weights = [
+            float(node.performance.decode_weight_bytes_per_second) for node in group
+        ]
+    else:
+        weights = [float(value) for value in room]
+    split = [_apportion(count, weights) for count in units]
+
+    def overflow(tp_rank: int) -> int:
+        held = sum(
+            axis_bytes * parts[tp_rank] // count
+            for axis_bytes, count, parts in zip(
+                model.tensor_parallel_split_bytes, units, split
+            )
+        )
+        return held - room[tp_rank]
+
+    experts = split[1]
+    for _ in range(units[1]):
+        over = [overflow(rank) for rank in range(len(group))]
+        worst = max(range(len(group)), key=lambda rank: over[rank])
+        if over[worst] <= 0:
+            break
+        spare = min(range(len(group)), key=lambda rank: over[rank])
+        if experts[worst] <= 1 or spare == worst:
+            break
+        experts[worst] -= 1
+        experts[spare] += 1
+    if any(overflow(rank) > 0 for rank in range(len(group))):
+        raise PlanningError(
+            "no uneven tensor split fits every node: "
+            + ", ".join(
+                f"{node.node_id} over by {max(0, overflow(rank))} bytes"
+                for rank, node in enumerate(group)
+            )
+        )
+    return tuple(tuple(parts) for parts in split)
 
 
 def _model_source(model_type: str) -> str:
@@ -999,6 +1255,50 @@ def _declares_pipeline(model_type: str, *, seen: frozenset[str] = frozenset()) -
     )
 
 
+def _deepseek_v41_kv_growth_slots(
+    config: dict[str, Any], layers: int
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    if config.get("model_type") != "deepseek_v41":
+        return ()
+    text = config.get("text_config")
+    text = text if isinstance(text, dict) else config
+    ratios = text.get("compress_ratios") or ()
+    sources = text.get("kv_source_layer_ids") or ()
+    index_sources = text.get("index_source_layer_ids") or ()
+    head_dim = _config_int(config, "head_dim", 0)
+    index_dim = _config_int(config, "index_head_dim", 0)
+    if not (sources and head_dim and index_dim and layers <= len(ratios)):
+        return ()
+    slots = (
+        (head_dim // 2 + head_dim // 16, sources),
+        (index_dim // 2 + index_dim // 32, index_sources),
+    )
+    return tuple(
+        tuple(
+            (row_bytes, ratios[layer])
+            for row_bytes, owners in slots
+            if ratios[layer] and layer in sources and layer in owners
+        )
+        for layer in range(layers)
+    )
+
+
+def _growth_capacity_rows(rows: int) -> int:
+    return (rows + max(4096, rows // 16) + 255) // 256 * 256 if rows else 0
+
+
+def _growth_slot_bytes(slots: tuple[tuple[int, int], ...], context_tokens: int) -> int:
+    return sum(
+        2 * _growth_capacity_rows(context_tokens // tokens_per_row) * row_bytes
+        for row_bytes, tokens_per_row in slots
+    )
+
+
+def _growth_slot_bytes_per_token(slots: tuple[tuple[int, int], ...]) -> int:
+    long_context = 1 << 30
+    return -(-_growth_slot_bytes(slots, long_context) // long_context)
+
+
 def _kv_cache_replicated_across_tp(config: dict[str, Any]) -> bool:
     """Whether every tensor-parallel member holds this model's full KV cache.
 
@@ -1026,6 +1326,13 @@ def _kv_bytes_per_token_per_layer(config: dict[str, Any]) -> int:
     Returns 0 when the config does not describe the cache, so callers can tell
     "no KV reservation" from "zero KV".
     """
+
+    growth_layers = _deepseek_v41_kv_growth_slots(
+        config, _config_int(config, "num_hidden_layers", 0)
+    )
+    if growth_layers:
+        total = sum(map(_growth_slot_bytes_per_token, growth_layers))
+        return -(-total // len(growth_layers))
 
     # Stored cache is fp16/bf16 even when weights are quantised.
     dtype_size = 2
@@ -1056,7 +1363,11 @@ def _kv_bytes_per_token_per_layer(config: dict[str, Any]) -> int:
                 )
                 denominator = num_layers * index_pool
                 return (numerator + denominator - 1) // denominator
-        return _hybrid_kv_average((kv_lora_rank + rope_dim) * dtype_size, config)
+        attention_bytes = (kv_lora_rank + rope_dim) * dtype_size
+        dsa = layer_config.get("dsa_config")
+        if config.get("model_type") == "kimi_k31" and isinstance(dsa, dict):
+            attention_bytes += _config_int(dsa, "index_head_dim", 0) * dtype_size
+        return _hybrid_kv_average(attention_bytes, config)
 
     heads = _config_int(config, "num_attention_heads", 0)
     kv_heads = _config_int(config, "num_key_value_heads", heads)
@@ -1259,9 +1570,12 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
     mtp_bytes = 0
     layer_sizes: dict[int, int] = {}
     ssd_sizes: dict[int, int] = {}
+    # Per layer: resident bytes on the (attention, expert) uneven-split axes.
+    split_sizes: dict[int, list[int]] = {}
     tensor_names: set[str] = set()
     tensor_count = 0
     config = _model_config(root)
+    split_units = _tensor_split_units(config)
     unloaded = _VISION_WEIGHT_PREFIXES + _cluster_unloaded_prefixes(config)
     mtp_prefixes = _cluster_mtp_prefixes(config)
     engram_names, engram_files = _engram_tables(config)
@@ -1312,6 +1626,12 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
                     ssd_sizes[layer_index] = (
                         ssd_sizes.get(layer_index, 0) + tensor_bytes
                     )
+                elif split_units:
+                    kind = _tensor_split_kind(name)
+                    if kind is not None:
+                        split_sizes.setdefault(layer_index, [0, 0])[
+                            kind
+                        ] += tensor_bytes
             tensor_count += 1
         intervals.sort()
         for previous, current in zip(intervals, intervals[1:]):
@@ -1347,7 +1667,11 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
         raise PlanningError(
             "safetensors layer indices must be contiguous and start at zero"
         )
-    loadable = _mlx_lm_accepts_config(config)
+    try:
+        loadable, unsupported_reason = _mlx_lm_accepts_config(config), ""
+    except ValueError as exc:
+        loadable, unsupported_reason = False, str(exc)
+    growth_slots = _deepseek_v41_kv_growth_slots(config, len(expected_indices))
     return ModelLayout(
         source=str(root.resolve()),
         fixed_weight_bytes=fixed_bytes,
@@ -1359,15 +1683,28 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
         tensor_parallel_divisors=_tensor_parallel_divisors(config),
         supports_tensor_parallel=(loadable and _supports_tensor_parallel(config)),
         supports_pipeline=loadable and _supports_pipeline(config),
+        unsupported_reason=unsupported_reason,
         pipeline_stage_starts=_pipeline_stage_starts(config) if loadable else (),
         kv_bytes_per_token_per_layer=_kv_bytes_per_token_per_layer(config),
-        kv_replicated_across_tp=_kv_cache_replicated_across_tp(config),
+        kv_replicated_across_tp=(
+            bool(growth_slots) or _kv_cache_replicated_across_tp(config)
+        ),
+        kv_growth_slot_layers=growth_slots,
         tensor_parallel_ssd_layer_bytes=(
             tuple(ssd_sizes.get(index, 0) for index in expected_indices)
             if ssd_sizes
             else ()
         ),
         mtp_weight_bytes=mtp_bytes,
+        tensor_parallel_split_units=split_units if split_sizes else (),
+        tensor_parallel_split_bytes=(
+            tuple(
+                sum(split_sizes.get(index, (0, 0))[kind] for index in expected_indices)
+                for kind in (0, 1)
+            )
+            if split_units and split_sizes
+            else ()
+        ),
     )
 
 
@@ -1765,7 +2102,7 @@ def plan_unequal_pipeline(
     # rank zero (late layers / HTTP coordinator), so partition in reverse rank.
     pipeline_nodes = tuple(sorted(nodes, key=lambda item: item.rank, reverse=True))
     performance_aware = all(node.performance is not None for node in pipeline_nodes)
-    kv_bytes_per_layer = _kv_bytes_for_stage(model, 1, context_tokens)
+    kv_layer_bytes = _kv_layer_bytes(model, context_tokens)
     held_layer_bytes = _held_layer_bytes(model, engram_ssd_offload)
     try:
         ranges = _partition_layers(
@@ -1773,7 +2110,8 @@ def plan_unequal_pipeline(
             pipeline_nodes,
             fixed_weight_bytes=model.fixed_weight_bytes,
             layer_resident_sizes=tuple(
-                weight_bytes + kv_bytes_per_layer for weight_bytes in held_layer_bytes
+                weight_bytes + kv_bytes
+                for weight_bytes, kv_bytes in zip(held_layer_bytes, kv_layer_bytes)
             ),
             activation_bytes_per_token=model.activation_bytes_per_token,
             workload_profile=workload_profile,
@@ -1781,7 +2119,7 @@ def plan_unequal_pipeline(
             stage_starts=model.pipeline_stage_starts,
         )
     except PlanningError as exc:
-        if kv_bytes_per_layer:
+        if any(kv_layer_bytes):
             raise PlanningError(
                 f"model weights and KV cache for {context_tokens} tokens do not "
                 f"fit the supplied per-node budgets: {exc}"
@@ -1939,7 +2277,9 @@ def _finish_pipeline_plan(
     for node, (start, end) in zip(pipeline_nodes, ranges):
         layer_weight_bytes = sum(model.layer_weight_bytes[start:end])
         held_bytes = sum(held_layer_bytes[start:end])
-        kv_bytes = _kv_bytes_for_stage(model, end - start, context_tokens)
+        kv_bytes = _kv_bytes_for_stage(
+            model, end - start, context_tokens, start_layer=start
+        )
         planned = model.fixed_weight_bytes + held_bytes + kv_bytes
         if planned > node.usable_bytes:
             raise PlanningError(
@@ -1970,12 +2310,15 @@ def _finish_pipeline_plan(
                 memory_guard_tier=node.memory_guard_tier,
                 ssd_weight_bytes=layer_weight_bytes - held_bytes,
                 kv_cache_bytes=kv_bytes,
-                kv_bytes_per_token=_kv_bytes_per_token_for_stage(model, end - start),
+                kv_bytes_per_token=_kv_bytes_per_token_for_stage(
+                    model, end - start, start_layer=start
+                ),
                 max_context_tokens=_max_context_for_stage(
                     model,
                     node,
                     layer_count=end - start,
                     weight_bytes=model.fixed_weight_bytes + held_bytes,
+                    start_layer=start,
                 ),
                 predicted_compute_seconds=(
                     compute_seconds if performance_aware else None
@@ -2107,12 +2450,12 @@ def format_shard_plan(plan: ShardPlan) -> str:
         "oMLX unequal pipeline plan",
         f"Plan:        {plan.plan_hash[:16]}",
         (
-            f"Model:       {plan.model.total_weight_bytes / gib:.2f} GiB weights / "
+            f"Model:       {plan.model.total_weight_bytes / gib:.2f} GB weights / "
             f"{plan.model.layer_count} layers"
         ),
         (
-            f"Cluster:     {plan.cluster_capacity_bytes / gib:.2f} GiB capacity / "
-            f"{plan.cluster_resident_weight_bytes / gib:.2f} GiB resident weights"
+            f"Cluster:     {plan.cluster_capacity_bytes / gib:.2f} GB capacity / "
+            f"{plan.cluster_resident_weight_bytes / gib:.2f} GB resident weights"
         ),
     ]
     for item in plan.assignments:
@@ -2120,10 +2463,19 @@ def format_shard_plan(plan: ShardPlan) -> str:
             f"Rank {item.rank}:       {item.node_id} layers "
             f"[{item.start_layer}, {item.end_layer}) "
             f"({item.layer_count} layers, "
-            f"{item.planned_weight_bytes / gib:.2f} GiB weights, "
-            f"{item.headroom_bytes / gib:.2f} GiB headroom)"
+            f"{item.planned_weight_bytes / gib:.2f} GB weights, "
+            f"{item.headroom_bytes / gib:.2f} GB headroom)"
         )
     return "\n".join(lines)
+
+
+def _kv_layer_bytes(model: ModelLayout, context_tokens: int) -> tuple[int, ...]:
+    if model.kv_growth_slot_layers:
+        return tuple(
+            _growth_slot_bytes(slots, context_tokens)
+            for slots in model.kv_growth_slot_layers
+        )
+    return (model.kv_bytes_per_token_per_layer * context_tokens,) * model.layer_count
 
 
 def _kv_bytes_for_stage(
@@ -2131,6 +2483,7 @@ def _kv_bytes_for_stage(
     layer_count: int,
     context_tokens: int,
     tensor_parallel_size: int = 1,
+    start_layer: int = 0,
 ) -> int:
     """KV bytes a node holds for its layers at the planned context length.
 
@@ -2142,7 +2495,8 @@ def _kv_bytes_for_stage(
 
     if model.kv_bytes_per_token_per_layer <= 0 or context_tokens <= 0:
         return 0
-    total = model.kv_bytes_per_token_per_layer * layer_count * context_tokens
+    layers = _kv_layer_bytes(model, context_tokens)
+    total = sum(layers[start_layer : start_layer + layer_count])
     if model.kv_replicated_across_tp:
         return total
     return total // max(1, tensor_parallel_size)
@@ -2152,12 +2506,17 @@ def _kv_bytes_per_token_for_stage(
     model: ModelLayout,
     layer_count: int,
     tensor_parallel_size: int = 1,
+    start_layer: int = 0,
 ) -> int:
     """What one more token of context costs this node."""
 
     if model.kv_bytes_per_token_per_layer <= 0:
         return 0
-    per_token = model.kv_bytes_per_token_per_layer * layer_count
+    if model.kv_growth_slot_layers:
+        stage = model.kv_growth_slot_layers[start_layer : start_layer + layer_count]
+        per_token = sum(map(_growth_slot_bytes_per_token, stage))
+    else:
+        per_token = model.kv_bytes_per_token_per_layer * layer_count
     if model.kv_replicated_across_tp:
         return per_token
     return per_token // max(1, tensor_parallel_size)
@@ -2170,6 +2529,7 @@ def _max_context_for_stage(
     layer_count: int,
     weight_bytes: int,
     tensor_parallel_size: int = 1,
+    start_layer: int = 0,
 ) -> int:
     """Longest context this node could hold once its weights are resident.
 
@@ -2181,10 +2541,19 @@ def _max_context_for_stage(
     "not known" rather than "unlimited".
     """
 
+    spare = node.usable_bytes - weight_bytes
+    if model.kv_growth_slot_layers:
+        too_long = bisect.bisect_right(
+            range(1 << 40),
+            spare,
+            key=lambda tokens: _kv_bytes_for_stage(
+                model, layer_count, tokens, tensor_parallel_size, start_layer
+            ),
+        )
+        return max(0, too_long - 1)
     per_token = _kv_bytes_per_token_for_stage(model, layer_count, tensor_parallel_size)
     if per_token <= 0:
         return 0
-    spare = node.usable_bytes - weight_bytes
     return max(0, spare // per_token)
 
 
@@ -2264,6 +2633,197 @@ def with_mtp_head(model: ModelLayout) -> ModelLayout:
     return _with_head_on_last_layer(model, model.mtp_weight_bytes)
 
 
+def _tensor_stage_assignment(
+    model: ModelLayout,
+    node: NodeBudget,
+    *,
+    tp_rank: int,
+    tensor_parallel_size: int,
+    layers: tuple[int, int],
+    held_layer_bytes: int,
+    fixed_bytes: int,
+    kv_bytes: int,
+    workload_profile: ExecutionProfileName,
+    microbatch_size: int,
+    performance_aware: bool,
+    split: tuple[tuple[int, ...], ...] = (),
+) -> PipelineAssignment:
+    """One tensor-parallel member's assignment of a hybrid stage."""
+
+    start, end = layers
+    compute_seconds, send_seconds, stage_seconds = _predict_stage_seconds(
+        held_layer_bytes,
+        node,
+        activation_bytes_per_token=model.activation_bytes_per_token,
+        workload_profile=workload_profile,
+        microbatch_size=microbatch_size,
+    )
+    return PipelineAssignment(
+        node_id=node.node_id,
+        rank=node.rank,
+        start_layer=start,
+        end_layer=end,
+        layer_weight_bytes=held_layer_bytes,
+        fixed_weight_bytes=fixed_bytes,
+        reserve_bytes=node.reserve_bytes,
+        capacity_bytes=node.capacity_bytes,
+        manual_memory_limit=node.manual_memory_limit,
+        role=node.role,
+        memory_guard_tier=node.memory_guard_tier,
+        tensor_parallel_rank=tp_rank,
+        tensor_parallel_size=tensor_parallel_size,
+        kv_cache_bytes=kv_bytes,
+        kv_bytes_per_token=_kv_bytes_per_token_for_stage(
+            model, end - start, tensor_parallel_size, start_layer=start
+        ),
+        max_context_tokens=_max_context_for_stage(
+            model,
+            node,
+            layer_count=end - start,
+            weight_bytes=fixed_bytes + held_layer_bytes,
+            tensor_parallel_size=tensor_parallel_size,
+            start_layer=start,
+        ),
+        sharded_weight_bytes=held_layer_bytes if tensor_parallel_size > 1 else 0,
+        predicted_compute_seconds=compute_seconds if performance_aware else None,
+        predicted_send_seconds=send_seconds if performance_aware else None,
+        predicted_stage_seconds=stage_seconds if performance_aware else None,
+        tensor_parallel_split=split,
+    )
+
+
+def _hybrid_shard_plan(
+    model: ModelLayout,
+    ordered_nodes: Sequence[NodeBudget],
+    assignments: list[PipelineAssignment],
+    *,
+    tensor_parallel_size: int,
+    pipeline_stages: int,
+    performance_aware: bool,
+    workload_profile: ExecutionProfileName,
+    microbatch_size: int,
+    context_tokens: int,
+) -> ShardPlan:
+    """The hybrid plan of ``assignments``, hashed over every assignment field."""
+
+    assignments = sorted(assignments, key=lambda a: a.rank)
+    hash_payload = {
+        "model": model.to_dict(),
+        "context_tokens": context_tokens,
+        "assignments": [a.to_dict() for a in assignments],
+        "tensor_parallel_size": tensor_parallel_size,
+        "pipeline_stages": pipeline_stages,
+        "workload_profile": workload_profile,
+        "microbatch_size": microbatch_size,
+    }
+    plan_hash = hashlib.sha256(
+        json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return ShardPlan(
+        model=model,
+        assignments=tuple(assignments),
+        plan_hash=plan_hash,
+        optimization="performance" if performance_aware else "memory",
+        workload_profile=workload_profile,
+        performance_profiles=(
+            tuple(node.performance for node in ordered_nodes)
+            if performance_aware
+            else ()
+        ),
+        tensor_parallel_size=tensor_parallel_size,
+        pipeline_stages=pipeline_stages,
+        target_context_tokens=context_tokens,
+    )
+
+
+def _plan_uneven_tensor(
+    model: ModelLayout,
+    nodes: Sequence[NodeBudget],
+    split: tuple[tuple[int, ...], ...],
+    *,
+    workload_profile: ExecutionProfileName,
+    microbatch_size: int,
+    context_tokens: int,
+    head_rank_extra_bytes: int,
+) -> ShardPlan:
+    """One tensor-parallel stage over every node, each holding its own share.
+
+    ``split`` is an explicit share per rank, or empty to size one from the
+    nodes. Replicated weights, KV cache and rank zero's draft head are counted
+    per rank, so the plan matches what each rank measures after loading.
+    """
+
+    ordered = sorted(nodes, key=lambda item: item.rank)
+    if [node.rank for node in ordered] != list(range(len(ordered))):
+        raise ValueError("node ranks must be unique and contiguous from zero")
+    if len({node.node_id for node in ordered}) != len(ordered):
+        raise ValueError("node IDs must be unique")
+    size = len(ordered)
+    layers = model.layer_count
+    shared_layer_bytes = sum(model.tensor_parallel_layer_bytes) - sum(
+        model.tensor_parallel_split_bytes
+    )
+    kv_bytes = _kv_bytes_for_stage(model, layers, context_tokens, size)
+    fixed = [
+        model.fixed_weight_bytes + (head_rank_extra_bytes if node.rank == 0 else 0)
+        for node in ordered
+    ]
+    if split:
+        if len(split[0]) != size or any(
+            sum(parts) != units
+            for parts, units in zip(split, model.tensor_parallel_split_units)
+        ):
+            raise PlanningError(
+                "tensor split must give every node a share totalling "
+                f"{model.tensor_parallel_split_units} units"
+            )
+    else:
+        split = proportional_tensor_split(
+            model,
+            ordered,
+            resident_bytes=[
+                fixed[rank] + shared_layer_bytes + kv_bytes for rank in range(size)
+            ],
+        )
+    performance_aware = all(node.performance is not None for node in ordered)
+    assignments = []
+    for tp_rank, node in enumerate(ordered):
+        held = _split_rank_bytes(model, split, tp_rank)
+        planned = fixed[tp_rank] + held + kv_bytes
+        if planned > node.usable_bytes:
+            raise PlanningError(
+                f"tensor split does not fit node {node.node_id}: "
+                f"{planned} > {node.usable_bytes}"
+            )
+        assignments.append(
+            _tensor_stage_assignment(
+                model,
+                node,
+                tp_rank=tp_rank,
+                tensor_parallel_size=size,
+                layers=(0, layers),
+                held_layer_bytes=held,
+                fixed_bytes=fixed[tp_rank],
+                kv_bytes=kv_bytes,
+                workload_profile=workload_profile,
+                microbatch_size=microbatch_size,
+                performance_aware=performance_aware,
+                split=split,
+            )
+        )
+    return _hybrid_shard_plan(
+        model,
+        ordered,
+        assignments,
+        tensor_parallel_size=size,
+        pipeline_stages=1,
+        performance_aware=performance_aware,
+        workload_profile=workload_profile,
+        microbatch_size=microbatch_size,
+        context_tokens=context_tokens,
+    )
+
+
 def plan_hybrid(
     model: ModelLayout,
     nodes: Sequence[NodeBudget],
@@ -2274,12 +2834,20 @@ def plan_hybrid(
     context_tokens: int = _DEFAULT_CONTEXT_TOKENS,
     head_rank_extra_bytes: int = 0,
     engram_ssd_offload: bool = False,
+    tensor_split: str | Mapping[str, Sequence[int]] = "auto",
 ) -> ShardPlan:
     """Plan hybrid pipeline + tensor parallelism across nodes.
 
     ``head_rank_extra_bytes`` are weights only rank zero holds (an unsharded
     Lightning MTP head). ``engram_ssd_offload`` matters only without tensor
     parallelism, because tensor-parallel ranks always read Engram from SSD.
+
+    ``tensor_split`` decides how a single tensor-parallel stage divides each
+    layer on architectures that support uneven shares
+    (``ModelLayout.tensor_parallel_split_units``): ``"equal"``, ``"auto"``
+    (equal when it fits, otherwise sized to each node), or an explicit
+    ``{"attention": [...], "experts": [...]}`` in rank order. Other
+    architectures always split evenly.
 
     Combines contiguous pipeline stages with tensor-parallel weight sharding.
     The world is 2D: pipeline_stages * tensor_parallel_size == len(nodes).
@@ -2331,7 +2899,8 @@ def plan_hybrid(
 
     # Refuse impossible tensor parallelism here rather than after every rank
     # has loaded its weights. shard() does n_heads //= N and n_kv_heads //= N,
-    # and most mlx-lm architectures do not implement shard() at all.
+    # and most mlx-lm architectures do not implement shard() at all. An uneven
+    # split changes the shares, not the degrees a model supports.
     if tensor_parallel_size > 1:
         incompatible = tuple(
             value
@@ -2343,6 +2912,52 @@ def plan_hybrid(
                 "tensor-parallel architecture dimensions "
                 f"{incompatible} are not divisible by tensor_parallel_size "
                 f"({tensor_parallel_size})"
+            )
+
+    if isinstance(tensor_split, str):
+        if tensor_split not in ("auto", "equal"):
+            raise ValueError(f"unknown tensor_split {tensor_split!r}")
+        explicit = ()
+    else:
+        explicit = tensor_split_from_dict(tensor_split)
+    uneven_possible = bool(model.tensor_parallel_split_units and pipeline_stages == 1)
+    if explicit and not uneven_possible:
+        raise PlanningError(
+            "an uneven tensor split needs one tensor-parallel stage of an "
+            "architecture that supports it"
+        )
+    if explicit:
+        return _plan_uneven_tensor(
+            model,
+            nodes,
+            explicit,
+            workload_profile=workload_profile,
+            microbatch_size=microbatch_size,
+            context_tokens=context_tokens,
+            head_rank_extra_bytes=head_rank_extra_bytes,
+        )
+    if tensor_split == "auto" and uneven_possible:
+        try:
+            return plan_hybrid(
+                model,
+                nodes,
+                tensor_parallel_size=tensor_parallel_size,
+                workload_profile=workload_profile,
+                microbatch_size=microbatch_size,
+                context_tokens=context_tokens,
+                head_rank_extra_bytes=head_rank_extra_bytes,
+                engram_ssd_offload=engram_ssd_offload,
+                tensor_split="equal",
+            )
+        except PlanningError:
+            return _plan_uneven_tensor(
+                model,
+                nodes,
+                (),
+                workload_profile=workload_profile,
+                microbatch_size=microbatch_size,
+                context_tokens=context_tokens,
+                head_rank_extra_bytes=head_rank_extra_bytes,
             )
 
     # Validate ranks
@@ -2395,9 +3010,9 @@ def plan_hybrid(
     # the same degree when assignments are materialised below. A replicated
     # MLA cache is the exception: every member pays it whole, so at the
     # aggregate level one layer costs the group N caches.
-    kv_bytes_per_layer = _kv_bytes_for_stage(model, 1, context_tokens)
+    kv_layer_bytes = _kv_layer_bytes(model, context_tokens)
     if model.kv_replicated_across_tp:
-        kv_bytes_per_layer *= tensor_parallel_size
+        kv_layer_bytes = tuple(size * tensor_parallel_size for size in kv_layer_bytes)
     layer_bytes = model.tensor_parallel_layer_bytes
     try:
         ranges = _partition_layers(
@@ -2405,7 +3020,8 @@ def plan_hybrid(
             stage_budgets,
             fixed_weight_bytes=model.fixed_weight_bytes,
             layer_resident_sizes=tuple(
-                weight_bytes + kv_bytes_per_layer for weight_bytes in layer_bytes
+                weight_bytes + kv_bytes
+                for weight_bytes, kv_bytes in zip(layer_bytes, kv_layer_bytes)
             ),
             activation_bytes_per_token=model.activation_bytes_per_token,
             workload_profile=workload_profile,
@@ -2413,7 +3029,7 @@ def plan_hybrid(
             stage_starts=model.pipeline_stage_starts,
         )
     except PlanningError as exc:
-        if kv_bytes_per_layer:
+        if any(kv_layer_bytes):
             raise PlanningError(
                 f"model weights and KV cache for {context_tokens} tokens do not "
                 f"fit the supplied per-node budgets: {exc}"
@@ -2430,7 +3046,7 @@ def plan_hybrid(
         per_member = stage_layer_bytes // tensor_parallel_size
         remainder = stage_layer_bytes % tensor_parallel_size
         kv_bytes = _kv_bytes_for_stage(
-            model, end - start, context_tokens, tensor_parallel_size
+            model, end - start, context_tokens, tensor_parallel_size, start_layer=start
         )
         for tp_rank, node in enumerate(group):
             held_layer_bytes = per_member + (1 if tp_rank < remainder else 0)
@@ -2443,88 +3059,29 @@ def plan_hybrid(
                     f"hybrid shard does not fit node {node.node_id}: "
                     f"{planned} > {node.usable_bytes}"
                 )
-            compute_seconds, send_seconds, stage_seconds = _predict_stage_seconds(
-                held_layer_bytes,
-                node,
-                activation_bytes_per_token=model.activation_bytes_per_token,
-                workload_profile=workload_profile,
-                microbatch_size=microbatch_size,
-            )
             assignments.append(
-                PipelineAssignment(
-                    node_id=node.node_id,
-                    rank=node.rank,
-                    start_layer=start,
-                    end_layer=end,
-                    layer_weight_bytes=held_layer_bytes,
-                    fixed_weight_bytes=fixed_bytes,
-                    reserve_bytes=node.reserve_bytes,
-                    capacity_bytes=node.capacity_bytes,
-                    manual_memory_limit=node.manual_memory_limit,
-                    role=node.role,
-                    memory_guard_tier=node.memory_guard_tier,
-                    tensor_parallel_rank=tp_rank,
+                _tensor_stage_assignment(
+                    model,
+                    node,
+                    tp_rank=tp_rank,
                     tensor_parallel_size=tensor_parallel_size,
-                    kv_cache_bytes=kv_bytes,
-                    kv_bytes_per_token=_kv_bytes_per_token_for_stage(
-                        model, end - start, tensor_parallel_size
-                    ),
-                    max_context_tokens=_max_context_for_stage(
-                        model,
-                        node,
-                        layer_count=end - start,
-                        weight_bytes=fixed_bytes + held_layer_bytes,
-                        tensor_parallel_size=tensor_parallel_size,
-                    ),
-                    sharded_weight_bytes=(
-                        held_layer_bytes if tensor_parallel_size > 1 else 0
-                    ),
-                    predicted_compute_seconds=(
-                        compute_seconds if performance_aware else None
-                    ),
-                    predicted_send_seconds=(
-                        send_seconds if performance_aware else None
-                    ),
-                    predicted_stage_seconds=(
-                        stage_seconds if performance_aware else None
-                    ),
+                    layers=(start, end),
+                    held_layer_bytes=held_layer_bytes,
+                    fixed_bytes=fixed_bytes,
+                    kv_bytes=kv_bytes,
+                    workload_profile=workload_profile,
+                    microbatch_size=microbatch_size,
+                    performance_aware=performance_aware,
                 )
             )
-
-    # Sort by rank for consistent ordering
-    assignments.sort(key=lambda a: a.rank)
-
-    # Build performance profiles if available
-    profiles = (
-        tuple(
-            node.performance for node in ordered_nodes if node.performance is not None
-        )
-        if performance_aware
-        else ()
-    )
-
-    # Compute plan hash covering all assignment fields
-    hash_payload = {
-        "model": model.to_dict(),
-        "context_tokens": context_tokens,
-        "assignments": [a.to_dict() for a in assignments],
-        "tensor_parallel_size": tensor_parallel_size,
-        "pipeline_stages": pipeline_stages,
-        "workload_profile": workload_profile,
-        "microbatch_size": microbatch_size,
-    }
-    plan_hash = hashlib.sha256(
-        json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-
-    return ShardPlan(
-        model=model,
-        assignments=tuple(assignments),
-        plan_hash=plan_hash,
-        optimization="performance" if performance_aware else "memory",
-        workload_profile=workload_profile,
-        performance_profiles=profiles,
+    return _hybrid_shard_plan(
+        model,
+        ordered_nodes,
+        assignments,
         tensor_parallel_size=tensor_parallel_size,
         pipeline_stages=pipeline_stages,
-        target_context_tokens=context_tokens,
+        performance_aware=performance_aware,
+        workload_profile=workload_profile,
+        microbatch_size=microbatch_size,
+        context_tokens=context_tokens,
     )

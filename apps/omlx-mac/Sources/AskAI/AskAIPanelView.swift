@@ -225,14 +225,17 @@ struct AskAIPanelView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .allowsHitTesting(false)
             }
             Spacer(minLength: 8)
             if controller.showsCopied {
                 Label(AskAIStrings.copied, systemImage: "checkmark")
                     .foregroundStyle(theme.successText)
+                    .allowsHitTesting(false)
             }
             Text(hintText)
                 .foregroundStyle(theme.textTertiary)
+                .allowsHitTesting(false)
             Button {
                 controller.openSettings()
             } label: {
@@ -245,6 +248,10 @@ struct AskAIPanelView: View {
         .font(.omlxText(DesignTokens.FontSize.subheadline))
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
+        .background {
+            AskAIPanelDragHandle(chrome: chrome)
+                .padding(.horizontal, 6)
+        }
     }
 
     private var hintText: String {

@@ -332,7 +332,8 @@ def test_glm_direct_sparse_mla_uses_fork_default_threshold(monkeypatch):
         lambda name: name == "sparse_mla_attention",
     )
 
-    assert glm_moe_dsa_model._native_sparse_mla_default_min_k() == "11264"
+    assert glm_moe_dsa_model._native_sparse_mla_default_min_k(64) == "6144"
+    assert glm_moe_dsa_model._native_sparse_mla_default_min_k(32) == "11264"
 
 
 def test_glm_native_fused_kernels_match_reference(monkeypatch):
@@ -1003,14 +1004,14 @@ def test_glm_direct_sparse_mla_threshold_requires_native(monkeypatch):
         SimpleNamespace(has=lambda name: False),
     )
 
-    assert int(glm_moe_dsa._native_sparse_mla_default_min_k()) > 10**12
+    assert int(glm_moe_dsa._native_sparse_mla_default_min_k(64)) > 10**12
 
     monkeypatch.setattr(
         glm_moe_dsa,
         "glm_fast",
         SimpleNamespace(has=lambda name: name == "sparse_mla_attention"),
     )
-    assert glm_moe_dsa._native_sparse_mla_default_min_k() == "11264"
+    assert glm_moe_dsa._native_sparse_mla_default_min_k(32) == "11264"
 
 
 def test_glm_sparse_topk_mask_fallback_matches_pure_mlx():
@@ -1091,6 +1092,30 @@ def test_glm_patch_forward_sparse_path_and_cache_state():
     assert len(full_state) == 2
     assert len(shared_state) == 1
     assert full_state[1][1].shape[-1] == 0
+
+
+def test_glm_shard_keeps_fused_gate_up_rows_paired():
+    mx = pytest.importorskip("mlx.core")
+    glm_moe_dsa = _load_patched_glm_module()
+
+    args = _small_glm_args(glm_moe_dsa)
+    model = glm_moe_dsa.Model(args)
+    switch_mlp = model.model.layers[1].mlp.switch_mlp
+    assert hasattr(switch_mlp, "gate_up_proj")
+
+    x = mx.random.normal((1, 4, args.hidden_size))
+    inds = mx.array([[[0, 1], [1, 2], [2, 3], [3, 0]]], dtype=mx.uint32)
+    expected = switch_mlp(x, inds)
+
+    total = mx.zeros_like(expected)
+    for rank in range(2):
+        sharded = glm_moe_dsa.Model(args)
+        sharded.update(model.parameters())
+        sharded.shard(SimpleNamespace(size=lambda: 2, rank=lambda r=rank: r))
+        total = total + sharded.model.layers[1].mlp.switch_mlp(x, inds)
+    mx.eval(expected, total)
+
+    assert mx.allclose(total, expected, atol=1e-4).item()
 
 
 def test_glm_cachelist_hot_and_cold_round_trip(tmp_path):

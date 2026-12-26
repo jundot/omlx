@@ -20,7 +20,9 @@ import ast
 import bisect
 import json
 import logging
+import math
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
@@ -203,6 +205,13 @@ _SCHEMA_STRING_TYPES = {"string", "str", "text", "varchar", "char", "enum"}
 _SCHEMA_BOOL_TYPES = {"boolean", "bool", "binary"}
 _SCHEMA_CONTAINER_TYPES = {"object", "array", "arr"}
 _SCHEMA_INT_PREFIXES = ("int", "uint", "long", "short", "unsigned")
+
+
+def _is_container_type(ptype: Any) -> bool:
+    """True when a declared parameter type is a container (array/object)."""
+    return isinstance(ptype, str) and (
+        ptype in _SCHEMA_CONTAINER_TYPES or ptype.startswith(("dict", "list"))
+    )
 
 
 def _tool_param_properties(func_name: str, tools: Optional[List]) -> dict:
@@ -408,17 +417,23 @@ def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
             return int(num) if num == int(num) else num
         except (ValueError, OverflowError):
             pass
+    is_container = _is_container_type(ptype)
     try:
-        return json.loads(val, strict=False)
+        decoded = json.loads(val, strict=False)
     except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
         pass
+    else:
+        # Some models wrap the whole fragment list in a JSON string (#5336).
+        if is_container and isinstance(decoded, str):
+            decoded = _merge_json_fragments(decoded, spec) or decoded
+        return decoded
     try:
         literal = ast.literal_eval(val)
         if isinstance(literal, (dict, list, tuple)):
             return list(literal) if isinstance(literal, tuple) else literal
     except (ValueError, SyntaxError, TypeError, MemoryError, *_DEEP_NEST_ERRORS):
         pass
-    if ptype in _SCHEMA_CONTAINER_TYPES or ptype.startswith(("dict", "list")):
+    if is_container:
         merged = _merge_json_fragments(val, spec)
         if merged is not None:
             logger.warning(
@@ -431,6 +446,8 @@ def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
             )
             return merged
         repaired = _repair_json_value(val)
+        if isinstance(repaired, str):
+            repaired = _merge_json_fragments(repaired, spec) or repaired
         if repaired is not None:
             logger.warning(
                 "Repaired malformed JSON for parameter %r of tool %r "
@@ -616,12 +633,109 @@ def _naked_function_end(text: str, start: int) -> int | None:
 _QWEN_OPEN_RE = re.compile(r"<tool_call>|<function=[^\s>]+>")
 
 
+def _scan_function_head(text: str, pos: int, state: str) -> tuple[bool | None, str]:
+    for i in range(pos, len(text)):
+        ch = text[i]
+        if state == "after":
+            if not ch.isspace():
+                return ch in "<{[", state
+        elif ch == "<":
+            return True, state
+        elif ch == ">" or ch.isspace():
+            state = "after"
+    return None, state
+
+
+def _naked_function_opens_call(text: str, index: int) -> bool | None:
+    return _scan_function_head(text, index + len(_XML_FUNCTION_OPEN), "name")[0]
+
+
+def _scan_tool_call_head(text: str, pos: int, state: str) -> tuple[bool | None, str]:
+    for i in range(pos, len(text)):
+        ch = text[i]
+        if ch.isspace():
+            state = "after" if state == "name" else state
+        elif state == "name" and (ch.isalnum() or ch in "_.:/-"):
+            continue
+        elif state == "start" and (ch.isalnum() or ch == "_"):
+            state = "name"
+        else:
+            calls = "<{[" + ("\"'" if state == "start" else "(=>")
+            return ch in calls, state
+    return None, state
+
+
+_QUOTED_STRETCH_TAGS = (
+    "<tool_call>",
+    "</tool_call>",
+    _XML_FUNCTION_OPEN,
+    "<parameter=",
+    "</parameter>",
+    _XML_FUNCTION_CLOSE,
+)
+_QUOTED_STRETCH_STOP_RE = re.compile(
+    r"<(?=[A-Za-z_/|!?:])|\[(?:Tool call:|Calling tool:|TOOL_CALLS\])"
+)
+
+
+def _quoted_tool_call_stretch(text: str, pos: int) -> tuple[int | None, int]:
+    while match := _QUOTED_STRETCH_STOP_RE.search(text, pos):
+        pos = match.start()
+        rest = text[pos : pos + len("</tool_call>")]
+        tag = next((t for t in _QUOTED_STRETCH_TAGS if rest.startswith(t)), None)
+        if tag is None and pos + len(rest) == len(text):
+            if any(t.startswith(rest) for t in _QUOTED_STRETCH_TAGS):
+                return None, pos
+        if tag == "<tool_call>":
+            head = text[pos + len(tag) : pos + len(tag) + 64].lstrip()
+            if head.startswith(("<", "{", "[", "function_calls>", "function=")):
+                return pos, pos
+            partial = "function_calls>".startswith(head) or "function=".startswith(head)
+            if partial and len(text) < pos + len(tag) + 64:
+                return None, pos
+        if tag == "</tool_call>":
+            after = _skip_ws(text, pos + len(tag))
+            if after == len(text):
+                return None, pos
+            return -1 if text[after] == "<" else pos + len(tag), pos
+        if tag is None:
+            return -1, pos
+        if tag == _XML_FUNCTION_OPEN:
+            opens = _naked_function_opens_call(text, pos)
+            if opens is not False:
+                return None if opens is None else -1, pos
+        pos += len(tag)
+    return None, max(pos, len(text) - len("[Calling tool:"))
+
+
+def _quoted_tool_call_end(text: str, index: int) -> int | None:
+    start = index + len("<tool_call>")
+    if _scan_tool_call_head(text, start, "start")[0] is not False:
+        return None
+    end = _quoted_tool_call_stretch(text, start)[0]
+    return None if end is None or end < 0 else end
+
+
+def _next_call_opener(text: str, pos: int) -> re.Match[str] | None:
+    while match := _QWEN_OPEN_RE.search(text, pos):
+        if match.group() == "<tool_call>":
+            end = _quoted_tool_call_end(text, match.start())
+            if end is None:
+                return match
+            pos = end
+        elif _naked_function_opens_call(text, match.start()) is not False:
+            return match
+        else:
+            pos = match.end()
+    return None
+
+
 def _wrap_naked_function_calls(text: str) -> str | None:
     """Restore missing wrappers, leaving existing envelopes and prose intact."""
     parts = []
     pos = 0
     recovered = False
-    while match := _QWEN_OPEN_RE.search(text, pos):
+    while match := _next_call_opener(text, pos):
         if match.group() == "<tool_call>":
             found = _find_marker_span_end(text, match.end(), "</tool_call>")
             if found is None:
@@ -773,6 +887,120 @@ _ATTR_PARAM_RE = re.compile(
 )
 
 
+_THINK_TAG = r"</?(?:mm:think|think(?::opensource)?)>"
+_XML_CLOSING_TAG_RE = re.compile(r"</[A-Za-z][\w:.-]*>")
+_XML_PARAMETER_TAG_RE = re.compile(
+    r"""<parameter(?:=[\w.-]+|\s+name\s*=\s*["'][^"'<>]*["'][^<>]*)?>|</parameter>"""
+)
+_LINE_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_SAME_LINE_BLANK_RE = re.compile(
+    rf"(?:[^\S{_LINE_ENDS}]|{_XML_CLOSING_TAG_RE.pattern}|{_THINK_TAG})*"
+)
+_BETWEEN_ELEMENTS_RE = re.compile(rf"(?:\s|{_THINK_TAG})*")
+_BLANK_LETTERS = "\u115f\u1160\u2800\u3164\uffa0\ufffc"
+
+
+def _is_visible(ch: str) -> bool:
+    return unicodedata.category(ch)[0] in "LNPS" and ch not in _BLANK_LETTERS
+
+
+def _has_visible_text(text: str) -> bool:
+    return any(_is_visible(ch) for ch in _XML_CLOSING_TAG_RE.sub("", text))
+
+
+def _text_follows_on_line(body: str, index: int) -> tuple[int, bool]:
+    while True:
+        index = _SAME_LINE_BLANK_RE.match(body, index).end()
+        if index >= len(body) or body[index] in _LINE_ENDS:
+            return index, False
+        if _is_visible(body[index]):
+            sibling = body[index : index + 6].lower() == "<param"
+            return index, not sibling
+        index += 1
+
+
+def _own_parameter_close(body: str, start: int) -> int:
+    pending, known_until, quoted = 0, -1, False
+    for tag in _XML_PARAMETER_TAG_RE.finditer(body, start):
+        if tag.group() != _XML_PARAMETER_CLOSE:
+            pending += not tag.group().endswith("/>")
+            continue
+        if pending:
+            pending -= 1
+            continue
+        if tag.end() > known_until:
+            known_until, quoted = _text_follows_on_line(body, tag.end())
+        if not quoted:
+            return tag.start()
+    return -1
+
+
+def _first_close_parameter_names(text: str) -> list[str]:
+    names, pos = [], 0
+    while (start := text.find(_XML_PARAMETER_OPEN, pos)) >= 0:
+        name_end = text.find(">", start)
+        close = text.find(_XML_PARAMETER_CLOSE, name_end)
+        if name_end < 0 or close < 0:
+            break
+        names.append(text[start + len(_XML_PARAMETER_OPEN) : name_end])
+        pos = close + len(_XML_PARAMETER_CLOSE)
+    return names
+
+
+def _quoted_close_values(body: str) -> tuple[dict[str, str], list[str]]:
+    values, names, pos = {}, [], 0
+    while match := _XML_PARAMETER_OPEN_RE.search(body, pos):
+        end = body.find(_XML_PARAMETER_CLOSE, match.end())
+        if end < 0:
+            return {}, names
+        if body.startswith(("\n", "\r\n"), match.end()):
+            own = _own_parameter_close(body, match.end())
+            if own < 0:
+                return {}, names
+            after = _BETWEEN_ELEMENTS_RE.match(
+                body, own + len(_XML_PARAMETER_CLOSE)
+            ).end()
+            last = after >= len(body) or body.startswith(_XML_PARAMETER_OPEN, after)
+            if own != end and not last:
+                return {}, names
+            if own != end:
+                end = own
+                values[match.group(1)] = body[match.end() : own]
+        names.append(match.group(1))
+        pos = end + len(_XML_PARAMETER_CLOSE)
+    return values, names
+
+
+def _is_string_parameter(spec: object) -> bool:
+    kind = spec.get("type") if isinstance(spec, dict) else None
+    return isinstance(kind, str) and kind.strip().lower() in _SCHEMA_STRING_TYPES
+
+
+def _with_quoted_parameter_closes(payload: str, props: dict, arguments: dict) -> dict:
+    opens = len(_XML_PARAMETER_OPEN_RE.findall(payload))
+    if not props or payload.lower().count(_XML_PARAMETER_OPEN) != opens:
+        return arguments
+    body = payload[: payload.rfind(_XML_FUNCTION_CLOSE)]
+    values, names = _quoted_close_values(body)
+    if len(set(names)) < len(names) or names != _first_close_parameter_names(body):
+        return arguments
+    grown_arguments = dict(arguments)
+    for name, raw in values.items():
+        before = arguments.get(name)
+        grown = raw.removeprefix("\n").removesuffix("\n")
+        if not _is_string_parameter(props.get(name)) or not isinstance(before, str):
+            return arguments
+        tail = grown[len(before) :].removeprefix("\n")
+        if (
+            not grown.startswith(before)
+            or not tail.startswith(_XML_PARAMETER_CLOSE)
+            or not _has_visible_text(tail)
+        ):
+            return arguments
+        grown_arguments[name] = grown
+    return grown_arguments
+
+
 def _iter_attr_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
     """Yield ``(key, value)`` for each ``<param name="k">v</param>`` element.
 
@@ -909,6 +1137,11 @@ def _iter_marker_spans(
         start = text.find(start_marker, pos)
         if start < 0:
             return
+        if start_marker == "<tool_call>" and (
+            quoted_end := _quoted_tool_call_end(text, start)
+        ):
+            pos = quoted_end
+            continue
         payload_start = start + len(start_marker)
         found = _find_marker_span_end(text, payload_start, end_marker)
         if found is None:
@@ -1294,9 +1527,17 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\(({.*?})\)\]"
     )
     matched_spans: list = []
-    for match in re.finditer(pattern_with_args, text, re.DOTALL):
+    with_args = re.compile(pattern_with_args, re.DOTALL)
+    pos = 0
+    while (match := with_args.search(text, pos)) is not None:
         name = match.group(1)
         args_str = match.group(2)
+        span = match.span()
+        json_end = _json_value_end(text, match.start(2))
+        if json_end is not None and text.startswith(")]", json_end):
+            args_str = text[match.start(2) : json_end]
+            span = (match.start(), json_end + 2)
+        pos = span[1]
         try:
             arguments = json.loads(args_str)
         except _DEEP_NEST_ERRORS as exc:
@@ -1307,14 +1548,14 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
                 type(exc).__name__,
                 exc,
             )
-            matched_spans.append(match.span())
+            matched_spans.append(span)
             continue
         except (json.JSONDecodeError, ValueError):
             arguments = {"raw": args_str}
         _built = _build_tool_call(name, arguments)
         if _built is not None:
             tool_calls.append(_built)
-        matched_spans.append(match.span())
+        matched_spans.append(span)
 
     # Match without args (model-generated simplified form)
     pattern_no_args = r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\]"
@@ -1340,8 +1581,10 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         return text, None
 
     # Remove all matched spans from text
-    cleaned = re.sub(pattern_with_args, "", text, flags=re.DOTALL)
-    cleaned = re.sub(pattern_no_args, "", cleaned).strip()
+    cleaned = text
+    for start, end in sorted(matched_spans, reverse=True):
+        cleaned = cleaned[:start] + cleaned[end:]
+    cleaned = cleaned.strip()
     return cleaned, tool_calls
 
 
@@ -2016,6 +2259,7 @@ def parse_tool_calls(
     text: str,
     tokenizer: Any,
     tools: Optional[List] = None,
+    parse_errors: Optional[List[str]] = None,
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """
     Parse tool calls from model output.
@@ -2034,6 +2278,8 @@ def parse_tool_calls(
         text: Raw model output text
         tokenizer: mlx-lm's TokenizerWrapper (required)
         tools: Tool definitions for type conversion (optional)
+        parse_errors: Collects "malformed" when the native parser yields no
+            call from a span that calls a declared tool (optional)
 
     Returns:
         Tuple of (cleaned_text, tool_calls or None)
@@ -2047,7 +2293,9 @@ def parse_tool_calls(
         ).strip()
         return cleaned_text, tool_calls or None
 
-    cleaned_text, tool_calls = _parse_tool_calls_impl(text, tokenizer, tools)
+    cleaned_text, tool_calls = _parse_tool_calls_impl(
+        text, tokenizer, tools, parse_errors
+    )
     if tool_calls and getattr(tokenizer, "tool_call_start", None) != "<｜DSML｜ calls>":
         _remap_tool_call_names(tool_calls, tools)
     return cleaned_text, tool_calls
@@ -2057,6 +2305,7 @@ def _parse_tool_calls_impl(
     text: str,
     tokenizer: Any,
     tools: Optional[List] = None,
+    parse_errors: Optional[List[str]] = None,
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """parse_tool_calls body, pre-remap. See the public wrapper's docstring."""
     cleaned_text = text
@@ -2144,6 +2393,9 @@ def _parse_tool_calls_impl(
                             and isinstance(arguments, dict)
                         ):
                             props = _tool_param_properties(name, tools)
+                            arguments = _with_quoted_parameter_closes(
+                                match, props, arguments
+                            )
                             # Use XML values to avoid decoding parsed strings twice.
                             for key, val in _iter_xml_parameters(match):
                                 spec = props.get(key)
@@ -2162,7 +2414,14 @@ def _parse_tool_calls_impl(
                                 untyped_string = "type" not in spec and isinstance(
                                     value, str
                                 )
-                                if union_mismatch or untyped_string:
+                                container_mismatch = _is_container_type(
+                                    spec.get("type")
+                                ) and isinstance(value, str)
+                                if (
+                                    union_mismatch
+                                    or untyped_string
+                                    or container_mismatch
+                                ):
                                     arguments[key] = _coerce_param_value(
                                         val, key, props, name
                                     )
@@ -2248,6 +2507,14 @@ def _parse_tool_calls_impl(
                     if idx >= 0:
                         cleaned_text = cleaned_text[:idx].strip()
                 return cleaned_text, tool_calls
+
+            if (
+                parse_errors is not None
+                and matches
+                and text.rstrip().endswith(tool_call_end or matches[-1].rstrip())
+                and _opens_call(matches[-1], tools)
+            ):
+                parse_errors.append("malformed")
 
     # Fallback: parse XML <tool_call> tags (GLM, Qwen, generic formats)
     if "<tool_call>" in cleaned_text:
@@ -2345,13 +2612,152 @@ def _extract_tool_names(tools: List) -> set:
             func = tool.get("function", {})
             if isinstance(func, dict):
                 name = func.get("name")
-                if name:
+                if isinstance(name, str) and name:
                     names.add(name)
     return names
 
 
+def _opens_call(payload: str, tools: Optional[List]) -> bool:
+    return bool(re.match(r"\s*(?:[<{\[]|call:)", payload)) or any(
+        re.match(rf"\s*{re.escape(name)}\s*[(\[{{<:]", payload)
+        for name in _extract_tool_names(tools or [])
+    )
+
+
+_LOST_HEADER_CLOSE_RE = re.compile(r"<function=([^\s<>]+)\r?\n\s*</parameter>")
+_DRIFT_HEAD_RE = re.compile(
+    r'<invoke name="([^"\s<>]+)">|<([^\s<>/="]+)>|function=([^\s<>]+)>'
+)
+_DRIFT_PARAMETER_RE = re.compile(
+    r'<parameter name="([^"\s<>]+)">|<parameter=([^\s<>]+)>'
+)
+
+
+def _read_drifted_calls(
+    body: str, names: set[str]
+) -> list[tuple[str, list[tuple[str, str]]]] | None:
+    calls = []
+    wrapped = body.startswith("function_calls>")
+    pos = _skip_ws(body, len("function_calls>")) if wrapped else 0
+    while head := _DRIFT_HEAD_RE.match(body, pos):
+        name = head[1] or head[2] or head[3]
+        if wrapped == bool(head[3]) or (head[2] and name not in names):
+            return None
+        parameters = []
+        pos = _skip_ws(body, head.end())
+        while parameter := _DRIFT_PARAMETER_RE.match(body, pos):
+            end = body.find(_XML_PARAMETER_CLOSE, parameter.end())
+            value = body[parameter.end() : end]
+            if end < 0 or "<parameter" in value or "<invoke" in value:
+                return None
+            if parameter[2]:
+                value = value.removeprefix("\n").removesuffix("\n")
+            parameters.append((parameter[1] or parameter[2], value))
+            pos = _skip_ws(body, end + len(_XML_PARAMETER_CLOSE))
+        close = f"</{name}>" if head[2] else "</invoke>" if head[1] else "</function>"
+        if body.startswith(close, pos):
+            pos = _skip_ws(body, pos + len(close))
+        elif not head[2]:
+            return None
+        calls.append((name, parameters))
+        if not wrapped:
+            break
+    if body[pos:].rstrip() not in (("", "</function_calls>") if wrapped else ("",)):
+        return None
+    return calls
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(name)
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(text)
+    return value
+
+
+def _strict_argument(raw: str, spec: object) -> object:
+    kind = spec.get("type") if isinstance(spec, dict) else None
+    kinds = kind if isinstance(kind, list) else [kind]
+    if None in kinds or "string" in kinds:
+        return raw
+    value = json.loads(
+        raw.strip(), parse_float=_finite_float, parse_constant=_reject_constant
+    )
+    if kind == "integer" and not isinstance(value, int):
+        raise ValueError(raw)
+    return value
+
+
+def _strict_call(
+    name: str, parameters: list[tuple[str, str]], schema: object
+) -> ToolCall | None:
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    arguments = {}
+    try:
+        for key, raw in parameters:
+            if key in arguments:
+                return None
+            spec = properties.get(key) if isinstance(properties, dict) else None
+            arguments[key] = _strict_argument(raw, spec)
+        validate(arguments, schema)
+    except (SchemaError, ValidationError, ValueError, RecursionError):
+        return None
+    return _build_tool_call(name, arguments)
+
+
+def _in_code_example(text: str, index: int) -> bool:
+    before = text[:index]
+    line = before[before.rfind("\n") + 1 :]
+    indented = not line.strip() and len(line.expandtabs(4)) >= 4
+    return indented or "```" in before or "~~~" in before
+
+
+def _recover_trailing_qwen_calls(
+    text: str, tools: list, finish_reason: str
+) -> tuple[int, list[ToolCall]] | None:
+    if finish_reason != "stop":
+        return None
+    start, pos = -1, 0
+    while match := _next_call_opener(text, pos):
+        if match.group() == "<tool_call>":
+            start = match.start()
+            found = _find_marker_span_end(text, match.end(), "</tool_call>")
+            end = found and found[1]
+        else:
+            start = -1
+            end = _naked_function_end(text, match.start() + len(_XML_FUNCTION_OPEN))
+        if end is None:
+            break
+        pos = end
+    if start < 0 or _in_code_example(text, start):
+        return None
+    body = _skip_ws(text, start + len("<tool_call>"))
+    end = text.find("</tool_call>", body)
+    end = len(text) if end < 0 else end
+    if text[end:].removeprefix("</tool_call>").strip():
+        return None
+    schemas = {
+        t["function"]["name"]: t["function"].get("parameters") or {}
+        for t in tools
+        if isinstance(t, dict) and "function" in t
+    }
+    drifted = _read_drifted_calls(text[body:end].rstrip(), set(schemas)) or []
+    calls = [
+        _strict_call(name, parameters, schemas[name]) if name in schemas else None
+        for name, parameters in drifted
+    ]
+    return (start, calls) if calls and None not in calls else None
+
+
 def parse_qwen_tool_calls(
-    text: str, tokenizer: Any, tools: list, finish_reason: str
+    text: str,
+    tokenizer: object,
+    tools: list,
+    finish_reason: str,
+    trailing: tuple[int, list[ToolCall]] | None = None,
 ) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
     """Recover only complete functions missing their outer close at normal EOF.
 
@@ -2360,15 +2766,19 @@ def parse_qwen_tool_calls(
     """
     calls, prose, errors = [], [], []
     pos = 0
-    while match := _QWEN_OPEN_RE.search(text, pos):
+    while match := _next_call_opener(text, pos):
         start = match.start()
         prose.append(text[pos:start])
+        if trailing and start == trailing[0]:
+            calls.extend(trailing[1])
+            pos = len(text)
+            break
         paired = match.group() == "<tool_call>"
+        function_start = _skip_ws(text, match.end()) if paired else start
         found = (
             _find_marker_span_end(text, match.end(), "</tool_call>") if paired else None
         )
         recovered = False
-        function_start = _skip_ws(text, match.end()) if paired else start
         function_end = None
         if text.startswith(_XML_FUNCTION_OPEN, function_start):
             scan_end = found[0] if found else len(text)
@@ -2381,7 +2791,7 @@ def parse_qwen_tool_calls(
                     paired
                     and found is not None
                     and function_end < found[0]
-                    and _QWEN_OPEN_RE.search(text[function_end : found[0]])
+                    and _next_call_opener(text[function_end : found[0]], 0)
                 ):
                     # The outer close belongs to a later call. Split here so
                     # the first call is not merged into the second.
@@ -2390,7 +2800,7 @@ def parse_qwen_tool_calls(
                 paired
                 and found
                 and finish_reason == "stop"
-                and _QWEN_OPEN_RE.search(text, function_start + len(_XML_FUNCTION_OPEN))
+                and _next_call_opener(text, function_start + len(_XML_FUNCTION_OPEN))
                 is None
             ):
                 # A literal close tag can hide the last function's missing outer close.
@@ -2423,6 +2833,13 @@ def parse_qwen_tool_calls(
                 break
             envelope = "<tool_call>" + text[function_start:end] + "</tool_call>"
             recovered = paired
+        if paired and (header := _LOST_HEADER_CLOSE_RE.match(text, function_start)):
+            cut = function_start - start if found is not None else len("<tool_call>")
+            envelope = (
+                envelope[:cut]
+                + f"<function={header[1]}>"
+                + envelope[cut + len(header[0]) :]
+            )
         if (
             paired
             and found
@@ -2494,6 +2911,7 @@ def extract_tool_calls_with_thinking(
       of whether regular text was also produced.
     """
     parse_errors = ()
+    rejected: list[str] = []
     parser = getattr(tokenizer, "tool_parser", None)
     if (
         finish_reason is not None
@@ -2504,11 +2922,42 @@ def extract_tool_calls_with_thinking(
             "mlx_vlm.tools.parsers.qwen3_coder",
         )
     ):
+        trailing = _recover_trailing_qwen_calls(regular_content, tools, finish_reason)
         cleaned_text, tool_calls, parse_errors = parse_qwen_tool_calls(
-            regular_content, tokenizer, tools, finish_reason
+            regular_content, tokenizer, tools, finish_reason, trailing
         )
     else:
-        cleaned_text, tool_calls = parse_tool_calls(regular_content, tokenizer, tools)
+        cleaned_text, tool_calls = parse_tool_calls(
+            regular_content, tokenizer, tools, rejected
+        )
+
+    dsml_start = getattr(tokenizer, "tool_call_start", None)
+    if (
+        tools
+        and not tool_calls
+        and dsml_start == "<｜DSML｜ calls>"
+        and dsml_start in regular_content
+    ):
+        # V4.1's output parser returns rejected envelopes as text.
+        errors = []
+        if any(
+            payload.lstrip().startswith("<｜DSML｜ invoke")
+            for payload in _marker_payloads(
+                regular_content, dsml_start, tokenizer.tool_call_end
+            )
+        ):
+            errors.append("malformed")
+        stream_filter = ToolCallStreamFilter(tokenizer, tools=tools)
+        visible = stream_filter.feed(regular_content) + stream_filter.finish()
+        if (
+            stream_filter.recovery_candidate_is_payload()
+            and stream_filter.take_recovery_candidate().startswith(dsml_start)
+        ):
+            cleaned_text = visible.strip()
+            errors.append("incomplete")
+        parse_errors = tuple(errors)
+        rejected = []
+
     cleaned_thinking = sanitize_tool_call_markup(thinking_content, tokenizer, tools=tools)
     tool_calls_from_thinking = False
 
@@ -2561,8 +3010,13 @@ def extract_tool_calls_with_thinking(
                     tool_calls = None
                     tool_calls_from_thinking = False
 
-    if tools and finish_reason == "tool_calls" and not tool_calls and not parse_errors:
+    if (
+        tools
+        and not tool_calls
+        and not parse_errors
         # A remote backend can consume the call span and still report this finish.
+        and (finish_reason == "tool_calls" or (finish_reason == "stop" and rejected))
+    ):
         parse_errors = ("malformed",)
 
     return ToolCallExtraction(
@@ -2718,6 +3172,9 @@ class ToolCallStreamFilter:
             r"^\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)(?:\(({.*?})\))?\]",
             re.DOTALL,
         )
+        self._bracket_args_open_re = re.compile(
+            r"^\[(?:Calling tool|Tool call):\s*[A-Za-z_][\w.-]*\(\{"
+        )
         self._after_naked_function = False
         self._buffer = ""
         # First character of every marker family, incl. custom pairs.
@@ -2735,6 +3192,7 @@ class ToolCallStreamFilter:
         self._pending_envelope_parts: List[str] = []
         self._pending_start_marker: Optional[str] = None
         self._recovery_candidate = ""
+        self._saw_tool_call_envelope = False
         self._completed_envelopes: List[str] = []
         self._completed_envelope_bytes = 0
         self._completed_envelope_overflowed = False
@@ -2772,7 +3230,9 @@ class ToolCallStreamFilter:
         Unsure cases count as calls, so they keep failing instead of leaking
         call markup. Read it before ``take_recovery_candidate``.
         """
-        tail = self._recovery_candidate
+        return self._tail_is_payload(self._recovery_candidate)
+
+    def _tail_is_payload(self, tail: str) -> bool:
         if not tail:
             return False
         if self._opens_payload_at(tail, 0):
@@ -2836,6 +3296,18 @@ class ToolCallStreamFilter:
             or self._ifm_pending_parts is not None
         )
 
+    @property
+    def call_markup_seen(self) -> bool:
+        """Whether withheld markup is a tool call, not a marker quoted in prose."""
+        if self._saw_tool_call_envelope:
+            return True
+        if self._suppressing or self._ifm_pending_parts is not None:
+            return True
+        if self._suppressing_until is None:
+            return False
+        tail = "".join(self._pending_envelope_parts) + self._buffer
+        return self._tail_is_payload(tail)
+
     def _record_content(self, out: List[str], text: str) -> None:
         if not text:
             return
@@ -2844,6 +3316,8 @@ class ToolCallStreamFilter:
             self._ordered_segments.append(ToolCallStreamSegment("content", text))
 
     def _record_completed_envelope(self, completed: str) -> None:
+        if self._tail_is_payload(completed):
+            self._saw_tool_call_envelope = True
         if not self._capture_ordered_segments:
             return
         if self._completed_envelope_overflowed:
@@ -2893,6 +3367,15 @@ class ToolCallStreamFilter:
     def _reset_json_scan(self) -> None:
         self._naked_boundary = _XmlFunctionBoundary()
         self._naked_scan_off = 0
+        self._head_off = (
+            0
+            if self._pending_start_marker in (_XML_FUNCTION_OPEN, "<tool_call>")
+            else None
+        )
+        self._head_state = (
+            "name" if self._pending_start_marker == _XML_FUNCTION_OPEN else "start"
+        )
+        self._quoted_off: int | None = None
         self._json_state = "undecided"
         self._json_depth = 0
         self._json_in_string = False
@@ -3162,6 +3645,16 @@ class ToolCallStreamFilter:
                 marker: str = marker, close: str = close
             ) -> Optional[Tuple[int, int, Optional[str]]]:
                 idx = text.find(marker, start)
+                while idx >= 0:
+                    skip = None
+                    if marker == _XML_FUNCTION_OPEN:
+                        if _naked_function_opens_call(text, idx) is False:
+                            skip = idx + len(marker)
+                    elif marker == "<tool_call>":
+                        skip = _quoted_tool_call_end(text, idx)
+                    if skip is None:
+                        break
+                    idx = text.find(marker, skip)
                 return None if idx < 0 else (idx, len(marker), close)
 
             hit = lookup(("pair", marker), compute_pair)
@@ -3361,7 +3854,9 @@ class ToolCallStreamFilter:
             bracket_candidate = text[bracket_idx:]
             # Hold unresolved bracket prefix until we can classify parseable
             # envelope vs literal prose.
-            if "]" not in bracket_candidate:
+            if "]" not in bracket_candidate or self._bracket_args_unfinished(
+                bracket_candidate
+            ):
                 keep = max(keep, len(bracket_candidate))
                 # Do not cap unresolved bracket candidates: capping can leak
                 # raw control markup once the prefix grows past the cap.
@@ -3369,6 +3864,20 @@ class ToolCallStreamFilter:
 
         # Cap retained suffix window to avoid unbounded buffering on malformed text.
         return min(keep, cap)
+
+    def _bracket_args_unfinished(self, candidate: str) -> bool:
+        args = self._bracket_args_open_re.match(candidate)
+        if args is None or len(candidate) > _TOOL_CALL_MAX_BOUNDARY_SCAN:
+            return False
+        try:
+            _, end = _TOOL_CALL_JSON_DECODER.raw_decode(candidate, args.end() - 1)
+        except json.JSONDecodeError as exc:
+            return exc.msg.startswith("Unterminated string") or bool(
+                re.fullmatch(r"[\w.+-]*", candidate[exc.pos :])
+            )
+        except (ValueError, *_DEEP_NEST_ERRORS):
+            return False
+        return ")]".startswith(candidate[end:])
 
     def _should_drop_tail_at_finish(self, tail: str) -> bool:
         """Whether unresolved tail should be suppressed under strict mode."""
@@ -3475,7 +3984,7 @@ class ToolCallStreamFilter:
         """
         opener = self._opener_at(text, index)
         if opener == _XML_FUNCTION_OPEN:
-            return True
+            return _naked_function_opens_call(text, index) is not False
         pos = index + len(opener)
         while pos < len(text) and text[pos].isspace():
             pos += 1
@@ -3621,6 +4130,39 @@ class ToolCallStreamFilter:
                 break
 
             if self._suppressing_until is not None:
+                if self._head_off is not None:
+                    scan = (
+                        _scan_function_head
+                        if self._pending_start_marker == _XML_FUNCTION_OPEN
+                        else _scan_tool_call_head
+                    )
+                    opens, self._head_state = scan(
+                        self._buffer, self._head_off, self._head_state
+                    )
+                    if opens is None:
+                        self._head_off = len(self._buffer)
+                        break
+                    self._head_off = None
+                    if not opens and self._pending_start_marker == "<tool_call>":
+                        self._quoted_off = 0
+                    elif not opens:
+                        self._record_content(out, _XML_FUNCTION_OPEN)
+                        self._suppressing_until = None
+                        self._clear_pending_envelope()
+                        continue
+                if self._quoted_off is not None:
+                    end, self._quoted_off = _quoted_tool_call_stretch(
+                        self._buffer, self._quoted_off
+                    )
+                    if end is None:
+                        break
+                    self._quoted_off = None
+                    if end >= 0:
+                        self._record_content(out, "<tool_call>" + self._buffer[:end])
+                        self._buffer = self._buffer[end:]
+                        self._suppressing_until = None
+                        self._clear_pending_envelope()
+                        continue
                 end_idx = self._find_suppression_end(self._buffer)
                 if end_idx < 0:
                     if (
@@ -3866,12 +4408,13 @@ def enrich_tool_params_for_gemma4(tools: list[dict]) -> list[dict]:
             new_props = {}
             new_required = []
             for pname, pdef in old_props.items():
-                pdef = dict(pdef)
+                if pdef is not False:
+                    pdef = {} if pdef is True else dict(pdef)
                 if pname in _GEMMA4_COLLIDING_PARAMS:
                     new_name = _GEMMA4_RENAME_PREFIX + pname
                 else:
                     new_name = pname
-                if not pdef.get("description"):
+                if pdef is not False and not pdef.get("description"):
                     label = "REQUIRED. " if pname in required else ""
                     pdef["description"] = (
                         f"{label}The '{pname}' value"
@@ -4079,15 +4622,19 @@ def parse_json_output(
 
 def build_json_system_prompt(
     response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None,
+    *,
+    tools_available: bool = False,
 ) -> Optional[str]:
     """
     Build a system prompt instruction for JSON output.
 
-    For models without native JSON mode support, this adds instructions
-    to the prompt to encourage proper JSON formatting.
+    Local grammar enforcement constrains tokens but does not tell the model
+    what its final answer should contain. Make that contract visible while
+    leaving reasoning and intermediate tool calls available.
 
     Args:
         response_format: ResponseFormat specification
+        tools_available: Whether the model can call tools before its final answer
 
     Returns:
         System prompt instruction string, or None if not needed
@@ -4114,24 +4661,42 @@ def build_json_system_prompt(
         return None
 
     if format_type == "json_object":
-        return (
-            "You must respond with valid JSON only. "
-            "Do not include any explanation or text outside the JSON object."
+        if not tools_available:
+            return (
+                "You must respond with valid JSON only. "
+                "Do not include any explanation or text outside the JSON object."
+            )
+        prompt = (
+            "Your final answer must be valid JSON only. "
+            "Do not include Markdown or text outside the final JSON object."
         )
-
-    if format_type == "json_schema":
+    elif format_type == "json_schema":
         json_schema_spec = rf_dict.get("json_schema") or {}
         schema = json_schema_spec.get("schema", {})
         name = json_schema_spec.get("name", "response")
         description = json_schema_spec.get("description", "")
 
-        prompt = f"You must respond with valid JSON matching the '{name}' schema."
+        if tools_available:
+            prompt = f"Your final answer must be valid JSON matching the '{name}' schema."
+        else:
+            prompt = f"You must respond with valid JSON matching the '{name}' schema."
         if description:
             prompt += f" {description}"
-        prompt += (
-            f"\n\nJSON Schema:\n```json\n{json.dumps(schema, indent=2)}\n```\n\n"
-            "Respond with only the JSON object, no additional text or explanation."
-        )
-        return prompt
+        prompt += f"\n\nJSON Schema:\n```json\n{json.dumps(schema, indent=2)}\n```\n\n"
+        if tools_available:
+            prompt += (
+                "For the final answer, return only the JSON value, "
+                "with no Markdown or text outside it."
+            )
+        else:
+            prompt += "Respond with only the JSON object, no additional text or explanation."
+    else:
+        return None
 
-    return None
+    if tools_available:
+        prompt += (
+            "\nYou may call available tools as needed before your final answer. "
+            "The JSON format requirement applies only to the final answer, "
+            "not to tool calls or tool results."
+        )
+    return prompt

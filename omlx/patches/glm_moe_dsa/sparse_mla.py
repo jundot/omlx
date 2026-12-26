@@ -229,7 +229,11 @@ def _make_index_score_reduce_kernel():
     if not mx.metal.is_available():
         return None
 
+    # MLX: every distinct template value compiles a separate kernel.
     source = r"""
+        const uint B = head_scores_shape[0];
+        const uint L = head_scores_shape[2];
+        const uint K = head_scores_shape[3];
         const uint elem = thread_position_in_grid.x;
         const uint total = B * L * K;
         if (elem >= total) {
@@ -295,10 +299,7 @@ def fused_index_score_reduce(
         inputs=[head_scores, weights],
         template=[
             ("T", head_scores.dtype),
-            ("B", B),
             ("H", H),
-            ("L", L),
-            ("K", K),
             ("CAUSAL", causal),
         ],
         grid=(B * L * K, 1, 1),

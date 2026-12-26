@@ -99,7 +99,7 @@ def _patch_vlm_outer_model_load_weights() -> None:
     if getattr(cls, "_omlx_mtp_norm_repair_patched", False):
         return
 
-    original_load_weights = cls.load_weights
+    own_load_weights = cls.__dict__.get("load_weights")
 
     def load_weights(self, weights, strict=True):
         from ..mlx_lm_mtp.norm_repair import repair_legacy_head_norms
@@ -109,7 +109,9 @@ def _patch_vlm_outer_model_load_weights() -> None:
             weights, _ = repair_legacy_head_norms(weights)
         except Exception:
             logger.warning("MTP head-norm repair failed", exc_info=True)
-        return original_load_weights(self, weights, strict=strict)
+        if own_load_weights is not None:
+            return own_load_weights(self, weights, strict=strict)
+        return super(cls, self).load_weights(weights, strict=strict)
 
     cls.load_weights = load_weights
     cls._omlx_mtp_norm_repair_patched = True
@@ -249,8 +251,16 @@ def _register_mtp_classes_for_vlm(q35_lang: Any) -> None:
                 cache = [None] * len(self.layers)
 
             mask = create_attention_mask(fused, cache[0] if cache else None)
+            # mlx-vlm builds a single (3, 1, L) row from an int cache offset, but
+            # its fused MRoPE kernel reads one row per batch row.
+            offset = getattr(cache[0], "offset", 0) if cache else 0
+            position_ids = None
+            if isinstance(offset, int):
+                batch, length = fused.shape[:2]
+                positions = mx.arange(offset, offset + length)
+                position_ids = mx.broadcast_to(positions, (3, batch, length))
             for layer, c in zip(self.layers, cache):
-                fused = layer(fused, mask, c)
+                fused = layer(fused, mask, c, position_ids)
 
             return self.norm(fused)
 
@@ -283,12 +293,6 @@ def _patch_vlm_language_model(q35_lang: Any) -> None:
             # foreign architecture (issue #2972, reverse leg).
             return original_init(self, args, config)
         original_init(self, args, config)
-        # Attach MTPModule when the config declares MTP heads so mlx-vlm's
-        # load_weights can place the persisted mtp.* tensors. Whether MTP
-        # speculative decode is actually invoked at inference time is gated
-        # downstream by ``mlx_lm_mtp.batch_generator._is_mtp_eligible``,
-        # which checks the per-instance ``_omlx_mtp_decode_enabled`` marker.
-        #
         # Gated by ``is_mtp_attach_enabled()`` so checkpoints that declare
         # mtp_num_hidden_layers > 0 but ship no mtp.* weights (unsloth
         # Qwen3.6 UD MLX builds, issue #1426) don't fail strict load_weights
@@ -299,9 +303,8 @@ def _patch_vlm_language_model(q35_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
-            self.mtp = q35_lang.MTPModule(args)
         if self._omlx_mtp_decode_enabled:
+            self.mtp = q35_lang.MTPModule(args)
             # Depth-k chained drafting works on this path: mtp_forward
             # supports return_hidden below, and rollback uses mlx-vlm's
             # stock rollback_speculative_cache (native partial accepts).

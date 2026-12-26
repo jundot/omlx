@@ -126,6 +126,32 @@ def test_per_model_hidden_excluded(tmp_path):
     assert "chat-b" not in ids
 
 
+def test_additional_aliases_listed_once_each(tmp_path):
+    state = _state([_model("chat-a"), _model("chat-b")], tmp_path)
+    state.settings_manager.set_settings(
+        "chat-a",
+        ModelSettings(model_alias="main", additional_aliases=["coder", "review"]),
+    )
+    state.settings_manager.set_settings(
+        "chat-b", ModelSettings(additional_aliases=["embed"])
+    )
+    state.settings_manager.save_profile(
+        "chat-a", "fast", "Fast", None, {"temperature": 0.1}, expose_as_model=True
+    )
+    ids = _list_ids(state)
+    assert sorted(ids) == sorted(
+        ["main", "coder", "review", "chat-b", "embed", "main:fast"]
+    )
+
+
+def test_hidden_model_hides_additional_aliases(tmp_path):
+    state = _state([_model("chat-a")], tmp_path)
+    state.settings_manager.set_settings(
+        "chat-a", ModelSettings(is_hidden=True, additional_aliases=["coder"])
+    )
+    assert _list_ids(state) == []
+
+
 def test_hidden_source_profile_excluded(tmp_path):
     state = _state([_model("chat-a")], tmp_path)
     state.settings_manager.set_settings("chat-a", ModelSettings(is_hidden=True))
@@ -224,3 +250,19 @@ def test_hidden_favorite_still_excluded(tmp_path):
         "chat-b", ModelSettings(is_hidden=True, is_favorite=True)
     )
     assert _list_ids(state) == ["chat-a"]
+
+
+def test_retrieve_returns_one_visible_model(tmp_path):
+    state = _state([_model("chat-a")], tmp_path)
+    state.settings_manager.set_settings("chat-a", ModelSettings(model_alias="org/a"))
+    with (
+        patch("omlx.server._server_state", state),
+        patch("omlx.server.get_max_context_window", return_value=None),
+    ):
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/v1/models/org/a")
+        missing = client.get("/v1/models/chat-b")
+
+    assert response.status_code == 200
+    assert response.json()["id"] == "org/a"
+    assert missing.status_code == 404

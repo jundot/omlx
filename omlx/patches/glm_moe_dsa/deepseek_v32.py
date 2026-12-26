@@ -1110,6 +1110,7 @@ class Model(nn.Module):
                     shard_inplace(
                         layer.mlp.switch_mlp.gate_up_proj,
                         "all-to-sharded",
+                        segments=2,
                         group=group,
                     )
                 else:

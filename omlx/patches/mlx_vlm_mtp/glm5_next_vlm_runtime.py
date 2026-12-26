@@ -355,7 +355,11 @@ def _verify_qmm_may_route(g5_lang: Any, attn: Any, inputs: mx.array) -> bool:
     A row-exact verify keeps the fused step, whose grouped projections then
     run every row with its decode step's arithmetic.
     """
-    if getattr(attn, "_fused_ready", False) or g5_lang._row_exact_armed():
+    if (
+        getattr(attn, "_fused_ready", False)
+        or getattr(attn, "_trellis_in", None) is not None
+        or g5_lang._row_exact_armed()
+    ):
         return False
     return g5_lang.verify_qmm_routed(inputs.shape[0] * inputs.shape[1])
 
@@ -389,29 +393,8 @@ def _patch_decoder_layer(g5_lang: Any) -> None:
             r = self.self_attn(normed, mask, cache)
         # One token: hc_expand in one exact dispatch.
         x = g5_lang._decode_hc_expand(r, residual, post, comb)
-        # Reuse the stock decode compiler. Larger prefill/batch shapes stay
-        # eager to avoid compiling the full MoE at unbounded token counts.
-        if (
-            self.compile_ffn
-            and x.shape[0] == 1
-            and 1 <= x.shape[1] <= _MAX_CHAIN_DEPTH + 1
-        ):
-            # One trace per row-exact mode (see Glm5NextDecoderLayer.__call__).
-            exact = g5_lang._row_exact_armed()
-            shape = (x.shape, x.dtype, exact)
-            if x.shape[1] > 1 and shape not in self._ffn_eager_shapes:
-                # Kernel self-checks cannot evaluate their canaries inside a
-                # compiled trace, so each verify shape runs eagerly once.
-                self._ffn_eager_shapes.add(shape)
-                return self._ffn_block(x)
-            if exact:
-                if self._ffn_rc is None:
-                    self._ffn_rc = mx.compile(self._ffn_block)
-                return self._ffn_rc(x)
-            if self._ffn_c is None:
-                self._ffn_c = mx.compile(self._ffn_block)
-            return self._ffn_c(x)
-        return self._ffn_block(x)
+        # The stock FFN half: verify and decode rows share its compiled FFN.
+        return self._ffn_half(x)
 
     cls.__call__ = __call__
     cls._omlx_mtp_sink_patched = True
@@ -556,11 +539,10 @@ def _patch_language_model(g5_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
+        if self._omlx_mtp_decode_enabled:
             # A list (not a submodule attr) so weight paths are mtp.<i>.*,
             # matching how glm_moe_dsa binds its head.
             self.mtp = [g5_lang.Glm5NextMTPBlock(args) for _ in range(n_mtp)]
-        if self._omlx_mtp_decode_enabled:
             self._omlx_mtp_chain = True
             # PoolingCache stashes its undo log only for updates of 8 rows or
             # fewer, and a depth-k chain verifies k+1 rows, so at the admin

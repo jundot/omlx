@@ -46,7 +46,10 @@ import struct
 
 import mlx.core as mx
 
+from ..utils.hardware import get_apple_gpu_generation, get_gpu_core_count
+from . import live_rows
 from .qwen35_verify_qmm import is_row_exact_armed
+from .row_exact_qmv import MAX_ROWS as ROW_EXACT_MAX_ROWS
 
 logger = logging.getLogger(__name__)
 
@@ -591,6 +594,32 @@ def _m1_gqa_chunk(kv_len: int, kv_heads: int, cores: int | None = None) -> int:
     return min(4096, max(512, (many + 63) // 64 * 64))
 
 
+@functools.cache
+def _mid_core_tensor_gpu_cores() -> int | None:
+    """Core count of a tensor-unit (M5+) GPU under 40 cores, else None."""
+    if get_apple_gpu_generation() < 17:
+        return None
+    cores = get_gpu_core_count()
+    return cores if cores and cores < 40 else None
+
+
+def _gqa_chunk(kv_len: int, kv_heads: int) -> int:
+    """Keys per split of the tensor-op verify kernel."""
+    if kv_len <= 16384:
+        return max(256, (-(-kv_len // 16) + 63) // 64 * 64)
+    if _m1_gpu():
+        return _m1_gqa_chunk(kv_len, kv_heads)
+    cores = _mid_core_tensor_gpu_cores()
+    if cores:
+        # 512-key splits give far more threadgroups than these GPUs have cores,
+        # and the combine pays for each; aim for about 1.6 per core instead.
+        splits = max(4, min(32, -(-8 * cores // (5 * kv_heads))))
+        return max(512, (-(-kv_len // splits) + 63) // 64 * 64)
+    # Short splits beyond 16k keys keep a KV head's blocks in cache between
+    # splits; measured best on M3 Ultra from 2k to 64k keys.
+    return 512
+
+
 def _gqa_causal_sdpa(queries, keys, values, scale):
     """Causal verify attention for up to eight rows, one pass per KV head."""
     _, heads, q_len, dim = queries.shape
@@ -604,14 +633,7 @@ def _gqa_causal_sdpa(queries, keys, values, scale):
     fused = mx.contiguous(
         rows.reshape(kv_heads, group, _WIDE_MAX_ROWS, dim).transpose(0, 2, 1, 3)
     )
-    # Short splits beyond 16k keys keep a KV head's blocks in cache between
-    # splits; measured best on M3 Ultra from 2k to 64k keys.
-    if kv_len > 16384 and _m1_gpu():
-        chunk = _m1_gqa_chunk(kv_len, kv_heads)
-    elif kv_len > 16384:
-        chunk = 512
-    else:
-        chunk = max(256, (-(-kv_len // 16) + 63) // 64 * 64)
+    chunk = _gqa_chunk(kv_len, kv_heads)
     n_splits = -(-kv_len // chunk)
     scale_bits = struct.unpack("<I", struct.pack("<f", float(scale)))[0]
     params = mx.array([kv_len, q_len, chunk, n_splits, scale_bits], dtype=mx.uint32)
@@ -994,6 +1016,10 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         # the tile kernels below round probabilities
                         # differently.
                         out = row_exact_causal_sdpa(queries, keys, values, scale, limit)
+                    elif live_rows.active(q_len):
+                        # Invariant: a row past the live count holds undefined keys and values.
+                        # - The tile kernels multiply them by zero weights, so a NaN reaches live rows.
+                        out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     elif (
                         q_len <= _WIDE_MAX_ROWS
                         and keys.shape[-2] >= _GQA_MIN_KEYS
@@ -1003,6 +1029,10 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         out = _gqa_causal_sdpa(queries, keys, values, scale)
                     elif wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
                         out = _wide_causal_sdpa(queries, keys, values, scale)
+                    elif q_len > ROW_EXACT_MAX_ROWS:
+                        out = mx.fast.scaled_dot_product_attention(
+                            queries, keys, values, scale=scale, mask="causal"
+                        )
                     else:
                         out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     _log_engaged(queries.shape[-2])
@@ -1017,9 +1047,11 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
         )
 
     q35_lang._qwen3_5_left_padded_attention = patched_target_verify_attention
+    # Read the core count at load time; system_profiler takes ~0.2s.
     if _m1_gpu():
-        # Read the core count at load time; system_profiler takes ~0.2s.
         _m1_gpu_cores()
+    else:
+        _mid_core_tensor_gpu_cores()
     _PATCHED = True
     logger.info("Qwen3.5/3.6 verify-width causal vector attention patch applied")
     return True

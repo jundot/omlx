@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for BoundarySnapshotSSDStore and _BoundarySnapshotProvider."""
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -299,6 +302,23 @@ class TestBoundarySnapshotSSDStore:
         # Session directory still exists (recreated).
         assert self.store._snapshot_dir.exists()
 
+    def test_failed_promotion_copy_keeps_only_the_staged_file(self, monkeypatch):
+        self.store.save("req", 1024, [], _mock_extract_cache_states)
+
+        def no_links(source, target):
+            raise OSError("Hard links unavailable")
+
+        def partial_copy(source, target):
+            target.write_bytes(b"partial")
+            raise OSError("Disk full")
+
+        monkeypatch.setattr("os.link", no_links)
+        monkeypatch.setattr("shutil.copyfile", partial_copy)
+        assert self.store.take_staged_file("req", 1024, keep=True) is None
+        assert list(self.base_dir.rglob("*.safetensors")) == [
+            self.store._file_path("req", 1024)
+        ]
+
     def test_take_staged_file_leaves_request_dir_for_queued_writes(self):
         """Promoting one boundary must not remove the directory a queued write stages into."""
         from unittest.mock import patch
@@ -490,6 +510,29 @@ class TestBoundarySnapshotSSDStore:
         reset_boundary_snapshot_root(self.base_dir)
         assert not orphan_dir.exists()
         assert (self.base_dir / "_boundary_snapshots").exists()
+
+    def test_reset_keeps_snapshots_of_live_peer_processes(self):
+        exited = subprocess.Popen([sys.executable, "-c", ""])
+        exited.wait()
+        live = os.getppid()
+        root = self.base_dir / "_boundary_snapshots"
+        promote_dir = root / "_promote"
+        promote_dir.mkdir()
+        for owner in (live, exited.pid):
+            session = root / f"{owner}-session"
+            session.mkdir()
+            (session / "1024.safetensors").write_text("state")
+            (promote_dir / f"{owner}-session-a.safetensors").write_text("state")
+
+        reset_boundary_snapshot_root(self.base_dir)
+
+        assert sorted(p.name for p in root.iterdir()) == sorted(
+            ["_promote", f"{live}-session"]
+        )
+        assert (root / f"{live}-session" / "1024.safetensors").exists()
+        assert [p.name for p in promote_dir.iterdir()] == [
+            f"{live}-session-a.safetensors"
+        ]
 
     def test_store_creation_does_not_delete_existing_session(self):
         self.store.save("req-a", 1024, [MagicMock()], _mock_extract_cache_states)
@@ -1050,14 +1093,17 @@ class TestBoundarySnapshotSSDStore:
         ]
         for t in threads:
             t.start()
-        _time.sleep(1.5)
+        _time.sleep(0.5)
         stop.set()
         for t in threads:
             t.join(timeout=10.0)
         assert not errors, errors
 
         # Let writer drain.
-        _time.sleep(0.5)
+        deadline = _time.monotonic() + 5.0
+        while not self.store._write_queue.empty() and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        self.store.shutdown()
 
         # Orphan check: every .safetensors on disk must have a matching
         # registry entry. The reverse direction is fine to drift (the

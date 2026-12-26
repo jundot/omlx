@@ -21,7 +21,9 @@ from fastapi import APIRouter, HTTPException
 
 from .. import __version__
 from ..cluster.registry import get_device_registry
-from . import launcher
+from ..model_settings import a8_prefill_on
+from ..oqh import format as oqh_format
+from . import agent, launcher
 from .adapters import adapter_for_model
 from .lending import active_lending, forget_host, recorded_host
 from .manager import (
@@ -29,6 +31,8 @@ from .manager import (
     file_prep,
     fit_layers,
     helper_budget,
+    helper_reserve,
+    no_gpu,
     prepare,
     this_host,
     transport_for,
@@ -68,6 +72,11 @@ def _adapter(entry: Any) -> Any:
     )
 
 
+def _as_is(settings: Any) -> bool:
+    fp16 = getattr(settings, "activation_fp16_enabled", False)
+    return not (fp16 or a8_prefill_on(settings))
+
+
 def prepare_unloaded(entry: Any, settings: Any) -> None:
     """Copy the helper's files for a saved choice before the model loads."""
     adapter = _adapter(entry)
@@ -78,6 +87,7 @@ def prepare_unloaded(entry: Any, settings: Any) -> None:
         adapter,
         getattr(settings, "prefill_helper_node_id", None),
         getattr(settings, "prefill_helper_layers", None),
+        as_is=_as_is(settings),
     )
 
 
@@ -108,7 +118,9 @@ def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
         return {**row, "online": False, "reason": str(error)}
     shared, per_layer = adapter.memory_plan(model_path)
     limit = adapter.split_limit(len(per_layer))
-    held = fit_layers(shared, per_layer, helper_budget(info), limit)
+    held = fit_layers(
+        shared, per_layer, helper_budget(info), limit, helper_reserve(info)
+    )
     lending = info.get("lending")
     if lending:
         lending = {
@@ -124,11 +136,16 @@ def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
         "link": target.link,
         "device": info.get("device"),
         "version": info.get("version"),
-        "version_ok": transport.incompatible(info, adapter, row["name"]) is None,
+        "version_ok": transport.incompatible(
+            info, adapter, row["name"], oqh_format.checkpoint_version(model_path)
+        )
+        is None,
+        "update_to": agent.MIN_HELPER_VERSION if agent.outdated(info) else None,
         "layers_fit": held,
         "budget": info.get("budget"),
         "on_battery": bool(info.get("on_battery")),
         "lending": lending,
+        "searching": agent.searching(info),
     }
 
 
@@ -201,15 +218,24 @@ def _check(node_id: str) -> dict:
     }
     if "contracts" in info:
         # A helper daemon has its own version; the model families it can
-        # serve decide, not an equal version.
+        # serve decide, not an equal version. An older release only warns.
         version.update(families=sorted(info["contracts"]), fix=problem or "")
+        update = None if problem else agent.outdated(info)
+        if update:
+            version.update(status="warn", fix=update)
     else:
         version["expected"] = __version__
     rows.append(version)
     budgets = helper_budget(info)
-    memory = {"key": "memory", "status": "pass", "bytes": sum(budgets)}
+    memory = {
+        "key": "memory",
+        "status": "pass" if sum(budgets) > 0 else "fail",
+        "bytes": sum(budgets),
+    }
     if "budgets" in info:
         memory["gpus"] = len(budgets)
+        if not budgets:
+            memory["fix"] = no_gpu(info, target.name)
     rows.append(memory)
     rows.append({"key": "disk", "status": "pass", "bytes": info.get("disk_free")})
     if "on_battery" in info:
@@ -281,6 +307,7 @@ async def model_action(model_id: str, action: str) -> dict:
                 node_id,
                 getattr(settings, "prefill_helper_layers", None),
                 check_only=True,
+                as_is=_as_is(settings),
             )
         return helper_status(entry) or {"state": "unloaded"}
     if prep is None:
@@ -327,3 +354,9 @@ async def stop_lending() -> dict:
     # The worker tells its host it was stopped here, so the host stays off.
     os.kill(int(marker["pid"]), signal.SIGTERM)
     return {"active": False, "stopped": True}
+
+
+@router.post("/lending/forget")
+async def forget_lending_host(node_id: str) -> dict:
+    forget_host(node_id)
+    return await lending()

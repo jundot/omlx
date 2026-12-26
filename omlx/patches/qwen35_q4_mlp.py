@@ -1,10 +1,11 @@
 # ruff: noqa: N806
 """Qwen3.5/3.6 quantized MLP prefill matmul patch.
 
-This is an exact path: it replaces eligible affine QuantizedLinear calls
-inside the Qwen MLP with the same MLX quantized qmm implementation exposed via
-an oMLX native wrapper using a Qwen-friendly tile.  Decode and target-verify
-paths fall through to the original implementation.
+Replaces eligible affine QuantizedLinear calls inside the Qwen MLP with the
+same affine qmm math through an oMLX native wrapper with a Qwen-friendly tile.
+The tile changes the accumulation order, so outputs match stock MLX to
+rounding (about 1 ulp), not bit for bit. Decode and target-verify paths fall
+through to the original implementation.
 """
 
 from __future__ import annotations
@@ -19,7 +20,9 @@ import mlx.nn as nn
 from mlx_lm.models.activations import swiglu
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.quant_matmul import fast
 
+from .mlx_lm_mtp import packed_rows
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_glimmer_compat_applied
 from .qwen35_packed_linear import PackedLinear
 
@@ -42,6 +45,7 @@ _SUPPORTED_QMM_BITS = frozenset((2, 4, 5, 6, 8))
 # Native qmm tile variant and the prompt lengths from which it beats stock MLX.
 _QMM_VARIANT = 8
 _MIN_TOKENS = 2048
+_HALF_TILE_MIN_TOKENS = 64
 _Q8_MIN_TOKENS = 16384
 # Decode and verify guard, not a profitability floor: the A8 backend applies
 # a8_prefill_min_tokens itself, and rows below this never ask it.
@@ -133,6 +137,14 @@ def _qmm_supports_group_size(group_size: int) -> bool:
     return fast.qmm_supports_group_size(group_size)
 
 
+def _native_qmm_has_nax() -> bool:
+    try:
+        from omlx.custom_kernels.quant_matmul import fast
+    except Exception:
+        return False
+    return fast.nax_qmm_kernels_built()
+
+
 def _has_native_qmm() -> bool:
     return _native_qmm_for_bits(4) is not None
 
@@ -155,8 +167,9 @@ def _is_supported_affine_linear_shape(
         return False
     if not _qmm_supports_group_size(int(group_size)):
         return False
-    if group_size == 128 and is_nax_available():
-        # The custom gs128 tile cannot use NAX; stock MLX can on M5 hardware.
+    if is_nax_available() and (group_size == 128 or not _native_qmm_has_nax()):
+        # Stock MLX uses NAX on M5. The custom tile has a NAX kernel only for
+        # gs64, and only when the extension was built with an SDK that has it.
         return False
     bits = getattr(linear, "bits", None)
     if bits not in _SUPPORTED_QMM_BITS or getattr(linear, "mode", None) != "affine":
@@ -279,7 +292,7 @@ def _make_patched_mlp(
         target_verify = bool(kwargs.get("target_verify", False))
         if args and isinstance(args[0], bool):
             target_verify = target_verify or bool(args[0])
-        if target_verify:
+        if target_verify or packed_rows.current() is not None:
             return orig_call(self, x, *args, **kwargs)
         gate_proj = getattr(self, "gate_proj", None)
         up_proj = getattr(self, "up_proj", None)
@@ -795,8 +808,9 @@ def _make_patched_muse_attention(
     q8_min_tokens: int,
 ):
     def patched(self, x, mask=None, cache=None):
-        # Decode fast path first (issue #2132: per-call gate overhead).
         if x.ndim < 3 or x.shape[-2] < min_tokens:
+            return orig_call(self, x, mask=mask, cache=cache)
+        if packed_rows.current() is not None:
             return orig_call(self, x, mask=mask, cache=cache)
         if not all(
             _can_route_affine_linear(proj, x, min_tokens, q8_min_tokens)
@@ -812,10 +826,6 @@ def _make_patched_muse_attention(
         ):
             return orig_call(self, x, mask=mask, cache=cache)
 
-        # Mirrors the vendored muse_glimmer Attention.__call__ body with the
-        # projections routed through the native qmm tile. The vendor file
-        # lives in this repo (patches/mlx_vlm_muse_glimmer_compat), so body
-        # drift is caught by wrapper parity and native BF16 tolerance tests.
         from mlx_vlm.models.muse_glimmer import language as muse_language
 
         batch, length, _ = x.shape
@@ -829,10 +839,7 @@ def _make_patched_muse_attention(
             batch, length, self.n_kv_heads, self.head_dim
         )
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
+        queries = muse_language._rescale(self.qk_norm(queries), self.qk_scale_factor)
         queries = queries.transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
@@ -845,13 +852,14 @@ def _make_patched_muse_attention(
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = muse_language.scaled_dot_product_attention(
+        output = muse_language._attention_sdpa(
             queries,
             keys,
             values,
             cache=cache,
             scale=self.scale,
             mask=mask,
+            sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         output = output * mx.sigmoid(_linear_qmm(self.gate_proj, x, variant))
@@ -882,7 +890,8 @@ def apply_muse_glimmer_q4_prefill_patch() -> bool:
         return False
 
     variant = _QMM_VARIANT
-    min_tokens = _MIN_TOKENS
+    half = fast.multiplies_half_tiles()
+    min_tokens = _HALF_TILE_MIN_TOKENS if half else _MIN_TOKENS
     q8_min_tokens = _Q8_MIN_TOKENS
 
     patched = _patch_class(

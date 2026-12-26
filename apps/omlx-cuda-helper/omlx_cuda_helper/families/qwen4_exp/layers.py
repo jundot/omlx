@@ -16,6 +16,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ... import checkpoint, oqh, trellis
 from ...tensors import from_host, unpack
 from ...wire import HostArray
 from . import kernels
@@ -28,6 +29,9 @@ from .ops import (
     stream_norm,
     unit_scale,
 )
+
+# Relative error the oQh expert kernel may have against the experts rebuilt dense.
+_OQH_EXPERT_ERROR = 3e-3
 
 
 def checked_conv(taps: mx.array, dilation: int, dtype: mx.Dtype):
@@ -249,7 +253,7 @@ class GatedDeltaNet:
         # L2 norm with the epsilon after the sum; the query takes 1/sqrt(dim).
         q = q * mx.rsqrt(row_sum(mx.square(q)) + 1e-6)
         k = k * mx.rsqrt(row_sum(mx.square(k)) + 1e-6)
-        return q * self.key_dim**-0.5, k, v, conv_in[:, rows:]
+        return q * self.key_dim**-0.5, k, v, mx.contiguous(conv_in[:, rows:])
 
     def gates(self, a: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
         """(decay in float32, update rate) of each step and value head."""
@@ -370,18 +374,40 @@ class PLE:
 
 
 class MoE:
-    """Routed expert MLPs plus a gated shared expert."""
+    """Routed expert MLPs plus a gated shared expert.
+
+    Trellis-coded experts (oQh version 2) run in ``trellis.Routed`` with the
+    shared expert as one more expert, as the host's block runs them.
+    """
 
     def __init__(self, w: Weights, text: dict[str, Any]):
         self.top_k = text["num_experts_per_tok"]
         self.inner = text["moe_intermediate_size"]
         self.normalize = text.get("norm_topk_prob", True)
         self.router = w.linear("gate")
+        self.shared_scale = w.linear("shared_expert_gate")
+        self.routed = None
+        if trellis.is_trellis(w.arrays, f"{w.root}switch_mlp.gate_up_proj"):
+            self.routed = trellis.Routed(
+                *(
+                    trellis.load_experts(w.arrays, f"{w.root}switch_mlp.{name}")
+                    for name in ("gate_up_proj", "down_proj")
+                ),
+                shared=tuple(
+                    trellis.Matrix(w.arrays, f"{w.root}shared_expert.{name}")
+                    for name in ("gate_up_proj", "down_proj")
+                ),
+            )
+            return
         self.shared_gate = w.linear("shared_expert.gate_proj")
         self.shared_up = w.linear("shared_expert.up_proj")
         self.shared_down = w.linear("shared_expert.down_proj")
-        self.shared_scale = w.linear("shared_expert_gate")
         banks = w.at("switch_mlp")
+        # oQh banks: (signs, block) of the rotated inputs of gate | up and down.
+        self.oqh = f"gate_proj.{checkpoint.OQH_SIGNS}" in banks
+        if self.oqh:
+            self.in_rotation = self._rotation(banks, ("gate_proj", "up_proj"))
+            self.down_rotation = self._rotation(banks, ("down_proj",))
         # Gate and up share their input rows: one gather computes both.
         self.gate_up = self._bank(banks, ("gate_proj", "up_proj"))
         self.down = self._bank(banks, ("down_proj",))
@@ -391,11 +417,36 @@ class MoE:
         self.expert_kernel = False
 
     @staticmethod
+    def _rotation(w: Weights, names: tuple[str, ...]) -> tuple[mx.array, int]:
+        """(signs, block) the projections of one input share."""
+        signs = [w[f"{name}.{checkpoint.OQH_SIGNS}"] for name in names]
+        if any(not mx.array_equal(s, signs[0]).item() for s in signs[1:]):
+            raise ValueError(f"oQh {', '.join(names)} read differently rotated inputs")
+        return signs[0], int(signs[0].shape[-1])
+
+    @staticmethod
     def _bank(w: Weights, names: tuple[str, ...]) -> tuple:
         """(weight, scales, biases, quantization) of expert projections.
 
         Several projections of the same input are joined along their outputs.
+        An oQh bank of row scales has biases None and group size 0.
         """
+        if f"{names[0]}.{checkpoint.OQH_SIGNS}" in w:
+            group = f"{names[0]}.oqh_scales" in w
+            parts = (
+                ("weight", "oqh_scales", "oqh_biases")
+                if group
+                else ("weight", "rscale")
+            )
+            joined = [
+                mx.concatenate([w[f"{name}.{part}"] for name in names], axis=1)
+                for part in parts
+            ]
+            inputs = w[f"{names[0]}.{checkpoint.OQH_SIGNS}"].size
+            bits = joined[0].shape[-1] * 32 // inputs
+            size = inputs // joined[1].shape[-1] if group else 0
+            quant = {"bits": bits, "group_size": size, "mode": "affine", "oqh": True}
+            return joined[0], joined[1], joined[2] if group else None, quant
         if f"{names[0]}.scales" not in w:
             # Dense banks are stored [experts, out, in]; gather_mm wants in first.
             parts = [w[f"{name}.weight"].swapaxes(-1, -2) for name in names]
@@ -407,6 +458,10 @@ class MoE:
         return *joined, w.quantization(names[0])
 
     def parameters(self) -> list[mx.array]:
+        if self.routed is not None:
+            linears = (self.router, self.shared_scale)
+            own = [a for layer in linears for a in layer.parameters()]
+            return own + self.routed.parameters()
         linears = (
             self.router,
             self.shared_gate,
@@ -422,6 +477,8 @@ class MoE:
     def enable_kernels(self) -> None:
         """Use the combine kernel if it adds expert rows like ``stacked_sum``
         and the row gather and SwiGLU kernels if they equal their ops."""
+        if self.routed is not None:
+            return
         k, dtype = self.top_k, self.router.weight.dtype
         y = mx.random.normal((64 * k, 1, self.router.weight.shape[1])).astype(dtype)
         positions = mx.argsort(mx.random.uniform(shape=(64 * k,)))
@@ -448,8 +505,11 @@ class MoE:
         widths = ((self.gate_up, x.shape[1]), (self.down, self.inner))
         if (
             dtype == mx.bfloat16
-            and self.swiglu is not None
-            and all(kernels.expert_gemm_fits(bank, width) for bank, width in widths)
+            and (self.oqh or self.swiglu is not None)
+            and all(
+                kernels.expert_gemm_fits(bank, width, self.oqh)
+                for bank, width in widths
+            )
         ):
             self.expert_kernel = self._experts_match(dtype)
 
@@ -460,13 +520,31 @@ class MoE:
         than a launch block holds at once.
         """
         tokens, count = 256, self.gate_up[0].shape[0]
-        x = mx.random.normal((1, tokens, self.router.weight.shape[1])).astype(dtype)
-        others = mx.random.randint(1, count, (1, tokens, self.top_k - 1))
+        keys = mx.random.split(mx.random.key(11), 2)
+        width = self.router.weight.shape[1]
+        x = mx.random.normal((1, tokens, width), key=keys[0]).astype(dtype)
+        # The oQh reference rebuilds the experts in use dense: keep them few.
+        spread = min(count, 4 * self.top_k) if self.oqh else count
+        others = mx.random.randint(1, spread, (1, tokens, self.top_k - 1), key=keys[1])
         chosen = mx.concatenate([mx.zeros((1, tokens, 1), mx.int32), others], -1)
         self.expert_kernel = False
         want = self.experts(x, chosen)[0]
         self.expert_kernel = True
-        if mx.array_equal(self.experts(x, chosen)[0], want).item():
+        got = self.experts(x, chosen)[0]
+        if self.oqh:
+            # The reference rebuilds the experts dense and sums in another
+            # order, and the rotations spread each rounding over a block: only
+            # the error counts, bounded as for the other families' experts.
+            a, b = got.astype(mx.float32), want.astype(mx.float32)
+            error = (mx.linalg.norm(a - b) / mx.linalg.norm(b)).item()
+            if error <= _OQH_EXPERT_ERROR:
+                return True
+            kernels.logger.warning(
+                "oQh expert kernel differs from its reference by %.2e; using it", error
+            )
+            self.expert_kernel = False
+            return False
+        if mx.array_equal(got, want).item():
             return True
         kernels.logger.warning("Expert kernel differs; using gather_qmm")
         return False
@@ -474,21 +552,12 @@ class MoE:
     @staticmethod
     def _gather(x: mx.array, bank: tuple, experts: mx.array) -> mx.array:
         """Rows [n, 1, in] through each row's expert; ``experts`` is sorted."""
-        weight, scales, biases, quant = bank
+        quant = bank[3]
+        if quant is not None and quant.get("oqh"):
+            return oqh.bank_gather(x, bank, experts)
         if quant is None:
-            return mx.gather_mm(x, weight, rhs_indices=experts, sorted_indices=True)
-        return mx.gather_qmm(
-            x,
-            weight,
-            scales,
-            biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=quant["group_size"],
-            bits=quant["bits"],
-            mode=quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+            return mx.gather_mm(x, bank[0], rhs_indices=experts, sorted_indices=True)
+        return kernels.mlx_gather(x, bank, experts)
 
     @staticmethod
     def _swiglu(both: mx.array) -> mx.array:
@@ -517,13 +586,20 @@ class MoE:
         order = mx.argsort(flat)
         ids = flat[order].astype(mx.uint32)
         rows = x.reshape(x.shape[1], -1)
+        if self.oqh:
+            rows = oqh.rotate(rows, *self.in_rotation)
         # gather_qmm takes its sorted expert kernel, whose sums this kernel
-        # reproduces, from four routes an expert on.
-        if self.expert_kernel and ids.shape[0] >= 4 * self.gate_up[0].shape[0]:
+        # reproduces, from four routes an expert on. oQh banks take the
+        # kernel at any count: gather_qmm has no form for some of them.
+        count = self.gate_up[0].shape[0]
+        if self.expert_kernel and (self.oqh or ids.shape[0] >= 4 * count):
             # Each route reads its token's row; gate, up and SwiGLU in one launch.
             src = (order // k).astype(mx.uint32)
-            offsets = kernels.expert_offsets(ids, self.gate_up[0].shape[0])
-            hidden = kernels.expert_gemm(rows, self.gate_up, offsets, src, swiglu=True)
+            offsets = kernels.expert_offsets(ids, count)
+            act = 2 if self.oqh else 1
+            hidden = kernels.expert_gemm(rows, self.gate_up, offsets, src, act=act)
+            if self.oqh:
+                hidden = oqh.rotate(hidden, *self.down_rotation, dtype=rows.dtype)
             y = kernels.expert_gemm(hidden, self.down, offsets)
             return y[:, None], mx.argsort(order)
         if self.gather is not None:
@@ -531,7 +607,12 @@ class MoE:
         else:
             routed = rows[order // k][:, None]
         both = self._gather(routed, self.gate_up, ids)
-        hidden = (self.swiglu or self._swiglu)(both)
+        if self.oqh:
+            inner = both.shape[-1] // 2
+            gate, up = both[..., :inner], both[..., inner:]
+            hidden = oqh.act_rotate(gate, up, *self.down_rotation)
+        else:
+            hidden = (self.swiglu or self._swiglu)(both)
         return self._gather(hidden, self.down, ids), mx.argsort(order)
 
     def combined(self, y: mx.array, positions: mx.array, scores: mx.array) -> mx.array:
@@ -545,7 +626,26 @@ class MoE:
         shared = self.shared_down(nn.silu(self.shared_gate(x)) * self.shared_up(x))
         return mx.sigmoid(self.shared_scale(x)) * shared
 
+    def _trellis(self, x: mx.array) -> mx.array:
+        k = self.top_k
+        gates = mx.softmax(self.router(x), axis=-1, precise=True)
+        chosen = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+        scores = mx.take_along_axis(gates, chosen, axis=-1)
+        if self.normalize:
+            scores = scores / scores.sum(axis=-1, keepdims=True)
+        rows = x.reshape(-1, x.shape[-1])
+        gate = (rows @ self.shared_scale.weight.T).astype(mx.float32)
+        y, inverse = self.routed(
+            rows,
+            chosen.reshape(-1, k),
+            scores.reshape(-1, k),
+            mx.sigmoid(gate).reshape(-1),
+        )
+        return trellis.combine(y, inverse, k + 1).reshape(x.shape)
+
     def __call__(self, x: mx.array) -> mx.array:
+        if self.routed is not None:
+            return self._trellis(x)
         chosen, scores = self.route(self.router(x))
         return self.combined(*self.experts(x, chosen), scores) + self.shared(x)
 

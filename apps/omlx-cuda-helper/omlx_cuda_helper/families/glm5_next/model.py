@@ -12,7 +12,9 @@ from typing import Any
 
 import mlx.core as mx
 
+from ... import checkpoint, oqh, trellis
 from ...tensors import unpack
+from ..qwen4_exp.kernels import gather_experts
 from . import kernels
 
 _L2_EPS = 1e-6
@@ -93,37 +95,64 @@ class Projection:
 
     ``W`` is [out, in], or [count, out, in] with one weight per leading row of
     ``x`` [..., count, rows, in]. A packed weight is unpacked once, at load.
+    Trellis-coded weights (oQh version 2) stay coded and run as the host's
+    trellis linears do; their outputs and the other weights' sit side by side.
     """
 
     def __init__(self, weight, scales=None, biases=None, quant=None):
         self.floats = weight
+        self.parts = None
         if scales is not None:
             self.floats = unpack(weight, scales, biases, quant)
 
     @classmethod
     def load(cls, weights: dict[str, mx.array], prefixes, quant) -> Projection:
-        """The projections ``prefixes``, their outputs side by side."""
+        """The projections ``prefixes``, their outputs side by side; each is
+        unpacked on its own, so they may be packed differently."""
         if isinstance(prefixes, str):
             prefixes = [prefixes]
-        parts = [
-            [weights.get(f"{prefix}.{leaf}") for prefix in prefixes]
-            for leaf in ("weight", "scales", "biases")
-        ]
-        packed = [scales is not None for scales in parts[1]]
-        packing = {str(quant(prefix)) for prefix in prefixes} if packed[0] else {""}
-        dtypes = {weight.dtype for weight in parts[0]}
-        if len(dtypes) != 1 or any(packed) != all(packed) or len(packing) != 1:
-            raise ValueError(f"{prefixes} are packed differently")
-        joined = [
-            None if part[0] is None else mx.concatenate(part, axis=0) for part in parts
-        ]
-        return cls(*joined, quant(prefixes[0]) if packed[0] else None)
+        if any(trellis.is_trellis(weights, prefix) for prefix in prefixes):
+            projection = cls(None)
+            projection.parts = [
+                (
+                    trellis.Matrix(weights, prefix)
+                    if trellis.is_trellis(weights, prefix)
+                    else cls.load(weights, prefix, quant)
+                )
+                for prefix in prefixes
+            ]
+            return projection
+        if len(prefixes) > 1:
+            parts = [cls.load(weights, prefix, quant).floats for prefix in prefixes]
+            if len({part.dtype for part in parts}) != 1:
+                raise ValueError(f"{prefixes} unpack to different dtypes")
+            return cls(mx.concatenate(parts))
+        prefix = prefixes[0]
+        scales = weights.get(f"{prefix}.scales")
+        return cls(
+            weights[f"{prefix}.weight"],
+            scales,
+            weights.get(f"{prefix}.biases"),
+            quant(prefix) if scales is not None else None,
+        )
 
     def parameters(self) -> list[mx.array]:
+        if self.parts is not None:
+            return [a for part in self.parts for a in part.parameters()]
         return [self.floats]
 
     def __call__(self, x: mx.array) -> mx.array:
-        return x @ self.floats.swapaxes(-1, -2)
+        if self.parts is None:
+            return x @ self.floats.swapaxes(-1, -2)
+        outputs, rotated = [], None
+        for part in self.parts:
+            if isinstance(part, trellis.Matrix):
+                if rotated is None or rotated[0] != part.key:
+                    rotated = part.rotated(x)
+                outputs.append(part(x, rotated))
+            else:
+                outputs.append(part(x))
+        return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=-1)
 
 
 class HyperConnection:
@@ -232,44 +261,62 @@ class Mlp:
 
 
 class ExpertBank:
-    """One projection of every routed expert, [experts, out, in]."""
+    """One projection of every routed expert, [experts, out, in].
 
-    def __init__(self, weight, scales=None, biases=None, quant=None):
+    An oQh bank has ``rotation`` (signs, block) and reads rotated rows.
+    """
+
+    def __init__(self, weight, scales=None, biases=None, quant=None, rotation=None):
         self.weight, self.scales, self.biases, self.quant = (
             weight,
             scales,
             biases,
             quant,
         )
+        self.rotation = rotation
         if scales is None:
             self.weight = mx.contiguous(weight.swapaxes(-1, -2))
 
     @classmethod
     def load(cls, weights: dict[str, mx.array], prefix: str, quant) -> ExpertBank:
+        signs = weights.get(f"{prefix}.{checkpoint.OQH_SIGNS}")
+        if signs is not None:
+            weight = weights[f"{prefix}.weight"]
+            scales = weights.get(f"{prefix}.oqh_scales")
+            group = scales is not None
+            bits = weight.shape[-1] * 32 // signs.size
+            packing = {
+                "bits": bits,
+                "group_size": signs.size // scales.shape[-1] if group else 0,
+                "mode": "affine",
+                "oqh": True,
+            }
+            return cls(
+                weight,
+                scales if group else weights[f"{prefix}.rscale"],
+                weights[f"{prefix}.oqh_biases"] if group else None,
+                packing,
+                (signs, int(signs.shape[-1])),
+            )
         packed = (weights.get(f"{prefix}.{leaf}") for leaf in ("scales", "biases"))
         return cls(weights[f"{prefix}.weight"], *packed, quant(prefix))
+
+    def bank(self) -> tuple:
+        """(weight, scales, biases, quantization) as the expert kernel reads it."""
+        return self.weight, self.scales, self.biases, self.quant
 
     def parameters(self) -> list[mx.array]:
         return [a for a in (self.weight, self.scales, self.biases) if a is not None]
 
     def __call__(self, x: mx.array, experts: mx.array) -> mx.array:
         """Rows ``x`` [routes, 1, in] through their expert; sorted by expert."""
+        if self.rotation is not None:
+            return oqh.bank_gather(x, self.bank(), experts)
         if self.scales is None:
             return mx.gather_mm(
                 x, self.weight, rhs_indices=experts, sorted_indices=True
             )
-        return mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.quant["group_size"],
-            bits=self.quant["bits"],
-            mode=self.quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+        return gather_experts(x, self.bank(), experts)
 
 
 def routed(banks, x, experts, weights, limit) -> mx.array:
@@ -280,7 +327,15 @@ def routed(banks, x, experts, weights, limit) -> mx.array:
     order = mx.argsort(flat)
     rows = x.reshape(batch * length, 1, -1)[order // k]
     chosen = flat[order]
-    y = down(_clamped_swiglu(up(rows, chosen), gate(rows, chosen), limit), chosen)
+    if gate.rotation is not None:
+        # oQh: rows and the float32 activation are rotated, as on the host.
+        rows = oqh.rotate(rows, *gate.rotation)
+        act = oqh.act_rotate(
+            gate(rows, chosen), up(rows, chosen), *down.rotation, limit
+        )
+        y = down(act, chosen)
+    else:
+        y = down(_clamped_swiglu(up(rows, chosen), gate(rows, chosen), limit), chosen)
     y = y[mx.argsort(order)].reshape(batch, length, k, -1)
     return (y * weights[..., None]).sum(axis=-2).astype(x.dtype)
 
@@ -293,24 +348,58 @@ class Moe:
             weights[f"{prefix}.gate.weight"].astype(mx.float32).T
         )
         self.bias = weights[f"{prefix}.gate.e_score_correction_bias"].astype(mx.float32)
-        self.gate, self.up, self.down = (
-            ExpertBank.load(weights, f"{prefix}.switch_mlp.{name}", quant)
-            for name in ("gate_proj", "up_proj", "down_proj")
-        )
         self.shared = None
-        if f"{prefix}.shared_experts.gate_proj.weight" in weights:
-            shared = f"{prefix}.shared_experts"
+        shared = f"{prefix}.shared_experts"
+        if f"{shared}.gate_proj.weight" in weights or trellis.is_trellis(
+            weights, f"{shared}.gate_proj"
+        ):
             self.shared = Mlp(weights, shared, quant, config.swiglu_limit)
         self.top_k = config.top_k
         self.norm = config.norm_topk_prob
         self.scale = config.routed_scale
         self.limit = config.swiglu_limit
+        self.trellis = None
+        if trellis.is_trellis(weights, f"{prefix}.switch_mlp.gate_up_proj"):
+            self.trellis = trellis.Routed(
+                *(
+                    trellis.load_experts(weights, f"{prefix}.switch_mlp.{name}")
+                    for name in ("gate_up_proj", "down_proj")
+                ),
+                limit=config.swiglu_limit,
+            )
+            return
+        self.gate, self.up, self.down = (
+            ExpertBank.load(weights, f"{prefix}.switch_mlp.{name}", quant)
+            for name in ("gate_proj", "up_proj", "down_proj")
+        )
+        # oQh: gate | up as one bank for the expert kernel; gate and up view it.
+        self.oqh_pair = None
+        if self.gate.rotation is not None:
+            oqh.check_shared(self.gate, self.up)
+            pair = [
+                mx.concatenate([a, b], axis=1) if a is not None else None
+                for a, b in zip(self.gate.bank()[:3], self.up.bank()[:3])
+            ]
+            self.oqh_pair = (*pair, self.gate.quant)
+            inner = self.gate.weight.shape[1]
+            for bank, part in (
+                (self.gate, slice(0, inner)),
+                (self.up, slice(inner, None)),
+            ):
+                bank.weight, bank.scales = pair[0][:, part], pair[1][:, part]
+                bank.biases = None if pair[2] is None else pair[2][:, part]
 
     def parameters(self) -> list[mx.array]:
         out = [self.router_t, self.bias]
-        for bank in (self.gate, self.up, self.down):
+        shared = self.shared.parameters() if self.shared else []
+        if self.trellis is not None:
+            return out + self.trellis.parameters() + shared
+        banks = (self.gate, self.up, self.down)
+        if self.oqh_pair is not None:
+            out += [a for a in self.oqh_pair[:3] if a is not None]
+        for bank in banks:
             out += bank.parameters()
-        return out + (self.shared.parameters() if self.shared else [])
+        return out + shared
 
     def route(self, x: mx.array) -> tuple[mx.array, mx.array]:
         """(experts, weights) [B, L, top_k] of each token."""
@@ -323,9 +412,21 @@ class Moe:
             weights = weights / weights.sum(axis=-1, keepdims=True)
         return experts, weights * self.scale
 
+    def _trellis_routed(self, x: mx.array, experts: mx.array, weights: mx.array):
+        k = experts.shape[-1]
+        rows, inverse = self.trellis(
+            x.reshape(-1, x.shape[-1]),
+            experts.reshape(-1, k),
+            weights.reshape(-1, k).astype(mx.bfloat16),
+        )
+        return trellis.combine(rows, inverse, k).reshape(*x.shape[:-1], -1)
+
     def __call__(self, x: mx.array) -> mx.array:
         experts, weights = self.route(x)
-        y = kernels.moe_routed(self, x, experts, weights)
+        if self.trellis is not None:
+            y = self._trellis_routed(x, experts, weights)
+        else:
+            y = kernels.moe_routed(self, x, experts, weights)
         if y is None:
             banks = (self.gate, self.up, self.down)
             y = routed(banks, x, experts, weights, self.limit)
@@ -358,7 +459,9 @@ class Kda:
         names = ("q_proj", "k_proj", "v_proj", "forget_gate.f_a_proj", "g_a_proj")
         names = [f"{prefix}.{name}" for name in (*names, "b_proj")]
         self.in_proj = Projection.load(weights, names, quant)
-        self.gate_dim = weights[f"{names[3]}.weight"].shape[0]
+        self.gate_dim = weights.get(
+            f"{names[3]}.weight", weights.get(f"{names[3]}.tq_rscale")
+        ).shape[0]
         self.conv = weights[f"{prefix}.conv1d.weight"]
         self.f_b = Projection.load(weights, f"{gate}.f_b_proj", quant)
         self.g_b = Projection.load(weights, f"{prefix}.g_b_proj", quant)
@@ -691,9 +794,10 @@ class SparseAttention:
     def state_arrays(self, layer: int, state: SparseState) -> dict[str, mx.array]:
         """Latent and pooled rows added since the last call, and the tail."""
         kv_from, pool_from = state.sent
-        out = {f"{layer}.kv": state.kv[:, :, kv_from:]}
+        # mlx: a slice keeps the whole cache buffer.
+        out = {f"{layer}.kv": mx.contiguous(state.kv[:, :, kv_from:])}
         if state.pool is not None:
-            out[f"{layer}.pool"] = state.pool[:, pool_from:]
+            out[f"{layer}.pool"] = mx.contiguous(state.pool[:, pool_from:])
         if state.tail_kv is not None:
             out[f"{layer}.tail_kv"] = state.tail_kv
             out[f"{layer}.tail_gate"] = state.tail_gate

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -13,13 +13,11 @@ import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint, tensors
+from ...streaming import Arrays, LayerwiseStage
 from ...wire import HostArray
 from . import checks, kernels, root
 from .model import Config, Layer
 
-# Buffers MLX may keep cached after a chunk. Without a bound the cache grows
-# past the memory the supervisor's plan leaves free on the GPU.
-_CACHE_BYTES = 1 << 30
 _CONV = re.compile(r"self_attn\.([qkv])_conv1d\.weight")
 _EXPERT = re.compile(r"mlp\.experts\.(\d+)\.(\w+)\.(\w+)")
 _FORGET_GATE = ("A_log", "dt_bias", "f_a_proj.", "f_b_proj.")
@@ -63,37 +61,21 @@ def _canonical(found: dict[str, mx.array], config: Config) -> dict[str, mx.array
     return out
 
 
-class _Embedding:
-    def __init__(self, found: dict[str, mx.array], quant: dict[str, Any] | None):
-        self.weight = found["weight"]
-        self.scales, self.biases = found.get("scales"), found.get("biases")
-        self.quant = quant
-
-    def parameters(self) -> list[mx.array]:
-        return [a for a in (self.weight, self.scales, self.biases) if a is not None]
-
-    def __call__(self, ids: mx.array) -> mx.array:
-        if self.scales is None:
-            return self.weight[ids]
-        biases = None if self.biases is None else self.biases[ids]
-        return tensors.unpack(self.weight[ids], self.scales[ids], biases, self.quant)
-
-
-class Stage:
+class Stage(LayerwiseStage):
     def __init__(
         self,
         config: Config,
-        layers: list[Layer],
-        embedding: _Embedding | None,
+        embedding: tensors.Embedding | None,
         first: int,
+        last: int,
         load_layer: Callable[[int], Layer],
     ):
-        self.config, self.layers, self.embedding = config, layers, embedding
-        self.first, self.last = first, first + len(layers)
-        self._load_layer = load_layer
+        self.config, self.embedding = config, embedding
+        self.first, self.last = first, last
+        self.load_layers(load_layer)
         self.device = mx.device_info().get("device_name", "GPU")
         # A later stage makes its own input for the warm run in this dtype.
-        self.dtype = layers[0].attn_norm.weight.dtype
+        self.dtype = self.layers[0].attn_norm.weight.dtype
         self._checked: set[str] = set()
 
     def warm(self, tokens: int) -> float:
@@ -124,35 +106,14 @@ class Stage:
     def check_kernels(self) -> None:
         """Compare each kernel with its op chain, once per layer kind."""
         if kernels.active():
-            for layer in self.layers:
+            for layer in self.in_turn(len(self.layers)):
                 kinds = (type(layer.attn).__name__, type(layer.mlp).__name__)
                 if not self._checked.issuperset(kinds):
                     checks.layer(layer)
                     self._checked.update(kinds)
 
-    def memory_bytes(self) -> int:
-        return mx.get_active_memory()
-
-    def peak_bytes(self) -> int:
-        return tensors.peak_bytes()
-
-    def drop_layer(self) -> None:
-        """Free the weights of the last layer held."""
-        self.layers.pop()
-        self.last -= 1
-        mx.clear_cache()
-
-    def add_layer(self) -> None:
-        """Load the layer after the last one held. The kernel checks of the
-        first load hold for every layer of a kind."""
-        self.layers.append(self._load_layer(self.last))
-        self.last += 1
-
     def new_job(self, layers: int) -> list[Any]:
         return [layer.attn.new_state() for layer in self.layers[:layers]]
-
-    def trim(self, job: list[Any], layers: int) -> None:
-        del job[layers:]
 
     def load_prefix(self, job: list[Any], state: dict[str, HostArray]) -> None:
         slots: dict[int, dict[str, mx.array]] = {}
@@ -165,7 +126,7 @@ class Stage:
             self.layers[index].attn.load_state(job[index], layer_slots)
         mx.eval([list(layer_slots.values()) for layer_slots in slots.values()])
 
-    def run(
+    def steps(
         self,
         job: list[Any],
         *,
@@ -175,9 +136,9 @@ class Stage:
         inputs: dict[str, HostArray],
         following: int,
         capture: dict[str, Any] | None,
-    ) -> tuple[dict[str, HostArray], dict[str, HostArray]]:
+    ) -> Iterator[tuple[Arrays, Arrays] | None]:
         if boundary is None:
-            h = self.embedding(mx.array(tokens)[None])
+            h = self.embedding(tokens[None])
             streams = (*h.shape[:2], self.config.hc_mult, h.shape[-1])
             h = mx.contiguous(mx.broadcast_to(h[:, :, None, :], streams))
         else:
@@ -197,8 +158,9 @@ class Stage:
                 out[f"cap.{index}"] = rows
             mx.eval(h, list(arrays.values()), list(out.values()))
             state.update(arrays)
+            yield
         out["h"] = h
-        return (
+        yield (
             {name: tensors.to_host(value) for name, value in out.items()},
             {name: tensors.to_host(value) for name, value in state.items()},
         )
@@ -219,7 +181,6 @@ def _quantization(
 
 
 def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:
-    mx.set_cache_limit(_CACHE_BYTES)
     raw = checkpoint.load_config(model_dir)
     config = Config.from_dict(raw.get("text_config") or raw)
     names = list(checkpoint.tensors(model_dir))
@@ -235,21 +196,14 @@ def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:
         def quant(module: str) -> dict[str, Any] | None:
             return _quantization(raw, index, module)
 
-        layer = Layer(
-            _canonical(tensors_under(f"layers.{index}."), config), quant, config
-        )
-        # Evaluated layer by layer so the packed sources free as they go.
-        mx.eval(layer.parameters())
-        return layer
+        found = _canonical(tensors_under(f"layers.{index}."), config)
+        return Layer(found, quant, config)
 
-    layers = [load_layer(index) for index in range(first, last)]
     embedding = None
     if first == 0:
         table = raw.get("quantization") or raw.get("quantization_config") or {}
         paths = [prefix + "embed_tokens", "model.embed_tokens"]
         path = next((p for p in paths if isinstance(table.get(p), dict)), paths[0])
-        embedding = _Embedding(
-            tensors_under("embed_tokens."), checkpoint.quantization(raw, path)
-        )
-        mx.eval(embedding.parameters())
-    return Stage(config, layers, embedding, first, load_layer)
+        quant = checkpoint.quantization(raw, path)
+        embedding = tensors.Embedding(model_dir, prefix + "embed_tokens", quant)
+    return Stage(config, embedding, first, last, load_layer)

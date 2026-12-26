@@ -325,7 +325,11 @@ class DistributedBatchedEngine(BatchedEngine):
         if self._runtime_failed_reason is None and getattr(self, "_supervisor", None) is not None:
             status = self._supervisor.status()
             reason = status.failure_reason
-            if reason is None and status.returncode is not None:
+            if (
+                reason is None
+                and status.returncode is not None
+                and status.phase != "stopping"
+            ):
                 reason = f"distributed job exited with code {status.returncode}"
             if reason:
                 self._mark_runtime_failed(reason)
@@ -358,6 +362,7 @@ class DistributedBatchedEngine(BatchedEngine):
                 max_connections=32,
                 max_keepalive_connections=8,
             ),
+            trust_env=False,
         )
 
     @property
@@ -692,7 +697,10 @@ raise SystemExit(2)
                 "guided grammar is not yet supported by distributed inference"
             )
         if kwargs.get("logit_bias"):
-            raise ValueError("logit_bias is not yet supported by distributed inference")
+            raise InvalidRequestError(
+                "logit_bias is not supported by distributed inference",
+                field="logit_bias",
+            )
         if kwargs.get("specprefill") is True:
             raise ValueError("SpecPrefill is not supported by distributed inference")
         if kwargs.get("no_repeat_ngram_size"):
@@ -909,14 +917,19 @@ raise SystemExit(2)
         return normalized or None
 
     @staticmethod
-    def _join_reasoning_and_content(reasoning: Any, content: Any) -> str:
+    def _join_reasoning_and_content(
+        reasoning: Any, content: Any, tool_calls: Any = None
+    ) -> str:
         """Carry private structured reasoning through GenerationOutput safely."""
 
         reasoning_text = reasoning if isinstance(reasoning, str) else ""
         content_text = content if isinstance(content, str) else ""
-        if reasoning_text:
+        if not reasoning_text:
+            return content_text
+        # A reasoning-only reply stays open so extract_thinking recovers it as content.
+        if content_text or tool_calls:
             return f"<think>{reasoning_text}</think>{content_text}"
-        return content_text
+        return f"<think>{reasoning_text}"
 
     async def _enter_request(self, request_id: str | None = None) -> str:
         async with self._active_lock:
@@ -1314,17 +1327,14 @@ raise SystemExit(2)
             text = self._join_reasoning_and_content(
                 message.get("reasoning") or message.get("reasoning_content"),
                 message.get("content"),
+                tool_calls=tool_calls,
             )
             return GenerationOutput(
                 text=text,
                 new_text=text,
                 prompt_tokens=int(usage["prompt_tokens"]),
                 completion_tokens=int(usage["completion_tokens"]),
-                finish_reason=(
-                    "tool_calls"
-                    if tool_calls
-                    else (choice.get("finish_reason") or "stop")
-                ),
+                finish_reason=choice.get("finish_reason") or "stop",
                 tool_calls=tool_calls,
                 cached_tokens=int(details.get("cached_tokens", 0)),
                 generated_at=started_at,
@@ -1568,10 +1578,7 @@ raise SystemExit(2)
             self._mark_backend_finished(request_id)
             await self._leave_request(request_id)
 
-        pending_final_text = ""
-        if reasoning_open:
-            pending_final_text = "</think>"
-            full_text += pending_final_text
+        # Keep an open think block open; the thinking parser recovers it as content.
         tool_calls = self._normalize_backend_tool_calls(
             [backend_tool_calls[index] for index in sorted(backend_tool_calls)]
         )
@@ -1586,10 +1593,10 @@ raise SystemExit(2)
         )
         yield GenerationOutput(
             text=full_text,
-            new_text=pending_final_text,
+            new_text="",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            finish_reason=("tool_calls" if tool_calls else (finish_reason or "stop")),
+            finish_reason=finish_reason or "stop",
             finished=True,
             tool_calls=tool_calls,
             cached_tokens=cached_tokens,
@@ -2052,6 +2059,11 @@ raise SystemExit(2)
         self._validate_request_features(kwargs)
         await self._require_healthy_cluster()
         return None
+
+    def active_request_count(self) -> int:
+        if self.runtime_failed_reason is not None:
+            return 0
+        return self._active_requests
 
     def has_active_requests(self) -> bool:
         if self.runtime_failed_reason is not None:

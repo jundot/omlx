@@ -12,18 +12,19 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from omlx_cuda_helper import families, gpus
+from omlx_cuda_helper import families, gpus, wire
 from omlx_cuda_helper.control import ControlServer
 from omlx_cuda_helper.files import ModelStore
 from omlx_cuda_helper.pairing import Joiner, PairingError
 from omlx_cuda_helper.state import State
-from omlx_cuda_helper.supervisor import Supervisor
+from omlx_cuda_helper.supervisor import RESERVE_BYTES, Supervisor
 from omlx_cuda_helper.worker import Upstream
 
 CAPS = {"chip": "2x NVIDIA RTX A6000", "ram_gb": 96.0, "control": "agent"}
@@ -48,7 +49,6 @@ def host(tmp_path):
 
     calls = []
     manager = PairingManager(
-        None,
         None,
         base_path=tmp_path / "host",
         identity={
@@ -122,6 +122,32 @@ def test_helper_refuses_another_host_than_the_one_that_invited(tmp_path, host):
         joiner.join("192.0.2.1", 8000, node_id="someone-else")
 
 
+def test_the_helper_advertises_its_reachable_addresses_when_it_asks_to_pair(tmp_path):
+    sent: list[dict] = []
+
+    def http(url, body=None, timeout=5.0):
+        if url.endswith("/api/cluster/node_id"):
+            return {"node_id": "host-node"}
+        if url.endswith("/api/cluster/pair/request"):
+            sent.append(body)
+        return {}
+
+    joiner = Joiner(
+        State(tmp_path / "helper"),
+        lambda: CAPS,
+        8765,
+        addresses=lambda: ["192.168.0.111"],
+        http=http,
+        poll_seconds=3600,
+    )
+    joiner.join("192.0.2.1", 8000)
+    try:
+        assert sent[0]["addrs"] == ["192.168.0.111"]
+        assert sent[0]["http_port"] == 8765
+    finally:
+        joiner.cancel()
+
+
 def test_the_helper_reports_its_wired_links(monkeypatch):
     addresses = [
         {"ifname": "lo", "flags": ["LOOPBACK", "UP", "LOWER_UP"], "addr_info": []},
@@ -175,7 +201,10 @@ def test_the_helper_reports_its_wired_links(monkeypatch):
 
 def test_an_integrated_gpu_holds_its_layers_in_system_ram(monkeypatch):
     # nvidia-smi on a DGX Spark reports no memory for its GPU.
-    rows = "0, NVIDIA GB10, [N/A], [N/A]\n1, NVIDIA RTX A6000, 49140, 48600\n"
+    rows = (
+        "0, NVIDIA GB10, [N/A], [N/A], 1, 1\n"
+        "1, NVIDIA RTX A6000, 49140, 48600, 4, 16\n"
+    )
     monkeypatch.setattr(gpus, "_run", lambda *command: rows)
     monkeypatch.setattr(gpus, "memory", lambda: (128 << 30, 100 << 30))
     spark, card = gpus.gpus()
@@ -186,8 +215,11 @@ def test_an_integrated_gpu_holds_its_layers_in_system_ram(monkeypatch):
         True,
     )
     assert (card["free"], card["integrated"]) == (48600 << 20, False)
+    assert card["link_bps"] == pytest.approx(25.6e9)
     # A prompt goes back to the host before the OS loses its share.
-    assert gpus.memory_limit(spark) == 112 << 30
+    assert gpus.memory_limit(spark) == spark["free"]
+    small = {"total": 10 << 30, "free": 9 << 30}
+    assert gpus.memory_limit(small) == 7 << 30
 
 
 def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):
@@ -212,7 +244,12 @@ def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):
     supervisor = Supervisor(None, root / "run", worker=worker)
     # Every address: IPv4, and IPv6 for a cable that only has link-local.
     control = ControlServer(
-        state, ModelStore(root / "models"), supervisor, {"fake": 7}, bind=""
+        state,
+        ModelStore(root / "models"),
+        supervisor,
+        {"fake": 7},
+        oqh={"fake": (1, 2)},
+        bind="",
     )
     control.start()
     me = SimpleNamespace(node_id="studio")
@@ -224,7 +261,9 @@ def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):
     try:
         info = agent.remote_info(target)
         assert info["budgets"] == [48 << 30, 48 << 30]
+        assert info["reserve"] == RESERVE_BYTES
         assert info["contracts"] == {"fake": 7} and info["lending"] is None
+        assert info["oqh_versions"] == {"fake": [1, 2]}
         assert info["device"] == "2x NVIDIA RTX A6000"
         assert info["links"] == [cable]
 
@@ -292,6 +331,13 @@ def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):
         agent.delete_copies(target, ["Model", "Mine"])
         assert not copied.exists() and mine.is_dir()
 
+        # A lost GPU reaches the host with what nvidia-smi says.
+        smi = "Failed to initialize NVML: Unknown Error"
+        monkeypatch.setattr(gpus, "gpus", lambda only=None: [])
+        monkeypatch.setattr(gpus, "_run", lambda *command: smi + "\n")
+        info = agent.remote_info(target)
+        assert (info["budgets"], info["gpu_error"]) == ([], smi)
+
         stranger = agent.AgentTarget(
             state.node_id, "nvidia1", "127.0.0.1", "ethernet", control.port, bytes(32)
         )
@@ -301,6 +347,140 @@ def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):
         supervisor.stop()
         control.stop()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _control(port, key, rcvbuf=0):
+    sock = socket.socket()
+    if rcvbuf:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    sock.settimeout(60)
+    sock.connect(("127.0.0.1", port))
+    wire.send(sock, {"op": "control", "v": 1, "node_id": "studio"})
+    wire.authenticate(sock, wire.control_key(key), server=False)
+    wire.recv(sock)
+    return sock
+
+
+def _ask(sock, meta, arrays=None):
+    wire.send(sock, meta, arrays)
+    return wire.recv(sock)
+
+
+@contextmanager
+def _search_helper(monkeypatch):
+    root = Path(tempfile.mkdtemp(prefix="och-", dir="/tmp"))
+    key = bytes(range(32))
+    state = State(root / "state", name="nvidia1")
+    state.save_host("studio", {"cluster_key": key.hex(), "name": "Studio"})
+    gpu = {"name": "NVIDIA RTX A6000", "total": 48 << 30, "free": 48 << 30}
+    monkeypatch.setattr(
+        gpus, "gpus", lambda only=None: [{"index": 0, **gpu}, {"index": 1, **gpu}]
+    )
+    monkeypatch.setitem(
+        families.FAMILIES, "fake", families.Family(contract=7, module="fake_family")
+    )
+    fake = [sys.executable, str(Path(__file__).parent / "fake_worker.py")]
+    supervisor = Supervisor(
+        None, root / "run", worker=fake, search_worker=[*fake, "search"]
+    )
+    control = ControlServer(
+        state, ModelStore(root / "models"), supervisor, {"fake": 7}, bind="127.0.0.1"
+    )
+    control.start()
+    try:
+        yield control, supervisor, key
+    finally:
+        supervisor.stop()
+        control.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_an_oqh_search_session_splits_tiles_and_excludes_prefill(monkeypatch):
+    with _search_helper(monkeypatch) as (control, supervisor, key):
+        search = _control(control.port, key)
+        info, _ = _ask(search, {"op": "info"})
+        codes = ["t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"]
+        assert info["trellis_search"] == {"v": 1, "codes": codes, "gpus": 2}
+        reply, _ = _ask(search, {"op": "trellis_search_open"})
+        assert (reply["ok"], reply["gpus"]) == (True, 2)
+        info, _ = _ask(search, {"op": "info"})
+        assert info["trellis_search"]["gpus"] == 2
+        assert info["session"] == {
+            "host": "Studio",
+            "host_node_id": "studio",
+            "model": "oQh search",
+            "state": "searching",
+        }
+
+        tiles = np.arange(5 * 64 * 4, dtype=np.float32).reshape(5, 64, 4)
+        request = {"op": "trellis_search", "id": 7, "code": "t4"}
+        reply, found = _ask(search, request, {"tiles": (tiles, "float32")})
+        assert reply["id"] == 7 and reply["seconds"] > 0
+        assert np.array_equal(found["states"][0], tiles[:, :, 0].astype(np.uint32))
+        assert np.array_equal(found["fine"][0], tiles[:, :, 1].astype(np.uint32))
+        assert found["status"][0].tolist() == [0, 0, 0, 1, 1]
+
+        tiles[4, 0, 0] = np.nan
+        reply, _ = _ask(search, {**request, "id": 8}, {"tiles": (tiles, "float32")})
+        assert reply == {"op": "error", "error": "a tile is not finite", "id": 8}
+        reply, found = _ask(
+            search, {**request, "id": 9}, {"tiles": (tiles[:3], "float32")}
+        )
+        assert reply["id"] == 9 and found["status"][0].tolist() == [0, 0, 1]
+
+        other = _control(control.port, key)
+        start = {
+            "op": "start",
+            "model": "Model",
+            "model_type": "fake",
+            "layers": 6,
+            "contract": 7,
+            "session": "00",
+        }
+        reply, _ = _ask(other, start)
+        assert reply["error"].startswith("busy: oQh search")
+        procs = list(supervisor._search.procs)
+        search.close()
+        _wait(lambda: all(proc.poll() is not None for proc in procs))
+        assert _ask(other, {"op": "info"})[0]["session"] is None
+
+        hung = _control(control.port, key)
+        assert _ask(hung, {"op": "trellis_search_open"})[0]["gpus"] == 2
+        procs = list(supervisor._search.procs)
+        monkeypatch.setattr("omlx_cuda_helper.supervisor._SEARCH_FLOOR_S", 0.2)
+        three = {"tiles": (tiles[:3], "float32")}
+        reply, _ = _ask(hung, {**request, "id": 10, "code": "t6"}, three)
+        assert (reply["id"], reply["error"]) == (
+            10,
+            "an oQh search worker timed out; the search session is closed",
+        )
+        assert all(proc.poll() is not None for proc in procs)
+        reply, _ = _ask(hung, {**request, "id": 11}, three)
+        assert reply["error"] == "no oQh search session is open on this connection"
+        never_ready = [sys.executable, "-c", "import time; time.sleep(60)"]
+        monkeypatch.setattr(supervisor, "search_worker", never_ready)
+        monkeypatch.setattr("omlx_cuda_helper.supervisor._SEARCH_READY_S", 0.2)
+        reply, _ = _ask(hung, {"op": "trellis_search_open"})
+        assert (
+            reply["error"] == "an oQh search worker did not start; see the helper log"
+        )
+
+        assert _ask(other, start)[0]["op"] == "ready"
+        reply, _ = _ask(_control(control.port, key), {"op": "trellis_search_open"})
+        assert reply["error"].startswith("busy:")
+
+
+@pytest.mark.skipif(not hasattr(socket, "TCP_USER_TIMEOUT"), reason="Linux only")
+def test_an_oqh_search_ends_when_its_host_stops_taking_a_reply(monkeypatch):
+    monkeypatch.setattr("omlx_cuda_helper.control._SEARCH_UNACKED_MS", 1000)
+    with _search_helper(monkeypatch) as (control, _, key):
+        stalled = _control(control.port, key, rcvbuf=4096)
+        assert _ask(stalled, {"op": "trellis_search_open"})[0]["gpus"] == 2
+        tiles = np.ones((16384, 64, 4), np.float32)
+        request = {"op": "trellis_search", "id": 1, "code": "t4"}
+        wire.send(stalled, request, {"tiles": (tiles, "float32")})
+        other = _control(control.port, key)
+        _wait(lambda: _ask(other, {"op": "info"})[0]["session"] is None)
 
 
 def test_a_just_paired_helper_gets_time_to_take_its_key(monkeypatch):

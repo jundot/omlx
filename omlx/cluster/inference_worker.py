@@ -25,10 +25,10 @@ from typing import Any
 
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from .control_plane import RankControlPlane
+from .coordinator_route import coordinator_addresses, listen_addresses
 from .deployment import (
     decode_worker_contract,
     decode_worker_path_map,
-    decode_worker_stage_links,
 )
 from .jaccl_lease import acquire_jaccl_communicator_lease
 from .liveness import PeerWatchdog
@@ -45,10 +45,9 @@ from .pipeline_compat import (
     install_pipeline_compatibility,
     pipeline_assignment_is_honored,
 )
-from .planner import PipelineAssignment
+from .planner import PipelineAssignment, tensor_split_to_dict
 from .prefill_guard import build_guard
 from .progressive_loading import install_progressive_loader
-from .rdma.stage_transport import install_stage_links
 from .runtime_optimizations import (
     install_runtime_optimizations,
     wait_for_pipeline_peers_on_host,
@@ -334,41 +333,6 @@ def _thinking_close_pattern(
     )
 
 
-def _thinking_budget_token_to_piece(
-    tokenizer: Any, token_id: int
-) -> str | bytes | None:
-    """Best-effort token piece lookup for UTF-8-safe budget forcing."""
-    try:
-        token = tokenizer.convert_ids_to_tokens(token_id)
-        if isinstance(token, bytes):
-            return token
-        if isinstance(token, str):
-            byte_fallback = re.fullmatch(r"(?:<0x[0-9A-Fa-f]{2}>)+", token)
-            if byte_fallback is not None:
-                return bytes(
-                    int(match.group(1), 16)
-                    for match in re.finditer(r"<0x([0-9A-Fa-f]{2})>", token)
-                )
-            byte_decoder = getattr(tokenizer, "byte_decoder", None)
-            if isinstance(byte_decoder, dict) and token:
-                try:
-                    return bytes(byte_decoder[character] for character in token)
-                except (KeyError, TypeError, ValueError):
-                    pass
-            return token
-    except (AttributeError, KeyError, TypeError, ValueError):
-        pass
-    try:
-        return tokenizer.decode([token_id], skip_special_tokens=False)
-    except TypeError:
-        try:
-            return tokenizer.decode([token_id])
-        except Exception:
-            return None
-    except Exception:
-        return None
-
-
 @contextmanager
 def _cache_only_prompt_prefill(mlx_generate: Any):
     """Mark MLX-LM's prompt loops as cache-only prefill for models that ask.
@@ -449,7 +413,11 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     an ``omlx`` ``ThinkingBudgetProcessor`` appended, enforcing the budget in
     the rank's decode loop exactly like single-machine inference does.
     """
-    from omlx.api.thinking import ThinkingBudgetProcessor, prompt_opens_thinking
+    from omlx.api.thinking import (
+        BudgetTokenPieces,
+        ThinkingBudgetProcessor,
+        prompt_opens_thinking,
+    )
 
     think_end_ids, think_start_id = _think_token_ids(tokenizer)
     if not think_end_ids:
@@ -462,8 +430,7 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     think_end_text = getattr(tokenizer, "think_end", None) or "</think>"
     leading_ids, trailing_ids = _thinking_close_pattern(tokenizer, think_end_text)
 
-    def token_to_piece(token_id: int) -> str | bytes | None:
-        return _thinking_budget_token_to_piece(tokenizer, token_id)
+    token_to_piece = BudgetTokenPieces(tokenizer)
 
     @wraps(original_tokenize)
     def tokenize_with_thinking_state(
@@ -496,7 +463,9 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
                 ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=budget,
-                    think_start_token_id=think_start_id,
+                    think_start_token_ids=(
+                        [think_start_id] if think_start_id is not None else None
+                    ),
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
                     token_to_piece=token_to_piece,
@@ -717,20 +686,27 @@ def _execution_settings(args: argparse.Namespace) -> ExecutionSettings:
     )
 
 
-def _tensor_shard_options(execution: ExecutionSettings) -> dict[str, Any]:
-    """Prefill paths DeepSeek V4.1's tensor-parallel loader builds a rank with.
+def _tensor_shard_options(
+    execution: ExecutionSettings, assignment: Any = None
+) -> dict[str, Any]:
+    """Options DeepSeek V4.1's tensor-parallel loader builds a rank with.
 
-    The coordinator turns them on only for that model, so other model-owned
-    loaders get no options.
+    The coordinator turns the prefill paths on only for that model, and only
+    its planner produces an uneven split, so other model-owned loaders get no
+    options.
     """
 
-    if not (execution.ced_prefill or execution.a8_prefill):
-        return {}
-    return {
-        "ced_prefill": execution.ced_prefill,
-        "a8_prefill": execution.a8_prefill,
-        "a8_prefill_min_tokens": execution.a8_prefill_min_tokens,
-    }
+    options: dict[str, Any] = {}
+    if execution.ced_prefill or execution.a8_prefill:
+        options.update(
+            ced_prefill=execution.ced_prefill,
+            a8_prefill=execution.a8_prefill,
+            a8_prefill_min_tokens=execution.a8_prefill_min_tokens,
+        )
+    split = getattr(assignment, "tensor_parallel_split", ())
+    if split:
+        options["tensor_split"] = tensor_split_to_dict(split)
+    return options
 
 
 def _prompt_cache_ssd_dir(
@@ -1313,8 +1289,8 @@ def _guard_effective_stage(
     # The worker writes to stdout, which the launcher captures per rank.
     print(
         f"rank {rank} was planned {planned_layers} layers but the loader will "
-        f"take {effective_layers} ({effective_bytes / 1024**3:.1f} GiB, not "
-        f"{assignment.planned_weight_bytes / 1024**3:.1f} GiB) — guarding "
+        f"take {effective_layers} ({effective_bytes / 1024**3:.1f} GB, not "
+        f"{assignment.planned_weight_bytes / 1024**3:.1f} GB) — guarding "
         f"against what will load",
         flush=True,
     )
@@ -1402,6 +1378,22 @@ def _apply_rank_wired_limit(budget_bytes: int) -> int:
     return int(applied or 0)
 
 
+def _rank_control_plane(
+    args: argparse.Namespace, *, rank: int, world_size: int
+) -> RankControlPlane | None:
+    if not (args.control_host and args.control_port and args.control_token):
+        return None
+    addresses = coordinator_addresses(world_size, args.control_host)
+    return RankControlPlane(
+        rank=rank,
+        world_size=world_size,
+        host=addresses[rank],
+        port=args.control_port,
+        token=args.control_token,
+        listen_hosts=listen_addresses(addresses),
+    )
+
+
 def run_worker(args: argparse.Namespace) -> int:
     """Initialize one strict rank, load only its layers, then serve on rank zero."""
 
@@ -1452,9 +1444,9 @@ def run_worker(args: argparse.Namespace) -> int:
     if args.plan_hash != plan_hash:
         raise RuntimeError("worker plan hash does not match launch contract")
 
-    # Cluster v2: a deployment may give each node its own absolute model path.
-    # The rank's path comes from the signed contract's path_map; nodes without
-    # an entry keep the shared --model argument, the pre-v2 behavior.
+    # A deployment may give each node its own absolute model path. The rank's
+    # path comes from the signed contract's path_map; nodes without an entry
+    # keep the shared --model argument.
     path_map = decode_worker_path_map(args.plan)
     if path_map:
         rank_model_path = path_map.get(assignments[rank].node_id)
@@ -1617,7 +1609,7 @@ def run_worker(args: argparse.Namespace) -> int:
                         },
                     ),
                     engram_ssd_offload=assignment.ssd_weight_bytes > 0,
-                    tensor_shard_options=_tensor_shard_options(execution),
+                    tensor_shard_options=_tensor_shard_options(execution, assignment),
                 ),
             ):
                 provider.load_default()
@@ -1644,14 +1636,7 @@ def run_worker(args: argparse.Namespace) -> int:
                 if execution.mtp
                 else None
             )
-            # Installed first so the runtime optimizations wrap the RDMA-aware send.
             with (
-                install_stage_links(
-                    mx,
-                    group,
-                    decode_worker_stage_links(args.plan),
-                    rank=rank,
-                ) as stage_links,
                 install_runtime_optimizations(
                     provider.model,
                     group,
@@ -1693,7 +1678,6 @@ def run_worker(args: argparse.Namespace) -> int:
                         profile.to_dict() for profile in performance_profiles
                     ],
                     optimizations=optimizations,
-                    stage_links=stage_links,
                     output_protocol=protocol or None,
                 )
                 _emit_event(
@@ -1712,7 +1696,6 @@ def run_worker(args: argparse.Namespace) -> int:
                         "capacity_bytes": assignment.capacity_bytes,
                         "reserve_bytes": assignment.reserve_bytes,
                         "headroom_bytes": assignment.headroom_bytes,
-                        "stage_links": stage_links,
                     }
                 )
                 if rank == 0:
@@ -1735,17 +1718,9 @@ def run_worker(args: argparse.Namespace) -> int:
                     world_size,
                     timeout=args.load_timeout,
                 )
-                control_context = (
-                    RankControlPlane(
-                        rank=rank,
-                        world_size=world_size,
-                        host=args.control_host,
-                        port=args.control_port,
-                        token=args.control_token,
-                    )
-                    if args.control_host and args.control_port and args.control_token
-                    else nullcontext(None)
-                )
+                control_context = _rank_control_plane(
+                    args, rank=rank, world_size=world_size
+                ) or nullcontext(None)
                 ssd_cache_dir = _prompt_cache_ssd_dir(
                     args, rank, numerics_revision_for_model(provider.model)
                 )
@@ -1859,7 +1834,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Which admission ceiling this rank measures against, matching the "
             "single-node memory guard tier. Overrides the tier carried in the "
-            "plan. A user who capped this Mac and got a rank admitting 67 GiB "
+            "plan. A user who capped this Mac and got a rank admitting 67 GB "
             "above the cap is the reason this is plumbed at all."
         ),
     )

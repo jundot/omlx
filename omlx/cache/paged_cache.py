@@ -77,7 +77,7 @@ def resolve_block_extra_keys(
 
 
 # Tail index bounds. Entries are advisory and verified on every lookup.
-_TAIL_INDEX_PER_PARENT = 8
+_TAIL_INDEX_PER_PARENT = 32
 _TAIL_INDEX_MAX_PARENTS = 4096
 
 
@@ -86,6 +86,7 @@ def compute_block_hash(
     token_ids: List[int],
     extra_keys: Optional[Tuple[Any, ...]] = None,
     model_name: Optional[str] = None,
+    cache_revision: Optional[str] = None,
 ) -> BlockHash:
     """
     Compute hash for a block based on its content and parent block.
@@ -98,6 +99,7 @@ def compute_block_hash(
         token_ids: Token IDs in this block
         extra_keys: Additional keys (e.g., LoRA, multimodal)
         model_name: Model name for cache isolation between different models
+        cache_revision: Numerics revision of the KV state.
 
     Returns:
         Content-based hash for this block
@@ -107,6 +109,10 @@ def compute_block_hash(
     # Include model name first to isolate caches between different models
     if model_name:
         hasher.update(model_name.encode("utf-8"))
+
+    if cache_revision:
+        hasher.update(b"\0cache-revision\0")
+        hasher.update(cache_revision.encode("utf-8"))
 
     # Include parent hash for chain
     if parent_hash:
@@ -518,6 +524,7 @@ class PagedCacheManager(CacheManager):
         self.max_blocks = max_blocks
         self.enable_caching = enable_caching
         self.model_name = model_name
+        self.cache_revision: Optional[str] = None
         self.initial_blocks = initial_blocks
 
         # Warn if model_name is not set (cache isolation may not work)
@@ -578,7 +585,9 @@ class PagedCacheManager(CacheManager):
 
         # Tail blocks by chain parent (None for a root). A tail is shorter
         # than a block, so the grid walk cannot derive its hash.
-        self._tail_index: Dict[Optional[BlockHash], "OrderedDict[BlockHash, int]"] = {}
+        self._tail_index: OrderedDict[
+            Optional[BlockHash], OrderedDict[BlockHash, int]
+        ] = OrderedDict()
         # Tails shared across conversations, capped apart from ordinary tails.
         self._shared_tails: set[BlockHash] = set()
 
@@ -982,6 +991,7 @@ class PagedCacheManager(CacheManager):
                 block_hash = compute_block_hash(
                     parent_hash, block_tokens,
                     extra_keys=extra_keys, model_name=self.model_name,
+                    cache_revision=self.cache_revision,
                 )
                 block.block_hash = block_hash
                 block.token_count = len(block_tokens)
@@ -1033,6 +1043,7 @@ class PagedCacheManager(CacheManager):
                 block_hash = compute_block_hash(
                     parent_hash, block_tokens,
                     extra_keys=block_extra_keys, model_name=self.model_name,
+                    cache_revision=self.cache_revision,
                 )
 
                 # Look up in cache
@@ -1108,8 +1119,11 @@ class PagedCacheManager(CacheManager):
 
         with self._lock:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             block = self.cached_block_hash_to_block.get_block(block_hash)
             if block:
@@ -1141,8 +1155,11 @@ class PagedCacheManager(CacheManager):
 
         with self._lock:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             block.block_hash = block_hash
             self.cached_block_hash_to_block.insert(block_hash, block)
@@ -1166,9 +1183,10 @@ class PagedCacheManager(CacheManager):
                 parent_hash not in self._tail_index
                 and len(self._tail_index) >= _TAIL_INDEX_MAX_PARENTS
             ):
-                self._tail_index.clear()
-                self._shared_tails.clear()
+                _, evicted = self._tail_index.popitem(last=False)
+                self._shared_tails.difference_update(evicted)
             tails = self._tail_index.setdefault(parent_hash, OrderedDict())
+            self._tail_index.move_to_end(parent_hash)
             tails.pop(tail_hash, None)
             tails[tail_hash] = token_count
             if shared:
@@ -1228,6 +1246,7 @@ class PagedCacheManager(CacheManager):
                     extra_key_ranges=extra_key_ranges,
                 ),
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             if expected != tail_hash:
                 continue
@@ -1248,6 +1267,7 @@ class PagedCacheManager(CacheManager):
                 block.ref_count = 0
                 self.cached_block_hash_to_block.insert(tail_hash, block)
             tails.move_to_end(tail_hash)
+            self._tail_index.move_to_end(parent_hash)
             return block
         return None
 

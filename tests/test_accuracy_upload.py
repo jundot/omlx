@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import omlx.admin.accuracy_upload as accuracy_upload
+from omlx._version import __version__
 from omlx.admin.accuracy_upload import (
     build_upload_context,
     trim_question_results,
@@ -247,6 +248,8 @@ class TestUploadIntelligenceResult:
         # Summary POST: correct endpoint, no question_results, full metadata.
         post_call = mock_to_thread.await_args_list[0]
         assert post_call.args[1] == accuracy_upload.OMLX_AI_INTEL_API_URL
+        user_agent = f"oMLX/{__version__} (+https://github.com/jundot/omlx)"
+        assert post_call.kwargs["headers"] == {"User-Agent": user_agent}
         payload = post_call.kwargs["json"]
         assert "question_results" not in payload
         assert payload["benchmark"] == "mmlu"
@@ -273,7 +276,10 @@ class TestUploadIntelligenceResult:
         records = json.loads(raw)
         assert len(records) == 4
         assert all("question" not in r for r in records)
-        assert put_call.kwargs["headers"] == {"Content-Type": "application/gzip"}
+        assert put_call.kwargs["headers"] == {
+            "User-Agent": user_agent,
+            "Content-Type": "application/gzip",
+        }
 
     @pytest.mark.asyncio
     async def test_duplicate_409_is_success_and_skips_raw(self):
@@ -346,6 +352,31 @@ class TestUploadIntelligenceResult:
             )
 
         assert outcome == {"skipped": "min_questions"}
+        mock_to_thread.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_lora_adapter_runs_are_not_uploaded(self):
+        mock_to_thread = AsyncMock()
+
+        with patch("asyncio.to_thread", mock_to_thread):
+            outcome = await upload_intelligence_result(
+                MagicMock(), {**_ctx(), "lora_adapter": "/a"}, _result_data()
+            )
+
+        assert outcome == {"skipped": "lora_adapter"}
+        mock_to_thread.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_engine_errors_block_upload(self):
+        mock_to_thread = AsyncMock()
+        questions = [_question(0), _question(1, raw="", finish_reason="error")]
+
+        with patch("asyncio.to_thread", mock_to_thread):
+            outcome = await upload_intelligence_result(
+                MagicMock(), _ctx(), _result_data(question_results=questions)
+            )
+
+        assert outcome == {"error": "1 of 120 questions failed with an engine error"}
         mock_to_thread.assert_not_awaited()
 
     def test_category_counts_derivation(self):

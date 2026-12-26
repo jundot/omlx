@@ -266,6 +266,27 @@ class TestConditionalChunkClear:
         s = _make_scheduler()
         assert s._should_clear_after_chunk()
 
+    @pytest.mark.parametrize(
+        "bounds_pool, next_tokens, usage, clears",
+        [
+            (True, 512, 90, False),
+            (True, 512, 110, True),
+            (True, 0, 90, True),
+            (False, 512, 90, True),
+        ],
+    )
+    def test_lone_request_keeps_a_bounded_pool_while_the_next_chunk_fits(
+        self, bounds_pool, next_tokens, usage, clears
+    ):
+        s = _make_scheduler()
+        s.model.bounds_prefill_pool = bounds_pool
+        s._current_usage_bytes = lambda: usage
+        s._predicted_chunk_transient = lambda n, kv_len: 50
+        with patch.object(Scheduler, "_prefill_peak_target", return_value=150):
+            assert s._should_clear_after_chunk(next_tokens, 0) is clears
+            s._memory_limit_bytes = usage - 1
+            assert s._should_clear_after_chunk(next_tokens, 0)
+
     def test_clears_when_guard_off(self):
         s = _make_scheduler()
         s.running = {"r1": MagicMock()}
@@ -285,6 +306,16 @@ class TestConditionalChunkClear:
         s._memory_limit_bytes = 100
         s._current_usage_bytes = lambda: 100
         assert s._should_clear_after_chunk()
+
+    @pytest.mark.parametrize("usage, clears", [(99, False), (100, True)])
+    def test_a_short_prompt_keeps_a_small_pool_below_the_soft_watermark(
+        self, usage, clears
+    ):
+        s = _make_scheduler()
+        s._memory_limit_bytes = 100
+        s._current_usage_bytes = lambda: usage
+        with patch("omlx.scheduler.mx.get_cache_memory", return_value=1):
+            assert s._should_clear_prompt_pool(8) is clears
 
 
 class TestStepGating:

@@ -27,6 +27,8 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.cache import RotatingKVCache
 
+from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+
 logger = logging.getLogger(__name__)
 
 
@@ -77,6 +79,19 @@ def restore_bonsai_quantized_modules(model: nn.Module) -> int:
     return restored
 
 
+# Language models whose forward accepts ``skip_logits`` for cache-only prefill.
+_SKIP_LOGITS_MODEL_TYPES = (
+    frozenset(
+        {"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe", "deepseek_v41", "mistral_large5"}
+    )
+    | QWEN4_EXP_MODEL_TYPES
+)
+
+# M-RoPE language models whose layer caches are CacheLists (the position offset
+# lives on the first child) and whose rope parameters nest per attention kind.
+_HY_V4_MODEL_TYPES = frozenset({"hy_v4_vl", "hy_v4_flash"})
+
+
 class VLMModelAdapter(nn.Module):
     """
     Adapter wrapping a VLM's language_model for BatchGenerator compatibility.
@@ -104,6 +119,7 @@ class VLMModelAdapter(nn.Module):
         self._language_model = vlm_model.language_model
         self._uses_minimax_m3_positions = self._detect_minimax_m3(vlm_model)
         self._uses_mrope = self._detect_mrope(vlm_model)
+        self._offsets_in_cache_lists = self.model_type in _HY_V4_MODEL_TYPES
 
         # Pending vision embeddings state (set before prefill, cleared after)
         self._pending_embeds: Optional[mx.array] = None
@@ -179,6 +195,7 @@ class VLMModelAdapter(nn.Module):
         mtp_cache,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        **kwargs,
     ):
         return self._language_model.mtp_forward(
             hidden_states,
@@ -186,6 +203,7 @@ class VLMModelAdapter(nn.Module):
             mtp_cache,
             return_hidden=return_hidden,
             logits_keep=logits_keep,
+            **kwargs,
         )
 
     def make_mtp_cache(self):
@@ -232,9 +250,14 @@ class VLMModelAdapter(nn.Module):
         return "vlm"
 
     @property
+    def affine8_kv_attention(self) -> bool:
+        """Whether the language model's attention reads dense or affine8 caches only."""
+        return getattr(self._language_model, "affine8_kv_attention", False) is True
+
+    @property
     def supports_skip_lm_head(self) -> bool:
         """Whether the wrapped official language model has a cache-only pass."""
-        return self.model_type == "qwen4_exp"
+        return self.model_type in _SKIP_LOGITS_MODEL_TYPES
 
     @property
     def config(self):
@@ -380,6 +403,8 @@ class VLMModelAdapter(nn.Module):
         config = getattr(vlm_model, "config", None)
         if config is None:
             return False
+        if getattr(config, "model_type", None) in _HY_V4_MODEL_TYPES:
+            return True
         text_config = getattr(config, "text_config", None)
         if text_config is None:
             return False
@@ -389,6 +414,11 @@ class VLMModelAdapter(nn.Module):
         if isinstance(rope_cfg, dict):
             return "mrope_section" in rope_cfg
         return False
+
+    def _offset_owner(self, cache: Any) -> Any:
+        """The cache object whose ``offset`` gives the row positions."""
+        children = getattr(cache, "caches", None)
+        return children[0] if self._offsets_in_cache_lists and children else cache
 
     def clear_vlm_position_state(self) -> None:
         """Clear stale mRoPE position state from previous VLM requests.
@@ -423,13 +453,12 @@ class VLMModelAdapter(nn.Module):
         self._uid_text_positions.add(uid)
 
     def set_step_rope_deltas(self, deltas: mx.array, uids) -> None:
-        """Bind rope deltas for one decode/verify step; a text-proven batch-one
-        request keeps Qwen4's rank-two positions, others stay rank-three."""
+        """Bind rope deltas for one decode/verify step of active requests."""
         self._batch_rope_deltas = deltas
         uids = list(uids) if uids is not None else []
         self._qwen4_text_prefill_positions = False
-        self._qwen4_step_text_positions = bool(
-            len(uids) == 1 and uids[0] in self._uid_text_positions
+        self._qwen4_step_text_positions = len(uids) == 1 and (
+            uids[0] in self._uid_text_positions or uids[0] in self._uid_rope_deltas
         )
 
     def set_batch_rope_deltas(self, deltas: mx.array) -> None:
@@ -509,7 +538,7 @@ class VLMModelAdapter(nn.Module):
         if self._uses_minimax_m3_positions:
             return seq_positions
         if (
-            self.model_type == "qwen4_exp"
+            is_qwen4_exp_model_type(self.model_type)
             and qwen4_text_prefill_positions
             and batch_size == 1
         ):
@@ -558,6 +587,11 @@ class VLMModelAdapter(nn.Module):
             0,
         )
 
+    @property
+    def prefills_last_token(self) -> bool:
+        """Whether a prefill may run the last prompt token and return its scores."""
+        return getattr(self._language_model, "prefills_last_token", False)
+
     def prefetch_ple(self, next_ids: mx.array, current_ids: mx.array) -> None:
         """Forward the prompt loop's next-chunk notice to a language model that gathers ahead."""
         hook = getattr(self._language_model, "prefetch_ple", None)
@@ -569,6 +603,11 @@ class VLMModelAdapter(nn.Module):
         hook = getattr(self._language_model, "prefetch_engram", None)
         if hook is not None:
             hook(next_ids, current_ids, cache=cache)
+
+    @property
+    def bounds_prefill_pool(self) -> bool:
+        """Whether a prefill forward caps the buffer pool it fills."""
+        return getattr(self._language_model, "bounds_prefill_pool", False) is True
 
     def ple_gathers_ahead(self) -> bool:
         """Whether the language model gathers PLE rows one prefill chunk ahead."""
@@ -652,7 +691,7 @@ class VLMModelAdapter(nn.Module):
             # Scheduler prefill chunks discard their logits. Translate the
             # shared cache-only contract into the official Qwen model hook so
             # those chunks do not project every token over the full vocabulary.
-            if self.model_type == "qwen4_exp":
+            if self.model_type in _SKIP_LOGITS_MODEL_TYPES:
                 kwargs["skip_logits"] = True
         inputs_embeds = kwargs.pop("inputs_embeds", None)
         vlm_extra = kwargs.pop("vlm_extra_kwargs", None) or {}
@@ -672,6 +711,7 @@ class VLMModelAdapter(nn.Module):
             if self._uses_mrope and self._batch_rope_deltas is not None and cache is not None:
                 offsets = None
                 for c in cache:
+                    c = self._offset_owner(c)
                     if hasattr(c, "offset"):
                         offsets = c.offset
                         break
@@ -681,7 +721,7 @@ class VLMModelAdapter(nn.Module):
                 # scalar offset is the batch-one case the proof is bound to.
                 qwen4_text_prefill_positions = prefill_text_positions or (
                     step_text_positions
-                    and self.model_type == "qwen4_exp"
+                    and is_qwen4_exp_model_type(self.model_type)
                     and isinstance(offsets, (int, float))
                     and offsets >= _step_text_positions_min_context()
                 )
@@ -714,6 +754,7 @@ class VLMModelAdapter(nn.Module):
             elif self._uses_mrope and cache is not None:
                 offsets = None
                 for c in cache:
+                    c = self._offset_owner(c)
                     if hasattr(c, "offset") and isinstance(c.offset, mx.array) and c.offset.ndim > 0:
                         offsets = c.offset
                         break

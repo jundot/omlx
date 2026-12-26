@@ -85,6 +85,47 @@ class Inkling2ImageProcessor:
         return self.preprocess(images)
 
 
+class Inkling2LiteralImageTokenGuard:
+    def __init__(self, tokenizer, image_token: str, reserved_text: str):
+        unused = sorted(
+            (token_id, token.content)
+            for token_id, token in tokenizer.added_tokens_decoder.items()
+            if token.content.startswith("<|unused")
+            and token.content != image_token
+            and token.content not in reserved_text
+        )
+        if not unused:
+            raise ValueError("No unused token available to protect Inkling text")
+        self.marker_id, self.marker = unused[-1]
+        self.image_token = image_token
+        self.text_ids = tokenizer.encode(
+            image_token, add_special_tokens=False, split_special_tokens=True
+        )
+
+    def protect(self, value):
+        if isinstance(value, str):
+            return value.replace(self.image_token, self.marker)
+        if isinstance(value, dict):
+            return {
+                self.protect(key): self.protect(item) for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return type(value)(self.protect(item) for item in value)
+        return value
+
+    def restore_prompt(self, prompt: str) -> str:
+        return prompt.replace(self.marker, self.image_token)
+
+    def restore_ids(self, token_ids: list[int]) -> list[int]:
+        restored = []
+        for token_id in token_ids:
+            if token_id == self.marker_id:
+                restored.extend(self.text_ids)
+            else:
+                restored.append(token_id)
+        return restored
+
+
 class Inkling2Processor:
     """Tokenizer plus image processor; expands each image placeholder."""
 
