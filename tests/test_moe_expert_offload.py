@@ -253,11 +253,20 @@ class TestApplyAndForward:
         mx.synchronize()
         return switch, glu
 
-    def test_verify_finishes_mixed_expert_reads_on_forward_error(self, native_switch):
+    @pytest.mark.parametrize(
+        "routes",
+        [
+            [[[7, 9], [9, 6], [12, 7]]],
+            [[[7, 9], [12, 6]], [[9, 7], [6, 12]]],
+        ],
+    )
+    def test_verify_finishes_mixed_expert_reads_on_forward_error(
+        self, native_switch, routes
+    ):
         switch, glu = native_switch
         cache = switch.cache
-        x = mx.random.normal((1, 3, 512)).astype(mx.bfloat16)
-        ids = mx.array([[[7, 9], [9, 6], [12, 7]]], dtype=mx.uint32)
+        ids = mx.array(routes, dtype=mx.uint32)
+        x = mx.random.normal((*ids.shape[:2], 512)).astype(mx.bfloat16)
         with (
             pytest.raises(RuntimeError, match="later layer"),
             moe_verify_gather.read_scope(True),

@@ -6776,10 +6776,13 @@ class LanguageModel(Qwen3_5LanguageModel):
         elif mtp_capture:
             kwargs["capture_layer_ids"] = []
         verify = return_hidden and (mtp_capture or drafter is not None)
-        single_token = (
-            inputs_embeds is None
-            and inputs is not None
-            and tuple(inputs.shape) == (1, 1)
+        text_ids = inputs_embeds is None and inputs is not None
+        single_token = text_ids and tuple(inputs.shape) == (1, 1)
+        batched_decode = (
+            text_ids
+            and cache is not None
+            and inputs.shape[0] > 1
+            and (inputs.shape[1] == 1 or mtp_capture)
         )
         # One-row windows (the activation step, depth-0 cycles) have no draft to
         # reject, so they run the serial decode step rather than a verify forward.
@@ -6798,7 +6801,9 @@ class LanguageModel(Qwen3_5LanguageModel):
         try:
             with (
                 half_products.scope(0 if inputs is None else inputs.shape[-1]),
-                moe_verify_gather.read_scope(single_token or _row_exact_verify_armed()),
+                moe_verify_gather.read_scope(
+                    single_token or batched_decode or _row_exact_verify_armed()
+                ),
             ):
                 output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
             if observe:
