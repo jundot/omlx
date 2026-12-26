@@ -326,6 +326,85 @@ def test_sorted_small_route_sets_use_the_gather_gemv():
     assert mx.get_peak_memory() - base < 4 * out.nbytes
 
 
+@pytest.mark.parametrize("limit", [None, 2.0])
+def test_bailing_oqh_prefill_weighted_sum(monkeypatch, limit):
+    from omlx.oqh import runtime
+    from omlx.oqh.modules import OqhSwitchLinear
+    from omlx.patches import m5_gather_qmm
+    from tests.test_bailing_hybrid_patch import _load_patch_module, _minimal_config
+
+    bh = _load_patch_module()
+    config = _minimal_config(
+        hidden_size=256,
+        moe_intermediate_size=256,
+        num_experts=512,
+        num_experts_per_tok=8,
+        index_compress_ratio=4,
+        index_topk=16,
+        index_head_dim=8,
+        index_n_heads=2,
+        router_dtype="fp32",
+        expert_swiglu_limit_list=[limit],
+    )
+    moe = bh.SparseMoeBlock(bh.ModelArgs.from_dict(config))
+    glu = moe.switch_mlp
+    rng = np.random.default_rng(5)
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        proj = OqhSwitchLinear(256, 256, 512, 3, 256)
+        proj.weight = mx.array(rng.integers(0, 2**32, proj.weight.shape, np.uint32))
+        proj.rscale = mx.array(rng.uniform(0.01, 0.05, proj.rscale.shape), mx.bfloat16)
+        proj.oqh_signs = mx.ones((1, 256), mx.bfloat16)
+        setattr(glu, name, proj)
+    runtime._install_mlp(glu)
+    moe.eval()
+    x = mx.array(rng.standard_normal((1, 512, 256)) * 4, mx.bfloat16)
+    ids, scores = moe.gate(x)
+    assert scores.dtype == mx.float32
+    rotated = glu.oqh_rotated_input(x)
+    rows, idx, inv = switch_layers._gather_sort(mx.expand_dims(rotated, (-2, -3)), ids)
+    gate, up = (
+        m.matmul_rotated(rows, idx, sorted_indices=True)
+        for m in (glu.gate_proj, glu.up_proj)
+    )
+    proj = glu.down_proj
+    activation = fast.act_pair_had(gate, up, proj.signs, proj.block, limit)
+    down = proj.matmul_rotated(activation, idx, sorted_indices=True)
+    values = switch_layers._scatter_unsort(down, inv, ids.shape).squeeze(-2)
+    expected = (values * scores[..., None]).sum(axis=-2).astype(x.dtype)
+    calls = []
+    native = bh.weighted_sum
+
+    def record(sorted_rows, inverse, weights):
+        calls.append((sorted_rows, inverse, weights))
+        return native(sorted_rows, inverse, weights)
+
+    monkeypatch.setattr(bh, "weighted_sum", record)
+    mapped = []
+    original = m5_gather_qmm.sorted_gather_qmm_rows
+
+    def record_map(tokens, order, *args, **kwargs):
+        mapped.append((tokens.shape[0], order.shape[0]))
+        return original(tokens, order, *args, **kwargs)
+
+    monkeypatch.setattr(m5_gather_qmm, "sorted_gather_qmm_rows", record_map)
+    actual = moe(x)
+    mx.eval(actual, expected)
+    if limit is None:
+        assert mapped == [(512, 4096), (512, 4096)]
+    assert len(calls) == 1
+    routed, order, weights = calls[0]
+    assert mx.array_equal(routed, down)
+    assert mx.array_equal(order, inv)
+    assert mx.array_equal(weights, scores)
+    assert actual.dtype == expected.dtype
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+    one = x[:, :1]
+    ids, scores = moe.gate(one)
+    ref = (glu(one, ids) * scores[..., None]).sum(axis=-2).astype(x.dtype)
+    assert mx.array_equal(moe(one), ref)
+    assert len(calls) == 1
+
+
 def test_fused_switch_glu_serves_mlx_vlm_and_weighted_sum_callers():
     from mlx_vlm.models.switch_layers import SwitchGLU
 

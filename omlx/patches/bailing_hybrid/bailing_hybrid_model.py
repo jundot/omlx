@@ -10,14 +10,19 @@ from typing import Any, Dict, Optional, Tuple, Union
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
+from omlx.patches import m5_gather_qmm
+from omlx.patches.bailing_hybrid.csa import csa_prefill, supports_csa_prefill
 from omlx.patches.bailing_hybrid.kda_decode import bailing_kda_decode_step
+from omlx.patches.bailing_hybrid.reduce import weighted_sum
 from omlx.patches.mlx_lm_mtp import (
     get_mtp_depth,
     is_mtp_active,
     is_mtp_depth_fixed,
     prompt_priming,
 )
+from omlx.patches.moe_routes import sort_routes
 
 from .activations import swiglu
 from .base import (
@@ -358,6 +363,10 @@ class CSAIndexer(nn.Module):
         q = self._rotate(q.transpose(0, 2, 1, 3), cos, sin)
         weights = self.weights_proj(x).astype(mx.float32).transpose(0, 2, 1)
         outputs = []
+        fused = not holes and supports_csa_prefill(
+            query, key, self.rotary_dim, (self.budget + 1) * self.ratio - 1
+        )
+        token_ids, masks = [], []
         # Bound the gathered latent keys, not just the indexer score matrix.
         chunk = max(1, 64 // batch)
         for first, limit in zip(boundaries, boundaries[1:]):
@@ -377,6 +386,10 @@ class CSAIndexer(nn.Module):
                 )
                 if visible is not None:
                     keep = keep & mx.take_along_axis(visible, ids, axis=-1)
+                if fused:
+                    token_ids.append(ids)
+                    masks.append(keep)
+                    continue
                 selected = mx.take_along_axis(key, ids[..., None], axis=2)
                 rows = query[:, :, i:j].transpose(0, 2, 1, 3).astype(mx.float32)
                 logits = rows @ selected.astype(mx.float32).swapaxes(-1, -2) * scale
@@ -386,6 +399,14 @@ class CSAIndexer(nn.Module):
                     query.dtype
                 )
                 outputs.append(probs @ selected[..., : -self.rotary_dim])
+        if fused:
+            return csa_prefill(
+                query,
+                key,
+                mx.concatenate(token_ids, axis=1),
+                mx.concatenate(masks, axis=1),
+                scale,
+            ).transpose(0, 2, 1, 3)
         return mx.concatenate(outputs, axis=1).transpose(0, 2, 1, 3)
 
 
@@ -982,6 +1003,34 @@ class Gate(nn.Module):
         )
 
 
+def _prefill_experts(glu, x, ids, weights):
+    rotated = glu.oqh_rotated_input(x)
+    tokens, row_map, idx, inverse = sort_routes(mx.expand_dims(rotated, (-2, -3)), ids)
+    routed = None
+    if "rscale" in glu.gate_proj and "rscale" in glu.up_proj:
+        gu = [
+            m5_gather_qmm.sorted_gather_qmm_rows(
+                tokens,
+                row_map,
+                proj.weight,
+                proj.rscale,
+                None,
+                idx,
+                group_size=64,
+                bits=proj.bits,
+                mode="oqh",
+            )
+            for proj in (glu.gate_proj, glu.up_proj)
+        ]
+        if all(y is not None for y in gu):
+            down = glu.down_proj
+            act = oqh_fast.act_pair_had(*gu, down.signs, down.block, glu._oqh_limit)
+            routed = down.matmul_rotated(act, idx, sorted_indices=True)
+    if routed is None:
+        routed = glu.oqh_experts(tokens[row_map], idx, sorted_indices=True)
+    return weighted_sum(routed, inverse, weights)
+
+
 class SparseMoeBlock(nn.Module):
     def __init__(self, args: ModelArgs, layer_idx: int = 0):
         super().__init__()
@@ -1011,8 +1060,22 @@ class SparseMoeBlock(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         topk_idx, topk_weight = self.gate(x)
-        out = self.switch_mlp(x, topk_idx)
-        out = (out * topk_weight[..., None]).sum(axis=-2).astype(out.dtype)
+        if (
+            x.shape[-2] >= 512
+            and x.shape[-1] % 4 == 0
+            and not self.training
+            and self.gate.fp32_router
+            and self.num_experts_per_tok == 8
+            and x.dtype == mx.bfloat16
+            and topk_weight.dtype == mx.float32
+            and hasattr(self.switch_mlp, "oqh_experts")
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            out = _prefill_experts(self.switch_mlp, x, topk_idx, topk_weight)
+        else:
+            out = self.switch_mlp(x, topk_idx)
+            out = (out * topk_weight[..., None]).sum(axis=-2).astype(out.dtype)
         if self.shared_experts is not None:
             out = out + self.shared_experts(x)
         return out

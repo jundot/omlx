@@ -12,6 +12,7 @@ from mlx_lm.utils import load_model
 from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 from mlx_vlm.utils import process_inputs
 
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.models.vlm import VLMModelAdapter
 from omlx.oq import quantize_oq_streaming
 from omlx.patches.bailing_moe_v3_vl import vlm
@@ -109,6 +110,67 @@ def test_ling33_sparse_attention_keeps_unfinished_group_across_decode():
     decoded = [attention(x[:, i : i + 1], cache=cache) for i in range(11, 15)]
     assert mx.allclose(mx.concatenate([prefix, *decoded], axis=1), full, atol=1e-5)
     assert cache.offset == 15
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="requires NAX")
+def test_ling33_csa_prefill_rejects_uint32_key_offset_wrap():
+    q = mx.zeros((1, 64, 2, 576), dtype=mx.bfloat16)
+    row = mx.zeros((1, 1, 1, 576), dtype=q.dtype)
+    safe = mx.broadcast_to(row, (1, 1, 7_456_540, 576))
+    overflow = mx.broadcast_to(row, (1, 1, 7_456_541, 576))
+    assert bailing_hybrid.supports_csa_prefill(q, safe, 64, 2051)
+    assert not bailing_hybrid.supports_csa_prefill(q, overflow, 64, 2051)
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="requires NAX")
+@pytest.mark.parametrize("tf32", [0, 1])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_ling33_indexed_prefill_matches_masked_attention(dtype, tf32):
+    mx.random.seed(76)
+    q = mx.random.normal((1, 64, 4, 576)).astype(dtype)
+    k = mx.random.normal((1, 1, 4096, 576)).astype(dtype)
+    ids = (mx.arange(4 * 2051).reshape(1, 4, 2051) * 13) % 4096
+    pos = mx.arange(2051)
+    keep = mx.stack([pos < 0, pos == 2050, pos % 3 != 1, pos < 2049])[None]
+    scale = 192**-0.5
+    assert bailing_hybrid.supports_csa_prefill(q, k, 64, 2051)
+    assert not bailing_hybrid.supports_csa_prefill(q, k, 64, 4097)
+    assert not bailing_hybrid.supports_csa_prefill(q[:, :, :1], k, 64, 2051)
+    with mx.config.scoped_update(MLX_ENABLE_TF32=tf32):
+        actual = bailing_hybrid.csa_prefill(q, k, ids, keep, scale)
+        selected = mx.take_along_axis(k, ids[..., None], axis=2)
+        keys = selected.astype(mx.float32).swapaxes(-1, -2)
+        logits = q.swapaxes(1, 2).astype(mx.float32) @ keys
+        mask = keep[:, :, None, :]
+        probs = mx.softmax(mx.where(mask, logits * scale, -1e30), axis=-1)
+        expected = mx.where(mask, probs, 0).astype(dtype) @ selected[..., :512]
+        assert actual.shape == expected.shape and actual.dtype == dtype
+        assert mx.all(actual[:, 0] == 0)
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="requires NAX")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_ling33_indexed_prefill_rounds_after_normalizing_across_tiles(dtype):
+    q = mx.zeros((1, 64, 2, 576), dtype=dtype)
+    k = mx.zeros((1, 1, 35, 576), dtype=dtype)
+    k[:, :, 0, 0] = 3
+    k[:, :, 16, 0] = 1
+    k[:, :, 34, 0] = 1
+    # The large products must cancel before the final unit enters the dot.
+    q[:, :, 1, 8] = 8192
+    q[:, :, 1, 288] = 8192
+    q[:, :, 1, 575] = 1
+    k[:, :, 34, 8] = 4096
+    k[:, :, 34, 288] = -4096
+    k[:, :, 34, 575] = 1
+    ids = mx.broadcast_to(mx.arange(35), (1, 2, 35))
+    keep = (ids == 0) | (ids == 16) | (ids == 34)
+    actual = bailing_hybrid.csa_prefill(q, k, ids, keep, 1.0)
+    logits = mx.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    probs = mx.softmax(logits, axis=-1).astype(dtype)
+    expected = probs @ mx.array([[3], [1], [1]], dtype=dtype)
+    assert mx.all(actual[0, :, :, 0] == expected)
 
 
 def test_ling33_indexer_excludes_low_scoring_group_but_not_partial_tail():

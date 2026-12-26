@@ -978,6 +978,25 @@ def test_plain_row_map_of_routed_tokens(mode, bits, gs, tokens, top_k, E):
     _assert_bitwise(got, ref)
 
 
+@needs_nax
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_oqh_mapped_rows_match_materialized(installed, bits):
+    experts, n, k = len(_COUNTS), 128, 256
+    wq, _, _, _ = _quantized(experts, n, k, "affine", bits, 64, mx.bfloat16)
+    scales = mx.random.uniform(0.01, 0.05, (experts, n), key=mx.random.key(3)).astype(
+        mx.bfloat16
+    )
+    _, idx = _rows(_COUNTS, k, mx.bfloat16)
+    x_tok = _token_rows(53, k, mx.bfloat16)
+    row_map = _row_map(idx.size, x_tok.shape[0])
+    got = patch_mod.sorted_gather_qmm_rows(
+        x_tok, row_map, wq, scales, None, idx, group_size=64, bits=bits, mode="oqh"
+    )
+    ref = patch_mod.oqh_sorted_gather_qmm(x_tok[row_map], wq, scales, idx, bits)
+    assert got is not None and ref is not None
+    _assert_bitwise(got, ref)
+
+
 @pytest.mark.parametrize("tokens", [50, 400])
 def test_sort_routes_matches_mlx_lm_gather_sort(tokens):
     from mlx_lm.models.switch_layers import _gather_sort

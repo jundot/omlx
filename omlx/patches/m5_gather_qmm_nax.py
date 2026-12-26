@@ -1231,9 +1231,9 @@ _FP8_MM_Q = ("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};")
 _FP8_SOURCE = _mm_source(*_FP8_MM_Q, mapped=False)
 _FP8_MAP_SOURCE = _mm_source(*_FP8_MM_Q, mapped=True)
 
-_ROW_SOURCE = _mm_source(
-    "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
-)
+_ROW_MM_Q = ("using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};")
+_ROW_SOURCE = _mm_source(*_ROW_MM_Q, mapped=False)
+_ROW_MAP_SOURCE = _mm_source(*_ROW_MM_Q, mapped=True)
 
 # ---------------------------------------------------------------------------
 # Gate/up activation epilogue
@@ -1606,6 +1606,7 @@ def _get_kernel(kind: str):
                 "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
                 "fp8_map": ("omlx_gqmm_mxfp8_map", _FP8_MAP_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
+                "row_map": ("omlx_gqmm_oqh_row_map", _ROW_MAP_SOURCE),
             }[kind]
             kernel = mx.fast.metal_kernel(
                 name=name,
@@ -1749,8 +1750,6 @@ def _launch(
 ):
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
-    if row_map is not None and not epi and kind not in ("affine", "fp", "fp8"):
-        return None
     if epi:
         if mode == "affine" and up is not None:
             kind = "affine_split_act"
@@ -1869,6 +1868,11 @@ def _canary_problem(dtype, mode, bits, group_size, N, K, x_scale=0.5):
     return wq, scales, biases, wd, x, idx
 
 
+def _canary_row_scales(shape, dtype):
+    steps = mx.random.randint(8, 16, shape, key=mx.random.key(5))
+    return (steps.astype(mx.float32) / 512).astype(dtype)
+
+
 def _self_test(key: tuple) -> Optional[bool]:
     """Run one kernel instantiation on a small canary.
 
@@ -1888,8 +1892,7 @@ def _self_test(key: tuple) -> Optional[bool]:
         )
         kernel_scales, kernel_biases = scales, biases
         if mode == "oqh":
-            steps = mx.random.randint(8, 16, scales.shape[:2], key=mx.random.key(5))
-            kernel_scales = (steps.astype(mx.float32) / 512).astype(dtype)
+            kernel_scales = _canary_row_scales(scales.shape[:2], dtype)
             kernel_biases = None
             scales = mx.repeat(kernel_scales[..., None], K // group_size, axis=-1)
             biases = scales * -((2**bits - 1) / 2)
@@ -2116,9 +2119,13 @@ def _self_test_map(key: tuple) -> bool | None:
     try:
         m = sum(_CANARY_COUNTS)
         t = m // 3
+        ref_mode = "affine" if mode == "oqh" else mode
         wq, scales, biases, _, _, idx = _canary_problem(
-            dtype, mode, bits, group_size, n, k
+            dtype, ref_mode, bits, group_size, n, k
         )
+        if mode == "oqh":
+            scales = _canary_row_scales(scales.shape[:2], dtype)
+            biases = None
         x_tok = (mx.random.normal((t, 1, k), key=mx.random.key(0x70D))).astype(dtype)
         row_map = ((mx.arange(m, dtype=mx.uint32) * 7 + 3) % t).astype(mx.uint32)
         tail = (idx, group_size, bits, mode, plan, None)
