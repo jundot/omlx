@@ -5728,6 +5728,8 @@ def _metal_max_buffer_bytes() -> int:
 _METAL_MAX_BUFFER = _metal_max_buffer_bytes()
 _QUANTIZE_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 4)
 _LOAD_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 2)
+# The weighted search holds about 60 bytes per element.
+_WEIGHTED_QUANTIZE_CHUNK_ELEMS = 1 << 23
 
 
 class _VirtualTensor(NamedTuple):
@@ -6559,6 +6561,9 @@ def _source_imatrix_signature(
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
     elif model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE):
         signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
+    elif str(config.get("model_type", "")).lower() == "muse_glimmer":
+        # Older caches have no entry for the untied output head.
+        signature["layer_walk"] = "muse_glimmer_lm_head_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
@@ -7365,6 +7370,7 @@ def _quantize_chunked(w, group_size, bits, mode, importance=None):
     if importance is not None and _importance_is_uniform(importance):
         importance = None
     if importance is not None and mode == "affine":
+        max_elems = min(max_elems, _WEIGHTED_QUANTIZE_CHUNK_ELEMS)
         if not isinstance(w, _LazyTensor) and w.size <= max_elems:
             return _weighted_affine_quantize(w, group_size, bits, importance)
         orig = tuple(w.shape)
@@ -10285,7 +10291,7 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type not in ("glm5_next", "flint", *_HY_V4_MODEL_TYPES):
+    if model_type not in ("glm5_next", "flint", "muse_glimmer", *_HY_V4_MODEL_TYPES):
         return False
     language_model = getattr(model, "language_model", None)
     core = getattr(language_model, "model", None)
@@ -11398,9 +11404,8 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
         collapse = _streamed_hy_v4_hc_head(plan, config)
     head_weight = plan.pop(head_key)
     norm_weight = plan.pop(norm_key)
-    text_config = config.get("text_config") or config
     hidden_size = int(head_weight.shape[1])
-    norm = nn.RMSNorm(hidden_size, eps=float(text_config.get("rms_norm_eps") or 1e-6))
+    norm = nn.RMSNorm(hidden_size, eps=_stream_final_norm_eps(config))
     norm.weight = norm_weight
     head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
     head.weight = head_weight
@@ -11866,7 +11871,7 @@ def _collect_imatrix_streaming(
             is_qwen4_exp
             or is_glm5_next
             or is_hy_v4
-            or _stream_source_model_type(config) == "flint"
+            or _stream_source_model_type(config) in ("flint", "muse_glimmer")
         ):
             if is_qwen4_exp:
                 head_entries = _collect_streamed_qwen4_exp_final(
@@ -13390,6 +13395,15 @@ class _StreamedHead(nn.Module):
         return self._tail(hidden)
 
 
+def _stream_final_norm_eps(config: dict) -> float:
+    if _stream_source_model_type(config) == "muse_glimmer":
+        from mlx_vlm.models.muse_glimmer.config import ModelConfig
+
+        return float(ModelConfig.from_dict(config).text_config.rms_norm_eps)
+    text = config.get("text_config") or config
+    return float(text.get("rms_norm_eps") or 1e-6)
+
+
 def _streamed_output_head(source, config: dict) -> nn.Module:
     model_type = _stream_source_model_type(config)
     if is_qwen4_exp_model_type(model_type):
@@ -13410,12 +13424,7 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
 
         glimmer = ModelConfig.from_dict(config).text_config
     width = int(weight.shape[1])
-    eps = (
-        float(glimmer.rms_norm_eps)
-        if glimmer is not None
-        else float(text.get("rms_norm_eps") or 1e-6)
-    )
-    norm = nn.RMSNorm(width, eps=eps)
+    norm = nn.RMSNorm(width, eps=_stream_final_norm_eps(config))
     norm.weight = plan.pop(f"{base}model.norm.weight")
     if model_type == "minimax_m3_vl" and text.get("use_gemma_norm", True):
         norm.weight = 1.0 + norm.weight.astype(mx.float32)
