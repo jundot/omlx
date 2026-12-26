@@ -47,7 +47,9 @@ import struct
 import mlx.core as mx
 
 from ..utils.hardware import get_apple_gpu_generation, get_gpu_core_count
+from . import live_rows
 from .qwen35_verify_qmm import is_row_exact_armed
+from .row_exact_qmv import MAX_ROWS as ROW_EXACT_MAX_ROWS
 
 logger = logging.getLogger(__name__)
 
@@ -1014,6 +1016,10 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         # the tile kernels below round probabilities
                         # differently.
                         out = row_exact_causal_sdpa(queries, keys, values, scale, limit)
+                    elif live_rows.active(q_len):
+                        # Invariant: a row past the live count holds undefined keys and values.
+                        # - The tile kernels multiply them by zero weights, so a NaN reaches live rows.
+                        out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     elif (
                         q_len <= _WIDE_MAX_ROWS
                         and keys.shape[-2] >= _GQA_MIN_KEYS
@@ -1023,6 +1029,10 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         out = _gqa_causal_sdpa(queries, keys, values, scale)
                     elif wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
                         out = _wide_causal_sdpa(queries, keys, values, scale)
+                    elif q_len > ROW_EXACT_MAX_ROWS:
+                        out = mx.fast.scaled_dot_product_attention(
+                            queries, keys, values, scale=scale, mask="causal"
+                        )
                     else:
                         out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     _log_engaged(queries.shape[-2])

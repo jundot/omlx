@@ -166,6 +166,22 @@ async def test_lora_adapter_is_checked_when_it_changes(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_rejected_type_override_leaves_the_pool_entry_type():
+    pool, entry = _failed_pool()
+    settings = ModelSettings(lora_adapter="/tmp/ling-adapter")
+
+    with pytest.raises(HTTPException, match="LoRA adapter") as rejected:
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(model_type_override="embedding"),
+        )
+
+    assert rejected.value.status_code == 400
+    assert (entry.model_type, entry.engine_type) == ("llm", "batched")
+
+
+@pytest.mark.asyncio
 async def test_loopcd_needs_a_looped_checkpoint_and_reloads_it():
     pool, entry = _failed_pool()
     settings = ModelSettings()
@@ -196,6 +212,51 @@ async def test_load_time_setting_change_clears_cached_failure():
     assert entry.load_failure_message is None
     assert entry.load_failure_at is None
     assert result["requires_reload"] is False
+
+
+@pytest.mark.asyncio
+async def test_pinned_reload_holds_the_pool_lock_against_requests(tmp_path):
+    (tmp_path / "ling").mkdir()
+    (tmp_path / "ling" / "config.json").write_text('{"model_type": "llama"}')
+    (tmp_path / "ling" / "model.safetensors").write_bytes(b"0" * 1024)
+    pool = EnginePool()
+    pool._get_final_ceiling = lambda: 0
+    pool.discover_models(str(tmp_path))
+    entry = pool._entries["ling"]
+    entry.engine = MagicMock()
+    entry.is_pinned = True
+
+    async def unload(model_id, **kwargs):
+        entry.engine = None
+        return True
+
+    pool.request_unload = unload
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def start():
+        started.set()
+        await release.wait()
+
+    engine = MagicMock()
+    engine.start = start
+    with (
+        patch("omlx.engine_pool.mx") as mock_mx,
+        patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+    ):
+        mock_mx.get_active_memory.return_value = 0
+        save = asyncio.create_task(
+            _update_settings(
+                pool,
+                ModelSettings(trust_remote_code=False),
+                admin_routes.ModelSettingsRequest(trust_remote_code=True),
+            )
+        )
+        await started.wait()
+        request = asyncio.create_task(pool.get_engine("ling"))
+        release.set()
+        assert await request is engine
+        assert (await save)["auto_reloaded"] is True
 
 
 @pytest.mark.asyncio
@@ -638,6 +699,8 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("minimax_m3_vl", True),
         ("MiniMax-M3", True),
         ("minimax_m2", False),
+        ("muse_glimmer", True),
+        ("muse_spark", False),
         ("llama", False),
         (None, False),
     ],
@@ -1032,6 +1095,19 @@ def test_output_token_caps_below_one_are_rejected(value):
         admin_routes.GlobalSettingsRequest(sampling_max_tokens=value)
 
 
+@pytest.mark.parametrize(
+    ("request_type", "field", "value"),
+    [
+        ("ModelSettingsRequest", "min_p", 99),
+        ("ModelSettingsRequest", "repetition_penalty", -1),
+        ("GlobalSettingsRequest", "sampling_repetition_penalty", -1),
+    ],
+)
+def test_invalid_sampling_defaults_are_rejected(request_type, field, value):
+    with pytest.raises(pydantic.ValidationError, match=field):
+        getattr(admin_routes, request_type)(**{field: value})
+
+
 def test_unknown_settings_fields_are_rejected_loudly():
     """Unknown keys must 422 instead of silently returning success:true."""
     import pydantic
@@ -1084,6 +1160,26 @@ def test_runtime_signature_gates_mtp_depth_on_lightning_mtp():
     assert pool._engine_runtime_signature(
         "m", depth_3_off
     ) == pool._engine_runtime_signature("m", depth_8_off)
+
+
+def test_runtime_signature_treats_an_unset_draft_quant_as_4_bit():
+    pool = EnginePool()
+
+    def signature(**fields):
+        settings = ModelSettings(
+            dflash_enabled=True, dflash_draft_model="/draft", **fields
+        )
+        return dict(pool._engine_runtime_signature("m", settings))
+
+    unset = signature()
+    assert unset == signature(
+        dflash_draft_quant_enabled=True,
+        dflash_draft_quant_weight_bits=4,
+        dflash_draft_quant_group_size=64,
+    )
+    off = signature(dflash_draft_quant_enabled=False)
+    assert unset != off
+    assert "dflash_draft_quant_weight_bits" not in off
 
 
 def test_runtime_signature_reloads_qwen35_family_for_a_yarn_window():
@@ -1229,3 +1325,38 @@ async def test_deleting_a_model_releases_its_helper():
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]
+
+
+def test_ane_prefill_budget_error_rejects_invalid_causal_combinations():
+    base = {
+        "qwen35_ane_prefill_enabled": True,
+        "qwen35_ane_prefill_fraction": 0.96,
+        "qwen35_ane_prefill_dual_ane": True,
+        "qwen35_ane_prefill_gdn": True,
+        "qwen35_ane_prefill_causal_pipeline": True,
+    }
+    assert admin_routes._ane_prefill_budget_error(base, "qwen3_5") is None
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_fused_down": True}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_cpu_enabled": True}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_dual_ane": False}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_gdn": False}, "qwen3_5"
+        )
+        is not None
+    )

@@ -1353,6 +1353,10 @@ class TestFilterUploadedSettings:
         other = _filter_uploaded_settings(settings, "llama")
         assert "a8_prefill_enabled" not in other
         assert not [k for k in other if k.startswith(("deepseek_v41_", "qwen4_"))]
+        assert "dflash_draft_quant_enabled" not in other
+        drafted = self._settings(dflash_enabled=True, dflash_draft_model="/draft")
+        on = _filter_uploaded_settings(drafted, "qwen4_moe")
+        assert on["dflash_draft_quant_enabled"] is True
 
     def test_grammar_body_is_dropped_but_the_toggle_is_kept(self):
         out = _filter_uploaded_settings(

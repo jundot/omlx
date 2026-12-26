@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Per-family hooks that split one prefill chunk at layer ``k``.
 
-The helper side keeps layers ``[0, k)`` and calls :meth:`StageAdapter.run_first`
-for each chunk. This Mac calls :meth:`StageAdapter.run_rest` with what came
+The helper side keeps layers ``[0, k)`` and calls :meth:`StageAdapter.run_group`
+for each group of chunks. This Mac calls :meth:`StageAdapter.run_rest` with what came
 back and then :meth:`StageAdapter.apply_state`. Arrays cross the link as flat
 ``{name: mx.array}`` dicts so the wire format stays family independent.
 """
@@ -12,14 +12,17 @@ from __future__ import annotations
 import json
 import re
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import cycle
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
+
+from ..utils.layer_pipeline import LayerPipeline
 
 Arrays = dict[str, mx.array]
 # Host arrays as they cross the link: (data, dtype name).
@@ -33,6 +36,23 @@ def language_tensor(tensor: str) -> bool:
     return tensor.removeprefix("model.").startswith("language_model.")
 
 
+def _header(file: Path) -> dict[str, Any]:
+    with open(file, "rb") as f:
+        (length,) = struct.unpack("<Q", f.read(8))
+        return json.loads(f.read(length))
+
+
+def in_mlx_format(model_path: str | Path) -> bool:
+    """Whether the checkpoint's files say they hold arrays as MLX saved them.
+
+    It parses the files itself: loading a model replaces ``safetensors.safe_open``
+    for a while, and this runs on another thread at the same time.
+    """
+    files = Path(model_path).expanduser().glob("*.safetensors")
+    headers = (_header(file).get("__metadata__") or {} for file in files)
+    return any(header.get("format") == "mlx" for header in headers)
+
+
 def _tensors(model_path: Path) -> dict[str, tuple[str, int]]:
     """File and bytes of each tensor, from the safetensors headers only."""
     index = model_path / "model.safetensors.index.json"
@@ -43,14 +63,22 @@ def _tensors(model_path: Path) -> dict[str, tuple[str, int]]:
     )
     tensors: dict[str, tuple[str, int]] = {}
     for name in files:
-        with open(model_path / name, "rb") as f:
-            (length,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(length))
-        for key, spec in header.items():
+        for key, spec in _header(model_path / name).items():
             if key != "__metadata__":
                 start, end = spec["data_offsets"]
                 tensors[key] = (name, end - start)
     return tensors
+
+
+def layer_tensors(adapter: Any, names: Iterable[str]) -> dict[int, dict[str, str]]:
+    """Of the checkpoint tensors ``names``, those the helper loads, by layer
+    and by name inside it."""
+    layers: dict[int, dict[str, str]] = {}
+    for tensor in names:
+        match = _LAYER.search(tensor)
+        if match and adapter.resident(tensor):
+            layers.setdefault(int(match.group(1)), {})[tensor[match.end() :]] = tensor
+    return layers
 
 
 @dataclass
@@ -81,6 +109,7 @@ class StageAdapter:
     contract = 1
     # Whether run_first/run_rest fill a Capture (block drafters need it).
     captures_layers = False
+    streams_layers = False
 
     def language_model(self, model: Any) -> Any:
         """The module that owns ``layers`` (the scheduler holds an adapter)."""
@@ -158,10 +187,13 @@ class StageAdapter:
                 files.add(name)
         return files
 
-    def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
+    def load_first(
+        self, path: str, k: int, a8_min_tokens: int | None = None, stream: Any = None
+    ) -> Any:
         """Helper: load layers ``[0, k)`` of a checkpoint; returns the module
         ``run_first`` takes. ``a8_min_tokens`` is the host model's A8 prefill
-        setting (None when off); families without A8 ignore it."""
+        setting (None when off); families without A8 ignore it. Families with
+        ``streams_layers`` hand their layers to ``stream``, a LayerStream."""
         raise NotImplementedError
 
     def job_feed(
@@ -188,6 +220,46 @@ class StageAdapter:
         Returns the tensors that cross the cut and the chunk's cache state
         for layers ``[0, k)``, both evaluated, and fills ``capture``.
         ``inputs`` is None only while warming the kernels.
+        """
+        return self.run_group(lm, cache, [(tokens, next_tokens, inputs, capture)])[0]
+
+    def run_group(
+        self, lm: Any, cache: list, chunks: list, stopped: Callable = lambda: False
+    ) -> list[tuple[Arrays, Arrays]]:
+        """Helper: run consecutive chunks, each layer on all of them before the
+        next layer, so a layer on disk is read once.
+
+        ``chunks`` holds what :meth:`run_first` takes after ``cache``. Returns
+        what it returns for each chunk, incomplete once ``stopped`` is true.
+        """
+        if not self.streams_layers:
+            return [self.run_first(lm, cache, *chunk) for chunk in chunks]
+        runs = [self.first_layers(lm, cache, *chunk) for chunk in chunks]
+        boundaries: list[Arrays] = [{} for _ in runs]
+        states: list[Arrays] = [{} for _ in runs]
+        pipeline = LayerPipeline() if len(runs) > 1 else None
+        for n, run in cycle(enumerate(runs)):
+            step = next(run, None)
+            if step is None or stopped():
+                break
+            boundaries[n], rows = step
+            if pipeline is not None:
+                # mlx: a slice keeps the whole cache buffer it was cut from.
+                rows = {name: mx.contiguous(value) for name, value in rows.items()}
+                pipeline.push(*boundaries[n].values(), *rows.values())
+            states[n].update(rows)
+        captured = [capture.out for *_, capture in chunks if capture is not None]
+        mx.eval(boundaries, states, captured)
+        return list(zip(boundaries, states))
+
+    def first_layers(
+        self, lm: Any, cache: list, *chunk: Any
+    ) -> Iterator[tuple[Arrays, Arrays]]:
+        """Helper: :meth:`run_first` in steps, for ``streams_layers`` families.
+
+        Yields where another chunk may run the layers this one has passed: the
+        tensors that would cross a cut there and the chunk's cache state for the
+        layers since the last yield.
         """
         raise NotImplementedError
 

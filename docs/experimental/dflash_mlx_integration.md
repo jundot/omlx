@@ -11,23 +11,24 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 | Family | Engine | Speculation |
 |---|---|---|
 | Qwen3.5 / Qwen3.6 / Qwen3.8 (`qwen3_5`, `qwen3_5_moe`) | VLM or text | concurrent rows |
-| Qwen4-35B-A3B (`qwen4_moe`) | VLM | concurrent rows with RadixArk/Qwen4-35B-A3B-Dflash2 |
+| Qwen4-35B-A3B (`qwen4_moe`) | VLM | concurrent rows with incoai/Qwen4-35B-A3B-DFlash2 |
+| Qwen3.8 Flash Next (`qwen4_exp`) | VLM | concurrent rows with incoai/Qwen3.8-Flash-Next-DFlash2 |
 | Qwen3, Qwen3-MoE (`qwen3`, `qwen3_moe`) | text | single row |
 | Laguna (`laguna`) | text | single row |
 | MiMo V2 (`mimo_v2`, `mimo_v2_flash`) | text | single row |
 | GLM-5.3 (`glm5_next`) | VLM | concurrent rows, block of at most 8 |
 | Gemma 4 (`gemma4`, `gemma4_unified`) | VLM | single row |
-| Muse Glimmer (`muse_glimmer`) | VLM | single row |
+| Muse Glimmer (`muse_glimmer`) | VLM | concurrent rows |
 | MiniCPM-V 4.7 (`minicpmv4_7`) | VLM | concurrent rows |
 
-"Single row" means a request speculates while it decodes alone; a batch of two or more decodes normally, since rows that accept different counts would need a ragged rollback of sliding-window caches. MiMo V2 checkpoints with the omnimodal vision sidecar load on the VLM engine and run without DFlash; other model types also load without DFlash and log a warning. The gate lives in `omlx/utils/model_loading.py` (`dflash_batched_supported`, `dflash_compatibility`).
+"Single row" means a request speculates while it decodes alone; a batch of two or more decodes normally, since rows that accept different counts need a per-row cache rollback that these targets do not enable. MiMo V2 checkpoints with the omnimodal vision sidecar load on the VLM engine and run without DFlash; other model types also load without DFlash and log a warning. The gate lives in `omlx/utils/model_loading.py` (`dflash_batched_supported`, `dflash_compatibility`).
 
 ## Settings
 
 | Setting | Meaning |
 |---|---|
 | `dflash_enabled`, `dflash_draft_model` | Turn DFlash on with a draft checkpoint (local path or discovered model id). Without a draft model, a draft bundled in the target's `dflash/` directory (MiMo V2) is used. |
-| `dflash_draft_quant_enabled`, `dflash_draft_quant_weight_bits`, `dflash_draft_quant_group_size` | Affine-quantize a bf16 draft at load. |
+| `dflash_draft_quant_enabled`, `dflash_draft_quant_weight_bits`, `dflash_draft_quant_group_size` | Affine-quantize a bf16 draft at load. On unless saved off (4-bit, group size 64). |
 | `dflash_block_size` | Block size (anchor plus proposals); clamped to the trained block and to the Lightning MTP verify limit (9). |
 | `dflash_verify_mode` | `adaptive` (default) lets the Lightning MTP depth controllers choose how many drafts of each block to verify from measured cost and acceptance; `dflash` and `off` verify the whole block. A stored `ddtree` loads as `adaptive`. |
 | `dflash_draft_window_size` | Context tokens the drafter attends to (default: the draft's `sliding_window`, else 2048). |
@@ -61,4 +62,4 @@ Draft checkpoints load through mlx-vlm's drafter classes (DFlash v1, DFlash2, La
 
 ## Tests
 
-See the "Batched DFlash drafter" section of `docs/TESTING.md`.
+`tests/test_dflash_batched.py` checks the batched drafters of each family against their mlx-vlm `draft_block`, and the `block_drafter` and drafter-target cases in `tests/test_mlx_lm_mtp_patch.py` check the Lightning MTP verify path with a drafter. Real acceptance and speed need a target checkpoint with its DFlash draft.
