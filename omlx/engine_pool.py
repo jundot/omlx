@@ -19,6 +19,7 @@ import gc
 import json
 import logging
 import time
+import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -350,6 +351,21 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
         generator.completion_batch_size = max(value, generator.prefill_batch_size)
     except Exception:
         logger.warning("Live decode cap update failed", exc_info=True)
+
+
+def _clear_traceback_locals(exc: BaseException) -> None:
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            if isinstance(current, AttributeError):
+                current.obj = None
+            if isinstance(current, BaseExceptionGroup):
+                pending += current.exceptions
+            pending += (current.__cause__, current.__context__)
 
 
 @dataclass
@@ -4761,6 +4777,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
@@ -4797,6 +4815,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
