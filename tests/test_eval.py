@@ -17,7 +17,11 @@ from omlx.eval.hellaswag import HellaSwagBenchmark
 from omlx.eval.humaneval import _execute_with_tests as humaneval_execute
 from omlx.eval.jmmlu import JMMLUBenchmark
 from omlx.eval.kmmlu import KMMLUBenchmark
-from omlx.eval.livecodebench import LiveCodeBenchBenchmark, _extract_code
+from omlx.eval.livecodebench import (
+    LiveCodeBenchBenchmark,
+    _check_takahashi_quest,
+    _extract_code,
+)
 from omlx.eval.mbpp import _execute_with_tests as mbpp_execute
 from omlx.eval.mmlu import MMLUBenchmark, _parse_choices
 from omlx.eval.sandbox import limited_python_command
@@ -347,6 +351,88 @@ class TestLiveCodeBench:
             timeout=30,
         )
         assert result.stdout.split() == ["7", "x"], result.stderr
+
+    def test_functional_tolerates_float_rounding(self, lcb_items):
+        bench = LiveCodeBenchBenchmark()
+        item = lcb_items["3763"]
+        gold = (
+            "class Solution:\n"
+            "    def separateSquares(self, squares: List[List[int]]) -> float:\n"
+            "        half = sum(side * side for _, _, side in squares) / 2\n"
+            "        edges = [(y, side) for _, y, side in squares]\n"
+            "        edges += [(y + side, -side) for _, y, side in squares]\n"
+            "        area = width = last = 0\n"
+            "        for y, change in sorted(edges):\n"
+            "            if area + width * (y - last) >= half:\n"
+            "                return last + (half - area) / width\n"
+            "            area += width * (y - last)\n"
+            "            width += change\n"
+            "            last = y\n"
+        )
+        assert bench.check_answer(gold, item) is True
+        off = gold.replace("/ width", "/ width + 0.0001")
+        assert bench.check_answer(off, item) is False
+
+    @pytest.mark.parametrize(
+        ("answer", "accepted"),
+        [("83943898", True), ("83943899", False), ("83943899.0", False)],
+    )
+    def test_functional_int_reference_is_exact(self, lcb_items, answer, accepted):
+        code = (
+            "class Solution:\n"
+            "    def stringCount(self, n: int) -> int:\n"
+            f"        return {{4: 12, 10: {answer}}}[n]\n"
+        )
+        bench = LiveCodeBenchBenchmark()
+        assert bench.check_answer(code, lcb_items["3200"]) is accepted
+
+    def test_load_dataset_excludes_interactive(self, lcb_items):
+        assert "abc355_e" not in lcb_items
+        assert "abc337_e" not in lcb_items
+
+    def test_takahashi_quest_checker(self):
+        inp = (
+            "13\n1 2\n1 3\n1 1\n1 3\n1 2\n2 3\n1 3\n1 3\n2 3\n"
+            "1 3\n2 2\n2 3\n2 1\n"
+        )
+        exp = "3\n1 1 1 0 0 1 0 1\n"
+        assert _check_takahashi_quest(inp, exp, exp)
+        assert _check_takahashi_quest(inp, exp, "3\n1 1 1 0 0 0 1 1\n")
+        assert not _check_takahashi_quest(inp, exp, "4\n1 1 1 0 0 1 0 1\n")
+        assert not _check_takahashi_quest(inp, exp, "3\n0 0 0 0 0 0 0 0\n")
+
+        inp3 = (
+            "30\n1 25\n1 2\n1 10\n1 18\n2 18\n1 11\n2 11\n1 21\n1 6\n"
+            "2 2\n2 10\n1 11\n1 24\n1 11\n1 3\n1 2\n1 18\n2 25\n1 8\n"
+            "1 10\n1 11\n2 18\n2 10\n1 10\n2 2\n1 24\n1 10\n2 10\n1 25\n2 6\n"
+        )
+        exp3 = "4\n1 1 1 1 1 1 0 1 1 0 0 0 0 1 0 0 1 0 0 0\n"
+        official_alt = "4\n1 1 1 1 1 0 1 0 0 0 0 1 1 0 1 0 1 0 0 0\n"
+        assert _check_takahashi_quest(inp3, exp3, official_alt)
+
+        assert _check_takahashi_quest("4\n2 3\n1 4\n2 1\n1 2\n", "-1\n", "-1")
+        assert not _check_takahashi_quest(
+            "4\n2 3\n1 4\n2 1\n1 2\n", "-1\n", "3\n1 1\n"
+        )
+
+    def test_check_answer_uses_special_checker(self, lcb_items, monkeypatch):
+        import omlx.eval.livecodebench as lcb
+
+        item = lcb_items["abc333_e"]
+        by_input = {
+            item["inputs"][0]: "3\n1 1 1 0 0 0 1 1\n",
+            item["inputs"][1]: "-1\n",
+            item["inputs"][2]: item["outputs"][2],
+        }
+        monkeypatch.setattr(
+            lcb,
+            "_execute_code",
+            lambda code, stdin_input="": (by_input[stdin_input], True, ""),
+        )
+        assert LiveCodeBenchBenchmark().check_answer("pass", item) is True
+
+        by_input[item["inputs"][0]] = "3\n0 0 0 0 0 0 0 0\n"
+        assert LiveCodeBenchBenchmark().check_answer("pass", item) is False
 
 
 @pytest.fixture
