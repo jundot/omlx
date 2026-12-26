@@ -2,7 +2,10 @@
 """Tokenizer and Pixtral multimodal processor loading for Mistral Large 5."""
 
 import base64
+import contextlib
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,7 @@ CHAT_TEMPLATE = """\
     {%- set effort = 'low' -%}
 {%- endif -%}
 {%- set ns = namespace(first_user=true) -%}
+{%- set keep_thinking = not (preserve_thinking is defined and preserve_thinking is false) -%}
 {%- for message in messages -%}
     {%- if message['role'] == 'system' -%}
         {{- '[SYSTEM_PROMPT]' -}}
@@ -71,14 +75,15 @@ CHAT_TEMPLATE = """\
         {%- endif -%}
         {{- '[/INST]' -}}
     {%- elif message['role'] == 'assistant' -%}
-        {%- if message.get('reasoning_content') -%}
+        {%- set keep_this_thinking = keep_thinking or (loop.last and ((continue_final_message is defined and continue_final_message) or 'CONTINUE_FINAL_MESSAGE_TAG' in (message.get('content') | string))) -%}
+        {%- if keep_this_thinking and message.get('reasoning_content') -%}
             {{- '[THINK]' + message['reasoning_content'] + '[/THINK]' -}}
         {%- endif -%}
         {%- if message.get('content') is string and message['content'] -%}
             {{- message['content'] -}}
         {%- elif message.get('content') is iterable -%}
             {%- for chunk in message['content'] -%}
-                {%- if chunk['type'] == 'thinking' -%}
+                {%- if keep_this_thinking and chunk['type'] == 'thinking' -%}
                     {{- '[THINK]' + chunk['thinking'] + '[/THINK]' -}}
                 {%- elif chunk['type'] == 'text' -%}
                     {{- chunk['text'] -}}
@@ -112,6 +117,133 @@ CHAT_TEMPLATE = """\
     {%- endif -%}
 {%- endfor -%}
 """
+
+# Exact template written by older oMLX conversions. Keeping it lets
+# load_tokenizer refresh stale checkpoints without clobbering custom edits.
+_LEGACY_SHIPPED_TEMPLATE = (
+    CHAT_TEMPLATE.replace(
+        "{%- set ns = namespace(first_user=true) -%}\n"
+        "{%- set keep_thinking = not (preserve_thinking is defined and preserve_thinking is false) -%}\n",
+        "{%- set ns = namespace(first_user=true) -%}\n",
+    )
+    .replace(
+        "        {%- set keep_this_thinking = keep_thinking or (loop.last and ((continue_final_message is defined and continue_final_message) or 'CONTINUE_FINAL_MESSAGE_TAG' in (message.get('content') | string))) -%}\n",
+        "",
+    )
+    .replace(
+        "{%- if keep_this_thinking and message.get('reasoning_content') -%}",
+        "{%- if message.get('reasoning_content') -%}",
+    )
+    .replace(
+        "{%- if keep_this_thinking and chunk['type'] == 'thinking' -%}",
+        "{%- if chunk['type'] == 'thinking' -%}",
+    )
+)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Replace a checkpoint's chat template without exposing a partial write.
+
+    Resolves symlinks and preserves the target file's mode so refreshing a
+    shared or symlinked checkpoint does not break permissions.
+    """
+    target = Path(os.path.realpath(path))
+    stat = target.stat()
+    mode = stat.st_mode & 0o7777
+    if stat.st_nlink > 1:
+        # An atomic replace would leave the other hardlinks on the old text.
+        target.write_text(text, encoding="utf-8")
+        return
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        delete=False,
+    ) as handle:
+        tmp = Path(handle.name)
+        try:
+            os.chmod(tmp, mode)
+            handle.write(text)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_template_json(path: Path) -> dict | None:
+    """Return the parsed JSON sidecar if it has a string ``chat_template``."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("chat_template"), str):
+        return data
+    return None
+
+
+def _refresh_shipped_chat_template(path: Path) -> str | None:
+    """Return the effective chat template, refreshing an exact oMLX-shipped one.
+
+    Uses the same source priority as ``load_chat_template`` (``chat_template.json``,
+    ``chat_template.jinja``, ``tokenizer_config.json``), skipping unreadable or
+    non-dict JSON sidecars. Inactive sidecars are only refreshed when they carry
+    the same shipped template, to keep model discovery's detection consistent
+    without touching custom templates.
+    """
+    json_path = path / "chat_template.json"
+    jinja_path = path / "chat_template.jinja"
+    tc_path = path / "tokenizer_config.json"
+
+    json_data = _read_template_json(json_path)
+    json_legacy = json_data is not None and (
+        json_data["chat_template"] == _LEGACY_SHIPPED_TEMPLATE
+    )
+    jinja_template = None
+    if jinja_path.exists():
+        with contextlib.suppress(OSError, ValueError):
+            jinja_template = jinja_path.read_text(encoding="utf-8")
+    jinja_legacy = jinja_template == _LEGACY_SHIPPED_TEMPLATE
+
+    # Priority matches load_chat_template: chat_template.json, then .jinja,
+    # then tokenizer_config.json (read by PreTrainedTokenizerFast).
+    if json_data is not None:
+        active = "json"
+    elif jinja_template is not None:
+        active = "jinja"
+    else:
+        active = "tokenizer_config"
+
+    if json_legacy:
+        json_data["chat_template"] = CHAT_TEMPLATE
+        with contextlib.suppress(OSError):
+            _write_text_atomic(
+                json_path,
+                json.dumps(json_data, indent=2, ensure_ascii=False) + "\n",
+            )
+    if jinja_legacy and (active == "jinja" or (active == "json" and json_legacy)):
+        with contextlib.suppress(OSError):
+            _write_text_atomic(jinja_path, CHAT_TEMPLATE)
+    if active == "json":
+        return CHAT_TEMPLATE if json_legacy else json_data["chat_template"]
+    if active == "jinja":
+        return CHAT_TEMPLATE if jinja_legacy else jinja_template
+    tc_data = _read_template_json(tc_path)
+    if tc_data is None:
+        return None
+    if tc_data["chat_template"] == _LEGACY_SHIPPED_TEMPLATE:
+        tc_data["chat_template"] = CHAT_TEMPLATE
+        with contextlib.suppress(OSError):
+            _write_text_atomic(
+                tc_path,
+                json.dumps(tc_data, indent=2, ensure_ascii=False) + "\n",
+            )
+        return CHAT_TEMPLATE
+    return tc_data["chat_template"]
 
 
 def _bytes_to_unicode() -> dict[int, str]:
@@ -284,7 +416,11 @@ def load_tokenizer(path: Path, *, trust_remote_code: bool = False) -> Any:
             fix_mistral_regex=True,
             trust_remote_code=trust_remote_code,
         )
-    load_chat_template(tokenizer, str(path))
+    refreshed = _refresh_shipped_chat_template(path)
+    if refreshed is None:
+        load_chat_template(tokenizer, str(path))
+    else:
+        tokenizer.chat_template = refreshed
     vocab = tokenizer.get_added_vocab()
     if "[THINK]" in vocab and "[/THINK]" in vocab:
         tokenizer.think_start_id = vocab["[THINK]"]
