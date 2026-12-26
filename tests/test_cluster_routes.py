@@ -402,8 +402,12 @@ def test_new_cluster_plans_follow_the_saved_lightning_mtp_setting(monkeypatch):
         routes._cluster_mtp(True, plain, None)
 
 
-def test_cluster_plan_follows_the_saved_engram_ssd_offload_setting(monkeypatch):
+@pytest.mark.parametrize(
+    "setting", ["deepseek_v41_engram_ssd_offload", "qwen4_ple_ssd_offload"]
+)
+def test_cluster_plan_follows_the_saved_table_ssd_offload_setting(monkeypatch, setting):
     from omlx.cluster.planner import ModelLayout
+    from omlx.model_settings import ModelSettings
 
     gib = 1024**3
     monkeypatch.setattr(
@@ -425,9 +429,7 @@ def test_cluster_plan_follows_the_saved_engram_ssd_offload_setting(monkeypatch):
     )
     manager = SimpleNamespace(
         has_settings=lambda model_id: model_id in saved,
-        get_settings=lambda model_id: SimpleNamespace(
-            deepseek_v41_engram_ssd_offload=saved[model_id]
-        ),
+        get_settings=lambda model_id: ModelSettings(**{setting: saved[model_id]}),
     )
     monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)
     monkeypatch.setattr(routes, "_get_settings_manager", lambda: manager)

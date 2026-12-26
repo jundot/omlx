@@ -254,6 +254,155 @@ def test_glm5_next_cluster_forwards_match_single_process(tmp_path):
     run_two_ranks(tmp_path, _GLM5_NEXT_RANK, json.dumps(_GLM5_NEXT_TEXT))
 
 
+_QWEN4_MOE_TEXT = dict(
+    model_type="qwen4_moe_text",
+    hidden_size=128,
+    num_hidden_layers=8,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=32,
+    linear_num_value_heads=4,
+    linear_num_key_heads=4,
+    linear_key_head_dim=16,
+    linear_value_head_dim=32,
+    linear_conv_kernel_dim=4,
+    num_experts=4,
+    num_experts_per_tok=2,
+    shared_expert_intermediate_size=64,
+    moe_intermediate_size=64,
+    rms_norm_eps=1e-06,
+    vocab_size=512,
+    max_position_embeddings=1024,
+    hc_count=2,
+    hc_lowrank=16,
+    ple_layer_ids=[2],
+    ple_embed_dim=128,
+    ngram_vocab_size_base=600,
+    split_ngram_parts=4,
+    make_ngram_vocab_size_divisible_by=4,
+    indexer_n_heads=2,
+    indexer_head_dim=16,
+    indexer_budget=32,
+    indexer_compress_ratio=4,
+    eos_token_id=0,
+    rope_parameters={
+        "type": "default",
+        "mrope_section": [2, 1, 1],
+        "rope_theta": 10000000.0,
+        "partial_rotary_factor": 0.25,
+    },
+)
+
+
+def test_qwen4_moe_plan_cuts_after_attention_and_leaves_its_table_on_ssd(tmp_path):
+    import mlx.core as mx
+
+    from omlx.cluster.planner import complete_model_layout
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "text_config": _QWEN4_MOE_TEXT})
+    )
+    layers = "language_model.model.layers"
+    table = f"{layers}.1.ple.ple_embedding.ngram_embedding.shards.0.weight"
+    sizes = {f"{layers}.{i}.mlp.gate.weight": 10 for i in range(8)} | {
+        table: 500,
+        "vision_tower.blocks.0.norm1.weight": 70,
+        "language_model.mtp.norm.weight": 90,
+    }
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        {name: mx.zeros((size,), mx.uint8) for name, size in sizes.items()},
+    )
+
+    layout = complete_model_layout(tmp_path)
+
+    assert layout.supports_pipeline
+    assert not layout.supports_tensor_parallel
+    assert layout.pipeline_stage_starts == (4,)
+    assert layout.fixed_weight_bytes == 0
+    assert layout.layer_weight_bytes == (10, 510, 10, 10, 10, 10, 10, 10)
+    assert layout.tensor_parallel_layer_bytes == (10,) * 8
+
+
+# One rank of a two-stage Qwen4 MoE pipeline against the vendored single-node
+# forward: logits per step, then three requests of different lengths batched.
+_QWEN4_MOE_RANK = """
+import json
+import sys
+import mlx.core as mx
+group = mx.distributed.init(backend="ring", strict=True)
+from mlx_lm.generate import BatchGenerator
+from omlx.cluster.planner import PipelineAssignment, install_unequal_pipeline_plan
+from omlx.patches.qwen4_moe_mlx_lm import apply_qwen4_moe_mlx_lm_patch
+assert apply_qwen4_moe_mlx_lm_patch()
+from mlx_lm.models import qwen4_moe
+from mlx_vlm.models.qwen4_exp import language
+
+text = json.loads(sys.argv[1])
+args = qwen4_moe.ModelArgs.from_dict({"model_type": "qwen4_moe", "text_config": text})
+mx.random.seed(7)
+prompt = mx.random.randint(1, 500, (1, 70))
+steps = [prompt[:, :60], prompt[:, 60:68], prompt[:, 68:69], prompt[:, 69:]]
+
+def build(dtype):
+    mx.random.seed(11)
+    model = qwen4_moe.Model(args)
+    model.set_dtype(dtype)
+    mx.eval(model.parameters())
+    return model
+
+def run(forward, cache):
+    outs = []
+    for chunk in steps:
+        outs.append(forward(chunk, cache))
+        mx.eval(outs[-1])
+    return outs
+
+plan = (
+    PipelineAssignment("a", 0, 4, 8, 1, 0, 0, 1),
+    PipelineAssignment("b", 1, 0, 4, 1, 0, 0, 1),
+)
+for dtype in (mx.float32, mx.bfloat16):
+    model = build(dtype)
+    lm = model.language_model
+    lm.model.__class__ = language.Qwen4ExpModel
+    lm.model.fa_idx, lm.model.ssm_idx = 3, 0
+    reference = run(lambda x, c: lm(x, cache=c).logits, lm.make_cache())
+    lm.model.__class__ = qwen4_moe.PipelinedTextModel
+    with install_unequal_pipeline_plan(plan):
+        model.model.pipeline(group)
+    assert len(model.make_cache()) == 4
+    got = run(lambda x, c: model(x, cache=c), model.make_cache())
+    for r, g in zip(reference, got):
+        assert mx.array_equal(r, g).item(), dtype
+prompts = [prompt[0, :n].tolist() for n in (70, 9, 33)]
+
+def generate(model):
+    gen = BatchGenerator(model, max_tokens=12, completion_batch_size=3, prefill_batch_size=3)
+    uids = gen.insert(prompts)
+    out = {uid: [] for uid in uids}
+    while any(len(v) < 12 for v in out.values()):
+        for r in gen.next_generated():
+            out[r.uid].append(r.token)
+    return [out[uid] for uid in uids]
+
+whole = build(mx.float32)
+reference = generate(whole)
+model = build(mx.float32)
+with install_unequal_pipeline_plan(plan):
+    model.model.pipeline(group)
+got = generate(model)
+assert got == reference
+print(json.dumps({"rank": group.rank(), "ok": True}), flush=True)
+"""
+
+
+# Two real ranks on one GPU: a rank can hit the Metal timeout on a busy runner.
+@pytest.mark.slow
+def test_qwen4_moe_pipeline_matches_single_process(tmp_path):
+    run_two_ranks(tmp_path, _QWEN4_MOE_RANK, json.dumps(_QWEN4_MOE_TEXT))
+
+
 # One rank of a two-stage GLM-5.3 deployment decoding with Lightning MTP: rank
 # zero drafts and decides, rank one replays its decisions. A random head drafts
 # nothing acceptable, so the oracle mode drafts the expected tokens with every

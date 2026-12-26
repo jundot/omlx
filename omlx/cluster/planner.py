@@ -1535,11 +1535,18 @@ def _model_weight_files(
 
 
 def _engram_tables(config: dict[str, Any]) -> tuple[frozenset[str], tuple[str, ...]]:
-    """DeepSeek V4.1 Engram table tensors and the files that hold them.
+    """Lookup-table tensors a rank can leave on SSD and the files that hold them.
 
-    oMLX's converter writes the tables to their own file, outside the index.
+    oMLX's converter writes DeepSeek V4.1 Engram tables to their own file, outside
+    the index. A registered rank module names tables that stay in the index.
     """
 
+    model_type = config.get("model_type")
+    table_tensors = getattr(
+        sys.modules.get(f"mlx_lm.models.{model_type}"), "ssd_table_tensors", None
+    )
+    if table_tensors is not None:
+        return table_tensors(config), ()
     spec = config.get("omlx_deepseek_v41")
     tables = spec.get("engram_tables") if isinstance(spec, dict) else None
     names: set[str] = set()
