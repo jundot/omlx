@@ -386,7 +386,10 @@ def apply() -> bool:
                     and not self._currently_processing
                     and all(
                         sum(map(len, segments)) == 1
-                        for _, segments, *_ in self._unprocessed_sequences
+                        and not _first_token_ends_a_block(
+                            self.model, [*tokens, *segments[-1]]
+                        )
+                        for _, segments, _, _, tokens, *_ in self._unprocessed_sequences
                     )
                     and len(gen_batch.uids) < self.completion_batch_size
                 )

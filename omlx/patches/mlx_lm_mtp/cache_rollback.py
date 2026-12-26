@@ -118,6 +118,7 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
     orig_trim = cls.trim
     if per_row:
         orig_extract, orig_filter, orig_extend = cls.extract, cls.filter, cls.extend
+        orig_nbytes = cls.nbytes.fget
     banked = _BANKED_FIELDS if per_row else ("keys", "values", "_idx")
 
     def write_block_in_place(self, keys, values):
@@ -298,6 +299,12 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         bank = self.__dict__.get("_omlx_bank")
         return self.state if bank is None else (bank.keys, bank.values)
 
+    def nbytes(self):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is None:
+            return orig_nbytes(self)
+        return bank.keys.nbytes + bank.values.nbytes
+
     def restore_banked_field(self, name):
         bank = self.__dict__.get("_omlx_bank")
         if bank is None or name not in banked:
@@ -326,6 +333,7 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         cls.filter = filter
         cls.extend = extend
         cls.live_arrays = live_arrays
+        cls.nbytes = property(nbytes)
         cls.trim_rows = trim_rows
         cls._omlx_mtp_batch_rollback_cache = True
     cls._mtp_undo = None

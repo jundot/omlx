@@ -5053,6 +5053,7 @@ class Scheduler:
         whole_prompt = (
             embeds_array is None
             and getattr(self.model, "prefills_last_token", False) is True
+            and not (boundary_enabled and (base_size + n_tokens) % block_size == 0)
         )
         prefill_tokens = tokens if whole_prompt else tokens[:-1]
         last_token = tokens[-1:]

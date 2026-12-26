@@ -34,6 +34,7 @@ from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
+from omlx import scheduler
 from omlx.affine4 import Affine8KVCache
 from omlx.api.grammar import GrammarConstraintProcessor
 from omlx.engine.vlm import VLMBatchedEngine
@@ -4133,6 +4134,32 @@ def test_a_join_reaches_the_client_before_the_next_cycle():
         gen.close()
 
 
+def test_two_joins_at_a_block_end_replay_no_history(monkeypatch):
+    bg.apply()
+    cache_rollback.apply()
+    replays, replay = [], bg._reconcile_mtp_to_standard
+    monkeypatch.setattr(
+        bg,
+        "_reconcile_mtp_to_standard",
+        lambda batch, state: replays.append(state.uid) or replay(batch, state),
+    )
+    model = _drafted_counting_model(7)
+    model._omlx_mtp_commit_align = 4
+    gen = BatchGenerator(
+        model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=40, prefill_batch_size=1
+    )
+    try:
+        gen.insert([[1, 2]])
+        for _ in range(6):
+            gen.next_generated()
+        gen.insert([[10], [22]], all_tokens=[[], [20, 21]])
+        for _ in range(3):
+            gen.next_generated()
+    finally:
+        gen.close()
+    assert not replays
+
+
 @pytest.mark.parametrize("joiner", ["grammar", "xtc", "past_max_batch"])
 def test_a_join_without_shared_drafts_replays_no_history(monkeypatch, joiner):
     bg.apply()
@@ -8216,9 +8243,12 @@ def test_packed_sliding_rows_survive_joins_and_leaves():
         batch.append_rows(rows, rows, layout)
         batch.commit_rows([2, 1])
 
-        batch.extend(BatchRotatingKVCache.merge([_sliding_request(3, 30, window)]))
+        joined = BatchRotatingKVCache.merge([_sliding_request(3, 30, window)])
+        [batch] = scheduler._patched_extend_cache([batch], [joined])
+        assert "_omlx_bank" in batch.__dict__
         left = batch.extract(0)
-        batch.filter(mx.array([1, 2]))
+        for layer in scheduler._EvalEachLayer([batch], []):
+            layer.filter(mx.array([1, 2]))
 
         assert "_omlx_bank" in batch.__dict__
         assert left.offset == 7
