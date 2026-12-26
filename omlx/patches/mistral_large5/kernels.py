@@ -605,7 +605,20 @@ inline float e8m0_to_float(uint e) {
     return as_type<float>(e == 0u ? 0x00400000u : (e == 255u ? 0x7fc00000u : (e << 23)));
 }
 
+template <bool Packed>
 inline void acc8_fp4_f4(uint word, float4 lo, float4 hi, thread float4 &s) {
+    if constexpr (Packed) {
+        // Each pair holds the same nibble position from both 16-bit halves.
+        uint4 bits = (uint4(word << 9, word << 5, word << 1, word >> 3) & 0x0e000e00u)
+                   | (uint4(word << 12, word << 8, word << 4, word) & 0x80008000u);
+        half2 a = as_type<half2>(bits.x);
+        half2 b = as_type<half2>(bits.y);
+        half2 c = as_type<half2>(bits.z);
+        half2 d = as_type<half2>(bits.w);
+        s = fma(lo, float4(a.x, b.x, c.x, d.x), s);
+        s = fma(hi, float4(a.y, b.y, c.y, d.y), s);
+        return;
+    }
     uint u0 = word;
     ushort4 h0 = ushort4(
         ushort(((u0 & 0x0007u) << 9) | ((u0 & 0x0008u) << 12)),
@@ -624,20 +637,32 @@ inline void acc8_fp4_f4(uint word, float4 lo, float4 hi, thread float4 &s) {
     s = fma(hi, float4(as_type<half4>(h1)), s);
 }
 
+template <bool Packed>
 inline float dot32_fp4_f4(
     uint4 w,
     float4 a0, float4 a1, float4 a2, float4 a3,
     float4 a4, float4 a5, float4 a6, float4 a7
 ) {
     float4 s = float4(0.0f);
-    acc8_fp4_f4(w.x, a0, a1, s);
-    acc8_fp4_f4(w.y, a2, a3, s);
-    acc8_fp4_f4(w.z, a4, a5, s);
-    acc8_fp4_f4(w.w, a6, a7, s);
+    acc8_fp4_f4<Packed>(w.x, a0, a1, s);
+    acc8_fp4_f4<Packed>(w.y, a2, a3, s);
+    acc8_fp4_f4<Packed>(w.z, a4, a5, s);
+    acc8_fp4_f4<Packed>(w.w, a6, a7, s);
     return (s.x + s.y) + (s.z + s.w);
 }
 
+inline uint2 interleaved_tile(uint group, uint slots) {
+    // Keep four consecutive tiles together, then visit the same tiles in the next slot.
+    return uint2((group / (4 * slots)) * 4 + group % 4, (group / 4) % slots);
+}
+
+template <bool Packed>
 inline void unpack_bf16x8(uint4 u, thread float4 &lo, thread float4 &hi) {
+    if constexpr (Packed) {
+        lo = float4(as_type<bfloat4>(u.xy));
+        hi = float4(as_type<bfloat4>(u.zw));
+        return;
+    }
     lo = float4(
         as_type<float>(u.x << 16),
         as_type<float>(u.x & 0xFFFF0000u),
@@ -654,14 +679,20 @@ inline void unpack_bf16x8(uint4 u, thread float4 &lo, thread float4 &hi) {
 """
 
 _MXFP4_RELU2 = """
-    constexpr uint NUM_SG = 4;
+    constexpr uint NUM_SG = INTERLEAVE ? 1 : 4;
     constexpr uint R_PER_LG = 2;
     constexpr uint TGS = NUM_SG * 32;
     constexpr uint ROWS_PER_TG = NUM_SG * 4 * R_PER_LG;
 
     const uint tid = thread_position_in_threadgroup.x;
-    const uint tg_x = threadgroup_position_in_grid.x;
-    const uint slot = threadgroup_position_in_grid.y;
+    uint2 tile = threadgroup_position_in_grid.xy;
+    if constexpr (INTERLEAVE) {
+        tile = interleaved_tile(tile.x, 30);
+        // Visit all three tokens at one expert rank before moving to the next rank.
+        tile.y = (tile.y % 3) * 10 + tile.y / 3;
+    }
+    const uint tg_x = tile.x;
+    const uint slot = tile.y;
 
     const uint sg = tid >> 5;
     const uint lane = tid & 31;
@@ -671,12 +702,14 @@ _MXFP4_RELU2 = """
     const uint tok = slot / 10;
     const uint expert = uint(indices[slot]);
 
-    threadgroup float4 x_sh[24][9];
+    threadgroup float4 x_sh[INTERLEAVE ? 1 : 24][9];
     const device bfloat4* x4 = (const device bfloat4*)(x + size_t(tok) * 768);
-    for (uint idx4 = tid; idx4 < 192; idx4 += TGS) {
-        x_sh[idx4 >> 3][idx4 & 7] = float4(x4[idx4]);
+    if constexpr (!INTERLEAVE) {
+        for (uint idx4 = tid; idx4 < 192; idx4 += TGS) {
+            x_sh[idx4 >> 3][idx4 & 7] = float4(x4[idx4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint row_base = tg_x * ROWS_PER_TG + (sg * 4 + lg) * R_PER_LG;
     const size_t exp_row_base = size_t(expert) * 4096 + row_base;
@@ -691,21 +724,30 @@ _MXFP4_RELU2 = """
     #pragma unroll
     for (uint gi = 0; gi < 3; ++gi) {
         const uint g = rlane + gi * 8;
-        float4 a0 = x_sh[g][0];
-        float4 a1 = x_sh[g][1];
-        float4 a2 = x_sh[g][2];
-        float4 a3 = x_sh[g][3];
-        float4 a4 = x_sh[g][4];
-        float4 a5 = x_sh[g][5];
-        float4 a6 = x_sh[g][6];
-        float4 a7 = x_sh[g][7];
+        float4 a0, a1, a2, a3, a4, a5, a6, a7;
+        if constexpr (INTERLEAVE) {
+            const device uint4* src = (const device uint4*)x4 + 4 * g;
+            unpack_bf16x8<true>(src[0], a0, a1);
+            unpack_bf16x8<true>(src[1], a2, a3);
+            unpack_bf16x8<true>(src[2], a4, a5);
+            unpack_bf16x8<true>(src[3], a6, a7);
+        } else {
+            a0 = x_sh[g][0];
+            a1 = x_sh[g][1];
+            a2 = x_sh[g][2];
+            a3 = x_sh[g][3];
+            a4 = x_sh[g][4];
+            a5 = x_sh[g][5];
+            a6 = x_sh[g][6];
+            a7 = x_sh[g][7];
+        }
 
         #pragma unroll
         for (uint r = 0; r < R_PER_LG; ++r) {
             const size_t idx = (exp_row_base + r) * 24 + g;
             const uint4 w = w4[idx];
             const float scale = e8m0_to_float(uint(scales[idx]));
-            const float dot = dot32_fp4_f4(w, a0, a1, a2, a3, a4, a5, a6, a7);
+            const float dot = dot32_fp4_f4<INTERLEAVE>(w, a0, a1, a2, a3, a4, a5, a6, a7);
             acc[r] = fma(dot * 16384.0f, scale, acc[r]);
         }
     }
@@ -736,11 +778,15 @@ _MXFP4_RELU2 = """
 _MXFP4_W2_WEIGHTED_SUM = """
     constexpr uint K_SG = 5;
     constexpr uint K_PER_SG = 2;
-    constexpr uint R_PER_TG = 2;
+    constexpr uint R_PER_TG = INTERLEAVE ? 3 : 2;
 
     const uint tid = thread_position_in_threadgroup.x;
-    const uint tg_x = threadgroup_position_in_grid.x;
-    const uint tok = threadgroup_position_in_grid.y;
+    uint2 tile = threadgroup_position_in_grid.xy;
+    if constexpr (INTERLEAVE) {
+        tile = interleaved_tile(tile.x, 3);
+    }
+    const uint tg_x = tile.x;
+    const uint tok = tile.y;
 
     const uint sg = tid >> 5;
     const uint lane = tid & 31;
@@ -773,17 +819,17 @@ _MXFP4_W2_WEIGHTED_SUM = """
             const uint4 u3 = hu4[g * 4 + 3];
 
             float4 a0, a1, a2, a3, a4, a5, a6, a7;
-            unpack_bf16x8(u0, a0, a1);
-            unpack_bf16x8(u1, a2, a3);
-            unpack_bf16x8(u2, a4, a5);
-            unpack_bf16x8(u3, a6, a7);
+            unpack_bf16x8<INTERLEAVE>(u0, a0, a1);
+            unpack_bf16x8<INTERLEAVE>(u1, a2, a3);
+            unpack_bf16x8<INTERLEAVE>(u2, a4, a5);
+            unpack_bf16x8<INTERLEAVE>(u3, a6, a7);
 
             #pragma unroll
             for (uint r = 0; r < R_PER_TG; ++r) {
                 const size_t idx = (exp_row_base + r) * 128 + g;
                 const uint4 w = w4[idx];
                 const float scale = e8m0_to_float(uint(scales[idx]));
-                const float dot = dot32_fp4_f4(w, a0, a1, a2, a3, a4, a5, a6, a7);
+                const float dot = dot32_fp4_f4<INTERLEAVE>(w, a0, a1, a2, a3, a4, a5, a6, a7);
                 acc[r] = fma((dot * 16384.0f) * scale, sc, acc[r]);
             }
         }
@@ -810,6 +856,13 @@ _MXFP4_W2_WEIGHTED_SUM = """
 """
 
 
+def _interleave_experts(indices: mx.array) -> bool:
+    return (
+        indices.shape == (1, 3, 10)
+        and mx.device_info().get("device_name") == "Apple M3 Ultra"
+    )
+
+
 def mxfp4_relu2(
     x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
 ) -> mx.array:
@@ -821,10 +874,17 @@ def mxfp4_relu2(
         _MXFP4_RELU2,
         header=_MXFP4_HEADER,
     )
+    interleave = _interleave_experts(indices)
+    grid = (
+        ((4096 // 8) * 32 * indices.size, 1, 1)
+        if interleave
+        else ((4096 // 32) * 128, indices.size, 1)
+    )
     return kernel(
         inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
-        grid=((4096 // 32) * 128, indices.size, 1),
-        threadgroup=(128, 1, 1),
+        template=[("INTERLEAVE", interleave)],
+        grid=grid,
+        threadgroup=(32 if interleave else 128, 1, 1),
         output_shapes=[(*indices.shape, 1, 4096)],
         output_dtypes=[mx.bfloat16],
     )[0]
@@ -908,9 +968,11 @@ def mxfp4_w2_weighted_sum(
         _MXFP4_W2_WEIGHTED_SUM,
         header=_MXFP4_HEADER,
     )
+    interleave = _interleave_experts(indices)
     return kernel(
         inputs=[h, weight, scales, indices, scores],
-        grid=((768 // 2) * 160, m, 1),
+        template=[("INTERLEAVE", interleave)],
+        grid=((768 // 3) * 160 * m, 1, 1) if interleave else ((768 // 2) * 160, m, 1),
         threadgroup=(160, 1, 1),
         output_shapes=[(b, t, 768)],
         output_dtypes=[mx.bfloat16],
