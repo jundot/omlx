@@ -29,7 +29,7 @@ from unittest.mock import MagicMock, call, patch
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
-from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
+from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
@@ -4682,6 +4682,46 @@ class TestSchedulerRotatingBlockAlignment:
             assert scheduler._deferred_clear_at == (
                 scheduler._step_counter + Scheduler._DEFERRED_CLEAR_DELAY
             )
+
+    @pytest.mark.parametrize(
+        "requests,usage_gb,pool_gb,clears",
+        [(2, 10, 1, False), (1, 10, 1, True), (2, 41, 1, True), (2, 10, 3, True)],
+    )
+    def test_deferred_clear_keeps_a_small_pool_while_others_decode(
+        self, mock_model, mock_tokenizer, requests, usage_gb, pool_gb, clears
+    ):
+        gib = 1024**3
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._memory_limit_bytes = 40 * gib
+        scheduler._current_usage_bytes = MagicMock(return_value=usage_gb * gib)
+        scheduler._deferred_clear_at = scheduler._step_counter + 1
+        scheduler.running = {str(i): MagicMock() for i in range(requests)}
+        with (
+            patch.object(mx, "get_cache_memory", return_value=pool_gb * gib),
+            patch("omlx.scheduler._sync_and_clear_cache") as clear,
+        ):
+            scheduler.step()
+        assert clear.called == clears
+        assert scheduler._deferred_clear_at is None
+
+    @pytest.mark.parametrize("tokens,kept", [(6, False), (8, True)])
+    def test_finished_row_keeps_recurrent_state_only_at_a_block_end(
+        self, mock_model, mock_tokenizer, tokens, kept
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler._boundary_snapshot_required = True
+        bank, state = KVCache(), ArraysCache(2)
+        bank.update_and_fetch(*[mx.zeros((1, 1, tokens, 1))] * 2)
+        state.cache = [mx.zeros((1, 1))] * 2
+        row = scheduler_module._ExtractedRow([state, bank])
+        types = scheduler._extract_cache_states(row)[1].get_type_names()
+        scheduler._drop_unstorable_state(row)
+        assert row == [state if kept else None, bank]
+        assert scheduler._extract_cache_states(row)[1].get_type_names() == types
+        composite = scheduler_module._ExtractedRow([bank, CacheList(state, bank)])
+        scheduler._drop_unstorable_state(composite)
+        assert None not in composite
 
     @pytest.mark.parametrize(
         "usage_gb,store_running,expected",

@@ -42,6 +42,9 @@ from omlx.patches.module_cache import stacked_weights
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
+from omlx.patches.m5_gather_qmm_a8 import _TAG as INT8_ROUTE_TAG
+from omlx.patches.qwen35_moe_weighted_sum import _MIN_TOKENS as WEIGHTED_SUM_MIN_TOKENS
+from omlx.patches.qwen35_moe_weighted_sum import routed_nax_moe
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
 from .cache import (
@@ -2019,15 +2022,16 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         return out
 
 
-# Dispatch decoder layers' graphs to the GPU as they are built (decode and verify
-# rows only) so the GPU executes earlier layers while the host builds later ones.
+# Dispatch decoder layers' graphs to the GPU as they are built (decode, verify
+# and short prefills) so the GPU executes earlier layers while the host builds
+# later ones.
 # The first _EAGER_DISPATCH_WARMUP layers commit one by one (the GPU starts as
 # early as before and its queue fills), then every _EAGER_DISPATCH_EVERY-th
 # layer: each commit costs ~20 us of host CPU, and the queued GPU work covers
 # the host's build of the next group.
 # Scheduling only: outputs are bit-identical.
 _EAGER_DISPATCH = True
-_EAGER_DISPATCH_MAX_ROWS = 64
+_EAGER_DISPATCH_MAX_ROWS = 1024
 _EAGER_DISPATCH_EVERY = 3
 _EAGER_DISPATCH_WARMUP = 6
 # The batched indexer keeps each row's completed-block bank across steps and
@@ -6299,6 +6303,14 @@ def _hc_write(hyper_input, branch, weights):
     return hyper_input + injection.reshape(*hyper_input.shape)
 
 
+def _prefill_moe(mlp, x):
+    routed, rows = None, x.shape[1]
+    if rows > 1 and isinstance(mlp, Qwen3_5MoeSparseMoeBlock):
+        limit = getattr(mlp.switch_mlp, INT8_ROUTE_TAG, None) or WEIGHTED_SUM_MIN_TOKENS
+        routed = routed_nax_moe(mlp, x) if rows < limit else None
+    return mlp(x) if routed is None else routed
+
+
 class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
@@ -6379,8 +6391,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             target_verify=target_verify,
             write=(branch, injection_weights),
         )
-        mlp = self["mlp"]
-        branch = _VERIFIER._feed_forward(mlp, mixed) if target_verify else mlp(mixed)
+        feed_forward = _VERIFIER._feed_forward if target_verify else _prefill_moe
+        branch = feed_forward(self["mlp"], mixed)
         if defer_write:
             return hyper_input, branch, injection_weights
         return _hc_write(hyper_input, branch, injection_weights)
@@ -6882,6 +6894,8 @@ class LanguageModel(Qwen3_5LanguageModel):
         # Invariant: only the one-row kernels skip the rows past a live window.
         end = cache[self.model.fa_idx].offset + rows
         return not live_rows.active(rows) or end <= self.args.indexer_budget
+
+    prefills_last_token = True
 
     def make_cache(self):
         caches = []
