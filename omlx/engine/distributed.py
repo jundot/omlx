@@ -690,8 +690,24 @@ raise SystemExit(2)
         kind = "stream" if stream else "request"
         return DistributedInferenceError(f"rank-zero inference {kind} failed: {detail}")
 
-    @staticmethod
-    def _validate_request_features(kwargs: dict[str, Any]) -> None:
+    def _validate_request_features(self, kwargs: dict[str, Any]) -> None:
+        priority = kwargs.get("nano_priority")
+        if priority is not None and (
+            not self.deployment.execution.nano_priority
+            or priority not in ("normal", "interactive")
+        ):
+            raise InvalidRequestError(
+                "Expected normal or interactive on a priority-enabled Nano deployment.",
+                field="nano_priority",
+            )
+        if self.deployment.execution.nano_session and (
+            kwargs.get("thinking_budget") is not None
+            or (kwargs.get("chat_template_kwargs") or {}).get("thinking_budget")
+            is not None
+        ):
+            raise InvalidRequestError(
+                "Nano sessions do not support thinking budgets.", field="thinking_budget"
+            )
         if kwargs.get("compiled_grammar") is not None:
             raise ValueError(
                 "guided grammar is not yet supported by distributed inference"
@@ -709,6 +725,23 @@ raise SystemExit(2)
                 "no_repeat_ngram_size is not supported by distributed inference",
                 field="no_repeat_ngram_size",
             )
+
+    def _apply_nano_options(self, payload: dict, kwargs: dict) -> None:
+        if not self.deployment.execution.nano_session:
+            return
+        # A queued session verifies greedy IDs. Do not inherit the server's
+        # sampling defaults, even when it supplies a model-specific profile.
+        payload.update(
+            temperature=0.0,
+            repetition_penalty=1.0,
+            presence_penalty=0.0,
+            frequency_penalty=0.0,
+            xtc_probability=0.0,
+        )
+        if kwargs.get("nano_priority") is not None:
+            payload["nano_priority"] = kwargs["nano_priority"]
+        if "_nano_remaining" in kwargs:
+            payload["max_tokens"] = min(payload["max_tokens"], kwargs["_nano_remaining"])
 
     def _completion_payload(
         self,
@@ -729,6 +762,7 @@ raise SystemExit(2)
         if (
             kwargs.get("seed") is not None
             and self.deployment.execution.sampling_rank_only
+            and not self.deployment.execution.nano_session
         ):
             raise ValueError(
                 "seeded single-request generation is incompatible with the "
@@ -758,7 +792,7 @@ raise SystemExit(2)
             payload["repetition_context_size"] = repetition_context_size
         if stop:
             payload["stop"] = stop
-        if kwargs.get("seed") is not None:
+        if kwargs.get("seed") is not None and not self.deployment.execution.nano_session:
             payload["seed"] = kwargs["seed"]
         chat_template_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
         # MLX-LM's private server reads thinking budgets from chat_template_kwargs
@@ -770,6 +804,7 @@ raise SystemExit(2)
             payload["chat_template_kwargs"] = chat_template_kwargs
         if stream:
             payload["stream_options"] = {"include_usage": True}
+        self._apply_nano_options(payload, kwargs)
         return payload
 
     def _chat_payload(
@@ -802,6 +837,7 @@ raise SystemExit(2)
         if (
             kwargs.get("seed") is not None
             and self.deployment.execution.sampling_rank_only
+            and not self.deployment.execution.nano_session
         ):
             raise ValueError(
                 "seeded single-request generation is incompatible with the "
@@ -830,7 +866,7 @@ raise SystemExit(2)
             payload["tools"] = tools
         if stop:
             payload["stop"] = stop
-        if kwargs.get("seed") is not None:
+        if kwargs.get("seed") is not None and not self.deployment.execution.nano_session:
             payload["seed"] = kwargs["seed"]
         chat_template_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
         # MLX-LM's private server reads thinking budgets from chat_template_kwargs
@@ -842,6 +878,7 @@ raise SystemExit(2)
             payload["chat_template_kwargs"] = chat_template_kwargs
         if stream:
             payload["stream_options"] = {"include_usage": True}
+        self._apply_nano_options(payload, kwargs)
         return payload
 
     @staticmethod

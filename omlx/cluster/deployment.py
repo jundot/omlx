@@ -441,6 +441,13 @@ class ClusterDeployment:
             raise ValueError("plan_hash must be a lowercase SHA-256 digest")
 
         assignments = sorted(self.assignments, key=lambda item: item.rank)
+        if self.execution.nano_session:
+            boundaries = (20, 21) if self.execution.nano_prediction else (20,)
+            ranges = [(a.start_layer, a.end_layer) for a in assignments]
+            if self.tensor_parallel_size != 1 or not any(
+                ranges == [(cut, 40), (0, cut)] for cut in boundaries
+            ):
+                raise ValueError("Invalid two-stage Nano pipeline assignment")
         if [item.rank for item in assignments] != list(range(len(self.hosts))):
             raise ValueError("pipeline ranks must be contiguous from zero")
         for rank, (host, assignment) in enumerate(zip(self.hosts, assignments)):

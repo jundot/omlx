@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..exceptions import ModelBusyError, ModelNotFoundError
 from .autoconfigure import (
@@ -66,6 +66,7 @@ from .model_inventory import (
     remote_model_inventory,
 )
 from .performance import (
+    NANO_OPTIONS,
     NodePerformanceProfile,
     execution_profile,
     tune_execution_settings,
@@ -85,6 +86,7 @@ from .planner import (
     tensor_split_from_dict,
     tensor_split_to_dict,
     with_mtp_head,
+    with_nano_session,
 )
 from .registry import get_cluster_registry, get_device_registry
 from .identity import get_node_identity
@@ -296,7 +298,13 @@ class ClusterPlanNodeRequest(BaseModel):
     performance: dict[str, Any] | None = None
 
 
-class ClusterPlanRequest(BaseModel):
+class NanoOptions(BaseModel):
+    nano_streaming: StrictBool = False
+    nano_priority: StrictBool = False
+    nano_prediction: StrictBool = False
+
+
+class ClusterPlanRequest(NanoOptions):
     """Estimated or downloaded model input for unequal-memory planning."""
 
     model_path: str | None = Field(default=None, max_length=4096)
@@ -355,7 +363,7 @@ def _validate_cluster_hosts(hosts: list[ClusterHostRequest]) -> None:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-class ClusterDeploymentRequest(BaseModel):
+class ClusterDeploymentRequest(NanoOptions):
     """User-approved activation request; the server recomputes the shard plan."""
 
     deployment_id: str | None = Field(default=None, max_length=128)
@@ -507,7 +515,12 @@ def _model_and_nodes(request: ClusterPlanRequest):
             total_weight_bytes=request.model_size_bytes,
             layer_count=request.layer_count,
         )
-    return model, _node_budgets(request.nodes)
+    options = tuple(key for key in NANO_OPTIONS if getattr(request, key))
+    if options and (
+        len(request.nodes) != 2 or request.tensor_parallel_size != 1 or request.mtp
+    ):
+        raise PlanningError("Nano sessions need two pipeline ranks without Lightning MTP")
+    return with_nano_session(model, options), _node_budgets(request.nodes)
 
 
 # Exactly the fields the activation screen shows and a person agrees to. Not
@@ -554,6 +567,10 @@ def _placement_signature(plan: dict[str, Any]) -> str:
     path_map = plan.get("path_map")
     if path_map:
         rows = {"rows": rows, "path_map": path_map}
+    model = plan.get("model")
+    nano_options = model.get("nano_options") if isinstance(model, dict) else None
+    if nano_options:
+        rows = {"rows": rows, "nano_options": nano_options}
     payload = json.dumps(rows, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -720,7 +737,7 @@ def _create_cluster_plan(request: ClusterPlanRequest):
     return plan
 
 
-class ClusterAutoconfigureRequest(BaseModel):
+class ClusterAutoconfigureRequest(NanoOptions):
     """Everything one-click activation needs; the server decides the rest."""
 
     model_config = ConfigDict(extra="forbid")
@@ -985,6 +1002,8 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
         layer_count=request.layer_count,
         nodes=request.nodes,
         execution_profile=request.execution_profile,
+        mtp=bool(request.mtp),
+        **{key: getattr(request, key) for key in NANO_OPTIONS},
     )
     try:
         model, nodes = _model_and_nodes(plan_request)
@@ -1405,6 +1424,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 request.ring_connections_per_ip if backend == "ring" else None
             ),
             "mtp": mtp,
+            **{key: getattr(request, key) for key in NANO_OPTIONS},
             "tensor_parallel_size": choice.tensor_parallel_size,
             "tensor_split": request.tensor_split,
             "nodes": [node.model_dump() for node in profiled_request_nodes],
@@ -1837,6 +1857,7 @@ def _execution_for_request(
             request.ring_connections_per_ip or requested.ring_connections_per_ip
         ),
         mtp=bool(getattr(request, "mtp", False)),
+        **{key: getattr(request, key, False) for key in NANO_OPTIONS},
     )
     return tune_execution_settings(
         requested,
@@ -1890,6 +1911,7 @@ def _create_deployment(
         path_map=request.path_map,
         mtp=request.mtp,
         tensor_split=request.tensor_split,
+        **{key: getattr(request, key) for key in NANO_OPTIONS},
     )
     plan = _create_cluster_plan(plan_request)
     execution = _execution_for_request(
@@ -2003,6 +2025,9 @@ def _performance_optimized_deployment(
     # a capped, Workstation-marked Mac came out of the probe holding almost its
     # whole ceiling.
     nodes = _node_budgets(request.nodes, profiles=profiles)
+    model = with_nano_session(
+        model, tuple(key for key in NANO_OPTIONS if getattr(deployment.execution, key))
+    )
     # Keep the approved plan's Engram decision instead of rereading settings.
     engram_ssd_offload = any(item.ssd_weight_bytes for item in deployment.assignments)
     # And its tensor split, so tuning re-measures the shares the user approved.
@@ -2703,7 +2728,7 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
     return await _activate_and_report(request)
 
 
-class ClusterReplanRequest(BaseModel):
+class ClusterReplanRequest(NanoOptions):
     """One-action deactivate → re-plan → reload for a clustered model.
 
     With no ``approved_placement`` this is a dry run: it renders the plan the
@@ -2880,6 +2905,12 @@ async def replan_cluster_deployment(request: ClusterReplanRequest):
                 if request.mtp is not None
                 else current is not None and current.execution.mtp
             ),
+            **{
+                key: getattr(request, key)
+                if current is None or key in request.model_fields_set
+                else getattr(current.execution, key)
+                for key in NANO_OPTIONS
+            },
             # Not consulted by planning; activation re-checks the real one
             # below. Preview callers do not have a signature yet.
             approved_placement=request.approved_placement or ("0" * 16),

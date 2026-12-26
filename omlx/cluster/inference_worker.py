@@ -40,6 +40,7 @@ from .memory_guard import (
     watch_rank_load,
 )
 from .mtp_sync import ClusterMtpSync
+from .nano_worker import NanoWorker, configure_nano_tokenizer
 from .performance import ExecutionSettings
 from .pipeline_compat import (
     install_pipeline_compatibility,
@@ -680,6 +681,9 @@ def _execution_settings(args: argparse.Namespace) -> ExecutionSettings:
         mtp=getattr(args, "mtp", False),
         mtp_depth=getattr(args, "mtp_depth", 0),
         mtp_fixed_depth=getattr(args, "mtp_fixed_depth", False),
+        nano_streaming=getattr(args, "nano_streaming", False),
+        nano_priority=getattr(args, "nano_priority", False),
+        nano_prediction=getattr(args, "nano_prediction", False),
         ced_prefill=getattr(args, "ced_prefill", False),
         a8_prefill=getattr(args, "a8_prefill", False),
         a8_prefill_min_tokens=getattr(args, "a8_prefill_min_tokens", 128),
@@ -1573,6 +1577,8 @@ def run_worker(args: argparse.Namespace) -> int:
                 ),
             )
             set_assigned_stage(assignment.start_layer, assignment.end_layer)
+            if execution.nano_session:
+                mx.set_cache_limit(64 * 1024**2)
             provider = ModelProvider(
                 _server_arguments(
                     args,
@@ -1609,6 +1615,7 @@ def run_worker(args: argparse.Namespace) -> int:
                         },
                     ),
                     engram_ssd_offload=assignment.ssd_weight_bytes > 0,
+                    nano_session=execution.nano_session,
                     tensor_shard_options=_tensor_shard_options(execution, assignment),
                 ),
             ):
@@ -1631,6 +1638,27 @@ def run_worker(args: argparse.Namespace) -> int:
             # Doing it here as well would shard every projection twice.
             measured_weight_bytes = _measured_weight_bytes(provider.model)
             _validate_measured_weight_bytes(measured_weight_bytes, assignment)
+            nano = None
+            if execution.nano_session:
+                configure_nano_tokenizer(provider.tokenizer)
+                mx.synchronize()
+                mx.clear_cache()
+                with watch_rank_load(
+                    load_budget, rank=rank, node_id=assignment.node_id
+                ):
+                    nano = NanoWorker(
+                        provider.model,
+                        group,
+                        execution,
+                        assignments,
+                        args.model,
+                        guard_tier,
+                        marker,
+                    )
+                head = nano.service.prediction_bytes
+                if head and measured_weight_bytes is not None:
+                    measured_weight_bytes += head
+                    _validate_measured_weight_bytes(measured_weight_bytes, assignment)
             mtp_sync = (
                 _arm_cluster_mtp(provider.model, group, rank, mx)
                 if execution.mtp
@@ -1736,7 +1764,7 @@ def run_worker(args: argparse.Namespace) -> int:
                         ssd_cache_persistent=bool(args.prompt_cache_ssd),
                         ssd_cache_max_bytes=execution.prompt_cache_ssd_max_bytes,
                         prefill_step_size=args.prefill_step_size,
-                        prefill_guard=build_guard(
+                        prefill_guard=None if nano else build_guard(
                             provider.model,
                             rank=rank,
                             node_id=getattr(assignment, "node_id", ""),
@@ -1752,6 +1780,14 @@ def run_worker(args: argparse.Namespace) -> int:
                             _exit_on_generation_failure, marker, rank
                         ),
                     ) as telemetry,
+                    (
+                        nano.install(
+                            mlx_server, telemetry, mx, generation_stream,
+                            partial(_exit_on_generation_failure, marker, rank),
+                        )
+                        if nano
+                        else nullcontext()
+                    ),
                     _keep_rank_gpu_warm(mx, telemetry),
                     _bind_generation_thread_stream(
                         ResponseGenerator,
@@ -1881,6 +1917,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mtp", action="store_true")
     parser.add_argument("--mtp-depth", type=int, default=0)
     parser.add_argument("--mtp-fixed-depth", action="store_true")
+    parser.add_argument("--nano-streaming", action="store_true")
+    parser.add_argument("--nano-priority", action="store_true")
+    parser.add_argument("--nano-prediction", action="store_true")
     parser.add_argument("--ced-prefill", action="store_true")
     parser.add_argument("--a8-prefill", action="store_true")
     parser.add_argument("--a8-prefill-min-tokens", type=int, default=128)

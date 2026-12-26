@@ -12,6 +12,8 @@ from typing import Any, Literal
 from ..model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 
 ExecutionProfileName = Literal["interactive", "balanced", "throughput"]
+NANO_OPTIONS = ("nano_streaming", "nano_priority", "nano_prediction")
+NANO_MAX_CONTEXT = 65_664
 
 _MAX_RATE = 1e18
 _MAX_LATENCY_SECONDS = 60.0
@@ -183,8 +185,20 @@ class ExecutionSettings:
     ced_prefill: bool = False
     a8_prefill: bool = False
     a8_prefill_min_tokens: int = 128
+    nano_streaming: bool = False
+    nano_priority: bool = False
+    nano_prediction: bool = False
+
+    @property
+    def nano_session(self) -> bool:
+        return any(getattr(self, key) for key in NANO_OPTIONS)
 
     def __post_init__(self) -> None:
+        for key in NANO_OPTIONS:
+            if type(getattr(self, key)) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+        if self.nano_session and self.mtp:
+            raise ValueError("Nano sessions cannot use Lightning MTP")
         if self.profile not in {"interactive", "balanced", "throughput"}:
             raise ValueError("execution profile is invalid")
         for name in (
@@ -252,6 +266,7 @@ class ExecutionSettings:
             "ced_prefill": self.ced_prefill,
             "a8_prefill": self.a8_prefill,
             "a8_prefill_min_tokens": self.a8_prefill_min_tokens,
+            **{key: getattr(self, key) for key in NANO_OPTIONS},
         }
 
     @classmethod

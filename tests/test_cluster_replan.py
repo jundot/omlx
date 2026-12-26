@@ -360,6 +360,100 @@ def test_replan_preview_detects_changed_split(active_deployment):
     assert payload["changes"]["changed"] is True
 
 
+def test_nano_options_replan_signed_and_persisted(active_deployment, monkeypatch):
+    client = _client()
+    path = "/admin/api/cluster/replan"
+    body = {"deployment_id": active_deployment.deployment["deployment_id"]}
+    current = active_deployment.pool.entry.engine.deployment
+    assert not current.execution.nano_session
+    assert client.post(path, json={**body, "nano_priority": 1}).status_code == 422
+    body.update(nano_streaming=True, nano_prediction=True, nano_priority=True)
+    assert client.post(path, json=body).status_code == 400  # incompatible model
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: replace(
+            _layout(path), layer_weight_bytes=(1,) * 40, nano_head_bytes=5,
+        ),
+    )
+    assert client.post(path, json={**body, "mtp": True}).status_code == 400
+    preview = client.post(path, json=body)
+    assert preview.status_code == 200, preview.json()
+    plan = preview.json()["plan"]
+    assert sorted(a["start_layer"] for a in plan["assignments"]) == [0, 20]
+    body["approved_placement"] = plan["placement_signature"]
+    stale = client.post(path, json={**body, "nano_streaming": False})
+    assert stale.status_code == 409
+    assert active_deployment.pool.reloads == 1
+    result = client.post(path, json=body)
+    assert result.status_code == 200, result.json()
+    stored = active_deployment.pool.entry.engine.deployment
+    reloaded = ClusterDeployment.from_dict(stored.to_dict())
+    for key in routes.NANO_OPTIONS:
+        assert getattr(reloaded.execution, key) is True
+    profile = client.post(path, json={"deployment_id": stored.deployment_id})
+    assert profile.status_code == 200, profile.json()
+    assert profile.json()["plan"]["placement_signature"] == plan["placement_signature"]
+
+
+def test_nano_prediction_rebalances_then_restores_equal_stages(
+    active_deployment, monkeypatch
+):
+    # Preserve the measured size of layer 20 and each half's total bytes.
+    moved = 1_812_099_860
+    weight, tail = divmod(25_785_306_552 - moved, 19)
+    half = (moved,) + (weight,) * 18 + (weight + tail,)
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: ModelLayout(
+            source=path,
+            fixed_weight_bytes=1_711_282_188,
+            layer_weight_bytes=half * 2,
+            nano_head_bytes=1_814_867_968,
+            kv_bytes_per_token_per_layer=256,
+            supports_pipeline=True,
+        ),
+    )
+    body = {
+        "deployment_id": active_deployment.deployment["deployment_id"],
+        "nodes": [
+            {
+                "node_id": node,
+                "capacity_bytes": capacity,
+                "reserve_bytes": 450_000_000,
+                "manual_memory_limit": True,
+            }
+            for node, capacity in (("large", 29_029_651_494), ("small", 30_150_672_384))
+        ],
+        "target_context_tokens": 67_584,
+        "nano_streaming": True,
+    }
+    client = _client()
+    path = "/admin/api/cluster/replan"
+    for predict, cut in ((False, 20), (True, 21), (False, 20)):
+        body["nano_prediction"] = predict
+        preview = client.post(path, json=body)
+        assert preview.status_code == 200, preview.json()
+        plan = preview.json()["plan"]
+        result = client.post(
+            path, json={**body, "approved_placement": plan["placement_signature"]}
+        )
+        assert result.status_code == 200, result.json()
+        stored = active_deployment.pool.entry.engine.deployment
+        output, early = stored.assignments
+        assert (output.start_layer, output.end_layer) == (cut, 40)
+        assert (early.start_layer, early.end_layer) == (0, cut)
+        assert min(output.headroom_bytes, early.headroom_bytes) >= 0
+        if predict:
+            assert output.layer_weight_bytes == 25_785_306_552 - moved + 1_814_867_968
+            assert early.layer_weight_bytes == 25_785_306_552 + moved
+            assert early.headroom_bytes == 28_652_200
+            with pytest.raises(ValueError, match="Nano pipeline"):
+                replace(stored, execution=replace(stored.execution, nano_prediction=False))
+        body.pop("nodes", None)  # Exercise re-use of the saved node budgets.
+
+
 def test_replan_applied_runs_full_dance(active_deployment):
     preview = (
         _client()

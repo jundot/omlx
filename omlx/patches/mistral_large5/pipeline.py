@@ -20,6 +20,7 @@ from .model import Model as MultimodalModel
 from .nano_session import NanoSession
 
 CLUSTER_UNLOADED_WEIGHT_PREFIXES = (*_VISION_WEIGHT_PREFIXES, _MTP_PREFIX)
+CLUSTER_NANO_HEAD_PREFIX = _MTP_PREFIX
 SUPPORTS_PIPELINE = True
 
 
@@ -120,6 +121,7 @@ def load_pipeline_stage(
     group: mx.distributed.Group,
     *,
     engram_ssd_offload: bool = False,
+    nano_session: bool = False,
 ) -> Model:
     """Apply the worker's layer assignment before reading any tensor data."""
     root = Path(model_path)
@@ -132,7 +134,13 @@ def load_pipeline_stage(
         if not stage.start_idx <= i < stage.end_idx
     )
     # MLX filename loads are lazy. File-object loads eagerly read a full shard.
-    load_weights(model, root, lazy=True, excluded_layers=excluded)
+    load_weights(
+        model,
+        root,
+        lazy=True,
+        excluded_layers=excluded,
+        skip_lm_head=nano_session and stage.start_idx == 0 and group.rank() == 1,
+    )
     materialize_parameters_progressively(
         model.parameters(), mx_module=mx, tree_flatten=tree_flatten
     )

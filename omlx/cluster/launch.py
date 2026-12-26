@@ -40,7 +40,7 @@ from .liveness import (
     read_remote_marker,
 )
 from .models import CLUSTER_PROTOCOL_VERSION
-from .performance import performance_profiles_from_records
+from .performance import NANO_OPTIONS, performance_profiles_from_records
 from .runtime import read_runtime_markers
 from .ssh_policy import cluster_ssh_options
 from .staging import home_relative_model_path, validate_staged_model
@@ -1322,6 +1322,9 @@ def build_mlx_launch_argv(
         argv.append("--sampling-rank-only")
     if deployment.execution.async_overlap:
         argv.append("--async-overlap")
+    for key in NANO_OPTIONS:
+        if getattr(deployment.execution, key):
+            argv.append("--" + key.replace("_", "-"))
     if deployment.execution.mtp:
         argv.extend(["--mtp", "--mtp-depth", str(deployment.execution.mtp_depth)])
         if deployment.execution.mtp_fixed_depth:

@@ -138,12 +138,19 @@ class ModelLayout:
     # architecture only splits evenly.
     tensor_parallel_split_units: tuple[int, ...] = ()
     tensor_parallel_split_bytes: tuple[int, ...] = ()
+    # None means another architecture. Zero is a Nano without a bundled head.
+    nano_head_bytes: int | None = None
+    nano_options: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.fixed_weight_bytes < 0:
             raise ValueError("fixed_weight_bytes must be non-negative")
         if self.mtp_weight_bytes < 0:
             raise ValueError("mtp_weight_bytes must be non-negative")
+        if self.nano_head_bytes is not None and (
+            type(self.nano_head_bytes) is not int or self.nano_head_bytes < 0
+        ):
+            raise ValueError("nano_head_bytes must be non-negative")
         if not self.layer_weight_bytes:
             raise ValueError("at least one layer is required")
         if len(self.layer_weight_bytes) > _MAX_PIPELINE_LAYERS:
@@ -259,6 +266,10 @@ class ModelLayout:
             )
         if self.mtp_weight_bytes:
             payload["mtp_weight_bytes"] = self.mtp_weight_bytes
+        if self.nano_head_bytes is not None:
+            payload["nano_head_bytes"] = self.nano_head_bytes
+        if self.nano_options:
+            payload["nano_options"] = list(self.nano_options)
         if self.tensor_parallel_split_units:
             payload["tensor_parallel_split_units"] = list(
                 self.tensor_parallel_split_units
@@ -322,6 +333,8 @@ class ModelLayout:
                     for value in payload.get("tensor_parallel_ssd_layer_bytes", ())
                 ),
                 mtp_weight_bytes=int(payload.get("mtp_weight_bytes", 0)),
+                nano_head_bytes=payload.get("nano_head_bytes"),
+                nano_options=tuple(payload.get("nano_options", ())),
                 tensor_parallel_split_units=tuple(
                     int(value)
                     for value in payload.get("tensor_parallel_split_units", ())
@@ -1585,6 +1598,12 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
     split_units = _tensor_split_units(config)
     unloaded = _VISION_WEIGHT_PREFIXES + _cluster_unloaded_prefixes(config)
     mtp_prefixes = _cluster_mtp_prefixes(config)
+    nano_prefix = getattr(
+        sys.modules.get(f"mlx_lm.models.{config.get('model_type')}"),
+        "CLUSTER_NANO_HEAD_PREFIX",
+        None,
+    )
+    nano_bytes = 0
     engram_names, engram_files = _engram_tables(config)
     weight_files, table_files = _model_weight_files(root, engram_files)
     for weight_file in (*weight_files, *table_files):
@@ -1617,6 +1636,12 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
                 intervals.append((offsets[0], offsets[1], name))
             if mtp_prefixes and name.startswith(mtp_prefixes):
                 mtp_bytes += offsets[1] - offsets[0]
+            if (
+                nano_prefix
+                and name.startswith(nano_prefix)
+                and not name.endswith((".qscale_weight", ".qscale_act"))
+            ):
+                nano_bytes += offsets[1] - offsets[0]
             if name.startswith(unloaded):
                 # Ranks never load these, and vision_tower.blocks.N would
                 # otherwise be charged to decoder layer N.
@@ -1703,6 +1728,7 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
             else ()
         ),
         mtp_weight_bytes=mtp_bytes,
+        nano_head_bytes=nano_bytes if nano_prefix else None,
         tensor_parallel_split_units=split_units if split_sizes else (),
         tensor_parallel_split_bytes=(
             tuple(
@@ -2624,6 +2650,28 @@ def _with_head_on_last_layer(model: ModelLayout, head_bytes: int) -> ModelLayout
     layers = list(model.layer_weight_bytes)
     layers[-1] += head_bytes
     return replace(model, layer_weight_bytes=tuple(layers))
+
+
+def with_nano_session(model: ModelLayout, options: tuple[str, ...]) -> ModelLayout:
+    """Budget the optional head on rank zero and allow one layer to shift."""
+    if not options:
+        return model
+    if (
+        model.nano_head_bytes is None
+        or model.layer_count != 40
+        or not model.supports_pipeline
+    ):
+        raise PlanningError("Nano sessions require a NemoChonk Nano pipeline checkpoint")
+    boundaries = (20,)
+    if "nano_prediction" in options:
+        if not model.nano_head_bytes:
+            raise PlanningError(
+                "Two-token prediction needs a bundled Nano prediction head"
+            )
+        model = _with_head_on_last_layer(model, model.nano_head_bytes)
+        # The early stage may take layer 20 to offset rank zero's extra head.
+        boundaries = (20, 21)
+    return replace(model, pipeline_stage_starts=boundaries, nano_options=options)
 
 
 def with_mtp_head(model: ModelLayout) -> ModelLayout:

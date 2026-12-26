@@ -67,6 +67,7 @@ from omlx.patches.mistral_large5.kernels import (
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
 from omlx.patches.mistral_large5.nano_mtp import NanoMTP, head_bytes
+from omlx.patches.mistral_large5.nano_service import NanoService
 from omlx.patches.mistral_large5.nano_session import NanoSession
 from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE, load_tokenizer
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
@@ -1098,7 +1099,10 @@ def test_load_skips_the_vision_encoder_and_unrequested_mtp(
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
 
 
-def test_nano_pipeline_matches_local_prefill_and_decode(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nano_session", [False, True])
+def test_nano_pipeline_matches_local_prefill_and_decode(
+    tmp_path, monkeypatch, nano_session
+):
     cfg = _tiny_config(with_vision=True, pattern=NEMOCHONK_PATTERN, index_topk=4)
     cfg.quantization = {
         "mode": "affine",
@@ -1152,8 +1156,13 @@ def test_nano_pipeline_matches_local_prefill_and_decode(tmp_path, monkeypatch):
             names.clear()
             batches.clear()
             group = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2)
-            stage = mistral5_pipeline.load_pipeline_stage(tmp_path, group)
+            stage = mistral5_pipeline.load_pipeline_stage(
+                tmp_path, group, nano_session=nano_session
+            )
             loaded = set().union(*batches)
+            assert ("language_model.lm_head.weight" in loaded) == (
+                rank == 0 or not nano_session
+            )
             assert {k for k, _ in tree_flatten(stage.parameters())} == loaded
             assert len(batches) == 21
             for i, batch in enumerate(batches[1:], start):
@@ -1413,6 +1422,123 @@ def test_nano_session_aborts_waiters_on_bad_frame(nano_input_stage):
             list(request.tokens())
 
 
+@pytest.fixture
+def nano_output_stage(nano_input_stage):
+    cfg = _tiny_config(pattern=NEMOCHONK_PATTERN)
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    stage = mistral5_pipeline.Model(cfg, pipeline_group=group)
+    stage.set_dtype(mx.bfloat16)
+    stage.eval()
+    return stage, group
+
+
+def test_nano_service_priority_and_independent_limits(
+    nano_input_stage, nano_output_stage
+):
+    batches, frames, packets, tokens = [], [], [], []
+
+    def finish(rows):
+        batches.append(rows)
+        if len(batches) == 2:
+            output.close()
+
+    options = dict(
+        check=lambda: 8 << 30, max_context=256, mtp_path=None, bounded_priority=True
+    )
+    output = NanoService(
+        *nano_output_stage, **options, on_batch=finish, on_token=tokens.append
+    )
+    old = output.submit([3], max_tokens=1)
+    cancelled = output.submit([4], max_tokens=1)
+    cancelled.cancel()
+    a, b, c = [output.submit([5], interactive=True, max_tokens=n) for n in (1, 2, 1)]
+    with (
+        patch.object(output._session, "_receive", side_effect=mx.zeros),
+        patch.object(output._session, "_select", side_effect=[7, 8, 9, 10, 11]),
+        patch.object(output._session, "_send", frames.append),
+    ):
+        output.run(packets.append)
+    assert [list(t.tokens()) for t in (old, a, b, c)] == [[10], [7], [8, 9], [11]]
+    assert tokens == [2, 3, 3, 0, 4]
+    assert not output._session.prefixes
+    assert [r["completion_tokens"] for group in batches for r in group] == [1, 2, 1, 1]
+    with pytest.raises(RuntimeError, match="aborted"):
+        list(cancelled.tokens())
+    assert packets[-1] == ()
+
+    peer_tokens = []
+    peer = NanoService(*nano_input_stage, **options, on_token=peer_tokens.append)
+    replies = iter(mx.array(x) for x in [1, 7, 1, 8, 9, 1, 10, 1, 11])
+    with (
+        patch.object(peer._session, "_send"),
+        patch.object(peer._session, "_receive", side_effect=replies),
+    ):
+        peer.run(lambda _: packets.pop(0))
+    assert not packets
+    assert peer_tokens == tokens
+    assert not peer._session.prefixes
+
+
+def test_nano_service_refusal_then_recovery(nano_output_stage):
+    available = 0
+    finished = []
+
+    def finish(rows):
+        nonlocal available
+        finished.append(rows)
+        if available:
+            service.close()
+        available = 8 << 30
+
+    service = NanoService(
+        *nano_output_stage,
+        check=lambda: available,
+        max_context=256,
+        mtp_path=None,
+        bounded_priority=False,
+        on_batch=finish,
+    )
+    with pytest.raises(ValueError):
+        service.submit([6], max_tokens=1, interactive=True)
+    with pytest.raises(ValueError):
+        service.submit([6], max_tokens=256)
+    a, b, c = [service.submit([6], max_tokens=1) for _ in range(3)]
+    with (
+        patch.object(service._session, "_receive", side_effect=mx.zeros),
+        patch.object(service._session, "_select", return_value=8),
+        patch.object(service._session, "_send"),
+    ):
+        service.run(lambda packet: packet)
+    for ticket in (a, b):
+        with pytest.raises(MemoryError, match="Insufficient"):
+            list(ticket.tokens())
+    assert [row["error"] for row in finished[0]] == ["admission", "admission"]
+    assert list(c.tokens()) == [8]
+    assert c.result.tokens == [8]
+    with pytest.raises(RuntimeError, match="closed"):
+        service.submit([4], max_tokens=1)
+
+
+def test_nano_service_aborts_all_readers_on_transport_failure(nano_output_stage):
+    service = NanoService(
+        *nano_output_stage,
+        check=lambda: 8 << 30,
+        max_context=256,
+        mtp_path=None,
+        bounded_priority=True,
+    )
+    readers = [service.submit([7], max_tokens=2) for _ in range(3)]
+
+    def disconnect(packet):
+        raise ConnectionError("peer offline")
+
+    with pytest.raises(ConnectionError, match="peer offline"):
+        service.run(disconnect)
+    for ticket in readers:
+        with pytest.raises(RuntimeError, match="aborted"):
+            list(ticket.tokens())
+
+
 def test_nano_session_rejected_draft_matches_serial(nano_input_stage, tmp_path):
     serial = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
     draft = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, tmp_path)
@@ -1432,6 +1558,22 @@ def test_nano_session_rejected_draft_matches_serial(nano_input_stage, tmp_path):
     assert len(actual) == len(expected) == 4
     for a, b in zip(actual, expected):
         assert mx.array_equal(a, b).item()
+
+
+def test_nano_session_checks_shifted_prediction_boundary(nano_input_stage, tmp_path):
+    stage, group = nano_input_stage
+    stage.model.end_idx = 21
+    with pytest.raises(ValueError, match="pipeline assignment"):
+        stage.generation_session(group, check=lambda: 8 << 30, max_context=256)
+    session = stage.generation_session(
+        group, check=lambda: 8 << 30, max_context=256, mtp_path=tmp_path
+    )
+    assert session.predict and not session.output and session.head is None
+    stage.model.end_idx = 22
+    with pytest.raises(ValueError, match="pipeline assignment"):
+        stage.generation_session(
+            group, check=lambda: 8 << 30, max_context=256, mtp_path=tmp_path
+        )
 
 
 def test_nano_session_declines_before_sending_frames(nano_input_stage, tmp_path):

@@ -93,7 +93,8 @@ class NanoMTP:
         text = model.config.text_config
         config = text.mtp_config
         if (
-            (model.model.start_idx, model.model.end_idx) != (20, 40)
+            model.model.start_idx not in (20, 21)
+            or model.model.end_idx != 40
             or text.num_residual_streams != 3
             or not config
             or int(config.get("n_layers", 1)) != 1
@@ -120,11 +121,14 @@ class NanoMTP:
         def admit(weights: int) -> None:
             need = weights + reserve
             capacity = mx.device_info()["max_recommended_working_set_size"]
-            if (
-                check() < need + 2_000_000_000
-                or mx.get_active_memory() + need > capacity
-            ):
-                raise MemoryError(f"Insufficient headroom for MTP, need {need:,} bytes")
+            available = check()
+            metal = capacity - mx.get_active_memory()
+            if available < need + 2_000_000_000 or metal < need:
+                raise MemoryError(
+                    f"Insufficient headroom for MTP, need {need:,} bytes, "
+                    f"available after reserve {available - 2_000_000_000:,}, "
+                    f"Metal headroom {metal:,}"
+                )
 
         admit(self.weight_bytes)
         self._head = _load_head(model, shards, check)

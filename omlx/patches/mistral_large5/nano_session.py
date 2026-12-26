@@ -27,6 +27,10 @@ if TYPE_CHECKING:
     from .pipeline import Model
 
 
+class NanoAdmissionError(MemoryError):
+    """Both stages declined before sending any activations."""
+
+
 class _Checkpoint:
     def __init__(self, cache, position):
         self.cache = cache
@@ -72,27 +76,38 @@ class NanoResult:
 class NanoRequest:
     """Single-consumer stream for an admitted or queued Nano request."""
 
-    def __init__(self, prompt: list[int], interactive: bool, number: int):
+    def __init__(
+        self, prompt: list[int], interactive: bool, number: int, max_tokens: int = 0
+    ):
         self._prompt = prompt.copy()
         self._interactive = interactive
-        self._number = number
+        self.request_id = number
+        self._limit = max_tokens
         self._passed = 0
-        self._events: SimpleQueue[int | None] = SimpleQueue()
+        self._events: SimpleQueue[int | Exception | None] = SimpleQueue()
         self._reader = Lock()
+        self._write = Lock()
         self._closed = False
+        self.result: NanoResult | None = None
+        self._on_token: Callable[[int], None] | None = None
 
-    def _close(self, *, failed: bool = False) -> None:
-        if not self._closed:
-            self._closed = True
-            self._events.put(-1 if failed else None)
+    def _close(self, error: Exception | None = None) -> None:
+        with self._write:
+            if not self._closed:
+                self._closed = True
+                self._events.put(error)
+
+    def cancel(self) -> None:
+        """Stop delivery. Both stages finish any already admitted work together."""
+        self._close(RuntimeError("Nano request aborted"))
 
     def tokens(self) -> Iterator[int]:
         """Read committed IDs, including reasoning and EOS, on a consumer thread."""
         if not self._reader.acquire(blocking=False):
             raise RuntimeError("A Nano request has one consumer")
         while (token := self._events.get()) is not None:
-            if token < 0:
-                raise RuntimeError("Nano request aborted")
+            if isinstance(token, Exception):
+                raise token
             yield token
 
     def text(self, tokenizer: Tokenizer) -> Iterator[str]:
@@ -145,19 +160,20 @@ class NanoSession:
         mtp_path: Path | None,
     ):
         stage = model.model
+        output = group.rank() == 0
+        boundary = stage.start_idx if output else stage.end_idx
         if (
             group.size() != 2
-            or (stage.start_idx, stage.end_idx) not in ((0, 20), (20, 40))
+            or (stage.end_idx != 40 if output else stage.start_idx != 0)
+            or (boundary != 20 and not (boundary == 21 and mtp_path is not None))
             or stage.pipeline_rank != group.rank()
         ):
-            raise ValueError(
-                "Nano generation needs two equal, assigned pipeline stages"
-            )
+            raise ValueError("Invalid two-rank Nano pipeline assignment")
         if type(max_context) is not int or not 1 <= max_context <= 65664:
             raise ValueError("Invalid Nano context limit")
         self.model = model
         self.group = group
-        self.output = stage.start_idx == 20
+        self.output = output
         self.check = check
         self.limit = max_context
         self.peer = 1 - group.rank()
@@ -168,7 +184,9 @@ class NanoSession:
         self._sequence = 0
         self.head = None
         self.predict = mtp_path is not None
-        self._agree([max_context, int(self.predict)], [])
+        # The prediction head can move one layer to the input rank. Both
+        # workers must agree on the boundary before any activation transfer.
+        self._agree([max_context, int(self.predict), boundary], [])
         if self.predict:
             with self._admission():
                 if self.output:
@@ -180,12 +198,14 @@ class NanoSession:
         try:
             yield
             ready = True
+        except MemoryError as exc:
+            raise NanoAdmissionError(str(exc)) from exc
         finally:
             flags = mx.distributed.all_gather(
                 mx.array([int(ready)], dtype=mx.int32), group=self.group
             )
             if not mx.all(flags).item() and ready:
-                raise MemoryError("Peer declined Nano session admission")
+                raise NanoAdmissionError("Peer declined Nano session admission")
 
     def _agree(self, options, prompts):
         digest = sha256()
@@ -242,7 +262,11 @@ class NanoSession:
         if len(r.tokens) % 8 == 0:
             self.check()
         if job.request is not None:
-            job.request._events.put(token)
+            if job.request._on_token is not None:
+                job.request._on_token(job.request.request_id)
+            with job.request._write:
+                if not job.request._closed:
+                    job.request._events.put(token)
 
     def _prefill(self, slot, ids, prefix, request=None):
         previous = self.prefixes.pop(slot, None)
@@ -287,7 +311,12 @@ class NanoSession:
         return job
 
     def _alternate(self, jobs, limit):
-        ready = deque(j for j in jobs if j.result.tokens[-1] != self.eos and limit > 1)
+        def can_advance(job):
+            count = job.request._limit if job.request is not None else 0
+            ids = job.result.tokens
+            return len(ids) < (count or limit) and ids[-1] != self.eos
+
+        ready = deque(j for j in jobs if can_advance(j))
         pending = None
         token = None
         while ready or pending:
@@ -296,8 +325,7 @@ class NanoSession:
                 frame = self._stage(job.cache, job.result.tokens[-1:])
             if pending:
                 self._commit(pending, token if self.output else self._receive().item())
-                ids = pending.result.tokens
-                if len(ids) < limit and ids[-1] != self.eos:
+                if can_advance(pending):
                     ready.append(pending)
                 elif pending.request is not None:
                     self._finish(pending)
@@ -367,8 +395,22 @@ class NanoSession:
     def cancel_pending(self) -> None:
         """Abort all waiting streams on this rank between calls."""
         for request in self._pending:
-            request._close(failed=True)
+            request.cancel()
         self._pending.clear()
+
+    def _select_batch(self, pending):
+        waiting = pending.copy()
+        passes = {r: r._passed for r in waiting}
+        batch = []
+        for _ in range(min(len(waiting), 1 if self.predict else 2)):
+            index = next(
+                (i for i, r in enumerate(waiting) if r._interactive or passes[r] >= 2),
+                0,
+            )
+            for older in waiting[:index]:
+                passes[older] += 1
+            batch.append(waiting.pop(index))
+        return batch, waiting, passes
 
     def run_next(
         self, *, max_tokens: int, prefix_length: int = 0
@@ -380,17 +422,7 @@ class NanoSession:
         pair requests, finishing a prioritized interactive request first.
         Memory refusal before admission leaves the queue available for retry.
         """
-        waiting = self._pending.copy()
-        passes = {r: r._passed for r in waiting}
-        batch = []
-        for _ in range(min(len(waiting), 1 if self.predict else 2)):
-            index = next(
-                (i for i, r in enumerate(waiting) if r._interactive or passes[r] >= 2),
-                0,
-            )
-            for older in waiting[:index]:
-                passes[older] += 1
-            batch.append(waiting.pop(index))
+        batch, waiting, passes = self._select_batch(self._pending)
         # Agree even on invalid limits before local validation can raise on
         # one rank and strand its peer at the next collective.
         plan = [len(self._pending)]
@@ -403,7 +435,7 @@ class NanoSession:
         for request in batch:
             plan.extend(
                 [
-                    request._number,
+                    request.request_id,
                     int(request._interactive),
                     passes[request],
                     len(request._prompt),
@@ -412,19 +444,21 @@ class NanoSession:
         self._agree(plan, [])
         if not batch:
             return []
-        alternate = len(batch) == 2 and batch[0]._interactive == batch[1]._interactive
-        results = self._generate(
-            [r._prompt for r in batch],
-            max_tokens,
-            prefix_length,
-            2 if self.predict else 0,
-            alternate,
-            batch,
-        )
+        results = self._run_batch(batch, max_tokens, prefix_length)
         for request in waiting:
             request._passed = passes[request]
         self._pending = waiting
         return list(zip(batch, results, strict=True))
+
+    def _run_batch(self, batch, max_tokens, prefix_length):
+        return self._generate(
+            [r._prompt for r in batch],
+            max_tokens,
+            prefix_length,
+            2 if self.predict else 0,
+            len(batch) == 2 and batch[0]._interactive == batch[1]._interactive,
+            batch,
+        )
 
     def _validate_prompt(self, ids, prefix_length, max_tokens):
         if not prefix_length < len(ids) <= self.limit - max_tokens or any(
@@ -471,8 +505,13 @@ class NanoSession:
             or (self.predict and len(prompts) != 1)
         ):
             raise ValueError("Invalid Nano session settings")
-        for ids in prompts:
-            self._validate_prompt(ids, prefix_length, max_tokens)
+        limits = (
+            [r._limit or max_tokens for r in batch]
+            if batch
+            else [max_tokens] * len(prompts)
+        )
+        for ids, limit in zip(prompts, limits, strict=True):
+            self._validate_prompt(ids, prefix_length, limit)
         keep = set(range(len(prompts)))
         for slot in self.prefixes.keys() - keep:
             del self.prefixes[slot]
@@ -481,17 +520,23 @@ class NanoSession:
             for i, ids in enumerate(prompts)
         ]
         self._agree(
-            [max_tokens, prefix_length, prediction_depth, int(interleave), *hits],
+            [
+                max_tokens,
+                prefix_length,
+                prediction_depth,
+                int(interleave),
+                *hits,
+                *limits,
+            ],
             prompts,
         )
         per_token, fixed = self.model._omlx_stage_cache_bytes(2)
         if self.head:
             per_token += self.head.bytes_per_token
         extra = sum(
-            ((len(ids) + max_tokens + 255) // 256 * 256 - hit * prefix_length)
-            * per_token
+            ((len(ids) + limit + 255) // 256 * 256 - hit * prefix_length) * per_token
             + fixed * (1 + int(prefix_length > 0))
-            for ids, hit in zip(prompts, hits)
+            for ids, hit, limit in zip(prompts, hits, limits, strict=True)
         )
         with self._admission():
             if (
@@ -508,7 +553,7 @@ class NanoSession:
                 if (
                     batch
                     and not self.predict
-                    and (job.result.tokens[-1] == self.eos or max_tokens == 1)
+                    and (job.result.tokens[-1] == self.eos or limits[i] == 1)
                 ):
                     self._finish(job)
                 elif batch and not self.predict and not interleave:
@@ -540,4 +585,5 @@ class NanoSession:
             raise RuntimeError("MTP position drift")
         if job.request is not None:
             self.check()
+            job.request.result = job.result
             job.request._close()

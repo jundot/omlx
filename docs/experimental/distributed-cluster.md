@@ -273,6 +273,63 @@ Deployment records contain hostnames, communication IPs, RDMA device names,
 assignments, and the plan hash. They never contain passwords, private keys, or
 SSH options. The registry is written atomically with mode `0600`.
 
+### NemoChonk Nano sessions
+
+On a paired two-Mac deployment of the 40-layer Nano oQ4e text model, open
+**Cluster → NemoChonk Nano** on the coordinator. The three switches start
+off. On memory-constrained Macs choose **Unload weights** and confirm
+before changing settings. This keeps the pairing and saved deployment.
+
+![Saved deployment with all three switches off](../images/nano-session-off.png)
+
+1. Choose the switches below, then **Preview changes**. Check the proposed
+   layer split. The first number counts input layers on the peer. The
+   second counts output layers on the coordinator.
+2. Choose **Apply signed re-plan**. Both workers reload. Wait for **Ready**
+   and check the current layer split. To restore ordinary distributed
+   generation, repeat with all three switches off.
+
+![Active deployment with all three switches on](../images/nano-session-on.png)
+
+| Setting | Admin request field | Client behavior |
+| --- | --- | --- |
+| Stream generated text | `nano_streaming` | Send `"stream": true` to receive committed output as it is generated. When disabled, the session buffers the answer. |
+| Bounded priority | `nano_priority` | Set `"nano_priority": "interactive"` on an inference request to pass waiting work. Ordinary requests can be passed twice at most. Omit this field for default service. |
+| Fixed two-token prediction | `nano_prediction` | The output worker drafts up to two tokens and checks them against the model. This requires the bundled prediction head and can move one layer to the peer. |
+
+Admin fields are booleans. To automate the UI flow, send the deployment ID,
+its execution profile and desired settings to `POST /admin/api/cluster/replan`.
+Inspect the assignments, then repeat the same request with
+`approved_placement` set to the returned `plan.placement_signature`.
+Use the admin credentials only for cluster management.
+
+For an OpenAI-compatible coding client, use the coordinator's ordinary
+`/v1` base URL and inference credentials. Select the exact model ID
+returned by `GET /v1/models`. Example chat request with all switches on:
+
+```json
+{
+  "model": "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
+  "messages": [{"role": "user", "content": "Write a Python ceiling division function."}],
+  "stream": true,
+  "temperature": 0,
+  "nano_priority": "interactive",
+  "max_tokens": 512
+}
+```
+
+Any switch enables a greedy text session. Omit temperature or set it to
+zero. Keep penalties neutral and omit thinking budgets. Each request gets
+private cache state. Resend the conversation and tool results on each
+turn. The client handles tool execution. A formatted prompt and its reply
+together must fit the smaller of the deployment limit and 65,664 tokens.
+At 65,536 input tokens this leaves at most 128 for reasoning and output.
+
+Prediction serves one request at a time. With prediction off, two waiting
+requests can share the pipeline. Priority takes effect between batches.
+It cannot interrupt a running prompt, and a disconnected stream can still
+occupy the workers until its batch finishes.
+
 ## Current compatibility
 
 - Pipeline-compatible text models use the upstream MLX-LM pipeline loader.
@@ -282,7 +339,7 @@ SSH options. The registry is written atomically with mode `0600`.
 - Nemotron-H receives a worker-local compatibility hook for its hybrid
   Mamba/attention cache layout and is covered by the real two-rank pipeline
   smoke test.
-- DFlash, SpecPrefill, MTP, VLM MTP, TurboQuant KV, thinking budgets, guided
+- DFlash, SpecPrefill, VLM MTP, TurboQuant KV, thinking budgets, guided
   grammar, and `logit_bias` are rejected for a distributed deployment rather
   than ignored.
 - The first GUI activation flow intentionally supports two Macs. The schema,

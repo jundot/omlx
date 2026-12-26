@@ -27,6 +27,52 @@ def test_dashboard_renders_only_the_cluster_flow():
     assert source.count('{% include "dashboard/_cluster.html" %}') == 1
 
 
+def test_nano_controls_stage_changes_for_the_current_deployment_only():
+    rendered = webui.templates.get_template("dashboard/_cluster.html").render()
+    assert 'data-testid="cluster-nano-split-value"' in rendered
+    assert 'data-testid="cluster-nano-memory"' in rendered
+    assert "21/19" in rendered
+    for control in ("streaming", "prediction", "priority"):
+        for suffix in ("", "-active"):
+            assert f'data-testid="cluster-nano-{control}{suffix}"' in rendered
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to test cluster.js")
+    script = """
+    global.window = { t: key => key };
+    const assert = require("node:assert/strict");
+    eval(require("fs").readFileSync(process.argv[1], "utf8"));
+    const wizard = clusterWizard();
+    const saved = { deployment_id: "a", model: "NemoChonk", execution: {} };
+    wizard.configuredDeployment = () => saved;
+    wizard.deploymentExecution = () => saved.execution;
+    assert.ok(wizard.showNanoOptions(true));
+    const show = new Function("deploymentRuntimeState", "showNanoOptions", "return " + process.argv[2]);
+    for (const state of ["ready", "configured", "failed"]) {
+        assert.equal(show(() => state, () => wizard.showNanoOptions(true)), true);
+    }
+    assert.equal(show(() => "configured", () => false), false);
+    assert.equal(show(() => "loading", () => true), false);
+    for (const key of ["nano_priority", "nano_streaming", "nano_prediction"]) {
+        assert.equal(wizard.nanoEnabled(key, true), false);
+        wizard.setNanoOption(key, true, true);
+        assert.equal(wizard.executionReplanBody("balanced")[key], true);
+    }
+    wizard.setNanoOption("nano_priority", false, true);
+    assert.equal(wizard.executionReplanBody("balanced").nano_priority, undefined);
+    saved.deployment_id = "b";
+    assert.deepEqual(wizard.nanoChanges(), {});
+    saved.execution.nano_prediction = true;
+    wizard.setNanoOption("nano_prediction", false, true);
+    assert.equal(wizard.executionReplanBody("balanced").nano_prediction, false);
+    """
+    panel = re.search(r'x-show="([^"]+)"\s+data-cluster-serving-panel', rendered)
+    assert panel
+    subprocess.run(
+        [node, "-e", script, str(JAVASCRIPT), html.unescape(panel.group(1))], check=True
+    )
+
+
 def test_cluster_navigation_exists_for_desktop_and_mobile():
     navbar = (
         ROOT / "omlx_web/templates/dashboard/_navbar.html"

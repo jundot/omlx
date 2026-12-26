@@ -81,6 +81,7 @@ def progressive_sharded_load(
     trust_remote_code: bool = False,
     progress: ProgressCallback | None = None,
     engram_ssd_offload: bool = False,
+    nano_session: bool = False,
     tensor_shard_options: dict[str, Any] | None = None,
     utils_module: Any = None,
     mx_module: Any = None,
@@ -143,6 +144,7 @@ def progressive_sharded_load(
                 model_path,
                 pipeline_group or mx_module.distributed.init(),
                 engram_ssd_offload=engram_ssd_offload,
+                **({"nano_session": True} if nano_session else {}),
             )
         if return_config:
             return model, tokenizer, metadata_config
@@ -291,6 +293,7 @@ def install_progressive_loader(
     *,
     progress: ProgressCallback | None = None,
     engram_ssd_offload: bool = False,
+    nano_session: bool = False,
     tensor_shard_options: dict[str, Any] | None = None,
 ) -> Any:
     """Install the loader only around ``ModelProvider.load_default()``."""
@@ -303,6 +306,7 @@ def install_progressive_loader(
             **kwargs,
             progress=progress,
             engram_ssd_offload=engram_ssd_offload,
+            nano_session=nano_session,
             tensor_shard_options=tensor_shard_options,
         )
 

@@ -106,6 +106,7 @@ def load_weights(
     mtp_requested: bool = False,
     load_vision: bool = False,
     excluded_layers: tuple[int, ...] = (),
+    skip_lm_head: bool = False,
 ) -> None:
     """Load the selected text layers and optional heads from a converted checkpoint."""
     config = model.config
@@ -114,6 +115,10 @@ def load_weights(
         raise FileNotFoundError(f"No safetensors shards found in {model_path}")
 
     skipped = () if load_vision else _VISION_WEIGHT_PREFIXES
+    if skip_lm_head:
+        # The Nano input stage receives committed IDs from the output rank.
+        model.language_model.lm_head = None
+        skipped += ("language_model.lm_head.",)
     if not mtp_requested:
         skipped += (_MTP_PREFIX,)
     skipped += tuple(f"language_model.model.layers.{i}." for i in excluded_layers)

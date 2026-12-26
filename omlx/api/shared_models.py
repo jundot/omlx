@@ -4,8 +4,11 @@
 import time
 import uuid
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel
+
+NanoPriority = Literal["normal", "interactive"]
 
 
 class IDPrefix(str, Enum):

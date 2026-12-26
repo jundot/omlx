@@ -200,6 +200,8 @@ function clusterWizard() {
         // Continuous batching itself is automatic for batchable models; this
         // profile controls its target width and prompt/decode admission limits.
         executionProfile: 'balanced',
+        nanoOptions: {},
+        nanoPending: null,
         // Match the server default for new clusters. Existing deployments keep
         // their explicit choice when hydrated, and the SSD quota stays bounded.
         promptCacheSsd: true,
@@ -2490,6 +2492,7 @@ function clusterWizard() {
 
         async selectModel(model) {
             if (!model || this.planLoading) return;
+            if (model.model_path !== this.selectedModelPath) this.nanoOptions = {};
             this.selectedModelPath = model.model_path;
             const modelLimit = Math.max(
                 1,
@@ -2809,6 +2812,7 @@ function clusterWizard() {
                         .filter((loc) => loc.node_id && loc.model_path)
                         .map((loc) => [loc.node_id, loc.model_path])),
                     execution_profile: this.executionProfile,
+                    ...this.nanoOptions,
                     prompt_cache_ssd: this.promptCacheSsd,
                     prompt_cache_ssd_max_bytes:
                         Math.max(1, Number(this.promptCacheSsdMaxGiB) || 20) * (1024 ** 3),
@@ -3312,6 +3316,45 @@ function clusterWizard() {
             }
         },
 
+        showNanoOptions(active) {
+            const deployment = this.configuredDeployment();
+            if (active) {
+                const saved = deployment?.execution || {};
+                return !!deployment && (
+                    /nemochonk|mistral[_-]?large5/i.test(deployment.model) ||
+                    saved.nano_streaming || saved.nano_priority || saved.nano_prediction
+                );
+            }
+            return !!this.selectedModelPath && (
+                this.plan?.model?.nano_head_bytes != null ||
+                /nemochonk|mistral[_-]?large5/i.test(this.selectedModelPath) ||
+                Object.keys(this.nanoOptions).length > 0
+            );
+        },
+
+        nanoChanges() {
+            return this.nanoPending?.id === this.configuredDeployment()?.deployment_id
+                ? this.nanoPending?.changes || {} : {};
+        },
+
+        nanoEnabled(key, active) {
+            if (!active) return this.nanoOptions[key] === true;
+            return this.nanoChanges()[key] ?? this.configuredDeployment()?.execution?.[key] ?? false;
+        },
+
+        setNanoOption(key, value, active) {
+            if (!active) {
+                this.nanoOptions = { ...this.nanoOptions, [key]: value };
+                return this.runPlan();
+            }
+            const deployment = this.configuredDeployment();
+            if (!deployment || this.executionReplanBusy) return;
+            const changes = { ...this.nanoChanges(), [key]: value };
+            if (value === (deployment.execution?.[key] === true)) delete changes[key];
+            this.nanoPending = { id: deployment.deployment_id, changes };
+            this.executionReplan = null;
+        },
+
         executionReplanBody(profile) {
             const deployment = this.configuredDeployment();
             const execution = this.deploymentExecution(deployment) || {};
@@ -3319,6 +3362,7 @@ function clusterWizard() {
             const body = {
                 deployment_id: deployment.deployment_id,
                 execution_profile: profile,
+                ...this.nanoChanges(),
                 auto_tune: execution.auto_tune !== false,
                 sampling_rank_only: execution.sampling_rank_only !== false,
                 async_overlap: execution.async_overlap !== false,
@@ -3342,7 +3386,7 @@ function clusterWizard() {
 
         async previewExecutionProfile(profile) {
             const current = this.deploymentExecution()?.profile || 'balanced';
-            if (profile === current) {
+            if (profile === current && !Object.keys(this.nanoChanges()).length) {
                 this.executionReplan = null;
                 return;
             }
@@ -3384,6 +3428,7 @@ function clusterWizard() {
                     }),
                 });
                 this.executionProfile = pending.profile;
+                this.nanoPending = null;
                 this.executionReplan = null;
                 this.notify(
                     'success',
@@ -3667,6 +3712,7 @@ function clusterWizard() {
 
         resetModelPicker() {
             this.selectedModelPath = '';
+            this.nanoOptions = {};
             this.modelSearch = '';
             this.modelOptions = [];
             this.modelsError = '';
