@@ -3004,6 +3004,43 @@ class TestSchedulerSuppressTokens:
         assert float(masked[0, 2].item()) == float("-inf")
         assert float(masked[0, 1].item()) == 4.0
 
+    @pytest.mark.parametrize("verifies_rows", [False, True])
+    def test_vlm_adapter_masks_suppressed_tokens_without_a_processor(
+        self, mock_tokenizer, tmp_path, verifies_rows
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"suppress_tokens": [2, 0]}), encoding="utf-8"
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        language_model = MagicMock(spec=["mtp_verify_rows"] if verifies_rows else [])
+        language_model.side_effect = lambda *args, **kwargs: SimpleNamespace(
+            logits=mx.array([[[5.0, 4.0, 9.0, 2.0]]]), hidden_states=[]
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+
+        scheduler = Scheduler(model=adapter, tokenizer=mock_tokenizer)
+        _, processors = scheduler._build_sampler_and_processors(SamplingParams())
+        step = adapter(mx.array([[1]]))
+        verify = adapter(mx.array([[1]]), return_hidden=True).logits
+
+        masked = [-mx.inf, 4.0, -mx.inf, 2.0]
+        expected = [5.0, 4.0, 9.0, 2.0] if verifies_rows else masked
+        assert len(processors) == int(verifies_rows)
+        assert step.tolist() == verify.tolist() == [[expected]]
+
+    def test_vlm_adapter_masks_the_logits_of_a_logits_and_hidden_pair(self):
+        language_model = MagicMock(spec=[])
+        language_model.side_effect = lambda *args, **kwargs: (
+            mx.array([[[5.0, 4.0, 9.0, 2.0]]]),
+            mx.zeros((1, 1, 2)),
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+        adapter.suppress_token_ids = (0, 2)
+
+        logits, _ = adapter(mx.array([[1]]), return_hidden=True)
+
+        assert logits.tolist() == [[[-mx.inf, 4.0, -mx.inf, 2.0]]]
+
     def test_vlm_mtp_first_bonus_uses_suppressing_sampler(
         self, mock_model, mock_tokenizer
     ):
