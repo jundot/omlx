@@ -150,6 +150,45 @@ def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only():
     assert kwargs["kv_bytes_per_token"] == 8 * (2 * 256 + 128) * 2
 
 
+def test_mistral_large5_small_chunk_does_not_price_a_large_one():
+    """A 306-token chunk that grew the footprint by 4 GiB priced the next
+    7410-token chunk at 118 GB, and the guard cut it to 1024 tokens."""
+    from omlx.memory_monitor import MemoryMonitor
+    from omlx.prefill_transient_tracker import PrefillTransientTracker
+
+    text_config = TextConfig(
+        hidden_size=5632,
+        num_key_value_heads=1,
+        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+    )
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = MagicMock()
+    sched.model.config = ModelConfig(text_config=text_config)
+    sched.memory_monitor = MemoryMonitor(
+        max_kv_cache_memory=1024**3, eviction_enabled=False
+    )
+    sched._model_uses_attention_sinks = lambda: False
+    sched._model_uses_mla = lambda: False
+    sched._turboquant_eligible = lambda cache_list: False
+    sched._turboquant_kv_bits = 0
+    sched._turboquant_skip_last = False
+    sched._fixed_state_measure_armed = False
+    sched._prefill_transient_tracker = PrefillTransientTracker("m")
+    sched._prefill_min_chunk_tokens = 32
+    sched._prefill_speed_priority = False
+    sched.requests = {}
+    sched._set_model_info_for_monitor()
+
+    gib = 1024**3
+    sched._record_chunk_transient(
+        306, 195 * gib, 199 * gib, request_id="r", loop_label="t", kv_len=48_846
+    )
+    predicted = sched._predicted_chunk_transient(7410, 82_702)
+
+    # Measured peak for a chunk this wide at this context is about 6 GiB.
+    assert 6 * gib < predicted < 14 * gib
+
+
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 

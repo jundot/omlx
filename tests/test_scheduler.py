@@ -2508,6 +2508,24 @@ class TestSchedulerStatistics:
         expected = scheduler_module._QWEN4_WIDE_PREFILL_STEP if offload else 0
         assert scheduler._qwen4_wide_prefill_step == expected
 
+    @pytest.mark.parametrize("nax", [False, True])
+    def test_mistral_large5_wide_prefill_needs_tensor_units(
+        self, mock_model, mock_tokenizer, nax
+    ):
+        """NemoChonk prefills in wide chunks only where they were measured faster."""
+        mock_model.config.model_type = "mistral_large5"
+        with patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax):
+            scheduler = Scheduler(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(prefill_step_size=2048),
+            )
+        expected = scheduler_module._MISTRAL5_WIDE_PREFILL_STEP if nax else 0
+        assert scheduler._qwen4_wide_prefill_step == expected
+        assert scheduler._prefill_step_size_for_progress(0, 100_000) == (
+            expected or 2048
+        )
+
     def test_offload_slots_released_for_a_lone_prefill_until_decode(
         self, mock_model, mock_tokenizer
     ):
