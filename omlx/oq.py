@@ -1480,7 +1480,7 @@ def _build_quant_plan(
     1. Mandatory pre-allocation: output head and token embeddings, sized by
        _mandatory_head_bits.
     2. Hybrid dense models at 3-bit and above: full-attention q/k/v/o get one
-       bit above the base.
+       bit above the base, most sensitive layers first.
     3. Dense models below 3-bit: every decoder tensor is lifted to 3-bit with
        group 128 first, most sensitive layers first.
     4. MoE models: after the protection floor, the tensors every token runs
@@ -1543,6 +1543,10 @@ def _build_quant_plan(
 
     layer_scores = config.get("_oq_sensitivity_map") or {}
     max_layer_score = max(layer_scores.values(), default=0.0)
+    by_sensitivity = sorted(
+        named_shapes.items(),
+        key=lambda item: -layer_scores.get(str(_extract_layer_index(item[0])), 0.0),
+    )
 
     total_params = 0
     expert_params = 0
@@ -1613,7 +1617,7 @@ def _build_quant_plan(
     # keeps q/k/v at one width for the fused projection kernels.
     if not is_moe and base_bits >= 3:
         global_layers = _global_attention_layers(config)
-        for path, shape in named_shapes.items():
+        for path, shape in by_sensitivity:
             if path in boost_map or path in fixed_overrides:
                 continue
             match = _GLOBAL_ATTENTION_RE.search(path)
@@ -1713,7 +1717,7 @@ def _build_quant_plan(
     # adequate precision even at aggressive base bits (e.g. oQ2 base=2).
     # Each floor boost is checked against hard_cap to avoid overshooting.
     floor_config = {**config, "_oq_use_budget_plan": False, "_oq_boost_map": {}}
-    for path, shape in named_shapes.items():
+    for path, shape in by_sensitivity:
         if path in boost_map or path in fixed_overrides:
             continue
         if _is_routed_expert(path):
