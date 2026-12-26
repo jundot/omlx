@@ -18,8 +18,8 @@ _CLOSE_MARKER = "<channel|>"
 _TURN_END_MARKER = "<turn|>"
 _TOOL_RESPONSE_OPEN = "<|tool_response>"
 _TOOL_RESPONSE_CLOSE = "<tool_response|>"
-_THINK_OPEN = "<think>\n"
-_THINK_CLOSE = "</think>\n"
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
 
 _LEADING_THOUGHT_RE = re.compile(
     r"\A\s*(?:(?:<think>.*?</think>|<\|channel>.*?<channel\|>)\s*)+",
@@ -69,6 +69,15 @@ def _strip_thinking(text: Any) -> Any:
     if not isinstance(text, str) or not text:
         return text
     return _LEADING_THOUGHT_RE.sub("", text, count=1)
+
+
+def blank_tool_call_whitespace(message: dict) -> None:
+    """Empty the whitespace-only content of a message that calls a tool."""
+    # Older Gemma 4 templates drop the model turn header after a tool
+    # turn whose content is only whitespace.
+    content = message.get("content")
+    if message.get("tool_calls") and isinstance(content, str) and not content.strip():
+        message["content"] = ""
 
 
 def extract_gemma4_messages(
@@ -196,7 +205,6 @@ def extract_gemma4_messages(
             content = _strip_protocol_markers(content)
 
             out_msg: dict = {"role": "assistant", "content": content or ""}
-
             # Preserve tool_calls for template rendering
             if tool_calls_raw:
                 out_calls = []
@@ -229,6 +237,7 @@ def extract_gemma4_messages(
                 out_msg["tool_calls"] = out_calls
                 out_msg[_PRESERVE_BOUNDARY_KEY] = True
 
+            blank_tool_call_whitespace(out_msg)
             processed.append(out_msg)
             i += 1
 
