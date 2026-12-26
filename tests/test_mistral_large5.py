@@ -304,6 +304,37 @@ def test_tiny_model_prefill_decode_equivalence_and_sparse_topk() -> None:
     assert mx.max(mx.abs(mx.concatenate(steps, axis=1) - full)).item() < 1e-3
 
 
+def test_prefill_chunk_hands_each_layer_to_the_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunks longer than a verify window evaluate layer by layer, with the same result."""
+    from omlx.patches.mistral_large5 import language
+
+    mx.random.seed(123)
+    lm = Model(_tiny_config(index_topk=4)).language_model
+    mx.eval(lm.parameters())
+    rows = language._HAND_OFF_MIN_TOKENS + 1
+    tokens = (mx.arange(rows, dtype=mx.int32)[None] * 7 + 3) % lm.config.vocab_size
+    handed = []
+    async_eval = mx.async_eval
+    monkeypatch.setattr(
+        language.mx, "async_eval", lambda *a: (handed.append(a), async_eval(*a))[1]
+    )
+
+    chunk = lm(tokens, cache=lm.make_cache()).logits
+    mx.eval(chunk)
+    assert len(handed) == len(lm.model.layers)
+
+    handed.clear()
+    lm(tokens[:, :-1], cache=lm.make_cache())
+    assert not handed
+
+    monkeypatch.setattr(language, "_HAND_OFF_MIN_TOKENS", rows)
+    whole = lm(tokens, cache=lm.make_cache()).logits
+    assert not handed
+    assert mx.array_equal(chunk, whole).item()
+
+
 def test_fp16_recast_keeps_image_features_finite() -> None:
     model = Model(_tiny_config(with_vision=True))
     down_proj = model.vision_tower.transformer.layers[-1].feed_forward.down_proj
