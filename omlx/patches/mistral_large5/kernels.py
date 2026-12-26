@@ -6,8 +6,9 @@ from typing import Any
 import mlx.core as mx
 
 _WIDE_READ_RMS_SOURCE = """
-    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    // Grid: (1024, N, 1), threadgroup: (1024, 1, 1)
     // streams: [N, S, D], read_logit: [S], weight: [D] -> out: [N, D]
+    // Every thread mixes; the first 256 then sum the squares in the 1-pass kernel's order.
     const uint tid = thread_position_in_threadgroup.x;
     const uint row = threadgroup_position_in_grid.y;
     const uint N = streams_shape[0];
@@ -22,27 +23,32 @@ _WIDE_READ_RMS_SOURCE = """
     }
 
     const uint base = row * S * D;
-    float sum_sq = 0.0f;
-    for (uint col = tid; col < D; col += 256) {
+    const uint out_base = row * D;
+    for (uint col = tid; col < D; col += 1024) {
         float mix = 0.0f;
         for (uint s = 0; s < S; ++s) {
             mix = fma(factors[s], float(streams[base + s * D + col]), mix);
         }
-        float m_cast = float(T_IO(mix));
-        sum_sq = fma(m_cast, m_cast, sum_sq);
+        out[out_base + col] = T_IO(mix);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    float sum_sq = 0.0f;
+    if (tid < 256) {
+        for (uint col = tid; col < D; col += 256) {
+            float m_cast = float(out[out_base + col]);
+            sum_sq = fma(m_cast, m_cast, sum_sq);
+        }
     }
 
     threadgroup float sg_sums[8];
     float sg_sum = simd_sum(sum_sq);
-    if ((tid & 31) == 0) {
+    if (tid < 256 && (tid & 31) == 0) {
         sg_sums[tid >> 5] = sg_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total = 0.0f;
-    if (tid < 8) {
-        total = sg_sums[tid];
-    }
+    float total = (tid < 8) ? sg_sums[tid] : 0.0f;
     total = simd_sum(total);
     if (tid == 0) {
         sg_sums[0] = rsqrt(total / float(D) + eps[0]);
@@ -50,14 +56,8 @@ _WIDE_READ_RMS_SOURCE = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_rms = sg_sums[0];
 
-    const uint out_base = row * D;
-    for (uint col = tid; col < D; col += 256) {
-        float mix = 0.0f;
-        for (uint s = 0; s < S; ++s) {
-            mix = fma(factors[s], float(streams[base + s * D + col]), mix);
-        }
-        float m_cast = float(T_IO(mix));
-        out[out_base + col] = T_IO(m_cast * inv_rms * float(weight[col]));
+    for (uint col = tid; col < D; col += 1024) {
+        out[out_base + col] = T_IO(float(out[out_base + col]) * inv_rms * float(weight[col]));
     }
 """
 
@@ -114,8 +114,9 @@ _WIDE_READ_RMS_1PASS_SOURCE = """
 """
 
 _WIDE_READ2_RMS_SOURCE = """
-    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    // Grid: (1024, N, 1), threadgroup: (1024, 1, 1)
     // Reads streams ONCE to produce two wide-read + RMSNorm outputs (mixer_in, shortcut_in).
+    // Every thread mixes; the first 256 then sum the squares in the 1-pass kernel's order.
     const uint tid = thread_position_in_threadgroup.x;
     const uint row = threadgroup_position_in_grid.y;
     const uint N = streams_shape[0];
@@ -131,9 +132,8 @@ _WIDE_READ2_RMS_SOURCE = """
     }
 
     const uint base = row * S * D;
-    float sum_sq1 = 0.0f;
-    float sum_sq2 = 0.0f;
-    for (uint col = tid; col < D; col += 256) {
+    const uint out_base = row * D;
+    for (uint col = tid; col < D; col += 1024) {
         float m1 = 0.0f;
         float m2 = 0.0f;
         for (uint s = 0; s < S; ++s) {
@@ -141,17 +141,27 @@ _WIDE_READ2_RMS_SOURCE = """
             m1 = fma(f1[s], xv, m1);
             m2 = fma(f2[s], xv, m2);
         }
-        float c1 = float(T_IO(m1));
-        float c2 = float(T_IO(m2));
-        sum_sq1 = fma(c1, c1, sum_sq1);
-        sum_sq2 = fma(c2, c2, sum_sq2);
+        out1[out_base + col] = T_IO(m1);
+        out2[out_base + col] = T_IO(m2);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    float sum_sq1 = 0.0f;
+    float sum_sq2 = 0.0f;
+    if (tid < 256) {
+        for (uint col = tid; col < D; col += 256) {
+            float c1 = float(out1[out_base + col]);
+            float c2 = float(out2[out_base + col]);
+            sum_sq1 = fma(c1, c1, sum_sq1);
+            sum_sq2 = fma(c2, c2, sum_sq2);
+        }
     }
 
     threadgroup float sg1[8];
     threadgroup float sg2[8];
     float s1 = simd_sum(sum_sq1);
     float s2 = simd_sum(sum_sq2);
-    if ((tid & 31) == 0) {
+    if (tid < 256 && (tid & 31) == 0) {
         sg1[tid >> 5] = s1;
         sg2[tid >> 5] = s2;
     }
@@ -169,17 +179,9 @@ _WIDE_READ2_RMS_SOURCE = """
     float inv1 = sg1[0];
     float inv2 = sg2[0];
 
-    const uint out_base = row * D;
-    for (uint col = tid; col < D; col += 256) {
-        float m1 = 0.0f;
-        float m2 = 0.0f;
-        for (uint s = 0; s < S; ++s) {
-            float xv = float(streams[base + s * D + col]);
-            m1 = fma(f1[s], xv, m1);
-            m2 = fma(f2[s], xv, m2);
-        }
-        out1[out_base + col] = T_IO(float(T_IO(m1)) * inv1 * float(weight1[col]));
-        out2[out_base + col] = T_IO(float(T_IO(m2)) * inv2 * float(weight2[col]));
+    for (uint col = tid; col < D; col += 1024) {
+        out1[out_base + col] = T_IO(float(out1[out_base + col]) * inv1 * float(weight1[col]));
+        out2[out_base + col] = T_IO(float(out2[out_base + col]) * inv2 * float(weight2[col]));
     }
 """
 
@@ -438,6 +440,7 @@ def wide_read_rms_norm(
         return mx.fast.rms_norm(mix, weight, eps)
 
     use_1pass = hidden <= 4096
+    threads = 256 if use_1pass else 1024
     kernel = _get_kernel(
         "ml5_wide_read_rms_1p" if use_1pass else "ml5_wide_read_rms",
         ["streams", "read_logit", "weight", "eps"],
@@ -453,8 +456,8 @@ def wide_read_rms_norm(
             mx.array([eps], dtype=mx.float32),
         ],
         template=[("T_IO", streams.dtype)],
-        grid=(256, num_rows, 1),
-        threadgroup=(256, 1, 1),
+        grid=(threads, num_rows, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(num_rows, hidden)],
         output_dtypes=[streams.dtype],
     )
@@ -480,6 +483,7 @@ def wide_read2_rms_norm(
         )
 
     use_1pass = hidden <= 4096
+    threads = 256 if use_1pass else 1024
     kernel = _get_kernel(
         "ml5_wide_read2_rms_1p" if use_1pass else "ml5_wide_read2_rms",
         ["streams", "read_logit1", "weight1", "read_logit2", "weight2", "eps"],
@@ -497,8 +501,8 @@ def wide_read2_rms_norm(
             mx.array([eps], dtype=mx.float32),
         ],
         template=[("T_IO", streams.dtype)],
-        grid=(256, num_rows, 1),
-        threadgroup=(256, 1, 1),
+        grid=(threads, num_rows, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(num_rows, hidden), (num_rows, hidden)],
         output_dtypes=[streams.dtype, streams.dtype],
     )
