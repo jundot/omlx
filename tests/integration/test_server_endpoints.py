@@ -57,6 +57,7 @@ class MockGenerationOutput:
 
     text: str = "Hello, I am a helpful assistant."
     tokens: List[int] = field(default_factory=lambda: [1, 2, 3, 4, 5])
+    think_tags: Optional[List[str]] = None
     prompt_tokens: int = 10
     completion_tokens: int = 5
     finish_reason: str = "stop"

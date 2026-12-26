@@ -15303,6 +15303,7 @@ class Scheduler:
 
             # Only append token if not stopping due to EOS token
             new_text = ""
+            new_think_tags = None
             stop_prefix_chars = None
 
             # Check if this request uses a protocol-specific output parser
@@ -15311,6 +15312,9 @@ class Scheduler:
             if parser_session is not None and not is_stop:
                 parser_result = parser_session.process_token(response.token)
                 new_text = parser_result.stream_text
+                new_think_tags = parser_result.think_tags
+                if new_think_tags is not None:
+                    request.think_tags = (request.think_tags or []) + new_think_tags
                 if parser_result.visible_text:
                     request.output_text += parser_result.visible_text
 
@@ -15413,6 +15417,9 @@ class Scheduler:
                         new_text = prefix_text + new_text
                         if parser_session is not None:
                             request.output_text = prefix_text + request.output_text
+                        if new_think_tags is not None:
+                            new_think_tags = ["real", *new_think_tags]
+                            request.think_tags = ["real", *request.think_tags]
                     request.think_prefix_sent = True
 
             # Reduce the vocab-sized row to what the request asked for, then
@@ -15437,6 +15444,7 @@ class Scheduler:
                 request_id=request_id,
                 new_token_ids=[response.token] if not is_stop else [],
                 new_text=new_text,
+                new_think_tags=new_think_tags,
                 logprobs=token_logprobs,
                 # Only the terminal chunk's cumulative ids are read.
                 output_token_ids=list(request.output_token_ids) if is_finished else [],
@@ -15489,10 +15497,18 @@ class Scheduler:
                         final_result.visible_text = ""
                         final_result.tool_calls = []
                         final_result.finish_reason = None
+                        final_result.think_tags = None
                     if final_result.stream_text:
                         output.new_text += final_result.stream_text
                     if final_result.visible_text:
                         request.output_text += final_result.visible_text
+                    if final_result.think_tags is not None:
+                        output.new_think_tags = (
+                            output.new_think_tags or []
+                        ) + final_result.think_tags
+                        request.think_tags = (
+                            request.think_tags or []
+                        ) + final_result.think_tags
                     if final_result.output_text_prefix:
                         request.output_text = (
                             final_result.output_text_prefix + request.output_text
@@ -15513,6 +15529,7 @@ class Scheduler:
                     ):
                         output.finish_reason = "tool_calls"
                     output.output_text = request.output_text
+                    output.think_tags = request.think_tags
                 else:
                     # Standard finalization without a protocol parser
                     # Finalize detokenizer to flush any remaining bytes

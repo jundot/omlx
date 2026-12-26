@@ -8675,6 +8675,42 @@ class TestStopStringOutputBuffer:
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
 
+    @pytest.mark.parametrize("prefix", [False, True])
+    def test_inkling_think_tags_reach_the_outputs(
+        self, mock_model, monkeypatch, prefix
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: "<|content_text|>quoted </think>",
+            101: "<|content_thinking|>more",
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            output_parser_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = output_parser_module.InklingOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+        if prefix:
+            request.needs_think_prefix = True
+            scheduler._get_output_parser_thinking_start_output_text = lambda: "<think>"
+
+        outputs, _ = scheduler._process_batch_responses(
+            [self._response(100), self._response(101, finish_reason="length")]
+        )
+
+        first = ["real", "text"] if prefix else ["text"]
+        assert [o.new_think_tags for o in outputs] == [first, ["real", "real"]]
+        assert outputs[-1].think_tags == [*first, "real", "real"]
+        assert outputs[-1].output_text == (
+            "<think>" * prefix + "quoted </think><think>more</think>"
+        )
+
     @pytest.mark.parametrize(
         ("last_piece", "finish_reason"),
         [

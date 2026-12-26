@@ -205,6 +205,9 @@ class GenerationOutput:
 
     text: str
     tokens: List[int] = field(default_factory=list)
+    # Think tags reported by the output parser: those in new_text when streaming,
+    # all of them otherwise. None when it does not report them.
+    think_tags: Optional[List[str]] = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: Optional[str] = "stop"

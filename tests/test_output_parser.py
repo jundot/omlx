@@ -1330,6 +1330,25 @@ class TestInklingOutputParserSession:
         assert final.tool_calls == []
         assert 8 in factory.stop_token_ids
 
+    def test_reports_which_think_tags_it_wrote(self):
+        token_map = {
+            1: "<|content_thinking|>",
+            2: "quotes </",
+            3: "think",
+            4: "> here",
+            5: "<|end_message|>",
+            6: "<|content_text|>",
+            7: "and <think> here",
+            8: "<|content_model_end_sampling|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+
+        reported = [session.process_token(t).think_tags for t in range(1, 9)]
+
+        assert reported == [["real"], [], [], ["text"], ["real"], [], ["text"], []]
+        assert session.finalize().think_tags == []
+
     def test_tool_call_suppressed_and_parsed(self):
         token_map = {
             1: "<|content_thinking|>",

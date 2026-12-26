@@ -26,6 +26,7 @@ class MockGenerationOutput:
 
     text: str = ""
     tokens: List[int] = field(default_factory=list)
+    think_tags: Optional[List[str]] = None
     prompt_tokens: int = 10
     completion_tokens: int = 0
     finish_reason: Optional[str] = None
