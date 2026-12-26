@@ -334,6 +334,33 @@ class TestApplyModelDirsRuntime:
         assert success is True
         pool.discover_models.assert_called_once_with([str(primary.resolve())], [])
 
+    @pytest.mark.parametrize(
+        ("primary", "error"),
+        [("locked/models", "Permission denied"), ("link", "Broken symlink")],
+    )
+    def test_rescan_reports_unavailable_primary(self, tmp_path, primary, error):
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        target = tmp_path / "unmounted"
+        (tmp_path / "link").symlink_to(target)
+        mock_server_state = MagicMock()
+
+        locked.chmod(0o000)
+        try:
+            with patch.object(omlx.server, "_server_state", mock_server_state):
+                success, msg, _ = asyncio.run(
+                    admin_routes._apply_model_dirs_runtime(
+                        [str(tmp_path / primary)], writable=False
+                    )
+                )
+        finally:
+            locked.chmod(0o700)
+
+        assert success is False
+        assert error in msg
+        assert not target.exists()
+        mock_server_state.engine_pool.discover_models.assert_not_called()
+
 
 def _reload_client(tmp_path, monkeypatch):
     models = tmp_path / "models"

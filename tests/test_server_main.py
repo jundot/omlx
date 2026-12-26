@@ -222,6 +222,59 @@ def test_init_server_rejects_network_bind_without_api_key(tmp_path):
         )
 
 
+def test_init_server_starts_with_a_model_dir_it_may_not_stat(
+    monkeypatch, tmp_path, caplog
+):
+    from omlx import server
+    from omlx.settings import GlobalSettings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server.app.middleware_stack = None
+    locked = tmp_path / "locked"
+    monkeypatch.setenv("HF_HUB_CACHE", str(locked / "hub"))
+    model_dirs = [str(tmp_path / "models"), str(locked / "models")]
+    locked.mkdir(mode=0o000)
+    try:
+        settings = GlobalSettings(base_path=tmp_path / "base")
+        settings.model.model_dirs = model_dirs
+        settings.ensure_directories()
+        server.init_server(model_dirs, global_settings=settings)
+    finally:
+        locked.chmod(0o700)
+
+    assert settings.model.model_dirs == [str(Path(d).resolve()) for d in model_dirs]
+    assert [
+        r.levelname
+        for r in caplog.records
+        if "Hugging Face cache unavailable" in r.getMessage()
+    ] == ["WARNING"]
+
+
+def test_init_server_skips_broken_symlinks_in_model_dirs(monkeypatch, tmp_path, caplog):
+    from omlx import server
+    from omlx.settings import GlobalSettings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server.app.middleware_stack = None
+    target = tmp_path / "unmounted"
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    broken = [str(link), str(link / "models"), str(loop)]
+    settings = GlobalSettings(base_path=tmp_path / "base")
+    settings.model.model_dirs = [str(tmp_path / "models"), *broken]
+
+    settings.ensure_directories()
+    server.init_server(settings.model.model_dirs, global_settings=settings)
+
+    assert not target.exists()
+    assert settings.model.model_dirs[1:] == broken
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    for path in broken:
+        assert any(path in w and "Broken symlink" in w for w in warnings)
+
+
 def test_main_wires_global_settings(module_entry):
     # The admin routes resolve settings via _server_state.global_settings;
     # None here is what turned the API-key setup form into a 500 (#2282).

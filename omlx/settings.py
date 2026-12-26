@@ -21,6 +21,7 @@ Usage:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -75,6 +76,33 @@ def resolve_default_base_path() -> Path:
         return Path(raw).expanduser().resolve()
 
     return DEFAULT_BASE_PATH
+
+
+def _broken_symlink(path: Path) -> Path | None:
+    return next(
+        (
+            p
+            for p in (path, *path.parents)
+            if os.path.islink(p) and not os.path.exists(p)
+        ),
+        None,
+    )
+
+
+def resolve_model_dir(path: str | Path) -> Path:
+    """Resolve a model directory, or keep its path if a symlink on it is broken."""
+    path = Path(path).expanduser().absolute()
+    return path if _broken_symlink(path) else path.resolve()
+
+
+def create_model_dir(path: Path) -> bool:
+    """Create a missing model directory and return whether it was created."""
+    if path.exists():
+        return False
+    if link := _broken_symlink(path):
+        raise FileNotFoundError(errno.ENOENT, "Broken symlink", str(link))
+    path.mkdir(parents=True, exist_ok=True)
+    return True
 
 
 def get_system_memory() -> int:
@@ -302,9 +330,9 @@ class ModelSettings:
             List of resolved model directory paths.
         """
         if self.model_dirs:
-            return [Path(d).expanduser().resolve() for d in self.model_dirs]
+            return [resolve_model_dir(d) for d in self.model_dirs]
         if self.model_dir:
-            return [Path(self.model_dir).expanduser().resolve()]
+            return [resolve_model_dir(self.model_dir)]
         return [base_path / "models"]
 
     def get_model_dir(self, base_path: Path) -> Path:
@@ -762,6 +790,9 @@ class HuggingFaceSettings:
     endpoint: str = ""  # Empty string = use HF default (https://huggingface.co)
     hf_cache_enabled: bool = True
     token: str = ""
+    unavailable_hf_cache_dir: Path | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -1648,10 +1679,10 @@ class GlobalSettings:
     def get_hf_cache_dir(self) -> Path:
         """Return the standard HuggingFace Hub cache directory."""
         if hf_hub_cache := os.getenv("HF_HUB_CACHE"):
-            return Path(hf_hub_cache).expanduser().resolve()
+            return resolve_model_dir(hf_hub_cache)
         if hf_home := os.getenv("HF_HOME"):
-            return (Path(hf_home).expanduser() / "hub").resolve()
-        return (Path.home() / ".cache" / "huggingface" / "hub").resolve()
+            return resolve_model_dir(Path(hf_home) / "hub")
+        return resolve_model_dir(Path.home() / ".cache" / "huggingface" / "hub")
 
     def get_effective_model_dirs(
         self, model_dirs: list[str] | None = None
@@ -1660,15 +1691,23 @@ class GlobalSettings:
         if model_dirs is None:
             configured = self.model.get_model_dirs(self.base_path)
         elif model_dirs:
-            configured = [Path(d).expanduser().resolve() for d in model_dirs]
+            configured = [resolve_model_dir(d) for d in model_dirs]
         else:
             configured = [self.base_path / "models"]
         effective: list[Path] = []
         seen: set[Path] = set()
 
         def add(path: Path, *, require_exists: bool = False) -> None:
-            resolved = path.expanduser().resolve()
-            if require_exists and not resolved.exists():
+            resolved = resolve_model_dir(path)
+            try:
+                if require_exists:
+                    resolved.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            except OSError as e:
+                if self.huggingface.unavailable_hf_cache_dir != resolved:
+                    logger.warning(f"Hugging Face cache unavailable, skipping: {e}")
+                self.huggingface.unavailable_hf_cache_dir = resolved
                 return
             if resolved in seen:
                 return
@@ -1811,15 +1850,14 @@ class GlobalSettings:
         # settings so discovery finds them again after reconnection.
         model_dirs = self.model.get_model_dirs(self.base_path)
         for directory in model_dirs:
-            if not directory.exists():
-                try:
-                    directory.mkdir(parents=True, exist_ok=True)
+            try:
+                if create_model_dir(directory):
                     logger.debug(f"Created directory: {directory}")
-                except OSError as e:
-                    logger.warning(
-                        f"Model directory unavailable, skipping: {directory} ({e})"
-                    )
-                    continue
+            except OSError as e:
+                logger.warning(
+                    f"Model directory unavailable, skipping: {directory} ({e})"
+                )
+                continue
 
             access_error = model_directory_access_error(directory)
             if access_error is not None:
