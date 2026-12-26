@@ -46,17 +46,25 @@ def _search_query(request: MessagesRequest) -> str:
 def _domain_rules(domains: Any) -> list[tuple[str, str]]:
     rules = []
     for domain in domains or []:
-        host, _, path = domain.strip().lower().partition("/")
+        host, _, path = domain.strip().partition("/")
+        host = host.lower().rstrip(".")
+        if not host:
+            continue
+        path = path.rstrip("/")
         rules.append((host, f"/{path}" if path else ""))
     return rules
 
 
 def _matches(url: str, rules: list[tuple[str, str]]) -> bool:
     parts = urlsplit(url)
-    host = parts.hostname or ""
+    host = (parts.hostname or "").rstrip(".")
     return any(
         (host == rule_host or host.endswith("." + rule_host))
-        and parts.path.startswith(rule_path)
+        and (
+            not rule_path
+            or parts.path == rule_path
+            or parts.path.startswith(rule_path + "/")
+        )
         for rule_host, rule_path in rules
     )
 
