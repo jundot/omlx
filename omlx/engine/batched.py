@@ -25,7 +25,7 @@ from ..model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
@@ -577,11 +577,12 @@ class BatchedEngine(BaseEngine):
         # oQ mixed-bit QxA8 prefill kernels. Gated on the per-model setting
         # because it quantizes activations to INT8, which changes numerics;
         # the patch itself falls through for anything it cannot route.
-        # A8 and ANE prefill read affine weights; oQh linears have none.
+        # ANE prefill reads affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
-        if oqh and a8_prefill_on(self._model_settings):
-            logger.warning("A8 prefill does not read oQh weights; it stays off")
-        elif a8_prefill_on(self._model_settings):
+        a8_on = a8_prefill_on(self._model_settings)
+        if a8_on and not reads_a8(self._model_name, self.model_type):
+            logger.warning("A8 prefill does not read this oQh build; it stays off")
+        elif a8_on:
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 
