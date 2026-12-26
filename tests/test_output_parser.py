@@ -1773,6 +1773,13 @@ class TestMuseGlimmerOutputParserSession:
         assert factory is not None
         assert factory.kind == "muse_glimmer"
 
+    def test_text_only_muse_glimmer_uses_channel_parser(self):
+        factory = detect_output_parser(
+            "100", InklingTokenizer({}), {"model_type": "muse_glimmer_text"}
+        )
+        assert factory is not None
+        assert factory.kind == "muse_glimmer"
+
     def test_non_muse_model_not_claimed(self):
         tokenizer = InklingTokenizer({})
         factory = detect_output_parser(
