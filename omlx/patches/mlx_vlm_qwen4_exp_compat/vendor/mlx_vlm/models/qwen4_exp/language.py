@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import json
 import logging
 import math
@@ -24,6 +25,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from omlx.custom_kernels import matrix_rows_qmm
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.lora_adapters import lora_add, lora_base
 from omlx.memory_monitor import qwen4_gathered_prefill_route
@@ -35,13 +37,19 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches import half_products
 from omlx.patches import qwen35_deferred_realign as _deferred
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
-from omlx.patches import live_rows, row_exact_gemv, row_exact_qmv
+from omlx.patches import live_rows, qwen4_gdn_packed_step, row_exact_gemv, row_exact_qmv
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention_fits
+from omlx.patches.mlx_vlm_muse_glimmer_compat import span_attention
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.qwen35_gdn_prework import _decode_quantized_linears_fused
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
+from omlx.patches.m5_gather_qmm_a8 import _TAG as INT8_ROUTE_TAG
+from omlx.patches.qwen35_moe_routed_decode import routed_grouped_rows
+from omlx.patches.qwen35_moe_weighted_sum import _MIN_TOKENS as WEIGHTED_SUM_MIN_TOKENS
+from omlx.patches.qwen35_moe_weighted_sum import routed_nax_moe
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
 from .cache import (
@@ -81,7 +89,7 @@ from .qsa_fast import (
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
-from . import attn_fused, hc_fused, qsa_nax, qsa_verify
+from . import attn_fused, hc_fused, qsa_nax, qsa_rows, qsa_verify
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -1194,21 +1202,8 @@ class BatchQSAKVCache:
         # An append keeps every row's content in place: the bank stays.
         start = int(cached_keys.shape[1])
         end = start + int(keys.shape[1])
-        if not self._index_capacity_managed or end > int(self._index_keys.shape[1]):
-            capacity = _ladder_capacity(end, self.index_step)
-            new_keys = mx.zeros(
-                (cached_keys.shape[0], capacity, cached_keys.shape[-1]),
-                dtype=cached_keys.dtype,
-            )
-            new_positions = mx.zeros(
-                (*cached_positions.shape[:-1], capacity),
-                dtype=cached_positions.dtype,
-            )
-            if start:
-                new_keys[:, :start] = cached_keys
-                new_positions[..., :start] = cached_positions
-            self._adopt_index_capacity(new_keys, new_positions, start)
-        elif cached_positions.ndim != self._index_position_ids.ndim:
+        self._reserve_index(end, cached_keys, cached_positions)
+        if cached_positions.ndim != self._index_position_ids.ndim:
             self._index_position_ids, _ = _promote_indexer_positions(
                 self._index_position_ids, position_ids
             )
@@ -1216,6 +1211,49 @@ class BatchQSAKVCache:
         self._index_position_ids[..., start:end] = position_ids
         self.index_offset = end
         return self.index_keys, self.index_position_ids
+
+    def _reserve_index(self, end: int, keys: mx.array, positions: mx.array) -> None:
+        if self._index_capacity_managed and end <= int(self._index_keys.shape[1]):
+            return
+        start = int(keys.shape[1])
+        capacity = _ladder_capacity(end, self.index_step)
+        new_keys = mx.zeros((keys.shape[0], capacity, keys.shape[-1]), dtype=keys.dtype)
+        new_positions = mx.zeros(
+            (*positions.shape[:-1], capacity), dtype=positions.dtype
+        )
+        if start:
+            new_keys[:, :start] = keys
+            new_positions[..., :start] = positions
+        self._adopt_index_capacity(new_keys, new_positions, start)
+
+    def takes_rows(self, index_keys_dtype, positions: mx.array) -> bool:
+        """Whether ``append_rows`` can write a packed step in place."""
+        held = self.index_position_ids
+        return (
+            self._independent is None
+            and held is not None
+            and self.index_offset == self._idx
+            and self._index_keys.dtype == index_keys_dtype
+            and held.ndim == positions.ndim + 1
+            and held.dtype == positions.dtype
+        )
+
+    def append_rows(self, keys, values, index_keys, positions, layout):
+        """Write a packed step's rows, each behind its request's last token.
+
+        Every request advances by ``layout.cap`` columns, as in a rectangular block.
+        """
+        kv, end = self._kv, self.index_offset + layout.cap
+        self._reserve_index(end, self.index_keys, self.index_position_ids)
+        starts, ends = _deferred.open_rows(kv, layout.cap)
+        columns = layout.columns(ends)
+        self._index_keys[layout.request, columns] = index_keys
+        self._index_position_ids[..., layout.request, columns] = positions
+        self.index_offset = end
+        bank = _deferred.append_rows(kv, keys, values, layout)
+        kv.offset += layout.cap
+        kv._idx += layout.cap
+        return *bank, layout.spans(starts, ends, None)
 
     def prepare(self, **kwargs):
         self.realign_tails()
@@ -2019,15 +2057,16 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         return out
 
 
-# Dispatch decoder layers' graphs to the GPU as they are built (decode and verify
-# rows only) so the GPU executes earlier layers while the host builds later ones.
+# Dispatch decoder layers' graphs to the GPU as they are built (decode, verify
+# and short prefills) so the GPU executes earlier layers while the host builds
+# later ones.
 # The first _EAGER_DISPATCH_WARMUP layers commit one by one (the GPU starts as
 # early as before and its queue fills), then every _EAGER_DISPATCH_EVERY-th
 # layer: each commit costs ~20 us of host CPU, and the queued GPU work covers
 # the host's build of the next group.
 # Scheduling only: outputs are bit-identical.
 _EAGER_DISPATCH = True
-_EAGER_DISPATCH_MAX_ROWS = 64
+_EAGER_DISPATCH_MAX_ROWS = 1024
 _EAGER_DISPATCH_EVERY = 3
 _EAGER_DISPATCH_WARMUP = 6
 # The batched indexer keeps each row's completed-block bank across steps and
@@ -2126,6 +2165,8 @@ class Qwen4ExpRMSNormGated(nn.Module):
 
 
 class _Qwen4Verifier(Qwen3_5BatchInvariantForward):
+    greedy_is_row_exact = True
+
     @staticmethod
     def _normalize_gated_delta_qk(layer, q, k):
         return layer._normalize_qk(q, k)
@@ -2833,6 +2874,105 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             if target_verify
             else self.o_proj(output * mx.sigmoid(gate))
         )
+
+    def _reads_blocks_in_place(self, cache) -> bool:
+        return (
+            type(cache) is QSAKVCache
+            and cache._index_keys is not None
+            and qsa_rows.takes(
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                self.indexer.compress_ratio,
+                cache._index_keys.dtype,
+            )
+        )
+
+    def _sparse_rows_ready(
+        self, x, mask, cache, position_ids, position_embeddings, target_verify
+    ) -> bool:
+        """A decode step or a verify window of one text request that ends past
+        the block budget."""
+        rows, indexer = x.shape[-2], self.indexer
+        return (
+            self._reads_blocks_in_place(cache)
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and (rows == 1 or (target_verify and rows <= attn_fused.MAX_ROWS))
+            and (mask is None or (isinstance(mask, str) and mask == "causal"))
+            and position_embeddings is None
+            and (
+                position_ids is None
+                or tuple(position_ids.shape) in ((1, rows), (3, 1, rows))
+            )
+            and isinstance(cache.offset, int)
+            and cache._index_offset == cache.offset
+            and (cache.offset + rows) // indexer.compress_ratio > indexer.block_topk
+        )
+
+    def _sparse_rows(self, x, cache, position_ids, target_verify: bool) -> mx.array:
+        """Each row attends its own blocks in place, with the bits of one row alone."""
+        rows, indexer = x.shape[1], self.indexer
+        ratio, past = indexer.compress_ratio, cache.offset
+        fused = (
+            not target_verify or _row_exact_verify_armed()
+        ) and self._fused_projections_ready(x, position_ids)
+        if fused:
+            q_out, projected, v_out, queries, keys, positions = self._fused_prologue(
+                x, past, position_ids
+            )
+            values = v_out.reshape(1, rows, self.num_key_value_heads, -1)
+            keys, values = cache.update_and_fetch(keys, values.transpose(0, 2, 1, 3))
+            gate = q_out.reshape(rows, self.num_attention_heads, 2, -1)[:, :, 1]
+        else:
+            linears = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+            q_out, keys, values, projected = (
+                _target_verify_linears(linears, x)
+                if target_verify
+                else tuple(linear(x) for linear in linears)
+            )
+            positions = (
+                indexer._default_position_ids(1, past, rows)
+                if position_ids is None
+                else position_ids
+            )
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_out, keys, values, cache, position_ids, None, None
+            )
+        projected = projected.reshape(1, rows, -1, indexer.head_dim)
+        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), positions)
+        index_queries = indexer.q_layernorm(projected[:, :, : indexer.n_heads])
+        index_queries = indexer._apply_rope(index_queries.transpose(0, 2, 1, 3), positions)
+        pooled = cache.pooled_indexer_keys(
+            ratio, indexer.k_layernorm, indexer._apply_rope, cache_tag=indexer
+        )
+        dense = min(rows, max(0, (indexer.block_topk + 1) * ratio - 1 - past))
+        outputs = [
+            q35_language.scaled_dot_product_attention(
+                mx.contiguous(queries[:, :, row : row + 1]),
+                keys[:, :, : past + row + 1],
+                values[:, :, : past + row + 1],
+                cache=cache,
+                scale=self.scale,
+                mask=None,
+            ).transpose(0, 2, 1, 3)
+            for row in range(dense)
+        ]
+        selected = qsa_rows.select_blocks(
+            index_queries[:, :, dense:], pooled, past + dense, indexer.block_topk
+        )
+        outputs.append(
+            qsa_rows.attend_blocks(
+                queries[:, :, dense:], keys, values, selected, past + dense, self.scale
+            )
+        )
+        output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
+        output = output.reshape(1, rows, -1) * mx.sigmoid(gate).reshape(1, rows, -1)
+        if fused:
+            return self._fused_output(output, rows)
+        if target_verify:
+            return _target_verify_linear(self.o_proj, output)
+        return self.o_proj(output)
 
     def _gathered_text_decode(
         self,
@@ -3569,6 +3709,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 return _VERIFIER._attention(self, x, None, cache, position_ids, None)
             cache.realign_tails()
             mask = _realigned_mask(x, cache, mask)
+        if self._sparse_rows_ready(
+            x, mask, cache, position_ids, position_embeddings, target_verify
+        ):
+            if x.shape[1] > 1:
+                cache._omlx_last_prefill_gathered = True
+            return self._sparse_rows(x, cache, position_ids, target_verify)
+
         if self._gathered_text_decode_eligible(
             x,
             mask,
@@ -3703,6 +3850,59 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_ids=position_ids,
             position_embeddings=position_embeddings,
         )
+
+    def verify_rows(self, x, cache, position_ids) -> Optional[mx.array]:
+        """The output for the rows ``[1, total, width]`` of a packed verify whose
+        requests all fit the sparse budget, or None."""
+        layout = packed_rows.current()
+        indexer = self.indexer
+        if (
+            layout is None
+            or type(cache) is not BatchQSAKVCache
+            or _row_exact_verify_armed()
+            or not (span_attention.available() or matrix_rows_qmm.runs_here())
+            or not span_attention.takes(
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                x.dtype,
+            )
+            or (cache._idx + layout.cap) // indexer.compress_ratio > indexer.block_topk
+        ):
+            return None
+        if layout.positions is None:
+            layout.positions = (
+                cache.offset[layout.request] + layout.depth
+                if position_ids is None
+                else position_ids[..., layout.request, layout.depth]
+            )
+        positions = layout.positions
+        if not cache.takes_rows(x.dtype, positions) or not self._prep_ready(
+            x, positions.ndim + 1
+        ):
+            return None
+        rows, kv_heads = layout.total, self.num_key_value_heads
+        projections = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+        projected = _decode_quantized_linears_fused(
+            projections, x.reshape(rows, 1, -1), matrix_rows_qmm.quantized_matmul
+        )
+        if projected is None:
+            projected = [_target_verify_linear(linear, x) for linear in projections]
+        q_out, k_out, v_out, index_out = (part.reshape(rows, -1) for part in projected)
+        queries, keys = self._prep_qk(q_out, k_out, positions[..., None, :])
+        keys, values, spans = cache.append_rows(
+            keys[0].swapaxes(0, 1),
+            v_out.reshape(rows, kv_heads, -1),
+            index_out[:, indexer.n_heads * indexer.head_dim :],
+            positions,
+            layout,
+        )
+        output = span_attention.span_attention(
+            queries, keys, values, self.scale, spans, layout.leads
+        )
+        gate = q_out.reshape(1, rows, self.num_attention_heads, 2, -1)[..., 1, :]
+        output = output.swapaxes(1, 2) * mx.sigmoid(gate)
+        return _target_verify_linear(self.o_proj, output.reshape(1, rows, -1))
 
     def _verify_single_position(self, x, mask, rows, position_ids, position_embeddings):
         # mlx: SDPA reduction order follows the key width; keep padded columns.
@@ -5853,6 +6053,113 @@ def fuse_resident_ple_embeddings(
     return fused
 
 
+_NGRAM_ROWS_SOURCE = """
+    const int64_t end = END;
+    const int at = int(history_shape[1]) - int(threads_per_grid.x) + int(thread_position_in_grid.x);
+    const auto tokens = history + size_t(thread_position_in_grid.y) * history_shape[1];
+    device int64_t* out = rows
+        + (size_t(thread_position_in_grid.y) * threads_per_grid.x + thread_position_in_grid.x) * (NGRAM - 1) * HEADS;
+    int64_t mixed = tokens[at] * multipliers[0];
+    bool same_text = true;
+    for (int shift = 1; shift < NGRAM; ++shift) {
+        same_text = same_text && at >= shift && tokens[at - shift] != end;
+        mixed ^= (same_text ? tokens[at - shift] : end) * multipliers[shift];
+        for (int head = (shift - 1) * HEADS; head < shift * HEADS; ++head) {
+            out[head] = mixed % sizes[head] + offsets[head];
+        }
+    }
+"""
+
+
+@functools.cache
+def _ngram_rows_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_ngram_rows",
+        input_names=["history", "multipliers", "sizes", "offsets"],
+        output_names=["rows"],
+        source=_NGRAM_ROWS_SOURCE,
+    )
+
+
+_NGRAM_GATE_SOURCE = """
+    const uint lane = thread_position_in_threadgroup.x;
+    const size_t row = threadgroup_position_in_grid.y, stream = threadgroup_position_in_grid.x;
+    const size_t at = (row * STREAMS + stream) * H;
+    threadgroup float parts[3][8];
+    threadgroup float gates[8];
+    const uint sg = simdgroup_index_in_threadgroup;
+    float kk = 0, qq = 0, kq = 0;
+    for (uint i = lane; i < H; i += 256) {
+        const float k = float(keys[at + i]), q = float(queries[at + i]);
+        const float wk = 1.0f + float(key_scale[stream * H + i]), wq = 1.0f + float(query_scale[stream * H + i]);
+        kk += k * k;
+        qq += q * q;
+        kq += k * wk * q * wq;
+    }
+    parts[0][sg] = simd_sum(kk);
+    parts[1][sg] = simd_sum(qq);
+    parts[2][sg] = simd_sum(kq);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sums[3] = {0, 0, 0};
+    for (int i = 0; i < 24; ++i) sums[i / 8] += parts[i / 8][i % 8];
+    const float eps = eps_in[0];
+    float g = sums[2] * rsqrt(sums[0] / H + eps) * rsqrt(sums[1] / H + eps) / sqrt(float(H));
+    g = sign(g) * sqrt(max(abs(g), 1e-6f));
+    g = 1.0f / (1.0f + exp(-g));
+    float vv = 0;
+    for (uint i = lane; i < H; i += 256) {
+        const T v = T(g * float(values[row * H + i]));
+        gated[at + i] = v;
+        vv += float(v) * float(v);
+    }
+    gates[sg] = simd_sum(vv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0;
+    for (int i = 0; i < 8; ++i) total += gates[i];
+    const float scale = rsqrt(total / H + eps);
+    for (uint i = lane; i < H; i += 256) {
+        const T v = T(g * float(values[row * H + i]));
+        normed[at + i] = T(float(v) * scale * (1.0f + float(conv_scale[stream * H + i])));
+    }
+"""
+
+
+@functools.cache
+def _ngram_gate_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_ngram_gate",
+        input_names=[
+            "keys", "queries", "values", "key_scale", "query_scale", "conv_scale", "eps_in"
+        ],
+        output_names=["gated", "normed"],
+        source=_NGRAM_GATE_SOURCE,
+    )
+
+
+def _ngram_gate(layer, hidden, keys, values):
+    """The values a row's n-grams add to its residual streams, and their norm."""
+    return _ngram_gate_kernel()(
+        inputs=[
+            keys,
+            hidden,
+            values,
+            layer.norm_key.weight,
+            layer.norm_query.weight,
+            layer.norm_conv.weight,
+            mx.array([layer.norm_key.eps], dtype=mx.float32),
+        ],
+        template=[
+            ("T", hidden.dtype),
+            ("H", layer.hidden_size),
+            ("STREAMS", layer.hc_count),
+        ],
+        grid=(256 * layer.hc_count, hidden.size // hidden.shape[-1], 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[hidden.shape] * 2,
+        output_dtypes=[hidden.dtype] * 2,
+    )
+
+
 class Qwen4ExpNGramEmbedding(nn.Module):
     def __init__(
         self,
@@ -5927,27 +6234,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         else:
             self.ngram_embedding = ShardedEmbedding(*embedding_args)
 
-    def _shift_right_ignore_eos(self, token_ids: mx.array, shift: int):
-        if shift == 0:
-            return token_ids
-        batch, seq_len = token_ids.shape
-        positions = mx.arange(seq_len, dtype=mx.int64)
-        eos_positions = mx.where(token_ids == self.eos_token_id, positions, -1)
-        previous_eos_inclusive = mx.cummax(eos_positions, axis=1)
-        previous_eos = mx.concatenate(
-            [mx.full((batch, 1), -1, dtype=mx.int64), previous_eos_inclusive[:, :-1]],
-            axis=1,
-        )
-        segment_start = previous_eos + 1
-        position_in_segment = positions[None] - segment_start
-        source_positions = positions - shift
-        gather_positions = mx.broadcast_to(
-            mx.maximum(source_positions, 0)[None], (batch, seq_len)
-        )
-        shifted = mx.take_along_axis(token_ids, gather_positions, axis=1)
-        valid = (position_in_segment >= shift) & (source_positions[None] >= 0)
-        return mx.where(valid, shifted, self.eos_token_id)
-
     def _previous_context(
         self, input_ids: mx.array, cache: ArraysCache | None
     ) -> mx.array:
@@ -5960,29 +6246,27 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
     def _ngram_indices(self, token_history: mx.array, length: int) -> mx.array:
         """Hashed table rows for the last ``length`` tokens of ``token_history``."""
-        shifted_tokens = [
-            self._shift_right_ignore_eos(token_history, shift)
-            for shift in range(self.ngram_size)
-        ]
-        blocks = []
-        for ngram in range(2, self.ngram_size + 1):
-            start = (ngram - 2) * self.heads_per_ngram
-            end = start + self.heads_per_ngram
-            mixed_ids = shifted_tokens[0] * self.layer_multipliers[0]
-            for position in range(1, ngram):
-                mixed_ids = mx.bitwise_xor(
-                    mixed_ids,
-                    shifted_tokens[position] * self.layer_multipliers[position],
-                )
-            sizes = self.ngram_heads_vocab_sizes[start:end]
-            offsets = self.ngram_heads_offsets[start:end]
-            ngram_ids = mixed_ids[..., None] % sizes[None, None]
-            blocks.append(ngram_ids + offsets[None, None])
-
-        return mx.concatenate(blocks, axis=-1)[:, -length:]
+        batch = token_history.shape[0]
+        return _ngram_rows_kernel()(
+            inputs=[
+                token_history,
+                self.layer_multipliers,
+                self.ngram_heads_vocab_sizes,
+                self.ngram_heads_offsets,
+            ],
+            template=[
+                ("NGRAM", self.ngram_size),
+                ("HEADS", self.heads_per_ngram),
+                ("END", self.eos_token_id),
+            ],
+            grid=(length, batch, 1),
+            threadgroup=(min(length, 64), 1, 1),
+            output_shapes=[(batch, length, self.ngram_heads)],
+            output_dtypes=[mx.int64],
+        )[0]
 
     def _host_shift_right_ignore_eos(self, tokens: np.ndarray, shift: int) -> np.ndarray:
-        """``_shift_right_ignore_eos`` on host int64 tokens ``[batch, seq_len]``."""
+        """The tokens ``shift`` places back, or end-of-text ids across one."""
         if shift == 0:
             return tokens
         batch, seq_len = tokens.shape
@@ -6258,28 +6542,11 @@ class Qwen4ExpPLELayer(nn.Module):
             )
         # Any other table dtype would promote the residual stream to fp32.
         embeddings = self.ple_embedding(input_ids, cache).astype(hidden_states.dtype)
-        keys = self.norm_key(
-            (
-                _target_verify_linear(self.key_proj, embeddings)
-                if target_verify
-                else self.key_proj(embeddings)
-            )
-        ).reshape(*hidden_states.shape[:-1], self.hc_count, self.hidden_size)
-        values = (
-            _target_verify_linear(self.value_proj, embeddings)
-            if target_verify
-            else self.value_proj(embeddings)
+        keys, values = (
+            _target_verify_linear(linear, embeddings) if target_verify else linear(embeddings)
+            for linear in (self.key_proj, self.value_proj)
         )
-        queries = self.norm_query(hidden_states).reshape(
-            *hidden_states.shape[:-1], self.hc_count, self.hidden_size
-        )
-        gate = mx.sum(keys * queries, axis=-1, keepdims=True) / math.sqrt(
-            self.hidden_size
-        )
-        gate = mx.sign(gate) * mx.sqrt(mx.maximum(mx.abs(gate), 1e-6))
-        gated_values = mx.sigmoid(gate) * values[..., None, :]
-        gated_values = gated_values.reshape(*hidden_states.shape)
-        normed = self.norm_conv(gated_values)
+        gated_values, normed = _ngram_gate(self, hidden_states, keys, values)
         if mask is not None and isinstance(mask, mx.array) and mask.ndim == 2:
             gated_values = mx.where(mask[..., None], gated_values, 0)
             normed = mx.where(mask[..., None], normed, 0)
@@ -6297,6 +6564,16 @@ class Qwen4ExpPLELayer(nn.Module):
 def _hc_write(hyper_input, branch, weights):
     injection = branch[..., None, :] * weights[..., None]
     return hyper_input + injection.reshape(*hyper_input.shape)
+
+
+def _prefill_moe(mlp, x):
+    routed, rows = None, x.shape[1]
+    if rows > 1 and isinstance(mlp, Qwen3_5MoeSparseMoeBlock):
+        limit = getattr(mlp.switch_mlp, INT8_ROUTE_TAG, None) or WEIGHTED_SUM_MIN_TOKENS
+        routed = routed_grouped_rows(mlp, x, prompt=True)
+        if routed is None and rows < limit:
+            routed = routed_nax_moe(mlp, x)
+    return mlp(x) if routed is None else routed
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -6359,28 +6636,34 @@ class Qwen4ExpDecoderLayer(nn.Module):
             attention_sink.append(mixed)
         if self.is_linear:
             linear_attn = self["linear_attn"]
-            verify = partial(_VERIFIER._gated_delta, linear_attn)
-            branch = (
-                packed_rows.by_request(verify, mixed, mask, cache)
-                if target_verify
-                else linear_attn(mixed, mask=mask, cache=cache)
-            )
+            if not target_verify:
+                branch = linear_attn(mixed, mask=mask, cache=cache)
+            else:
+                branch = qwen4_gdn_packed_step.verify_rows(
+                    linear_attn, mixed, mask, cache
+                )
+                if branch is None:
+                    verify = partial(_VERIFIER._gated_delta, linear_attn)
+                    branch = packed_rows.by_request(verify, mixed, mask, cache)
         else:
-            branch = packed_rows.by_request(
-                self["self_attn"],
-                mixed,
-                mask=mask,
-                cache=cache,
-                position_ids=position_ids,
-                target_verify=target_verify,
-            )
+            attention = self["self_attn"]
+            branch = attention.verify_rows(mixed, cache, position_ids)
+            if branch is None:
+                branch = packed_rows.by_request(
+                    attention,
+                    mixed,
+                    mask=mask,
+                    cache=cache,
+                    position_ids=position_ids,
+                    target_verify=target_verify,
+                )
         mixed, hyper_input, injection_weights = self["mlp_hyper_connection"](
             hyper_input,
             target_verify=target_verify,
             write=(branch, injection_weights),
         )
-        mlp = self["mlp"]
-        branch = _VERIFIER._feed_forward(mlp, mixed) if target_verify else mlp(mixed)
+        feed_forward = _VERIFIER._feed_forward if target_verify else _prefill_moe
+        branch = feed_forward(self["mlp"], mixed)
         if defer_write:
             return hyper_input, branch, injection_weights
         return _hc_write(hyper_input, branch, injection_weights)
@@ -6879,9 +7162,16 @@ class LanguageModel(Qwen3_5LanguageModel):
     def _omlx_mtp_sampled_multi_row(self, rows: int, cache) -> bool:
         if rows < _SAMPLED_MULTI_ROW_FROM:
             return False
-        # Invariant: only the one-row kernels skip the rows past a live window.
-        end = cache[self.model.fa_idx].offset + rows
-        return not live_rows.active(rows) or end <= self.args.indexer_budget
+        # Invariant: attention over gathered blocks computes the rows past a live window.
+        kv = cache[self.model.fa_idx]
+        attention = self.model.layers[self.model.fa_idx]["self_attn"]
+        return (
+            not live_rows.active(rows)
+            or kv.offset + rows <= self.args.indexer_budget
+            or attention._reads_blocks_in_place(kv)
+        )
+
+    prefills_last_token = True
 
     def make_cache(self):
         caches = []

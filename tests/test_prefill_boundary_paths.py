@@ -296,7 +296,24 @@ def test_existing_final_snapshot_eligibility(
     assert emitted == {request.request_id: last_emitted}
 
 
-@pytest.mark.parametrize("path", ["external", "resumable"])
+@pytest.mark.parametrize("base_tokens, capacity", [(0, 256), (17000, 17408)])
+def test_a_short_tail_reserves_decode_room_behind_a_long_restored_prefix(
+    boundary_scheduler, base_tokens, capacity
+):
+    tail = [1, 2, 3, 4]
+    request = Request(
+        request_id="restored", prompt=tail, sampling_params=SamplingParams()
+    )
+    cache = [KVCache()]
+    if base_tokens:
+        restored = mx.zeros((1, 1, base_tokens, 1))
+        cache[0].state = (restored, restored, base_tokens)
+    boundary_scheduler.scheduler._do_external_prefill(request, tail, cache)
+    assert cache[0].offset == base_tokens + 3
+    assert cache[0].keys.shape[2] == capacity
+
+
+@pytest.mark.parametrize("path", ["external", "whole_prompt", "resumable"])
 @pytest.mark.parametrize(
     "base_tokens,prefill_tokens,gen_start,system_end,"
     "expected_snapshots,expected_tails,expected_chunks",
@@ -368,8 +385,9 @@ def test_prefill_end_emits_tail_snapshot_off_the_grid(
         keys = mx.zeros((1, 1, base_tokens, 1))
         cache[0].update_and_fetch(keys, keys)
 
+    scheduler.model.prefills_last_token = path == "whole_prompt"
     with patch.object(scheduler, "_emit_prefill_tail_snapshot", side_effect=tail):
-        if path == "external":
+        if path != "resumable":
             scheduler._do_external_prefill(request, request.remaining_tokens, cache)
         else:
             state = scheduler._begin_prefill(request, request.remaining_tokens, cache)
@@ -380,8 +398,11 @@ def test_prefill_end_emits_tail_snapshot_off_the_grid(
                 pass
             scheduler._emit_final_boundary_if_needed(state)
 
-    assert context.snapshots == expected_snapshots
     assert tails == expected_tails
+    assert context.snapshots == expected_snapshots
+    if path == "whole_prompt" and len(tokens) % 4:
+        assert context.forwarded == request.remaining_tokens
+        return
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
 
 
@@ -495,3 +516,18 @@ def test_skip_cache_store_keeps_full_prefill_chunks(boundary_scheduler, path):
     assert context.snapshots == []
     assert tails == []
     assert [e[1] for e in context.events if e[0] == "forward"] == [6, 4]
+
+
+def test_external_prefill_empties_the_pool_before_it_cuts_a_chunk(boundary_scheduler):
+    scheduler = boundary_scheduler.scheduler
+    events = boundary_scheduler.events
+    request = Request(request_id="r", prompt=[1], sampling_params=SamplingParams())
+    with (
+        patch.object(Scheduler, "_clear_cache", lambda _: events.append(("clear", 0))),
+        patch.object(Scheduler, "_prefill_peak_target", lambda _: 100),
+        patch.object(scheduler, "_current_usage_bytes", return_value=90),
+        patch.object(scheduler, "_predicted_chunk_transient", return_value=20),
+        patch.object(scheduler, "_should_clear_after_chunk", return_value=False),
+    ):
+        scheduler._do_external_prefill(request, [1, 2, 3, 4], [KVCache()])
+    assert [name for name, _ in events[:2]] == ["clear", "adaptive"]

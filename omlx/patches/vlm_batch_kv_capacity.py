@@ -256,12 +256,14 @@ class _CapacityMethods:
         )
         self._settle_extracts()
         self.offset = self.offset[batch_indices]
-        self.left_padding = self.left_padding[batch_indices]
+        padding = self.left_padding.tolist()
+        padding = [padding[row] for row in kept]
+        self.left_padding = mx.array(padding, dtype=self.left_padding.dtype)
         if self._right_padding is not None and not isinstance(self, LMBatchKVCache):
             self._right_padding = self._right_padding[batch_indices]
 
         # Shift left to reduce padding
-        min_left_pad = min(*self.left_padding.tolist(), self._idx) if kept else 0
+        min_left_pad = min(*padding, self._idx) if kept else 0
         if self._keys is not None:
             if not kept:
                 self._keys = self._keys[batch_indices]

@@ -21,7 +21,7 @@ from omlx.steering.packs import load_pack, model_fingerprint
 from tests.test_deepseek_v41 import _ENGRAM
 from tests.test_deepseek_v41_fused_decode import (
     _dspark_build,
-    _dspark_fused_build,
+    _release_drafter,
     _full_draft_contexts,
     verify_exact,
 )
@@ -370,16 +370,16 @@ def test_shared_verify_steers_each_request(tmp_path, steerable, writes):
 
 @pytest.mark.parametrize("fused", [True, False])
 def test_drafts_steer_each_request(tmp_path, monkeypatch, fused):
-    model = _dspark_fused_build()
+    model = _release_drafter()
     pack = model_pack(tmp_path, model)
     caches = _full_draft_contexts(model, 2)
     stages = range(len(model.mtp))
     taken, drafts = [], []
     real_block, real_draft = decode_fused.draft_block_nb, rows.project_draft
 
-    def block(*args):
-        taken.append(args[-1])
-        return real_block(*args)
+    def block(blk, *args):
+        taken.append(blk.attn._layer - model._config.n_layers)
+        return real_block(blk, *args)
 
     def project_draft(y, packs, stage, writer):
         out = real_draft(y, packs, stage, writer)
@@ -405,12 +405,63 @@ def test_drafts_steer_each_request(tmp_path, monkeypatch, fused):
     assert taken == (list(stages) * 3 if fused else [])
     assert [d[:2] for d in drafts] == [(s, w) for s in stages for w in ("attn", "ffn")]
     for stage, writer, out in drafts:
-        row = out[1].astype(mx.float32)
+        row = out.reshape(2, -1, out.shape[-1])[1].astype(mx.float32)
         left = mx.abs(row @ pack.draft_step(stage, writer)[0].T).max()
         assert left < 2e-2 * mx.abs(row).max(), (stage, writer)
     assert mx.array_equal(mixed[0], stock[0])
     assert mx.array_equal(mixed[1], steered[1])
     assert not mx.array_equal(steered[1], stock[1])
+
+
+def test_a_queued_draft_block_is_steered_like_the_plain_one(tmp_path):
+    model = _release_drafter()
+    pack = model_pack(tmp_path, model)
+    c, accepted = model._config, 2
+    width = len(c.dspark_target_layer_ids) * c.dim
+    taps = mx.random.normal((1, c.window_size + 9, width), key=mx.random.key(2))
+    taps, anchor = (0.5 * taps).astype(mx.bfloat16), mx.array([7])
+    verified = taps[:, -4:]
+
+    def draft(row_pack):
+        queued, plain = model.make_mtp_cache(), model.make_mtp_cache()
+        for cache in (queued, plain):
+            model.dspark_append_context(taps[:, :-4], cache)
+        row = mx.array([accepted])
+        with rows.scope((row_pack,)):
+            build = model.dspark_prepare_block(None, verified, row, anchor, 3, 3, queued)
+            kept = verified[:, : accepted + 1]
+            want, _ = model.dspark_forward(kept, anchor[None], plain, draft_length=3)
+            return build(), want
+
+    (stock, _), (got, want) = draft(None), draft(pack)
+    off = mx.abs(got - want).max()
+    assert off < 0.1 * mx.abs(got - stock).max()
+
+
+@pytest.mark.parametrize("tokens", [1, 3])
+def test_engram_adds_the_steered_value(tmp_path, steerable, tokens):
+    pack = model_pack(tmp_path, steerable)
+    c = steerable._config
+    layer = c.engram_layer_ids[0]
+    engram = steerable.layers[layer].engram
+    h = mx.random.normal((2, tokens, c.hc_mult, c.dim), key=mx.random.key(4))
+    # Small streams, so that their bf16 steps do not hide what the gate adds.
+    h = (h / 64).astype(mx.bfloat16)
+    ids = np.random.default_rng(4).integers(
+        0, 8, (2, tokens, (c.engram_max_ngram_size - 1) * c.engram_n_heads)
+    )
+
+    def run(packs):
+        with rows.scope(packs), rows.forward(steerable, 2):
+            return engram(h, ids)
+
+    stock, mixed = run((None, None)), run((None, pack))
+    assert mx.array_equal(mixed[0], stock[0])
+    added, plain = (
+        (out[1].astype(mx.float32) - h[1].astype(mx.float32)) for out in (mixed, stock)
+    )
+    directions = pack.step(layer, "engram")[0].T
+    assert mx.abs(added @ directions).max() < 0.2 * mx.abs(plain @ directions).max()
 
 
 MAX_TOKENS, PREFILL_STEP = 24, 4

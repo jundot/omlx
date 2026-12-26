@@ -1000,6 +1000,22 @@ def test_sub_floor_tail_release_is_charged():
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
 
 
+def test_a_chunk_beside_a_foreign_pool_does_not_lower_the_learned_cost():
+    ns = _throttle_ctx(current=50 * _GB, hard=119 * _GB)
+    for unowned in (0, _GB):
+        Scheduler._record_chunk_transient(
+            ns,
+            2048,
+            0,
+            2 * _GB,
+            request_id="r",
+            loop_label="test",
+            unowned_pool_bytes=unowned,
+        )
+    learned = ns._prefill_transient_tracker.bytes_per_token_for(False)
+    assert learned == 2 * _GB / 2048
+
+
 def test_skipped_positive_sample_clears_reclaim_charge():
     """Any positive delta drops the charge, even on EWMA-skipped samples."""
     released = 6 * _GB
@@ -2006,7 +2022,7 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
     )
     ns._prefill_min_chunk_tokens = 32
     # Contended chunked prefill below soft keeps its pool between chunks.
-    ns._should_clear_after_chunk = lambda: False
+    ns._should_clear_after_chunk = lambda *_: False
     mib = 1024**2
     pool = [0]
     cleared = [True]
