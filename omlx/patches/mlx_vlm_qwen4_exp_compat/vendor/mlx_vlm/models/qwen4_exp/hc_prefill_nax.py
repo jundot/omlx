@@ -61,6 +61,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from omlx.custom_kernels import nax_skinny_qmm
+
 from .hc_projection import _HEADER as _QDOT_HEADER
 
 _KERNELS: dict[str, object] = {}
@@ -981,6 +983,39 @@ def down_silu(normed, down, rows, hc, inv=None, norm_w=None):
         output_shapes=[(rows, lowrank)],
         output_dtypes=[normed.dtype],
     )[0]
+
+
+_DOWN_PARTS = 16
+
+
+def few_rows_down_silu(normed, down, rows, hc):
+    """``down_silu`` for a verify's rows, or None. Its few output tiles would leave
+    most cores idle, so K and the rows are split too; sums can round differently."""
+    lowrank, width = down.weight.shape[0], normed.shape[-1]
+    if (
+        rows > nax_skinny_qmm.MAX_ROWS
+        or down.bits not in nax_skinny_qmm.BITS
+        or lowrank % 32
+        or width % (64 * _DOWN_PARTS)
+    ):
+        return None
+    scaled = f"v / T({hc})"
+    sigmoid = f"1 / (1 + metal::precise::exp(metal::abs({scaled})))"
+    return nax_skinny_qmm.skinny_qmm(
+        normed,
+        down.weight,
+        down.scales,
+        down.biases,
+        width,
+        lowrank,
+        bits=down.bits,
+        parts=_DOWN_PARTS,
+        row_frags=1,
+        finish=(
+            f"omlx_qwen4_hc_few_rows_down_silu_{hc}",
+            f"({scaled}) * T(v < T(0) ? {sigmoid} : 1 - {sigmoid})",
+        ),
+    )
 
 
 def up_tail(act, up, normed, inj_part, rows, hc, hidden, inv=None, norm_w=None):
