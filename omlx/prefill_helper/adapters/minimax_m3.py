@@ -10,7 +10,8 @@ cache, so both Macs build the mask from their first layer.
 from __future__ import annotations
 
 import importlib
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ def _run_layers(
     cache: list,
     first: int = 0,
     capture: Capture | None = None,
-) -> mx.array:
+) -> Iterator[mx.array]:
     mask = create_attention_mask(h, cache[0])
     length = h.shape[1]
     positions = None
@@ -51,7 +52,7 @@ def _run_layers(
         h = layer(h, mask, c, position_ids=positions)
         if capture is not None:
             capture.take(i, h)
-    return h
+        yield h
 
 
 def _cache_state(i: int, item: Any, since: int) -> Arrays:
@@ -69,6 +70,7 @@ def _cache_state(i: int, item: Any, since: int) -> Arrays:
 class MiniMaxM3Adapter(StageAdapter):
     model_types = ("minimax_m3_vl",)
     contract = 1
+    streams_layers = True
     captures_layers = True
 
     def layer_count(self, lm: Any) -> int:
@@ -90,7 +92,9 @@ class MiniMaxM3Adapter(StageAdapter):
         finally:
             lm.model.layers = layers
 
-    def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
+    def load_first(
+        self, path: str, k: int, a8_min_tokens: int | None = None, stream: Any = None
+    ) -> Any:
         maybe_apply_pre_load_patches(path, None, for_vlm=True)
         # The server's MiniMax MoE sanitize wrapper, so packed and unpacked
         # shared experts load as they do there.
@@ -108,12 +112,14 @@ class MiniMaxM3Adapter(StageAdapter):
             vlm_utils.load_config = load_config
         lm = model.language_model
         self.keep_first(lm, k)
+        if stream is not None:
+            stream.attach(lm.model.layers)
         mx.eval(lm.parameters())
         if a8_min_tokens is not None:
             minimax_a8.tag(lm, a8_min_tokens)
         return lm
 
-    def run_first(
+    def first_layers(
         self,
         lm: Any,
         cache: list,
@@ -121,16 +127,14 @@ class MiniMaxM3Adapter(StageAdapter):
         next_tokens: int,
         inputs: HostArrays | None = None,
         capture: Capture | None = None,
-    ) -> tuple[Arrays, Arrays]:
-        before = [c.offset for c in cache]
-        h = _run_layers(
+    ) -> Iterator[tuple[Arrays, Arrays]]:
+        run = _run_layers(
             lm.model.embed_tokens(tokens), _layers(lm), cache, capture=capture
         )
-        state: Arrays = {}
         for i, c in enumerate(cache):
-            state.update(_cache_state(i, c, before[i]))
-        mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
-        return {"h": h}, state
+            before = c.offset
+            h = next(run)
+            yield {"h": h}, _cache_state(i, c, before)
 
     def run_rest(
         self,
@@ -144,7 +148,9 @@ class MiniMaxM3Adapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
-        return _run_layers(boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
+        run = _run_layers(boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
+        (h,) = deque(run, maxlen=1)
+        return h
 
     def apply_state(self, cache: list, k: int, state: Arrays) -> None:
         for i in range(k):

@@ -28,20 +28,7 @@ struct ServerScreen: View {
                     Popup(
                         selection: vm.bind($vm.host, save: { vm.saveHost(services: services) }),
                         width: .controlMedium,
-                        options: [
-                            ("127.0.0.1", String(localized: "server.host.local_only",
-                                                  defaultValue: "127.0.0.1 (Local only)",
-                                                  comment: "Listen-address popup option for loopback only")),
-                            ("0.0.0.0", String(localized: "server.host.ipv4_only",
-                                                defaultValue: "0.0.0.0 (IPv4 only)",
-                                                comment: "Listen-address popup option for binding to IPv4 interfaces only")),
-                            ("::", String(localized: "server.host.all_networks",
-                                          defaultValue: "0.0.0.0 & :: (All Networks)",
-                                          comment: "Listen-address popup option for binding to all interfaces; the IPv6 wildcard also accepts IPv4 (dual-stack)")),
-                            ("localhost", String(localized: "server.host.localhost",
-                                                  defaultValue: "localhost",
-                                                  comment: "Listen-address popup option for localhost")),
-                        ]
+                        options: hostOptions
                     )
                 }
                 Row(
@@ -100,8 +87,7 @@ struct ServerScreen: View {
             ListGroup {
                 Row(label: String(localized: "server.row.log_level",
                                   defaultValue: "Log Level",
-                                  comment: "Row label for the log level picker"),
-                    isLast: true) {
+                                  comment: "Row label for the log level picker")) {
                     Popup(
                         selection: vm.bind($vm.logLevel, save: vm.saveLogLevel),
                         width: .controlCompact,
@@ -123,6 +109,17 @@ struct ServerScreen: View {
                                                 comment: "Log level popup option")),
                         ]
                     )
+                }
+                Row(
+                    label: String(localized: "server.row.save_logs",
+                                  defaultValue: "Save logs to disk",
+                                  comment: "Row label for the switch that saves server logs to disk"),
+                    sublabel: String(localized: "server.row.save_logs.sub",
+                                     defaultValue: "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart.",
+                                     comment: "Sublabel explaining the switch that saves server logs to disk"),
+                    isLast: true
+                ) {
+                    RowSwitch(isOn: vm.bind($vm.saveLogsToDisk, save: vm.saveSaveLogsToDisk))
                 }
             }
 
@@ -264,6 +261,25 @@ struct ServerScreen: View {
             // up the new effective values.
             Task { await vm.load(client: services.client) }
         }
+    }
+
+    private var hostOptions: [(String, String)] {
+        var options: [(String, String)] = [
+            ("127.0.0.1", String(localized: "server.host.local_only",
+                                  defaultValue: "127.0.0.1 (Local only)",
+                                  comment: "Listen-address popup option for loopback only")),
+            ("0.0.0.0", String(localized: "server.host.ipv4_only",
+                                defaultValue: "0.0.0.0 (IPv4 only)",
+                                comment: "Listen-address popup option for binding to IPv4 interfaces only")),
+            ("::", String(localized: "server.host.all_networks",
+                          defaultValue: "0.0.0.0 & :: (All Networks)",
+                          comment: "Listen-address popup option for binding to all interfaces; the IPv6 wildcard also accepts IPv4 (dual-stack)")),
+            ("localhost", String(localized: "server.host.localhost",
+                                  defaultValue: "localhost",
+                                  comment: "Listen-address popup option for localhost")),
+        ]
+        if !options.contains(where: { $0.0 == vm.host }) { options.append((vm.host, vm.host)) }
+        return options
     }
 }
 
@@ -467,7 +483,7 @@ struct ServerHeroCard: View {
     }
 
     private var subtitle: String {
-        let host = services.config.host
+        let host = services.config.listenHost
         let port = services.config.port
         switch services.serverState {
         case .running, .unresponsive:

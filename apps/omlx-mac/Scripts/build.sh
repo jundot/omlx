@@ -760,6 +760,13 @@ if [ -d "$ICON_BUNDLE" ] && [ -d "$XCASSETS_DIR" ]; then
     rm -rf "$ICON_TMP"
 fi
 
+log "Syncing LSMinimumSystemVersion with embedded MLX wheels..."
+MIN_MACOS_VERSION="$("$PYTHON_BIN" "$PACKAGING_DIR/build.py" \
+    --sync-min-macos-version "$INFO_PLIST" \
+    "$PYTHON_DIR/framework-mlx-base/lib/python3.11/site-packages")" \
+    || die "failed to sync LSMinimumSystemVersion."
+ok "  + LSMinimumSystemVersion ($MIN_MACOS_VERSION)"
+
 # --- Re-sign ad-hoc -------------------------------------------------------
 #
 # Even with CODE_SIGNING_ALLOWED=NO during xcodebuild, the staged bundle must

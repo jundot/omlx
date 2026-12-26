@@ -478,6 +478,66 @@ def test_link_verification_rejects_a_route_on_the_wrong_interface():
     assert "en4" in reason
 
 
+def test_link_verification_accepts_a_bound_tcp_probe_when_ping_fails():
+    link = shared_link_addresses(_laptop(), _studio())
+    calls = []
+
+    def runner(host, command):
+        calls.append((host, tuple(command)))
+        if command[0] == "/sbin/route":
+            interface = "en4" if host == "127.0.0.1" else "en5"
+            return subprocess.CompletedProcess(
+                command, 0, f"interface: {interface}\n", ""
+            )
+        if command[0] == "/sbin/ping":
+            return subprocess.CompletedProcess(
+                command, 2, "", "ping: permission denied"
+            )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    verified, reason = verify_link_reachability(link, runner=runner)
+
+    assert verified is True
+    assert reason == link.reason
+    assert [(host, command[0]) for host, command in calls] == [
+        ("127.0.0.1", "/sbin/route"),
+        ("127.0.0.1", "/sbin/ping"),
+        ("127.0.0.1", "/usr/bin/python3"),
+        ("Studio.local", "/sbin/route"),
+        ("Studio.local", "/sbin/ping"),
+        ("Studio.local", "/usr/bin/python3"),
+    ]
+    assert calls[2][1][-2:] == ("10.0.1.1", "10.0.1.2")
+    assert calls[5][1][-2:] == ("10.0.1.2", "10.0.1.1")
+
+
+def test_link_verification_keeps_the_ping_failure_when_the_tcp_probe_fails():
+    link = shared_link_addresses(_laptop(), _studio())
+    calls = []
+
+    def runner(host, command):
+        calls.append((host, tuple(command)))
+        if command[0] == "/sbin/route":
+            interface = "en4" if host == "127.0.0.1" else "en5"
+            return subprocess.CompletedProcess(
+                command, 0, f"interface: {interface}\n", ""
+            )
+        return subprocess.CompletedProcess(command, 1, "", "unreachable")
+
+    verified, reason = verify_link_reachability(link, runner=runner)
+
+    assert verified is False
+    assert reason == (
+        "127.0.0.1 routes 10.0.1.2 over en4, "
+        "but the peer did not answer on that address."
+    )
+    assert [(host, command[0]) for host, command in calls] == [
+        ("127.0.0.1", "/sbin/route"),
+        ("127.0.0.1", "/sbin/ping"),
+        ("127.0.0.1", "/usr/bin/python3"),
+    ]
+
+
 def test_the_detected_link_speed_is_carried_into_the_explanation():
     hosts = {"127.0.0.1": _laptop(), "Studio.local": _studio()}
     transports = (

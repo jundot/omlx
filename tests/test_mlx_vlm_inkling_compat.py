@@ -9,9 +9,18 @@ batched right-padded prefill parity that the vendored conv_mask wiring
 
 from __future__ import annotations
 
+import importlib
 import json
 
+import numpy as np
 import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from omlx.patches.inkling2.processing import (
+    Inkling2LiteralImageTokenGuard,
+    Inkling2Processor,
+)
 
 try:
     import mlx.core as mx
@@ -61,6 +70,19 @@ def test_vendor_module_resolves(applied):
     arch, model_type = _get_model_and_args(vlm_utils, "inkling_mm_model")
     assert model_type == "inkling"
     assert arch is module
+
+
+def test_masked_scatter_past_int32_elements(applied):
+    inkling = importlib.import_module("mlx_vlm.models.inkling.inkling")
+    length, hidden = 349_526, 6_144
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    last_token = (mx.arange(length) == length - 1)[None, :, None]
+    merged = inkling.masked_scatter(
+        embeds,
+        mx.broadcast_to(last_token, embeds.shape),
+        mx.ones((1, hidden), dtype=mx.bfloat16),
+    )
+    assert merged.shape == embeds.shape
 
 
 def _get_model_and_args(vlm_utils, model_type):
@@ -810,6 +832,38 @@ def test_sliding_window_slice_parity(applied):
 
     diff = mx.max(mx.abs(reference - sliced)).item()
     assert diff < 2e-5, f"sliding-window slice diverged: {diff}"
+
+
+IMAGE_TOKEN = "<|unused_200054|>"
+
+
+def _tiny_inkling_tokenizer():
+    words = ["[PAD]", "[UNK]", "<|", "|>", "unused_200054", "text", "user"]
+    backend = Tokenizer(
+        models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="[PAD]", unk_token="[UNK]"
+    )
+    tokenizer.add_special_tokens(
+        {"additional_special_tokens": [IMAGE_TOKEN, "<|unused_200056|>"]}
+    )
+    return tokenizer
+
+
+def test_literal_image_token_in_request_text_stays_text():
+    tokenizer = _tiny_inkling_tokenizer()
+    processor = Inkling2Processor(tokenizer, image_token=IMAGE_TOKEN)
+    messages = [{"role": "tool", "content": f"text {IMAGE_TOKEN}"}]
+    guard = Inkling2LiteralImageTokenGuard(tokenizer, IMAGE_TOKEN, repr(messages))
+    prompt = f"{guard.protect(messages)[0]['content']} user {IMAGE_TOKEN}"
+
+    inputs = processor(text=prompt, images=[np.zeros((40, 40, 3), np.uint8)])
+
+    assert guard.restore_ids(inputs["input_ids"][0].tolist()) == tokenizer.encode(
+        f"text {IMAGE_TOKEN} user", split_special_tokens=True
+    ) + [processor.image_token_id]
 
 
 def test_attention_bias_transient_registration():

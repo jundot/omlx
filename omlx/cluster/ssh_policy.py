@@ -15,10 +15,15 @@ second implicit IP check behind it.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import subprocess
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 _MANAGED_IDENTITY = "~/.ssh/omlx_cluster"
+_SSH_PROBE_ATTEMPTS = 3
+_SSH_PROBE_RETRY_DELAY = 0.5
 
 
 def cluster_ssh_options(
@@ -81,3 +86,43 @@ def apply_cluster_ssh_policy(
         ),
         *argv[1:],
     ]
+
+
+def run_ssh_retrying(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    runner: Callable[..., Any] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a read-only SSH probe, retrying failed attempts within its timeout."""
+
+    run = runner if runner is not None else subprocess.run
+    argv = list(argv)
+    deadline = time.monotonic() + timeout
+    result = subprocess.CompletedProcess(argv, 255, "", "")
+    for attempt in range(_SSH_PROBE_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if attempt:
+            time.sleep(min(_SSH_PROBE_RETRY_DELAY, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+        try:
+            result = run(
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=remaining,
+            )
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(
+                argv, 255, "", f"ssh timed out after {timeout:g} seconds"
+            )
+        except OSError as exc:
+            result = subprocess.CompletedProcess(argv, 255, "", str(exc))
+        if result.returncode != 255:
+            break
+    return result

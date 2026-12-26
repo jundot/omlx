@@ -35,25 +35,34 @@ def _qkv(q_len=128, kv_len=None, dtype=mx.bfloat16):
     return q, k, v
 
 
-def _install_fake_vlm_base(monkeypatch):
+def _install_fake_sdpa_modules(monkeypatch):
     root = types.ModuleType("mlx_vlm")
     models = types.ModuleType("mlx_vlm.models")
     base = types.ModuleType("mlx_vlm.models.base")
     language = types.ModuleType("mlx_vlm.models.qwen3_5.language")
+    lm_root = types.ModuleType("mlx_lm")
+    lm_models = types.ModuleType("mlx_lm.models")
+    lm_base = types.ModuleType("mlx_lm.models.base")
 
     def original(q, k, v, cache, scale, mask=None, sinks=None):
         return "original"
 
     base.scaled_dot_product_attention = original
     language.scaled_dot_product_attention = original
+    lm_base.scaled_dot_product_attention = original
     root.models = models
     models.base = base
+    lm_root.models = lm_models
+    lm_models.base = lm_base
 
     for name, module in {
         "mlx_vlm": root,
         "mlx_vlm.models": models,
         "mlx_vlm.models.base": base,
         "mlx_vlm.models.qwen3_5.language": language,
+        "mlx_lm": lm_root,
+        "mlx_lm.models": lm_models,
+        "mlx_lm.models.base": lm_base,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
     return base, language
@@ -120,7 +129,7 @@ def test_route_gate_is_qwen_fa256_only():
 def test_vlm_patch_routes_and_passes_through(monkeypatch):
     import omlx.patches.qwen35_fa256_attention as patch
 
-    base, language = _install_fake_vlm_base(monkeypatch)
+    base, language = _install_fake_sdpa_modules(monkeypatch)
     calls = []
 
     def fake_kernel(
@@ -169,7 +178,7 @@ def test_vlm_patch_routes_and_passes_through(monkeypatch):
 def test_kernel_failure_keeps_registered_bounded_route(monkeypatch):
     import omlx.patches.qwen35_fa256_attention as patch
 
-    base, _ = _install_fake_vlm_base(monkeypatch)
+    base, _ = _install_fake_sdpa_modules(monkeypatch)
     monkeypatch.setattr(
         patch, "_native_kernel", lambda: MagicMock(side_effect=RuntimeError("boom"))
     )
@@ -192,7 +201,7 @@ def test_kernel_failure_keeps_registered_bounded_route(monkeypatch):
 def test_dispatch_budget_uses_auto_calibration(monkeypatch):
     import omlx.patches.qwen35_fa256_attention as patch
 
-    base, _ = _install_fake_vlm_base(monkeypatch)
+    base, _ = _install_fake_sdpa_modules(monkeypatch)
     calls = []
 
     def fake_kernel(
@@ -220,7 +229,7 @@ def test_dispatch_budget_zeroed_on_old_extension(monkeypatch):
     # failing every routed call into the stock path (issue #2225).
     import omlx.patches.qwen35_fa256_attention as patch
 
-    base, _ = _install_fake_vlm_base(monkeypatch)
+    base, _ = _install_fake_sdpa_modules(monkeypatch)
     calls = []
 
     def fake_kernel(

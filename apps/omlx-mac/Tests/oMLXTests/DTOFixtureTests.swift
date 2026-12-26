@@ -102,6 +102,22 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(body?["imatrix_strict"] as? Bool, true)
     }
 
+    func testOQModelInfoDecodesBundledDspark() throws {
+        let json = """
+        {"path": "/Users/test/models/Inkling-2-Mini", "name": "Inkling-2-Mini",
+         "size": 20161820584, "size_formatted": "18.8 GB",
+         "model_type": "inkling2_loop", "is_quantized": false, "is_vlm": true,
+         "has_mtp_heads": false, "has_bundled_dspark": true, "oqh_supported": true}
+        """
+        let info = try Self.makeDecoder().decode(OQModelInfo.self, from: Data(json.utf8))
+        XCTAssertEqual(info.hasBundledDspark, true)
+        XCTAssertFalse(info.hasMtpHeads)
+
+        let legacy = json.replacingOccurrences(of: ", \"has_bundled_dspark\": true", with: "")
+        let old = try Self.makeDecoder().decode(OQModelInfo.self, from: Data(legacy.utf8))
+        XCTAssertNil(old.hasBundledDspark)
+    }
+
     // MARK: - Stats
 
     func testStatsSessionFixtureDecodes() throws {

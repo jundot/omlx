@@ -141,12 +141,17 @@ class RerankerEngine(BaseNonStreamingEngine):
         model = self._model
 
         def _rerank_sync():
-            return model.rerank(
-                query=query,
-                documents=documents,
-                max_length=max_length,
-                instruction=instruction,
-            )
+            try:
+                return model.rerank(
+                    query=query,
+                    documents=documents,
+                    max_length=max_length,
+                    instruction=instruction,
+                )
+            finally:
+                if not self._transformers:
+                    mx.synchronize()
+                    mx.clear_cache()
 
         activity_id = self._begin_activity(
             "reranking",
@@ -171,7 +176,7 @@ class RerankerEngine(BaseNonStreamingEngine):
 
             return output
         finally:
-            await self._finish_activity(activity_id)
+            self._end_activity(activity_id)
 
     def get_stats(self) -> Dict[str, Any]:
         """Get engine statistics."""

@@ -24,6 +24,8 @@ def parse_tool_call(text, tools=None):
     if not calls:
         raise ValueError("No complete DeepSeek V4.1 tool invocation")
     for call in calls:
+        if not call["function"]["name"].strip():
+            raise ValueError("DeepSeek V4.1 tool invocation has no name")
         if not isinstance(json.loads(call["function"]["arguments"]), dict):
             raise ValueError("DeepSeek V4.1 tool arguments must be a JSON object")
     return [

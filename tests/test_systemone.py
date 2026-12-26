@@ -1,27 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the decision models behind /v1/systemone (Clef, OpenJev, d3)."""
 
+import asyncio
 import copy
 import inspect
 import json
 import math
+import re
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+from omlx.api.systemone_models import SystemOneRequest
 
 mx = pytest.importorskip("mlx.core")
 
 import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
+from omlx.engine import decision as decision_engine  # noqa: E402
+from omlx.engine.decision import DecisionEngine  # noqa: E402
 from omlx.exceptions import InvalidRequestError  # noqa: E402
-from omlx.models import clef, d1, d3, decision, openjev  # noqa: E402
+from omlx.models import clef, d1, d3, decision, hindsight, openjev  # noqa: E402
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
     DecisionContextLengthError,
     DecisionRequestError,
 )
+from omlx.scheduler import SchedulerConfig  # noqa: E402
 
 
 def _chars(text: str) -> list[int]:
@@ -56,7 +63,7 @@ def test_clef_record_layout_and_spans():
             "urgent": {"type": "noul", "instructions": None, "criteria": None},
         },
     }
-    ids, fields = clef.encode_record(_chars, request)
+    ids, fields, _ = clef.encode_record(_chars, request)
     text = _text(ids)
 
     assert text.startswith(f"<|im_start|>system\n{clef.SYSTEM_PROMPT}<|im_end|>")
@@ -82,7 +89,7 @@ def test_clef_truncates_state_unless_disabled():
     questions = {"q": {"type": "noul", "instructions": "Is it?"}}
     fixed = len(clef.encode_record(_chars, {"state": "", "questions": questions})[0])
     request = {"state": "x" * 500, "questions": questions}
-    ids, _ = clef.encode_record(_chars, request, max_length=fixed + 100)
+    ids, _, _ = clef.encode_record(_chars, request, max_length=fixed + 100)
     assert len(ids) == fixed + 100
 
     with pytest.raises(DecisionContextLengthError):
@@ -125,7 +132,13 @@ def test_clef_answer_format():
 
 def test_joint_head_parameter_names_match_checkpoint_layout():
     head = clef.JointSchemaHead(
-        hidden_size=16, width=8, routing_layers=2, layers=4, heads=2, feedforward=16
+        hidden_size=16,
+        width=8,
+        routing_layers=2,
+        layers=4,
+        heads=2,
+        feedforward=16,
+        dropout=0.1,
     )
     names = {name for name, _ in tree_flatten(head.parameters())}
     # The released joint_head.safetensors holds 122 tensors with torch names.
@@ -420,6 +433,159 @@ def test_prefix_cache_copy_matches_full_prefill(tiny_backbone):
         assert np.allclose(np.array(last), np.array(full_last), atol=1e-4)
 
 
+class _ClefTokenizer:
+    special = {
+        "<|vision_start|>": _VISION_START,
+        "<|image_pad|>": _IMAGE,
+        "<|vision_end|>": _VISION_END,
+    }
+
+    def encode(self, text, add_special_tokens=False):
+        ids = []
+        for part in re.split(r"(<\|[a-z_]+\|>)", text):
+            if part in self.special:
+                ids.append(self.special[part])
+            else:
+                ids += [ord(c) % 250 + 1 for c in part]
+        return ids
+
+
+class _SeededImages:
+    merge_size = 2
+
+    def __call__(self, images):
+        pixels = [
+            np.random.default_rng(sum(map(ord, image))).normal(size=(16, 96))
+            for image in images
+        ]
+        return {
+            "pixel_values": np.concatenate(pixels).astype(np.float32),
+            "image_grid_thw": np.array([[1, 4, 4]] * len(images)),
+        }
+
+
+@pytest.fixture
+def tiny_clef(tiny_backbone, monkeypatch):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _ClefTokenizer())
+    monkeypatch.setattr(tiny_backbone, "image_processor", _SeededImages())
+    monkeypatch.setattr(clef, "decode_images", lambda urls: list(urls or []))
+    mx.random.seed(3)
+    head = clef.JointSchemaHead(
+        hidden_size=64, width=8, routing_layers=1, layers=1, heads=2, feedforward=16
+    )
+    mx.eval(head.parameters())
+    model = clef.ClefModel("tiny")
+    model.backbone = tiny_backbone
+    model.head = head
+    return model
+
+
+_PHOTO_QUESTIONS = {
+    "sharp": {"type": "noul", "instructions": "Is the photo sharp?"},
+    "subject": {
+        "type": "choice",
+        "instructions": "Main subject?",
+        "criteria": {"person": None, "landscape": None, "object": "A thing"},
+    },
+}
+_CROP_QUESTIONS = {
+    "cut": {"type": "noul", "instructions": "Is the subject cut off?"},
+    "overall": {
+        "type": "score",
+        "instructions": "How good is the crop?",
+        "criteria": ["poor", "okay", "good"],
+    },
+}
+
+
+def _probabilities(answers: dict) -> dict:
+    flat = {}
+    for question_id, answer in answers.items():
+        if answer["type"] == "noul":
+            flat[question_id] = answer["noul"]
+        else:
+            for option, p in answer["probabilities"].items():
+                flat[f"{question_id}={option}"] = p
+    return flat
+
+
+def test_clef_prefix_cache_reuses_the_state_across_question_sets(
+    tiny_clef, monkeypatch
+):
+    model = tiny_clef
+
+    def answer(questions, image="a"):
+        request = {
+            "state": {"caption": "a lake at dawn"},
+            "questions": questions,
+            "images": [image],
+        }
+        return _drain(model.run(model.encode(request), lambda: 16))
+
+    plain = {"photo": answer(_PHOTO_QUESTIONS), "crop": answer(_CROP_QUESTIONS)}
+    assert all(result["cached_tokens"] == 0 for result in plain.values())
+
+    store = decision.PrefixCache(1 << 30)
+    monkeypatch.setattr(model.backbone, "prefix_cache", store)
+    first = answer(_PHOTO_QUESTIONS)
+    second = answer(_CROP_QUESTIONS)
+    again = answer(_PHOTO_QUESTIONS)
+    prefix_length = model.encode(
+        {
+            "state": {"caption": "a lake at dawn"},
+            "questions": _CROP_QUESTIONS,
+            "images": ["a"],
+        }
+    ).prefix_length
+
+    assert first["cached_tokens"] == 0
+    assert second["cached_tokens"] == again["cached_tokens"] == prefix_length > 0
+    assert again["answers"] == first["answers"]
+    for result, plain_result in ((first, plain["photo"]), (second, plain["crop"])):
+        a = _probabilities(result["answers"])
+        b = _probabilities(plain_result["answers"])
+        assert a.keys() == b.keys()
+        assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
+        assert result["input_tokens"] == plain_result["input_tokens"]
+    assert answer(_CROP_QUESTIONS, image="b")["cached_tokens"] == 0
+
+
+def test_prefix_cache_evicts_least_recently_used_entries_by_size():
+    def entry(nbytes):
+        return decision._PrefixEntry([], None, None, nbytes)
+
+    store = decision.PrefixCache(100)
+    store.put("a", entry(40))
+    store.put("b", entry(40))
+    assert store.get("a") is not None
+    store.put("c", entry(40))
+    assert store.get("b") is None
+    store.put("big", entry(101))
+    assert store.get("big") is None
+    store.put("a", entry(30))
+    assert store.nbytes == 70
+
+
+async def test_decision_engine_keeps_a_prefix_cache_while_caching_is_enabled(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(decision_engine, "decision_kind", lambda path: "clef")
+    monkeypatch.setattr(clef.ClefModel, "load", lambda self: None)
+    cached = SchedulerConfig(paged_ssd_cache_dir=str(tmp_path / "cache"))
+    off = decision_engine.DecisionEngine(
+        str(tmp_path), scheduler_config=SchedulerConfig()
+    )
+    on = decision_engine.DecisionEngine(str(tmp_path), scheduler_config=cached)
+    await off.start()
+    await on.start()
+
+    assert off._model.backbone.prefix_cache is None
+    backbone = on._model.backbone
+    assert isinstance(backbone.prefix_cache, decision.PrefixCache)
+    await on.stop()
+    assert backbone.prefix_cache is None
+
+
 class _CharTokenizer:
     """Character tokenizer with a minimal chat template for OpenJev runs."""
 
@@ -471,6 +637,66 @@ def test_openjev_shared_prefix_matches_independent_readouts(tiny_backbone, monke
         independent["answers"]["angry"]["noul"], abs=2e-4
     )
     json.dumps(shared)
+
+
+def test_openjev_prefix_cache_reuses_the_state_across_requests(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+    state = {"ticket": "charged twice, nobody replied"}
+    first_questions = {
+        "angry": {"type": "noul", "instructions": "Is the customer angry?"},
+        "urgency": {
+            "type": "score",
+            "instructions": "How urgent?",
+            "criteria": ["later", "today", "now"],
+        },
+    }
+    second_questions = {
+        "team": {
+            "type": "choice",
+            "instructions": "Which team handles a double charge on a card?",
+            "criteria": {f"t{i}": None for i in range(60)},
+        }
+    }
+
+    def answer(questions):
+        steps = model.run(
+            model.encode({"state": state, "questions": questions}), lambda: 16
+        )
+        prefilled = 0
+        while True:
+            try:
+                prefilled += next(steps)
+            except StopIteration as stop:
+                return prefilled, stop.value
+
+    plain = [answer(first_questions), answer(second_questions)]
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    first, second, again = (
+        answer(first_questions),
+        answer(second_questions),
+        answer(first_questions),
+    )
+
+    assert first[1]["cached_tokens"] == 0
+    assert second[1]["cached_tokens"] == again[1]["cached_tokens"] > 0
+    assert first[0] == plain[0][0]
+    assert second[0] == plain[1][0] - second[1]["cached_tokens"]
+    plan = model.encode({"state": state, "questions": second_questions})
+    ids = plan.items[0].group_ids[0][: second[1]["cached_tokens"]]
+    prefix = "".join(chr(i - 1) for i in ids)
+    assert "charged twice, nobody replied" in prefix
+    assert prefix.endswith("\n\nQuestion: ")
+    assert again[1]["answers"] == first[1]["answers"]
+    for (_, result), (_, plain_result) in zip((first, second), plain, strict=True):
+        a = _probabilities(result["answers"])
+        b = _probabilities(plain_result["answers"])
+        assert a.keys() == b.keys()
+        assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
 
 
 def test_text_backbone_matches_patched_mlx_lm_logits():
@@ -689,6 +915,26 @@ class _D3Tokenizer:
                 text = text[1:]
         return ids
 
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        ids = []
+        offsets = []
+        pos = 0
+        while pos < len(text):
+            for token, token_id in self.special.items():
+                if text.startswith(token, pos):
+                    ids.append(token_id)
+                    offsets.append((pos, pos + len(token)))
+                    pos += len(token)
+                    break
+            else:
+                ids.append(ord(text[pos]) % 250 + 1)
+                offsets.append((pos, pos + 1))
+                pos += 1
+        out = {"input_ids": ids}
+        if return_offsets_mapping:
+            out["offset_mapping"] = offsets
+        return out
+
     def apply_chat_template(self, conversation, **kwargs):
         content = conversation[1]["content"]
         if isinstance(content, str):
@@ -776,6 +1022,59 @@ def test_d3_run_answers_every_question(tiny_d3):
     whole = _drain(tiny_d3.run(tiny_d3.encode(request), lambda: 4096))
     assert whole["answers"]["route"] == answers["route"]
     json.dumps(result)
+
+
+def test_d3_prefix_bidir_state_once_matches_single_pass(tiny_d3):
+    tiny_d3.attention_mode = "prefix_bidir"
+    tiny_d3.causal = False
+    tiny_d3.temperature = 10.0
+    request = {
+        "state": {"ticket": "charged twice"},
+        "questions": {
+            "route": _ROUTE,
+            "angry": {"type": "noul", "instructions": "Is the customer angry?"},
+            "urgency": {"type": "score", "criteria": ["later", "today", "now"]},
+        },
+    }
+    plan = tiny_d3.encode(request)
+    state_n = plan.state_tokens[0]
+    assert state_n is not None and 1 <= state_n < len(plan.ids[0])
+    assert plan.state_tokens == [state_n] * len(plan.ids)
+
+    batched = _drain(tiny_d3.run(plan, lambda: 16))
+    assert batched["input_tokens"] == state_n + sum(
+        len(ids) - state_n for ids in plan.ids
+    )
+
+    backbone = tiny_d3.backbone
+    layers = backbone._text_model.layers
+    for item, ids in zip(plan.items, plan.ids, strict=True):
+        embeds = backbone.embed_tokens(ids)
+        positions = mx.array(np.tile(np.arange(len(ids), dtype=np.int32), (3, 1)))[
+            :, None, :
+        ]
+        rows = mx.arange(len(ids))[:, None]
+        cols = mx.arange(len(ids))[None, :]
+        mask = (rows >= state_n) | (cols < state_n)
+        hidden = embeds
+        for layer in layers:
+            hidden = layer(
+                hidden,
+                mask=None if layer.is_linear else mask,
+                cache=None,
+                position_ids=positions,
+            )
+        ref = backbone._text_model.norm(hidden[0, -1])
+        logits = (ref.astype(tiny_d3.readout.dtype) @ tiny_d3.readout.T).astype(
+            mx.float32
+        )
+        probs = mx.softmax(logits[: len(item.keys)] / tiny_d3.temperature).tolist()
+        assert batched["answers"][item.question_id] == d3.format_answer(item, probs)
+
+    empty_plan = tiny_d3.encode(
+        {"state": "", "questions": {"angry": request["questions"]["angry"]}}
+    )
+    assert empty_plan.state_tokens[0] is not None
 
 
 def test_d3_expands_media_placeholders(tiny_d3):
@@ -936,6 +1235,62 @@ def test_d1_layer_steps_match_mlx_vlm_forward(tiny_d1):
         assert np.array_equal(hidden, full)
 
 
+def test_d1_text_span_reads_the_state():
+    class Tokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return _chars(text)
+
+        def decode(self, ids):
+            return _text(ids)
+
+        def __call__(
+            self, text, add_special_tokens=False, return_offsets_mapping=False
+        ):
+            return {
+                "input_ids": self.encode(text),
+                "offset_mapping": [(i, i + 1) for i in range(len(text))],
+            }
+
+    class Reader(d1.SystemOne):
+        def _read(self, group, ends, hidden, positions):
+            city = positions.read(
+                positions.offsets.index((2, 3)), positions.offsets.index((5, 6))
+            )
+            return [{**city, "found": 0.9}]
+
+    request = SystemOneRequest.model_validate(
+        {
+            "model": "d1",
+            "state": "🚆 Lyon via Paris",
+            "questions": {
+                "city": {"type": "text", "instructions": "Extract the first city."}
+            },
+        }
+    )
+    model = d1.D1Model("unused")
+    config = SimpleNamespace(
+        d1_codes=1,
+        d1_numbers=None,
+        d1_box_edges="median",
+        d1_prompt=1,
+        d1_vision_max_pixels=1024,
+        d1_set_size=16,
+    )
+    model._engine = model._requests = Reader(
+        SimpleNamespace(config=config), SimpleNamespace(tokenizer=Tokenizer())
+    )
+    model._hidden = lambda *args: iter(())
+    answers = _drain(model.run(model.encode(request.model_dump()), lambda: 1024))[
+        "answers"
+    ]
+    assert answers["city"] == {
+        "type": "text",
+        "text": "Lyon",
+        "span": [2, 6],
+        "found": 0.9,
+    }
+
+
 def test_d1_rejects_media_instructions_and_videos():
     from mlx_vlm.models.d1_lfm3_vl.api import SystemOneApi
 
@@ -1072,3 +1427,131 @@ def test_base_layout_weights_sanitize_once():
     twice = model.sanitize(dict(once))
     assert set(twice) == set(once)
     assert twice["language_model.model.norm.weight"].tolist() == [1.0] * 64
+
+
+_HS_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_HS_CODES = ["no", "yes", *map(str, range(10)), *_HS_LETTERS]
+_HS_CODES += [a + b for a in _HS_LETTERS for b in _HS_LETTERS]
+_HS_CHOICE = {
+    "type": "choice",
+    "instructions": "Which document gives the date?",
+    "criteria": {"D00": None, "D01": None},
+}
+_HS_REQUEST = {
+    "state": {"query": "When is the offsite?", "documents": {"D00": "moved to 17"}},
+    "questions": {
+        "latest": _HS_CHOICE,
+        "moved": {"type": "noul", "instructions": "Did the date change?"},
+        "D00": {
+            "type": "score",
+            "instructions": "How well does D00 answer?",
+            "criteria": ["about something else", "same topic", "helps", "answers"],
+        },
+    },
+}
+
+
+class _HindsightTokenizer:
+    def __init__(self):
+        words = {":", "\n", "  ", "Q1", "Q2", "Q3", *_HS_CODES}
+        words |= {" " + code for code in _HS_CODES}
+        self.vocab = sorted(words, key=len, reverse=True)
+        self.ids = {word: 1000 + index for index, word in enumerate(self.vocab)}
+
+    def encode(self, text, add_special_tokens=False):
+        ids, index = [], 0
+        while index < len(text):
+            word = next((w for w in self.vocab if text.startswith(w, index)), None)
+            if word is None:
+                ids.append(ord(text[index]))
+                index += 1
+            else:
+                ids.append(self.ids[word])
+                index += len(word)
+        return ids
+
+    def get_added_vocab(self):
+        return {}
+
+    def text(self, ids):
+        words = {token: word for word, token in self.ids.items()}
+        return "".join(words.get(i, chr(i)) for i in ids)
+
+
+def test_hindsight_prompt_layout_and_slots():
+    tokenizer = _HindsightTokenizer()
+    table = hindsight.TokenTable(tokenizer)
+    rendered = hindsight.render_request(table, _HS_REQUEST, 65536)
+    text = tokenizer.text(rendered.ids)
+    assert text.startswith("<|im_start|>user\nState:\n")
+    assert "[Q1] (choice) Which document gives the date?\n  A: D00\n  B: D01\n" in text
+    assert "[Q2] (noul) Did the date change?\n  no\n  yes\n" in text
+    assert "[Q3] (score) How well does D00 answer?\n  0: about something else\n" in text
+    assert text.endswith("<|im_end|>\n<|im_start|>assistant\nQ1:\nQ2:\nQ3:\n")
+    assert [q.id for q in rendered.questions] == ["latest", "moved", "D00"]
+    assert all(rendered.ids[q.slot] == tokenizer.ids[":"] for q in rendered.questions)
+    codes = table.pair_codes()
+    assert codes[25:27] == ("Z", "AA")
+    assert len(codes) == hindsight.MAX_CHOICE_OPTIONS
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        {"type": "choice", "instructions": "x", "criteria": {"only": None}},
+        {"type": "score", "instructions": "x", "criteria": ["one"]},
+        {"type": "noul", "instructions": "x", "criteria": ["not", "an", "object"]},
+    ],
+)
+def test_hindsight_rejects_malformed_questions(question):
+    table = hindsight.TokenTable(_HindsightTokenizer())
+    with pytest.raises(DecisionRequestError):
+        hindsight.render_request(
+            table, {"state": "s", "questions": {"q": question}}, 65536
+        )
+
+
+def test_hindsight_refuses_a_request_over_its_limit():
+    table = hindsight.TokenTable(_HindsightTokenizer())
+    with pytest.raises(DecisionContextLengthError):
+        hindsight.render_request(table, _HS_REQUEST, 32)
+
+
+def test_hindsight_engine_answers_at_the_slot_codes(tmp_path):
+    (tmp_path / "decision.json").write_text(
+        json.dumps({"prompt_version": 2, "typed": {"max_request_tokens": 4096}})
+    )
+    tokenizer = _HindsightTokenizer()
+    logits = {"A": 1, "B": 2, "yes": 3, "3": 4}
+    weights = {tokenizer.ids[code]: value for code, value in logits.items()}
+    model = hindsight.HindsightModel(str(tmp_path))
+    model.backbone = SimpleNamespace(
+        load=lambda: None,
+        tokenizer=tokenizer,
+        embed=lambda ids: (mx.zeros((1, len(ids), 1)), None),
+        make_cache=lambda: [],
+        prefill=lambda ids, *_, **__: _hs_prefill(len(ids)),
+        output_rows=lambda ids: mx.array([[weights.get(i, 0.0)] for i in ids.tolist()]),
+    )
+    model.load()
+    engine = DecisionEngine(str(tmp_path))
+    engine._model = model
+
+    async def run():
+        return await engine.systemone(await engine.encode(_HS_REQUEST))
+
+    answers = asyncio.run(run())["answers"]
+    assert answers["latest"]["choice"] == "D01"
+    assert answers["latest"]["probabilities"] == {
+        "D00": round(1 / (1 + math.e), 4),
+        "D01": round(math.e / (1 + math.e), 4),
+    }
+    assert answers["moved"] == {"type": "noul", "noul": round(1 / (1 + math.e**-3), 4)}
+    score = answers["D00"]["probabilities"]
+    assert max(score, key=score.get) == "3"
+    assert answers["D00"]["legend"]["2"] == "helps"
+
+
+def _hs_prefill(length):
+    yield length
+    return mx.ones((length, 1))

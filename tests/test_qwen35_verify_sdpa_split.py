@@ -12,8 +12,10 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 from mlx_lm.models.cache import BatchKVCache, KVCache
+from mlx_vlm.models.qwen3_5 import language as q35
 
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention
+from omlx.patches import live_rows
 from omlx.patches import qwen35_verify_sdpa_split as vs
 from omlx.patches.qwen35_verify_sdpa_split import (
     _chunked_causal_sdpa,
@@ -21,6 +23,7 @@ from omlx.patches.qwen35_verify_sdpa_split import (
     _gqa_causal_sdpa,
     _gqa_ready,
     _wide_causal_sdpa,
+    apply_qwen35_verify_sdpa_split_patch,
 )
 
 HQ, HKV, HD = 24, 4, 256
@@ -98,6 +101,20 @@ def test_gqa_causal_matches_per_row(q_len, kv_len):
     assert got.shape == ref.shape
     # Probabilities enter the value product in bf16, as in the wide kernel.
     assert mx.abs(ref - got).max().item() <= 2e-2
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_undefined_rows_past_the_live_count_do_not_reach_live_rows():
+    assert apply_qwen35_verify_sdpa_split_patch()
+    mx.random.seed(11)
+    q = mx.random.normal((1, HQ, 8, HD)).astype(mx.bfloat16)
+    k, v = (mx.random.normal((1, HKV, 72, HD)).astype(mx.bfloat16) for _ in range(2))
+    k[:, :, 67:] = v[:, :, 67:] = float("nan")
+    with live_rows.window(mx.array([3]), 8):
+        got = q35._qwen3_5_left_padded_attention(
+            q, k, v, cache=None, scale=HD**-0.5, mask="causal"
+        )
+    assert mx.isfinite(got[:, :, :3]).all().item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")

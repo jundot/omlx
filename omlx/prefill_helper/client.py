@@ -3,7 +3,7 @@
 
 A receiver thread fills numpy buffers; MLX arrays are made on the caller's
 thread when a chunk is taken. Taking a chunk acknowledges it, which lets the
-helper compute the next one. A job with a feed has a thread that sends each
+helper compute the next group. A job with a feed has a thread that sends each
 chunk's host inputs one step ahead of what the helper may compute. While any
 job is open, a tiny GPU kernel ticks on a separate stream: the scheduler waits
 for the helper between chunks, and an idle GPU stalls the next command buffer
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import math
 import queue
 import socket
 import threading
@@ -32,6 +33,7 @@ _LINK_FRAME_BYTES = 32 << 20
 # Short chunks are mostly fixed-size state.
 _LINK_TOKENS = 1024
 _EWMA = 0.5
+_STALL_TOKENS = 8192
 
 
 class HelperError(RuntimeError):
@@ -51,8 +53,12 @@ class Chunk:
 
 
 class HelperJob:
-    def __init__(self, client: HelperClient, job_id: str, chunks: list[int]):
+    def __init__(
+        self, client: HelperClient, job_id: str, chunks: list[int], group: int
+    ):
         self.client, self.job_id, self.chunks = client, job_id, chunks
+        self._ahead = wire.WINDOW + 2 * group - 1
+        self.patience = max(1.0, group * max(chunks, default=0) / _STALL_TOKENS)
         self._frames: queue.Queue = queue.Queue()
         self._arrived = threading.Event()
         self._taken = threading.Condition()
@@ -84,6 +90,7 @@ class HelperJob:
             self.client._send(
                 {"op": "ack", "job_id": self.job_id, "index": meta["index"]}
             )
+        self.client.heard = time.monotonic()
         with self._taken:
             self.acked = meta["index"]
             self._taken.notify_all()
@@ -123,7 +130,7 @@ class HelperJob:
     def _feed(self, feed: Callable[[int], dict]) -> None:
         for index in range(len(self.chunks)):
             with self._taken:
-                while not self.finished and index > self.acked + wire.WINDOW + 1:
+                while not self.finished and index > self.acked + self._ahead:
                     self._taken.wait()
             if self.finished:
                 return
@@ -184,12 +191,14 @@ class HelperClient:
         layers: int | None = None,
         feed: Callable[[int], dict] | None = None,
         capture: dict | None = None,
+        group: int = 1,
     ) -> HelperJob:
         """A helper daemon may run fewer layers than ``layers`` from some
-        chunk on, to fit a long prompt; each chunk says how many it ran."""
+        chunk on, to fit a long prompt; each chunk says how many it ran. Only a
+        Mac with layers on its disk runs ``group`` chunks at a time."""
         if not self.alive:
             raise HelperError("prefill helper connection is closed")
-        job = HelperJob(self, f"job-{next(self._ids)}", list(chunks))
+        job = HelperJob(self, f"job-{next(self._ids)}", list(chunks), group)
         with self._lock:
             if not self._jobs:
                 # The helper was idle; its silence until now does not count.
@@ -207,6 +216,8 @@ class HelperClient:
             meta["feed"] = True
         if capture is not None:
             meta["capture"] = capture
+        if group > 1:
+            meta["group"] = group
         self._send(meta, arrays)
         if feed is not None:
             threading.Thread(target=job._feed, args=(feed,), daemon=True).start()
@@ -269,10 +280,11 @@ class HelperClient:
         tokens = int(meta.get("size") or 0)
         if tokens >= _LINK_TOKENS:
             # A job sends only the layers it used; keep what the others cost.
-            self.token_bytes = {
-                **self.token_bytes,
-                **{key: n / tokens for key, n in sizes.items()},
+            least = {
+                key: min(n / tokens, self.token_bytes.get(key, math.inf))
+                for key, n in sizes.items()
             }
+            self.token_bytes = {**self.token_bytes, **least}
 
     def _fail(self, reason: str) -> None:
         self.alive = False
@@ -302,9 +314,10 @@ class HelperClient:
 
     def stalled(self, seconds: float) -> bool:
         """True when jobs are open but the helper has sent nothing for
-        ``seconds`` (a frozen helper, or a link that dropped silently)."""
-        return (
-            self.alive
-            and bool(self.job_count())
-            and (time.monotonic() - self.heard > seconds)
-        )
+        ``seconds`` (a frozen helper, or a link that dropped silently). A group
+        of more than 8,192 tokens, which sends nothing until it is done, gets
+        as much longer."""
+        with self._lock:
+            patience = max((job.patience for job in self._jobs.values()), default=0)
+        silent = time.monotonic() - self.heard
+        return self.alive and bool(patience) and silent > seconds * patience

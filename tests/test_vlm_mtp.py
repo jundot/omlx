@@ -13,9 +13,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
+from mlx.utils import tree_flatten
+from mlx_lm.models import qwen3_5 as lm_q35
+from mlx_vlm.models import qwen3_5 as vlm_q35
+from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
+from mlx_vlm.utils import load_model
 
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
+from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from tests.test_oq import _qwen3_5_stream_source
 
 
 def test_mtp_rounds_share_the_wrapper_generation_stream():
@@ -93,13 +103,12 @@ def test_load_vlm_mtp_drafter_accepts_unified_assistant():
 
 
 def test_load_vlm_mtp_drafter_rejects_dflash_kind():
-    """A drafter that resolves to non-mtp kind is rejected (None + warn)."""
     fake_model = _fake_drafter_model("qwen3_dflash")
-    with patch.object(
-        vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")
+    with (
+        patch.object(vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")),
+        pytest.raises(ValueError, match="is a dflash drafter"),
     ):
-        result = vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
-    assert result is None
+        vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
 
 
 def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
@@ -110,17 +119,6 @@ def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
     assert isinstance(drafter, vlm_mtp.VLMMTPDrafter)
     assert drafter.draft_kind == "mtp"
     assert drafter.model is fake_model
-
-
-def test_load_vlm_mtp_drafter_swallows_load_exception():
-    """Load failures are logged and converted to None — never raised."""
-    with patch.object(
-        vlm_mtp,
-        "_vlm_load_drafter",
-        side_effect=RuntimeError("HF repo not found"),
-    ):
-        result = vlm_mtp.load_vlm_mtp_drafter("not-a-real-drafter")
-    assert result is None
 
 
 def test_run_vlm_mtp_decode_single_request_dispatches_to_mtp_rounds():
@@ -715,6 +713,21 @@ def test_qwen_gdn_padded_prefill_matches_unpadded_state(chunk_size):
             ).item()
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("mtp_enabled", [False, True])
+def test_vlm_load_keeps_mtp_head_only_when_enabled(
+    tmp_path, monkeypatch, model_type, mtp_enabled
+):
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", False)
+    source = tmp_path / "source"
+    _qwen3_5_stream_source(source, model_type, vlm=True, mtp=True)
+    settings = SimpleNamespace(mtp_enabled=mtp_enabled)
+    maybe_apply_pre_load_patches(str(source), settings, for_vlm=True)
+    model = load_model(source)
+    names = [name for name, _ in tree_flatten(model.parameters())]
+    assert any("mtp" in name.split(".") for name in names) == mtp_enabled
+
+
 def test_dense_vlm_runtime_delegates_foreign_subclasses_unchanged():
     """The dense Qwen3.5 runtime patch must not wire foreign subclasses."""
     from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
@@ -902,6 +915,109 @@ def test_moe_vlm_sanitize_stacks_per_expert_backbone_quantized(monkeypatch):
             assert key in result, key
             assert result[key].shape[0] == 2
     assert not any(f"{pfx}.experts." in k for k in result)
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["model", "runtime"])
+def test_moe_vlm_sanitize_stacks_mtp_experts_beyond_backbone_count(
+    monkeypatch, runtime
+):
+    from omlx.patches.mlx_vlm_mtp import qwen35_moe_vlm_model, qwen35_moe_vlm_runtime
+    from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe
+
+    if runtime:
+
+        class FakeModel:
+            pass
+
+        qwen35_moe_vlm_runtime._patch_vlm_outer_model_sanitize(
+            SimpleNamespace(Model=FakeModel)
+        )
+        sanitize = FakeModel.sanitize
+    else:
+        monkeypatch.setattr(qwen35_moe_vlm_model, "_APPLIED", False)
+        if hasattr(qwen3_5_moe.Model, "_omlx_mtp_vlm_patched"):
+            monkeypatch.delattr(qwen3_5_moe.Model, "_omlx_mtp_vlm_patched")
+        assert qwen35_moe_vlm_model.apply() is True
+        sanitize = qwen3_5_moe.Model.sanitize
+
+    weights = {
+        f"mtp.layers.0.mlp.experts.{e}.{proj}.weight": mx.zeros((8, 4))
+        for e in range(4)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+
+    result = sanitize(_per_expert_vlm_self(num_experts=2), weights)
+
+    pfx = "language_model.mtp.layers.0.mlp"
+    assert result[f"{pfx}.switch_mlp.gate_proj.weight"].shape[0] == 4
+    assert not any(".experts." in k for k in result)
+
+
+def test_qwen35_moe_mtp_head_uses_mtp_expert_counts():
+    from mlx_lm.models import qwen3_5 as lm_q35
+    from mlx_vlm.models.qwen3_5_moe import config as vlm_config
+    from mlx_vlm.models.qwen3_5_moe import language as vlm_lang
+
+    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+    from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
+
+    apply_mlx_lm_mtp_patch()
+    apply_mlx_vlm_mtp_runtime_patch("qwen3_5_moe")
+    text = {
+        "model_type": "qwen3_5_moe_text",
+        "hidden_size": 32,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "linear_num_value_heads": 4,
+        "linear_num_key_heads": 2,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 128,
+        "max_position_embeddings": 256,
+        "moe_intermediate_size": 32,
+        "shared_expert_intermediate_size": 32,
+        "num_experts": 2,
+        "num_experts_per_tok": 1,
+        "mtp_num_hidden_layers": 1,
+        "mtp_num_experts": 4,
+        "mtp_num_experts_per_tok": 3,
+    }
+
+    for args, layer_cls in (
+        (lm_q35.TextModelArgs.from_dict(text), lm_q35.MTPDecoderLayer),
+        (vlm_config.TextConfig.from_dict(text), vlm_lang.MTPDecoderLayer),
+    ):
+        mlp = layer_cls(args).mlp
+        assert (mlp.num_experts, mlp.top_k) == (4, 3)
+        assert (args.num_experts, args.num_experts_per_tok) == (2, 1)
+
+
+def test_mtp_load_weights_wrappers_dispatch_to_later_module_hooks(monkeypatch):
+    apply_mlx_lm_mtp_patch()
+    apply_mlx_vlm_mtp_runtime_patch("qwen3_5_moe")
+
+    seen: list[tuple[type, bool]] = []
+
+    def spy_load_weights(self, weights, strict=True):
+        seen.append((type(self), strict))
+        return self
+
+    monkeypatch.setattr(nn.Module, "load_weights", spy_load_weights)
+
+    for model_cls in (lm_q35.Model, vlm_q35.Model, vlm_q35_moe.Model):
+        instance = model_cls.__new__(model_cls)
+        nn.Module.__init__(instance)
+        assert instance.load_weights([], strict=False) is instance
+
+    assert seen == [
+        (lm_q35.Model, False),
+        (vlm_q35.Model, False),
+        (vlm_q35_moe.Model, False),
+    ]
 
 
 def test_moe_vlm_sanitize_stacks_per_expert_mtp_quantized(monkeypatch):

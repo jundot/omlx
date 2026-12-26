@@ -249,6 +249,26 @@ class TestSTTEngineLanguageForwarding:
         assert "language" not in generate_kwargs
 
     @pytest.mark.asyncio
+    async def test_transcribe_lets_cohere_v2_detect_language(self, tmp_path):
+        generate_kwargs = {}
+
+        class FakeCohereV2:
+            def generate(self, audio_path, *, language="en", **kwargs):
+                generate_kwargs["language"] = language
+                return SimpleNamespace(text="안녕하세요", language=language, segments=[])
+
+        FakeCohereV2.__module__ = "mlx_audio.stt.models.cohere_asr_v2.cohere_asr_v2"
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(TINY_WAV)
+        engine = STTEngine("cohere-transcribe-2.0")
+        engine._model = FakeCohereV2()
+
+        result = await engine.transcribe(str(audio_path))
+
+        assert generate_kwargs["language"] == "auto"
+        assert result["language"] is None
+
+    @pytest.mark.asyncio
     async def test_transcribe_reports_audio_length(self, tmp_path):
         """``duration`` is the audio length, not the backend's processing time."""
 

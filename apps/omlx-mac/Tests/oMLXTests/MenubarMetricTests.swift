@@ -271,6 +271,23 @@ final class MenubarLogTests: XCTestCase {
     }
 }
 
+final class MenubarVisibilityWatcherTests: XCTestCase {
+    func testOcclusionWhileTheWholeMenuBarIsHidden() {
+        XCTAssertFalse(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: false, onScreen: true, underNotch: false
+        ))
+        XCTAssertTrue(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: true, onScreen: true, underNotch: false
+        ))
+        XCTAssertTrue(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: false, onScreen: false, underNotch: false
+        ))
+        XCTAssertTrue(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: false, onScreen: true, underNotch: true
+        ))
+    }
+}
+
 /// 14-inch MacBook Pro at 1512x982: the notch spans x 663...848. Item x
 /// values come from a real menubar.log on that screen.
 final class MenubarNotchTests: XCTestCase {

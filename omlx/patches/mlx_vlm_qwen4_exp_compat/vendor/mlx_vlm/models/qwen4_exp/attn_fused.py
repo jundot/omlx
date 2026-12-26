@@ -36,6 +36,8 @@ import logging
 
 import mlx.core as mx
 
+from omlx.patches import live_rows
+
 logger = logging.getLogger(__name__)
 
 _DISABLED = False
@@ -416,12 +418,18 @@ _TWO_PASS_COMBINE = r"""
 """
 
 
+def _two_pass_rows(launch):
+    return launch["grid"][2] // live_rows.template_rows("BLOCKS")(launch)
+
+
 def _kernel(name: str):
     kernel = _KERNELS.get(name)
     if kernel is not None:
         return kernel
     if name == "prep":
-        kernel = mx.fast.metal_kernel(
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
             name="omlx_qwen4_attn_prep_qk",
             input_names=[
                 "q_proj",
@@ -438,7 +446,9 @@ def _kernel(name: str):
             source=_PREP_SOURCE,
         )
     elif name == "one_chains":
-        kernel = mx.fast.metal_kernel(
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.z)",
+            rows=live_rows.grid_rows(2),
             name="omlx_qwen4_attn_sdpa1_chains",
             input_names=["queries", "keys", "values", "n_keys", "scale"],
             output_names=["maxs", "sums", "outs"],
@@ -447,14 +457,18 @@ def _kernel(name: str):
             ensure_row_contiguous=False,
         )
     elif name == "one_combine":
-        kernel = mx.fast.metal_kernel(
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
             name="omlx_qwen4_attn_sdpa1_gate",
             input_names=["maxs", "sums", "outs", "gate"],
             output_names=["out"],
             source=_ONE_PASS_COMBINE,
         )
     elif name == "two_chains":
-        kernel = mx.fast.metal_kernel(
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.z) / BLOCKS",
+            rows=_two_pass_rows,
             name="omlx_qwen4_attn_sdpa2_chains",
             input_names=["queries", "keys", "values", "n_keys", "scale"],
             output_names=["partials", "sums", "maxs"],
@@ -463,7 +477,9 @@ def _kernel(name: str):
             ensure_row_contiguous=False,
         )
     else:
-        kernel = mx.fast.metal_kernel(
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
             name="omlx_qwen4_attn_sdpa2_gate",
             input_names=["partials", "sums", "maxs", "gate"],
             output_names=["out"],

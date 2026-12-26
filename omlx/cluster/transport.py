@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
-from .ssh_policy import apply_cluster_ssh_policy, cluster_ssh_options
+from .ssh_policy import apply_cluster_ssh_policy, cluster_ssh_options, run_ssh_retrying
 
 # Link speed thresholds for distinguishing TB4 from TB5
 _TB4_MAX_SPEED_GTBS = 40  # TB4 is up to 40 Gb/s
@@ -194,22 +194,28 @@ def _rdma_devices(ssh_hostname: str) -> list[str]:
     """
 
     if ssh_hostname in _LOCAL_HOSTS:
-        command = ["ibv_devices"]
+        try:
+            result = subprocess.run(
+                ["ibv_devices"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"RDMA device probe failed for {ssh_hostname}: {exc}"
+            ) from exc
     else:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            "ibv_devices",
-        ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=30
+        result = run_ssh_retrying(
+            [
+                "ssh",
+                *cluster_ssh_options(connect_timeout=10),
+                ssh_hostname,
+                "ibv_devices",
+            ],
+            timeout=30,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(
-            f"RDMA device probe failed for {ssh_hostname}: {exc}"
-        ) from exc
     if getattr(result, "returncode", 0) != 0:
         detail = str(result.stderr or result.stdout or "").strip()
         raise RuntimeError(
@@ -649,19 +655,23 @@ def parse_wifi_interfaces(output: str) -> frozenset[str]:
 def _read(ssh_hostname: str, command: list[str]) -> str:
     """Run one read-only command on a host, returning "" when it cannot run."""
 
-    if ssh_hostname not in _LOCAL_HOSTS:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            *command,
-        ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=30
+    if ssh_hostname in _LOCAL_HOSTS:
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=30
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    else:
+        result = run_ssh_retrying(
+            [
+                "ssh",
+                *cluster_ssh_options(connect_timeout=10),
+                ssh_hostname,
+                *command,
+            ],
+            timeout=30,
         )
-    except (OSError, subprocess.SubprocessError):
-        return ""
     return result.stdout
 
 
@@ -957,8 +967,9 @@ def verify_link_reachability(
     Sharing a subnet is only a candidate. Macs can retain stale addresses on
     old Thunderbolt interfaces, and two unreachable interfaces can therefore
     look like a perfect point-to-point link. The route must name the selected
-    interface in both directions and one bounded ICMP probe must succeed from
-    each endpoint before the address enters a hostfile.
+    interface in both directions, and each endpoint must answer a bounded ICMP
+    probe or a source-bound TCP connection to the peer's SSH port before the
+    address enters a hostfile.
     """
 
     source, peer = link.source, link.peer
@@ -973,21 +984,8 @@ def verify_link_reachability(
             # When ``route -n get`` itself fails, binding a TCP connection to
             # the candidate source address proves both the route and that the
             # peer's SSH service answers on that exact path.
-            script = (
-                "import socket,sys\n"
-                "s=socket.create_connection((sys.argv[2],22),timeout=3,"
-                "source_address=(sys.argv[1],0))\n"
-                "s.close()"
-            )
-            if route.returncode != 0:
-                bound = run(
-                    local.host,
-                    # Absolute like the other remote stdlib probes: a bare
-                    # python3 resolves through the login shell's PATH.
-                    ("/usr/bin/python3", "-c", script, local.address, remote.address),
-                )
-                if bound.returncode == 0:
-                    continue
+            if route.returncode != 0 and _tcp_probe_succeeds(run, local, remote):
+                continue
             detail = (
                 f"route uses {selected}"
                 if selected
@@ -1001,9 +999,27 @@ def verify_link_reachability(
             local.host,
             ("/sbin/ping", "-n", "-c", "1", "-W", "1000", remote.address),
         )
-        if ping.returncode != 0:
+        if ping.returncode != 0 and not _tcp_probe_succeeds(run, local, remote):
             return False, (
                 f"{local.host} routes {remote.address} over {local.interface}, "
                 "but the peer did not answer on that address."
             )
     return True, link.reason
+
+
+def _tcp_probe_succeeds(
+    run: LinkCommandRunner,
+    local: LinkEndpoint,
+    remote: LinkEndpoint,
+) -> bool:
+    script = (
+        "import socket,sys\n"
+        "s=socket.create_connection((sys.argv[2],22),timeout=3,"
+        "source_address=(sys.argv[1],0))\n"
+        "s.close()"
+    )
+    bound = run(
+        local.host,
+        ("/usr/bin/python3", "-c", script, local.address, remote.address),
+    )
+    return bound.returncode == 0

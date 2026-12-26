@@ -318,7 +318,8 @@ class ByteFallbackTokenizer:
 
 
 class TestBailingHybridOutputParserSession:
-    def test_role_boundary_tokens_are_suppressed(self):
+    @pytest.mark.parametrize("model_type", ["bailing_hybrid", "bailing_moe_v3_vl"])
+    def test_role_boundary_tokens_are_suppressed(self, model_type):
         tokenizer = BailingHybridTokenizer(
             {
                 1: "Now I have ",
@@ -330,7 +331,7 @@ class TestBailingHybridOutputParserSession:
         factory = detect_output_parser(
             "Ling-3.0-flash-mxfp4",
             tokenizer,
-            {"model_type": "bailing_hybrid"},
+            {"model_type": model_type},
         )
 
         assert factory is not None
@@ -1043,7 +1044,7 @@ class TestOutputParserFactory:
         )
 
         assert factory.thinking_start_text == "<mm:think>"
-        assert factory.thinking_start_output_text == "<think>\n"
+        assert factory.thinking_start_output_text == "<think>"
         assert factory.thinking_end_text == "</mm:think>"
         assert factory.stop_token_ids == {200020}
 
@@ -1058,7 +1059,7 @@ class TestOutputParserFactory:
         assert factory is not None
         assert factory.kind == "gemma4"
         assert factory.thinking_start_text == "<|channel>thought"
-        assert factory.thinking_start_output_text == "<think>\n"
+        assert factory.thinking_start_output_text == "<think>"
         assert factory.thinking_end_text == "<channel|>"
 
     def test_session_receives_model_path_when_provided(self, monkeypatch):

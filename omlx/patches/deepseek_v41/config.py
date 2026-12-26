@@ -152,10 +152,8 @@ class ModelConfig:
     image_token_id: int = 129264
     # Draft weights and standalone forward are separate from server verification.
     preserve_mtp: bool = False
-    # CED prefill skip: the decoder half forwards only the trailing
-    # window-size tokens; its global KV is produced by the midpoint CSA2
-    # layer projecting the encoder-final hidden states.
     ced_prefill: bool = False
+    bos_sink_guard: bool = False
     # Prefill chunks of at least a8_prefill_min_tokens tokens with INT8
     # activations on GPUs with INT8 tensor units.
     a8_prefill: bool = False
@@ -330,6 +328,19 @@ class ModelConfig:
             // sum(split.experts)
             * split.experts[rank],
         )
+
+    def ced_tail(self, layer: int | None = None) -> int:
+        """Rows the midpoint, or a later ``layer``, computes for an exact last row and
+        exact windows behind it. Each layer also reads its window in front of them.
+
+        Layers share a count in pairs, so that their buffers are reused."""
+        layer = self.n_layers // 2 if layer is None else layer
+        depth = (self.n_layers - 1 - layer) | 1
+        return depth * (self.window_size - 1) + 1
+
+    def ced_span(self, rows: int) -> int:
+        """The input rows whose keys the windows of the last ``rows`` rows read."""
+        return max(rows, 1) + self.window_size - 1
 
     def ced_layout_supported(self) -> bool:
         # CED requires an even split whose midpoint CSA2 layer owns the whole

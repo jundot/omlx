@@ -1,6 +1,7 @@
 """V4.1 expert residency preserves routing, projection arithmetic and loading."""
 
 import json
+import shutil
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -9,11 +10,12 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from test_deepseek_v41 import write_checkpoint
+from test_oqh import _dequantize, _quantize, _rel
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.engine.vlm import wire_moe_offload_slot_hooks
 from omlx.oqh import format as oqh_format
-from omlx.oqh import quantize as oqh_quantize
+from omlx.oqh.modules import OqhSwitchLinear
 from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.moe_offload import OffloadedExpert
@@ -1214,12 +1216,10 @@ def _convert_to_oqh(source, target, bits=3, block=128):
                     for expert in range(experts)
                 ]
             )
-            packed, rscale, _, _ = oqh_quantize.quantize(
-                stacked, mx.eye(width)[None], bits, signs, block
-            )
+            parts = _quantize(stacked, bits, signs, block)
             base = f"language_model.layers.{layer}.ffn.experts.{proj}"
-            tensors[f"{base}.weight"] = packed
-            tensors[f"{base}.rscale"] = rscale
+            tensors[f"{base}.weight"] = parts["weight"]
+            tensors[f"{base}.rscale"] = parts["rscale"]
             tensors[f"{base}.oqh_signs"] = signs.reshape(-1, block)
             for field in ("scales", "biases"):
                 tensors.pop(f"{base}.{field}", None)
@@ -1248,6 +1248,40 @@ def _oqh_checkpoint(tmp_path):
 
 def test_oqh_checkpoint_is_offload_eligible(tmp_path):
     assert moe_offload_compatibility(_oqh_checkpoint(tmp_path)) == (True, "")
+
+
+@_NEEDS_OQH
+def test_oqh_checkpoint_experts_match_dequantized_twin(tmp_path):
+    target = _oqh_checkpoint(tmp_path)
+    config = json.loads((target / "config.json").read_text())
+    entries = config.pop(oqh_format.CONFIG_KEY)["tensors"]
+    weights = mx.load(str(target / "model.safetensors"))
+    for path, entry in entries.items():
+        signs = weights.pop(f"{path}.oqh_signs").reshape(-1)
+        parts = {"weight": weights[f"{path}.weight"]}
+        parts["rscale"] = weights.pop(f"{path}.rscale")
+        weight = _dequantize(parts, entry["bits"], signs, entry["block"])
+        weights[f"{path}.weight"] = weight.astype(mx.bfloat16)
+    twin = tmp_path / "twin"
+    shutil.copytree(target, twin)
+    mx.save_safetensors(str(twin / "model.safetensors"), weights)
+    (twin / "config.json").write_text(json.dumps(config))
+    (twin / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors" for key in weights}})
+    )
+    model, _ = load(target)
+    reference, _ = load(twin)
+    try:
+        experts = model.language_model.layers[0].ffn.experts
+        assert isinstance(experts.w1, OqhSwitchLinear)
+        x = mx.random.normal((1, 4, 1, 1, 128))
+        idx = mx.array([[[0, 1], [2, 3], [1, 2], [3, 0]]])
+        scores = mx.full((1, 4, 2), 0.5)
+        want = reference.language_model.layers[0].ffn.experts(x, idx, scores)
+        assert _rel(experts(x, idx, scores), want) < 0.02
+    finally:
+        model.close()
+        reference.close()
 
 
 @_NEEDS_OQH

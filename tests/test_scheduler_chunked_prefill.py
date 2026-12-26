@@ -8,6 +8,7 @@ make_prompt_cache and mx.eval; the scheduler-level flow is tested by
 patching _step_prefill_chunk directly.
 """
 
+import logging
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -47,6 +48,7 @@ from omlx.scheduler import (
     _PrefillEvictionNeeded,
     _PrefillState,
 )
+from omlx.speculative.dflash import depth as draft_depth
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -124,7 +126,7 @@ class _RecordingModel:
         self.layers = []
         self.chunk_lengths: list[int] = []
 
-    def __call__(self, tokens, cache=None):
+    def __call__(self, tokens, cache=None, **kwargs):
         self.chunk_lengths.append(int(tokens.shape[1]))
 
 
@@ -178,6 +180,30 @@ def test_prefill_interrupts_mtp_cost_timing(chunked):
     assert model.chunk_lengths == [8]
     assert policy.cycle_time_ms("mtp", 2.0, 2.02) is None
     assert abs(policy.cycle_time_ms("mtp", 2.025, 2.04) - 20) < 1e-6
+
+
+def test_prefill_chunk_is_not_learned_as_a_lone_request_cycle_cost(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    stats = draft_depth.SizerStats()
+    sizer = draft_depth.ConfidenceSizer(stats, 7, 7, reads=True)
+    scheduler, model = _make_recording_scheduler("qwen3_5_moe")
+    scheduler.batch_generator = SimpleNamespace(
+        _generation_batch=SimpleNamespace(
+            _omlx_mtp_state=SimpleNamespace(depth_sizer=sizer)
+        )
+    )
+    state = _make_prefill_state(scheduler, _make_request("timing"), n_remaining=8)
+    for cycle in range(4):
+        sizer.begin(None, 7)
+        sizer.note(2, 1)
+        clock[0] += 0.05
+        if cycle == 1:
+            with patch("omlx.scheduler._sync_and_clear_cache"):
+                scheduler._step_prefill_chunk(state)
+            clock[0] += 0.5
+    assert model.chunk_lengths == [8]
+    assert stats.table(0)[1] == {2: [pytest.approx(50.0), 1]}
 
 
 def test_prefill_chunk_forward_is_counted():
@@ -1721,6 +1747,88 @@ def test_step_prefill_chunk_announces_engram_next_chunk_to_the_model():
     ]
 
 
+@pytest.mark.parametrize("loop", ["external", "chunked"])
+def test_announced_chunks_end_at_the_generation_prompt(loop):
+    model = _RecordingModel("vlm")
+    seen = []
+    model.prefetch_engram = lambda following, current, cache=None: seen.append(
+        (following.shape[1], current.shape[1])
+    )
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=4, chunked_prefill=loop == "chunked", paged_cache_block_size=0
+        ),
+    )
+    request = _make_request(loop, n_tokens=11)
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache"),
+        patch.object(scheduler, "_prefill_tail_plan", return_value=(7, False)),
+    ):
+        if loop == "external":
+            cache = [SimpleNamespace(state=mx.array([0]))]
+            scheduler._do_external_prefill(request, list(range(10, 21)), cache)
+        else:
+            state = _make_prefill_state(scheduler, request, n_remaining=10)
+            state.tail_at = 7
+            while not scheduler._step_prefill_chunk(state):
+                pass
+    assert model.chunk_lengths == [4, 3, 3]
+    assert seen == [(4, 0), (3, 4), (3, 3), (0, 3)]
+
+
+def test_the_last_prompt_token_is_announced_on_its_own():
+    model = _RecordingModel("vlm")
+    model.prefills_last_token = True
+    seen = []
+    model.prefetch_ple = lambda following, current: seen.append(following.shape[1])
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(model=model, tokenizer=tokenizer)
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache"),
+        patch.object(scheduler, "_prefill_tail_plan", return_value=(None, True)),
+    ):
+        cache = [SimpleNamespace(state=mx.array([0]))]
+        scheduler._do_external_prefill(_make_request("whole", 3), [10, 11, 12], cache)
+    assert model.chunk_lengths == seen == [2, 1]
+
+
+def test_a_kept_pool_is_dropped_before_a_chunk_is_cut():
+    model = _RecordingModel("vlm")
+    model.bounds_prefill_pool = True
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=4, chunked_prefill=True, paged_cache_block_size=0
+        ),
+    )
+    scheduler._memory_limit_bytes, scheduler._memory_hard_limit_bytes = 200, 200
+    state = _make_prefill_state(scheduler, _make_request("pool", n_tokens=11), n_remaining=6)
+    state.tokens_processed = 4
+    pool = [80]
+
+    def clear(_stream):
+        pool[0] = 0
+
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache", side_effect=clear),
+        patch.object(Scheduler, "_prefill_peak_target", return_value=150),
+        patch.object(scheduler, "_current_usage_bytes", side_effect=lambda: 60 + pool[0]),
+        patch.object(scheduler, "_predicted_chunk_transient", return_value=50.0),
+        patch.object(scheduler, "_raise_prefill_eviction_if_available") as evict,
+    ):
+        plan = scheduler._plan_prefill_chunk(state)
+    assert (plan.tokens, pool[0]) == (4, 0)
+    evict.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Packed prefill
 # ---------------------------------------------------------------------------
@@ -1945,6 +2053,18 @@ def _tiny_hy_v3():
     return model
 
 
+def _tiny_deepseek_v41():
+    from test_deepseek_v41 import _ENGRAM, load_reference_weights, tiny
+
+    from omlx.patches.deepseek_v41.model import Model
+
+    config = tiny(vocab_size=64, **_ENGRAM)
+    model = Model(config)
+    load_reference_weights(model.language_model)
+    model.language_model.set_token_map(list(range(64)))
+    return model.language_model, config
+
+
 def _tiny_vlm_adapter(builder):
 
     mx.random.seed(7)
@@ -2014,6 +2134,7 @@ def test_packed_wrapper_follows_a_later_patch_of_an_inherited_call():
         lambda: _tiny_vlm_adapter(_tiny_qwen3_5),
         lambda: _tiny_vlm_adapter(_tiny_qwen4_exp),
         lambda: _tiny_vlm_adapter(_tiny_glm5_next),
+        lambda: _tiny_vlm_adapter(_tiny_deepseek_v41),
         _tiny_mlx_lm_qwen3_5_moe,
         _tiny_hy_v3,
     ],
@@ -2021,6 +2142,7 @@ def test_packed_wrapper_follows_a_later_patch_of_an_inherited_call():
         "qwen3_5",
         "qwen4_exp",
         "glm5_next",
+        "deepseek_v41",
         "mlx_lm_qwen3_5_moe",
         "hy_v3",
     ],
@@ -2107,6 +2229,14 @@ def test_packed_min_row_tokens_keeps_exact_moe_rows_on_the_sorted_expert_gather(
     # mlx's segmented gather needs 4 rows per expert: 4 * 288 / 8 routes.
     glm = adapter("glm5_next", n_routed_experts=288, num_experts_per_tok=8)
     assert packed_min_row_tokens(glm) == 144
+    v41 = SimpleNamespace(
+        model_type="deepseek_v41",
+        _language_model=SimpleNamespace(
+            _config=SimpleNamespace(n_routed_experts=384, n_activated_experts=6)
+        ),
+        _vlm_model=None,
+    )
+    assert packed_min_row_tokens(v41) == 256
     # Qwen MoE rows differ from single chunks at any length; they keep the gain.
     qwen = adapter("qwen4_exp", num_experts=512, num_experts_per_tok=10)
     assert packed_min_row_tokens(qwen) == 64
@@ -2303,6 +2433,61 @@ def test_contended_packed_rows_get_at_least_the_packable_minimum(monkeypatch):
     assert forwards == [[("a", 128), ("c", 80)]]
 
 
+def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, caplog):
+    scheduler = _make_packed_scheduler(step_size=1024)
+    scheduler._packed_prefill_family = "deepseek_v41"
+    scheduler._packed_min_row_tokens = 64
+    forwards = _record_packed_forwards(monkeypatch)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 256)
+    _stage_prefill(scheduler, "a", 601)
+    _stage_prefill(scheduler, "b", 600)
+    _advance(scheduler)
+    _advance(scheduler)
+    assert forwards == []
+    assert scheduler._prefill_states["a"].tokens_remaining.shape[1] == 88
+    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["a"]
+    assert forwards == []
+    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
+    _stage_prefill(scheduler, "c", 97)
+    _stage_prefill(scheduler, "d", 81)
+    with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
+        scheduled, _ = _advance(scheduler)
+    assert scheduled == ["c", "d"]
+    assert forwards == [[("b", 64), ("c", 96), ("d", 80)]]
+    assert any("Packed prefill forward: rows=3 total=240" in r.message for r in caplog.records)
+
+    other = _make_packed_scheduler(step_size=1024)
+    other._packed_prefill_family = "qwen3_5_moe"
+    other._packed_min_row_tokens = 64
+    other_forwards = _record_packed_forwards(monkeypatch)
+    _stage_prefill(other, "x", 601)
+    _stage_prefill(other, "y", 600)
+    _advance(other)
+    assert other_forwards == [[("x", 64), ("y", 192)]]
+
+
+def test_contended_finish_only_preserves_finishing_head(monkeypatch):
+    scheduler = _make_packed_scheduler(step_size=2048)
+    scheduler._packed_prefill_family = "deepseek_v41"
+    scheduler._packed_min_row_tokens = 64
+    forwards = _record_packed_forwards(monkeypatch)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 2048)
+
+    _stage_prefill(scheduler, "h", 1185)
+    _stage_prefill(scheduler, "c1", 1173)
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["h"]
+    assert forwards == []
+    assert scheduler._prefill_states["c1"].tokens_remaining.shape[1] == 1172
+
+    _stage_prefill(scheduler, "c2", 513)
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["c1", "c2"]
+    assert forwards == [[("c1", 1172), ("c2", 512)]]
+
+
 def test_late_request_joins_the_next_packed_forward(monkeypatch):
     scheduler = _make_packed_scheduler()
     # No decode step runs here, so fairness would hold prefills after "a".
@@ -2419,10 +2604,10 @@ def test_a_companion_that_fails_to_plan_leaves_the_head_alone(monkeypatch):
     forwards = _record_packed_forwards(monkeypatch)
     reserve = Scheduler._reserve_prefill_capacity
 
-    def fail_for_b(self, cache, tokens, request_id):
-        if request_id == "b":
+    def fail_for_b(self, cache, tokens, request):
+        if request.request_id == "b":
             raise RuntimeError("cannot reserve b")
-        return reserve(self, cache, tokens, request_id)
+        return reserve(self, cache, tokens, request)
 
     monkeypatch.setattr(Scheduler, "_reserve_prefill_capacity", fail_for_b)
     _stage_prefill(scheduler, "a", 9)

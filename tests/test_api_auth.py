@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import URL
 from unittest.mock import MagicMock
 
 from omlx import server
@@ -17,7 +18,11 @@ from omlx.settings import GlobalSettings, SubKeyEntry
 # Note: These tests need a mock server setup since the actual server requires models
 
 
-_LOOPBACK_CLIENT = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+_LOOPBACK_CLIENT = SimpleNamespace(
+    client=SimpleNamespace(host="127.0.0.1"),
+    url=SimpleNamespace(hostname="127.0.0.1"),
+    headers={},
+)
 
 
 def _mock_request(headers=None):
@@ -859,7 +864,31 @@ class TestApiKeyLockout:
         same_host = SimpleNamespace(
             client=SimpleNamespace(host="192.168.1.30"),
             scope={"server": ("192.168.1.30", 8000)},
+            url=SimpleNamespace(hostname="192.168.1.30"),
+            headers={},
         )
         for local in (_LOOPBACK_CLIENT, same_host):
             for _ in range(3 * auth.KEY_FAILURES_PER_LOCKOUT):
                 assert auth.check_api_key(local, lambda: False) is False
+
+    def test_pages_from_other_sites_share_one_budget(self):
+        def loopback(url, headers):
+            return SimpleNamespace(
+                client=SimpleNamespace(host="127.0.0.1"),
+                scope={"server": ("127.0.0.1", 8000)},
+                url=URL(url),
+                headers=headers,
+            )
+
+        other_site = loopback(
+            "http://127.0.0.1:8000/v1/models", {"origin": "https://attacker.example"}
+        )
+        rebinding = loopback("http://attacker.example:8000/v1/models", {})
+        own_socket = loopback(
+            "ws://127.0.0.1:8000/v1/audio/realtime", {"origin": "http://127.0.0.1:8000"}
+        )
+        for _ in range(auth.KEY_FAILURES_PER_LOCKOUT):
+            assert auth.check_api_key(other_site, lambda: False) is False
+        with pytest.raises(auth.KeyLockout):
+            auth.check_api_key(rebinding, lambda: pytest.fail("key compared"))
+        assert auth.check_api_key(own_socket, lambda: True) is True

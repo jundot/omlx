@@ -442,3 +442,51 @@ def test_model_picker_button_stays_inside_its_shrinking_menu():
     assert 'class="composer-menu min-w-0" style="max-width: 15rem;"' in picker
     assert 'style="max-width: 100%;"' in picker
     assert 'class="truncate min-w-0"' in picker
+
+
+def test_message_role_blocks_mount_only_for_their_role():
+    loop = _section(
+        _template(),
+        '<template x-for="(msg, index) in messages" :key="msg.id">',
+        "<!-- Streaming",
+    )
+
+    assert "<template x-if=\"msg.role === 'user'\">" in loop
+    assert "<template x-if=\"msg.role === 'assistant' && msg._toolRound\">" in loop
+    assert (
+        "<template x-if=\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false\">"
+        in loop
+    )
+    assert "<template x-if=\"msg.role === 'tool' && msg._web\">" in loop
+    assert "x-show=\"msg.role ===" not in loop
+
+
+def test_streaming_frame_callback_does_not_write_to_the_stream():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise Chat JavaScript")
+    method = re.search(
+        r"^( +)updateStreamingDOM\([^\n]*\) \{.*?^\1\},", _template(), re.M | re.S
+    ).group()
+    script = (
+        "const app = {" + method + "};\n" + """
+const frames = [];
+globalThis.requestAnimationFrame = (cb) => frames.push(cb);
+globalThis.cancelAnimationFrame = () => {};
+const writes = [];
+const stream = new Proxy({isStreaming: true, _domUpdateRaf: null}, {
+    set(target, key, value) { writes.push(key); target[key] = value; return true; },
+});
+let renders = 0;
+app.currentStream = () => stream;
+app._updateStreamingDOMImpl = () => { renders += 1; };
+app.updateStreamingDOM('token');
+const writesBeforeFrame = writes.length;
+frames.shift()();
+console.log(JSON.stringify({
+    renders, pending: frames.length, frameWrites: writes.slice(writesBeforeFrame),
+}));
+"""
+    )
+    result = json.loads(subprocess.check_output([node, "-e", script], text=True))
+    assert result == {"renders": 1, "pending": 0, "frameWrites": []}

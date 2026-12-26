@@ -256,10 +256,11 @@ def test_worker_authenticates_payload_before_unpickling():
 
 
 @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EPERM, errno.ETIMEDOUT])
-def test_auto_transport_falls_back_before_coordinator_deadline(
+def test_auto_transport_uses_system_proxy_after_direct_failure(
     monkeypatch, error_number
 ):
     port = _free_port()
+    connect_timeout = 5
     monkeypatch.setattr(proxy_module, "_SYSTEM_PYTHON", sys.executable)
     # Exercise the non-loopback macOS policy using a real local coordinator.
     monkeypatch.setattr(proxy_module, "sys", SimpleNamespace(platform="darwin"))
@@ -289,7 +290,7 @@ def test_auto_transport_falls_back_before_coordinator_deadline(
                 host="127.0.0.1",
                 port=port,
                 token="test",
-                connect_timeout=2,
+                connect_timeout=connect_timeout,
                 io_timeout=2,
             ) as control:
                 control.broadcast_object({"proxy": "authenticated"})
@@ -305,7 +306,7 @@ def test_auto_transport_falls_back_before_coordinator_deadline(
             host="127.0.0.1",
             port=port,
             token="test",
-            connect_timeout=2,
+            connect_timeout=connect_timeout,
             io_timeout=3,
         ) as control:
             assert control.broadcast_object(None) == {"proxy": "authenticated"}
@@ -313,39 +314,58 @@ def test_auto_transport_falls_back_before_coordinator_deadline(
             proxy = control._stream_proxy
             assert proxy is not None
     finally:
-        thread.join(3)
+        thread.join(connect_timeout + 1)
     assert not thread.is_alive()
     assert failures == []
     assert proxy.process.poll() is not None
-    # A probe that times out holds at most half of the 2s budget.
     assert attempts == [1.0]
 
 
-def test_transport_fallback_preserves_overall_connection_budget(monkeypatch):
-    monkeypatch.setattr(proxy_module, "_SYSTEM_PYTHON", sys.executable)
-    monkeypatch.setattr(proxy_module, "sys", SimpleNamespace(platform="darwin"))
+@pytest.mark.parametrize(
+    ("connect_timeout", "probe_timeout"), [(0.5, 0.25), (120, 1.0)]
+)
+def test_transport_fallback_preserves_overall_connection_budget(
+    monkeypatch, connect_timeout, probe_timeout
+):
+    monkeypatch.setattr(
+        control_module, "should_proxy_control_socket", lambda _host: True
+    )
     now = [100.0]
-    monkeypatch.setattr(control_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        control_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
     control = RankControlPlane(
         rank=1,
         world_size=2,
         host="10.0.0.1",
         port=12345,
         token="test",
-        connect_timeout=120,
+        connect_timeout=connect_timeout,
     )
 
-    def fail_direct(*, deadline, allow_proxy):
-        assert deadline == 220.0
-        assert allow_proxy
-        now[0] = 101.0
+    def fail_direct(_address):
+        now[0] += probe_timeout
         raise TimeoutError("Direct connection timed out")
 
+    stream = Mock(spec=socket.socket)
+    stream.connect.side_effect = fail_direct
+    monkeypatch.setattr(
+        control_module,
+        "socket",
+        SimpleNamespace(
+            AF_INET=socket.AF_INET,
+            SOCK_STREAM=socket.SOCK_STREAM,
+            socket=Mock(return_value=stream),
+        ),
+    )
     proxy = Mock()
-    monkeypatch.setattr(control, "_connect_direct", fail_direct)
     monkeypatch.setattr(control, "_connect_via_proxy", proxy)
+
     control._connect_to_coordinator()
-    proxy.assert_called_once_with(deadline=220.0)
+
+    stream.settimeout.assert_called_once_with(probe_timeout)
+    stream.close.assert_called_once_with()
+    proxy.assert_called_once_with(deadline=100.0 + connect_timeout)
 
 
 def test_auto_transport_does_not_retry_invalid_authentication_via_proxy(monkeypatch):

@@ -272,15 +272,26 @@ def test_early_growth_moves_one_bank_per_allowance(backend, monkeypatch, kept, r
     equal(a, other)
 
 
-def test_finish_of_the_longest_row_drops_the_padding_in_place(backend):
+@pytest.mark.parametrize("copied_bytes, waits", [(0, True), (2**20, False)])
+def test_finish_of_the_longest_row_drops_the_padding_in_place(
+    backend, monkeypatch, copied_bytes, waits
+):
     stock, patched = backend
+    monkeypatch.setattr(capacity, "_COPIED_BANK_BYTES", copied_bytes)
     lengths = [300, 290, 299, 200]
     a, b = make(stock, lengths), make(patched, lengths)
-    for c in (a, b):
-        c.filter(_refill_order([1, 2, 3]))
+    a.filter(_refill_order([1, 2, 3]))
+    held = b.extract(0)
+    evaluate, calls = mx.eval, []
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", lambda *x: calls.append(x) or evaluate(*x))
+        b.filter(_refill_order([1, 2, 3]))
+    assert bool(calls) == waits
     # The spare row stays for the next join.
     assert b._keys.shape[0] == 4 and b.keys.shape[0] == 3
     equal(a, b)
+    first = make(stock, lengths[:1])
+    assert mx.array_equal(held.state[0], first.keys).item()
 
 
 def test_held_extract_does_not_make_the_padding_drop_copy_the_bank():

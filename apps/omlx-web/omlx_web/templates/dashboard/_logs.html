@@ -6,6 +6,8 @@
                         <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('logs.section_label') }}</h2>
                         <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('logs.heading') }}</h3>
                         <p class="text-sm text-neutral-500 mt-2">{{ t('logs.description') }}</p>
+                        <p x-show="!globalSettings.logging.save_to_disk" x-cloak
+                           class="text-sm text-amber-700 mt-2">{{ t('logs.not_saved') }}</p>
                     </div>
 
                     <!-- Controls -->

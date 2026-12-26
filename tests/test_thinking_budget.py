@@ -4,6 +4,7 @@
 from unittest.mock import MagicMock
 
 import pytest
+from tokenizers import decoders
 
 # Lazy-import mlx.core — tests skip gracefully if unavailable.
 try:
@@ -13,7 +14,7 @@ try:
 except ImportError:
     HAS_MLX = False
 
-from omlx.adapter.output_parser import OutputParserFactory
+from omlx.adapter.output_parser import OutputParserFactory, detect_output_parser
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
@@ -53,7 +54,7 @@ class TestThinkingBudgetProcessor:
         return ThinkingBudgetProcessor(
             think_end_token_ids=end_ids or [self.THINK_END_ID],
             budget=budget,
-            think_start_token_id=self.THINK_START_ID,
+            think_start_token_ids=[self.THINK_START_ID],
             trailing_token_ids=trailing_ids,
         )
 
@@ -196,7 +197,7 @@ class TestThinkingBudgetProcessor:
         proc = ThinkingBudgetProcessor(
             think_end_token_ids=[self.THINK_END_ID],
             budget=2,
-            think_start_token_id=self.THINK_START_ID,
+            think_start_token_ids=[self.THINK_START_ID],
             token_to_piece=lambda token_id: pieces.get(token_id, "x"),
         )
 
@@ -349,9 +350,6 @@ class TestParserBackedThinkingBudgetWiring:
         scheduler._encode_thinking_marker = Scheduler._encode_thinking_marker.__get__(
             scheduler, Scheduler
         )
-        scheduler._token_piece_to_bytes = Scheduler._token_piece_to_bytes.__get__(
-            scheduler, Scheduler
-        )
         scheduler._resolve_output_parser_thinking_trailing_ids = (
             Scheduler._resolve_output_parser_thinking_trailing_ids.__get__(
                 scheduler, Scheduler
@@ -472,9 +470,31 @@ class TestParserBackedThinkingBudgetWiring:
         assert len(budget_processors) == 1
         assert budget_processors[0]._think_end_ids == [101]
 
-    def test_token_piece_to_bytes_handles_sentencepiece_byte_fallback(self):
+    def test_budget_waits_for_the_rest_of_a_split_emoji(self):
         scheduler = self._make_scheduler(None, {})
-        assert scheduler._token_piece_to_bytes("<0xE2><0x82><0xAC>") == "€".encode()
+        scheduler._get_chat_template_text = MagicMock(return_value="no close marker")
+        scheduler.tokenizer.backend_tokenizer.decoder = decoders.ByteLevel()
+        scheduler.tokenizer.convert_ids_to_tokens.side_effect = {
+            20: "ðŁ",
+            21: "¤",
+            22: "Ķ",
+        }.__getitem__
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 2
+        request.needs_think_prefix = True
+        request.think_end_token_id = 69
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        proc = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+
+        proc(_make_tokens(10), _make_logits())
+        for history in ((10, 20), (10, 20, 21)):
+            logits = proc(_make_tokens(*history), _make_logits())
+            assert mx.array_equal(logits, _make_logits())
+
+        logits = proc(_make_tokens(10, 20, 21, 22), _make_logits())
+        assert mx.argmax(logits).item() == 69
 
     def test_parser_start_marker_reopens_budget_without_tokenizer_start_id(self):
         factory = OutputParserFactory(
@@ -502,6 +522,39 @@ class TestParserBackedThinkingBudgetWiring:
         assert mx.argmax(budget(tokens, zeros)).item() == 0
         tokens.append(201)
         assert mx.argmax(budget(tokens, zeros)).item() == 200
+
+    @pytest.mark.parametrize(
+        ("recipient", "forced"),
+        [(19669, [False, False, False, True]), (76976, [False] * 4)],
+    )
+    def test_muse_budget_counts_only_the_reasoning_channel(self, recipient, forced):
+        ids = {
+            "=self<|message|>": [19669, 200023],
+            "<|eom|>": [200007],
+            "<|start|>assistant to=user<|message|>": [200022, 140680, 328, 76976],
+        }
+        tokenizer = MagicMock()
+        tokenizer.encode.side_effect = lambda text, **kwargs: ids.get(text, [1])
+        factory = detect_output_parser(
+            "muse-glimmer", tokenizer, {"model_type": "muse_glimmer"}
+        )
+        scheduler = self._make_scheduler(factory, ids)
+        scheduler.tokenizer.think_start_id = None
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 2
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+
+        tokens = list(request.prompt_token_ids)
+        zeros = mx.zeros((1, 200100))
+        budget(tokens, zeros)
+        closes = []
+        for token in [328, recipient, 200023, 7]:
+            tokens.append(token)
+            closes.append(mx.argmax(budget(tokens, zeros)).item() == 200007)
+        assert closes == forced
 
     def test_harmony_uses_parser_thinking_close_and_final_header(self):
         final_header = "<|start|>assistant<|channel|>final<|message|>"
@@ -726,16 +779,11 @@ class TestCompletionsThinkingBudget:
 
 
 class TestCompletionsStreamThinkPrefixParity:
-    """Raw completions are a continuation of the prompt: when the prompt
-    opens the thinking block itself, the synthetic ``<think>\\n`` opener the
-    scheduler prepends for chat streams must not leak into the completions
-    stream — the non-streaming path never returns it."""
-
     def test_synthetic_prefix_is_stripped(self):
         from omlx.server import _strip_synthetic_think_prefix
 
         assert (
-            _strip_synthetic_think_prefix("<think>\n</think>\n\nHi", "<think>")
+            _strip_synthetic_think_prefix("<think></think>\n\nHi", "<think>")
             == "</think>\n\nHi"
         )
 
@@ -744,12 +792,10 @@ class TestCompletionsStreamThinkPrefixParity:
 
         assert _strip_synthetic_think_prefix("Hello", "<think>") == "Hello"
 
-    def test_bare_tag_without_newline_is_untouched(self):
-        """Only the exact synthetic shape (tag + newline) is synthetic;
-        anything else is model output and must pass through."""
+    def test_model_newline_after_opener_is_kept(self):
         from omlx.server import _strip_synthetic_think_prefix
 
-        assert _strip_synthetic_think_prefix("<think>data", "<think>") == "<think>data"
+        assert _strip_synthetic_think_prefix("<think>\ndata", "<think>") == "\ndata"
 
     def test_prompt_detection_uses_tokenizer_over_text_suffix(self):
         """A textual ``<think>`` suffix is not enough: completions should only

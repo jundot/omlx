@@ -360,6 +360,27 @@ class TestBlockAwarePrefixCache:
         finally:
             restarted_ssd_manager.close()
 
+    @pytest.mark.parametrize(("length", "shared"), [(3, 0), (7, 4)])
+    def test_exact_prefix_isolates_adapter_blocks(self, tmp_path, length, shared):
+        cache, _, manager = self._make_ssd_prefix_cache(tmp_path)
+        tokens = list(range(length))
+        keys = mx.ones((1, 1, length, 1))
+        states = [
+            {"state": (keys, keys), "meta_state": (length,), "cache_type": "KVCache"}
+        ]
+        adapter = ("lora", "first")
+
+        try:
+            cache.store_exact_prefix("write", tokens, states, extra_keys=adapter)
+            assert cache.fetch_exact_prefix("base", tokens) is None
+            assert cache.fetch_cache("ordinary", tokens) == (None, tokens)
+            hit = cache.fetch_exact_prefix("same", tokens, extra_keys=adapter)
+            assert hit is not None and hit.num_tokens == length
+            _, remaining = cache.fetch_cache("partial", tokens, extra_keys=adapter)
+            assert remaining == tokens[shared:]
+        finally:
+            manager.close()
+
     def test_aligned_exact_prefix_does_not_reuse_placeholder_terminal(self, tmp_path):
         """An aligned static tip must not collide with an ordinary chain block."""
         import mlx.core as mx

@@ -30,6 +30,8 @@ class DeepseekV41Cache(ArraysCache):
         self._len = None   # host mirror of lengths (row-backed batches)
         super().__init__(7)
         self.compress_ratio = compress_ratio
+        self.replay_span = (0, 0, 0)
+        self.deferred = None
 
     # -- storage: dense arrays or rows ------------------------------------------------
     @property
@@ -84,6 +86,7 @@ class DeepseekV41Cache(ArraysCache):
         if getattr(self, "_ds41_buffers", None) is None:
             self._ds41_buffers = {}
         row.cache = list(self.cache)
+        row.deferred = self.deferred
         row._ds41_buffers = self._ds41_buffers
         return row
 
@@ -108,6 +111,7 @@ class DeepseekV41Cache(ArraysCache):
         """Take back the rows a forward pass ran on (the rows extract() handed out)."""
         if self._rows is None and len(rows) == 1:
             self.cache = list(rows[0].cache)
+            self.deferred = rows[0].deferred
             if getattr(rows[0], "_ds41_buffers", None) is not None:
                 self._ds41_buffers = rows[0]._ds41_buffers
             return
@@ -134,11 +138,13 @@ class DeepseekV41Cache(ArraysCache):
     def has_pending(self):
         if self._rows is not None:
             return any(row.has_pending() for row in self._rows)
-        return self._dense is not None and len(self._dense) > 7
+        return self.deferred is not None or (
+            self._dense is not None and len(self._dense) > 7
+        )
 
     def pending(self):
         """The decoder replay input: midpoint output hidden, pre weights, top-k
-        ids and candidate blocks of the last window, or None."""
+        ids and candidate blocks of the held rows, or None."""
         if not self.has_pending():
             return None
         if self._rows is not None and len(self._rows) > 1:
@@ -165,6 +171,13 @@ class DeepseekV41Cache(ArraysCache):
     def meta_state(self):
         if self.compress_ratio is None:
             return ("deepseek_v41", "2")
+        if self.deferred is not None:
+            return (
+                "deepseek_v41",
+                "5",
+                str(self.compress_ratio),
+                str(self.deferred.step),
+            )
         # Version 4 marks the replay slots, which older readers must reject.
         version = "4" if len(self.cache) > 7 else "3"
         return ("deepseek_v41", version, str(self.compress_ratio))
@@ -233,6 +246,11 @@ class DeepseekV41Cache(ArraysCache):
     def state(self):
         return self.cache, self.left_padding, self.lengths
 
+    def live_arrays(self):
+        if self._rows is None:
+            return self.state
+        return [row.cache for row in self._rows], self.left_padding, self.lengths
+
     @state.setter
     def state(self, v):
         self.cache, self.left_padding, self.lengths = v
@@ -244,15 +262,12 @@ class DeepseekV41Cache(ArraysCache):
         return self._dense_extract(idx)
 
     def _dense_extract(self, idx):
-        result = type(self)(self.compress_ratio)
         if self.batch_size == 1 and idx in (0, -1):
             # Forward passes run on extracted rows. Share the arrays and the
             # growth registry so appends keep extending the same storage.
-            if getattr(self, "_ds41_buffers", None) is None:
-                self._ds41_buffers = {}
-            result.cache = list(self.cache)
-            result._ds41_buffers = self._ds41_buffers
+            result = self._row_copy()
         else:
+            result = type(self)(self.compress_ratio)
             result.cache = [
                 x[idx : idx + 1] if x is not None else None for x in self.cache
             ]
