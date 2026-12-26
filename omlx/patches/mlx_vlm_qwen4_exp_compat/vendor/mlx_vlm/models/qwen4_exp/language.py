@@ -75,7 +75,9 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
+    _fp8_indexer_head_scores,
     _gather_dequant_affine_kv_rows,
+    _indexer_keys_to_float,
     _portable_indexer_head_scores,
     _select_per_thread,
     batched_causal_block_selection,
@@ -101,6 +103,18 @@ install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
+_QSA_INDEXER_KV_DTYPE = "bf16"
+
+
+def configure_qsa_indexer_runtime(*, indexer_kv_dtype: str = "bf16") -> str:
+    global _QSA_INDEXER_KV_DTYPE
+    norm = str(indexer_kv_dtype or "bf16").strip().lower()
+    if norm not in ("bf16", "fp8"):
+        raise ValueError(
+            f"Unsupported qwen4_qsa_indexer_kv_dtype: {indexer_kv_dtype!r}"
+        )
+    _QSA_INDEXER_KV_DTYPE = norm
+    return norm
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 
 
@@ -470,6 +484,8 @@ class _QSAIndexerCache:
                 start_block=start_block,
                 stop_block=complete_blocks,
             )
+            if _QSA_INDEXER_KV_DTYPE == "fp8":
+                new_pooled = mx.to_fp8(new_pooled)
             current_capacity = (
                 0
                 if self._pooled_index_keys is None
@@ -1314,6 +1330,8 @@ class BatchQSAKVCache:
                 index_key_norm=index_key_norm,
                 apply_index_rope=apply_index_rope,
             )
+            if _QSA_INDEXER_KV_DTYPE == "fp8":
+                pooled = mx.to_fp8(pooled)
             capacity = 0 if bank.keys is None else int(bank.keys.shape[1])
             if complete > capacity:
                 step = self.pooled_bank_step
@@ -2391,12 +2409,17 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
             if fused_mask is not None:
                 return fused_mask.reshape(1, 1, 1, key_len)
-        pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
-        scores = query.astype(mx.float32) @ pooled_keys.astype(mx.float32).transpose(
-            0, 1, 3, 2
-        )
+        if pooled_keys.dtype == mx.uint8:
+            scores = _fp8_indexer_head_scores(
+                query.transpose(0, 2, 1, 3), pooled_keys, self.head_dim
+            ).transpose(0, 2, 1, 3)
+        else:
+            pooled_keys_f = mx.expand_dims(pooled_keys, axis=1)
+            scores = query.astype(mx.float32) @ pooled_keys_f.astype(
+                mx.float32
+            ).transpose(0, 1, 3, 2)
         if batch == 1 and seq_len == 1 and past_len == key_len - 1:
             return self.aligned_row_mask(scores, key_len)
         return self._selection_mask(
@@ -3322,12 +3345,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries.dtype, indexer.n_heads, indexer.head_dim, length
             ):
                 max_blocks = n_last // indexer.compress_ratio
-                pooled_keys = mx.expand_dims(
-                    raw_pooled_keys[:, :max_blocks], axis=1
-                ).astype(mx.float32)
-                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
-                    0, 1, 3, 2
-                )
+                if raw_pooled_keys.dtype == mx.uint8:
+                    all_scores = _fp8_indexer_head_scores(
+                        index_queries.transpose(0, 2, 1, 3),
+                        raw_pooled_keys[:, :max_blocks],
+                        indexer.head_dim,
+                    ).transpose(0, 2, 1, 3)
+                else:
+                    pooled_keys = mx.expand_dims(
+                        raw_pooled_keys[:, :max_blocks], axis=1
+                    ).astype(mx.float32)
+                    all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
+                        0, 1, 3, 2
+                    )
                 masks_2d = decode_block_selection_masks_rows(
                     all_scores,
                     head_dim=indexer.head_dim,
@@ -3336,7 +3366,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     block_topk=indexer.block_topk,
                 )
         if masks_2d is None:
-            pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
+            pooled_keys = mx.expand_dims(
+                _indexer_keys_to_float(raw_pooled_keys).astype(mx.float32), axis=1
+            )
             row_masks = []
             for row in range(length):
                 key_tokens = past_len + row + 1
@@ -3571,7 +3603,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         tails = cache.ragged_tails() or [0] * batch
         output = (
             None
-            if isinstance(cache, BatchQSAQuantizedKVCache)
+            if (isinstance(cache, BatchQSAQuantizedKVCache) or pooled.dtype == mx.uint8)
             else batched_rows_attention(
                 index_queries,
                 pooled,

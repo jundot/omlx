@@ -112,6 +112,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "ttl_seconds",
         # Hardware-specific residency choice; never propagate across models.
         "qwen4_ple_ssd_offload",
+        "qwen4_qsa_indexer_kv_dtype",
         "deepseek_v41_engram_ssd_offload",
         "hy4_engram_ssd_offload",
         "skip_vision_encoder",
