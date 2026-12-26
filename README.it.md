@@ -62,7 +62,8 @@ brew install jundot/omlx/omlx --with-custom-kernel   # Con i kernel personalizza
 # Senza Xcode completo? brew install jundot/omlx/omlx installa senza i kernel
 
 # Aggiorna all'ultima versione
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
+# Usa sempre il nome con il tap: homebrew-cask ora offre anche una cask `omlx`, quindi un `omlx` senza tap puo' risolvere alla cask invece che a questa formula
 
 # Esegui come servizio in background (si riavvia automaticamente in caso di crash)
 omlx start
@@ -135,10 +136,10 @@ omlx start                    # Avvia tramite brew services
 omlx stop                     # Arresta
 omlx restart                  # Riavvia
 
-brew services start omlx    # Avvia (si riavvia automaticamente in caso di crash)
-brew services stop omlx     # Arresta
-brew services restart omlx  # Riavvia
-brew services info omlx     # Controlla lo stato
+brew services start jundot/omlx/omlx # Avvia (si riavvia automaticamente in caso di crash)
+brew services stop jundot/omlx/omlx # Arresta
+brew services restart jundot/omlx/omlx # Riavvia
+brew services info jundot/omlx/omlx # Controlla lo stato
 ```
 
 Il servizio esegue `omlx serve` con valori predefiniti che non richiedono alcuna configurazione (`~/.omlx/models`, porta 8000). `omlx start`, `omlx stop` e `omlx restart` sono i comandi portabili per il ciclo di vita del server; nelle installazioni Homebrew vengono delegati a `brew services`. Per personalizzare la configurazione, esegui una volta `omlx serve --model-dir /your/path` per salvare le impostazioni in `~/.omlx/settings.json`.
