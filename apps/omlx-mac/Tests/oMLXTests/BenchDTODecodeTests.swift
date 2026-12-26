@@ -301,6 +301,46 @@ final class BenchDTODecodeTests: XCTestCase {
         XCTAssertEqual(response.queue.count, 1)
         XCTAssertEqual(response.queue.first?.external, true)
     }
+
+    /// `#6072`: two runs of the same benchmark on the same model arrive as
+    /// two elements — the server emits no unique id and `(benchmark, model)`
+    /// repeats, so the results list keys cards on position, never on a
+    /// synthetic `benchmark::model` string.
+    func testDecodeAccuracyResultsKeepsRepeatedBenchmarkModelPairs() throws {
+        let json = """
+        {
+            "results": [
+                {
+                    "benchmark": "livecodebench",
+                    "model_id": "model-x",
+                    "accuracy": 0.66,
+                    "correct": 33,
+                    "total": 50,
+                    "time_s": 134.3,
+                    "thinking_used": false
+                },
+                {
+                    "benchmark": "livecodebench",
+                    "model_id": "model-x",
+                    "accuracy": 0.80,
+                    "correct": 40,
+                    "total": 50,
+                    "time_s": 925.2,
+                    "thinking_used": true
+                }
+            ],
+            "running": false,
+            "current_model": null,
+            "current_bench_id": null
+        }
+        """.data(using: .utf8)!
+
+        let response = try decoder.decode(AccuracyResultsResponse.self, from: json)
+        XCTAssertEqual(response.results.count, 2)
+        XCTAssertEqual(response.results[0].correct, 33)
+        XCTAssertEqual(response.results[1].correct, 40)
+        XCTAssertEqual(response.results[1].thinkingUsed, true)
+    }
 }
 
 private final class BenchStubProtocol: URLProtocol, @unchecked Sendable {

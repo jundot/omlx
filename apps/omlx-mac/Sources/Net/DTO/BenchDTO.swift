@@ -433,7 +433,11 @@ struct AccuracyUploadDTO: Codable, Equatable, Sendable {
     }
 }
 
-struct AccuracyResultDTO: Codable, Equatable, Sendable, Identifiable {
+/// One finished benchmark run. The server emits no unique id, and
+/// `(benchmark, model)` repeats across runs of an accumulated results
+/// array, so it is deliberately not `Identifiable` — list views key on
+/// position (#6072).
+struct AccuracyResultDTO: Codable, Equatable, Sendable {
     let benchmark: String
     let modelId: String
     let accuracy: Double
@@ -445,10 +449,6 @@ struct AccuracyResultDTO: Codable, Equatable, Sendable, Identifiable {
     /// Optional so results from servers predating the community upload
     /// (and external-endpoint runs, which never upload) still decode.
     let upload: AccuracyUploadDTO?
-
-    /// Synthetic ID — the server doesn't emit one and `(benchmark,
-    /// model)` is unique within an accAllResults array.
-    var id: String { "\(benchmark)::\(modelId)" }
 }
 
 struct AccuracyResultsResponse: Codable, Sendable {
