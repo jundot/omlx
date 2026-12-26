@@ -328,6 +328,29 @@ class BaseEngine(ABC):
         cache[key] = (suffix, persists)
         return suffix, persists
 
+    # System blocks at or above this character length are expensive enough to
+    # prefill that snapshotting the shared system boundary on the first turn
+    # pays off immediately on the very next follow-up (e.g. a 1.5k+ prefix on
+    # wide-block ArraysCache models like DeepSeek-V4.1).
+    _SYSTEM_PREFIX_EAGER_MIN_CHARS = 1024
+
+    @staticmethod
+    def _system_prefix_char_len(
+        head: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]
+    ) -> int:
+        total = 0
+        for message in head:
+            content = message.get("content")
+            if isinstance(content, str):
+                total += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total += len(part["text"])
+        if tools:
+            total += len(repr(tools))
+        return total
+
     def _system_prefix_ids(
         self,
         messages: List[Dict[str, Any]],
@@ -336,9 +359,10 @@ class BaseEngine(ABC):
     ) -> Optional[List[int]]:
         """Return token ids of the leading system block as rendered before any user.
 
-        Requests that differ only after it share these tokens. Returns None the
-        first time a block is seen: a one-off system prompt is not worth a
-        shared snapshot.
+        Requests that differ only after it share these tokens. Tiny one-off
+        system blocks wait until seen twice before claiming a shared snapshot;
+        large system blocks (``>= _SYSTEM_PREFIX_EAGER_MIN_CHARS``) resolve on
+        the first request so the first follow-up hits the cached prefix.
         """
         render = getattr(self, "_apply_chat_template", None)
         if not callable(render):
@@ -357,11 +381,16 @@ class BaseEngine(ABC):
             digest_size=16,
         ).digest()
         cache = self.__dict__.setdefault("_system_prefix_cache", OrderedDict())
+        eager = (
+            self._system_prefix_char_len(head, tools)
+            >= self._SYSTEM_PREFIX_EAGER_MIN_CHARS
+        )
         if key not in cache:
             cache[key] = False  # Seen once, not rendered yet.
             if len(cache) > 32:
                 cache.popitem(last=False)
-            return None
+            if not eager:
+                return None
         cache.move_to_end(key)
         if cache[key] is not False:
             return cache[key]
@@ -378,7 +407,19 @@ class BaseEngine(ABC):
                 )
                 for probe in ("A", "B")
             )
-            if isinstance(a, str) and isinstance(b, str):
+            a_ids = getattr(a, "token_ids", None)
+            b_ids = getattr(b, "token_ids", None)
+            if a_ids is not None and b_ids is not None:
+                # TokenizedPrompt renderers (DeepSeek-V4.1, Ernie-5.5) carry
+                # exact span-encoded token ids; re-encoding via tokenizer.encode
+                # would prepend a duplicate BOS and mis-tokenize literal markers.
+                n_ids = next(
+                    (i for i, (x, y) in enumerate(zip(a_ids, b_ids)) if x != y),
+                    min(len(a_ids), len(b_ids)),
+                )
+                if n_ids:
+                    ids = [int(t) for t in a_ids[:n_ids]]
+            elif isinstance(a, str) and isinstance(b, str):
                 n = next(
                     (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
                     min(len(a), len(b)),

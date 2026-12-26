@@ -1190,6 +1190,66 @@ class TestBatchedEngineSpecPrefillForwarding:
         await engine.chat(messages[1:])
         assert "system_prefix_ids" not in engine._engine.generate.call_args.kwargs
 
+    @pytest.mark.asyncio
+    async def test_chat_system_prefix_ids_tokenized_prompt_and_eager_large_system(self):
+        """TokenizedPrompt uses exact token_ids (no double-BOS) and >=1024-char systems resolve on Turn 1."""
+        from omlx.engine.batched import BatchedEngine
+        from omlx.patches.ernie5_5.processing import TokenizedPrompt
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._model_settings = SimpleNamespace(specprefill_enabled=False)
+        engine._preprocess_messages = lambda m: m
+        engine._tokenizer = MagicMock()
+        # Simulate tokenizer.encode() prepending BOS=100 (which would corrupt
+        # TokenizedPrompt if string re-encoding were mistakenly used).
+        engine._tokenizer.encode.side_effect = lambda text, **kw: [100] + [
+            ord(c) for c in text
+        ]
+        engine._engine = SimpleNamespace(
+            generate=AsyncMock(return_value=self._fake_output())
+        )
+
+        def _render(msgs, *args, **kwargs):
+            text = "".join(f"<{m['role']}>{m['content']}" for m in msgs)
+            # Single BOS=100 followed by exact span ids (marker=999 before user)
+            sys_part = f"<system>{msgs[0]['content']}"
+            user_part = msgs[1]["content"] if len(msgs) > 1 else ""
+            ids = [100, 999, len(sys_part)] + [ord(c) for c in user_part]
+            return TokenizedPrompt(text, ids)
+
+        engine._apply_chat_template = _render
+        long_sys = "S" * 1024
+        messages = [
+            {"role": "system", "content": long_sys},
+            {"role": "user", "content": "hi"},
+        ]
+
+        # Large system prompt resolves eagerly on Turn 1 and uses exact token_ids
+        # without calling tokenizer.encode() on the rendered string prefix.
+        await engine.chat(messages)
+        assert engine._engine.generate.call_args.kwargs["system_prefix_ids"] == [
+            100,
+            999,
+            len(f"<system>{long_sys}"),
+        ]
+        engine._tokenizer.encode.assert_not_called()
+
+        # Short TokenizedPrompt system still waits until seen twice, then uses exact token_ids.
+        short_messages = [
+            {"role": "system", "content": "short"},
+            {"role": "user", "content": "hi"},
+        ]
+        await engine.chat(short_messages)
+        assert "system_prefix_ids" not in engine._engine.generate.call_args.kwargs
+        await engine.chat(short_messages)
+        assert engine._engine.generate.call_args.kwargs["system_prefix_ids"] == [
+            100,
+            999,
+            len("<system>short"),
+        ]
+        engine._tokenizer.encode.assert_not_called()
+
 
 class _TemplateTokenizer:
     """Renders a readable prompt and encodes one id per character."""
