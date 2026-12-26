@@ -1025,19 +1025,19 @@ def test_prefill_conflict_resolution_leaves_clean_dicts_alone():
 def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
     """Paths that skip the wrapped projections cannot run with an adapter; a
     profile merged over such a base keeps the adapter and drops the others."""
-    with pytest.raises(ValueError, match="DFlash"):
-        ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    with pytest.raises(ValueError, match="VLM MTP"):
+        ModelSettings(lora_adapter="/a", vlm_mtp_enabled=True)
     resolved, names = resolve_lora_conflicts(
         {
             "lora_adapter": "/a",
-            "dflash_enabled": True,
+            "vlm_mtp_enabled": True,
             "prefill_helper_node_id": "m5",
             "max_tokens": 4,
         }
     )
-    assert names == ["dflash_enabled", "prefill_helper_node_id"]
+    assert names == ["vlm_mtp_enabled", "prefill_helper_node_id"]
     settings = ModelSettings.from_dict(resolved)
-    assert (settings.dflash_enabled, settings.prefill_helper_node_id) == (False, None)
+    assert (settings.vlm_mtp_enabled, settings.prefill_helper_node_id) == (False, None)
     assert (settings.lora_adapter, settings.max_tokens) == ("/a", 4)
 
     # A hand-edited file keeps the model's other settings.
@@ -1045,12 +1045,21 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
         json.dumps(
             {
                 "version": SETTINGS_VERSION,
-                "models": {"m": {"lora_adapter": "/a", "dflash_enabled": True}},
+                "models": {"m": {"lora_adapter": "/a", "vlm_mtp_enabled": True}},
             }
         )
     )
     loaded = ModelSettingsManager(tmp_path).get_settings("m")
-    assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
+    assert (loaded.lora_adapter, loaded.vlm_mtp_enabled) == ("/a", False)
+
+
+def test_lora_adapter_runs_with_dflash():
+    """DFlash verifies with the target's own wrapped projections."""
+    data = {"lora_adapter": "/a", "dflash_enabled": True}
+    assert lora_adapter_conflict(data) is None
+    assert resolve_lora_conflicts(data) == (data, [])
+    settings = ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    assert (settings.lora_adapter, settings.dflash_enabled) == ("/a", True)
 
 
 def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():
