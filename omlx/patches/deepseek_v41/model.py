@@ -23,9 +23,29 @@ class Model(nn.Module):
             self.image_newline = mx.zeros((config.dim,))
             self.image_end = mx.zeros((config.dim,))
 
+    def encode_images(self, pixel_values, image_grids):
+        if not self.config.vision_enabled:
+            raise ValueError("No vision encoder in this configuration")
+        features = []
+        offset = 0
+        for height, width in image_grids:
+            count = height * width
+            features.append(
+                self.aligner(
+                    self.vision(pixel_values[offset : offset + count], height, width),
+                    height,
+                    width,
+                )
+            )
+            offset += count
+        if offset != pixel_values.shape[0]:
+            raise ValueError("Unused image patches")
+        return features
+
     def get_input_embeddings(self, input_ids, pixel_values=None, **kwargs):
         h = self.language_model.embed(input_ids)
-        if pixel_values is None:
+        cached = kwargs.get("cached_image_features")
+        if pixel_values is None and cached is None:
             if bool(mx.any(input_ids == self.config.image_token_id).item()):
                 raise ValueError("Missing pixels for image tokens")
             return InputEmbeddingsFeatures(inputs_embeds=h)
@@ -33,24 +53,21 @@ class Model(nn.Module):
             raise ValueError("No vision encoder in this configuration")
         if input_ids.shape[0] != 1:
             raise ValueError("Prepare image embeddings per request")
-        grids, spans, types = (
-            kwargs[k] for k in ("image_grids", "image_spans", "image_types")
-        )
-        if not (len(grids) == len(spans) == len(types)):
+        spans, types = kwargs["image_spans"], kwargs["image_types"]
+        if cached is not None:
+            image_features = cached
+        else:
+            grids = kwargs["image_grids"]
+            if len(grids) != len(spans):
+                raise ValueError("Image metadata counts differ")
+            image_features = self.encode_images(pixel_values, grids)
+        if not (len(image_features) == len(spans) == len(types)):
             raise ValueError("Image metadata counts differ")
-        offset = 0
-        for (height, width), (start, length), kinds in zip(grids, spans, types):
-            count = height * width
-            features = self.aligner(
-                self.vision(pixel_values[offset : offset + count], height, width),
-                height,
-                width,
-            )
-            offset += count
+        delimiters = {0: self.image_start, 2: self.image_newline, 3: self.image_end}
+        for features, (start, length), kinds in zip(image_features, spans, types):
             if kinds.count(1) != len(features) or length != len(kinds):
                 raise ValueError("Image layout does not match aligned features")
             values, index = [], 0
-            delimiters = {0: self.image_start, 2: self.image_newline, 3: self.image_end}
             for kind in kinds:
                 if kind == 1:
                     values.append(features[index])
@@ -64,8 +81,6 @@ class Model(nn.Module):
             ):
                 raise ValueError("Image span does not cover image token ids")
             h[:, start : start + length] = mx.stack(values).astype(h.dtype)
-        if offset != pixel_values.shape[0]:
-            raise ValueError("Unused image patches")
         return InputEmbeddingsFeatures(inputs_embeds=h)
 
     def __call__(self, input_ids, pixel_values=None, cache=None, **kwargs):
