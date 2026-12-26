@@ -249,3 +249,17 @@ def test_armed_five_row_call_follows_the_timing(monkeypatch):
     assert calls == [5, 17]
     assert mx.array_equal(routed[0], seventeen[0, :5]).item()
     assert mx.allclose(routed, stock, atol=2e-2, rtol=2e-2).item()
+
+
+@needs_nax
+def test_load_times_the_affine_projections_beside_other_modes(monkeypatch):
+    coded = nn.QuantizedLinear(256, 256, bias=False, group_size=32, mode="mxfp4")
+    linear = _linear(4096, 4096, 4, mx.bfloat16, seed=17)
+    timed = []
+    monkeypatch.setattr(
+        vq, "tensor_rows_route", lambda layer, *args: timed.append(layer.mode)
+    )
+    model = nn.Module()
+    model.layers = [coded, linear]
+    vq.choose_routes(nn.Module(), model)
+    assert timed == ["affine"]

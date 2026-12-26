@@ -1824,7 +1824,7 @@ def choose_routes(target, drafter) -> None:
         drafting = [module for _, module in drafter.named_modules()]
         if is_nax_available():
             for module in verified + drafting:
-                if isinstance(module, nn.QuantizedLinear):
+                if isinstance(module, nn.QuantizedLinear) and module.mode == "affine":
                     tensor_rows_route(module, _TENSOR_PROBE_ROWS, module.scales.dtype)
             return
         _time_routes(verified + drafting)
