@@ -294,8 +294,8 @@ omlx serve --model-dir ~/models --max-process-memory 80%
 # KVブロック用SSDキャッシュを有効化
 omlx serve --model-dir ~/models --paged-ssd-cache-dir ~/.omlx/cache
 
-# メモリ内ホットキャッシュサイズの設定
-omlx serve --model-dir ~/models --hot-cache-max-size 20%
+# 「Hot Cache のみ」でプレフィックスを再利用するには、上限を 0 より大きく設定
+omlx serve --model-dir ~/models --hot-cache-max-size 2GB
 
 # 最大同時リクエスト数の調整（デフォルト: 8）
 omlx serve --model-dir ~/models --max-concurrent-requests 16

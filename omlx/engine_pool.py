@@ -1166,6 +1166,14 @@ class EnginePool:
         """Ensure loaded schedulers share one process-wide hot cache budget."""
         hot_max = int(getattr(self._scheduler_config, "hot_cache_max_size", 0) or 0)
         if hot_max <= 0:
+            if (
+                self._scheduler_config.hot_cache_only
+                and self._scheduler_config.paged_ssd_cache_dir
+            ):
+                logger.warning(
+                    "KV prefix caching is off because Hot Cache Only has a zero limit. "
+                    "Raise the Hot Cache Limit (--hot-cache-max-size) or allow SSD caching."
+                )
             self._scheduler_config.hot_cache_budget = None
             return
 
