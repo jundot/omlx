@@ -787,6 +787,9 @@ class _RegisteredRow(NamedTuple):
 
 _UID_ROW_REGISTRY_MAX = 4096
 _QWEN4_WIDE_PREFILL_STEP = 8192
+# NemoChonk on tensor units: 8192-token chunks prefill 11-14% faster than 2048
+# (more rows per expert), 16384 no faster, for about 3.6 GiB more transient memory.
+_MISTRAL5_WIDE_PREFILL_STEP = 8192
 # Keyed by (id(model), uid): mlx-lm's BatchGenerator numbers uids per
 # instance starting at 0, so two engines serving concurrently (or an engine
 # reload) produce colliding uid sequences. The model object is the one
@@ -3916,13 +3919,17 @@ class Scheduler:
         return 0
 
     def _detect_qwen4_wide_prefill_step(self) -> int:
-        """Return the wide Qwen4-Exp prefill step (0 when the host cannot use it)."""
+        """Return the wide Qwen4-Exp or NemoChonk prefill step (0 when the host cannot use it)."""
         try:
             model_type = str(getattr(self.model, "model_type", "") or "")
             if not model_type:
                 model_type = str(
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
+            if model_type == "mistral_large5":
+                from .custom_kernels.nax import is_nax_available
+
+                return _MISTRAL5_WIDE_PREFILL_STEP if is_nax_available() else 0
             if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
