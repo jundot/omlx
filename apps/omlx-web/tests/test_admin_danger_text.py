@@ -103,4 +103,10 @@ def test_dashboard_error_strings_use_red_600():
 def test_dashboard_icons_keep_red_500_as_an_accent():
     """Status icons are accents, not text, so they stay on red-500."""
     cluster = _cluster_dashboard()
-    assert cluster.count('class="w-4 h-4 text-red-500"') == 2
+    red_500 = [line.strip() for line in cluster.splitlines() if "text-red-500" in line]
+    assert len(red_500) >= 2
+    for line in red_500:
+        assert re.search(
+            r'<i [^>]*data-lucide="[^"]+" class="w-4 h-4 text-red-500"></i>', line
+        ), line
+    assert sum('data-lucide="x-circle"' in line for line in red_500) == 2
