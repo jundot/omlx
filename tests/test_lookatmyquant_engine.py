@@ -2,7 +2,6 @@
 """Tests for LookAtMyQuantEngine with a mocked runtime_mlx."""
 
 import asyncio
-import sys
 import types
 from unittest.mock import MagicMock
 
@@ -42,10 +41,11 @@ def fake_runtime():
 
 @pytest.fixture
 def engine(fake_runtime, monkeypatch):
-    module = types.ModuleType("runtime_mlx")
-    module.Runtime = MagicMock()
-    module.Runtime.load.return_value = fake_runtime
-    monkeypatch.setitem(sys.modules, "runtime_mlx", module)
+    monkeypatch.setattr(
+        lookatmyquant_module,
+        "Runtime",
+        MagicMock(load=MagicMock(return_value=fake_runtime)),
+    )
 
     async def run():
         eng = LookAtMyQuantEngine("/fake/model")
@@ -57,17 +57,18 @@ def engine(fake_runtime, monkeypatch):
 
 class TestStart:
     def test_start_loads_runtime_off_loop(self, monkeypatch, fake_runtime):
-        module = types.ModuleType("runtime_mlx")
-        module.Runtime = MagicMock()
-        module.Runtime.load.return_value = fake_runtime
-        monkeypatch.setitem(sys.modules, "runtime_mlx", module)
+        monkeypatch.setattr(
+            lookatmyquant_module,
+            "Runtime",
+            MagicMock(load=MagicMock(return_value=fake_runtime)),
+        )
 
         eng = LookAtMyQuantEngine("/fake/model")
         assert eng.get_stats()["loaded"] is False
 
         asyncio.run(eng.start())
 
-        module.Runtime.load.assert_called_once_with("/fake/model")
+        lookatmyquant_module.Runtime.load.assert_called_once_with("/fake/model")
         assert eng.get_stats()["loaded"] is True
         assert eng.model_name == "/fake/model"
         assert eng.model_type == "lookatmyquant"
@@ -76,7 +77,7 @@ class TestStart:
         assert eng.get_stats()["loaded"] is False
 
     def test_start_without_lookatmyquant_raises_clear_error(self, monkeypatch):
-        monkeypatch.setitem(sys.modules, "runtime_mlx", None)
+        monkeypatch.setattr(lookatmyquant_module, "Runtime", None)
 
         eng = LookAtMyQuantEngine("/fake/model")
         with pytest.raises(ImportError, match="lookatmyquant"):
@@ -143,10 +144,11 @@ class TestGeneration:
 
     async def test_load_runs_on_the_mlx_executor(self, monkeypatch, fake_runtime):
         used = []
-        module = types.ModuleType("runtime_mlx")
-        module.Runtime = MagicMock()
-        module.Runtime.load.return_value = fake_runtime
-        monkeypatch.setitem(sys.modules, "runtime_mlx", module)
+        monkeypatch.setattr(
+            lookatmyquant_module,
+            "Runtime",
+            MagicMock(load=MagicMock(return_value=fake_runtime)),
+        )
 
         class RecordingExecutor:
             def submit(self, fn, *args):
@@ -206,6 +208,20 @@ class TestGeneration:
         # without the abort this generator never terminates.
         await asyncio.wait_for(consume(), timeout=10)
         assert len(seen) >= 3
+
+    async def test_stop_ends_a_stream_that_has_no_request_id(self, engine):
+        def endless(*_args, **_kwargs):
+            while True:
+                yield _chunk("x")
+
+        engine._runtime.stream_tokens.side_effect = endless
+        stream = engine.stream_generate("hi")
+        await anext(stream)
+
+        await asyncio.wait_for(engine.stop(), timeout=10)
+
+        assert engine.get_stats()["loaded"] is False
+        await stream.aclose()
 
     async def test_abort_request_returns_false_for_an_unknown_id(self, engine):
         assert await engine.abort_request("never-registered") is False

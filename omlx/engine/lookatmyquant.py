@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import threading
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -19,6 +19,11 @@ from .base import (
     GenerationOutput,
     _clear_teardown_references,
 )
+
+try:
+    from runtime_mlx import Runtime
+except ImportError:
+    Runtime = None
 
 logger = logging.getLogger(__name__)
 
@@ -52,19 +57,27 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         return "lookatmyquant"
 
     @property
+    def unsupported_request_fields(self) -> tuple[str, ...]:
+        return (
+            "stop",
+            "logit_bias",
+            "no_repeat_ngram_size",
+            "repetition_context_size",
+            "xtc_probability",
+        )
+
+    @property
     def tokenizer(self) -> Any:
         return self._runtime.tokenizer if self._runtime is not None else None
 
     async def start(self) -> None:
         if self._runtime is not None:
             return
-        try:
-            from runtime_mlx import Runtime
-        except ImportError as exc:
+        if Runtime is None:
             raise ImportError(
                 "lookatmyquant is required to serve its packed models. "
                 'Install it with: pip install "omlx[lookatmyquant]"'
-            ) from exc
+            )
         logger.info("Starting LookAtMyQuant engine: %s", self._model_name)
         loop = asyncio.get_running_loop()
         self._runtime = await loop.run_in_executor(
@@ -89,18 +102,16 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         await asyncio.get_running_loop().run_in_executor(get_mlx_executor(), release)
         self._last_stats = {}
 
-    def _register_cancel(self, request_id: str | None) -> threading.Event:
+    def _register_cancel(self, request_id: str) -> threading.Event:
         event = threading.Event()
-        if request_id is not None:
-            with self._cancel_lock:
-                self._cancels[request_id] = event
+        with self._cancel_lock:
+            self._cancels[request_id] = event
         return event
 
-    def _release_cancel(self, request_id: str | None, event: threading.Event) -> None:
+    def _release_cancel(self, request_id: str, event: threading.Event) -> None:
         event.set()
-        if request_id is not None:
-            with self._cancel_lock:
-                self._cancels.pop(request_id, None)
+        with self._cancel_lock:
+            self._cancels.pop(request_id, None)
 
     def abort_all_requests_now(self) -> int:
         """Signal every live pump to stop. Safe to call off the event loop."""
@@ -190,15 +201,14 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
     ) -> AsyncIterator[Any]:
         # The runtime has no top_k, min_p or penalty knobs; only temp/top_p map.
         runtime = self._require_runtime()
-        queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        queue: asyncio.Queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
+        # Multi-prompt completions carry no id, and stop() must reach them too.
+        request_id = request_id or str(uuid.uuid4())
         cancelled = self._register_cancel(request_id)
 
         def put(item: Any) -> None:
-            # The consumer can be gone at shutdown; a lost sentinel would hang
-            # the reader forever, so a closed loop is swallowed here.
-            with contextlib.suppress(RuntimeError):
-                asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+            loop.call_soon_threadsafe(queue.put_nowait, item)
 
         def pump() -> None:
             try:

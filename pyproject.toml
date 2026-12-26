@@ -168,9 +168,8 @@ audio = [
     "wsproto==1.2.0",
 ]
 lookatmyquant = [
-    # LookAtMyQuant runtime loader for packed models (qwen4-packed-1,
-    # inkling2-packed, turbo4-packed-1). Not published to PyPI; installed
-    # from the vendor repo, pinned to a commit for reproducibility.
+    # LookAtMyQuant runtime loader for packed models. The PyPI releases start
+    # at 0.8.8, after the commit this engine was validated against.
     "lookatmyquant @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git@2d6dfc6528898fd09ed922d2edaad30aa6333cf4",
 ]
 paroquant = [
