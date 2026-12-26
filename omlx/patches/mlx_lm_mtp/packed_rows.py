@@ -59,9 +59,9 @@ class RowLayout:
         return columns
 
     def write(self, bank: mx.array, rows: mx.array, ends: tuple) -> None:
-        """Put ``(total, heads, width)`` rows behind each request's last token."""
+        """Put ``(total, heads, ...)`` rows behind each request's last token."""
         if self.requests == 1:
-            block = rows.transpose(1, 0, 2)[None]
+            block = rows.swapaxes(0, 1)[None]
             bank[:, :, ends[0] : ends[0] + self.total] = block
             return
         if ends not in self._places:
@@ -85,6 +85,14 @@ class RowLayout:
                 [starts_at, ends_at, self.request, self.hidden], axis=1
             )
         return self._spans[key]
+
+    @staticmethod
+    def seen(spans: mx.array, total: int) -> mx.array:
+        """Which of ``total`` columns each row of ``spans`` reads."""
+        columns = mx.arange(total)
+        behind = mx.clip(spans[:, 1:2] - 1 - columns, 0, 31)
+        inside = (columns >= spans[:, :1]) & (columns < spans[:, 1:2])
+        return inside & ((spans[:, 3:] >> behind) & 1 == 0)
 
     @property
     def leads(self) -> mx.array:

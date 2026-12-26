@@ -22,6 +22,7 @@ from ..cache import (
 from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.rope_utils import initialize_rope
 
+from omlx.affine4 import Affine4KVCache
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
 from omlx.patches.qwen35_deferred_realign import tails
@@ -310,22 +311,23 @@ class Attention(nn.Module):
         )
         values = values.reshape(rows, self.n_kv_heads, self.head_dim)
         keys, values = cache.append_rows(keys, values, layout)
-        if span_attention.reads(queries, keys):
+        plain = isinstance(keys, mx.array)
+        if plain and span_attention.reads(queries, keys):
             output = span_attention.span_attention(
                 queries, keys, values, self.scale, spans, layout.leads, gate
             )
             return project(output, self.o_proj)[0]
-        columns = mx.arange(keys.shape[2])
-        seen = (columns >= spans[:, :1]) & (columns < spans[:, 1:2])
-        behind = mx.clip(spans[:, 1:2] - 1 - columns, 0, 31)
-        seen &= (spans[:, 3:] >> behind) & 1 == 0
-        output = mx.fast.scaled_dot_product_attention(
-            queries.transpose(2, 1, 0, 3),
-            keys[layout.request],
-            values[layout.request],
-            scale=self.scale,
-            mask=seen[:, None, None],
-        )
+        queries = queries.transpose(2, 1, 0, 3)
+        if plain:
+            output = mx.fast.scaled_dot_product_attention(
+                queries,
+                keys[layout.request],
+                values[layout.request],
+                scale=self.scale,
+                mask=layout.seen(spans, keys.shape[2])[:, None, None],
+            )
+        else:
+            output = cache.attend_rows(queries, keys, values, self.scale, spans, layout)
         output = output.transpose(2, 0, 1, 3).reshape(1, rows, -1)
         return project(output * mx.sigmoid(gate), self.o_proj)[0]
 
@@ -541,7 +543,11 @@ class LanguageModel(nn.Module):
     @staticmethod
     def packs_rows(cache) -> bool:
         """Whether a verify may give each request its own number of rows."""
-        return all(hasattr(type(layer), "open_rows") for layer in cache)
+        return all(
+            hasattr(type(layer), "open_rows")
+            and (not isinstance(layer, Affine4KVCache) or layer.attends_rows())
+            for layer in cache
+        )
 
     def takes_trees(self, cache) -> bool:
         """Whether a verify step may hold draft trees."""

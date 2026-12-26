@@ -392,6 +392,16 @@ def row_end_mask(ends, left_padding, width: int, length: int, window_size=None):
     return mask[:, None]
 
 
+def quantize_kv(cache, keys: mx.array, values: mx.array) -> tuple:
+    """The packed states of ``keys`` and ``values`` with the codecs of ``cache``."""
+    cache._ensure_codecs(keys, values)
+    new_keys, new_values = cache._try_fused_kv_quantize(keys, values)
+    if new_keys is None:
+        new_keys = cache.key_codec.quantize(keys)
+        new_values = cache.value_codec.quantize(values)
+    return new_keys, new_values
+
+
 # ---------------------------------------------------------------------------
 # BatchTurboQuantKVCache — inherits TurboQuantKVCache
 # ---------------------------------------------------------------------------
@@ -497,11 +507,7 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
 
     def _update_rows(self, keys: mx.array, values: mx.array):
         """Append ``keys``/``values`` row by row at each row's own end."""
-        self._ensure_codecs(keys, values)
-        new_keys, new_values = self._try_fused_kv_quantize(keys, values)
-        if new_keys is None:
-            new_keys = self.key_codec.quantize(keys)
-            new_values = self.value_codec.quantize(values)
+        new_keys, new_values = quantize_kv(self, keys, values)
         ends = self._ends()
         n_new = keys.shape[2]
         used = self._phys_end
