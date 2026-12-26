@@ -44,7 +44,7 @@ import httpx
 from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
-from ..exceptions import InvalidRequestError
+from ..exceptions import InvalidRequestError, RequestAbortedError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
 from ..oqh.format import TRELLIS_VERSION, is_oqh_config
@@ -1214,6 +1214,7 @@ class _LiveRequest:
     last_token_at: float | None = None
     generated_tokens: int = 0
     decode_marks: DecodeMarks = ()
+    abort_reason: str | None = None
 
     def add_progress(self, progress: dict[str, Any]) -> None:
         self.prompt_tokens = int(progress.get("total", self.prompt_tokens))
@@ -1658,12 +1659,7 @@ class SplashEngine(BaseEngine):
         await asyncio.to_thread(stage_model, self._path, self._repo_id, self._hub_dir)
         port = _free_port()
         self._base_url = f"http://127.0.0.1:{port}"
-        self._client = httpx.AsyncClient(
-            base_url=self._base_url,
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            trust_env=False,
-        )
+        self._client = self._new_client()
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
             self._options.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1688,6 +1684,14 @@ class SplashEngine(BaseEngine):
         except BaseException:
             await self.stop()
             raise
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self._base_url,
+            headers={"Authorization": f"Bearer {self._api_key}"},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            trust_env=False,
+        )
 
     async def _refresh_status(self) -> None:
         """Keep the last /status snapshot for the synchronous getters."""
@@ -1814,6 +1818,22 @@ class SplashEngine(BaseEngine):
             body["cache_salt"] = uuid.uuid4().hex
         return body
 
+    async def abort_all_requests(
+        self, *, reason: str | None = None, error_code: str | None = None
+    ) -> int:
+        """End the proxied requests; Splash cancels one when its connection closes."""
+        # The memory guard gives no reason; a cancel frees little Splash memory.
+        if reason is None or self._client is None:
+            return 0
+        aborted = len(self._live)
+        for live in self._live.values():
+            live.abort_reason = reason
+        # A request still waiting for its response headers has no response to
+        # close, so close the whole client.
+        client, self._client = self._client, self._new_client()
+        await client.aclose()
+        return aborted
+
     async def _stream(
         self,
         body: dict[str, Any],
@@ -1850,6 +1870,10 @@ class SplashEngine(BaseEngine):
                         f"Splash returned HTTP {response.status_code}: {detail[:500]}"
                     )
                 async for chunk in self._chunks(response):
+                    if live.abort_reason is not None:
+                        raise RequestAbortedError(
+                            live.abort_reason, request_id=request_id
+                        )
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
@@ -1883,6 +1907,10 @@ class SplashEngine(BaseEngine):
                             generated_at=now,
                         )
             yield self._final_output(state)
+        except httpx.HTTPError as e:
+            if live.abort_reason is None:
+                raise
+            raise RequestAbortedError(live.abort_reason, request_id=request_id) from e
         finally:
             self._live.pop(request_id, None)
             tracker.remove(request_id)
