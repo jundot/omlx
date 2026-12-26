@@ -66,14 +66,16 @@ from omlx.patches.mistral_large5.kernels import (
 )
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
+from omlx.patches.mistral_large5.nano_mtp import NanoMTP, head_bytes
+from omlx.patches.mistral_large5.nano_session import NanoSession
 from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE, load_tokenizer
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.moe_expert_offload import (
     apply_moe_expert_offload,
     estimate_offload_admission_bytes,
     moe_offload_caches,
 )
-from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
@@ -1204,6 +1206,136 @@ def test_nano_pipeline_rejects_shared_index_state():
         mistral5_pipeline.ModelArgs.from_dict(config.to_dict())
 
 
+@pytest.fixture
+def nano_input_stage(monkeypatch):
+    mx.random.seed(67)
+    group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+    cfg = _tiny_config(pattern=NEMOCHONK_PATTERN)
+    stage = mistral5_pipeline.Model(cfg, pipeline_group=group)
+    stage.set_dtype(mx.bfloat16)
+    stage.eval()
+    info = dict(mx.device_info(), max_recommended_working_set_size=64 << 30)
+    monkeypatch.setattr(mx, "device_info", lambda: info)
+    monkeypatch.setattr(
+        mx.distributed, "all_gather", lambda x, group: mx.concatenate([x, x])
+    )
+    return stage, group
+
+
+def _run_nano_input(session, prompts, replies, **options):
+    frames = []
+    answers = iter(mx.array(x, dtype=mx.int32) for x in replies)
+    with (
+        patch.object(session, "_send", frames.append),
+        patch.object(session, "_receive", side_effect=answers),
+    ):
+        results = session.generate(prompts, **options)
+    assert next(answers, None) is None
+    return results, frames
+
+
+def test_nano_session_reuse_rewinds_hybrid_state(nano_input_stage):
+    session = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    prefix = [4] * 128
+    options = dict(max_tokens=3, prefix_length=128)
+    _run_nano_input(session, [prefix + [7]], [128, 129, 8, 9, 10], **options)
+    prompt = [prefix + [11]]
+    warm, suffix = _run_nano_input(session, prompt, [129, 12, 13, 14], **options)
+    assert warm[0].reused == 128
+    assert warm[0].tokens == [12, 13, 14]
+    assert set(warm[0].offsets) == {131}
+    cold, full = _run_nano_input(session, prompt, [128, 129, 12, 13, 14], max_tokens=3)
+    assert cold[0].reused == 0
+    assert len(suffix) == 3 and len(full) == 4
+    for a, b in zip(suffix, full[1:]):
+        assert mx.array_equal(a, b).item()
+
+
+def test_nano_session_drops_changed_or_failed_prefix(nano_input_stage):
+    session = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    prompt = [[4] * 129]
+    options = dict(max_tokens=1, prefix_length=128)
+    _run_nano_input(session, prompt, [128, 129, 7], **options)
+    prompt[0][127] = 5
+    with pytest.raises(RuntimeError, match="prefill offset mismatch"):
+        _run_nano_input(session, prompt, [127], **options)
+    retry, _ = _run_nano_input(session, prompt, [128, 129, 7], **options)
+    assert retry[0].reused == 0
+    assert retry[0].tokens == [7]
+
+
+def test_nano_session_interleave_stops_only_finished_stream(nano_input_stage):
+    session = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    results, _ = _run_nano_input(
+        session, [[4], [7, 8]], [1, 9, 2, 10, 2, 11, 12], max_tokens=3, interleave=True
+    )
+    assert [r.tokens for r in results] == [[9, 2], [10, 11, 12]]
+    assert [set(r.offsets) for r in results] == [{2}, {4}]
+
+
+def test_nano_session_rejected_draft_matches_serial(nano_input_stage, tmp_path):
+    serial = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    draft = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, tmp_path)
+    prompt = [[3, 4]]
+    _, expected = _run_nano_input(serial, prompt, [2, 5, 6, 8, 9], max_tokens=4)
+    results, actual = _run_nano_input(
+        draft,
+        prompt,
+        [2, 5, [2, 7, 10], 6, [1, 8, 0], 8, 9],
+        max_tokens=4,
+        prediction_depth=2,
+    )
+    result = results[0]
+    assert result.tokens == [5, 6, 8, 9]
+    assert (result.proposed, result.accepted, result.discarded) == (3, 1, 1)
+    assert set(result.offsets) == {5}
+    assert len(actual) == len(expected) == 4
+    for a, b in zip(actual, expected):
+        assert mx.array_equal(a, b).item()
+
+
+def test_nano_session_declines_before_sending_frames(nano_input_stage, tmp_path):
+    def reject_peer(x, group):
+        other = mx.zeros_like(x) if x.size == 1 else x
+        return mx.concatenate([other, x])
+
+    stage, group = nano_input_stage
+    with patch.object(mx.distributed, "all_gather", side_effect=reject_peer):
+        with pytest.raises(MemoryError, match="Peer declined"):
+            stage.generation_session(
+                group, check=lambda: 8 << 30, max_context=256, mtp_path=tmp_path
+            )
+        session = stage.generation_session(
+            group, check=lambda: 8 << 30, max_context=256
+        )
+        with pytest.raises(MemoryError, match="Peer declined"):
+            session.generate([[7]], max_tokens=1)
+    session = stage.generation_session(group, check=lambda: 0, max_context=256)
+    with pytest.raises(MemoryError, match="Insufficient Nano cache budget"):
+        session.generate([[7]], max_tokens=1)
+
+
+def test_nano_session_rejects_invalid_requests_before_transfer(nano_input_stage):
+    session = NanoSession(*nano_input_stage, lambda: 8 << 30, 256, None)
+    with patch.object(mx.distributed, "all_gather", side_effect=AssertionError):
+        for prompts, options in (
+            ([[True]], {}),
+            ([[128]], {}),
+            ([[3] * 256], {}),
+            ([[3] * 128], {"prefix_length": 128}),
+            ([[3, 4]], {"prefix_length": 1}),
+            ([[3]], {"interleave": True}),
+            ([[3]], {"prediction_depth": 2}),
+        ):
+            with pytest.raises(ValueError, match="Invalid Nano"):
+                session.generate(prompts, max_tokens=1, **options)
+    with (
+        patch.object(mx.distributed, "all_gather", return_value=mx.zeros((64,))),
+        pytest.raises(ValueError, match="Ranks disagree"),
+    ):
+        session.generate([[3]], max_tokens=1)
+
+
 _RELEASE_VOCAB = 128
 _RELEASE_SPECIALS = [
     "<unk>",
@@ -1986,6 +2118,108 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
         for step_idx, (sl, rl) in enumerate(zip(spec_logits, ser_logits)):
             diff = mx.max(mx.abs(sl.astype(mx.float32) - rl.astype(mx.float32))).item()
             assert diff < 1e-3, f"accepted={accepted} step={step_idx} logit_diff={diff}"
+
+
+@pytest.fixture
+def nano_mtp_stage(tmp_path, monkeypatch):
+    mx.random.seed(931)
+    cfg = _tiny_config(pattern=NEMOCHONK_PATTERN)
+    override = {"mode": "affine", "group_size": 32, "bits": 8}
+    cfg.quantization = {
+        "mode": "affine",
+        "group_size": 32,
+        "bits": 4,
+        "language_model.mtp.eagle_linear": override,
+    }
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    stage = mistral5_pipeline.Model(cfg, pipeline_group=group)
+    lm = stage.language_model
+    lm.attach_mtp()
+    lm.mtp.eagle_linear = nn.QuantizedLinear.from_linear(
+        lm.mtp.eagle_linear, **override
+    )
+    stage.eval()
+    reference = lm.pop("mtp")
+    weights = {
+        "language_model.mtp." + k: v for k, v in tree_flatten(reference.parameters())
+    }
+    expected = sum(v.nbytes for v in weights.values())
+    weights["language_model.model.norm.weight"] = lm.model.norm.weight
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    assert head_bytes(tmp_path) == expected
+    info = dict(mx.device_info(), max_recommended_working_set_size=64 << 30)
+    monkeypatch.setattr(mx, "device_info", lambda: info)
+    return stage, reference
+
+
+def test_nano_mtp_chunked_drafts_match_native_head(nano_mtp_stage, tmp_path):
+    stage, reference = nano_mtp_stage
+    draft = NanoMTP(stage, tmp_path, lambda: 8 << 30, max_context=65666)
+    assert "mtp" not in stage.language_model
+    assert draft._head.eagle_linear.bits == 8
+    streams = mx.random.normal((1, 4, 3, 64))
+    draft.prime([4], streams[:, :1])
+    draft.prime([6, 8, 10], streams[:, 1:])
+    trunk = stage.model
+    hidden = trunk.wide_residual_readout.read_normed(streams, trunk.norm)
+    cache = reference.make_cache()
+    reference(trunk.embed_tokens(mx.array([[6, 8, 10]])), hidden[:, :-1], cache)
+    pending = hidden[:, -1:]
+    expected = []
+    token = 12
+    for _ in range(2):
+        pending = reference(trunk.embed_tokens(mx.array([[token]])), pending, cache)
+        token = mx.argmax(stage.language_model._project_logits(pending)).item()
+        expected.append(token)
+        if token == stage.config.text_config.eos_token_id:
+            break
+    assert draft.propose(12, 2) == expected
+    assert draft.propose(12, 1) == expected[:1]
+    assert draft.position == 4
+    assert [c.offset for c in draft._cache] == [3, 3]
+
+
+def test_nano_mtp_rewinds_prefix_and_failed_proposal(nano_mtp_stage, tmp_path):
+    stage, _ = nano_mtp_stage
+    draft = NanoMTP(stage, tmp_path, lambda: 8 << 30, max_context=264)
+    rows = mx.random.normal((1, 260, 3, 64))
+    draft.prime([8] * 128, rows[:, :128])
+    draft.mark_prefix()
+    expected = draft.propose(6, 2)
+    draft.prime([9] * 132, rows[:, 128:])
+    with (
+        patch.object(
+            type(stage.language_model), "_project_logits", side_effect=RuntimeError
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        draft.propose(6, 2)
+    assert [c.offset for c in draft._cache] == [259, 259]
+    with pytest.raises(ValueError, match="aligned"):
+        draft.mark_prefix()
+    draft.restore_prefix()
+    assert draft.position == 128
+    assert draft.propose(6, 2) == expected
+    assert [c.offset for c in draft._cache] == [127, 127]
+    draft.reset()
+    with pytest.raises(ValueError, match="No MTP prefix"):
+        draft.restore_prefix()
+    with pytest.raises(ValueError, match="Invalid MTP proposal"):
+        draft.propose(6, 2)
+
+
+def test_nano_mtp_admission_before_tensor_load(nano_mtp_stage, tmp_path):
+    stage, _ = nano_mtp_stage
+    with patch.object(mx, "load", side_effect=AssertionError):
+        with pytest.raises(MemoryError, match="headroom"):
+            NanoMTP(stage, tmp_path, lambda: 2_600_000_000, max_context=65666)
+        with pytest.raises(ValueError, match="context"):
+            NanoMTP(stage, tmp_path, lambda: 8 << 30, max_context=67585)
+    draft = NanoMTP(stage, tmp_path, lambda: 8 << 30, max_context=3)
+    draft.prime([4], mx.random.normal((1, 1, 3, 64)))
+    with pytest.raises(ValueError, match="verification room"):
+        draft.propose(6, 2)
+    assert draft.position == 1
 
 
 @needs_metal

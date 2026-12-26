@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import mlx.core as mx
@@ -16,6 +17,7 @@ from .config import ModelConfig
 from .language import MistralLarge5DecoderLayer, MistralLarge5Model
 from .loading import _MTP_PREFIX, _VISION_WEIGHT_PREFIXES, load_weights
 from .model import Model as MultimodalModel
+from .nano_session import NanoSession
 
 CLUSTER_UNLOADED_WEIGHT_PREFIXES = (*_VISION_WEIGHT_PREFIXES, _MTP_PREFIX)
 SUPPORTS_PIPELINE = True
@@ -73,6 +75,17 @@ class Model(MultimodalModel):
 
     def make_cache(self) -> list:
         return self.language_model.make_cache()
+
+    def generation_session(
+        self,
+        group: mx.distributed.Group,
+        *,
+        check: Callable[[], int],
+        max_context: int,
+        mtp_path: Path | None = None,
+    ) -> NanoSession:
+        """Create a private two-rank decoder. The memory check returns available bytes."""
+        return NanoSession(self, group, check, max_context, mtp_path)
 
     def _omlx_stage_cache_bytes(self, dtype_size: float) -> tuple[int, int]:
         """Per-token attention storage and fixed recurrent state for this stage."""

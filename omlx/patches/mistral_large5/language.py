@@ -233,6 +233,28 @@ class MistralLarge5Model(PipelineMixin, nn.Module):
             assert inputs is not None
             h = self.embed_tokens(inputs)
 
+        streams = mx.broadcast_to(
+            mx.expand_dims(h, axis=-2),
+            (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
+        )
+        if self.pipeline_rank < self.pipeline_size - 1:
+            streams = mx.distributed.recv_like(streams, self.pipeline_rank + 1)
+            mx.eval(streams)
+
+        streams = self.run_layers(h, streams, cache, gdn_sink)
+
+        if self.pipeline_rank:
+            # Prompt processing can discard logits and evaluate only the caches.
+            mx.eval(mx.distributed.send(mx.contiguous(streams), self.pipeline_rank - 1))
+        output = self.wide_residual_readout.read_normed(streams, self.norm)
+        if self.pipeline_size > 1:
+            gathered = mx.distributed.all_gather(output)
+            mx.eval(gathered)
+            return gathered[: output.shape[0]]
+        return output
+
+    def run_layers(self, h, streams, cache, gdn_sink=None) -> mx.array:
+        """Run only the local layers when the caller schedules rank transfers."""
         layers = self.pipeline_layers if self.pipeline_size > 1 else self.layers
         layer_caches: list[Any] = cache if cache is not None else [None] * len(layers)
 
@@ -248,14 +270,6 @@ class MistralLarge5Model(PipelineMixin, nn.Module):
             else None
         )
 
-        streams = mx.broadcast_to(
-            mx.expand_dims(h, axis=-2),
-            (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
-        )
-        if self.pipeline_rank < self.pipeline_size - 1:
-            streams = mx.distributed.recv_like(streams, self.pipeline_rank + 1)
-            mx.eval(streams)
-
         shared_topk: mx.array | None = None
         for layer, layer_cache in zip(layers, layer_caches):
             mask = ssm_mask if layer.is_linear_attention else fa_mask
@@ -267,15 +281,7 @@ class MistralLarge5Model(PipelineMixin, nn.Module):
                 gdn_sink=gdn_sink,
             )
 
-        if self.pipeline_rank:
-            # Prompt processing can discard logits and evaluate only the caches.
-            mx.eval(mx.distributed.send(mx.contiguous(streams), self.pipeline_rank - 1))
-        output = self.wide_residual_readout.read_normed(streams, self.norm)
-        if self.pipeline_size > 1:
-            gathered = mx.distributed.all_gather(output)
-            mx.eval(gathered)
-            return gathered[: output.shape[0]]
-        return output
+        return streams
 
 
 class LanguageModel(nn.Module):
