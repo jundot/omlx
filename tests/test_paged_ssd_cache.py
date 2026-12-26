@@ -3044,6 +3044,23 @@ class TestPreloadMatchedBlocks:
         )
         return new_manager, hashes
 
+    def test_preload_threaded_path_matches_serial_on_linux(self, tmp_path, mx):
+        """On Linux the preload takes the threaded path and loads every matched block; on other
+        platforms it keeps the serialized discipline and loads them too. Both must promote all
+        matched blocks into the hot cache."""
+
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1024**3,
+            hot_cache_max_bytes=512 * 1024**2,
+        )
+        manager2, hashes = self._save_test_blocks(manager, mx, count=6)
+
+        loaded = manager2.preload_matched_blocks(hashes)
+        assert loaded == 6
+        for h in hashes:
+            assert manager2._hot_cache_get(h) is not None
+
     def test_preload_promotes_to_hot_cache(self, tmp_path, mx):
         """After preload, blocks are found in hot cache."""
         manager = PagedSSDCacheManager(
@@ -3067,13 +3084,14 @@ class TestPreloadMatchedBlocks:
 
         manager2.close()
 
-    def test_preload_mx_load_runs_serially_on_caller_thread(self, tmp_path, mx):
-        """Preload must not run mx.load() in worker threads -- a prior
+    def test_preload_mx_load_threading_discipline(self, tmp_path, mx):
+        """macOS must not run mx.load() in worker threads -- a prior
         ThreadPoolExecutor-based version caused deadlocks contesting Metal
-        GPU resources with the calling (inference) thread, the same failure
-        mode load_block's own discipline comment already documents. Every
-        mx.load() call during preload must happen on the calling thread,
-        one at a time."""
+        GPU resources with the calling (inference) thread (MLX #978 #1040
+        #1106 #1437 #1558), so preload stays serialized on the caller
+        thread there. Linux builds have no Metal and preload parallelizes:
+        mx.load then runs in worker threads and may overlap."""
+        import sys
         import threading
 
         from omlx.cache import paged_ssd_cache as ssd_mod
@@ -3106,8 +3124,13 @@ class TestPreloadMatchedBlocks:
 
         assert loaded == 4
         assert len(seen_threads) == 4
-        assert all(t is caller_thread for t in seen_threads)
-        assert concurrent_calls["max_active"] == 1
+        if sys.platform == "linux":
+            # Linux has no Metal: the threaded path runs mx.load in worker threads.
+            assert all(t is not caller_thread for t in seen_threads)
+            assert concurrent_calls["max_active"] >= 1
+        else:
+            assert all(t is caller_thread for t in seen_threads)
+            assert concurrent_calls["max_active"] == 1
 
         manager2.close()
 
