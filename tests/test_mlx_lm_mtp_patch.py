@@ -4096,6 +4096,47 @@ def test_a_join_keeps_the_drafts_of_the_running_requests(monkeypatch, align, kep
     assert any(shape[0] == 3 for shape in _verify_widths(model))
 
 
+def test_a_join_reaches_the_client_before_the_next_cycle():
+    bg.apply()
+    cache_rollback.apply()
+    model = _drafted_counting_model(7)
+    gen = BatchGenerator(model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=40)
+    try:
+        gen.insert([[1, 2]])
+        for _ in range(6):
+            gen.next_generated()
+        [joining] = gen.insert([[10]])
+        assert joining in {response.uid for response in gen.next_generated()}
+    finally:
+        gen.close()
+
+
+def test_two_joins_at_a_block_end_replay_no_history(monkeypatch):
+    bg.apply()
+    cache_rollback.apply()
+    replays, replay = [], bg._reconcile_mtp_to_standard
+    monkeypatch.setattr(
+        bg,
+        "_reconcile_mtp_to_standard",
+        lambda batch, state: replays.append(state.uid) or replay(batch, state),
+    )
+    model = _drafted_counting_model(7)
+    model._omlx_mtp_commit_align = 4
+    gen = BatchGenerator(
+        model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=40, prefill_batch_size=1
+    )
+    try:
+        gen.insert([[1, 2]])
+        for _ in range(6):
+            gen.next_generated()
+        gen.insert([[10], [22]], all_tokens=[[], [20, 21]])
+        for _ in range(3):
+            gen.next_generated()
+    finally:
+        gen.close()
+    assert not replays
+
+
 @pytest.mark.parametrize("joiner", ["grammar", "xtc", "past_max_batch"])
 def test_a_join_without_shared_drafts_replays_no_history(monkeypatch, joiner):
     bg.apply()
@@ -8010,6 +8051,11 @@ def test_later_cohorts_size_their_step_from_the_costs_of_earlier_ones():
     assert settle(later, [unsure] * 4) == 8
     assert later.should_park()
     assert StepPolicy(range(3), 7, costs).needs_standard()
+    for cycle in range(StepPolicy.SETTLED_CYCLES):
+        drafted = StepPolicy(range(3), 7, costs, drafted=True)
+        assert not drafted.needs_standard()
+        drafted.cycle_time_ms("mtp", cycle, cycle + 1)
+    assert StepPolicy(range(3), 7, costs, drafted=True).needs_standard()
 
 
 @pytest.mark.parametrize(

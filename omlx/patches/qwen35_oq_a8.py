@@ -713,6 +713,7 @@ def apply_qwen35_oq_a8_patch(
     if model is not None:
         # The routed-expert Gate+Up follows the same per-model opt-in.
         tag_routed_a8_modules(model, floor)
+        getattr(model, "language_model", model).prefills_last_token = False
 
     if not _MLP_PATCHED:
         patched = False

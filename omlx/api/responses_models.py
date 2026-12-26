@@ -33,6 +33,7 @@ class InputItem(BaseModel):
     arguments: Optional[str] = None
     # function_call_output fields
     output: Optional[Union[str, List[Any], Dict[str, Any]]] = None
+    tools: list["ResponsesTool"] | None = None
     # status field (present on many item types)
     status: Optional[str] = None
 
@@ -100,6 +101,8 @@ class ResponsesRequest(BaseModel):
     instructions: Optional[str] = None
     temperature: Optional[float] = None
     top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    repetition_context_size: Optional[int] = Field(default=None, gt=0)
     max_output_tokens: Optional[int] = Field(default=None, gt=0)
     stream: bool = False
     tools: Optional[List[ResponsesTool]] = None

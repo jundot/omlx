@@ -1409,11 +1409,11 @@ class ProcessMemoryEnforcer:
                     continue
                 requested += 1
         if requested:
+            freed = f"freed_hot={_format_gb(freed_hot)}, " if freed_hot > 0 else ""
             logger.info(
-                "Requested pressure cache reclaim on %d scheduler(s) "
-                "(freed_hot=%s, pool=%s)",
+                "Requested pressure cache reclaim on %d scheduler(s) (%spool=%s)",
                 requested,
-                _format_gb(freed_hot),
+                freed,
                 _format_gb(pool_bytes),
             )
         return requested
