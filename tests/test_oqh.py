@@ -2471,7 +2471,12 @@ def _check_flint_offload(out, model, tokens, tolerance):
 _FAMILIES = {
     "qwen4_exp": dict(
         build=lambda p: _tiny_qwen4_exp(
-            p, head_dim=128, hc_lowrank=128, indexer_head_dim=128, ple_embed_dim=256
+            p,
+            head_dim=128,
+            hc_lowrank=128,
+            indexer_head_dim=128,
+            ple_embed_dim=256,
+            num_experts_per_tok=4,
         ),
         layers=2,
         module="TrellisMoE",

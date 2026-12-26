@@ -48,6 +48,7 @@ from omlx.scheduler import (
     _PrefillEvictionNeeded,
     _PrefillState,
 )
+from omlx.speculative.dflash import depth as draft_depth
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -125,7 +126,7 @@ class _RecordingModel:
         self.layers = []
         self.chunk_lengths: list[int] = []
 
-    def __call__(self, tokens, cache=None):
+    def __call__(self, tokens, cache=None, **kwargs):
         self.chunk_lengths.append(int(tokens.shape[1]))
 
 
@@ -179,6 +180,30 @@ def test_prefill_interrupts_mtp_cost_timing(chunked):
     assert model.chunk_lengths == [8]
     assert policy.cycle_time_ms("mtp", 2.0, 2.02) is None
     assert abs(policy.cycle_time_ms("mtp", 2.025, 2.04) - 20) < 1e-6
+
+
+def test_prefill_chunk_is_not_learned_as_a_lone_request_cycle_cost(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    stats = draft_depth.SizerStats()
+    sizer = draft_depth.ConfidenceSizer(stats, 7, 7, reads=True)
+    scheduler, model = _make_recording_scheduler("qwen3_5_moe")
+    scheduler.batch_generator = SimpleNamespace(
+        _generation_batch=SimpleNamespace(
+            _omlx_mtp_state=SimpleNamespace(depth_sizer=sizer)
+        )
+    )
+    state = _make_prefill_state(scheduler, _make_request("timing"), n_remaining=8)
+    for cycle in range(4):
+        sizer.begin(None, 7)
+        sizer.note(2, 1)
+        clock[0] += 0.05
+        if cycle == 1:
+            with patch("omlx.scheduler._sync_and_clear_cache"):
+                scheduler._step_prefill_chunk(state)
+            clock[0] += 0.5
+    assert model.chunk_lengths == [8]
+    assert stats.table(0)[1] == {2: [pytest.approx(50.0), 1]}
 
 
 def test_prefill_chunk_forward_is_counted():
@@ -1720,6 +1745,88 @@ def test_step_prefill_chunk_announces_engram_next_chunk_to_the_model():
         ([18, 19], [14, 15, 16, 17], cache),
         ([], [18, 19], cache),
     ]
+
+
+@pytest.mark.parametrize("loop", ["external", "chunked"])
+def test_announced_chunks_end_at_the_generation_prompt(loop):
+    model = _RecordingModel("vlm")
+    seen = []
+    model.prefetch_engram = lambda following, current, cache=None: seen.append(
+        (following.shape[1], current.shape[1])
+    )
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=4, chunked_prefill=loop == "chunked", paged_cache_block_size=0
+        ),
+    )
+    request = _make_request(loop, n_tokens=11)
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache"),
+        patch.object(scheduler, "_prefill_tail_plan", return_value=(7, False)),
+    ):
+        if loop == "external":
+            cache = [SimpleNamespace(state=mx.array([0]))]
+            scheduler._do_external_prefill(request, list(range(10, 21)), cache)
+        else:
+            state = _make_prefill_state(scheduler, request, n_remaining=10)
+            state.tail_at = 7
+            while not scheduler._step_prefill_chunk(state):
+                pass
+    assert model.chunk_lengths == [4, 3, 3]
+    assert seen == [(4, 0), (3, 4), (3, 3), (0, 3)]
+
+
+def test_the_last_prompt_token_is_announced_on_its_own():
+    model = _RecordingModel("vlm")
+    model.prefills_last_token = True
+    seen = []
+    model.prefetch_ple = lambda following, current: seen.append(following.shape[1])
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(model=model, tokenizer=tokenizer)
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache"),
+        patch.object(scheduler, "_prefill_tail_plan", return_value=(None, True)),
+    ):
+        cache = [SimpleNamespace(state=mx.array([0]))]
+        scheduler._do_external_prefill(_make_request("whole", 3), [10, 11, 12], cache)
+    assert model.chunk_lengths == seen == [2, 1]
+
+
+def test_a_kept_pool_is_dropped_before_a_chunk_is_cut():
+    model = _RecordingModel("vlm")
+    model.bounds_prefill_pool = True
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=4, chunked_prefill=True, paged_cache_block_size=0
+        ),
+    )
+    scheduler._memory_limit_bytes, scheduler._memory_hard_limit_bytes = 200, 200
+    state = _make_prefill_state(scheduler, _make_request("pool", n_tokens=11), n_remaining=6)
+    state.tokens_processed = 4
+    pool = [80]
+
+    def clear(_stream):
+        pool[0] = 0
+
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache", side_effect=clear),
+        patch.object(Scheduler, "_prefill_peak_target", return_value=150),
+        patch.object(scheduler, "_current_usage_bytes", side_effect=lambda: 60 + pool[0]),
+        patch.object(scheduler, "_predicted_chunk_transient", return_value=50.0),
+        patch.object(scheduler, "_raise_prefill_eviction_if_available") as evict,
+    ):
+        plan = scheduler._plan_prefill_chunk(state)
+    assert (plan.tokens, pool[0]) == (4, 0)
+    evict.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import math
 
 import mlx.core as mx
 
@@ -75,6 +76,42 @@ _NORM_AGAIN = """
 """
 
 
+_QUERIES_KEYS = """
+    constexpr int LINES = HEADS + KEY_HEADS;
+    const int row = int(threadgroup_position_in_grid.y) / LINES;
+    const int line = int(threadgroup_position_in_grid.y) % LINES;
+    const bool query = line < HEADS;
+    const uint lane = thread_index_in_simdgroup;
+    const device T* from = query
+        ? q + (long(row) * HEADS + line) * D : k + (long(row) * KEY_HEADS + line - HEADS) * D;
+    const bool held = lane < D / 4;
+    float4 value = held ? float4(((const device vec<T, 4>*)from)[lane]) : float4(0.0f);
+    const float mean = simd_sum(dot(value, value)) / float(D);
+    value = float4(vec<T, 4>(value * metal::precise::rsqrt(mean + eps)));
+    if (query) value = float4(vec<T, 4>(value * scale));
+    if (ROTATED) {
+        const float4 at = float4(int4(0, 1, 2, 3) + int(lane % (D / 8)) * 4) / float(D / 2);
+        const float4 angle = float(positions[row]) * exp2(-at * log_base);
+        const float4 other = simd_shuffle_xor(value, ushort(D / 8));
+        const float4 turned = other * metal::fast::sin(angle);
+        value = value * metal::fast::cos(angle) + (lane < D / 8 ? -turned : turned);
+    }
+    device T* to = query
+        ? q_out + (long(line) * rows + row) * D : k_out + (long(row) * KEY_HEADS + line - HEADS) * D;
+    if (held) ((device vec<T, 4>*)to)[lane] = vec<T, 4>(value);
+"""
+
+
+@functools.cache
+def _queries_keys():
+    return mx.fast.metal_kernel(
+        name="omlx_muse_queries_keys",
+        input_names=["q", "k", "positions", "eps", "scale", "log_base", "rows"],
+        output_names=["q_out", "k_out"],
+        source=_QUERIES_KEYS,
+    )
+
+
 @functools.cache
 def _kernel(pair: bool):
     return mx.fast.metal_kernel(
@@ -117,3 +154,38 @@ def norm_add_norm(residual, y, first, second=None):
         output_dtypes=[y.dtype] * len(norms),
     )
     return result[0] if second is None else result
+
+
+def queries_keys(queries, keys, heads: tuple, eps, scale, positions, base):
+    """Norm, scale and rotate ``(rows, heads * width)`` queries and keys.
+
+    ``width`` is a power of two from 8 to 128. Returns queries as
+    ``(1, heads, rows, width)`` and keys as ``(rows, heads, width)``. ``base`` is
+    ``None`` where the layer does not rotate.
+    """
+    rows, width = queries.shape[0], queries.shape[1] // heads[0]
+    return _queries_keys()(
+        inputs=[
+            queries,
+            keys,
+            positions,
+            eps,
+            scale,
+            math.log2(base or 1.0),
+            rows,
+        ],
+        template=[
+            ("T", queries.dtype),
+            ("D", width),
+            ("HEADS", heads[0]),
+            ("KEY_HEADS", heads[1]),
+            ("ROTATED", base is not None),
+        ],
+        grid=(32, rows * sum(heads), 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (1, heads[0], rows, width),
+            (rows, heads[1], width),
+        ],
+        output_dtypes=[queries.dtype] * 2,
+    )
