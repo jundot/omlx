@@ -8639,7 +8639,7 @@ class TestStopStringOutputBuffer:
         if terminal_reason == "stop":
             assert outputs[-1].finish_reason == "tool_calls"
             assert [call["name"] for call in outputs[-1].tool_calls] == ["get"]
-            assert outputs[-1].output_text == "Prose.\n\n"
+            assert outputs[-1].output_text == "Prose."
         else:
             assert outputs[-1].finish_reason == "length"
             assert not outputs[-1].tool_calls
