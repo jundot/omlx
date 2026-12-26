@@ -31,7 +31,9 @@ from omlx.memory_monitor import qwen4_gathered_prefill_route
 from omlx.utils.hardware import get_apple_gpu_generation
 
 from omlx.oqh.trellis import TrellisLinear
-from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
+from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import (
+    register_ple_resource,
+)
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches import half_products
 from omlx.patches import qwen35_deferred_realign as _deferred
@@ -46,7 +48,11 @@ from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.m5_gather_qmm_a8 import _TAG as INT8_ROUTE_TAG
-from omlx.patches.qwen35_moe_routed_decode import routed_grouped_rows
+from omlx.patches.qwen35_moe_routed_decode import (
+    offload_check_resolve,
+    offload_check_scope,
+    routed_grouped_rows,
+)
 from omlx.patches.qwen35_moe_weighted_sum import _MIN_TOKENS as WEIGHTED_SUM_MIN_TOKENS
 from omlx.patches.qwen35_moe_weighted_sum import routed_nax_moe
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -2221,9 +2227,10 @@ class Qwen4ExpQSAIndexer(nn.Module):
     @staticmethod
     def _default_position_ids(batch: int, start: int, length: int):
         if isinstance(start, mx.array) and start.ndim == 1:
-            return mx.maximum(start[:batch], 0)[:, None] + mx.arange(
-                length, dtype=mx.int32
-            )[None, :]
+            return (
+                mx.maximum(start[:batch], 0)[:, None]
+                + mx.arange(length, dtype=mx.int32)[None, :]
+            )
         positions = mx.arange(start, start + length, dtype=mx.int32)
         return mx.broadcast_to(positions[None], (batch, length))
 
@@ -3174,10 +3181,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         projected = projected.reshape(
             batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
         )
-        index_queries = indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(
-            0, 2, 1, 3
+        index_queries = indexer.q_layernorm(
+            projected[:, :, : indexer.n_heads]
+        ).transpose(0, 2, 1, 3)
+        cache.update_indexer(
+            projected[:, :, indexer.n_heads :].squeeze(2), index_positions
         )
-        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
         index_queries = indexer._apply_rope(index_queries, index_positions)
         raw_pooled_keys = cache.pooled_indexer_keys(
             indexer.compress_ratio,
@@ -3494,10 +3503,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
         # Each query sees its row's tokens up to itself.
         width = cache.index_offset
-        visible = mx.array(
-            [width - pad - tail - length + 1 for pad, tail in zip(paddings, tails)],
-            dtype=mx.int32,
-        )[:, None] + mx.arange(length, dtype=mx.int32)[None]
+        visible = (
+            mx.array(
+                [width - pad - tail - length + 1 for pad, tail in zip(paddings, tails)],
+                dtype=mx.int32,
+            )[:, None]
+            + mx.arange(length, dtype=mx.int32)[None]
+        )
         tokens, valid = batched_causal_block_selection(
             index_queries,
             pooled,
@@ -3807,7 +3819,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             for i, (k, v) in enumerate(zip(rows.aligned("keys"), rows.aligned("values")))
         ]
-        output = mx.concatenate(outputs).transpose(0, 2, 1, 3).reshape(x.shape[0], 1, -1)
+        output = (
+            mx.concatenate(outputs).transpose(0, 2, 1, 3).reshape(x.shape[0], 1, -1)
+        )
         return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 
     def _fused_rows(
@@ -4049,7 +4063,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             if projected is not None:
                 return lora_add(self.o_proj, output, projected[0])
-        return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
+        return (
+            self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
+        )
 
     def _fused_forward(
         self,
@@ -5109,7 +5125,11 @@ class DiskBackedShardedEmbedding(nn.Module):
             row_widths = widths[shard]
             width = int(row_widths[0])
             np_type = np_types.get(dtypes[family])
-            if np_type is None or (row_widths != width).any() or width % np.dtype(np_type).itemsize:
+            if (
+                np_type is None
+                or (row_widths != width).any()
+                or width % np.dtype(np_type).itemsize
+            ):
                 return None
             offsets = bases[shard] + local * width
             row_readers = reader_ids[shard]
@@ -5211,8 +5231,8 @@ class DiskBackedShardedEmbedding(nn.Module):
                 for family in families:
                     key = spec[family]
                     reader = self._tensor_readers[key]
-                    shape, _, np_dtype, base_offset, row_bytes = (
-                        reader._tensor_layout(key)
+                    shape, _, np_dtype, base_offset, row_bytes = reader._tensor_layout(
+                        key
                     )
                     buffer = buffers.get(family)
                     if buffer is None:
@@ -6560,7 +6580,10 @@ class Qwen4ExpModel(nn.Module):
         draft_capture = None
         if capture and self.args.model_type in _DRAFT_FEATURES:
             owner = getattr(self, "_omlx_mtp_prime_host", None)
-            if owner is not None and getattr(owner(), "_omlx_drafter", None) is not None:
+            if (
+                owner is not None
+                and getattr(owner(), "_omlx_drafter", None) is not None
+            ):
                 draft_capture = _DRAFT_FEATURES[self.args.model_type]
         target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
@@ -6583,55 +6606,65 @@ class Qwen4ExpModel(nn.Module):
         layout = packed_rows.current()
         if layout is not None:
             hidden_states = layout.pack(hidden_states)[None]
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            if layer.is_linear:
-                layer_mask = ssm_mask
-            else:
-                if type(layer_cache) not in fa_masks:
-                    fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
-                        block, layer_cache
-                    )
-                layer_mask = fa_masks[type(layer_cache)]
-            hidden_states = layer(
-                hidden_states,
-                inputs,
-                mask=layer_mask,
-                cache=layer_cache,
-                position_ids=position_ids,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-                write=write,
-                defer_write=defer_write,
-                attention_sink=(
-                    hidden_sink
-                    if draft_capture == "attention_input" and index - 1 in capture
-                    else None
-                ),
-            )
-            if defer_write:
-                hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
-            ):
-                mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
-                completed = hidden_states if write is None else _hc_write(hidden_states, *write)
-                hidden_sink.append(
-                    completed.reshape(
-                        *completed.shape[:-1], self.args.hc_count, -1
-                    ).mean(axis=-2)
-                )
-            if hidden_sink is not None and not draft_capture and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
-                    )
+        with offload_check_scope():
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                if layer.is_linear:
+                    layer_mask = ssm_mask
                 else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
+                    if type(layer_cache) not in fa_masks:
+                        fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
+                            block, layer_cache
+                        )
+                    layer_mask = fa_masks[type(layer_cache)]
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    attention_sink=(
+                        hidden_sink
+                        if draft_capture == "attention_input" and index - 1 in capture
+                        else None
+                    ),
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+                if eager and (
+                    index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    offload_check_resolve()
+                    mx.async_eval(hidden_states, *(write or ()))
+                if (
+                    hidden_sink is not None
+                    and draft_capture == "stream_mean"
+                    and index in capture
+                ):
+                    completed = (
+                        hidden_states
+                        if write is None
+                        else _hc_write(hidden_states, *write)
                     )
-                    write = None
-                hidden_sink.append(mixed)
+                    hidden_sink.append(
+                        completed.reshape(
+                            *completed.shape[:-1], self.args.hc_count, -1
+                        ).mean(axis=-2)
+                    )
+                if hidden_sink is not None and not draft_capture and index in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
 
         mixed = None
         if write is not None:
@@ -6920,7 +6953,11 @@ class LanguageModel(Qwen3_5LanguageModel):
         """True when an SSD-backed PLE table gathers rows one prefill chunk ahead."""
         for layer in self.model.layers:
             ple = getattr(layer, "ple", None)
-            if ple is not None and getattr(ple.ple_embedding.ngram_embedding, "prefetch", None) is not None:
+            if (
+                ple is not None
+                and getattr(ple.ple_embedding.ngram_embedding, "prefetch", None)
+                is not None
+            ):
                 return True
         return False
 
@@ -7030,27 +7067,27 @@ class LanguageModel(Qwen3_5LanguageModel):
     @staticmethod
     def _restore_ple_state(cache, snapshot, accepted_values):
         batch = snapshot.input_ids.shape[0]
-        values = accepted_values * batch if len(accepted_values) == 1 else accepted_values
+        values = (
+            accepted_values * batch if len(accepted_values) == 1 else accepted_values
+        )
         accepted_array = mx.array(values, dtype=mx.int32)
         retained = accepted_array + 1
 
         history_len = snapshot.history.shape[1]
         history = mx.concatenate([snapshot.history, snapshot.input_ids], axis=1)
-        history_positions = retained[:, None] + mx.arange(
-            history_len, dtype=mx.int32
-        )[None, :]
-        cache[3] = mx.contiguous(
-            mx.take_along_axis(history, history_positions, axis=1)
+        history_positions = (
+            retained[:, None] + mx.arange(history_len, dtype=mx.int32)[None, :]
         )
+        cache[3] = mx.contiguous(mx.take_along_axis(history, history_positions, axis=1))
 
         state_len = snapshot.conv_state.shape[1]
         if state_len:
             conv_input = mx.concatenate(
                 [snapshot.conv_state, snapshot.conv_inputs], axis=1
             )
-            conv_positions = retained[:, None] + mx.arange(
-                state_len, dtype=mx.int32
-            )[None, :]
+            conv_positions = (
+                retained[:, None] + mx.arange(state_len, dtype=mx.int32)[None, :]
+            )
             conv_positions = mx.broadcast_to(
                 conv_positions[..., None],
                 (batch, state_len, snapshot.conv_state.shape[-1]),
