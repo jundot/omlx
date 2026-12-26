@@ -11,8 +11,8 @@ each simdgroup owns ``RPSG`` adjacent output columns) and changes two things:
 
 - each lane unpacks its weight chunk once per output column and applies it
   to every row (the M rows stream past the unpacked tile in registers), and
-- the unpack is generated per bit width with compile-time shifts, so 5-, 6-
-  and 8-bit weights (oQ "e" mixes, 6-bit checkpoints) get the same
+- the unpack is generated per bit width with compile-time shifts, so 3-, 5-,
+  6- and 8-bit weights (oQ "e" mixes, 3/6-bit checkpoints) get the same
   treatment as 4-bit.
 
 Measured on M1 Max (fp16; summed Qwen3.8-27B projection shapes per call,
@@ -38,11 +38,11 @@ from functools import cache
 
 logger = logging.getLogger(__name__)
 
-_MIN_ROWS = {4: 2, 5: 2, 6: 3, 8: 3}
-_MAX_ROWS = {4: 4, 5: 3, 6: 4, 8: 4}
+_MIN_ROWS = {3: 2, 4: 2, 5: 2, 6: 3, 8: 3}
+_MAX_ROWS = {3: 4, 4: 4, 5: 3, 6: 4, 8: 4}
 MAX_ROWS = max(_MAX_ROWS.values())
 # Invariant: VPT x bits is a whole number of 32-bit words.
-_VPT = {4: 16, 5: 32, 6: 16, 8: 16}
+_VPT = {3: 32, 4: 16, 5: 32, 6: 16, 8: 16}
 _SUPPORTED_BITS = frozenset(_VPT)
 # Tiny projections (GDN a/b heads, k/v of the draft) stay on stock qmv: the
 # per-launch overhead of a custom kernel outweighs the GPU win there.
@@ -56,7 +56,7 @@ def enabled() -> bool:
     on = get_apple_gpu_generation() == 13
     if on:
         logger.info(
-            "M1 verify qmv enabled (4-bit rows 2..4, 5-bit rows 2..3, 6/8-bit rows 3..4)"
+            "M1 verify qmv enabled (3-bit rows 2..4, 4-bit rows 2..4, 5-bit rows 2..3, 6/8-bit rows 3..4)"
         )
     return on
 
@@ -83,8 +83,8 @@ def geometry(M: int, bits: int, N: int) -> tuple[int, int]:
     """(output columns per simdgroup, simdgroups per threadgroup).
 
     5-bit lanes hold 32 unpacked weights per column, so they own fewer
-    columns to stay out of register spills."""
-    return (2, 2) if bits == 5 else (4, 2)
+    columns to stay out of register spills. 3-bit unpacks the same 32."""
+    return (2, 2) if bits in (3, 5) else (4, 2)
 
 
 def _unpack_source(bits: int, vpt: int) -> str:
