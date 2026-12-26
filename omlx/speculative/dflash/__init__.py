@@ -316,6 +316,9 @@ def load_dflash_drafter(
     checkpoint's context window.
     """
     adaptive = resolve_verify_mode(verify_mode)
+    trunk = getattr(target_model, "language_model", target_model).model
+    if getattr(trunk, "loop", None) is not None:
+        raise ValueError("DFlash cannot draft for a model with a loop sidecar")
     inkling2_target = False
     local = None
     config: dict[str, Any] | None = None
