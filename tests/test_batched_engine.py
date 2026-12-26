@@ -1160,6 +1160,44 @@ class TestBatchedEngineSpecPrefillForwarding:
         assert "generation_prompt_text" not in call_kwargs
 
     @pytest.mark.asyncio
+    async def test_generation_prompt_probe_renders_request_tools(self):
+        """Templates that keep the prompt only with tools report persists=True."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._model_settings = SimpleNamespace(specprefill_enabled=False)
+        engine._preprocess_messages = lambda m: m
+        engine._tokenizer = MagicMock()
+        engine._engine = SimpleNamespace(
+            generate=AsyncMock(return_value=self._fake_output())
+        )
+
+        def fake_template(msgs, tools=None, *args, **kwargs):
+            header = "<|im_start|>assistant\n\n"
+            if any(m["role"] == "assistant" for m in msgs):
+                # DeepSeek V4.1 drops earlier reasoning unless tools are set.
+                think = "\n" if tools else ""
+                return "PROMPT<|im_start|>assistant\n" + think + "reply<|im_end|>"
+            if kwargs.get("add_generation_prompt") is False:
+                return "PROMPT"
+            return "PROMPT" + header
+
+        engine._apply_chat_template = fake_template
+        tools = [{"type": "function", "function": {"name": "read_file"}}]
+        messages = [{"role": "user", "content": "hi"}]
+
+        await engine.chat(messages, tools=tools)
+        call_kwargs = engine._engine.generate.call_args.kwargs
+        assert call_kwargs["generation_prompt_text"] == "<|im_start|>assistant\n\n"
+        assert call_kwargs["generation_prompt_persists"] is True
+
+        engine._generation_prompt_cache.clear()
+        await engine.chat(messages)
+        call_kwargs = engine._engine.generate.call_args.kwargs
+        assert call_kwargs["generation_prompt_persists"] is False
+
+    @pytest.mark.asyncio
     async def test_chat_forwards_system_prefix_ids_once_seen(self):
         """A repeated system block reaches the engine as its rendered token ids."""
         from omlx.engine.batched import BatchedEngine
