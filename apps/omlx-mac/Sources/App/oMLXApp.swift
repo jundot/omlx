@@ -51,8 +51,10 @@ struct OMLXApp: App {
         }
         .defaultLaunchBehavior(.suppressed)
         .handlesExternalEvents(matching: ["main"])
-        // Follows AppView's frame: fixed width, height from 600 up.
-        .windowResizability(.contentSize)
+        // A normal window: AppView's minimum size, otherwise freely
+        // resizable, zoomable and full-screen capable.
+        .defaultSize(width: 1100, height: 760)
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .appTermination) {
                 Button(String(localized: "app.command.close_window",
