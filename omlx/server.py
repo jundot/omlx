@@ -6182,6 +6182,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+        return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
     return reasoning_parser
