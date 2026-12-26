@@ -68,6 +68,58 @@ _PARAM_RE = re.compile(
     re.S,
 )
 
+# Loose match for drift detection: even a malformed <atem:invoke (missing
+# name, unterminated) reaching the text channel is worth reporting.
+_ATEM_INVOKE_TAG_RE = re.compile(r"<atem:invoke\b")
+
+# Every "<|start|>assistant<header><|message|>body" segment. The header group
+# excludes '<' so it cannot run past a marker; a header without to= leaves
+# the recipient None, matching the splitter's classification.
+_SEGMENT_RE = re.compile(
+    re.escape(_MUSE_START)
+    + r"assistant([^<]*)"
+    + re.escape(_MUSE_MESSAGE)
+    + r"(.*?)(?:"
+    + re.escape(_MUSE_EOM)
+    + r"|"
+    + re.escape(_MUSE_EOT)
+    + r"|"
+    + re.escape(_MUSE_END_OF_TEXT)
+    + r"|"
+    + re.escape(_MUSE_START)
+    + r"|\Z)",
+    re.S,
+)
+
+# Count of to=user / recipient-less messages whose body carried raw
+# <atem:invoke> markup. That markup renders verbatim in the visible answer
+# and the call is never parsed — the signature of tool-header drift (e.g.
+# a LoRA adapter under tool_choice="auto" emitting the call on the user
+# channel). to=self bodies legitimately quote ATEM examples and
+# tool-channel bodies are parsed, so neither is counted.
+_ATEM_IN_TEXT_LEAKS = 0
+
+
+def _count_atem_in_text_segments(raw_text: str) -> int:
+    """Warn and count text-channel segments holding raw <atem:invoke>."""
+    global _ATEM_IN_TEXT_LEAKS
+    leaks = 0
+    search_text = _MUSE_START + "assistant" + raw_text
+    for match in _SEGMENT_RE.finditer(search_text):
+        head_match = _RECIPIENT_RE.search(match.group(1))
+        recipient = head_match.group(1) if head_match else None
+        if recipient not in (None, "user"):
+            continue
+        if _ATEM_INVOKE_TAG_RE.search(match.group(2)):
+            leaks += 1
+            _ATEM_IN_TEXT_LEAKS += 1
+            logger.warning(
+                "Muse Glimmer: <atem:invoke> markup in %s message body; "
+                "emitting as text (tool header drift?)",
+                f"to={recipient}" if recipient else "recipient-less",
+            )
+    return leaks
+
 
 class _MuseChannelSplitter:
     """Streaming splitter for the ``<|start|>``/``<|message|>`` protocol."""
@@ -369,6 +421,7 @@ class MuseGlimmerOutputParserSession:
         visible_text += v
 
         tool_calls = _extract_tool_calls(self._raw_text, self._tools)
+        _count_atem_in_text_segments(self._raw_text)
         return OutputParserFinalizeResult(
             stream_text=stream_text,
             visible_text=visible_text,

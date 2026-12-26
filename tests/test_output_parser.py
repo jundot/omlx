@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -1748,6 +1749,139 @@ class TestMuseGlimmerOutputParserSession:
 
         assert stopped
         assert final.tool_calls == []
+
+    def test_atem_markup_in_user_message_warns(self, caplog):
+        from omlx.adapter import muse_glimmer
+
+        muse_glimmer._ATEM_IN_TEXT_LEAKS = 0
+        token_map = {
+            1: " to=user",
+            2: "<|message|>",
+            3: (
+                'Running it: <atem:function_calls><atem:invoke name="bash">'
+                '<atem:parameter name="command">ls</atem:parameter>'
+                "</atem:invoke></atem:function_calls>"
+            ),
+            4: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        with caplog.at_level(logging.WARNING, logger="omlx.adapter.muse_glimmer"):
+            _, visible, stopped, final = self._run(session, [1, 2, 3, 4])
+
+        assert stopped
+        # Diagnostic only: the markup still reaches the user as text and no
+        # tool call is fabricated from the drifted header.
+        assert "<atem:invoke" in visible
+        assert final.tool_calls == []
+        assert muse_glimmer._ATEM_IN_TEXT_LEAKS == 1
+        assert any("atem:invoke" in r.message for r in caplog.records)
+
+    def test_atem_markup_missing_recipient_warns(self, caplog):
+        from omlx.adapter import muse_glimmer
+
+        muse_glimmer._ATEM_IN_TEXT_LEAKS = 0
+        token_map = {
+            1: "assistant",
+            2: "<|message|>",
+            3: '<atem:invoke name="bash"><atem:parameter name="command">ls</atem:parameter></atem:invoke>',
+            4: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        with caplog.at_level(logging.WARNING, logger="omlx.adapter.muse_glimmer"):
+            _, visible, stopped, final = self._run(session, [1, 2, 3, 4])
+
+        assert stopped
+        assert "<atem:invoke" in visible
+        assert final.tool_calls == []
+        assert muse_glimmer._ATEM_IN_TEXT_LEAKS == 1
+        assert any("recipient-less" in r.message for r in caplog.records)
+
+    def test_atem_in_tool_and_reasoning_channels_not_counted(self, caplog):
+        from omlx.adapter import muse_glimmer
+
+        muse_glimmer._ATEM_IN_TEXT_LEAKS = 0
+        token_map = {
+            1: " to=self",
+            2: "<|message|>",
+            3: 'I could emit <atem:invoke name="fake"></atem:invoke> but will not.',
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=get_weather",
+            7: "<|message|>",
+            8: (
+                '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+                '<atem:parameter name="city">Seoul</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            9: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        with caplog.at_level(logging.WARNING, logger="omlx.adapter.muse_glimmer"):
+            _, _, stopped, final = self._run(session, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+
+        assert stopped
+        assert final.tool_calls[0]["name"] == "get_weather"
+        assert muse_glimmer._ATEM_IN_TEXT_LEAKS == 0
+        assert not [r for r in caplog.records if "atem:invoke" in r.message]
+
+    def test_atem_drift_counts_each_text_segment_across_turns(self, caplog):
+        from omlx.adapter import muse_glimmer
+
+        muse_glimmer._ATEM_IN_TEXT_LEAKS = 0
+        invoke = '<atem:invoke name="bash"></atem:invoke>'
+        token_map = {
+            1: " to=fn",
+            2: "<|message|>",
+            3: '<atem:invoke name="fn"></atem:invoke>',
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=user",
+            7: "<|message|>",
+            8: f"drifted {invoke}",
+            9: "<|eom|>",
+            10: "<|start|>",
+            11: "assistant",
+            12: "<|message|>",
+            13: f"drifted again {invoke}",
+            14: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        with caplog.at_level(logging.WARNING, logger="omlx.adapter.muse_glimmer"):
+            _, _, stopped, final = self._run(
+                session, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            )
+
+        assert stopped
+        assert [c["name"] for c in final.tool_calls] == ["fn"]
+        assert muse_glimmer._ATEM_IN_TEXT_LEAKS == 2
+        assert sum("atem:invoke" in r.message for r in caplog.records) == 2
+
+    def test_atem_parallel_invokes_in_one_segment_count_once(self, caplog):
+        from omlx.adapter import muse_glimmer
+
+        muse_glimmer._ATEM_IN_TEXT_LEAKS = 0
+        token_map = {
+            1: " to=user",
+            2: "<|message|>",
+            3: (
+                '<atem:invoke name="alpha"></atem:invoke>'
+                '<atem:invoke name="beta"></atem:invoke>'
+            ),
+            4: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        with caplog.at_level(logging.WARNING, logger="omlx.adapter.muse_glimmer"):
+            _, _, stopped, final = self._run(session, [1, 2, 3, 4])
+
+        assert stopped
+        assert final.tool_calls == []
+        assert muse_glimmer._ATEM_IN_TEXT_LEAKS == 1
+        assert sum("atem:invoke" in r.message for r in caplog.records) == 1
 
     def test_off_protocol_text_flushes_after_head_limit(self):
         long_text = "word " * 30  # 150 chars, no markers at all
