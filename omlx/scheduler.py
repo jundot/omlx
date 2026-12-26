@@ -9354,7 +9354,13 @@ class Scheduler:
         )
         if (
             grammar_allows_thinking
-            and sampling_params.thinking_budget is not None
+            and (
+                sampling_params.thinking_budget is not None
+                or (
+                    sampling_params.thinking_temperature is not None
+                    and sampling_params.temperature > 0
+                )
+            )
             and request is not None
             and (
                 getattr(request, "needs_think_prefix", False)
@@ -9367,7 +9373,11 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                from .api.thinking import BudgetTokenPieces, ThinkingBudgetProcessor
+                from .api.thinking import (
+                    BudgetTokenPieces,
+                    ThinkingBudgetProcessor,
+                    ThinkingTemperatureProcessor,
+                )
 
                 think_start_id = self._get_think_token_id("think_start_id")
                 think_start_ids = [think_start_id] if think_start_id is not None else []
@@ -9403,16 +9413,30 @@ class Scheduler:
                 )
                 if parser_trailing_ids is not None:
                     trailing_ids = parser_trailing_ids
-                processor = ThinkingBudgetProcessor(
-                    think_end_token_ids=think_end_ids,
-                    budget=sampling_params.thinking_budget,
-                    think_start_token_ids=think_start_ids,
-                    leading_token_ids=leading_ids,
-                    trailing_token_ids=trailing_ids,
-                    token_to_piece=BudgetTokenPieces(self.tokenizer),
-                    start_in_thinking=not optional_thinking,
-                )
-                logits_processors.append(processor)
+                if sampling_params.thinking_budget is not None:
+                    processor = ThinkingBudgetProcessor(
+                        think_end_token_ids=think_end_ids,
+                        budget=sampling_params.thinking_budget,
+                        think_start_token_ids=think_start_ids,
+                        leading_token_ids=leading_ids,
+                        trailing_token_ids=trailing_ids,
+                        token_to_piece=BudgetTokenPieces(self.tokenizer),
+                        start_in_thinking=not optional_thinking,
+                    )
+                    logits_processors.append(processor)
+                if (
+                    sampling_params.thinking_temperature is not None
+                    and sampling_params.temperature > 0
+                ):
+                    logits_processors.append(
+                        ThinkingTemperatureProcessor(
+                            think_end_token_ids=think_end_ids,
+                            temperature=sampling_params.temperature,
+                            thinking_temperature=sampling_params.thinking_temperature,
+                            think_start_token_ids=think_start_ids,
+                            start_in_thinking=not optional_thinking,
+                        )
+                    )
 
         # Add grammar constraint processor for structured output.
         # Reasoning-aware grammars handle thinking/output phases through
