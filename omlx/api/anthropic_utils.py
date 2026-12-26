@@ -316,6 +316,7 @@ def convert_anthropic_to_internal(
                     text_parts = []
                     image_parts = []
                     audio_parts = []
+                    tool_image_parts: list[dict] = []
                     saw_tool_result = False
                     for block in content:
                         block_dict = _content_block_to_dict(block)
@@ -329,14 +330,19 @@ def convert_anthropic_to_internal(
                         elif block_type == "input_audio" and preserve_images:
                             _append_anthropic_audio_part(audio_parts, block_dict)
                         elif block_type == "tool_result":
-                            msg_dict = _build_message_from_parts(
-                                role, text_parts, image_parts, audio_parts
-                            )
-                            if msg_dict:
-                                processed_messages.append(msg_dict)
-                            text_parts = []
-                            image_parts = []
-                            audio_parts = []
+                            if text_parts or image_parts or audio_parts:
+                                msg_dict = _build_message_from_parts(
+                                    role,
+                                    text_parts,
+                                    tool_image_parts + image_parts,
+                                    audio_parts,
+                                )
+                                if msg_dict:
+                                    processed_messages.append(msg_dict)
+                                text_parts = []
+                                image_parts = []
+                                audio_parts = []
+                                tool_image_parts = []
                             saw_tool_result = True
                             processed_messages.append(
                                 {
@@ -351,7 +357,7 @@ def convert_anthropic_to_internal(
                             )
                             if preserve_images:
                                 _extract_images_from_tool_result_content(
-                                    block_dict.get("content", ""), image_parts
+                                    block_dict.get("content", ""), tool_image_parts
                                 )
                         elif block_type == "thinking":
                             # User messages don't carry reasoning_content in the
@@ -364,7 +370,10 @@ def convert_anthropic_to_internal(
                         elif block_type == "document":
                             text_parts.append(_decode_document_block(block_dict))
                     msg_dict = _build_message_from_parts(
-                        role, text_parts, image_parts, audio_parts
+                        role,
+                        text_parts,
+                        tool_image_parts + image_parts,
+                        audio_parts,
                     )
                     if msg_dict:
                         processed_messages.append(msg_dict)
