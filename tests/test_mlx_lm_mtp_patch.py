@@ -30,6 +30,7 @@ from mlx_lm.models.cache import (
     make_prompt_cache,
 )
 from mlx_vlm.models import cache as vlm_cache
+from mlx_vlm.models import lfm3
 from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
@@ -4731,9 +4732,35 @@ def _tiny_glimmer(seed, kv):
     return model
 
 
-@pytest.mark.parametrize("kv", ["plain", "affine8", "skip_last"])
+def _tiny_lfm3(seed):
+    layer_types = ["conv", "sliding_attention", "conv", "full_attention"]
+    config = lfm3.ModelConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=64,
+        layer_types=layer_types,
+        sliding_window=8,
+    )
+    mx.random.seed(seed)
+    vlm = lfm3.Model(config)
+    mx.eval(vlm.parameters())
+    return VLMModelAdapter(vlm)
+
+
+@pytest.mark.parametrize(
+    "make_target",
+    [
+        pytest.param(lambda: _tiny_glimmer(0, "plain"), id="plain"),
+        pytest.param(lambda: _tiny_glimmer(0, "affine8"), id="affine8"),
+        pytest.param(lambda: _tiny_glimmer(0, "skip_last"), id="skip_last"),
+        pytest.param(lambda: _tiny_lfm3(0), id="lfm3"),
+    ],
+)
 def test_vlm_target_drafts_three_requests_like_each_alone(
-    monkeypatch, apply_drafter_target, kv
+    monkeypatch, apply_drafter_target, make_target
 ):
     monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
     prompts, limits = [[1, 2, 3, 4], list(range(10, 22)), [30, 31]], [40, 30, 12]
@@ -4744,7 +4771,7 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
     mx.set_default_device(mx.cpu)
     try:
         expected = {
-            uid: generate(_tiny_glimmer(0, kv), [prompt], [limit], stream=stream)[0][0]
+            uid: generate(make_target(), [prompt], [limit], stream=stream)[0][0]
             for uid, (prompt, limit) in enumerate(zip(prompts, limits))
         }
         rng = random.Random(0)
@@ -4753,7 +4780,7 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
             for uid, tokens in expected.items()
         }
 
-        model = _tiny_glimmer(0, kv)
+        model = make_target()
         model._omlx_mtp_commit_align = 4
         vlm, language_model = model._vlm_model, model._language_model
         apply_drafter_target(language_model)

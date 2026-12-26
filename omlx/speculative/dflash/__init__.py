@@ -37,6 +37,8 @@ from ...custom_kernels.nax import is_nax_available
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear, qwen35_verify_qmm
 from .drafter import DFlashDrafter
+from .lfm3 import is_lfm3_dflash2, load_lfm3_dflash2
+from .tree import TREE_SIZES
 from .variants import apply_partial_rope, load_mask_embedding
 from .vocabulary import DraftVocabulary
 
@@ -319,17 +321,22 @@ def load_dflash_drafter(
     inkling2_target = False
     local = None
     config: dict[str, Any] | None = None
-    if _is_inkling2_target(target_model):
+    language_model = getattr(target_model, "language_model", target_model)
+    lfm3_target = getattr(language_model, "model_type", None) == "lfm3"
+    if lfm3_target or _is_inkling2_target(target_model):
         local = get_model_path(path)
         config = json.loads((local / "config.json").read_text())
-        if "DFlash2DraftModel" in (config.get("architectures") or []):
+        if not lfm3_target and "DFlash2DraftModel" in (
+            config.get("architectures") or []
+        ):
             inkling2_target = True
     valid_vocab_size = None
     if inkling2_target:
         assert local is not None and config is not None
         model, valid_vocab_size = _load_inkling2_dflash2(local, config, target_model)
+    elif lfm3_target and is_lfm3_dflash2(config):
+        model = load_lfm3_dflash2(local, config, len(language_model.model.layers))
     else:
-        language_model = getattr(target_model, "language_model", target_model)
         depth = (
             len(language_model.model.layers)
             if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES
@@ -385,7 +392,6 @@ def load_dflash_drafter(
             model.bind(target_model, tokenizer=tokenizer)
         else:
             model.bind(target_model)
-    language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
     max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
@@ -431,6 +437,14 @@ def load_dflash_drafter(
     if getattr(language_model, "model_type", None) in _CONTEXT_COPY_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True
+    # LFM3's drafters are trained for tree verifies.
+    drafter.drafts_trees = (
+        lfm3_target
+        and adaptive
+        and block_size is None
+        and drafter.kind == "dflash2"
+        and drafter.block_size > TREE_SIZES[-1]
+    )
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,

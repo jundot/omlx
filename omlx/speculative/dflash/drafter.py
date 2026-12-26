@@ -18,6 +18,7 @@ from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from ...utils.gpu_timing import faster_on_this_gpu
 from . import kernels, selection, variants
 from .depth import ConfidenceSizer, DepthStats, DraftDepthController, SizerStats
+from .tree import DraftTree, TreeSizer, grow
 from .vocabulary import RECENT_TOKENS, DraftVocabulary
 
 # Finished requests whose drafter context stays available for prefix hits.
@@ -182,6 +183,21 @@ class DFlashDrafter:
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
+        # The target verifies draft trees; whole blocks feed them.
+        self.drafts_trees = False
+        self._tree_costs: dict[int, float] = {}
+
+    def tree_sizer(self) -> TreeSizer | None:
+        """What sizes one request's draft trees, or None when it drafts chains."""
+        return TreeSizer(self._tree_costs) if self.drafts_trees else None
+
+    @staticmethod
+    def _grows_tree(states) -> bool:
+        return (
+            len(states) == 1
+            and getattr(states[0], "tree_sizer", None) is not None
+            and states[0].verifies_alone
+        )
 
     @property
     def window(self) -> int:
@@ -218,6 +234,8 @@ class DFlashDrafter:
 
     def _next_block(self, states) -> int:
         block = self.block_size
+        if self._grows_tree(states):
+            return min(block, states[0].tree_sizer.nodes + 1)
         shared = any(getattr(state, "shares_rows", False) for state in states)
         if self.reads_block:
             if shared:
@@ -323,6 +341,9 @@ class DFlashDrafter:
                 else mx.zeros((0,), dtype=mx.uint32)
             )
             accept_lps = accept_lps[:count]
+        state.tree = None
+        if isinstance(accept_lps, DraftTree):
+            state.tree, accept_lps = accept_lps, []
         state.drafts = tokens.reshape(-1).astype(mx.uint32)
         state.draft_lps = []
         state.draft_accept_lps = accept_lps
@@ -1149,16 +1170,26 @@ class DFlashDrafter:
         elif selector is not None and selection.fused_select_eligible(
             selector, draft_hidden
         ):
-            proposals = selection.select_fused(
-                selector,
-                draft_hidden,
-                logits,
-                anchors,
-                samplers,
-                post_softcap=self.post_softcap,
-                valid_vocab_size=self.valid_vocab_size,
-                rows=head_rows,
-            )
+
+            def chains():
+                return selection.select_fused(
+                    selector,
+                    draft_hidden,
+                    logits,
+                    anchors,
+                    samplers,
+                    post_softcap=self.post_softcap,
+                    valid_vocab_size=self.valid_vocab_size,
+                    rows=head_rows,
+                )
+
+            if head_rows is None and self._grows_tree([state for state, *_ in rows]):
+                tree = grow(
+                    selector, draft_hidden, logits, anchors, lambda: chains()[0]
+                ).best(block - 1)
+                proposals = [(tree.tokens, tree)]
+            else:
+                proposals = chains()
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
                 search_logits = (

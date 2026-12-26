@@ -223,6 +223,10 @@ def apply_drafter_target(monkeypatch):
         targets += [
             (cls, layer_names) for cls in {type(layer) for layer in model.model.layers}
         ]
+        convs = {type(layer.conv) for layer in model.model.layers if "conv" in layer}
+        if convs:
+            targets.append((type(model), ("verify_draft_tree", "takes_draft_tree")))
+        targets += [(cls, ("__call__", "_omlx_drafter_conv_wrapped")) for cls in convs]
         for cls, names in targets:
             for name in names:
                 if name in cls.__dict__:

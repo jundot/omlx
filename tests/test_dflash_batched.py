@@ -13,6 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx_vlm.models import lfm3
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.speculative.drafters.dspark.config import DSparkConfig
@@ -256,6 +257,78 @@ def test_load_rejects_a_reduced_draft_vocabulary(monkeypatch):
     monkeypatch.setattr(dflash, "load_drafter", lambda *a, **k: (model, "dflash"))
     with pytest.raises(ValueError, match="reduced vocabulary"):
         dflash.load_dflash_drafter("draft", _tiny_target())
+
+
+def test_lfm3_dflash2_loads_its_native_checkpoint(tmp_path):
+    vocab = 124_896
+    config = {
+        "architectures": ["DFlash2DraftLfm3"],
+        "model_type": "lfm3_dflash2_draft",
+        "hidden_size": 32,
+        "intermediate_size": 48,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "vocab_size": vocab,
+        "norm_eps": 1e-5,
+        "rope_theta": 1e6,
+        "rope_is_neox_style": False,
+        "block_size": 4,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "selector_rank": 8,
+        "selector_top_k": 4,
+        "target_layer_ids": [0, 2],
+    }
+    native_names = {
+        "layers.0.self_attn.o_proj.weight": "layers.0.self_attn.out_proj.weight",
+        "layers.0.self_attn.q_norm.weight": "layers.0.self_attn.q_layernorm.weight",
+        "layers.0.self_attn.k_norm.weight": "layers.0.self_attn.k_layernorm.weight",
+        "layers.0.mlp.gate_proj.weight": "layers.0.mlp.w1.weight",
+        "layers.0.mlp.down_proj.weight": "layers.0.mlp.w2.weight",
+        "layers.0.mlp.up_proj.weight": "layers.0.mlp.w3.weight",
+        "candidate_selector.predecessor_codebook.weight": (
+            "candidate_selector.predecessor_codebook"
+        ),
+        "candidate_selector.successor_codebook.weight": (
+            "candidate_selector.successor_codebook"
+        ),
+    }
+    reference = DFlash2DraftModel(
+        DFlash2Config.from_dict({**config, "dflash_config": {"mask_token_id": 0}})
+    )
+    expected = {
+        name: mx.random.normal(value.shape)
+        for name, value in nn.utils.tree_flatten(reference.parameters())
+    }
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        {native_names.get(name, name): value for name, value in expected.items()},
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    layer_types = ["conv", "sliding_attention", "full_attention"]
+    target = lfm3.Model(
+        lfm3.ModelConfig(
+            hidden_size=32,
+            intermediate_size=32,
+            num_hidden_layers=len(layer_types),
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=vocab,
+            layer_types=layer_types,
+        )
+    )
+    target.language_model.rollback_speculative_cache = None
+    model = dd.load_dflash_drafter(str(tmp_path), target).model
+
+    loaded = dict(nn.utils.tree_flatten(model.parameters()))
+    for name, value in expected.items():
+        assert mx.array_equal(loaded[name], value).item(), name
+    assert model.config.mask_token_id == 124893
+    assert model.config.rms_norm_eps == 1e-5
+    assert model.rope.traditional is True
 
 
 def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatch):
