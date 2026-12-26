@@ -3,7 +3,7 @@ import hashlib
 import importlib
 import json
 import shutil
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -56,6 +56,9 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
 )
 from omlx.patches.mlx_vlm_glm5_next_compat import (  # noqa: E402
     decode_kernels as glm_kernels,
+)
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (  # noqa: E402
+    apply_mlx_vlm_muse_glimmer_compat_patch,
 )
 from omlx.patches.moe_expert_offload import (  # noqa: E402
     CheckpointExpertStore,
@@ -2764,3 +2767,98 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+
+def _tiny_muse_glimmer(tmp_path):
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer import Model
+    from mlx_vlm.models.muse_glimmer.config import (
+        ModelConfig,
+        TextConfig,
+        VisionConfig,
+    )
+
+    mx.random.seed(19)
+    cfg = ModelConfig(
+        text_config=TextConfig(
+            vocab_size=256,
+            hidden_size=512,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            max_position_embeddings=128,
+            sliding_window=8,
+            layer_types=["sliding_attention", "full_attention"],
+            layer_rope_theta=[10000.0, 0],
+        ),
+        vision_config=VisionConfig(
+            hidden_size=16,
+            intermediate_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=1,
+            patch_size=2,
+            patch_temporal=2,
+            merge_size=2,
+            pos_emb_height=4,
+            pos_emb_width=4,
+            max_position_embeddings=16,
+            layer_types=["full_attention"],
+        ),
+        image_token_id=7,
+        video_token_id=6,
+        out_hidden_size=512,
+        projector_hidden_size=32,
+    )
+    model = Model(cfg)
+    model.eval()
+    weights = {
+        k: v.astype(mx.bfloat16) for k, v in tree_flatten(model.parameters())
+    }
+    mx.eval(weights)
+    source = tmp_path / "src"
+    source.mkdir()
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    (source / "config.json").write_text(json.dumps(asdict(cfg)))
+    tokens = mx.array(
+        [list(range(2, 18)), list(range(18, 34))], dtype=mx.int32
+    )
+    return source, tokens
+
+
+def test_muse_glimmer_oqh_build_serves_trellis_linears(tmp_path, monkeypatch):
+    source, tokens = _tiny_muse_glimmer(tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    out = tmp_path / "oq3h"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        3,
+        hadamard=True,
+        stream_calibration=True,
+        imatrix_num_samples=int(tokens.shape[0]),
+        imatrix_seq_length=int(tokens.shape[1]),
+        sensitivity_map_override={0: 1.0, 1: 1.0},
+    )
+    built = json.loads((out / "config.json").read_text())
+    entries = built[fmt.CONFIG_KEY]["tensors"]
+    assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    assert len(entries) == 16
+    assert not any("vision_tower" in k for k in entries)
+    install_load_hook()
+    v2 = load_vlm_model(out, lazy=False, strict=True)
+    twin = load_vlm_model(_decoded_twin(out, tmp_path / "twin"), lazy=False, strict=True)
+    assert any(isinstance(m, TrellisLinear) for _, m in v2.named_modules())
+    layer0 = v2.language_model.model.layers[0]
+    assert layer0.mlp.gate_proj._group is not None
+    assert layer0.mlp.gate_proj._group[0] is layer0.mlp.up_proj._group[0]
+    for ids in (tokens, tokens[:1, :1], tokens[:1, :8]):
+        assert _rel(v2(ids).logits, twin(ids).logits) < 0.05
+    from omlx.patches import muse_glimmer_loading
+
+    monkeypatch.setattr(muse_glimmer_loading.utils, "load_processor", lambda *a, **kw: None)
+    text_only, _ = muse_glimmer_loading.load_text_only(str(out), lazy=False)
+    assert _rel(text_only(tokens[:1, :4]).logits, v2(tokens[:1, :4]).logits) < 1e-4
