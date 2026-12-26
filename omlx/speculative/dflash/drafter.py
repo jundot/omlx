@@ -1052,8 +1052,11 @@ class DFlashDrafter:
             for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
                 if not n:
                     continue
-                ring_keys[index, :, slots_b, :] = ctx_keys[index, :, :n, :]
-                ring_values[index, :, slots_b, :] = ctx_values[index, :, :n, :]
+                # Keep the batch axis so the slot array is the only advanced
+                # index. Mixed scalar/array indexing reorders axes in MLX 0.33.
+                row = slice(index, index + 1)
+                ring_keys[row, :, slots_b, :] = ctx_keys[row, :, :n, :]
+                ring_values[row, :, slots_b, :] = ctx_values[row, :, :n, :]
             new_keys.append(ring_keys)
             new_values.append(ring_values)
 

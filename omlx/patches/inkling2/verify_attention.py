@@ -132,6 +132,11 @@ _PASS1 = r"""
       sums[o_row * BLOCKS + block] = sum_exp_score;
       maxs[o_row * BLOCKS + block] = max_score;
     }
+    // MLX 0.33 stores FP16 block means to avoid overflowing partials.
+    if constexpr (metal::is_same_v<T, half>) {
+      float inv = sum_exp_score > 0 ? 1.0f / sum_exp_score : 0.0f;
+      for (int j = 0; j < VP; j++) o[j] *= inv;
+    }
     for (int j = 0; j < VP; j++) {
       out[j] = static_cast<T>(o[j]);
     }
@@ -237,6 +242,11 @@ _PASS1_SHARED = r"""
         maxs[o_row * BLOCKS + block] = max_score[r];
       }
       device T* out = partials + o_row * BLOCKS * V + block * V + int(lane) * VP;
+      // MLX 0.33 stores FP16 block means to avoid overflowing partials.
+      if constexpr (metal::is_same_v<T, half>) {
+        float inv = sum_exp_score[r] > 0 ? 1.0f / sum_exp_score[r] : 0.0f;
+        for (int j = 0; j < VP; j++) o[r][j] *= inv;
+      }
       for (int j = 0; j < VP; j++) {
         out[j] = static_cast<T>(o[r][j]);
       }
@@ -277,6 +287,9 @@ _PASS2 = r"""
     sum_exp_score = simd_sum(sum_exp_score);
     for (int b = 0; b < blocks / BN; ++b) {
       float factor = fast::exp(mp[simd_gid] - max_score);
+      if constexpr (metal::is_same_v<T, half>) {
+        factor *= sp[simd_gid];
+      }
       for (int i = 0; i < EPT; i++) {
         o[i] += factor * static_cast<float>(pp[i]);
       }
