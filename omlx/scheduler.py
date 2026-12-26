@@ -2740,6 +2740,11 @@ class Scheduler:
     """
 
     _DEFERRED_CLEAR_DELAY: int = 8
+    # Prefill boundary snapshots stay in RAM (no staging write) only while
+    # they total at most this much and usage stays this far below the soft
+    # limit. They are spilled before any throttle, rejection or reclaim.
+    _BOUNDARY_SNAPSHOT_RAM_MAX_BYTES: int = 2 * 1024**3
+    _BOUNDARY_SNAPSHOT_RAM_MARGIN_BYTES: int = 4 * 1024**3
     _GENERATION_OVERFLOW_PATTERN = "__next_prime overflow"
     _MAX_GENERATION_OVERFLOW_RETRIES = 1
 
@@ -6098,6 +6103,10 @@ class Scheduler:
             # prevents.
             if current + per_token * requested <= target:
                 return requested
+            if Scheduler._spill_boundary_snapshots(self):
+                current = self._current_usage_bytes()
+                if current + per_token * requested <= target:
+                    return requested
             maybe_raise_eviction = getattr(
                 self, "_raise_prefill_eviction_if_available", None
             )
@@ -7066,6 +7075,7 @@ class Scheduler:
         Returns:
             ``max(active, phys_footprint)`` after reclaim.
         """
+        Scheduler._spill_boundary_snapshots(self)
         Scheduler._clear_cache(self)
         return self._current_usage_bytes()
 
@@ -13365,7 +13375,25 @@ class Scheduler:
         if not self._pending_pressure_clear:
             return False
         self._pending_pressure_clear = False
+        Scheduler._spill_boundary_snapshots(self)
         return True
+
+    def _spill_boundary_snapshots(self) -> bool:
+        store = self._boundary_snapshot_store
+        return store is not None and store.spill_ram_held() > 0
+
+    def _boundary_snapshot_ram_headroom(self, nbytes: int) -> bool:
+        held = self._boundary_snapshot_store.ram_held_bytes
+        if held + nbytes > self._BOUNDARY_SNAPSHOT_RAM_MAX_BYTES:
+            return False
+        if self._memory_limit_bytes <= 0:
+            return True
+        return (
+            self._current_usage_bytes()
+            + nbytes
+            + self._BOUNDARY_SNAPSHOT_RAM_MARGIN_BYTES
+            <= self._memory_limit_bytes
+        )
 
     def _process_pending_reclaim(self) -> None:
         """Drain a deferred idle reclaim request (inference-thread side).
@@ -13920,13 +13948,10 @@ class Scheduler:
 
         # A request resumed after an eviction pause keeps its prompt cache.
         # Capacity reserved there already holds part of the KV priced below.
-        current = max(
-            0,
-            self._current_usage_bytes()
-            - _reserved_spare_bytes(
-                getattr(request, "prompt_cache", None), prompt_tokens
-            ),
+        reserved = _reserved_spare_bytes(
+            getattr(request, "prompt_cache", None), prompt_tokens
         )
+        current = max(0, self._current_usage_bytes() - reserved)
         est = self._admission_estimate(
             num_prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
@@ -13936,6 +13961,17 @@ class Scheduler:
             return None  # can't estimate, skip
 
         hard_limit = self._admission_limit_bytes()
+        if (
+            est.estimated > hard_limit
+            or self._preflight_safety_rejection(est=est, current_usage_bytes=current)
+            is not None
+        ) and Scheduler._spill_boundary_snapshots(self):
+            current = max(0, self._current_usage_bytes() - reserved)
+            est = self._admission_estimate(
+                num_prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                current=current,
+            )
         peak = est.kv_exact + est.transient
 
         if est.estimated > hard_limit:
@@ -18190,6 +18226,7 @@ class Scheduler:
                             if self.config.gdn_ssd_split_enabled
                             else "fp32"
                         ),
+                        ram_headroom_fn=self._boundary_snapshot_ram_headroom,
                     )
                     if self.block_aware_cache is not None:
                         self.block_aware_cache.set_gdn_checkpoint_loader(
@@ -18495,6 +18532,14 @@ class Scheduler:
                     self._boundary_snapshot_store.pending_peak_bytes
                 ),
                 "backpressure_ms": self._boundary_snapshot_store.backpressure_ms,
+                "ram_held_bytes": self._boundary_snapshot_store.ram_held_bytes,
+                "ram_held_peak_bytes": (
+                    self._boundary_snapshot_store.ram_held_peak_bytes
+                ),
+                "ram_held_total": self._boundary_snapshot_store.ram_held_total,
+                "disk_bytes_written": (
+                    self._boundary_snapshot_store.disk_bytes_written
+                ),
                 "state_dtype": (
                     self._boundary_snapshot_store.gdn_sidecar_state_dtype
                 ),

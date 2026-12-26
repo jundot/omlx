@@ -162,6 +162,7 @@ def _throttle_ctx(
         # Dedupes the once-per-request INFO throttle notice.
         _throttle_notified_requests=set(),
         _prefill_transient_tracker=tracker,
+        _boundary_snapshot_store=None,
         memory_monitor=monitor,
         _PREFILL_STEP_TIERS=Scheduler._PREFILL_STEP_TIERS,
         _PREFILL_HEADROOM_SAFETY=Scheduler._PREFILL_HEADROOM_SAFETY,
@@ -263,6 +264,44 @@ def test_adaptive_throttle_requests_eviction_before_shrinking():
     # The third time the request does not loop on eviction; it throttles.
     result = _call(ns, 2048)
     assert result < 2048
+
+
+def test_adaptive_throttle_spills_ram_held_snapshots_before_throttling():
+    ns = _throttle_ctx(
+        current=50 * _GB,
+        hard=58 * _GB,
+        samples_bpt=2 * 1024**2,
+    )
+    ns._fake_current = 50 * _GB
+    request = SimpleNamespace(prefill_eviction_retries=0)
+    ns.requests = {"r": request}
+    ns.config = SimpleNamespace(model_name="model-b")
+    ns._raise_prefill_eviction_if_available = (
+        Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
+    )
+    spills = []
+
+    def _spill():
+        spills.append(ns._fake_current)
+        ns._fake_current = 40 * _GB
+        return 10 * _GB
+
+    ns._boundary_snapshot_store = SimpleNamespace(spill_ram_held=_spill)
+
+    with (
+        patch.object(sched_mod.mx, "get_active_memory", return_value=0),
+        patch.object(
+            sched_mod, "get_phys_footprint", side_effect=lambda: ns._fake_current
+        ),
+    ):
+        result = Scheduler._adaptive_chunk_size(
+            ns, 2048, request_id="r", loop_label="test"
+        )
+
+    assert result == 2048
+    assert spills == [50 * _GB]
+    assert request.prefill_eviction_retries == 0
+    assert ns._throttle_notified_requests == set()
 
 
 def _guard_call(ns, n, kv_len=0, *, gathered_core=False):
