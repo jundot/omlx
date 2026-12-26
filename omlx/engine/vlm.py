@@ -119,6 +119,7 @@ from .lfm3_realtime import LFM3VoiceBackend
 from .lfm3_speech import SPEECH_MODEL_TYPES, LFM3Speech
 from .qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from .realtime_voice import RealtimeVoiceError, RealtimeVoiceSession
+from .vision_slices import VisionSliceLane, vision_slicer_for
 
 logger = logging.getLogger(__name__)
 
@@ -1954,6 +1955,7 @@ class VLMBatchedEngine(BaseEngine):
         self._grammar_compiler_init_attempted = False
         self._vision_cache = None
         self._vision_cache_enabled = True
+        self._vision_slice_lane: VisionSliceLane | None = None
         # Holds the loaded gemma4_assistant drafter when vlm_mtp_enabled.
         # Phase 2A: attached but not yet wired into the decode path.
         self._vlm_mtp_drafter: Any | None = None
@@ -2832,6 +2834,17 @@ class VLMBatchedEngine(BaseEngine):
         await self._engine.engine.start()
 
         scheduler = self._engine.engine.scheduler
+        vit = None
+        if self._vision_cache is not None:
+            vit = vision_slicer_for(self._vlm_model, self.model_type, self._processor)
+        if vit is not None:
+            self._vision_slice_lane = VisionSliceLane(
+                vit,
+                executor=self._engine._mlx_executor,
+                scheduler=scheduler,
+                cache=self._vision_cache,
+                model_name=self._model_name,
+            )
         stage_adapter = stage_adapter_for(self.model_type, "vlm", self._model_name)
         if stage_adapter is not None:
             self._prefill_helper = PrefillHelperManager(
@@ -3259,6 +3272,7 @@ class VLMBatchedEngine(BaseEngine):
             except Exception:
                 logger.warning("Error closing vision feature cache", exc_info=True)
             self._vision_cache = None
+        self._vision_slice_lane = None
 
         # Drop wrapper-side references before EngineCore.close() performs its
         # final worker-thread MLX reclaim. Otherwise the VLM wrapper can keep
@@ -5643,6 +5657,7 @@ class VLMBatchedEngine(BaseEngine):
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
+        await self._encode_new_images_in_slices(messages, kwargs)
         (
             prompt,
             vlm_embeds,
@@ -5903,6 +5918,7 @@ class VLMBatchedEngine(BaseEngine):
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
+        await self._encode_new_images_in_slices(messages, kwargs)
         (
             prompt,
             vlm_embeds,
@@ -6011,6 +6027,32 @@ class VLMBatchedEngine(BaseEngine):
 
         return messages
 
+    def _request_media_and_hashes(
+        self, messages: list[dict[str, Any]]
+    ) -> tuple[tuple, list[str], str]:
+        media = self._extract_request_media(messages)
+        images = media[2]
+        if not images:
+            return media, [], ""
+        return media, compute_per_image_hashes(images), image_hash_prefixes(images)[-1]
+
+    async def _encode_new_images_in_slices(
+        self, messages: list[dict[str, Any]], kwargs: dict
+    ) -> None:
+        lane = self._vision_slice_lane
+        if lane is None or isinstance(
+            kwargs.get("_prepared_prompt"), _VLMPreparedPrompt
+        ):
+            return
+        loop = asyncio.get_running_loop()
+        media, hashes, whole_hash = await loop.run_in_executor(
+            None, self._request_media_and_hashes, messages
+        )
+        kwargs["_vlm_request_media"] = media
+        _, _, images, audio, videos = media
+        if images and not audio and not videos:
+            await lane.encode(images, hashes, whole_hash)
+
     def _extract_request_media(
         self, messages: list[dict[str, Any]]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list, list, list[str]]:
@@ -6095,11 +6137,14 @@ class VLMBatchedEngine(BaseEngine):
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
         prepared = kwargs.pop("_prepared_prompt", None)
+        request_media = kwargs.pop("_vlm_request_media", None)
         if isinstance(prepared, _VLMPreparedPrompt):
             return prepared.token_ids, None, None, None, 0, []
 
         media_messages, text_messages, images, audio, videos = (
-            self._extract_request_media(messages)
+            request_media
+            if request_media is not None
+            else self._extract_request_media(messages)
         )
         model_type = self.model_type or _read_config_model_type(self._model_name)
 
