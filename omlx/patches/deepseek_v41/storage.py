@@ -17,11 +17,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from omlx.custom_kernels.quant_matmul import fast as quant_kernels
 
 RESIDENT_READ_BYTES = 8 * 1024 * 1024
 # safetensors dtype tag -> numpy transport dtype (bf16 travels as raw uint16).
@@ -37,8 +39,17 @@ SAFETENSORS_NUMPY_DTYPES = {
     "F8_E4M3FN": "u1",
     "F8_E8M0FNU": "u1",
 }
+_MLX_DTYPES = {
+    "BF16": mx.bfloat16,
+    "F16": mx.float16,
+    "F32": mx.float32,
+    "U32": mx.uint32,
+    "U8": mx.uint8,
+    "I8": mx.int8,
+}
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 PAGE_IO_WORKERS = 48
+_READ_ROWS = getattr(quant_kernels._ext, "read_rows", None)
 _PAGE_IO_POOL = ThreadPoolExecutor(
     max_workers=PAGE_IO_WORKERS, thread_name_prefix="v41-page-io"
 )
@@ -170,6 +181,36 @@ class TensorFile:
             first, last = offsets // PAGE_SIZE, (offsets + row_bytes - 1) // PAGE_SIZE
             for page in np.unique(np.concatenate((first, last))).tolist():
                 self._mapping.madvise(mmap.MADV_WILLNEED, page * PAGE_SIZE, PAGE_SIZE)
+
+    def tensor_bytes(self, key):
+        start, end = self.header[key]["data_offsets"]
+        return end - start
+
+    def fill_file_cache(self, key):
+        """Read ``key`` once, so that its rows come from the evictable file cache."""
+        with self._lock:
+            if self._mapping is None:
+                return
+            fd = os.dup(self._file.fileno())
+            start, end = (self._start + o for o in self.header[key]["data_offsets"])
+        block = bytearray(RESIDENT_READ_BYTES)
+        try:
+            for offset in range(start, end, len(block)):
+                if self._mapping is None or not os.preadv(fd, [block], offset):
+                    return
+        finally:
+            os.close(fd)
+        with self._lock:
+            if self._mapping is not None:
+                self._pages_seen()[start // PAGE_SIZE : (end - 1) // PAGE_SIZE + 1] = 1
+
+    def row_offsets(self, key, rows):
+        """Where ``rows`` of ``key`` lie: (file descriptor, file offsets, bytes a row)."""
+        entry = self.header[key]
+        start, end = entry["data_offsets"]
+        row_bytes = (end - start) // entry["shape"][0]
+        offsets = self._start + start + np.asarray(rows).reshape(-1) * row_bytes
+        return self._file.fileno(), offsets.tolist(), row_bytes
 
     def read(self, key, rows=None, *, metal_backed=False):
         with self._lock:
@@ -308,16 +349,20 @@ class TensorFile:
 
     def _unseen_rows(self, rows, base, row_bytes):
         """Unseen pages and a mask of rows touching any of those pages."""
+        seen = self._pages_seen()
+        offsets = base + rows.reshape(-1) * row_bytes
+        first = offsets // PAGE_SIZE
+        last = (offsets + row_bytes - 1) // PAGE_SIZE
+        cold = (seen[first] == 0) | (seen[last] == 0)
+        pages = np.unique(np.concatenate((first[cold], last[cold])))
+        return pages[seen[pages] == 0], cold
+
+    def _pages_seen(self):
         if self._seen_pages is None:
             self._seen_pages = np.zeros(
                 (self._file_size + PAGE_SIZE - 1) // PAGE_SIZE, dtype=np.uint8
             )
-        offsets = base + rows.reshape(-1) * row_bytes
-        first = offsets // PAGE_SIZE
-        last = (offsets + row_bytes - 1) // PAGE_SIZE
-        cold = (self._seen_pages[first] == 0) | (self._seen_pages[last] == 0)
-        pages = np.unique(np.concatenate((first[cold], last[cold])))
-        return pages[self._seen_pages[pages] == 0], cold
+        return self._seen_pages
 
     def close(self):
         with self._lock:
@@ -329,7 +374,17 @@ class TensorFile:
             self._file.close()
 
 
+def _decode_bytes(raw, dtype):
+    if dtype.startswith("F8_E4M3"):
+        return mx.from_fp8(raw, dtype=mx.float32)
+    if dtype.startswith("F8_E8M0"):
+        return mx.view(raw.astype(mx.uint32) << 23, mx.float32)
+    return mx.view(raw, _MLX_DTYPES[dtype])
+
+
 def decode_array(raw, dtype):
+    if isinstance(raw, mx.array):
+        return _decode_bytes(raw, dtype)
     if dtype == "BF16":
         return mx.array((raw.astype(np.uint32) << 16).view(np.float32)).astype(
             mx.bfloat16
@@ -429,6 +484,7 @@ class DiskEngramEmbedding(nn.Module):
         self._closed = False
         self._resident = None
         self._prefetched = None
+        self._started = None
 
     def make_resident(self):
         """Keep packed tensors in Metal-managed RAM with shared CPU views."""
@@ -451,6 +507,11 @@ class DiskEngramEmbedding(nn.Module):
             if self._scales is not self._weights:
                 self._scales.close()
 
+    def scale_tensors(self):
+        """``(file, key)`` of the tensors that hold a few bytes for every row."""
+        keys = (self._scale_key, self._bias_key)
+        return [(self._scales, key) for key in keys if key is not None]
+
     def selected_bytes(self, rows):
         total = 0
         for reader, key in (
@@ -463,6 +524,28 @@ class DiskEngramEmbedding(nn.Module):
                 start, end = entry["data_offsets"]
                 total += (end - start) // entry["shape"][0] * rows
         return total
+
+    def start(self, ids):
+        """Start reading a decode-sized lookup for the next __call__ with the same ids, which
+        then returns without waiting for the file. False if this table cannot."""
+        host = np.asarray(ids, dtype=np.int64)
+        if _READ_ROWS is None or host.size > ADVISE_MAX_ROWS:
+            return False
+        with self._lock:
+            if self._closed or self._resident is not None:
+                return False
+            if self._started is None or not np.array_equal(self._started[0], host):
+                pairs = (
+                    (self._weights, self._weight_key),
+                    (self._scales, self._scale_key),
+                    (self._scales, self._bias_key),
+                )
+                pairs = [(reader, key) for reader, key in pairs if key is not None]
+                raw = _READ_ROWS([reader.row_offsets(key, host) for reader, key in pairs])
+                mx.async_eval(raw)
+                tags = [reader.header[key]["dtype"] for reader, key in pairs]
+                self._started = host, list(zip(raw, tags))
+            return True
 
     def _read_rows(self, host):
         with self._lock:
@@ -500,7 +583,10 @@ class DiskEngramEmbedding(nn.Module):
     def __call__(self, indices):
         host = np.asarray(indices).astype(np.int64)
         pending, self._prefetched = self._prefetched, None
-        if pending is not None:
+        started, self._started = self._started, None
+        if started is not None and np.array_equal(started[0], host):
+            data = started[1]
+        elif pending is not None:
             requested, future = pending
             data = future.result()
             if not np.array_equal(requested, host):
@@ -518,6 +604,29 @@ class DiskEngramEmbedding(nn.Module):
             self._weights.close()
             if self._scales is not self._weights:
                 self._scales.close()
+
+
+SCALE_CACHE_SHARE = 8
+
+
+def cache_scales(embeds, free_bytes):
+    """Fill the file cache with the tables' scales on a thread of its own, if they
+    take a small enough share of ``free_bytes`` to stay there.
+
+    A cold row costs one page read for its weights and one for each of its scales.
+    """
+    tensors = [t for embed in embeds for t in embed.scale_tensors()]
+    size = sum(file.tensor_bytes(key) for file, key in tensors)
+    if size > free_bytes // SCALE_CACHE_SHARE:
+        return None
+
+    def fill():
+        for file, key in tensors:
+            file.fill_file_cache(key)
+
+    thread = Thread(target=fill, name="v41-engram-scales", daemon=True)
+    thread.start()
+    return thread
 
 
 # Include packed rows and their IDs for wider prefill chunks. Only one read
