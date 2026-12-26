@@ -1216,6 +1216,18 @@ def test_wide_block_is_drafted_only_with_the_default_block_size():
     assert wide._next_block([state]) == wide.block_size
 
 
+@pytest.mark.parametrize(
+    ("tensor_units", "blocks"), [(True, [8, 8, 8, 8]), (False, [8, 6, 3, 3])]
+)
+def test_a_group_shares_its_draft_rows(monkeypatch, tensor_units, blocks):
+    monkeypatch.setattr(dd.drafter, "is_nax_available", lambda: tensor_units)
+    drafter = dd.DFlashDrafter(
+        _tiny_drafter().model, block_size=16, sizes_verify=True, source_path="tiny"
+    )
+    state = SimpleNamespace(shares_rows=True)
+    assert [drafter._next_block([state] * n) for n in (2, 4, 8, 16)] == blocks
+
+
 def test_conv_kernel_matches_grouped_dynamic_convolve():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
         GroupedDynamicCausalConv,

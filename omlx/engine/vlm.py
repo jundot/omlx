@@ -2314,6 +2314,7 @@ class VLMBatchedEngine(BaseEngine):
                         a8_prefill_min_tokens=int(
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
+                        pack_head=True,
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
@@ -5639,7 +5640,6 @@ class VLMBatchedEngine(BaseEngine):
                 cached_tokens=0,
             )
 
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5650,13 +5650,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5906,11 +5900,6 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # Run vision encoding on the MLX executor thread to avoid blocking
-        # the event loop.  Blocking here (synchronous mx.eval) prevents
-        # uvicorn from managing HTTP keep-alive connections, causing
-        # TransferEncodingError on the next request (issue #80).
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5921,13 +5910,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region from token dropping.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -6081,6 +6064,18 @@ class VLMBatchedEngine(BaseEngine):
             self._tokenizer,
             image_token,
             f"{request_text}\n{self._tokenizer.chat_template or ''}",
+        )
+
+    async def _chat_inputs(self, messages, tools, kwargs):
+        if isinstance(kwargs.get("_prepared_prompt"), _VLMPreparedPrompt):
+            return self._process_chat_messages(messages, tools, kwargs)
+        # uvicorn: a blocked event loop breaks keep-alive connections (issue #80).
+        return await asyncio.get_running_loop().run_in_executor(
+            self._engine._mlx_executor,
+            self._process_chat_messages,
+            messages,
+            tools,
+            kwargs,
         )
 
     def _process_chat_messages(
