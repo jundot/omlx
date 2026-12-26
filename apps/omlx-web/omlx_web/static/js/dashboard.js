@@ -7510,9 +7510,8 @@
                     && this.themeContrastFailures.length === 0;
             },
 
-            // Column chrome follows the theme in use, so the light and dark
-            // columns read as part of the page; swatches and hex fields still
-            // show each mode's own colour.
+            // Column chrome follows the active theme; swatches and hex fields
+            // keep each mode's own colour.
             themeModeColor(_mode, token) {
                 return this.themeTokenColor(this.activeTheme, token);
             },
