@@ -205,6 +205,106 @@ _SCHEMA_STRING_TYPES = {"string", "str", "text", "varchar", "char", "enum"}
 _SCHEMA_BOOL_TYPES = {"boolean", "bool", "binary"}
 _SCHEMA_CONTAINER_TYPES = {"object", "array", "arr"}
 _SCHEMA_INT_PREFIXES = ("int", "uint", "long", "short", "unsigned")
+_MAX_SAFE_INT_FLOAT = 9_007_199_254_740_992.0
+
+
+def _whole_float_to_int(value: Any) -> Any:
+    if (
+        isinstance(value, float)
+        and math.isfinite(value)
+        and value.is_integer()
+        and abs(value) <= _MAX_SAFE_INT_FLOAT
+    ):
+        return int(value)
+    return value
+
+
+def _declared_schema_types(spec: Any) -> list[str]:
+    if not isinstance(spec, dict):
+        return []
+    raw = spec.get("type")
+    if isinstance(raw, str):
+        return [raw.strip().lower()]
+    if isinstance(raw, list):
+        return [t.strip().lower() for t in raw if isinstance(t, str)]
+    alts = _union_keyword_types(spec)
+    return [t.strip().lower() for t in alts] if alts else []
+
+
+def _schema_numeric_flags(spec: Any) -> tuple[bool, bool, bool]:
+    types = _declared_schema_types(spec)
+    allows_int = any(t.startswith(_SCHEMA_INT_PREFIXES) for t in types)
+    allows_num = any(t.startswith(("num", "float")) for t in types)
+    allows_str = any(t in _SCHEMA_STRING_TYPES for t in types)
+    return allows_int, allows_num, allows_str
+
+
+def coerce_numeric_scalar(raw: str, spec: Any) -> tuple[bool, Any]:
+    """Parse a numeric scalar string per schema, converting whole floats to int."""
+    allows_int, allows_num, allows_str = _schema_numeric_flags(spec)
+    if not (allows_int or allows_num):
+        return False, raw
+    candidate = raw.strip()
+    if (
+        not allows_str
+        and len(candidate) >= 2
+        and candidate[0] == '"'
+        and candidate[-1] == '"'
+    ):
+        try:
+            unwrapped = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
+            unwrapped = None
+        if isinstance(unwrapped, str):
+            candidate = unwrapped.strip()
+    try:
+        parsed = json.loads(
+            candidate, parse_float=_finite_float, parse_constant=_reject_constant
+        )
+    except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
+        return False, raw
+    if isinstance(parsed, bool):
+        return False, raw
+    if isinstance(parsed, int):
+        return True, parsed
+    if isinstance(parsed, float):
+        whole = _whole_float_to_int(parsed)
+        if isinstance(whole, int):
+            return True, whole
+        if allows_num:
+            return True, parsed
+    return False, raw
+
+
+def normalize_tool_call_numeric_arguments(
+    tool_calls: list[ToolCall] | None, tools: list[Any] | None
+) -> None:
+    """Convert whole float tool-call arguments to int for numeric schema parameters."""
+    if not tool_calls or not tools:
+        return
+    for tc in tool_calls:
+        props = _tool_param_properties(tc.function.name, tools)
+        if not props:
+            continue
+        try:
+            parsed = json.loads(tc.function.arguments)
+        except (json.JSONDecodeError, ValueError, TypeError, *_DEEP_NEST_ERRORS):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        changed = False
+        for key, value in parsed.items():
+            if not isinstance(value, float):
+                continue
+            allows_int, allows_num, _ = _schema_numeric_flags(props.get(key))
+            if not (allows_int or allows_num):
+                continue
+            coerced = _whole_float_to_int(value)
+            if isinstance(coerced, int):
+                parsed[key] = coerced
+                changed = True
+        if changed:
+            tc.function.arguments = json.dumps(parsed, ensure_ascii=False)
 
 
 def _is_container_type(ptype: Any) -> bool:
@@ -374,6 +474,9 @@ def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
             lowered = stripped.lower()
             if lowered in ("true", "false"):
                 return lowered == "true"
+        ok, coerced = coerce_numeric_scalar(val, spec)
+        if ok:
+            return coerced
         try:
             decoded = json.loads(val)
         except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
@@ -406,17 +509,10 @@ def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
         lowered = val.strip().lower()
         if lowered in ("true", "false"):
             return lowered == "true"
-    if ptype.startswith(_SCHEMA_INT_PREFIXES):
-        try:
-            return int(val.strip())
-        except ValueError:
-            pass
-    elif ptype.startswith(("num", "float")):
-        try:
-            num = float(val.strip())
-            return int(num) if num == int(num) else num
-        except (ValueError, OverflowError):
-            pass
+    if ptype.startswith(_SCHEMA_INT_PREFIXES) or ptype.startswith(("num", "float")):
+        ok, coerced = coerce_numeric_scalar(val, spec)
+        if ok:
+            return coerced
     is_container = _is_container_type(ptype)
     try:
         decoded = json.loads(val, strict=False)
@@ -2298,6 +2394,7 @@ def parse_tool_calls(
     )
     if tool_calls and getattr(tokenizer, "tool_call_start", None) != "<｜DSML｜ calls>":
         _remap_tool_call_names(tool_calls, tools)
+    normalize_tool_call_numeric_arguments(tool_calls, tools)
     return cleaned_text, tool_calls
 
 

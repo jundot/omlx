@@ -41,6 +41,7 @@ from omlx.api.tool_calling import (
     _strip_marker_spans,
     _wrap_naked_function_calls,
     build_json_system_prompt,
+    coerce_numeric_scalar,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
     extract_json_from_text,
@@ -6010,7 +6011,7 @@ def test_qwen_parameter_is_not_decoded_twice(monkeypatch, spec):
         (["string", "null"], '"123"', "123"),
         (["string", "null"], "null", None),
         (["number", "null"], "1.25", 1.25),
-        (["integer", "null"], "1.0", 1.0),
+        (["integer", "null"], "1.0", 1),
         (["string", "integer"], "1.25", "1.25"),
         (["string"], "null", "null"),
         (["string", "null"], '"null"', "null"),
@@ -6296,3 +6297,80 @@ def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
+
+
+def test_whole_floats_in_numeric_tool_arguments_become_integers():
+    props = {
+        "timeout_ms": {"type": "number"},
+        "retries": {"type": "integer"},
+        "opt_ms": {"type": ["number", "null"]},
+        "any_ms": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+        "str_or_num": {"type": ["string", "number"]},
+    }
+    for key, raw, expected in [
+        ("timeout_ms", "120000", 120000),
+        ("timeout_ms", "120000.0", 120000),
+        ("timeout_ms", '"300000.0"', 300000),
+        ("timeout_ms", "0.5", 0.5),
+        ("timeout_ms", "1e20", 1e20),
+        ("timeout_ms", "inf", "inf"),
+        ("retries", "3.0", 3),
+        ("opt_ms", "60000.0", 60000),
+        ("any_ms", "90000.0", 90000),
+        ("str_or_num", '"300000.0"', "300000.0"),
+        ("str_or_num", "04524", "04524"),
+    ]:
+        got = _coerce_param_value(raw, key, props, "wait_agent")
+        assert got == expected and type(got) is type(expected)
+
+    assert coerce_numeric_scalar("1e400", {"type": "number"}) == (False, "1e400")
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "multi_agent_v1__wait_agent",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "targets": {"type": "array", "items": {"type": "string"}},
+                        "timeout_ms": {"type": "number"},
+                        "retries": {"type": "integer"},
+                        "opt_ms": {"type": ["number", "null"]},
+                        "ratio": {"type": "number"},
+                    },
+                },
+            },
+        }
+    ]
+
+    _, qwen_calls = parse_tool_calls(
+        "<tool_call><function=multi_agent_v1__wait_agent>"
+        "<parameter=retries>3.0</parameter>"
+        "<parameter=opt_ms>120000.0</parameter>"
+        "</function></tool_call>",
+        _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder"),
+        tools,
+    )
+    assert qwen_calls and len(qwen_calls) == 1
+    qwen_args = json.loads(qwen_calls[0].function.arguments)
+    assert qwen_args == {"retries": 3, "opt_ms": 120000}
+    assert type(qwen_args["retries"]) is int and type(qwen_args["opt_ms"]) is int
+
+    _, mistral_calls = parse_tool_calls(
+        '[TOOL_CALLS]multi_agent_v1__wait_agent[ARGS]'
+        '{"targets":["a"],"timeout_ms":120000.0,"ratio":0.5,"untyped":2.0}',
+        _qwen_parser_tokenizer("mlx_lm.tool_parsers.mistral"),
+        tools,
+    )
+    assert mistral_calls and len(mistral_calls) == 1
+    mistral_args = json.loads(mistral_calls[0].function.arguments)
+    assert mistral_args == {
+        "targets": ["a"],
+        "timeout_ms": 120000,
+        "ratio": 0.5,
+        "untyped": 2.0,
+    }
+    assert type(mistral_args["timeout_ms"]) is int
+    assert type(mistral_args["ratio"]) is float
+    assert type(mistral_args["untyped"]) is float

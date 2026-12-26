@@ -1632,6 +1632,61 @@ class TestMuseGlimmerOutputParserSession:
         assert args["obj"] == {"a": 1}
         assert args["text"] == 'multi\nline "quoted"\n'
 
+    def test_atem_numeric_schema_writes_whole_floats_as_integers(self):
+        token_map = {
+            1: " to=wait_agent",
+            2: "<|message|>",
+            3: (
+                '<atem:function_calls>\n<atem:invoke name="wait_agent">\n'
+                '<atem:parameter name="timeout_ms">120000</atem:parameter>\n'
+                '<atem:parameter name="alt_ms">120000.0</atem:parameter>\n'
+                '<atem:parameter name="quoted_ms">"300000.0"</atem:parameter>\n'
+                '<atem:parameter name="ratio">0.5</atem:parameter>\n'
+                '<atem:parameter name="retries">3.0</atem:parameter>\n'
+                '<atem:parameter name="opt_ms">60000.0</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            4: "<|eot|>",
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "wait_agent",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "timeout_ms": {"type": "number"},
+                            "alt_ms": {"type": "number"},
+                            "quoted_ms": {"type": "number"},
+                            "ratio": {"type": "number"},
+                            "retries": {"type": "integer"},
+                            "opt_ms": {"type": ["number", "null"]},
+                        },
+                    },
+                },
+            }
+        ]
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        _, _, stopped, final = self._run(session, [1, 2, 3, 4])
+
+        assert stopped
+        raw_args = final.tool_calls[0]["arguments"]
+        args = json.loads(raw_args)
+        assert args == {
+            "timeout_ms": 120000,
+            "alt_ms": 120000,
+            "quoted_ms": 300000,
+            "ratio": 0.5,
+            "retries": 3,
+            "opt_ms": 60000,
+        }
+        for key in ("timeout_ms", "alt_ms", "quoted_ms", "retries", "opt_ms"):
+            assert type(args[key]) is int
+        assert type(args["ratio"]) is float
+        assert '"timeout_ms":120000,' in raw_args
+
     def test_atem_schema_keeps_numeric_strings(self):
         token_map = {
             1: " to=get_weather",
