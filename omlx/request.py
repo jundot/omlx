@@ -206,6 +206,8 @@ class Request:
     output_text: str = ""
     generation_started_at: Optional[float] = None
     prefill_started_at: Optional[float] = None
+    # Scheduler prefill token count at which this prompt would finish if it ran alone.
+    prefill_due: int = 0
     last_activity_at: Optional[float] = None
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()

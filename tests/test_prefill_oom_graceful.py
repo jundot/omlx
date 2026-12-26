@@ -1446,6 +1446,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
     ns._decode_time_owed_s = 0.0
     ns._decode_activity_key = "test-engine"
     ns._prefill_tps_best = None
+    ns._chunk_prefilled_tokens = 0
     for _name in (
         "_prefill_step_size_for_progress",
         "_base_prefill_step_size",
