@@ -49,6 +49,10 @@ Missing experts are read by 12 threads, with at most 48 experts' reads in flight
 
 ## Performance
 
+On a NAX Mac with at least 64 GB of memory, speed priority lets offloaded Mistral Large 5 process 16,384 tokens per prefill step. Attention and routing keep the configured chunk size. Compatible chunks share a pass over the expert weights. A short final chunk runs separately if it would otherwise use a different expert kernel.
+
+With the prefix cache enabled, select speed priority before loading the model. Switching later keeps the existing cache block size, which limits the step until reload.
+
 `gemma-4-26b-a4b-it-4bit`, 585-token prompt, 256 generated tokens, warm
 cache (second request; the cold first request additionally pays the initial
 fill):
@@ -118,7 +122,7 @@ For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-F
 
 Each trellis slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
 
-Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, quantized `w1` and `w2` projections in every routed backbone layer. The resident fraction applies to these experts. Shared experts, routers, attention and the latent projections stay in memory.
+Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, quantized `w1` and `w2` projections in every routed backbone layer. The resident fraction applies to these experts. Shared experts, routers, attention and the latent projections stay in memory. With Lightning MTP enabled, the bundled draft head also stays resident. Verification covers up to eight rows, including the confirmed token.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
 

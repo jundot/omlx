@@ -8,8 +8,9 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ...custom_kernels.nax_skinny_qmm import gpu_cores
-from .config import TextConfig
-from .kernels import rms_norm_gated_64
+from .. import qwen35_verify_qmm
+from .config import MAX_VERIFY_ROWS, TextConfig
+from .kernels import decode_exact_linear, rms_norm_gated_64
 
 _GDP_METAL_SOURCE = """
     // 8 lanes per value row -> 4 rows in parallel per simdgroup (32 threads/tg).
@@ -524,7 +525,8 @@ def gdp_recurrence(
     For two or more tokens whose threadgroups fit in one resident wave, a
     token-step kernel solves each token's Householder substeps together (one
     cross-lane reduction per token); otherwise the 8-lane-per-row
-    register-resident kernel runs.
+    register-resident kernel runs. Row-exact verification always uses the
+    serial Householder updates of single-token decode.
     """
     batch, seq_len, n_heads, head_k = q.shape
     h_steps = k.shape[3]
@@ -539,7 +541,10 @@ def gdp_recurrence(
         state_in = mx.zeros((batch, n_heads, head_v, head_k), dtype=mx.float32)
     else:
         state_in = state.astype(mx.float32)
-    if _use_wy(batch, seq_len, n_heads, head_k, head_v):
+    if (
+        _use_wy(batch, seq_len, n_heads, head_k, head_v)
+        and not qwen35_verify_qmm.is_row_exact_armed()
+    ):
         return _gdp_wy(q, k, v, g, beta, state_in, mask, return_all_states)
 
     k_chunks = head_k // 32
@@ -671,11 +676,11 @@ class MistralGDPAttention(nn.Module):
     ) -> mx.array:
         batch, seq_len, _ = x.shape
 
-        qkv_gate = self.wqkv_gate(x)
+        qkv_gate = decode_exact_linear(self.wqkv_gate, x)
         mixed_qkv = qkv_gate[..., : self.conv_dim]
         gate = qkv_gate[..., self.conv_dim :]
 
-        decay_beta = self.w_decay_beta(x)
+        decay_beta = decode_exact_linear(self.w_decay_beta, x)
         decay = decay_beta[..., : self.num_v_heads]
         beta_logits = decay_beta[..., self.num_v_heads :].reshape(
             batch, seq_len, self.num_v_heads, self.num_householder
@@ -719,7 +724,7 @@ class MistralGDPAttention(nn.Module):
         )
 
         state = cache[1] if cache is not None else None
-        capture_snapshot = gdn_sink is not None and 1 < seq_len <= 8
+        capture_snapshot = gdn_sink is not None and 1 < seq_len <= MAX_VERIFY_ROWS
         out, state_out = gdp_recurrence(
             q,
             k,
@@ -745,7 +750,7 @@ class MistralGDPAttention(nn.Module):
 
         out = out.reshape(batch, seq_len, self.output_dim)
         out = self.o_norm(out, gate)
-        out = self.o_proj(out)
+        out = decode_exact_linear(self.o_proj, out)
         if self.offloaded_prefill and cache is not None and seq_len > 8:
             mx.async_eval(out, cache[0])
         return out
