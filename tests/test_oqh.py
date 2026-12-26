@@ -1829,6 +1829,23 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     assert mx.array_equal(first, second).item()
 
 
+def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
+    rng = np.random.default_rng(29)
+    moe, _, hidden = _routed_trellis_moe(rng)
+    block = moe.kernels()
+    monkeypatch.setattr(block, "nax", False)
+    assert block._bm(767) == 16
+    assert block._bm(768) == 32
+    x = mx.array(rng.normal(0, 0.2, (780, hidden)), mx.bfloat16)
+    res = mx.array(rng.normal(0, 0.2, (780, hidden)), mx.bfloat16)
+    inds, scores = moe._route(moe._logits(x))
+    mx.eval(x, res, inds, scores)
+    got32 = block.prefill(x, inds, scores, res)
+    monkeypatch.setattr(block, "_bm", lambda _m: 16)
+    want16 = block.prefill(x, inds, scores, res)
+    assert mx.array_equal(got32, want16).item()
+
+
 def test_trellis_modules_take_empty_inputs():
     rng = np.random.default_rng(13)
     weights = {}
