@@ -11,8 +11,16 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from omlx_cuda_helper import checkpoint, oqh, tensors, trellis  # noqa: E402
+from omlx_cuda_helper import (  # noqa: E402
+    checkpoint,
+    families,
+    oqh,
+    tensors,
+    trellis,
+)
 from omlx_cuda_helper.families import qwen3_5  # noqa: E402
+from omlx_cuda_helper.families.muse_glimmer import layers as muse_glimmer  # noqa: E402
+from omlx_cuda_helper.families.qwen3_5 import layers as qwen3_5_layers  # noqa: E402
 from omlx_cuda_helper.families.qwen3_5.stage import load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
@@ -22,9 +30,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _case():
-    meta = json.loads((FIXTURE / "meta.json").read_text())
-    data = np.load(FIXTURE / "case.npz")
+def _case(fixture=FIXTURE):
+    meta = json.loads((fixture / "meta.json").read_text())
+    data = np.load(fixture / "case.npz")
     arrays = {name: (data[name], dtype) for name, dtype, _, _ in meta["manifest"]}
     return meta, arrays
 
@@ -33,18 +41,20 @@ def _group(arrays, tag):
     return {n[len(tag) :]: v for n, v in arrays.items() if n.startswith(tag)}
 
 
-def _replay(bounds, capture=None, model=FIXTURE / "model"):
+def _replay(bounds, capture=None, model=None, fixture=FIXTURE):
     """The fixture's chunks through stages cut at ``bounds``.
 
     Yields each chunk's index, the boundary at the end of every stage (by
     its last layer), the state of the whole chain and what the stages
     captured for ``capture``. Only the first stage gets the host's inputs.
     """
-    meta, arrays = _case()
+    meta, arrays = _case(fixture)
     k, sizes, skip = meta["layers"], meta["sizes"], meta["prefix_chunks"]
-    assert meta["contract"] == qwen3_5.CONTRACT
-    assert all(a >= qwen3_5.FIRST_STAGE_MIN for a in bounds[1:-1])
-    stages = [load_stage(model, first, last) for first, last in zip(bounds, bounds[1:])]
+    family, model = meta["family"], model or fixture / "model"
+    assert meta["contract"] == families.contracts()[family]
+    assert all(a >= families.planner(family).FIRST_STAGE_MIN for a in bounds[1:-1])
+    load = families.stage_module(family).load_stage
+    stages = [load(model, first, last) for first, last in zip(bounds, bounds[1:])]
     for stage in stages:
         # A layer loaded again after a long prompt runs as at the first load.
         stage.drop_layer()
@@ -82,9 +92,11 @@ def _replay(bounds, capture=None, model=FIXTURE / "model"):
     [(0, 5), (0, 1, 5), (0, 2, 5), (0, 3, 5), (0, 4, 5), (0, 6)],
     ids=["one-stage", "cut-1", "cut-2", "cut-3", "cut-4", "fewer-layers-than-held"],
 )
-def test_stages_reproduce_the_contract_fixture(bounds):
-    meta, arrays = _case()
-    for index, cuts, state, _ in _replay(bounds):
+@pytest.mark.parametrize("family", ["qwen3_5", "muse_glimmer"])
+def test_stages_reproduce_the_contract_fixture(bounds, family):
+    fixture = FIXTURE.with_name(family)
+    meta, arrays = _case(fixture)
+    for index, cuts, state, _ in _replay(bounds, fixture=fixture):
         boundary = cuts[meta["layers"]]
         for tag, got in ((f"b{index}:", boundary), (f"s{index}:", state)):
             want = _group(arrays, tag)
@@ -110,7 +122,7 @@ def test_stages_reproduce_the_contract_fixture(bounds):
 @pytest.mark.skipif(not mx.cuda.is_available(), reason="a GPU load runs on CUDA")
 def test_weights_loaded_into_the_gpu_pool_give_the_same_stages(monkeypatch):
     monkeypatch.setattr(tensors, "weights_on_gpu", True)
-    test_stages_reproduce_the_contract_fixture((0, 2, 5))
+    test_stages_reproduce_the_contract_fixture((0, 2, 5), "qwen3_5")
 
 
 _MIXED = {
@@ -222,6 +234,25 @@ def test_a_repeated_kernel_self_check_still_compares_with_plain_ops(monkeypatch)
     attention.fused = True
     attention.enable_kernels()
     assert attention.fused is False
+
+
+@pytest.mark.skipif(not mx.cuda.is_available(), reason="the kernel runs on CUDA")
+def test_the_sliding_window_kernel_matches_its_reference():
+    text = {
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "rms_norm_eps": 1e-5,
+        "qk_scale_factor": 3.87,
+        "layer_rope_theta": [500000.0],
+        "layer_types": ["sliding_attention"],
+        "sliding_window": 2048,
+    }
+    names = ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")
+    weights = {f"{name}.weight": mx.zeros((1, 1), mx.bfloat16) for name in names}
+    attention = muse_glimmer.Attention(qwen3_5_layers.Weights(weights, {}, ""), text, 0)
+    attention.enable_kernels()
+    assert attention.windowed and attention.fused
 
 
 def test_plan_counts_only_what_a_stage_loads():

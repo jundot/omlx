@@ -587,6 +587,11 @@ class VLMModelAdapter(nn.Module):
             0,
         )
 
+    @property
+    def prefills_last_token(self) -> bool:
+        """Whether a prefill may run the last prompt token and return its scores."""
+        return getattr(self._language_model, "prefills_last_token", False)
+
     def prefetch_ple(self, next_ids: mx.array, current_ids: mx.array) -> None:
         """Forward the prompt loop's next-chunk notice to a language model that gathers ahead."""
         hook = getattr(self._language_model, "prefetch_ple", None)

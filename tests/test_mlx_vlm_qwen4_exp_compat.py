@@ -29,7 +29,6 @@ from omlx.engine.vlm import (
     _splice_media_token_ids,
     _strip_vision_config_if_orphaned,
 )
-from omlx.exceptions import InvalidRequestError
 from omlx.lora_adapters import LoRALinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import half_products, live_rows, qwen35_yarn, row_exact_qmv
@@ -162,7 +161,7 @@ class _SegmentTokenizer:
         return [7, 1000] if tokenize else "<|im_start|>hi <|im_end|>"
 
 
-def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
+def test_segment_chat_keeps_encoder_ids():
     tokenizer = _SegmentTokenizer()
     processor = SimpleNamespace(tokenizer=tokenizer)
     install_segment_chat(processor)
@@ -179,8 +178,31 @@ def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
         "reasoning_effort": "high",
     }
     assert tokenizer.tool_parser is qwen3_coder.parse_tool_call
-    with pytest.raises(InvalidRequestError, match="partial"):
-        processor.apply_chat_template(messages, continue_final_message=True)
+
+
+def test_segment_chat_continues_partial_assistant_turn():
+    class _ClosingTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            if tokenize:
+                return [0, 3, 9, 1, 2]
+            return "<|im_start|>assistant\n<think></think>Answer:<|im_end|>\n"
+
+        def encode(self, text):
+            return {"<|im_end|>\n": [1, 2]}[text]
+
+    processor = SimpleNamespace(tokenizer=_ClosingTokenizer())
+    install_segment_chat(processor)
+    messages = [
+        {"role": "user", "content": "Is it urgent?"},
+        {"role": "assistant", "content": "Answer:"},
+    ]
+
+    prompt = processor.tokenizer.apply_chat_template(
+        messages, continue_final_message=True
+    )
+
+    assert str(prompt) == "<|im_start|>assistant\n<think></think>Answer:"
+    assert prompt.token_ids == (0, 3, 9)
 
 
 def test_segment_chat_takes_ids_from_a_compat_tokenizer():
@@ -2821,6 +2843,25 @@ def _make_bound_qwen4_language_model(config):
     owner.mtp = Qwen4ExpMTPModule(config.text_config)
     model.bind_mtp_owner(owner)
     return model, owner
+
+
+@pytest.mark.parametrize(
+    "rows,int8_from,routed",
+    [(5, None, True), (5, 4, False), (1024, None, False)],
+)
+def test_short_prefill_tries_the_sorted_expert_route(
+    monkeypatch, rows, int8_from, routed
+):
+    model, _owner = _make_bound_qwen4_language_model(_tiny_config())
+    language = importlib.import_module(type(model).__module__)
+    for layer in model.layers:
+        setattr(layer.mlp.switch_mlp, language.INT8_ROUTE_TAG, int8_from)
+    seen = []
+    monkeypatch.setattr(
+        language, "routed_nax_moe", lambda block, x: seen.append(x.shape[1])
+    )
+    model(mx.zeros((1, rows), dtype=mx.uint32), cache=model.make_cache())
+    assert (rows in seen) == routed
 
 
 def _assert_qwen4_lightning_mtp_hidden_width(model, text_config):

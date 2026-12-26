@@ -360,6 +360,8 @@ class Layer:
         normed, rot = self._norm(x, self.input_norm, reader)
         if self.linear:
             h = x + self.mixer(normed, cache, rot)
+        elif frequencies is None:
+            raise RuntimeError("No rotary frequencies for this chunk (rope)")
         else:
             h = x + self.mixer(normed, cache, frequencies, rot)
         return h + self.mlp(*self._norm(h, self.post_norm, self.gate))
