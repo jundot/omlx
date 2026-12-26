@@ -1241,6 +1241,20 @@ def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
     assert mx.allclose(keys, want[1].squeeze(2), rtol=2**-6, atol=1e-3)
 
 
+def test_affine_kv_takes_packed_rows_only_where_its_kernels_run(applied, monkeypatch):
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    from omlx import affine4
+
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {})
+    single = affine4.Affine8KVCache()
+    batch = affine4.BatchAffine8KVCache([0, 0])
+    assert LanguageModel.packs_rows([single]) and LanguageModel.packs_rows([batch])
+    affine4._NATIVE_LAUNCHABLE["a failed launch"] = False
+    assert not LanguageModel.packs_rows([single])
+    assert not LanguageModel.packs_rows([batch])
+
+
 @pytest.mark.parametrize("window, end", [(None, 560), (512, 573)])
 def test_span_attention_hides_the_rows_beside_a_draft_trees_path(applied, window, end):
     if not span_attention.takes(32, 2, 128, mx.bfloat16):

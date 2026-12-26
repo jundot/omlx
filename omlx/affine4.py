@@ -15,13 +15,14 @@ from mlx_vlm.turboquant import (
     _rht_inverse,
     _rht_sign_vector,
     _rotation_matrix,
+    _slice_state,
     _state_length,
     _state_nbytes,
     _unpack_lowbit,
 )
 
 from .custom_kernels.nax import is_nax_available
-from .turboquant_kv import BatchTurboQuantKVCache, _growth_step
+from .turboquant_kv import BatchTurboQuantKVCache, _growth_step, quantize_kv
 from .utils.fatal import is_command_buffer_error
 from .utils.gpu_timing import faster_on_this_gpu
 
@@ -372,6 +373,7 @@ METAL_FUNC void affine_attention_impl(
     int mask_head_stride,
     int mask_query_stride,
     int mask_token_stride,
+    int hidden,
     bool causal,
     float attention_scale,
     uint tid,
@@ -508,7 +510,8 @@ METAL_FUNC void affine_attention_impl(
                             absolute_token < row_valid_end &&
                             (!HasMask || mask[(global_row / QueryLength) * mask_head_stride +
                                  position * mask_query_stride +
-                                 absolute_token * mask_token_stride])
+                                 absolute_token * mask_token_stride]) &&
+                            !((hidden >> clamp(valid_end - 1 - absolute_token, 0, 31)) & 1)
                         ? score_tile[i] * query_scales[row] * attention_scale *
                               tile_key_scales[column]
                         : -INFINITY;
@@ -645,13 +648,14 @@ _MPP_ATTENTION_SOURCE = r"""
     int tokens = int(params[0]);
     int blocks = int(params[1]);
     float attention_scale = as_type<float>(params[2]);
-    int key_word_offset = batch * int(keys_strides[0]) +
+    int bank = int(banks[batch]);
+    int key_word_offset = bank * int(keys_strides[0]) +
         kv_head * int(keys_strides[1]);
-    int value_word_offset = batch * int(values_strides[0]) +
+    int value_word_offset = bank * int(values_strides[0]) +
         kv_head * int(values_strides[1]);
-    int key_scale_offset = batch * int(key_scales_strides[0]) +
+    int key_scale_offset = bank * int(key_scales_strides[0]) +
         kv_head * int(key_scales_strides[1]);
-    int value_scale_offset = batch * int(value_scales_strides[0]) +
+    int value_scale_offset = bank * int(value_scales_strides[0]) +
         kv_head * int(value_scales_strides[1]);
     affine_attention_impl<
         Dim, Repeats, QueryLength, ChunkRows, Chunks, PaddedRows, Warps,
@@ -675,6 +679,7 @@ _MPP_ATTENTION_SOURCE = r"""
         int(mask_strides[1]),
         int(mask_strides[2]),
         int(mask_strides[3]),
+        int(hidden[batch]),
         bool(params[3]),
         attention_scale,
         tid,
@@ -745,6 +750,7 @@ _MPP_ROWS_SOURCE = r"""
     int fn = int((((lane >> 2) & 2) | (lane & 1)) * 4);
 
     int batch = int(group.y);
+    int bank = int(banks[batch]);
     int kv_head = int(group.x) / Chunks;
     int row_base = (int(group.x) % Chunks) * 16;
     int block = int(group.z);
@@ -759,9 +765,9 @@ _MPP_ROWS_SOURCE = r"""
     int tile_begin = block * tiles_per_block;
     int tile_end = min(ntiles, tile_begin + tiles_per_block);
 
-    auto key_scale = key_scales + batch * int(key_scales_strides[0]) +
+    auto key_scale = key_scales + bank * int(key_scales_strides[0]) +
         kv_head * int(key_scales_strides[1]);
-    auto value_scale = value_scales + batch * int(value_scales_strides[0]) +
+    auto value_scale = value_scales + bank * int(value_scales_strides[0]) +
         kv_head * int(value_scales_strides[1]);
     int key_scale_stride = int(key_scales_strides[2]);
     int value_scale_stride = int(value_scales_strides[2]);
@@ -773,12 +779,12 @@ _MPP_ROWS_SOURCE = r"""
     using RowTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
     KVTensor k_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(keys +
-            batch * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
+            bank * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
         dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
     KVTensor v_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(values +
-            batch * int(values_strides[0]) + kv_head * int(values_strides[1]))),
+            bank * int(values_strides[0]) + kv_head * int(values_strides[1]))),
         dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
 
@@ -819,7 +825,8 @@ _MPP_ROWS_SOURCE = r"""
     int row_end[2];
     bool live[2];
     long mask_row[2];
-    int unmasked_end = valid_end;
+    uint unread = uint(hidden[batch]);
+    int unmasked_end = valid_end - 32 + int(clz(unread));
     #pragma clang loop unroll(full)
     for (short i = 0; i < 2; ++i) {
         int row = row_base + fm + 8 * i;
@@ -915,7 +922,8 @@ _MPP_ROWS_SOURCE = r"""
                     float(value_scale[stored * value_scale_stride]) / block_scale;
                 #pragma clang loop unroll(full)
                 for (short i = 0; i < 2; ++i) {
-                    bool on = live[i] && t >= valid_start && t < row_end[i];
+                    bool on = live[i] && t >= valid_start && t < row_end[i] &&
+                        !((unread >> clamp(valid_end - 1 - t, 0, 31)) & 1);
                     if (HasMask)
                         on = on && mask[mask_row[i] + t * mask_stride];
                     s[i][k] = on ? s[i][k] * gain[i] * ks : Masked;
@@ -1012,6 +1020,8 @@ def _mpp_attention_kernel(
             "value_scales",
             "valid_starts",
             "valid_ends",
+            "banks",
+            "hidden",
             "mask",
             "params",
         ],
@@ -1080,6 +1090,8 @@ def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
                 scales,
                 mx.zeros((1,), dtype=mx.int32),
                 mx.full((1,), 64, dtype=mx.int32),
+                mx.zeros((1,), dtype=mx.int32),
+                mx.zeros((1,), dtype=mx.int32),
                 mx.ones((1, 1, 1, 64), dtype=mx.bool_),
                 mx.array([64, 1, 0, 0], dtype=mx.uint32),
             ],
@@ -1138,6 +1150,7 @@ def _native_attention(
     mask,
     sinks: mx.array | None = None,
     rows_kernel: bool | None = None,
+    spans: mx.array | None = None,
 ) -> mx.array | None:
     if (
         mx.default_device() != mx.gpu
@@ -1164,7 +1177,7 @@ def _native_attention(
         dim != cache.key_codec.dim
         or dim != cache.value_codec.dim
         or kv_heads <= 0
-        or keys_state.norms.shape[:2] != (batch, kv_heads)
+        or (spans is None and keys_state.norms.shape[0] != batch)
         or values_state.norms.shape != keys_state.norms.shape
         or keys_state.indices.shape[:3] != keys_state.norms.shape
         or values_state.indices.shape != keys_state.indices.shape
@@ -1222,6 +1235,11 @@ def _native_attention(
         valid_ends = mx.array([min(int(e), tokens) for e in row_ends], dtype=mx.int32)
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
+    banks = mx.array(list(range(batch)), dtype=mx.int32)
+    hidden = mx.array([0] * batch, dtype=mx.int32)
+    if spans is not None:
+        # The kernels read these four without strides.
+        valid_starts, valid_ends, banks, hidden = mx.contiguous(spans.T)
 
     if (
         rows_kernel is None
@@ -1240,6 +1258,7 @@ def _native_attention(
                 "causal" if causal else mask if has_mask else None,
                 sinks,
                 choice,
+                spans,
             )
             for choice in (True, False)
         )
@@ -1308,6 +1327,8 @@ def _native_attention(
                 values_state.norms,
                 valid_starts,
                 valid_ends,
+                banks,
+                hidden,
                 mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
                 params,
             ],
@@ -1867,6 +1888,63 @@ class Affine4KVCache(TurboQuantKVCache):
         mx.eval(output)
         return output
 
+    @staticmethod
+    def attends_rows() -> bool:
+        """Whether the native kernels run here. Without them, rows cost more than a block."""
+        return False not in _NATIVE_LAUNCHABLE.values()
+
+    def _ends(self) -> list[int]:
+        return [self.offset]
+
+    def open_rows(self, rows: int) -> tuple:
+        """Make room for ``rows`` tokens per request; return each one's columns."""
+        self.reserve_prefill_capacity(self.offset + rows)
+        self._cached_state, self._cached_state_offset = None, -1
+        return (0,), (self.offset,)
+
+    def append_rows(self, keys, values, layout) -> tuple:
+        """Write a packed step's rows, each behind its own request's last token."""
+        ends = tuple(self._ends())
+        states = quantize_kv(self, keys[:, :, None], values[:, :, None])
+        width = max(ends) + layout.cap
+        proxies = []
+        for bank, state in zip((self.keys, self.values), states):
+            for field, rows in zip(bank, state):
+                layout.write(field, rows[:, :, 0], ends)
+            live = _slice_state(bank, width)
+            proxies.append(_QuantizedStateProxy(live, width, keys.shape[1]))
+        return tuple(proxies)
+
+    def commit_rows(self, kept, path=None) -> None:
+        """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``.
+
+        ``path`` (``packed_rows.KeptPath``) first puts the rows a lone request keeps there.
+        """
+        if path is not None:
+            path.close_up(self.offset, *self.keys, *self.values)
+        self.offset += kept[0]
+
+    def attend_rows(self, queries, keys, values, scale, spans, layout) -> mx.array:
+        """Attend ``(rows, heads, 1, width)`` queries of a packed step to their spans."""
+        output = _native_attention(
+            self,
+            queries,
+            self._unwrap(keys),
+            self._unwrap(values),
+            scale,
+            None,
+            spans=spans,
+        )
+        if output is not None:
+            return output
+        # One block per request unpacks the bank once instead of once per row.
+        block = layout.spread(queries[:, :, 0]).transpose(0, 2, 1, 3)
+        mask = layout.spread(layout.seen(spans, keys.shape[2]))[:, None]
+        single = Affine8KVCache() if self.bits == 8 else Affine4KVCache()
+        single.key_codec, single.value_codec = self.key_codec, self.value_codec
+        output = single.attention(block, keys, values, scale, mask)
+        return layout.pack(output.transpose(0, 2, 1, 3))[:, :, None]
+
     decode_attention = attention
     prefill_attention = attention
     quantized_attention = attention
@@ -1925,6 +2003,17 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
     def _new_single_cache(self):
         cache_class = Affine8KVCache if self.bits == 8 else Affine4KVCache
         return cache_class(bits=self.bits, seed=self.seed)
+
+    def open_rows(self, rows: int) -> tuple:
+        self._reserve_columns(self._phys_end + rows)
+        return tuple(self.left_padding.tolist()), tuple(self._ends())
+
+    def commit_rows(self, kept, path=None) -> None:
+        ends = self._ends()
+        if path is not None:
+            path.close_up(ends[0], *self.keys, *self.values)
+        self.offset = self.offset + mx.array(kept, dtype=self.offset.dtype)
+        self._set_ends([end + count for end, count in zip(ends, kept)])
 
     def _attention_mask(self, mask, query_length, tokens):
         causal = isinstance(mask, str) and mask == "causal"
