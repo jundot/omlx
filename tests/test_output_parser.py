@@ -1669,6 +1669,121 @@ class TestMuseGlimmerOutputParserSession:
         assert args["zip"] == "04524"
         assert args["days"] == 3
 
+    def test_normalizes_dotted_bare_tool_name_and_keeps_schema(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                    },
+                },
+            },
+            {"type": "function", "function": {"name": "ls"}},
+            {
+                "type": "function",
+                "function": {
+                    "name": "forecast",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "namespace",
+                "name": "forecast",
+                "tools": [{"type": "function", "function": {"name": "daily"}}],
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "dup.dup",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "dup",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ]
+        token_map = {
+            1: "to=bash.bash",
+            2: "<|message|>",
+            3: (
+                '<atem:function_calls>\n<atem:invoke name="bash.bash">\n'
+                '<atem:parameter name="command">007</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=bash.command",
+            7: "<|message|>",
+            8: (
+                '<atem:function_calls>\n<atem:invoke name="bash.command">\n'
+                '<atem:parameter name="command">pwd</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            9: "<|eom|>",
+            10: "<|start|>",
+            11: "assistant to=ls.",
+            12: "<|message|>",
+            13: (
+                '<atem:function_calls>\n<atem:invoke name="ls.">\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            14: "<|eom|>",
+            15: "<|start|>",
+            16: "assistant to=forecast.forecast",
+            17: "<|message|>",
+            18: (
+                '<atem:function_calls>\n<atem:invoke name="forecast.forecast">\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            19: "<|eom|>",
+            20: "<|start|>",
+            21: "assistant to=forecast.weekly",
+            22: "<|message|>",
+            23: (
+                '<atem:function_calls>\n<atem:invoke name="forecast.weekly">\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            24: "<|eom|>",
+            25: "<|start|>",
+            26: "assistant to=dup.dup",
+            27: "<|message|>",
+            28: (
+                '<atem:function_calls>\n<atem:invoke name="dup.dup">\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            29: "<|eom|>",
+            30: "<|start|>",
+            31: "assistant to=unknown.call",
+            32: "<|message|>",
+            33: (
+                '<atem:function_calls>\n<atem:invoke name="unknown.call">\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            34: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        _, _, stopped, final = self._run(session, list(range(1, 35)))
+
+        assert stopped
+        assert [c["name"] for c in final.tool_calls] == [
+            "bash",
+            "bash",
+            "ls",
+            "forecast",
+            "forecast.weekly",
+            "dup.dup",
+            "unknown.call",
+        ]
+        assert json.loads(final.tool_calls[0]["arguments"]) == {"command": "007"}
+
     def test_marker_split_across_tokens(self):
         token_map = {
             1: " to=self",
