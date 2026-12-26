@@ -1716,6 +1716,109 @@ def test_trellis_expert_offload(tmp_path, mixed):
     assert estimate_offload_admission_bytes(tmp_path, full, 0.125) == full
 
 
+def _non_gated_trellis_stack(rng, code, count, hidden, inter):
+    """Trellis tensors for ``count`` non-gated experts, and the matrices in them."""
+    rot = min(hidden & -hidden, 4096)
+    shared = _sign_bits(rng, hidden).reshape(hidden // rot, rot // 32)
+    parts = {"gate_up_proj": [], "down_proj": []}
+    dense = {"gate_up_proj": [], "down_proj": []}
+    for _ in range(-(-count // 8)):
+        for proj, shape in (
+            ("gate_up_proj", (inter, hidden)),
+            ("down_proj", (hidden, inter)),
+        ):
+            tensors, matrix = _trellis_experts(
+                rng, code, *shape, shared if proj == "gate_up_proj" else None
+            )
+            parts[proj].append(tensors)
+            dense[proj].append(matrix)
+    tensors = {}
+    for proj, group in parts.items():
+        for field in ("tq_words", "tq_rscale", "tq_osign", "tq_isign"):
+            if (proj, field) == ("gate_up_proj", "tq_isign"):
+                tensors[f"{proj}.{field}"] = shared  # one input sign per stack
+            else:
+                tensors[f"{proj}.{field}"] = np.concatenate(
+                    [part[field] for part in group]
+                )
+    return tensors, (
+        np.concatenate(dense["gate_up_proj"]),
+        np.concatenate(dense["down_proj"]),
+    )
+
+
+def test_trellis_mistral_expert_offload(tmp_path):
+    rng = np.random.default_rng(29)
+    count, hidden, inter, top_k, code = 16, 512, 256, 2, "t4"
+    tensors, matrices = _non_gated_trellis_stack(rng, code, count, hidden, inter)
+    base = "language_model.model.layers.0.mlp.switch_mlp"
+    weights = {f"{base}.{name}": mx.array(v) for name, v in tensors.items()}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "mistral_large5",
+                "text_config": {
+                    "num_hidden_layers": 1,
+                    "ffn_layer_types": ["moe"],
+                    "hidden_size": 1024,
+                    "n_routed_experts": count,
+                    "num_experts_per_tok": top_k,
+                    "moe_latent_size": hidden,
+                    "moe_intermediate_size": inter,
+                },
+                fmt.CONFIG_KEY: {
+                    "version": 2,
+                    "tensors": {
+                        f"{base}.{proj}": {"code": code}
+                        for proj in ("gate_up_proj", "down_proj")
+                    },
+                },
+            }
+        )
+    )
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+
+    def loaded():
+        return TrellisExperts(
+            SwitchClampedReLU2MLP(hidden, inter, count, 16.0), base, weights
+        )
+
+    layer = nn.Module()
+    layer.self_attn = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.switch_mlp = loaded()
+    model = nn.Module()
+    model.language_model = nn.Module()
+    model.language_model.model = nn.Module()
+    model.language_model.model.layers = [layer]
+    ref = loaded()
+
+    full = sum(v.nbytes for v in weights.values())
+    shared = weights[base + ".gate_up_proj.tq_isign"].nbytes
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.5) == (
+        shared + (full - shared) // 2
+    )
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+    off = layer.mlp.switch_mlp
+    assert off.offloaded
+    assert off.cache.capacity == count // 2
+    assert sum(v.nbytes for _, v in tree_flatten(off.parameters())) == (
+        shared + (full - shared) // 2
+    )
+
+    mx.random.seed(43)
+    for rows in (1, 65):
+        x = mx.random.normal((rows, hidden)).astype(mx.bfloat16)
+        ids = mx.arange(rows * top_k, dtype=mx.uint32).reshape(rows, top_k) % count
+        ids[-1, -1] = count - 1
+        assert mx.array_equal(off(x, ids), ref(x, ids)).item(), rows
+    w1, w2 = (mx.array(m.astype(np.float32)) for m in matrices)
+    want = _non_gated_outputs(x, w1, w2)[mx.arange(rows)[:, None], ids]
+    assert _rel(off(x, ids), want) < 0.02
+    assert moe_offload_stats(model)["misses"] > 0
+
+
 def test_trellis_paged_prefill_reads_the_next_group_ahead(tmp_path, monkeypatch):
     model = nn.Module()
     model.model = nn.Module()
