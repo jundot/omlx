@@ -63,7 +63,6 @@ def is_qwen4_exp_model_type(model_type: str | None) -> bool:
 # Paths that run the targeted projections from the checkpoint weights, or
 # bypass the model forward, so an adapter would be skipped without notice.
 _LORA_CONFLICTS = (
-    ("dflash_enabled", "DFlash"),
     ("vlm_mtp_enabled", "VLM MTP"),
     ("qwen35_ane_prefill_enabled", "ANE prefill"),
     ("moe_expert_offload_enabled", "MoE expert offload"),

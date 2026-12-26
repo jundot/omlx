@@ -136,6 +136,34 @@ class MultiInklingLoRASegment(nn.Module):
         return out if out.dtype == base.dtype else out.astype(base.dtype)
 
 
+def _row_exact_armed() -> bool:
+    from .patches.qwen35_verify_qmm import is_row_exact_armed
+
+    return is_row_exact_armed()
+
+
+def _add_delta(y: mx.array, x: mx.array, lora_a: mx.array, lora_b: mx.array):
+    """``y + x @ lora_a.T @ lora_b`` in ``y``'s dtype.
+
+    Inside a row-exact verify forward each position must equal its decode
+    step. A matmul over several positions reduces in a different order than
+    the decode matmul, so each position then runs on its own, shaped
+    (batch, 1, in) as in decode.
+    """
+    if x.ndim == 3 and x.shape[1] > 1 and _row_exact_armed():
+        out = mx.concatenate(
+            [
+                mx.addmm(y[:, i : i + 1], x[:, i : i + 1] @ lora_a.T, lora_b)
+                for i in range(x.shape[1])
+            ],
+            axis=1,
+        )
+    else:
+        # One kernel for the up-projection and the add: decode is launch-bound.
+        out = mx.addmm(y, x @ lora_a.T, lora_b)
+    return out if out.dtype == y.dtype else out.astype(y.dtype)
+
+
 class LoRALinear(nn.Module):
     """base(x) + x @ lora_a.T @ lora_b, with the LoRA scale folded into lora_b.
 
@@ -154,9 +182,7 @@ class LoRALinear(nn.Module):
         return self.add_delta(x, self.base(x))
 
     def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
-        # One kernel for the up-projection and the add: decode is launch-bound.
-        out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
-        return out if out.dtype == y.dtype else out.astype(y.dtype)
+        return _add_delta(y, x, self.lora_a, self.lora_b)
 
 
 class MultiLoRALinear(nn.Module):
@@ -182,8 +208,7 @@ class MultiLoRALinear(nn.Module):
         pair = self.adapters.get(self.active)
         if pair is None:
             return y
-        out = mx.addmm(y, x @ pair[0].T, pair[1])
-        return out if out.dtype == y.dtype else out.astype(y.dtype)
+        return _add_delta(y, x, *pair)
 
 
 _LINEAR_WRAPPERS = (LoRALinear, MultiLoRALinear)
