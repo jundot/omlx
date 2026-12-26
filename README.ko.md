@@ -61,7 +61,8 @@ brew install jundot/omlx/omlx --with-custom-kernel   # 네이티브 커스텀 �
 # 전체 Xcode가 없다면 brew install jundot/omlx/omlx 로 커널 없이 설치
 
 # 최신 버전으로 업그레이드
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
+# 항상 tap 전체 이름을 사용하세요: homebrew-cask에도 같은 이름의 omlx cask이 추가되어, 이름만 적으면 cask로 해석될 수 있습니다
 
 # 백그라운드 서비스로 실행 (크래시 시 자동 재시작)
 omlx start
@@ -134,10 +135,10 @@ omlx start                    # brew services를 통해 시작
 omlx stop                     # 중지
 omlx restart                  # 재시작
 
-brew services start omlx    # 시작 (크래시 시 자동 재시작)
-brew services stop omlx     # 중지
-brew services restart omlx  # 재시작
-brew services info omlx     # 상태 확인
+brew services start jundot/omlx/omlx # 시작 (크래시 시 자동 재시작)
+brew services stop jundot/omlx/omlx # 중지
+brew services restart jundot/omlx/omlx # 재시작
+brew services info jundot/omlx/omlx # 상태 확인
 ```
 
 서비스는 기본 설정으로 `omlx serve`를 실행합니다 (`~/.omlx/models`, 포트 8000). `omlx start`, `omlx stop`, `omlx restart`는 공통 lifecycle 명령이며, Homebrew 설치에서는 `brew services`로 위임됩니다. 커스터마이즈하려면 `omlx serve --model-dir /your/path`를 한 번 실행하여 `~/.omlx/settings.json`에 설정을 저장하세요.

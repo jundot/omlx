@@ -58,14 +58,15 @@ Téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/rel
 
 ```bash
 brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
-# Sans Xcode complet : brew install omlx installe sans les kernels
+brew install jundot/omlx/omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
+# Sans Xcode complet : brew install jundot/omlx/omlx installe sans les kernels
 
 # Mettre à jour vers la dernière version
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
+# Gardez toujours le nom qualifié par le tap : homebrew-cask désormais fournit une cask `omlx`, donc un `omlx` nu peut résoudre vers la cask au lieu de cette formula
 
 # Lancer en service en arrière-plan (redémarre automatiquement en cas de crash)
-brew services start omlx
+brew services start jundot/omlx/omlx
 
 # Optionnel : support MCP (Model Context Protocol), puis redémarrer pour le charger
 /opt/homebrew/opt/omlx/libexec/bin/pip install mcp
@@ -114,10 +115,10 @@ Le serveur détecte automatiquement les LLM, VLM, modèles d'embedding et rerank
 Si vous avez installé via Homebrew, vous pouvez lancer oMLX en service géré en arrière-plan :
 
 ```bash
-brew services start omlx    # Démarrer (redémarre automatiquement en cas de crash)
-brew services stop omlx     # Arrêter
-brew services restart omlx  # Redémarrer
-brew services info omlx     # Vérifier le statut
+brew services start jundot/omlx/omlx # Démarrer (redémarre automatiquement en cas de crash)
+brew services stop jundot/omlx/omlx # Arrêter
+brew services restart jundot/omlx/omlx # Redémarrer
+brew services info jundot/omlx/omlx # Vérifier le statut
 ```
 
 Le service lance `omlx serve` avec les paramètres par défaut (`~/.omlx/models`, port 8000). Pour personnaliser, lancez `omlx serve --model-dir /votre/chemin` une fois pour sauvegarder les paramètres dans `~/.omlx/settings.json`.
