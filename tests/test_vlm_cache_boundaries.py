@@ -388,3 +388,59 @@ def test_mixed_length_sound_clips_key_each_run():
     # The padded short row hashes as the same clip sent alone.
     solo = prepare_sound_clips_case([1] * 4 + [AUDIO] * 2 + [3] * 4, [short])
     assert a[5][0] == solo[5][0]
+
+
+def prepare_audio_features_case(ids, features, feature_lens=None):
+    # MiniCPM-o's processor returns ``audio_features`` shaped (clips, 80, T),
+    # has no audio token id, and returns an empty array without audio.
+    engine = VLMBatchedEngine(model_name="audio-features-boundary-test")
+    engine._processor = MagicMock()
+    engine._processor.apply_chat_template.return_value = "prompt"
+    engine._vlm_model = MagicMock()
+    engine._vlm_model.config = SimpleNamespace(model_type="minicpmo")
+    engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
+        inputs_embeds=mx.zeros((1, len(ids), 1))
+    )
+    engine._vision_cache = None
+    messages = [{"role": "user", "content": "text"}]
+    engine._format_messages_for_vlm_template = MagicMock(return_value=(messages, []))
+
+    lens = feature_lens or [[features.shape[2]] * features.shape[0]]
+
+    def prepare(processor, images=None, prompts=None, **kwargs):
+        return {
+            "input_ids": mx.array([ids]),
+            "audio_features": features,
+            "audio_feature_lens": lens,
+        }
+
+    clips = [(mx.zeros((16000,)), 16000)] * features.shape[0]
+    with patch("mlx_vlm.utils.prepare_inputs", side_effect=prepare):
+        out = engine._prepare_vision_inputs(messages, [], audio=clips)
+    return out, engine._vlm_model.get_input_embeddings
+
+
+def test_equal_length_audio_features_are_encoded_and_keyed_by_content():
+    ids = [1] * 4 + [AUDIO] * 4 + [2] * 4
+    a, encode_a = prepare_audio_features_case(ids, mx.zeros((1, 80, 6)))
+    b, _ = prepare_audio_features_case(ids, mx.ones((1, 80, 6)))
+    encode_a.assert_called_once()
+    assert a[1].shape == (1, 12, 1)
+    assert [start for start, _ in a[5]] == [0]
+    assert reused_tokens(ids, a[5], b[5], a[3], b[3]) == 0
+    assert reused_tokens(ids, a[5], a[5], a[3], a[3]) == 12
+
+
+def test_audio_features_of_different_lengths_are_keyed_apart():
+    # Trailing silence pads to the same features; only the length differs.
+    ids = [1] * 4 + [AUDIO] * 4 + [2] * 4
+    features = mx.zeros((2, 80, 6))
+    a, _ = prepare_audio_features_case(ids, features, [[6, 2]])
+    b, _ = prepare_audio_features_case(ids, features, [[6, 4]])
+    assert reused_tokens(ids, a[5], b[5], a[3], b[3]) == 0
+
+
+def test_empty_audio_features_stay_text_only():
+    out, encode = prepare_audio_features_case([1] * 8, mx.zeros((0, 80, 0)))
+    encode.assert_not_called()
+    assert out == ([1] * 8, None, None, None, 0, [])
