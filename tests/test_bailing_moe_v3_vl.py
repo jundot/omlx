@@ -15,6 +15,7 @@ from mlx_vlm.utils import process_inputs
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.models.vlm import VLMModelAdapter
 from omlx.oq import quantize_oq_streaming
+from omlx.patches.bailing_hybrid import dspark
 from omlx.patches.bailing_moe_v3_vl import vlm
 from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
 from omlx.patches.bailing_moe_v3_vl.vlm import Processor
@@ -80,6 +81,48 @@ def _ling33_config():
         gated_attention_proj_granularity_type="head_wise",
     )
     return config
+
+
+def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
+    monkeypatch, tmp_path
+):
+    config = _ling33_config()
+    config["text_config"].update(
+        num_hidden_layers=72, layer_group_size=([1] * 7 + [0]) * 9
+    )
+    mx.random.seed(713)
+    model = Model(ModelArgs.from_dict(config))
+    for layer in model.layers:
+        if layer.is_global:
+            attn = layer.attention
+            attn.w_kc = mx.random.normal(attn.w_kc.shape) * 0.1
+            attn.w_vc = mx.random.normal(attn.w_vc.shape) * 0.1
+    model.eval()
+    model.set_dtype(mx.bfloat16)
+    prompt = mx.arange(13)[None]
+    block = mx.array([[31, 32, 33]])
+    cache = model.make_cache()
+    mx.eval(model(prompt, cache=cache))
+    serial = [
+        model(row, cache=cache, position_ids=mx.full((3, 1, 1), 10 + i))
+        for i, row in enumerate(mx.split(block, 3, axis=1))
+    ]
+    monkeypatch.setattr(dspark, "load_drafter", lambda path, target: object())
+    model.attach_dspark(tmp_path)
+    cache = model.make_cache()
+    with prompt_priming.suppress_capture():
+        mx.eval(model(prompt, cache=cache))
+    logits, taps = model(
+        block,
+        cache=cache,
+        return_hidden=True,
+        n_confirmed=1,
+        position_ids=mx.broadcast_to(mx.arange(10, 13), (3, 1, 3)),
+    )
+    assert taps.shape == (1, 3, 3 * model.args.hidden_size)
+    assert mx.array_equal(logits, mx.concatenate(serial, axis=1))
+    assert model.mtp_partial_rollback(cache, 1, 2)
+    assert cache[-1].offset == 15
 
 
 def test_ling33_config_uses_checkpoint_attention_layout():
@@ -171,6 +214,39 @@ def test_ling33_indexed_prefill_rounds_after_normalizing_across_tiles(dtype):
     probs = mx.softmax(logits, axis=-1).astype(dtype)
     expected = probs @ mx.array([[3], [1], [1]], dtype=dtype)
     assert mx.all(actual[0, :, :, 0] == expected)
+
+
+def test_ling33_verify_uses_one_pool_and_each_rows_original_prefix(monkeypatch):
+    mx.random.seed(117)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    layer = model.layers[-1]
+    attn = layer.attention
+    attn.w_kc = mx.random.normal(attn.w_kc.shape) * 0.1
+    attn.w_vc = mx.random.normal(attn.w_vc.shape) * 0.1
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    x = mx.random.normal((1, 21, 64)).astype(mx.bfloat16)
+    grouped, serial = (model.make_cache()[-1] for _ in range(2))
+    for cache in (serial, grouped):
+        mask = create_attention_mask(x[:, :15], return_array=True)
+        mx.eval(layer(x[:, :15], mask, cache))
+    expected = mx.concatenate(
+        [layer(row, cache=serial) for row in mx.split(x[:, 15:], 6, axis=1)], axis=1
+    )
+    sizes = []
+    pool = bailing_hybrid.CSAIndexer._pool
+
+    def record(self, features, start):
+        sizes.append(features.shape[2])
+        return pool(self, features, start)
+
+    monkeypatch.setattr(bailing_hybrid.CSAIndexer, "_pool", record)
+    actual = layer(x[:, 15:], cache=grouped, n_confirmed=1, verify=True)
+    assert mx.array_equal(actual, expected)
+    assert sizes == [21]
+    assert grouped.offset == serial.offset == 21
+    assert mx.array_equal(grouped.keys[:, :, :21], serial.keys[:, :, :21])
+    assert mx.array_equal(grouped.values[:, :, :21], serial.values[:, :, :21])
 
 
 def test_ling33_indexer_excludes_low_scoring_group_but_not_partial_tail():

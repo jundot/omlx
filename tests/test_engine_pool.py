@@ -1995,6 +1995,50 @@ class TestEnginePoolAsync:
             437_846_016
         )
 
+    def test_ling_dspark_is_opt_in_and_charged_only_when_complete(
+        self, pool_with_mock_engines, small_mock_model_dir
+    ):
+        pool = pool_with_mock_engines
+        entry = pool.get_entry("model-a")
+        entry.config_model_type = "bailing_moe_v3_vl"
+        entry.engine_type = "vlm"
+        entry.model_type = "vlm"
+        path = small_mock_model_dir / "model-a"
+        target = {
+            "model_type": entry.config_model_type,
+            "text_config": {
+                "num_hidden_layers": 72,
+                "index_compress_ratio": 4,
+                "num_nextn_predict_layers": 0,
+            },
+        }
+        (path / "config.json").write_text(json.dumps(target))
+        draft = path / "dspark"
+        draft.mkdir()
+        config = {
+            "dspark_bundle_format": "namespaced_safetensors",
+            "dspark_bundle_version": 1,
+            "dspark_config": {
+                "architectures": ["LingV3ForCausalLMDSparkMLA"],
+                "target_layer_ids": [55, 63, 71],
+                "num_target_layers": 72,
+                "block_size": 5,
+                "quantization_config": None,
+            },
+        }
+        (draft / "config.json").write_text(json.dumps(config))
+        (draft / "draft_model.safetensors").write_bytes(b"0" * 1000)
+        settings = ModelSettings(mtp_enabled=True)
+        base = pool._entry_runtime_resident_size(entry, ModelSettings())
+        assert not engine_pool_module.lightning_mtp_supported(path)
+        assert pool._entry_runtime_resident_size(entry, settings) == base
+        index = {"weight_map": {"dspark.target_proj.weight": "draft_model.safetensors"}}
+        (draft / "draft_model.safetensors.index.json").write_text(json.dumps(index))
+        assert engine_pool_module.lightning_mtp_supported(path)
+        assert not pool._starts_with_lightning_mtp(entry)
+        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == base
+        assert pool._entry_runtime_resident_size(entry, settings) == base + 1000
+
     @pytest.mark.asyncio
     async def test_minimax_bundled_dspark_is_charged_and_takes_the_mtp_depth(
         self, pool_with_mock_engines, small_mock_model_dir

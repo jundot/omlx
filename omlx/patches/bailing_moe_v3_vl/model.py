@@ -23,7 +23,8 @@ from mlx_vlm.models.base import InputEmbeddingsFeatures
 from mlx_vlm.models.qwen3_vl.config import VisionConfig
 from mlx_vlm.models.qwen3_vl.vision import VisionModel
 
-from ..bailing_hybrid import apply_bailing_hybrid_patch
+from ..bailing_hybrid import apply_bailing_hybrid_patch, dspark
+from ..mlx_lm_mtp import deepseek_v4_dspark, get_mtp_depth, is_mtp_depth_fixed
 from ..mlx_vlm_masked_scatter import masked_scatter
 from . import with_nextn_default
 
@@ -67,6 +68,8 @@ def text_model_args(args: ModelArgs):
 
 
 class Model(bailing_hybrid.Model):
+    _omlx_dspark_decode_enabled = False
+
     def __init__(self, args: ModelArgs):
         super().__init__(text_model_args(args))
         if not self.args.rope_interleave:
@@ -124,7 +127,32 @@ class Model(bailing_hybrid.Model):
                 kwargs["rope_deltas"] = position_ids - rows
         return super().__call__(inputs, cache, *args, **kwargs)
 
+    def attach_dspark(self, path):
+        """Bind the separate Ling 3.3 draft after loading the target weights."""
+        self.mtp = dspark.load_drafter(path, self)
+        self._omlx_dspark_decode_enabled = True
+        self._omlx_mtp_decode_enabled = True
+        self._omlx_mtp_chain = True
+        self._omlx_mtp_depth = min(get_mtp_depth(), 5)
+        self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+
+    def dspark_append_context(self, hidden_rows, cache, *, start_offset=None):
+        self.mtp.append_context(hidden_rows, cache, start_offset=start_offset)
+
+    def dspark_forward(self, hidden_rows, anchor, cache, *, draft_length):
+        return self.mtp.forward(hidden_rows, anchor, cache, draft_length)
+
+    def dspark_markov(self, previous):
+        return self.mtp.markov(previous)
+
+    def mtp_take_primed(self, cache, main_token, cache_offset=None):
+        if self._omlx_dspark_decode_enabled:
+            return deepseek_v4_dspark.take_primed(self, cache, main_token, cache_offset)
+        return None
+
     def make_mtp_cache(self):
+        if self._omlx_dspark_decode_enabled:
+            return self.mtp.make_cache()
         return [_HeadCache() for _ in self.mtp] if hasattr(self, "mtp") else []
 
     def mtp_forward(

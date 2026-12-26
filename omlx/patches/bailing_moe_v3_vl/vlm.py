@@ -13,7 +13,8 @@ from mlx_vlm.models.base import install_auto_processor_patch
 from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 from mlx_vlm.utils import get_model_path, load_processor
 
-from . import MODEL_TYPE
+from ..mlx_lm_mtp import is_mtp_active
+from . import MODEL_TYPE, ling_dspark_weights
 from .model import Model, ModelArgs
 
 _MARKERS = (
@@ -96,6 +97,10 @@ def load(model_path: str | Path):
     model, config = load_model(
         path, get_model_classes=lambda config: (Model, ModelArgs)
     )
+    if is_mtp_active():
+        draft = ling_dspark_weights(path, config)
+        if draft is not None:
+            model.attach_dspark(draft.parent)
     text_config = config["text_config"]
     rope_parameters = {
         **(text_config.get("rope_parameters") or {}),

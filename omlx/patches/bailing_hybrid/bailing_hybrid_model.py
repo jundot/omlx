@@ -12,11 +12,12 @@ import mlx.nn as nn
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
-from omlx.patches import m5_gather_qmm
+from omlx.patches import m5_gather_qmm, row_exact_gemv, row_exact_qmv
 from omlx.patches.bailing_hybrid.csa import csa_prefill, supports_csa_prefill
 from omlx.patches.bailing_hybrid.kda_decode import bailing_kda_decode_step
 from omlx.patches.bailing_hybrid.reduce import weighted_sum
 from omlx.patches.mlx_lm_mtp import (
+    deepseek_v4_dspark,
     get_mtp_depth,
     is_mtp_active,
     is_mtp_depth_fixed,
@@ -201,6 +202,18 @@ class ClampedSwiGLU(nn.Module):
         return clamped_swiglu(gate, x, self.limit)
 
 
+def _verify_linear(linear, x):
+    if isinstance(linear, nn.QuantizedLinear):
+        return row_exact_qmv.quantized_linear(linear, x)
+    if type(linear) is nn.Linear and "bias" not in linear:
+        y = row_exact_gemv.linear(linear.weight, x)
+        if y is not None:
+            return y
+    return mx.concatenate(
+        [linear(row) for row in mx.split(x, x.shape[1], axis=1)], axis=1
+    )
+
+
 class MLP(nn.Module):
     def __init__(
         self,
@@ -215,12 +228,14 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(dim, args.hidden_size, bias=args.use_bias)
         self.swiglu_limit = swiglu_limit
 
-    def __call__(self, x: mx.array) -> mx.array:
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+    def __call__(self, x: mx.array, *, verify=False) -> mx.array:
+        gate = _verify_linear(self.gate_proj, x) if verify else self.gate_proj(x)
+        up = _verify_linear(self.up_proj, x) if verify else self.up_proj(x)
         if self.swiglu_limit:
-            return self.down_proj(clamped_swiglu(gate, up, self.swiglu_limit))
-        return self.down_proj(swiglu(gate, up))
+            act = clamped_swiglu(gate, up, self.swiglu_limit)
+        else:
+            act = swiglu(gate, up)
+        return _verify_linear(self.down_proj, act) if verify else self.down_proj(act)
 
 
 # Verify-sized forwards skip expanding per-head K/V over the whole cache.
@@ -315,7 +330,7 @@ class CSAIndexer(nn.Module):
         valid = mx.concatenate([valid, tail < (end - start)[..., None]], axis=-1)
         return mx.where(valid, tokens, 0), valid
 
-    def __call__(self, x, q_lora, query, key, cache, mask, rotary, scale):
+    def __call__(self, x, q_lora, query, key, cache, mask, rotary, scale, verify=False):
         batch, length, _ = x.shape
         if isinstance(rotary, tuple):
             cos, sin = rotary
@@ -328,8 +343,10 @@ class CSAIndexer(nn.Module):
             [
                 mx.broadcast_to(cos, shape),
                 mx.broadcast_to(sin, shape),
-                self.wk(x)[:, None],
-                self.wk_gate(x)[:, None],
+                (_verify_linear(self.wk, x) if verify else self.wk(x))[:, None],
+                (_verify_linear(self.wk_gate, x) if verify else self.wk_gate(x))[
+                    :, None
+                ],
             ],
             axis=-1,
         ).astype(key.dtype)
@@ -349,7 +366,11 @@ class CSAIndexer(nn.Module):
         ends = total - length + mx.arange(1, length + 1)
         boundaries = [0]
         holes = 0
-        if mask is not None:
+        if verify and mask is not None:
+            # The singleton verifier sees only causal masking and any left pad.
+            mask = mask.reshape(-1, length, total)
+            starts = mx.broadcast_to(mx.argmax(mask[:, :1], axis=-1), (batch, length))
+        elif mask is not None:
             mask = mask.reshape(-1, length, total)
             starts = mx.argmax(mask, axis=-1).astype(mx.int32)
             counts = mask.sum(axis=-1)
@@ -359,12 +380,20 @@ class CSAIndexer(nn.Module):
             boundaries.extend(i + 1 for i, v in enumerate(changes.tolist()) if v)
             holes = int(gaps.item())
         boundaries.append(length)
-        q = self.wq_b(q_lora).reshape(batch, length, self.heads, self.dim)
+        q = _verify_linear(self.wq_b, q_lora) if verify else self.wq_b(q_lora)
+        q = q.reshape(batch, length, self.heads, self.dim)
         q = self._rotate(q.transpose(0, 2, 1, 3), cos, sin)
-        weights = self.weights_proj(x).astype(mx.float32).transpose(0, 2, 1)
+        weights = (
+            _verify_linear(self.weights_proj, x) if verify else self.weights_proj(x)
+        )
+        weights = weights.astype(mx.float32).transpose(0, 2, 1)
         outputs = []
-        fused = not holes and supports_csa_prefill(
-            query, key, self.rotary_dim, (self.budget + 1) * self.ratio - 1
+        fused = (
+            not verify
+            and not holes
+            and supports_csa_prefill(
+                query, key, self.rotary_dim, (self.budget + 1) * self.ratio - 1
+            )
         )
         token_ids, masks = [], []
         # Bound the gathered latent keys, not just the indexer score matrix.
@@ -375,15 +404,32 @@ class CSAIndexer(nn.Module):
             for i in range(first, limit, chunk):
                 j = min(i + chunk, limit)
                 visible = None if mask is None else mask[:, i:j]
-                ids, keep = self._select(
-                    q[:, :, i:j],
-                    weights[:, :, i:j],
-                    keys,
-                    start,
-                    ends[i:j],
-                    visible,
-                    holes,
-                )
+                if verify:
+                    # Preserve the one-row ranking and tie order. A group
+                    # completed by a future proposal must not enter argpartition.
+                    pairs = [
+                        self._select(
+                            q[:, :, t : t + 1],
+                            weights[:, :, t : t + 1],
+                            keys[:, : (total - length + t + 1) // self.ratio],
+                            start,
+                            ends[t : t + 1],
+                            None,
+                            0,
+                        )
+                        for t in range(i, j)
+                    ]
+                    ids, keep = (mx.concatenate(v, axis=1) for v in zip(*pairs))
+                else:
+                    ids, keep = self._select(
+                        q[:, :, i:j],
+                        weights[:, :, i:j],
+                        keys,
+                        start,
+                        ends[i:j],
+                        visible,
+                        holes,
+                    )
                 if visible is not None:
                     keep = keep & mx.take_along_axis(visible, ids, axis=-1)
                 if fused:
@@ -398,7 +444,18 @@ class CSAIndexer(nn.Module):
                 probs = mx.where(keep, mx.softmax(logits, axis=-1), 0).astype(
                     query.dtype
                 )
-                outputs.append(probs @ selected[..., : -self.rotary_dim])
+                values = selected[..., : -self.rotary_dim]
+                if verify:
+                    # A batched MLX value product can round differently from decode.
+                    outputs.extend(
+                        p @ v
+                        for p, v in zip(
+                            mx.split(probs, j - i, axis=1),
+                            mx.split(values, j - i, axis=1),
+                        )
+                    )
+                else:
+                    outputs.append(probs @ values)
         if fused:
             return csa_prefill(
                 query,
@@ -498,10 +555,14 @@ class MultiLatentAttention(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
         rotary: Optional[Rotary] = None,
+        verify: bool = False,
     ) -> mx.array:
         B, L, _ = x.shape
 
-        if self.q_lora_rank is None:
+        if verify:
+            q_lora = self.q_a_layernorm(_verify_linear(self.q_a_proj, x))
+            q = _verify_linear(self.q_b_proj, q_lora)
+        elif self.q_lora_rank is None:
             q_lora = x
             q = self.q_proj(x)
         else:
@@ -511,7 +572,11 @@ class MultiLatentAttention(nn.Module):
         q = q.reshape(B, L, self.num_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
 
-        compressed_kv = self.kv_a_proj_with_mqa(x)
+        compressed_kv = (
+            _verify_linear(self.kv_a_proj_with_mqa, x)
+            if verify
+            else self.kv_a_proj_with_mqa(x)
+        )
         compressed_kv, k_pe = mx.split(compressed_kv, [self.kv_lora_rank], axis=-1)
         k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
         kv_latent = self.kv_a_layernorm(compressed_kv)
@@ -529,7 +594,14 @@ class MultiLatentAttention(nn.Module):
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
         if self.indexer is not None:
-            query = mx.concatenate([q_nope @ self.w_kc, q_pe], axis=-1)
+            latent_q = (
+                mx.concatenate(
+                    [r @ self.w_kc for r in mx.split(q_nope, L, axis=2)], axis=2
+                )
+                if verify
+                else q_nope @ self.w_kc
+            )
+            query = mx.concatenate([latent_q, q_pe], axis=-1)
             key = mx.concatenate([kv_latent, k_pe], axis=-1)
             context = self.indexer(
                 x,
@@ -540,8 +612,15 @@ class MultiLatentAttention(nn.Module):
                 mask,
                 rotary if isinstance(rotary, tuple) else offset,
                 self.scale,
+                verify=verify,
             )
-            output = context @ self.w_vc
+            output = (
+                mx.concatenate(
+                    [r @ self.w_vc for r in mx.split(context, L, axis=2)], axis=2
+                )
+                if verify
+                else context @ self.w_vc
+            )
         else:
             if cache is not None:
                 kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
@@ -569,7 +648,8 @@ class MultiLatentAttention(nn.Module):
                 output = self.unembed_out(output)
 
         if self.g_proj is not None:
-            gate = mx.sigmoid(self.g_proj(x).astype(mx.float32)).astype(output.dtype)
+            gate = _verify_linear(self.g_proj, x) if verify else self.g_proj(x)
+            gate = mx.sigmoid(gate.astype(mx.float32)).astype(output.dtype)
             if self.gated_attention_proj_granularity_type == "head_wise":
                 output = output * gate.transpose(0, 2, 1)[..., None]
             else:
@@ -578,7 +658,7 @@ class MultiLatentAttention(nn.Module):
                 ).transpose(0, 2, 1, 3)
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.dense(output)
+        return _verify_linear(self.dense, output) if verify else self.dense(output)
 
 
 class DepthwiseConv1d(nn.Module):
@@ -853,6 +933,7 @@ class LinearAttention(nn.Module):
         cache: Optional[Any] = None,
         offset: int = 0,
         n_confirmed: int = 0,
+        verify: bool = False,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -908,6 +989,24 @@ class LinearAttention(nn.Module):
                 x_q, x_k, x_v, f, g, beta = mx.split(proj, pts, axis=-1)
                 inputs = (x_q, x_k, x_v, f, beta)
                 stash = ("fused", proj, pts)
+            elif verify:
+                inputs = tuple(
+                    _verify_linear(m, x)
+                    for m in (
+                        self.q_proj,
+                        self.k_proj,
+                        self.v_proj,
+                        self.f_proj,
+                        self.b_proj,
+                    )
+                )
+                g = _verify_linear(self.g_proj, x)
+                # The state-only kernel does not change the verified output path.
+                stash = (
+                    (*inputs, g)
+                    if self.fp32_beta and x.dtype == mx.bfloat16
+                    else inputs
+                )
             else:
                 inputs = (
                     self.q_proj(x),
@@ -933,7 +1032,7 @@ class LinearAttention(nn.Module):
                 cache[slot] = value
             cache.advance(L)
 
-        return self.o_proj(output)
+        return _verify_linear(self.o_proj, output) if verify else self.o_proj(output)
 
 
 def group_expert_select(
@@ -1058,8 +1157,14 @@ class SparseMoeBlock(nn.Module):
             else None
         )
 
-    def __call__(self, x: mx.array) -> mx.array:
-        topk_idx, topk_weight = self.gate(x)
+    def __call__(self, x: mx.array, *, verify=False) -> mx.array:
+        if verify:
+            routes = [self.gate(row) for row in mx.split(x, x.shape[1], axis=1)]
+            topk_idx, topk_weight = (
+                mx.concatenate(group, axis=1) for group in zip(*routes)
+            )
+        else:
+            topk_idx, topk_weight = self.gate(x)
         if (
             x.shape[-2] >= 512
             and x.shape[-1] % 4 == 0
@@ -1077,7 +1182,11 @@ class SparseMoeBlock(nn.Module):
             out = self.switch_mlp(x, topk_idx)
             out = (out * topk_weight[..., None]).sum(axis=-2).astype(out.dtype)
         if self.shared_experts is not None:
-            out = out + self.shared_experts(x)
+            out = out + (
+                self.shared_experts(x, verify=True)
+                if verify
+                else self.shared_experts(x)
+            )
         return out
 
 
@@ -1114,8 +1223,23 @@ class DecoderLayer(nn.Module):
         offset: int = 0,
         n_confirmed: int = 0,
         rotary: Optional[Rotary] = None,
+        verify: bool = False,
     ) -> mx.array:
-        if self.is_global:
+        if verify and self.is_global:
+            index = self.attention.indexer
+            z = self.input_layernorm(x)
+            if cache.size() + 1 >= (index.budget + 1) * index.ratio:
+                r = self.attention(z, mask, cache, rotary, verify=True)
+            else:
+                # A block straddling the dense/sparse boundary must switch on
+                # the same row as single-token decode, including M-RoPE offsets.
+                rows = []
+                for t, row in enumerate(mx.split(z, x.shape[1], axis=1)):
+                    pos = None if rotary is None else rotary + t
+                    row_mask = create_attention_mask(row, cache, return_array=True)
+                    rows.append(self.attention(row, row_mask, cache, pos))
+                r = mx.concatenate(rows, axis=1)
+        elif self.is_global:
             r = self.attention(self.input_layernorm(x), mask, cache, rotary)
         else:
             r = self.attention(
@@ -1124,9 +1248,11 @@ class DecoderLayer(nn.Module):
                 cache,
                 offset=offset,
                 n_confirmed=n_confirmed,
+                verify=verify,
             )
         h = x + r
-        r = self.mlp(self.post_attention_layernorm(h))
+        z = self.post_attention_layernorm(h)
+        r = self.mlp(z, verify=True) if verify else self.mlp(z)
         return h + r
 
 
@@ -1178,6 +1304,7 @@ class LanguageModel(nn.Module):
         n_confirmed: int = 0,
         inputs_embeds: Optional[mx.array] = None,
         rotary: Optional[Rotary] = None,
+        dspark_features: Optional[list[mx.array]] = None,
     ) -> mx.array:
         h = self.word_embeddings(inputs) if inputs_embeds is None else inputs_embeds
 
@@ -1197,9 +1324,20 @@ class LanguageModel(nn.Module):
             _DECODE_EVAL_EVERY if has_cache and h.shape[1] <= _ABSORBED_MAX_L else 0
         )
         n_layers = len(self.layers)
+        verify = dspark_features is not None and 0 < n_confirmed < h.shape[1]
         for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = attn_mask if layer.is_global else gla_mask
-            h = layer(h, mask, c, offset=offset, n_confirmed=n_confirmed, rotary=rotary)
+            h = layer(
+                h,
+                mask,
+                c,
+                offset=offset,
+                n_confirmed=n_confirmed,
+                rotary=rotary,
+                verify=verify,
+            )
+            if dspark_features is not None and idx in (55, 63, 71):
+                dspark_features.append(h)
             if eval_every and (idx + 1) % eval_every == 0 and idx + 1 < n_layers:
                 mx.async_eval(h)
 
@@ -1225,9 +1363,11 @@ class Model(nn.Module):
             self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
             self._omlx_mtp_head_hidden_normed = True
 
-    def _logits(self, hidden: mx.array) -> mx.array:
+    def _logits(self, hidden: mx.array, *, verify=False) -> mx.array:
         if self.args.tie_word_embeddings:
             return self.model.word_embeddings.as_linear(hidden)
+        if verify:
+            return _verify_linear(self.lm_head, hidden)
         return self.lm_head(hidden)
 
     def __call__(
@@ -1240,13 +1380,29 @@ class Model(nn.Module):
         rotary: Optional[Rotary] = None,
         rope_deltas: Optional[mx.array] = None,
     ) -> mx.array:
+        dspark = getattr(self, "_omlx_dspark_decode_enabled", False)
+        capture = dspark and (
+            return_hidden or prompt_priming.capture_eligible(self, cache)
+        )
+        taps = [] if capture else None
         out = self.model(
             inputs,
             cache,
             n_confirmed=n_confirmed,
             inputs_embeds=inputs_embeds,
             rotary=rotary,
+            dspark_features=taps,
         )
+        if dspark:
+            if return_hidden:
+                return self._logits(out, verify=bool(n_confirmed)), mx.concatenate(
+                    taps, axis=-1
+                )
+            if capture:
+                deepseek_v4_dspark.capture_prompt(
+                    self, inputs, mx.concatenate(taps, axis=-1), cache
+                )
+            return self._logits(out)
         if return_hidden:
             return self._logits(out), out
         if not n_confirmed and hasattr(self, "mtp"):
@@ -1311,6 +1467,15 @@ class Model(nn.Module):
                     )
                 else:
                     inputs = [x[:, :keep] for x in stash]
+                    if len(inputs) == 6:
+                        gate = inputs.pop()
+                        packed = mx.concatenate([*inputs[:4], gate, inputs[4]], axis=-1)
+                        result = layer.attention._fused_kda_step(
+                            packed, c.rollback_state, compute_y=False
+                        )
+                        if result is not None:
+                            replayed[i] = result[1]
+                            continue
                     replayed[i] = layer.attention._process_chunk(
                         *inputs, c.rollback_state, None, None
                     )[1]
