@@ -39,6 +39,7 @@ from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
 from omlx.speculative.dflash import kernels, selection, variants, vocabulary
+from omlx.utils import gpu_timing
 from omlx.utils.sampling import make_sampler
 
 VOCAB = 64
@@ -293,6 +294,10 @@ def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatc
         DFlash2Config.from_dict(config)
 
 
+def test_causal_dflash2_config_loads_for_any_target():
+    assert DFlash2Config.from_dict(_tiny_params(is_causal=True)).is_causal
+
+
 def _captured(n, seed):
     mx.random.seed(seed)
     return [mx.random.normal((1, n, HIDDEN)) for _ in TARGET_LAYER_IDS]
@@ -362,6 +367,19 @@ def test_batched_forward_matches_rows_drafted_alone(make_drafter, window):
     # the window on the long segments.
     assert batched.context_length(0) == sum(rows[0][0] for rows in plan if 0 in rows)
     assert batched.context_length(2) == sum(rows[2][0] for rows in plan if 2 in rows)
+
+
+def test_batched_forward_normalizes_the_sliced_hidden(monkeypatch):
+    drafter = _tiny_drafter(seed=5)
+    norm, shapes = drafter.model.norm, []
+
+    def spy(hidden):
+        shapes.append(hidden.shape)
+        return norm(hidden)
+
+    monkeypatch.setattr(drafter.model, "norm", spy)
+    _run_cycles(drafter, [{0: (5, 2), 1: (4, 3)}])
+    assert shapes == [(2, BLOCK - 1, HIDDEN)]
 
 
 def test_predraft_adopt_matches_drafting_committed_rows():
@@ -572,7 +590,8 @@ def test_prefix_hit_restores_context_kept_from_finished_request():
     assert drafter.prepare_request("y", tokens, 12) == 0
 
     scheduler = SimpleNamespace(model=SimpleNamespace(_omlx_drafter=drafter))
-    request = SimpleNamespace(prompt_token_ids=tokens[:9] + [1, 2, 3], request_id="b")
+    request = Request("b", tokens[:9] + [1, 2, 3], SamplingParams())
+    request.prompt_token_ids = request.prompt
     # The first chunk starts at the 9 cached tokens, inside the window.
     Scheduler._dflash_prefill_capture(
         scheduler, request, scheduler.model, 9, 2, {}, first_chunk=True
@@ -587,6 +606,24 @@ def test_prefix_hit_restores_context_kept_from_finished_request():
     reference = _tiny_drafter()
     reference.seed(9, rows(0, 11))
     assert restored_drafts == _draft_one(reference, 9, rows(11, 12), 7)
+
+
+def test_cache_bypass_discards_drafter_context(mock_model, mock_tokenizer):
+    drafter = _tiny_drafter()
+    mock_model._omlx_drafter = drafter
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    tokens = list(range(6))
+    try:
+        request = Request("a", tokens, SamplingParams(), bypass_prefix_cache=True)
+        request.prompt_token_ids = tokens
+        scheduler.running["a"] = request
+        drafter.bind_uid("a", 0)
+        row = drafter._row(0)
+        row.history, row.history_end = [mx.zeros((1, 6, HIDDEN))], 6
+        scheduler._cleanup_finished({"a"})
+        assert drafter.prepare_request("next", tokens, 3) == 0
+    finally:
+        scheduler.shutdown()
 
 
 def test_prefix_hit_restores_context_kept_quantized():
@@ -1014,6 +1051,16 @@ def test_draft_vocabulary_plans_ranges_groups_and_added_tail(monkeypatch):
     assert (segment_of[first_added:] == always[-1]).all()
 
     scripts[:1024] = ["hangul", "latin"] * 512
+    segments, segment_of, always = vocabulary.plan_segments(scripts, first_added)
+    group, latin, tail = (segments[index] for index in always)
+    assert (latin.start, latin.stop) == (1024, 20032)
+    assert group.ids.tolist() == sorted(
+        [*range(1, 1024, 2), *range(30017, 39000, 4), *range(30018, 39000, 4)]
+    )
+    assert (tail.start, tail.stop) == (39040, len(scripts))
+    assert (segment_of[0:1024:2] == segment_of[30016]).all()
+
+    monkeypatch.setattr(vocabulary, "_SELECTION_MAX_VOCAB_SHARE", 0.5)
     assert vocabulary.plan_segments(scripts, first_added)[0] == []
 
 
@@ -1046,6 +1093,28 @@ def test_draft_vocabulary_scores_the_selected_rows_of_the_head(monkeypatch):
     assert vocab.select([[7, 25000]]) is None
     assert vocab.select([[], []]) is None
 
+    capped = vocab.logits(hidden, rows, 2.0, softcap=3.0)
+    expected = mx.tanh(whole[..., rows.ids[: rows.rows]] * 2.0 / 3.0) * 3.0
+    assert mx.allclose(capped[..., : rows.rows], expected, atol=1e-3)
+    assert mx.all(capped[..., rows.rows :] == -float("inf")).item()
+
+
+def test_draft_vocabulary_leaves_padded_head_rows_unscored(monkeypatch):
+    monkeypatch.setattr(vocabulary, "_GROUP_MAX_ROWS", 3000)
+    scripts, first_added = _scattered_scripts()
+    scripts[:1024] = ["hangul", "latin"] * 512
+    valid = len(scripts)
+    monkeypatch.setattr(vocabulary, "_list_tokens", lambda *_: (scripts, [first_added]))
+    monkeypatch.setattr(vocabulary, "token_script", lambda script: script)
+    head = nn.QuantizedLinear(64, valid + 512, bias=False, group_size=64, bits=8)
+    mx.eval(head.parameters())
+    vocab = vocabulary.DraftVocabulary.build(head, object(), valid)
+
+    rows = vocab.select([[1, 30017]])
+    assert rows.vocab == valid + 512
+    assert int(rows.ids[: rows.rows].max().item()) == valid - 1
+    assert vocab.select([[1, valid]]) is None
+
 
 def test_fused_selector_maps_selected_rows_back_to_token_ids():
     mx.random.seed(9)
@@ -1066,6 +1135,10 @@ def test_fused_selector_maps_selected_rows_back_to_token_ids():
     rows = vocabulary.Selection(operands=[], ids=ids, rows=2048, pad=0, vocab=vocab)
     ((tokens, _),) = selection.select_fused(
         selector, states, logits[..., ids], anchors, [None], rows=rows
+    )
+    assert tokens.tolist() == expected.tolist()
+    ((tokens, _),) = selection.select_fused(
+        selector, states, logits[..., ids], anchors, [None], valid_vocab_size=8, rows=rows
     )
     assert tokens.tolist() == expected.tolist()
 
@@ -1135,9 +1208,24 @@ def test_wide_block_is_drafted_only_with_the_default_block_size():
     assert wide.depth_sizer(gen_batch, wide.depth).stats is sizer.stats
     state = SimpleNamespace(depth=wide.depth, controller=SimpleNamespace(cur=2))
     assert wide._proposal_count(state) == 2
+    wide.model.config.is_causal = True
+    assert wide._next_block([state]) == wide.fixed_block
     state.depth_sizer = sizer
     sizer.sizes_next = True
     assert wide._proposal_count(state) == wide.depth
+    assert wide._next_block([state]) == wide.block_size
+
+
+@pytest.mark.parametrize(
+    ("tensor_units", "blocks"), [(True, [8, 8, 8, 8]), (False, [8, 6, 3, 3])]
+)
+def test_a_group_shares_its_draft_rows(monkeypatch, tensor_units, blocks):
+    monkeypatch.setattr(dd.drafter, "is_nax_available", lambda: tensor_units)
+    drafter = dd.DFlashDrafter(
+        _tiny_drafter().model, block_size=16, sizes_verify=True, source_path="tiny"
+    )
+    state = SimpleNamespace(shares_rows=True)
+    assert [drafter._next_block([state] * n) for n in (2, 4, 8, 16)] == blocks
 
 
 def test_conv_kernel_matches_grouped_dynamic_convolve():
@@ -1193,7 +1281,7 @@ def test_block_attention_kernel_matches_the_stock_op(ring, block):
 
 
 def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
-    monkeypatch.setattr(kernels, "_FASTER", {})
+    monkeypatch.setattr(gpu_timing, "_FASTER", {})
     calls = []
 
     def build(name, array):
@@ -1204,14 +1292,28 @@ def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
         return run
 
     one = mx.ones((4,))
-    first = kernels.faster_on_this_gpu("key", build("candidate", one), build("stock", one))
+    first = gpu_timing.faster_on_this_gpu(
+        "key", build("candidate", one), build("stock", one)
+    )
     timed = len(calls)
     assert timed > 0 and isinstance(first, bool)
-    assert kernels.faster_on_this_gpu("key", build("candidate", one), build("stock", one)) is first
+    again = gpu_timing.faster_on_this_gpu(
+        "key", build("candidate", one), build("stock", one)
+    )
+    assert again is first
     assert len(calls) == timed
 
 
-def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():
+def test_default_block_fills_one_matrix_tile_without_tensor_units(monkeypatch):
+    model = SimpleNamespace(config=SimpleNamespace(block_size=16))
+    monkeypatch.setattr(dd, "is_nax_available", lambda: False)
+    assert dd.resolve_block_size(model, None) == 8
+    assert dd.resolve_block_size(model, 9) == 9
+    assert dd.resolve_block_size(model, None, max_rows=6) == 6
+
+
+def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit(monkeypatch):
+    monkeypatch.setattr(dd, "is_nax_available", lambda: True)
     model = SimpleNamespace(config=SimpleNamespace(block_size=8))
     assert dd.resolve_block_size(model, None) == 8
     assert dd.resolve_block_size(model, 5) == 5
@@ -1478,6 +1580,16 @@ def test_drafter_kept_for_bf16_target_or_out_of_range_weights():
     assert big.weight.dtype == mx.bfloat16
 
 
+def test_drafter_kept_for_mxfp4_target():
+    model = _bf16_drafter()
+    target = _target(mx.float16)
+    target.language_model.model.embed_tokens = nn.QuantizedEmbedding(
+        8, 32, group_size=32, bits=4, mode="mxfp4"
+    )
+    assert dd.match_target_dtype(model, target) == 0
+    assert model.weight.dtype == mx.bfloat16
+
+
 def _as_dtype(drafter, dtype):
     drafter.model.update(
         nn.utils.tree_map(
@@ -1673,3 +1785,117 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
+
+
+def test_drafter_without_a_wide_block_reads_confidences_when_asked():
+    drafter = _tiny_drafter()
+    gen_batch = SimpleNamespace(
+        samplers=[None], fallback_sampler=None, prompt_cache=[]
+    )
+    reader = dd.DFlashDrafter(
+        drafter.model, block_size=BLOCK, sizes_verify=True, source_path="tiny"
+    )
+    sizer = reader.depth_sizer(gen_batch, reader.depth)
+    assert sizer.reads and sizer.max_depth == BLOCK - 1
+    state = SimpleNamespace(
+        depth=reader.depth, controller=SimpleNamespace(cur=2), depth_sizer=sizer
+    )
+    assert reader._proposal_count(state) == reader.depth
+
+
+def test_reading_drafter_drafts_its_wide_block_only_when_the_sizer_asks():
+    drafter = _tiny_drafter()
+    reader = dd.DFlashDrafter(
+        drafter.model,
+        block_size=BLOCK,
+        sized_block=2 * BLOCK,
+        sizes_verify=True,
+        source_path="tiny",
+    )
+    gen_batch = SimpleNamespace(
+        samplers=[None], fallback_sampler=None, prompt_cache=[]
+    )
+    sizer = reader.depth_sizer(gen_batch, BLOCK - 1)
+    assert sizer.reads and (sizer.max_depth, sizer.base_depth) == (
+        2 * BLOCK - 1,
+        BLOCK - 1,
+    )
+    assert reader.depth == BLOCK - 1
+    state = SimpleNamespace(uid=0, depth_sizer=sizer)
+
+    def drafted():
+        row = (
+            state,
+            reader._row(0),
+            mx.concatenate(_captured(3, seed=40), axis=-1),
+            mx.array([1], dtype=mx.int32),
+            None,
+        )
+        ((tokens, _),) = reader._draft_batched([row], commit=False)
+        return tokens.shape[-1]
+
+    assert drafted() == BLOCK - 1
+    sizer.wide_block = True
+    assert drafted() == 2 * BLOCK - 1
+
+
+@pytest.mark.parametrize(
+    ("config_quantization", "quant_enabled", "expect_quantize"),
+    [
+        ({"group_size": 64, "bits": 4, "mode": "affine"}, True, False),
+        (None, True, True),
+        (None, False, False),
+    ],
+)
+def test_load_dflash_drafter_skips_requantizing_prequantized_config(
+    tmp_path, monkeypatch, config_quantization, quant_enabled, expect_quantize
+):
+    config = _tiny_params(architectures=["DFlash2DraftModel"])
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    assert getattr(model.config, "quantization", None) is None
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(nn.utils.tree_flatten(model.parameters())),
+    )
+    if config_quantization is not None:
+        config["quantization"] = config_quantization
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    calls = []
+
+    def record_quantize(drafter_model, *, bits, group_size):
+        calls.append((bits, group_size))
+        return 0
+
+    monkeypatch.setattr(dd, "quantize_drafter", record_quantize)
+    dd.load_dflash_drafter(str(tmp_path), _tiny_target(), quant_enabled=quant_enabled)
+    assert bool(calls) is expect_quantize
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_quantized_drafter_load_never_holds_the_full_drafter(tmp_path, dtype):
+    config = _tiny_params(
+        architectures=["DFlash2DraftModel"], intermediate_size=8192, num_hidden_layers=8
+    )
+    config["layer_types"] = ["sliding_attention"] * 8
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    weights = {
+        key: mx.random.normal(value.shape).astype(dtype)
+        for key, value in nn.utils.tree_flatten(model.parameters())
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    full = sum(value.nbytes for value in weights.values())
+    del model, weights
+    target = _tiny_target()
+    target.language_model.model.embed_tokens.set_dtype(mx.float16)
+    mx.eval(target.language_model.model.embed_tokens.parameters())
+
+    gc.collect()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    draft = dd.load_dflash_drafter(
+        str(tmp_path), target, quant_enabled=True, quant_group_size=32
+    )
+    assert draft.model.layers[0].mlp.up_proj.scales.dtype == mx.float16
+    assert mx.get_peak_memory() - before < 0.75 * full

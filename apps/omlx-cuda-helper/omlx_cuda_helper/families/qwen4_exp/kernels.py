@@ -8,6 +8,7 @@ and GDN recurrence sources live under ``third_party/TensorFold/qwen4_exp``.
 
 from __future__ import annotations
 
+import functools
 import logging
 from pathlib import Path
 
@@ -207,7 +208,8 @@ _QSA_PREP = """
     const float inv = rsqrtf(__fadd_rn(__fdiv_rn(ss, float(width)), eps[0]));
     #pragma unroll
     for (int e = 0; e < 8; ++e)
-      x[e] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(x[e], inv), w[base + e])));
+      if (e < per)
+        x[e] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(x[e], inv), w[base + e])));
     // The partner of dim d < HALF is d + HALF, per / 32 * HALF lanes away.
     const int hop = HALF / per;
     const float pos = float(pos0[0] + int(row));
@@ -1071,9 +1073,6 @@ def gather_rows(x: mx.array, src: mx.array) -> mx.array:
 # time in K order into a float32 accumulator, weights rebuilt as
 # code * scale + bias rounded once (the product is exact, so a fused or a
 # separate add gives the same weight), the output rounded once.
-# Codes of 2 to 5 bits sit in MLX affine packing, one little-endian bit stream
-# per row. GS is the affine group size; GS 0 reads one oQh row scale per row
-# and its bias -center * scale rounded as the host's row view rounds it.
 # Warp w takes columns [64 (w % 2), + 64) of the 16-row tiles w / 2,
 # w / 2 + 4 and w / 2 + 8, so a short expert's tiles spread over the warps.
 # With GATHER route r reads row src[r] of x. With ACT the bank joins gate and
@@ -1082,8 +1081,7 @@ def gather_rows(x: mx.array, src: mx.array) -> mx.array:
 # silu(min(gate, lim)) * clamp(up, -lim, lim), both float32 as the host's
 # oQh kernels keep them.
 _EXPERT_GEMM = """
-  // 5-bit chunks hold more code bytes; fewer rows keep shared memory in bounds.
-  constexpr int BM = BITS == 5 ? 176 : 192, BN = 128, BK = 64, NT = 256, AP = BK + 8;
+  constexpr int BM = BITS > 4 ? 176 : 192, BN = 128, BK = 64, NT = 256, AP = BK + 8;
   constexpr int PACK = BK * BITS / 8, ROW = K * BITS / 8, CHUNKS = K / BK;
   // A thread rebuilds half a row chunk: 32 codes in HALF bytes. With two
   // copies a row, each thread copies the half it rebuilds.
@@ -1297,7 +1295,7 @@ _EXPERT_GEMM = """
 
 # Expert banks the kernel reads as (bits, group sizes): oMLX affine banks, and
 # oQh banks with row scales (group 0) or rotated affine groups.
-_AFFINE_FORMATS = ((2, (64,)), (3, (64,)), (4, (64,)), (5, (64,)))
+_AFFINE_FORMATS = ((2, (64,)), (3, (64,)), (4, (64,)), (5, (64,)), (6, (64,)))
 _OQH_FORMATS = ((2, (0,)), (3, (0,)), (4, (0, 128)), (5, (0, 128)))
 
 
@@ -1352,7 +1350,8 @@ def expert_gemm(
     bits = quant["bits"]
     kernel = _EXPERT_KERNEL.get(bits)
     if kernel is None:
-        rows = 176 if bits == 5 else 192
+        # cuda: sm_86 allows a block 101376 bytes of shared memory.
+        rows = 176 if bits > 4 else 192
         kernel = _EXPERT_KERNEL[bits] = mx.fast.cuda_kernel(
             name="qwen4_expert_gemm",
             input_names=["x", "w", "s", "b", "offsets", "src", "lim"],
@@ -1389,6 +1388,60 @@ def expert_gemm(
 
 
 _EXPERT_KERNEL: dict = {}
+
+
+def mlx_gather(x: mx.array, bank: tuple, experts: mx.array) -> mx.array:
+    weight, scales, biases, quant = bank
+    return mx.gather_qmm(
+        x,
+        weight,
+        scales,
+        biases,
+        rhs_indices=experts,
+        transpose=True,
+        group_size=quant["group_size"],
+        bits=quant["bits"],
+        mode=quant.get("mode", "affine"),
+        sorted_indices=True,
+    )
+
+
+@functools.cache
+def _gather_matches(bits: int) -> bool:
+    keys = mx.random.split(mx.random.key(bits), 2)
+    dense = 0.05 * mx.random.normal((2, 128, 256), key=keys[0])
+    quant = {"group_size": 64, "bits": bits}
+    bank = (*mx.quantize(dense.astype(mx.bfloat16), **quant), quant)
+    x = mx.random.normal((260, 1, 256), key=keys[1]).astype(mx.bfloat16)
+    experts = mx.array([0] * 200 + [1] * 60, dtype=mx.uint32)
+    try:
+        got = expert_gemm(x[:, 0], bank, expert_offsets(experts, 2))[:, None]
+        if mx.array_equal(got, mlx_gather(x, bank, experts)).item():
+            return True
+        why = "differs"
+    except RuntimeError as failure:
+        why = f"does not run ({failure})"
+    logger.warning("%d-bit expert kernel %s; using gather_qmm", bits, why)
+    return False
+
+
+def gather_experts(x: mx.array, bank: tuple, experts: mx.array) -> mx.array:
+    """``mx.gather_qmm`` of rows [n, 1, K] sorted by expert, with its bits.
+
+    MLX on CUDA has a fast gather for 4- and 8-bit affine codes only; the
+    expert kernel takes the affine banks it covers.
+    """
+    # mlx: fewer than 8 rows run its vector kernel, whose sums round differently.
+    if (
+        available()
+        and x.shape[0] >= 8
+        and x.dtype == mx.bfloat16
+        and expert_gemm_fits(bank, x.shape[-1])
+        and _gather_matches(bank[3]["bits"])
+    ):
+        offsets = expert_offsets(experts, bank[0].shape[0])
+        return expert_gemm(x[:, 0], bank, offsets)[:, None]
+    return mlx_gather(x, bank, experts)
 
 
 # Each token's expert outputs weighted and added in the order ops.stacked_sum

@@ -65,7 +65,7 @@ class DecoderLayer(nn.Module):
             return False
         switch = mlp.switch_mlp
         if isinstance(switch, TrellisExperts):
-            return True
+            return not hasattr(switch, "cache")
         if not isinstance(switch, SwitchGLU) or "gate_up_proj" in switch:
             return False
         projs = switch.projections()
@@ -394,7 +394,12 @@ class LanguageModel(nn.Module):
     def dspark_append_context(self, hidden_rows, cache, **_):
         """DFly2 reads the target's caches directly; there is nothing to append."""
 
-    def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth):
+    def dspark_commit_block(self, cache, count):
+        """The same: a prepared block leaves nothing to append."""
+
+    def dspark_prepare_block(
+        self, cache, hidden, row, anchor, num_drafts, depth, draft_cache=None
+    ):
         """Prepare the inputs for a DFly2 block before the target cache rolls back."""
         width = num_drafts + 1
         if (

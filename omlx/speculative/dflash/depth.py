@@ -391,9 +391,37 @@ class ConfidenceSizer:
     up live. Text keeps its kind over many blocks and the drafts a cycle
     accepts tell the kinds apart, so the wide block is drafted while the
     running mean of accepted drafts is high and the fixed cycle runs otherwise.
+    A sampled request starts wide once the fixed cycle has been timed at its
+    context, and stays wide while the share of its drafts that is accepted gives
+    the most tokens per ms to a depth past the fixed one, and no fewer than each
+    fixed depth timed so far. ``CUT_GAIN`` is what cutting each block by its own
+    confidences adds to the best single depth.
     Where a live window at the fixed depth costs much more than the fixed
     cycle itself, as on a target whose attention computes every row of a long
     context, no acceptance pays for it and the fixed cycle stays.
+
+    With ``reads`` the block is always the drafter's full block, as for a
+    draft whose leading proposals depend on the rows after them, and the host
+    reads the confidences and clips the block with ``choose`` before it builds
+    the verify. That suits a target whose cycle is long next to one host read.
+    Such a drafter may offer a block wider than its default one. ``wide_block``
+    asks for it while the running mean of accepted drafts is high and verifies
+    deeper than the default block cost little more than its deepest one. Until
+    a context range has measured that, the ranges that have decide. A greedy
+    verify costs each depth's cycle from its own measurements, since a target
+    can change kernels with the row count; a sampled one, whose rule looks one
+    row ahead, costs them from the line through those measurements. Reading
+    delays the verify by the wait
+    for the confidences, so ``reading`` turns it off for the default block,
+    and the depth controller keeps it, once the measured cycles show that its
+    deepest verify costs little more than the shallowest (extended along a
+    line from the depths measured so far), or, while so few drafts are
+    accepted that the controller verifies a row or two anyway, that a second
+    row costs little more than one.
+
+    ``trusts_drafts`` tells whether enough drafts are accepted for a draft tree to beat
+    ordinary decode, and ``wide_tree`` whether the tree takes the wide block. With
+    ``cheap_rows`` it always does, and a tree pays from fewer accepted drafts.
 
     A greedy verify takes the depth with the most expected tokens per ms. A
     sampled one takes rows while the chance that a row is reached and accepted
@@ -410,15 +438,31 @@ class ConfidenceSizer:
     ROW_COST = 0.11
     RATE_MEMORY = 0.99
     SHARP_RANGE = (0.5, 1.8)
+    READ_SHARP_RANGE = (0.5, 4.0)
     SHARP_RATE = 0.05
     SHARP_PRIOR = 16.0
     SHARP_MEMORY = 0.98
+    HIT_START = 0.65
+    HIT_RATE = 0.05
+    WIDE_TRIALS = 4
+    CUT_GAIN = 1.08
     ACCEPTED_RATE = 0.15
     ACCEPTED_START = 1.5
     WIDE_FROM = 1.9
     WIDE_UNTIL = 1.6
     WIDE_OVERHEAD = 1.25
     WIDE_SAMPLES = 8
+    READ_WIDE_FROM = 0.5
+    READ_WIDE_UNTIL = 0.4
+    READ_COST_SAMPLES = 2
+    READ_ROOM = 0.2
+    READ_ROOM_SAMPLES = 4
+    READ_SPARSE_ROOM = 0.1
+    READ_ACCEPTED_FROM = 1.0
+    READ_ACCEPTED_UNTIL = 0.8
+    CHEAP_ACCEPTED_FROM = 0.8
+    CHEAP_ACCEPTED_UNTIL = 0.5
+    TREE_WIDE_FROM = 0.7
 
     def __init__(
         self,
@@ -427,31 +471,48 @@ class ConfidenceSizer:
         base_depth: int,
         greedy: bool = False,
         context: int = 0,
+        reads: bool = False,
+        cheap_rows: bool = False,
     ):
         self.stats = stats
         self.greedy = bool(greedy)
+        self.reads = bool(reads)
         self.context = int(context)
         self.max_depth = max(1, int(max_depth))
         self.base_depth = max(1, min(int(base_depth), self.max_depth))
-        self.sizes_next = False
+        self._hits = self.HIT_START
+        self._trials = self.WIDE_TRIALS
+        self.sizes_next = self.reads or (not self.greedy and self._window_pays())
+        self.wide_block = False
+        self._sparse = False
+        self.cheap_rows = bool(cheap_rows)
+        self.trusts_drafts = True
+        self.wide_tree = self.cheap_rows
         self._accepted = self.ACCEPTED_START
         self._started: tuple | None = None
         self._block: tuple | None = None
         self._seen: set = set()
+        self._wide = True
 
-    def begin(self, earlier) -> None:
+    def begin(self, earlier, drafts: int | None = None) -> None:
         """Start a cycle that verifies a wide block in a live window.
 
         ``earlier`` holds the confidences of the block the cycle before this
-        one verified the same way, or None.
+        one verified the same way, or None. A reading sizer passes the number
+        of ``drafts`` in the block it is about to clip.
         """
-        closed = self._start(True)
+        self._wide = (
+            drafts is None
+            or drafts > self.base_depth
+            or self.max_depth <= self.base_depth
+        )
+        closed = self._start(self._wide)
         if closed is None:
             return
         block, ms, was_wide = closed
         if earlier is not None:
             self._calibrate(self._shares(earlier), block)
-        if ms is not None and was_wide:
+        if ms is not None and (was_wide or self.reads):
             stats = self.stats
             stats.tokens = stats.tokens * self.RATE_MEMORY + min(block) + 1
             stats.ms = stats.ms * self.RATE_MEMORY + ms
@@ -492,6 +553,50 @@ class ConfidenceSizer:
             depth = mx.cumprod(covered).sum()
         return depth.reshape(1).astype(mx.int32)
 
+    def choose(self, conf) -> int:
+        """Verify depth for the block whose confidences ``conf`` the host read.
+
+        Until some context range can tell whether reading pays, shallow
+        depths take turns so their costs get measured once.
+        """
+        depth = self._choose(conf)
+        probe = self._room_probe()
+        return depth if probe is None else min(depth, probe)
+
+    def _room_probe(self) -> int | None:
+        if all(self._room(deepest) is not None for deepest in {2, self.base_depth}):
+            return None
+        cycles = self.stats.table(self.context)[int(self.max_depth <= self.base_depth)]
+        for low in (2, 1):
+            if cycles.get(low, (0.0, 0))[1] < self.READ_ROOM_SAMPLES:
+                return low
+        return None
+
+    def _choose(self, conf) -> int:
+        shares = self._shares(conf)
+        costs = self._costs()
+        if self.greedy:
+            best, best_score, total, run = 1, -1.0, 1.0, 1.0
+            for j, share in enumerate(shares, start=1):
+                run *= share
+                total += run
+                if total / costs[j] > best_score:
+                    best, best_score = j, total / costs[j]
+            return best
+        stats = self.stats
+        rate = (
+            stats.tokens / stats.ms
+            if stats.ms > 0.0
+            else 1.0 / costs[min(self.base_depth, self.max_depth)]
+        )
+        depth, run = 0, 1.0
+        for j, share in enumerate(shares, start=1):
+            run *= share
+            if j > 1 and run < rate * max(costs[j] - costs[j - 1], 1e-3):
+                break
+            depth = j
+        return max(1, depth)
+
     def note(self, verified: int, accepted: int) -> None:
         """The cycle verified ``verified`` drafts and accepted ``accepted``."""
         self._block = (int(verified), int(accepted))
@@ -499,8 +604,44 @@ class ConfidenceSizer:
         self._accepted += self.ACCEPTED_RATE * (
             min(int(accepted), self.base_depth) - self._accepted
         )
+        bars = (
+            (self.CHEAP_ACCEPTED_FROM, self.CHEAP_ACCEPTED_UNTIL)
+            if self.cheap_rows
+            else (self.READ_ACCEPTED_FROM, self.READ_ACCEPTED_UNTIL)
+        )
+        self.trusts_drafts = self._accepted >= bars[self.trusts_drafts]
+        fills = self._accepted >= self.TREE_WIDE_FROM * self.base_depth
+        self.wide_tree = self.cheap_rows or fills
+        if self.reads:
+            share = self.READ_WIDE_UNTIL if self.wide_block else self.READ_WIDE_FROM
+            self.wide_block = (
+                self.max_depth > self.base_depth
+                and self._accepted >= share * self.base_depth
+                and self._deep_affordable()
+            )
+            return
+        if not self.greedy:
+            for hit in (1.0,) * int(accepted) + (0.0,) * (accepted < verified):
+                self._hits += self.HIT_RATE * (hit - self._hits)
+            self._trials -= self.sizes_next
+            self.sizes_next = self._window_pays()
+            return
         bar = self.WIDE_UNTIL if self.sizes_next else self.WIDE_FROM
         self.sizes_next = self._accepted >= bar and self._affordable()
+
+    def _window_pays(self) -> bool:
+        fixed = self.stats.table(self.context)[0]
+        if self._trials > 0 or not fixed:
+            return bool(fixed)
+        expected = [1.0]
+        for depth in range(1, self.max_depth + 1):
+            expected.append(expected[-1] + self._hits**depth)
+        costs = self._costs()
+        rates = [expected[d] / costs[d] for d in range(1, self.max_depth + 1)]
+        best = max(rates)
+        return best > max(rates[: self.base_depth]) and self.CUT_GAIN * best >= max(
+            expected[d] / ms for d, (ms, _) in fixed.items()
+        )
 
     def _affordable(self) -> bool:
         fixed, wide = self.stats.table(self.context)
@@ -508,6 +649,67 @@ class ConfidenceSizer:
         if known is None or sum(n for _, n in wide.values()) < self.WIDE_SAMPLES:
             return True
         return self._costs()[self.base_depth] <= self.WIDE_OVERHEAD * known[0]
+
+    def reading(self, drafts: int) -> bool:
+        """Whether clipping a block of ``drafts`` by its confidences can pay."""
+        if drafts > self.base_depth:
+            return True
+        bar = self.READ_ACCEPTED_FROM if self._sparse else self.READ_ACCEPTED_UNTIL
+        self._sparse = self._accepted < bar
+        room = self._room(2 if self._sparse else self.base_depth)
+        floor = self.READ_SPARSE_ROOM if self._sparse else self.READ_ROOM
+        return room is None or room >= floor
+
+    def whole_block(self) -> bool:
+        """Whether an unread default block is best verified whole: drafts are
+        mostly accepted and cycles measured at this context cost about the same
+        at every depth up to the default block."""
+        if self._sparse:
+            return False
+        room = self._read_room(self.stats.table(self.context), self.base_depth)
+        return room is not None and room < self.READ_ROOM
+
+    def _room(self, deepest: int) -> float | None:
+        room = self._read_room(self.stats.table(self.context), deepest)
+        if room is None:
+            rooms = [
+                self._read_room(tables, deepest) for tables in self.stats.costs.values()
+            ]
+            room = max((r for r in rooms if r is not None), default=None)
+        return room
+
+    def _read_room(self, tables, deepest: int) -> float | None:
+        cycles = tables[int(self.max_depth <= self.base_depth)]
+        measured = {
+            d: c for d, (c, n) in cycles.items() if n >= self.READ_ROOM_SAMPLES
+        }
+        if not measured:
+            return None
+        low, high = min(measured), min(max(measured), deepest)
+        if low > 2 or high not in measured or high - low < min(2, deepest - 1):
+            return None
+        rise = measured[high] / measured[low] - 1.0
+        return rise * (deepest - low) / (high - low)
+
+    def _deep_verdict(self, tables) -> bool | None:
+        narrow, wide = tables
+        known = narrow.get(self.base_depth) or wide.get(self.base_depth)
+        deep = [(c, n) for d, (c, n) in wide.items() if d > self.base_depth]
+        if known is None or not deep:
+            return None
+        cheapest = min(c for c, _ in deep)
+        if cheapest > self.OUTLIER_RATIO * known[0]:
+            return False
+        if sum(n for _, n in deep) < self.READ_ROOM_SAMPLES:
+            return None
+        return cheapest <= self.WIDE_OVERHEAD * known[0]
+
+    def _deep_affordable(self) -> bool:
+        own = self._deep_verdict(self.stats.table(self.context))
+        if own is not None:
+            return own
+        elsewhere = [self._deep_verdict(tables) for tables in self.stats.costs.values()]
+        return True in elsewhere or False not in elsewhere
 
     def interrupt(self) -> None:
         """A cycle ran that was not a live window over a wide block."""
@@ -539,14 +741,54 @@ class ConfidenceSizer:
         ratio = (stats.accepted + self.SHARP_PRIOR) / (
             stats.expected + self.SHARP_PRIOR
         )
-        low, high = self.SHARP_RANGE
+        low, high = self.READ_SHARP_RANGE if self.reads else self.SHARP_RANGE
         stats.sharp = min(high, max(low, stats.sharp * ratio**-self.SHARP_RATE))
 
     def _shares(self, conf) -> list:
         sharp = self.stats.sharp
         return [min(1.0, max(0.0, float(p))) ** sharp for p in conf[: self.max_depth]]
 
+    def _measured_costs(self) -> list | None:
+        tables = self.stats.table(self.context)
+        own, other = (
+            {d: c for d, (c, n) in table.items() if n >= self.READ_COST_SAMPLES}
+            for table in (tables[int(self._wide)], tables[1 - int(self._wide)])
+        )
+        shared = own.keys() & other.keys()
+        shift = sum(own[d] - other[d] for d in shared) / len(shared) if shared else 0.0
+        known = sorted({**{d: c + shift for d, c in other.items()}, **own}.items())
+        if not known:
+            return None
+        mean_d = sum(d for d, _ in known) / len(known)
+        mean_c = sum(c for _, c in known) / len(known)
+        spread = sum((d - mean_d) ** 2 for d, _ in known)
+        slope = prior = self.ROW_COST * mean_c / (1.0 + self.ROW_COST * (mean_d - 1.0))
+        if spread > 0.0:
+            slope = sum((d - mean_d) * (c - mean_c) for d, c in known) / spread
+            slope = min(3.0 * prior, max(0.3 * prior, slope))
+        if not self.greedy:
+            return [
+                max(1e-3, mean_c + slope * (depth - mean_d))
+                for depth in range(self.max_depth + 1)
+            ]
+        costs = []
+        for depth in range(self.max_depth + 1):
+            below = [point for point in known if point[0] <= depth]
+            above = [point for point in known if point[0] >= depth]
+            near, cost = below[-1] if below else above[0]
+            if below and above and above[0][0] > near:
+                far, far_cost = above[0]
+                cost += (far_cost - cost) * (depth - near) / (far - near)
+            else:
+                cost += slope * (depth - near)
+            costs.append(max(1e-3, cost))
+        return costs
+
     def _costs(self) -> list:
+        if self.reads and self.max_depth > self.base_depth:
+            measured = self._measured_costs()
+            if measured is not None:
+                return measured
         wide = self.stats.table(self.context)[1]
         points = [(d, c, min(n, self.COST_WEIGHT)) for d, (c, n) in wide.items()]
         if not points:

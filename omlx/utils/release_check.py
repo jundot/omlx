@@ -69,7 +69,7 @@ def select_latest_release(
         if not tag:
             continue
         try:
-            version = Version(tag.lstrip("v"))
+            version = Version(tag)
         except InvalidVersion:
             continue
 

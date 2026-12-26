@@ -2,6 +2,8 @@
 """Tests for omlx.server module - sampling parameter resolution and exception handlers."""
 
 import asyncio
+import base64
+import io
 import json
 import threading
 import time
@@ -11,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
@@ -20,13 +23,15 @@ from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
-from omlx.engine.vlm import VLMBatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine, _VLMMediaPrompt
 from omlx.engine_pool import EngineEntry
 from omlx.exceptions import (
     InvalidRequestError,
     ModelNotFoundError,
     ModelUnavailableError,
 )
+from omlx.mcp.tools import merge_tools
+from omlx.mcp.types import MCPTool
 from omlx.model_settings import ModelSettings, ModelSettingsManager
 from omlx.request import TokenLogprob
 from omlx.server import (
@@ -743,6 +748,21 @@ class TestGetSamplingParams:
             )
             assert max_tokens == 8192  # model setting, not global 4096
 
+    @pytest.mark.parametrize("adapters", [None, [None, "y"]])
+    def test_profile_requests_name_their_adapter_on_a_switching_engine(
+        self, tmp_path, adapters
+    ):
+        manager = ModelSettingsManager(tmp_path)
+        manager.save_profile(
+            "model-a", "p", "p", None, {"lora_adapter": "y"}, expose_as_model=True
+        )
+        self._state.settings_manager = manager
+        engine = SimpleNamespace(lora_adapters=adapters, specprefill_draft_path=None)
+
+        profile = srv._profile_kwargs(engine, "model-a:p", "model-a")
+        assert profile == ({"adapter": "y"} if adapters else {})
+        assert srv._profile_kwargs(engine, "model-a", "model-a") == {}
+
 
 class TestExceptionHandlers:
     """Tests for global exception handlers that log API errors."""
@@ -1333,6 +1353,7 @@ class TestExposedProfileModels:
                         {"id": "oss", "config_model_type": "gpt_oss"},
                         {"id": "k2", "config_model_type": "k2_horizon"},
                         {"id": "qwen4", "config_model_type": "qwen4_moe"},
+                        {"id": "mistral5", "config_model_type": "mistral_large5"},
                     ]
                 }
 
@@ -1345,6 +1366,7 @@ class TestExposedProfileModels:
             "oss": ["low", "medium", "high"],
             "k2": ["low", "medium", "high"],
             "qwen4": ["off", "low", "high", "xhigh"],
+            "mistral5": ["low", "high", "max"],
         }
 
     @pytest.mark.asyncio
@@ -1991,6 +2013,340 @@ def test_specprefill_values_follow_the_requested_model(
         ) == expected
 
 
+def test_responses_request_sampling_params_reach_the_engine(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    sampling = {
+        "top_k": 7,
+        "repetition_penalty": 1.1,
+        "min_p": 0.05,
+        "presence_penalty": 0.7,
+        "frequency_penalty": 0.3,
+        "xtc_probability": 0.5,
+        "xtc_threshold": 0.2,
+    }
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/responses",
+        json={"model": "test-model", "input": "Hi", "store": False, **sampling},
+    )
+
+    assert response.status_code == 200, response.text
+    sent = engine.chat.call_args.kwargs
+    assert {key: sent[key] for key in sampling} == sampling
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("path", "field", "value"),
+    [
+        ("/v1/chat/completions", "min_p", 99),
+        ("/v1/completions", "min_p", 99),
+        ("/v1/completions", "repetition_penalty", -1),
+        ("/v1/responses", "min_p", 99),
+        ("/v1/responses", "xtc_probability", 1.5),
+        ("/v1/responses", "presence_penalty", "abc"),
+    ],
+)
+def test_invalid_sampling_value_rejected_before_scheduling(
+    monkeypatch, prepared_chat_engine, path, field, value, stream
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "/v1/responses": {"input": "Hi", "store": False},
+        "/v1/completions": {"prompt": "Hi"},
+    }.get(path, {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16})
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        path, json={"model": "test-model", "stream": stream, **body, field: value}
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == field
+    engine.chat.assert_not_awaited()
+    engine.generate.assert_not_awaited()
+
+
+def test_xtc_threshold_accepted_when_xtc_is_disabled(monkeypatch, prepared_chat_engine):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 16,
+            "xtc_threshold": 0.6,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert engine.chat.call_args.kwargs["xtc_threshold"] == 0.6
+
+
+def _lookup_tool(name, zip_type="string"):
+    return {
+        "type": "function",
+        "name": name,
+        "description": f"Look up {name}.",
+        "parameters": {
+            "type": "object",
+            "properties": {"zip": {"type": zip_type}},
+            "required": ["zip"],
+        },
+    }
+
+
+def _additional_tools(*tools):
+    return {"type": "additional_tools", "role": "developer", "tools": list(tools)}
+
+
+_ADDITIONAL_TOOLS_TURN = [
+    {"role": "user", "content": "Load the lookup tool"},
+    {"type": "function_call", "call_id": "c1", "name": "load", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "c1", "output": "loaded"},
+]
+
+
+class _ToolListTokenizer:
+    has_tool_calling = False
+
+    def __init__(self, rejects_mid_system):
+        self.chat_template = f"tool list, rejects_mid_system={rejects_mid_system}"
+        self._rejects_mid_system = rejects_mid_system
+
+    def apply_chat_template(
+        self, messages, tools=None, add_generation_prompt=True, **kwargs
+    ):
+        if self._rejects_mid_system and any(
+            message["role"] == "system" for message in messages[1:]
+        ):
+            raise ValueError("System message must be at the beginning.")
+        parts = [f"tools={json.dumps(tools)}\n"] if tools else []
+        for message in messages:
+            calls = message.get("tool_calls") or ""
+            parts.append(f"<{message['role']}>{message.get('content') or calls}\n")
+        if add_generation_prompt:
+            parts.append("<assistant>")
+        return "".join(parts)
+
+    def encode(self, text, **kwargs):
+        return [ord(char) for char in text]
+
+
+@pytest.fixture
+def responses_prompt(monkeypatch):
+    def send(
+        items,
+        *,
+        rejects_mid_system=False,
+        stream=False,
+        text="Done.",
+        mcp_manager=None,
+        **body,
+    ):
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"))
+        engine._tokenizer = _ToolListTokenizer(rejects_mid_system)
+        engine.start = AsyncMock()
+        engine.preflight_chat = AsyncMock()
+        output = GenerationOutput(text=text, new_text=text, finish_reason="stop")
+        generated = []
+
+        async def generate(**kwargs):
+            generated.append(kwargs)
+            return output
+
+        async def stream_generate(**kwargs):
+            generated.append(kwargs)
+            yield output
+
+        engine.generate = generate
+        engine.stream_generate = stream_generate
+        state = ServerState()
+        state.engine_pool = _mock_pool()
+        state.mcp_manager = mcp_manager
+        monkeypatch.setattr(srv, "_server_state", state)
+        monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+        monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+        monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+        monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+        monkeypatch.setitem(
+            srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+        )
+        response = TestClient(srv.app).post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": items,
+                "stream": stream,
+                "store": False,
+                **body,
+            },
+        )
+        assert response.status_code == 200, response.text
+        prompt = "".join(map(chr, generated[0]["prompt"]))
+        return prompt, generated[0]["tools"], response
+
+    return send
+
+
+def test_leading_additional_tools_render_like_top_level_tools(responses_prompt):
+    user = {"role": "user", "content": "Hi"}
+    first, second = _lookup_tool("first"), _lookup_tool("second")
+
+    top_level = responses_prompt([user], tools=[first, second])
+    leading = responses_prompt(
+        [_additional_tools(first), _additional_tools(second), user]
+    )
+
+    assert leading[:2] == top_level[:2]
+
+
+@pytest.mark.parametrize("rejects_mid_system", [False, True])
+def test_later_additional_tools_keep_the_rendered_prefix(
+    responses_prompt, rejects_mid_system
+):
+    history = [_additional_tools(_lookup_tool("load")), *_ADDITIONAL_TOOLS_TURN]
+    before, _, _ = responses_prompt(history, rejects_mid_system=rejects_mid_system)
+    loaded = [*history, _additional_tools(_lookup_tool("weather"))]
+    after, tools, _ = responses_prompt(loaded, rejects_mid_system=rejects_mid_system)
+    next_turn, _, _ = responses_prompt(
+        [
+            *loaded,
+            {"role": "assistant", "content": "Ready"},
+            {"role": "user", "content": "Go"},
+        ],
+        rejects_mid_system=rejects_mid_system,
+    )
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert next_turn.startswith(after.removesuffix("<assistant>"))
+    assert "Look up weather." in after
+    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+
+
+def test_first_tools_arriving_late_join_the_tool_list(responses_prompt):
+    prompt, _, _ = responses_prompt(
+        [
+            {"role": "user", "content": "Hi"},
+            _additional_tools(_lookup_tool("weather")),
+        ]
+    )
+
+    assert prompt.startswith("tools=")
+    assert "<system>" not in prompt
+
+
+def test_first_additional_tool_keeps_the_exposed_mcp_tool_list(responses_prompt):
+    mcp_tool = MCPTool(server_name="files", name="read", description="Read.")
+    manager = SimpleNamespace(
+        get_merged_tools=lambda tools: merge_tools([mcp_tool], tools)
+    )
+    history = [{"role": "user", "content": "Hi"}]
+
+    before, _, _ = responses_prompt(history, mcp_manager=manager)
+    after, tools, _ = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather"))], mcp_manager=manager
+    )
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert [tool["function"]["name"] for tool in tools] == ["files__read", "weather"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_replaced_additional_tool_types_the_call(responses_prompt, stream):
+    history = [
+        _additional_tools(_lookup_tool("load"), _lookup_tool("weather", "integer")),
+        *_ADDITIONAL_TOOLS_TURN,
+    ]
+    before, _, _ = responses_prompt(history)
+    after, tools, response = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather", "string"))],
+        stream=stream,
+        text=(
+            "<tool_call>\n<function=weather>\n<parameter=zip>\n10115\n</parameter>\n"
+            "</function>\n</tool_call>"
+        ),
+    )
+    if stream:
+        completed = response.text.split("event: response.completed\ndata: ")[1]
+        output = json.loads(completed.splitlines()[0])["response"]["output"]
+    else:
+        output = response.json()["output"]
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+    calls = [item for item in output if item["type"] == "function_call"]
+    assert [(call["name"], json.loads(call["arguments"])) for call in calls] == [
+        ("weather", {"zip": "10115"})
+    ]
+
+
+def test_additional_tools_do_not_replace_top_level_tools(responses_prompt):
+    items = [{"role": "user", "content": "Hi"}]
+    weather = _lookup_tool("weather")
+
+    plain = responses_prompt(items, tools=[weather])
+    redefined = responses_prompt(
+        [*items, _additional_tools(_lookup_tool("weather", "integer"))],
+        tools=[weather],
+    )
+
+    assert redefined[:2] == plain[:2]
+
+
+def test_tool_choice_none_hides_additional_tools(responses_prompt):
+    history = [_additional_tools(_lookup_tool("load")), *_ADDITIONAL_TOOLS_TURN]
+    prompt, tools, _ = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather"))], tool_choice="none"
+    )
+
+    assert "Look up" not in prompt
+    assert tools is None
+
+
 @pytest.mark.parametrize("subclass", [False, True])
 def test_prepare_chat_prompt_for_request_keeps_other_engine_count_path(subclass):
     class OtherBatchedEngine(BatchedEngine):
@@ -2139,6 +2495,7 @@ def served_vlm_engine(monkeypatch):
         think_start="<think>",
         think_start_id=7,
     )
+    engine._processor = SimpleNamespace(tokenizer=engine._tokenizer)
     engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
     engine.start = AsyncMock()
     output = GenerationOutput(
@@ -2174,6 +2531,7 @@ def served_vlm_engine(monkeypatch):
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
     )
     return SimpleNamespace(
+        engine=engine,
         encode_threads=encode_threads,
         loop_threads=loop_threads,
         generated=generated,
@@ -2226,6 +2584,39 @@ def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     assert response.json()["input_tokens"] == 3
     assert len(served.encode_threads) == 1
     assert served.encode_threads[0] not in served.loop_threads
+
+
+def test_vlm_count_tokens_route_adds_image_tokens(served_vlm_engine):
+    served_vlm_engine.engine._processor.image_processor = SimpleNamespace(
+        patch_size=16, merge_size=2, min_pixels=65_536, max_pixels=16_777_216
+    )
+    png = io.BytesIO()
+    Image.new("RGB", (1920, 1080)).save(png, format="PNG")
+    image = {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": base64.b64encode(png.getvalue()).decode(),
+        },
+    }
+    messages = [{"role": "user", "content": [image, {"type": "text", "text": "Hi"}]}]
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/messages/count_tokens",
+            json={"model": "test-model", "messages": messages},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens"] == 3 + 2040
+
+
+def test_thinking_detection_reads_a_vlm_media_prompt():
+    kwargs = {"_prepared_prompt": _VLMMediaPrompt("prompt", [7, 8], 2040)}
+    prompt = srv._render_chat_prompt_for_thinking_detection(MagicMock(), [], kwargs)
+
+    assert prompt == ("prompt", [7, 8])
 
 
 @pytest.mark.parametrize("ignore_eos", [None, True])

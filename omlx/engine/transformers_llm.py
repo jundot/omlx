@@ -252,8 +252,9 @@ class _PrefixCache:
             expected_block_size_tokens=block_size,
             gdn_sidecar_state_dtype=config.gdn_sidecar_state_dtype,
         )
+        numerics = numerics_revision(model)
         self.ssd.set_expected_layer_signature(
-            layout.layer_cache_types, numerics=numerics_revision(model)
+            layout.layer_cache_types, numerics=numerics
         )
         self.ssd.invalidate_stale_layer_signature()
         self.paged = PagedCacheManager(
@@ -262,6 +263,7 @@ class _PrefixCache:
             model_name=model_name,
             initial_blocks=config.initial_cache_blocks,
         )
+        self.paged.cache_revision = numerics
         self.paged.set_paged_ssd_cache_manager(self.ssd)
         self.blocks = BlockAwarePrefixCache(
             layout,
@@ -546,7 +548,7 @@ class _TorchRunner:
         self._think_prefix = (
             parser.thinking_start_output_text or ""
             if parser is not None
-            else (self._tokenizer.think_start or "") + "\n"
+            else self._tokenizer.think_start or ""
         )
         self._think_pairs = {
             self._tokenizer.convert_tokens_to_ids(start): (
@@ -720,10 +722,11 @@ class _TorchRunner:
         request = seq.request
         tokens = request.prompt_token_ids
         restored, cached = None, 0
-        if self.prefix_cache is not None:
+        prefix_cache = None if request.bypass_prefix_cache else self.prefix_cache
+        if prefix_cache is not None:
             restored, cached = _on_mlx_thread(
                 functools.partial(
-                    self.prefix_cache.lookup,
+                    prefix_cache.lookup,
                     request.request_id,
                     tokens,
                     seq.vision.cache_key_ranges if seq.vision else None,
@@ -737,7 +740,7 @@ class _TorchRunner:
         request.cached_tokens = cached
         seq.position = cached
         seq.prefill_end = len(tokens) - 1
-        if self.prefix_cache is None or not self.prefix_cache.snapshots_needed:
+        if prefix_cache is None or not prefix_cache.snapshots_needed:
             return
         seq.snapshots = {}
         branch = max(
@@ -748,7 +751,7 @@ class _TorchRunner:
             default=0,
         )
         request.junction_end = junction_end(
-            request, branch, self.prefix_cache.block_size
+            request, branch, prefix_cache.block_size, Scheduler._JUNCTION_MIN_TOKENS
         )
         gen_start = request.generation_prompt_start
         if gen_start <= 0 or gen_start == seq.prefill_end:
@@ -987,7 +990,7 @@ class _TorchRunner:
             if not streamed_stop:
                 request.output_text += final.visible_text
                 output.tool_calls = final.tool_calls or None
-                if final.finish_reason:
+                if final.finish_reason and finish_reason != "length":
                     output.finish_reason = final.finish_reason
                 elif (
                     final.tool_call_failed and finish_reason == "stop" and request.tools
@@ -1211,6 +1214,7 @@ class TransformersEngineCore(EngineCore):
         *,
         tools: list[dict[str, Any]] | None = None,
         skip_cache_store: bool = False,
+        bypass_prefix_cache: bool = False,
         preserve_reasoning: bool = False,
         generation_prompt_text: str | None = None,
         generation_prompt_persists: bool = False,
@@ -1225,6 +1229,7 @@ class TransformersEngineCore(EngineCore):
             sampling_params=sampling_params or SamplingParams(),
             tools=tools,
             skip_cache_store=skip_cache_store,
+            bypass_prefix_cache=bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,
             generation_prompt_text=generation_prompt_text,
             generation_prompt_persists=bool(generation_prompt_persists),

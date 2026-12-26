@@ -4,6 +4,8 @@
 import fcntl
 import json
 import logging
+import re
+import struct
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
@@ -13,33 +15,71 @@ from mlx.utils import tree_flatten
 from mlx_lm.generate import wired_limit
 from transformers import PreTrainedTokenizerFast
 
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
+from omlx.utils.hardware import get_total_memory_bytes
 
 from ...oqh import format as oqh_format
 from ...oqh.modules import from_tensors as oqh_module
 from ...oqh.trellis import WORDS, TrellisExperts, TrellisLinear
 from ...oqh.trellis import install as install_trellis
 from ..mlx_lm_mtp import get_mtp_depth
+from . import decode_fused
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
+from .head import PackedHead
 from .model import Model
+from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
 from .quantization import QuantizedProjection
-from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_array
+from .storage import (
+    DiskEngramEmbedding,
+    EngramPrefetch,
+    TensorFile,
+    cache_scales,
+    decode_array,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def _load_shard(path):
+class _ShardWithoutKeys:
+    def __init__(self, reader, skip):
+        size = struct.unpack("<Q", reader.read(8))[0]
+        header = json.loads(reader.read(size))
+        kept = {k: v for k, v in header.items() if not k.startswith(skip)}
+        kept = json.dumps(kept, separators=(",", ":"), ensure_ascii=False).encode()
+        self._head = struct.pack("<Q", size) + kept.ljust(size)
+        reader.seek(0)
+        self._reader = reader
+        self.name, self.seek, self.tell = reader.name, reader.seek, reader.tell
+
+    @property
+    def closed(self):
+        return self._reader.closed
+
+    def readinto(self, buffer):
+        start = self.tell()
+        if start >= len(self._head):
+            return self._reader.readinto(buffer)
+        count = min(len(buffer), len(self._head) - start)
+        buffer[:count] = self._head[start : start + count]
+        self.seek(start + count)
+        if count < len(buffer):
+            count += self._reader.readinto(memoryview(buffer)[count:]) or 0
+        return count
+
+
+def _load_shard(path, skip=()):
     # The model retains a full Metal copy. Avoid filling the unified file cache
     # with a second copy of hundreds of GiB of ordinary checkpoint weights.
     with Path(path).open("rb") as reader:
         nocache = getattr(fcntl, "F_NOCACHE", None)
         if nocache is not None:
             fcntl.fcntl(reader.fileno(), nocache, 1)
-        values = mx.load(reader)
+        values = mx.load(_ShardWithoutKeys(reader, skip) if skip else reader)
         # File-object reads must finish before the descriptor is closed.
         mx.eval(values)
     # CPU file reads alone do not submit GPU work. Establish Metal residency
@@ -134,6 +174,7 @@ def load(
     tensor=None,
     mtp_head=False,
     tensor_split=None,
+    pack_head=False,
 ):
     """Load a converted or source checkpoint.
 
@@ -144,6 +185,7 @@ def load(
     stages on the cluster rank that drafts; a tensor-parallel rank holds them
     whole, since drafting runs there alone. ``tensor_split`` (a
     ``TensorSplit``) gives the tensor-parallel ranks uneven shares.
+    ``pack_head`` is for serving on tensor units: a PackedHead has no gradient.
     """
     path = Path(path)
     if (path / "conversion.inprogress.json").exists():
@@ -161,6 +203,14 @@ def load(
             raise ValueError("Expected a DeepSeek V4.1 checkpoint")
         format_spec = {"engram_tables": source_engram_tables(mapping, raw)}
     config = ModelConfig.from_dict(raw)
+    name = path.parent.parent.name if path.parent.name == "snapshots" else path.name
+    if (
+        re.search(r"(?<!\d)1214(?!\d)", name)
+        and config.n_layers == 40
+        and config.n_routed_experts == 384
+    ):
+        config.bos_sink_guard = True
+        logger.info("DeepSeek V4.1 1214 BOS-sink expert guard enabled")
     whole_config = None
     if stage is not None or tensor is not None:
         if source_checkpoint:
@@ -195,7 +245,9 @@ def load(
     if ced_prefill:
         if config.ced_layout_supported():
             config.ced_prefill = True
-            logger.info("DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.window_size)
+            logger.info(
+                "DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.ced_tail()
+            )
         else:
             config.ced_prefill = False
             logger.warning(
@@ -301,8 +353,6 @@ def load(
         }
 
         if moe_expert_offload_resident_fraction is not None:
-            from .moe_offload import ExpertOffloadPlan, OffloadedExpert
-
             offload = ExpertOffloadPlan(
                 path,
                 raw,
@@ -316,8 +366,8 @@ def load(
             model._moe_offload_slots = []
             for layer_id, layer in enumerate(model.language_model.layers):
                 prefix = f"language_model.layers.{layer_id}.ffn.experts"
-                layer.ffn.experts = OffloadedExpert(layer.ffn.experts, offload, prefix)
-                model._moe_offload_slots.append(layer.ffn.experts.slots)
+                layer.ffn.experts, slots = offload.bind(layer.ffn.experts, prefix)
+                model._moe_offload_slots.append(slots)
             logger.info(
                 "DeepSeek V4.1 MoE offload: %d/%d experts resident per layer "
                 "(%.2f GiB -> %.2f GiB expert weights)%s",
@@ -473,7 +523,7 @@ def load(
                     )
         if has_trellis:
             install_trellis(model)
-        expected = {name for name, _ in tree_flatten(model.parameters())}
+        expected = {name for name, _ in tree_flatten(model.parameters())} - offload_keys
         scope_keys = {key for key in mapping if in_scope(key)}
         if (
             seen != expected
@@ -506,16 +556,28 @@ def load(
         if model.config.engram_layer_ids:
             model.language_model.set_tokenizer(tokenizer)
         # Load the backbone before reserving RAM for large Engram tables.
+        tables = [
+            layer.engram.embed
+            for layer in model.language_model.pipeline_layers
+            if "engram" in layer and isinstance(layer.engram.embed, DiskEngramEmbedding)
+        ]
         if not engram_ssd_offload:
-            for layer in model.language_model.pipeline_layers:
-                if "engram" in layer and isinstance(
-                    layer.engram.embed, DiskEngramEmbedding
-                ):
-                    layer.engram.embed.make_resident()
+            for table in tables:
+                table.make_resident()
         mx.eval(model.parameters())
+        if engram_ssd_offload and tables:
+            cache_scales(tables, get_total_memory_bytes() - mx.get_active_memory())
         if config.a8_prefill:
             tagged = tag_dense_a8(model.language_model, config.a8_prefill_min_tokens)
             logger.info("DeepSeek V4.1 dense A8 prefill on %d projections", tagged)
+        if is_nax_available():
+            for layer in model.language_model.pipeline_layers:
+                decode_fused._woa_mxfp8(layer.attn)
+            if pack_head and "head" in model.language_model:
+                packed = PackedHead.pack(model.language_model.head.weight)
+                if packed is not None:
+                    model.language_model.head = packed
+                    mx.clear_cache()
         model.eval()
         return model, processor
     except BaseException:

@@ -167,6 +167,50 @@ instantiate_qwen35_q_affine_variants128(5);
 instantiate_qwen35_q_affine_variants128(6);
 instantiate_qwen35_q_affine_variants128(8);
 
+#define define_qwen35_q_affine_qmm_t_half_tile(bits, group_size, suffix)      \
+  [[kernel]] void qwen35_q##bits##_affine_qmm##suffix##_t_half_tile(          \
+      const device uint32_t* w [[buffer(0)]],                                  \
+      const device bfloat16_t* scales [[buffer(1)]],                           \
+      const device bfloat16_t* biases [[buffer(2)]],                           \
+      const device half* x [[buffer(3)]],                                      \
+      device bfloat16_t* y [[buffer(4)]],                                      \
+      const constant int& K [[buffer(5)]],                                     \
+      const constant int& N [[buffer(6)]],                                     \
+      const constant int& M [[buffer(7)]],                                     \
+      uint3 tid [[threadgroup_position_in_grid]],                              \
+      uint lid [[thread_index_in_threadgroup]],                                \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
+      uint simd_lid [[thread_index_in_simdgroup]]) {                           \
+    threadgroup half Xs[64 * 40];                                              \
+    threadgroup half Ws[64 * 40];                                              \
+                                                                               \
+    qmm_t_impl<bfloat16_t, group_size, bits, true, 64, 32, 64, half>(          \
+        w,                                                                     \
+        scales,                                                                \
+        biases,                                                                \
+        x,                                                                     \
+        y,                                                                     \
+        Xs,                                                                    \
+        Ws,                                                                    \
+        K,                                                                     \
+        N,                                                                     \
+        M,                                                                     \
+        K,                                                                     \
+        tid,                                                                   \
+        lid,                                                                   \
+        simd_gid,                                                              \
+        simd_lid);                                                             \
+  }
+
+define_qwen35_q_affine_qmm_t_half_tile(4, 64, )
+define_qwen35_q_affine_qmm_t_half_tile(5, 64, )
+define_qwen35_q_affine_qmm_t_half_tile(6, 64, )
+define_qwen35_q_affine_qmm_t_half_tile(8, 64, )
+define_qwen35_q_affine_qmm_t_half_tile(4, 128, 128)
+define_qwen35_q_affine_qmm_t_half_tile(5, 128, 128)
+define_qwen35_q_affine_qmm_t_half_tile(6, 128, 128)
+define_qwen35_q_affine_qmm_t_half_tile(8, 128, 128)
+
 // The ANE hybrid GPU suffix reads its first split_n output rows from one
 // matrix and the rest from a second, so gate and up rows stay in place.
 #define define_qwen35_q_affine_qmm_t_split(bits, group_size, suffix)          \

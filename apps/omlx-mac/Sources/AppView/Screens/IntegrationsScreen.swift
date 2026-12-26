@@ -210,7 +210,7 @@ private struct ExternalEnginesSection: View {
                               defaultValue: "Concurrent Requests",
                               comment: "Row label for the Splash concurrent request limit"),
                 sublabel: String(localized: "integrations.splash.max_concurrent.sub",
-                                 defaultValue: "How many requests each Splash model serves at once. Auto uses Splash's default of 4. Applies to Splash 1.7.1 and later.",
+                                 defaultValue: "How many requests each Splash model serves at once. Auto uses Splash's default of 4. Applies to Splash 1.7.1 and later; 9 to 64 need Splash 1.9.0.",
                                  comment: "Sublabel for the Splash concurrent request limit")) {
                 Popup(selection: vm.bind($vm.splashMaxConcurrentRequests, save: {
                     Task { await vm.save(.splashMaxConcurrentRequests, client: client) }
@@ -218,7 +218,7 @@ private struct ExternalEnginesSection: View {
                       options: [("", String(localized: "integrations.splash.auto",
                                             defaultValue: "Auto",
                                             comment: "Placeholder for an automatic Splash size"))]
-                          + (1...8).map { (String($0), String($0)) })
+                          + (1...64).map { (String($0), String($0)) })
             }
 
             let running = vm.splash?.models ?? []
@@ -240,9 +240,21 @@ private struct ExternalEnginesSection: View {
                 sublabel: String(localized: "integrations.splash.strict_thinking.sub",
                                  defaultValue: "Stop a reply from ending while the model is still thinking. Needs Splash 1.7.8 or later and applies the next time the model loads.",
                                  comment: "Sublabel for Splash strict thinking"),
-                isLast: running.isEmpty) {
+                isLast: false) {
                 RowSwitch(isOn: vm.bind($vm.splashStrictThinking, save: {
                     Task { await vm.save(.splashStrictThinking, client: client) }
+                }))
+            }
+
+            Row(label: String(localized: "integrations.splash.exact_cached_states",
+                              defaultValue: "Exact Cached States",
+                              comment: "Row label for Splash exact cached states"),
+                sublabel: String(localized: "integrations.splash.exact_cached_states.sub",
+                                 defaultValue: "Restore cached conversations bit for bit instead of from 8-bit codes. Each cached state takes about four times the memory and SSD space. Needs Splash 1.7.0 or later and applies the next time the model loads.",
+                                 comment: "Sublabel for Splash exact cached states"),
+                isLast: running.isEmpty) {
+                RowSwitch(isOn: vm.bind($vm.splashExactCachedStates, save: {
+                    Task { await vm.save(.splashExactCachedStates, client: client) }
                 }))
             }
 
@@ -881,6 +893,15 @@ private struct ApplicationsSection: View {
                 modelOptions: vm.modelOptions,
                 commands: [LauncherCommand(nil, vm.piCommand)]
             )
+        case .omp:
+            ApplicationPanelRows(
+                tool: tool,
+                modelBinding: vm.bind($vm.ompModel, save: {
+                    Task { await vm.save(.ompModel, client: client) }
+                }),
+                modelOptions: vm.modelOptions,
+                commands: [LauncherCommand(nil, vm.ompCommand)]
+            )
         case .vibe:
             ApplicationPanelRows(
                 tool: tool,
@@ -905,7 +926,7 @@ private struct ApplicationsSection: View {
 
 /// The launcher's tools, in the web card's order.
 private enum IntegrationTool: String, CaseIterable, Identifiable {
-    case claude, codex, dsh, opencode, openclaw, hermes, pi, vibe, copilot
+    case claude, codex, dsh, opencode, openclaw, hermes, pi, omp, vibe, copilot
 
     var id: String { rawValue }
 
@@ -918,6 +939,7 @@ private enum IntegrationTool: String, CaseIterable, Identifiable {
         case .openclaw: return "IntegrationOpenClaw"
         case .hermes: return "IntegrationHermes"
         case .pi: return "IntegrationPi"
+        case .omp: return "IntegrationOmp"
         case .vibe: return "IntegrationVibe"
         case .copilot: return "IntegrationCopilot"
         }
@@ -953,6 +975,10 @@ private enum IntegrationTool: String, CaseIterable, Identifiable {
             return String(localized: "integrations.tool.pi",
                           defaultValue: "Pi",
                           comment: "Display name for the Pi integration")
+        case .omp:
+            return String(localized: "integrations.tool.omp",
+                          defaultValue: "Oh My Pi",
+                          comment: "Display name for the Oh My Pi integration")
         case .vibe:
             return String(localized: "integrations.tool.vibe",
                           defaultValue: "Mistral Vibe",

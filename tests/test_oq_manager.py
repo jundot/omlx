@@ -3,12 +3,14 @@
 
 import json
 import shutil
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import omlx.admin.routes as admin_routes
+from omlx.admin import oq_manager
 from omlx.admin.oq_manager import OQManager, QuantStatus, QuantTask
 from omlx.model_settings import ModelSettings, ModelSettingsManager
 
@@ -285,6 +287,90 @@ class TestOQManagerMtpDetection:
         assert task.preserve_mtp is False
         assert task.output_name == "QwenPawLike-oQ4"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("head_type", "text_only", "expected"),
+        [
+            ("rnn_hidden", False, "Inkling-2-Mini-oQ4-mtp"),
+            ("rnn_hidden", True, "Inkling-2-Mini-oQ4-mtp"),
+            ("other", False, "Inkling-2-Mini-oQ4"),
+        ],
+    )
+    async def test_start_quantization_names_bundled_dspark_build_mtp(
+        self, tmp_path, monkeypatch, head_type, text_only, expected
+    ):
+        root = tmp_path / "models"
+        root.mkdir()
+        model = self._write_model(root, "Inkling-2-Mini")
+        (model / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "inkling2_loop",
+                    "text_config": {"num_hidden_layers": 24},
+                    "mtp_config": {
+                        "num_hidden_layers": 3,
+                        "markov_head_type": head_type,
+                    },
+                }
+            )
+        )
+        (model / "mtp.safetensors").write_bytes(b"\x00" * 4096)
+
+        manager = OQManager(model_dirs=[str(root)])
+
+        async def _noop_run(task_id):
+            return None
+
+        monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+
+        task = await manager.start_quantization(str(model), 4, text_only=text_only)
+        await manager._active_tasks[task.task_id]
+
+        assert task.output_name == expected
+        assert task.preserve_mtp is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text_only", "expected"),
+        [
+            (False, "MiniMax-M3.1-Flash-oQ4-mtp"),
+            (True, "MiniMax-M3.1-Flash-oQ4"),
+        ],
+    )
+    async def test_start_quantization_names_minimax_dspark_build_mtp(
+        self, tmp_path, monkeypatch, text_only, expected
+    ):
+        root = tmp_path / "models"
+        root.mkdir()
+        model = self._write_model(root, "MiniMax-M3.1-Flash")
+        (model / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "minimax_m3_vl",
+                    "text_config": {"num_hidden_layers": 4},
+                }
+            )
+        )
+        draft = model / "dspark"
+        draft.mkdir()
+        (draft / "config.json").write_text(
+            json.dumps({"architectures": ["DSparkMiniMaxDraftModel"]})
+        )
+        (draft / "model.safetensors").write_bytes(b"\x00" * 4096)
+
+        manager = OQManager(model_dirs=[str(root)])
+
+        async def _noop_run(task_id):
+            return None
+
+        monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+
+        task = await manager.start_quantization(str(model), 4, text_only=text_only)
+        await manager._active_tasks[task.task_id]
+
+        assert task.output_name == expected
+        assert task.preserve_mtp is False
+
 
 class TestOQManagerAssistantCombine:
     """Gemma 4 assistant MTP combine wiring through start/run."""
@@ -393,6 +479,37 @@ class TestOQManagerAssistantCombine:
 
         assert task.status is QuantStatus.COMPLETED
         assert combine_calls == [(task.output_path, str(assistant))]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_finished_task_releases_mlx_buffers(
+        self, fp_model_dir, monkeypatch, fails
+    ):
+        weights = []
+        held_at_clear = []
+
+        def _fake_quantize(model_path, output_path, *args, **kwargs):
+            model = set()
+            weights.append(weakref.ref(model))
+            Path(output_path).mkdir(parents=True)
+            if fails:
+                raise RuntimeError("calibration failed")
+
+        monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+        monkeypatch.setattr(oq_manager.logger, "exception", lambda *args: None)
+        monkeypatch.setattr(oq_manager.mx, "synchronize", lambda: None)
+        monkeypatch.setattr(
+            oq_manager.mx,
+            "clear_cache",
+            lambda: held_at_clear.extend(ref() is not None for ref in weights),
+        )
+
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        task = await manager.start_quantization(str(fp_model_dir / "Llama-3B"), 4)
+        await manager._active_tasks[task.task_id]
+
+        assert task.status is (QuantStatus.FAILED if fails else QuantStatus.COMPLETED)
+        assert held_at_clear == [False]
 
     @pytest.mark.asyncio
     async def test_run_dispatches_gemma4_assistant_to_legacy_combine(

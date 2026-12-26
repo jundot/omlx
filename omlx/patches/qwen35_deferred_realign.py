@@ -11,6 +11,11 @@ it serves) and Inkling 2's flash decode read tails.
 The bank is realigned (the stock roll, all tails at once) when a tail exceeds
 ``_MAX_TAIL`` or before anything else touches the cache: ``filter``,
 ``extend``, ``extract`` and outside reads of ``keys`` / ``values``.
+
+A drafter target drops per row with the cache's own ``trim_rows``. Its
+attention takes the cache's mask, so ``make_mask`` hides each row's tail,
+the tails have no bound, and ``extract`` and ``filter`` leave the rows where
+they are, as the quantized batch caches do.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from mlx_vlm.models.cache import BatchKVCache
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from mlx_vlm.speculative import cache_state
 
+from ..turboquant_kv import row_end_mask
 from .kv_roll import _roll_logical_prefix
 from .vlm_batch_kv_capacity import _early_growth, apply_batch_kv_capacity_patch
 
@@ -33,6 +39,8 @@ logger = logging.getLogger(__name__)
 TAIL = "_omlx_tail"  # list[int] per live row
 MARK = "_omlx_tail_ok"
 REALIGN_ALL = "_omlx_realign_all"
+UNBOUNDED_TAIL = "_omlx_unbounded_tail"
+IN_MASK = "_omlx_tail_in_mask"
 _PENDING = "_omlx_pending_tail"
 # Realign once a tail exceeds this, so the realignment shift stays within the
 # native in-place roll (16 columns) after one more verify block.
@@ -64,6 +72,106 @@ def realign(cache) -> None:
         cache._values, shifts, width, axis=2, max_shift=max(t)
     )
     cache.left_padding = cache.left_padding + mx.array(t, dtype=dtype)
+
+
+def _cut_shared_tail(cache, grown) -> None:
+    common = min(grown)
+    cache._idx -= common
+    cache.__dict__[TAIL] = [tail - common for tail in grown]
+
+
+def trim_rows(cache, counts) -> int:
+    """Drop row ``r``'s newest ``counts[r]`` tokens and leave the bank in place."""
+    prior = cache.__dict__.get(TAIL) or [0] * len(counts)
+    cache.offset = cache.offset - mx.array(counts, dtype=cache.offset.dtype)
+    _cut_shared_tail(cache, [tail + count for tail, count in zip(prior, counts)])
+    return max(counts)
+
+
+def _reserve(cache, keys, values, length: int) -> None:
+    if cache.__dict__.get("_extracts"):
+        cache._settle_extracts()
+    if _early_growth["allowed"] and length < cache.step:
+        cache._grow_early(length)
+    prev = cache._idx
+    width = cache._logical_width()
+    if cache._keys is None or (prev + length) > width:
+        n_steps = (cache.step + length - 1) // cache.step
+        if cache._keys is None:
+            base = 0
+        elif prev % cache.step != 0:
+            base = prev
+        else:
+            base = width
+        cache._grow(keys, values, base, base + n_steps * cache.step)
+
+
+def append_with_tails(cache, keys, values, t) -> tuple:
+    """The capacity update with row ``r`` written at ``_idx - t[r]``."""
+    prev_internal = _internal()
+    _state.internal = True
+    try:
+        length = int(keys.shape[2])
+        _reserve(cache, keys, values, length)
+        prev = cache._idx
+        cache.offset += length
+        cache._idx += length
+        for row, tail in enumerate(t):
+            start = prev - tail
+            cache._keys[row : row + 1, :, start : start + length, :] = keys[
+                row : row + 1
+            ]
+            cache._values[row : row + 1, :, start : start + length, :] = values[
+                row : row + 1
+            ]
+        rows = slice(cache._rows)
+        return (
+            cache._keys[rows, :, : cache._idx, :],
+            cache._values[rows, :, : cache._idx, :],
+        )
+    finally:
+        _state.internal = prev_internal
+
+
+def _row_ends(cache) -> tuple:
+    behind = tails(cache) or [0] * int(cache.offset.shape[0])
+    return tuple(cache._idx - tail for tail in behind)
+
+
+def open_rows(cache, rows: int) -> tuple:
+    prev_internal = _internal()
+    _state.internal = True
+    try:
+        _reserve(cache, cache.keys, cache.values, rows)
+    finally:
+        _state.internal = prev_internal
+    cache.__dict__["_omlx_open_rows"] = rows
+    return tuple(cache.left_padding.tolist()), _row_ends(cache)
+
+
+def append_rows(cache, keys, values, layout) -> tuple:
+    """Write a packed step's rows, each behind its own request's last token."""
+    ends = _row_ends(cache)
+    layout.write(cache._keys, keys, ends)
+    layout.write(cache._values, values, ends)
+    width = cache._idx + cache.__dict__["_omlx_open_rows"]
+    live = slice(cache._rows)
+    return cache._keys[live, :, :width], cache._values[live, :, :width]
+
+
+def commit_rows(cache, kept, path=None) -> None:
+    """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``.
+
+    ``path`` (``packed_rows.KeptPath``) first puts the rows a lone request keeps there.
+    """
+    written = _row_ends(cache)
+    if path is not None:
+        path.close_up(written[0], cache._keys, cache._values)
+    ends = [end + count for end, count in zip(written, kept)]
+    cache.offset = cache.offset + mx.array(kept, dtype=cache.offset.dtype)
+    cache._idx = max(ends)
+    cache.__dict__[TAIL] = [cache._idx - end for end in ends]
+    cache.__dict__[IN_MASK] = True
 
 
 def realign_all(cache) -> None:
@@ -109,6 +217,8 @@ def _wrap_class(cls) -> None:
     keys_prop, values_prop = cls.keys, cls.values
     orig_prepare, orig_finalize = cls.prepare, cls.finalize
     orig_update = cls.update_and_fetch
+    orig_make_mask = cls.make_mask
+    orig_extract, orig_filter, orig_extend = cls.extract, cls.filter, cls.extend
 
     def _guarded_prop(prop):
         def getter(self):
@@ -151,7 +261,10 @@ def _wrap_class(cls) -> None:
         self._right_padding = None
         prior = self.__dict__.get(TAIL) or [0] * len(pending)
         self.__dict__[TAIL] = [a + b for a, b in zip(prior, pending)]
-        if max(self.__dict__[TAIL]) > _MAX_TAIL:
+        if (
+            max(self.__dict__[TAIL]) > _MAX_TAIL
+            and not self.__dict__.get(UNBOUNDED_TAIL)
+        ):
             realign(self)
 
     def update_and_fetch(self, keys, values):
@@ -161,56 +274,74 @@ def _wrap_class(cls) -> None:
         if len(t) != int(keys.shape[0]):
             realign(self)
             return orig_update(self, keys, values)
-        # The capacity update with each row written at its own end. Growth
-        # keeps columns [0, base) in place, so tails survive it.
-        _state.internal = True
+        return append_with_tails(self, keys, values, t)
+
+    def make_mask(self, length, return_array=False, **kwargs):
+        t = tails(self)
+        if t is None or not self.__dict__.get(IN_MASK):
+            return orig_make_mask(self, length, return_array=return_array, **kwargs)
+        return row_end_mask(
+            [self._idx - tail for tail in t],
+            self.left_padding,
+            self._idx,
+            length,
+            kwargs.get("window_size"),
+        )
+
+    def mask_trim_rows(self, counts):
+        self.__dict__[IN_MASK] = True
+        return trim_rows(self, counts)
+
+    def extract(self, idx, start=0):
+        t = tails(self)
+        if t is None or not self.__dict__.get(IN_MASK):
+            realign(self)
+            return orig_extract(self, idx, start)
+        end = self._idx
+        del self.__dict__[TAIL]
+        self._idx = end - t[idx]
         try:
-            if self.__dict__.get("_extracts"):
-                self._settle_extracts()
-            length = int(keys.shape[2])
-            if _early_growth["allowed"] and length < self.step:
-                self._grow_early(length)
-            prev = self._idx
-            width = self._logical_width()
-            if self._keys is None or (prev + length) > width:
-                n_steps = (self.step + length - 1) // self.step
-                if self._keys is None:
-                    base = 0
-                elif prev % self.step != 0:
-                    base = prev
-                else:
-                    base = width
-                self._grow(keys, values, base, base + n_steps * self.step)
-            self.offset += length
-            self._idx += length
-            for row, tail in enumerate(t):
-                start = prev - tail
-                self._keys[row : row + 1, :, start : start + length, :] = keys[
-                    row : row + 1
-                ]
-                self._values[row : row + 1, :, start : start + length, :] = values[
-                    row : row + 1
-                ]
-            rows = slice(self._rows)
-            return (
-                self._keys[rows, :, : self._idx, :],
-                self._values[rows, :, : self._idx, :],
-            )
+            return orig_extract(self, idx, start)
         finally:
-            _state.internal = False
+            self._idx = end
+            self.__dict__[TAIL] = t
+
+    def filter(self, batch_indices):
+        t = tails(self)
+        if t is None or not self.__dict__.get(IN_MASK):
+            realign(self)
+            return orig_filter(self, batch_indices)
+        rows = (
+            batch_indices.tolist()
+            if isinstance(batch_indices, mx.array)
+            else batch_indices
+        )
+        del self.__dict__[TAIL]
+        orig_filter(self, batch_indices)
+        if rows:
+            _cut_shared_tail(self, [t[row] for row in rows])
+
+    def extend(self, other):
+        realign(self)
+        return orig_extend(self, other)
+
+    def live_arrays(self):
+        if tails(self) is None or not self.__dict__.get(IN_MASK):
+            return self.state
+        return self._keys, self._values, self.offset, self.left_padding
 
     cls.prepare = prepare
     cls.finalize = finalize
     cls.update_and_fetch = update_and_fetch
-
-    for name in ("filter", "extend", "extract"):
-        orig = getattr(cls, name)
-
-        def foreign(self, *args, _orig=orig, **kwargs):
-            realign(self)
-            return _orig(self, *args, **kwargs)
-
-        setattr(cls, name, foreign)
+    cls.make_mask = make_mask
+    cls.trim_rows = mask_trim_rows
+    cls.open_rows = open_rows
+    cls.append_rows = append_rows
+    cls.commit_rows = commit_rows
+    cls.extract = extract
+    cls.filter = filter
+    cls.extend = extend
+    cls.live_arrays = live_arrays
 
 
 def apply_qwen35_deferred_realign_patch() -> bool:

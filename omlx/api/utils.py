@@ -4,11 +4,14 @@
 Utility functions for text processing.
 """
 
+import contextlib
 import json
 import re
+import weakref
 from typing import Any, List
 
 from .openai_models import Message
+from .responses_utils import _flush_pending_tool_images
 from .thinking import extract_thinking
 
 # Model families whose chat templates consume message.reasoning_content directly.
@@ -35,6 +38,7 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Hy4 templates apply their own native markers and history-retention policy.
     "hy_v4_vl",
     "hy_v4_flash",
+    "mistral_large5",
 }
 
 
@@ -176,27 +180,50 @@ SPECIAL_TOKENS_PATTERN = re.compile(
 )
 
 
-def clean_special_tokens(text: str) -> str:
+_TOKENIZER_PATTERNS: "weakref.WeakKeyDictionary[Any, re.Pattern[str]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _special_tokens_pattern(tokenizer: Any) -> re.Pattern[str]:
+    if tokenizer is None:
+        return SPECIAL_TOKENS_PATTERN
+    with contextlib.suppress(KeyError, TypeError):
+        return _TOKENIZER_PATTERNS[tokenizer]
+    special = set(getattr(tokenizer, "all_special_tokens", None) or ())
+    added = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(added, dict):
+        special.update(token.content for token in added.values() if token.special)
+    tokens = sorted(t for t in special if SPECIAL_TOKENS_PATTERN.fullmatch(t))
+    pattern = re.compile("|".join(map(re.escape, tokens)) or r"(?!)")
+    with contextlib.suppress(TypeError):
+        _TOKENIZER_PATTERNS[tokenizer] = pattern
+    return pattern
+
+
+def clean_special_tokens(text: str, tokenizer: Any = None) -> str:
     """Clean model output by removing only special tokens.
 
     Preserves <think>...</think> blocks for downstream processing.
 
     Args:
         text: Raw model output
+        tokenizer: Loaded tokenizer; only the listed tokens it marks special
+            are removed
 
     Returns:
         Text with special tokens removed but think tags preserved
     """
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text).strip()
+    return _special_tokens_pattern(tokenizer).sub("", text).strip()
 
 
-def remove_special_tokens_preserve_whitespace(text: str) -> str:
+def remove_special_tokens_preserve_whitespace(text: str, tokenizer: Any = None) -> str:
     """Remove special tokens without trimming surrounding whitespace."""
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text)
+    return _special_tokens_pattern(tokenizer).sub("", text)
 
 
 def clean_output_text(text: str) -> str:
@@ -339,6 +366,14 @@ def _extract_multimodal_content_list(content: list) -> list:
                         }
                     )
     return parts
+
+
+def _extract_media_parts(content: list) -> list:
+    return [
+        part
+        for part in _extract_multimodal_content_list(content)
+        if part["type"] != "text"
+    ]
 
 
 # Roles eligible for merging when consecutive.
@@ -1319,10 +1354,13 @@ def extract_multimodal_content(
         List of message dicts. Messages with images have content as list.
     """
     processed_messages = []
+    tool_media: list[dict] = []
 
     for msg in messages:
         role = msg.role
         content = msg.content
+        if role != "tool":
+            _flush_pending_tool_images(processed_messages, tool_media)
 
         # Reconstruct reasoning (see extract_text_content).
         reasoning = getattr(msg, "reasoning_content", None)
@@ -1339,6 +1377,7 @@ def extract_multimodal_content(
             # Convert list content to string if needed
             if isinstance(content, list):
                 tool_content = _extract_text_from_content_list(content)
+                tool_media += _extract_media_parts(content)
             else:
                 tool_content = content if content else ""
             if max_tool_result_tokens and tokenizer and tool_content:
@@ -1466,6 +1505,7 @@ def extract_multimodal_content(
         else:
             processed_messages.append({"role": role, "content": str(content), **_extra})
 
+    _flush_pending_tool_images(processed_messages, tool_media)
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)

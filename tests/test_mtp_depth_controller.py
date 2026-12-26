@@ -636,9 +636,11 @@ def test_draft_depth_checks_shared_costs_before_parking():
     assert c._warmup and not c.should_exit()
 
 
-def _priced_stats(row_ms=1.1):
+def _priced_stats(row_ms=1.1, fixed=False):
     stats = SizerStats()
     stats.table(0)[1].update({d: [10.0 + row_ms * d, 16] for d in range(1, 8)})
+    if fixed:
+        stats.table(0)[0].update({d: [10.0 + row_ms * d, 16] for d in range(1, 4)})
     return stats
 
 
@@ -659,6 +661,34 @@ def test_wide_blocks_follow_the_running_mean_of_accepted_drafts():
     for _ in range(6):
         sizer.note(2, 0)
     assert not sizer.sizes_next
+
+
+def test_sampled_requests_keep_the_wide_block_where_it_gives_more_tokens_per_ms():
+    stats = SizerStats()
+    assert not ConfidenceSizer(stats, 7, 3).sizes_next
+    fixed, wide = stats.table(0)
+    fixed.update({1: [10.0, 4], 2: [11.0, 4], 3: [13.0, 4]})
+    wide.update({d: [10.0 + d, 4] for d in range(1, 8)})
+    accepts, rejects = ConfidenceSizer(stats, 7, 3), ConfidenceSizer(stats, 7, 3)
+    assert accepts.sizes_next and rejects.sizes_next
+    for _ in range(12):
+        accepts.note(7, 5)
+        rejects.note(1, 0)
+    assert accepts.sizes_next and not rejects.sizes_next
+    wide.update({d: [30.0 + d, 4] for d in range(1, 8)})
+    accepts.note(7, 5)
+    assert not accepts.sizes_next
+
+
+def test_a_sampled_request_times_the_wide_block_again_before_it_leaves_it():
+    stats = _priced_stats(row_ms=9.0, fixed=True)
+    stats.table(0)[0].update({d: [10.0 + d, 16] for d in range(1, 4)})
+    sizer = ConfidenceSizer(stats, 7, 3)
+    kept = []
+    for _ in range(ConfidenceSizer.WIDE_TRIALS + 1):
+        kept.append(sizer.sizes_next)
+        sizer.note(3, 1)
+    assert kept == [True] * ConfidenceSizer.WIDE_TRIALS + [False]
 
 
 def test_accepted_drafts_past_the_fixed_depth_count_no_more_than_it():
@@ -785,3 +815,172 @@ def test_fixed_cycles_are_timed_apart_from_live_windows(monkeypatch):
     fixed, wide = stats.table(0)
     assert fixed[3][0] == pytest.approx(12.0) and fixed[3][1] == 2
     assert wide == {}
+
+
+def test_read_depth_takes_the_most_expected_tokens_per_ms():
+    sizer = ConfidenceSizer(_priced_stats(fixed=True), 7, 3, greedy=True, reads=True)
+    assert sizer.sizes_next
+    assert sizer.choose([0.99] * 7) == 7
+    assert sizer.choose([0.99, 0.99, 0.05, 0.99, 0.99, 0.99, 0.99]) == 2
+    assert sizer.choose([0.05] * 7) == 1
+    costly = ConfidenceSizer(
+        _priced_stats(row_ms=9.0, fixed=True), 7, 3, greedy=True, reads=True
+    )
+    assert costly.choose([0.9] * 7) < sizer.choose([0.9] * 7)
+    sizer.note(2, 0)
+    assert sizer.sizes_next
+
+
+def test_read_depth_matches_the_lazy_depth_on_the_same_confidences():
+    rng = random.Random(5)
+    for greedy in (True, False):
+        stats = _priced_stats(row_ms=1.5, fixed=True)
+        stats.tokens, stats.ms = 64.0, 256.0
+        read = ConfidenceSizer(stats, 7, 3, greedy=greedy, reads=True)
+        lazy = ConfidenceSizer(stats, 7, 3, greedy=greedy)
+        for _ in range(60):
+            conf = [rng.choice((0.99, 0.9, 0.6, 0.2)) for _ in range(7)]
+            assert read.choose(conf) == _depth(lazy, conf)
+
+
+def test_read_calibration_follows_confidences_that_overstate_acceptance(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth.time, "monotonic", lambda: clock[0])
+
+    def sharpened(reads):
+        stats = SizerStats()
+        sizer = ConfidenceSizer(stats, 7, 3, greedy=True, reads=reads)
+        for _ in range(400):
+            sizer.begin([0.97] * 7)
+            clock[0] += 0.02
+            sizer.note(7, 0)
+        return stats.sharp
+
+    assert sharpened(False) == pytest.approx(ConfidenceSizer.SHARP_RANGE[1])
+    assert sharpened(True) > ConfidenceSizer.SHARP_RANGE[1]
+
+
+def _wide_reader(deep_ms):
+    stats = SizerStats()
+    narrow, wide = stats.table(0)
+    narrow.update({d: [20.0 + 0.5 * d, 16] for d in range(1, 8)})
+    wide.update({7: [24.0, 16], 15: [deep_ms, 16]})
+    return ConfidenceSizer(stats, 15, 7, greedy=True, reads=True)
+
+
+def test_wide_read_block_costs_each_depth_from_its_own_measurements():
+    cheap, costly = _wide_reader(26.0), _wide_reader(60.0)
+    sure = [0.97] * 15
+    for sizer in (cheap, costly):
+        sizer.begin(None, 15)
+    assert cheap.choose(sure) == 15
+    assert costly.choose(sure) == 7
+    assert cheap._costs()[11] == pytest.approx(25.0)
+    assert cheap._costs()[2] == pytest.approx(21.5)
+    sampled = ConfidenceSizer(cheap.stats, 15, 7, reads=True)
+    sampled.begin(None, 15)
+    steps = [b - a for a, b in zip(sampled._costs(), sampled._costs()[1:])]
+    assert max(steps) == pytest.approx(min(steps))
+    cheap.stats.table(0)[1][9] = [22.0, 16]
+    assert cheap._costs()[8] == pytest.approx(23.0)
+    assert cheap.choose([0.97] * 9 + [0.3] * 6) == 9
+    cheap.begin(None, 7)
+    assert cheap._costs()[4] == pytest.approx(22.0)
+    narrow_only = ConfidenceSizer(_priced_stats(), 7, 7, greedy=True, reads=True)
+    narrow_only.begin(None, 7)
+    assert narrow_only._costs()[4] == pytest.approx(14.4)
+
+
+def test_wide_read_block_follows_accepted_drafts_and_deep_costs():
+    cheap, costly = _wide_reader(26.0), _wide_reader(60.0)
+    assert not cheap.wide_block
+    for _ in range(12):
+        cheap.note(7, 7)
+        costly.note(7, 7)
+    assert cheap.wide_block and not costly.wide_block
+    far = _wide_reader(26.0)
+    far.stats.table(0)[1][12] = [80.0, 1]
+    far.stats.table(0)[1].pop(15)
+    for _ in range(12):
+        far.note(7, 7)
+    assert not far.wide_block
+    for _ in range(12):
+        cheap.note(15, 1)
+    assert not cheap.wide_block
+    unmeasured = ConfidenceSizer(SizerStats(), 15, 7, greedy=True, reads=True)
+    elsewhere = ConfidenceSizer(costly.stats, 15, 7, greedy=True, context=40000, reads=True)
+    for _ in range(12):
+        unmeasured.note(7, 7)
+        elsewhere.note(7, 7)
+    assert unmeasured.wide_block and not elsewhere.wide_block
+    plain = ConfidenceSizer(SizerStats(), 7, 7, greedy=True, reads=True)
+    for _ in range(12):
+        plain.note(7, 7)
+    assert not plain.wide_block
+
+
+def test_reading_stops_where_measured_cycles_leave_no_room():
+    def reader(deep_ms, max_depth=15):
+        stats = SizerStats()
+        stats.table(0)[int(max_depth == 7)].update(
+            {1: [30.0, 8], 2: [30.5, 8], 6: [deep_ms, 8], 7: [deep_ms + 0.4, 8]}
+        )
+        return ConfidenceSizer(stats, max_depth, 7, greedy=True, reads=True)
+
+    flat, steep = reader(32.0), reader(45.0)
+    assert not flat.reading(7) and flat.reading(15)
+    assert steep.reading(7)
+    assert not reader(32.0, max_depth=7).reading(7)
+    unmeasured = ConfidenceSizer(SizerStats(), 15, 7, greedy=True, reads=True)
+    assert unmeasured.reading(7)
+    elsewhere = ConfidenceSizer(flat.stats, 15, 7, greedy=True, context=40000, reads=True)
+    assert not elsewhere.reading(7)
+    for _ in range(12):
+        steep.note(1, 0)
+    assert not steep.reading(7) and steep.reading(15)
+    for _ in range(3):
+        steep.note(7, 5)
+    assert steep.reading(7)
+    prose = ConfidenceSizer(SizerStats(), 15, 7, greedy=True, reads=True)
+    prose.stats.table(0)[0].update({1: [30.0, 8], 3: [31.0, 8]})
+    assert not prose.reading(7)
+    prose.stats.table(0)[0][3] = [33.5, 8]
+    assert prose.reading(7)
+    rows_cost = reader(45.0)
+    rows_cost.stats.table(0)[0][2] = [36.0, 8]
+    for _ in range(12):
+        rows_cost.note(1, 0)
+    assert rows_cost.reading(7)
+    assert flat.whole_block() and not elsewhere.whole_block()
+    assert not steep.whole_block() and not unmeasured.whole_block()
+    for _ in range(12):
+        flat.note(1, 0)
+    assert not flat.reading(7) and not flat.whole_block()
+
+
+def test_a_reader_measures_shallow_depths_until_room_is_known():
+    sure = [0.99] * 15
+    sizer = ConfidenceSizer(SizerStats(), 15, 7, greedy=True, reads=True)
+    cycles = sizer.stats.table(0)[0]
+    cycles[7] = [32.0, 8]
+    assert sizer.choose(sure) == 2
+    cycles[2] = [30.5, sizer.READ_ROOM_SAMPLES]
+    assert sizer.choose(sure) == 1
+    cycles[1] = [30.0, sizer.READ_ROOM_SAMPLES]
+    assert sizer.choose(sure) > 2
+    elsewhere = ConfidenceSizer(sizer.stats, 15, 7, greedy=True, context=40000, reads=True)
+    assert elsewhere.choose(sure) > 2
+
+
+@pytest.mark.parametrize("cheap", [True, False])
+def test_a_draft_tree_is_grown_and_widened_where_it_pays(cheap):
+    def after(*accepted):
+        sizer = ConfidenceSizer(SizerStats(), 15, 7, reads=True, cheap_rows=cheap)
+        for count in accepted * 20:
+            sizer.note(8, count)
+        return sizer.trusts_drafts, sizer.wide_tree
+
+    assert after(0) == (False, cheap)
+    assert after(1, 1, 1, 0) == (cheap, cheap)
+    assert after(3) == (True, cheap)
+    assert after(7) == (True, True)

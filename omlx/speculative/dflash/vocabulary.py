@@ -15,8 +15,16 @@ The vocabulary is split into segments from the tokenizer alone:
   into a copy of their rows by the first block that scores them;
 * the tail: the added tokens (chat, tool and thinking markers).
 
-The first range and the tail are always scored. A token outside every segment,
-or a selection that would cover most of the head anyway, scores the whole head.
+The first range and the tail are always scored. A vocabulary whose ids do not
+start with a range (its merges mix scripts from the first id) always scores
+its most common script instead: that script's ranges, and a group of its
+entries and the script-neutral ones outside every range. A token outside every
+segment, or a selection that would cover most of the head anyway, scores the
+whole head.
+
+A group costs memory for its copy of the head rows. One script's group holds at
+most ``_GROUP_MAX_ROWS`` rows, and the always scored segments together at most
+``_SELECTION_MAX_VOCAB_SHARE`` of the head.
 """
 
 from __future__ import annotations
@@ -30,6 +38,8 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from omlx.custom_kernels import matrix_rows_qmm
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +182,7 @@ def plan_segments(
     ``scripts`` is ``token_script`` of every head row and ``first_added`` the
     first added-token id. Returns ``(segments, segment_of, always)``, where
     ``segment_of`` holds -1 for an id no segment covers. No segments come back
-    unless a range starts at id 0.
+    when the always scored ones would cover most of the head.
     """
     vocab = len(scripts)
     tail_start = min(vocab, first_added) // _KERNEL_TILE_ROWS * _KERNEL_TILE_ROWS
@@ -198,8 +208,19 @@ def plan_segments(
         runs[index][1:] = start, stop
         segment_of[start:stop] = len(segments)
         segments.append(_Segment(f"{script}[{start}:{stop}]", start, stop))
+    always = [0]
     if not segments or segments[0].start != 0:
-        return [], segment_of, []
+        leading = _leading_group(scripts, segment_of, tail_start)
+        if leading is None:
+            return [], segment_of, []
+        always = [len(segments)] + [
+            index for index, run in enumerate(runs) if run[0] == leading.name
+        ]
+        segment_of[leading.ids] = len(segments)
+        segments.append(leading)
+        scored = sum(segments[index].rows for index in always) + vocab - tail_start
+        if scored > _SELECTION_MAX_VOCAB_SHARE * vocab:
+            return [], segment_of, []
 
     scattered: dict[str, list[int]] = {}
     for token in np.flatnonzero(segment_of[:tail_start] == _UNCOVERED).tolist():
@@ -214,12 +235,28 @@ def plan_segments(
         segment_of[rows] = len(segments)
         segments.append(_Segment(script, ids=rows))
 
-    always = [0]
     if tail_start < vocab:
         segment_of[tail_start:] = len(segments)
         always.append(len(segments))
         segments.append(_Segment(f"added[{tail_start}:{vocab}]", tail_start, vocab))
     return segments, segment_of, always
+
+
+def _leading_group(
+    scripts: Sequence[str | None], segment_of: np.ndarray, tail_start: int
+) -> _Segment | None:
+    named = Counter(
+        script for script in scripts[:tail_start] if script not in (None, _NEUTRAL)
+    )
+    if not named:
+        return None
+    script = named.most_common(1)[0][0]
+    rows = [
+        token
+        for token in np.flatnonzero(segment_of[:tail_start] == _UNCOVERED).tolist()
+        if scripts[token] in (script, _NEUTRAL)
+    ]
+    return _Segment(script, ids=np.asarray(rows, dtype=np.int32))
 
 
 def _list_tokens(tokenizer, vocab: int) -> tuple[list[str | None], list[int]] | None:
@@ -280,11 +317,16 @@ class DraftVocabulary:
         self._selections: dict[tuple[int, ...], Selection | None] = {}
 
     @classmethod
-    def build(cls, head, tokenizer) -> DraftVocabulary | None:
-        """The vocabulary's segments, or None when it has no leading range."""
+    def build(
+        cls, head, tokenizer, valid_vocab_size: int | None = None
+    ) -> DraftVocabulary | None:
+        """The vocabulary's segments, or None when scoring them would not pay.
+
+        Head rows from ``valid_vocab_size`` on are padding and are never scored.
+        """
         if not isinstance(head, nn.QuantizedLinear) or "bias" in head:
             return None
-        vocab = int(head.weight.shape[0])
+        vocab = min(int(head.weight.shape[0]), int(valid_vocab_size or 2**62))
         listed = _list_tokens(tokenizer, vocab)
         if listed is None:
             return None
@@ -312,7 +354,7 @@ class DraftVocabulary:
         if not recent:
             return None
         tokens = np.asarray(recent, dtype=np.int64)
-        if tokens.min() < 0 or tokens.max() >= self.vocab:
+        if tokens.min() < 0 or tokens.max() >= self._segment_of.size:
             return None
         found = np.unique(self._segment_of[tokens])
         if found[0] == _UNCOVERED:
@@ -361,23 +403,35 @@ class DraftVocabulary:
         self._operands[index] = operands
         return operands
 
-    def logits(self, hidden: mx.array, selection: Selection) -> mx.array:
-        """Head logits of the selection's rows, in the order of ``selection.ids``."""
+    def logits(
+        self,
+        hidden: mx.array,
+        selection: Selection,
+        multiplier: float = 1.0,
+        softcap: float | None = None,
+    ) -> mx.array:
+        """Head logits of the selection's rows, in the order of ``selection.ids``.
+
+        The rows are scaled by ``multiplier`` and then soft-capped at ``softcap``.
+        """
         head = self.head
         parts = [
-            mx.quantized_matmul(
+            matrix_rows_qmm.quantized_matmul(
                 hidden,
                 weight,
-                scales=scales,
-                biases=biases,
-                transpose=True,
+                scales,
+                biases,
                 group_size=head.group_size,
                 bits=head.bits,
                 mode=head.mode,
             )
             for weight, scales, biases in selection.operands
         ]
+        logits = mx.concatenate(parts, axis=-1) * multiplier
+        if softcap:
+            logits = mx.tanh(logits / softcap) * softcap
         if selection.pad:
-            floor = mx.array(-float("inf"), dtype=parts[0].dtype)
-            parts.append(mx.broadcast_to(floor, (*hidden.shape[:-1], selection.pad)))
-        return mx.concatenate(parts, axis=-1)
+            floor = mx.array(-float("inf"), dtype=logits.dtype)
+            pad = mx.broadcast_to(floor, (*hidden.shape[:-1], selection.pad))
+            logits = mx.concatenate([logits, pad], axis=-1)
+        return logits

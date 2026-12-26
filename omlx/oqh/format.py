@@ -56,8 +56,10 @@ AFFINE_GROUP_SIZE = 128
 # others replace linears with MLX's sharded layer types, which oQh has none of.
 TENSOR_PARALLEL_TYPES = frozenset({"glm5_next", "deepseek_v41"})
 TRELLIS_VERSION = 2
+TRELLIS_HUB_TAG = "oqh-trellis"
 TRELLIS_TYPES = frozenset(
     {
+        "flint",
         "qwen3_5",
         "qwen3_5_moe",
         "qwen3_5_text",
@@ -70,6 +72,7 @@ TRELLIS_TYPES = frozenset(
         "hy_v4_flash",
         "ernie5_5_moe",
         "inkling2_loop",
+        "mistral_large5",
     }
 )
 
