@@ -10,6 +10,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.models.base import create_attention_mask
 from mlx_lm.utils import load_model
 from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+from mlx_vlm.utils import process_inputs
 
 from omlx.models.vlm import VLMModelAdapter
 from omlx.oq import quantize_oq_streaming
@@ -56,6 +57,136 @@ def _config():
         "vision_config": vision,
         "image_token_id": IMAGE,
     }
+
+
+def _ling33_config():
+    config = _config()
+    config["video_token_id"] = 123
+    config["text_config"].update(
+        layer_group_size=[1, 1, 1, 0],
+        router_dtype="fp32",
+        use_interleaved_frame_timestamp=True,
+        num_nextn_predict_layers=0,
+        q_lora_rank=16,
+        index_compress_ratio=4,
+        index_topk=8,
+        index_n_heads=2,
+        index_head_dim=16,
+        index_weighted_pooling=True,
+        index_k_norm_type="LayerNorm",
+        index_k_norm_eps=1e-6,
+        indexer_rope_interleave=True,
+        gated_attention_proj_granularity_type="head_wise",
+    )
+    return config
+
+
+def test_ling33_config_uses_checkpoint_attention_layout():
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    assert [layer.is_global for layer in model.layers] == [False, False, False, True]
+    attention = model.layers[-1].attention
+    assert attention.w_kc.shape == (2, 4, 8)
+    assert attention.w_vc.shape == (2, 8, 4)
+    assert attention.indexer.wk_gate_ape.shape == (4, 16)
+    assert model.make_mtp_cache() == []
+
+
+def test_ling33_sparse_attention_keeps_unfinished_group_across_decode():
+    mx.random.seed(73)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    attention = model.layers[-1].attention
+    attention.w_kc = mx.random.normal(attention.w_kc.shape) * 0.1
+    attention.w_vc = mx.random.normal(attention.w_vc.shape) * 0.1
+    x = mx.random.normal((1, 15, 64))
+    positions = mx.broadcast_to(mx.arange(15)[None, None], (3, 1, 15))
+    full = attention(
+        x, create_attention_mask(x, return_array=True), rotary=model.rotary(positions)
+    )
+    cache = model.make_cache()[-1]
+    prefix = attention(
+        x[:, :11], create_attention_mask(x[:, :11], return_array=True), cache
+    )
+    decoded = [attention(x[:, i : i + 1], cache=cache) for i in range(11, 15)]
+    assert mx.allclose(mx.concatenate([prefix, *decoded], axis=1), full, atol=1e-5)
+    assert cache.offset == 15
+
+
+def test_ling33_indexer_excludes_low_scoring_group_but_not_partial_tail():
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    indexer = model.layers[-1].attention.indexer
+    for projection in (indexer.wq_b, indexer.wk, indexer.weights_proj):
+        projection.weight = mx.zeros_like(projection.weight)
+    indexer.wq_b.weight[8, 0] = 1
+    indexer.wk.weight[8, 0] = 1
+    indexer.weights_proj.weight[0, 1] = -1
+    x = mx.ones((1, 15, 64))
+    x[:, 4:, 0] = -1
+    query = mx.zeros((1, 2, 15, 16))
+    key = mx.zeros((1, 1, 15, 16))
+    key[:, :, :4, :8] = 100
+    key[:, :, 12:, :8] = 1
+    mask = create_attention_mask(x, return_array=True)
+    mask[12, 6] = False
+    mask[13, 13] = False
+    out = indexer(x, mx.ones((1, 15, 16)), query, key, None, mask, 0, 1.0)
+    assert mx.allclose(out[0, :, 12], mx.full((2, 8), 401 / 12))
+    assert mx.allclose(out[0, :, 13], mx.full((2, 8), 1 / 9))
+    assert mx.allclose(out[0, :, -1], mx.full((2, 8), 3 / 11))
+
+
+def test_ling33_routing_keeps_negative_scores_in_the_selected_group():
+    config = _ling33_config()
+    config["text_config"].update(num_experts=4, n_group=2, num_experts_per_tok=2)
+    model = Model(ModelArgs.from_dict(config))
+    gate = model.layers[1].mlp.gate
+    gate.gate_proj.weight = mx.zeros((4, 64), dtype=mx.bfloat16)
+    gate.gate_proj.weight[1, 0] = 1
+    gate.expert_bias = mx.array([-1.0, -1.0, -2.0, -2.0])
+    ids, scores = gate(mx.ones((1, 1, 64), dtype=mx.bfloat16))
+    assert sorted(ids[0, 0].tolist()) == [0, 1]
+    assert scores.dtype == mx.float32
+    expected = mx.sigmoid(mx.array([0.0, 1.0]))
+    assert mx.allclose(mx.sort(scores[0, 0]), expected / expected.sum())
+    assert not model.quant_predicate(
+        "model.layers.1.mlp.gate.gate_proj", gate.gate_proj
+    )
+
+
+def test_ling33_image_positions_resume_text_after_the_temporal_plane():
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    ids, features, delta = _image_prompt(model, (7, 8))
+    assert features.position_ids.tolist() == [
+        [[0, 1, 2, 2, 2, 2, 2, 2, 3, 4, 5]],
+        [[0, 1, 2, 2, 2, 3, 3, 3, 3, 4, 5]],
+        [[0, 1, 1, 2, 3, 1, 2, 3, 3, 4, 5]],
+    ]
+    assert delta == -5
+    with pytest.raises(ValueError, match="placeholder"):
+        model.get_input_embeddings(
+            ids[:, 3:],
+            mx.zeros((24, 96)),
+            image_grid_thw=mx.array([[1, 4, 6]]),
+            cached_image_features=mx.zeros((5, 64)),
+        )
+
+
+def test_ling33_interleaved_video_scatter_uses_one_grid_per_frame():
+    config = _ling33_config()
+    model = Model(ModelArgs.from_dict(config))
+    video = config["video_token_id"]
+    frame = [VISION_START, video, video, VISION_END]
+    ids = mx.array([[5, *frame, 6, *frame]])
+    pixels = mx.random.normal((16, 96), key=mx.random.key(1))
+    grid = mx.array([[2, 2, 4]])
+    features = model.get_input_embeddings(
+        ids, pixel_values_videos=pixels, video_grid_thw=grid
+    )
+    rows = mx.array([2, 3, 7, 8])
+    assert mx.allclose(
+        features.inputs_embeds[0, rows], model.encode_image(pixels, grid)
+    )
+    assert features.position_ids[0, 0].tolist() == [0, 1, 2, 2, 3, 4, 5, 6, 6, 7]
+    assert model._rope_deltas.item() == -2
 
 
 def test_released_config_without_shared_expert_count_keeps_one_shared_expert():
@@ -405,3 +536,31 @@ def test_processor_ends_each_image_block_with_a_newline_and_escapes_markers(
 
     block = "<|vision_start|><|image_pad|><|vision_end|>\n"
     assert seen["text"] == [f"{block}A<\\|image_pad|>B<\\|placeholder|>"]
+
+
+def test_ling33_processor_wraps_video_for_timestamp_expansion(monkeypatch):
+    monkeypatch.setattr(Qwen3VLProcessor, "__call__", lambda self, **kwargs: kwargs)
+    processor = object.__new__(Processor)
+    processor.image_token = "<|image_pad|>"
+    processor.video_token = "<|video_pad|>"
+    processor.vision_start_token = "<|vision_start|>"
+    processor.vision_end_token = "<|vision_end|>"
+    image = "<|vision_start|><|image_pad|><|vision_end|>"
+    clip = "<|video_start|><|video_pad|><|video_end|>"
+    frame = "<|vision_start|><|video_pad|><|vision_end|>"
+    videos = [object()]
+    metadata = [object()]
+    result = process_inputs(
+        processor,
+        prompts=[image + clip + "<|video_pad|>"],
+        images=[object()],
+        videos=videos,
+        fps=[2.0],
+        video_metadata=metadata,
+    )
+    assert result["videos"] == videos
+    assert result["fps"] == [2.0]
+    assert result["video_metadata"] == metadata
+    assert result["text"] == [
+        f"{image}\n<|video_start|>{frame}<|video_end|><\\|video_pad|>"
+    ]

@@ -56,7 +56,7 @@ _KDA_SOURCE = r"""
   threadgroup T ys[TOK][DK];
 #endif
   threadgroup float gs[TOK][DK];
-  threadgroup T betas[TOK];
+  threadgroup BetaT betas[TOK];
 
   if (tid < uint(3 * DK)) {
     const int part = int(tid) / DK;
@@ -150,7 +150,7 @@ _KDA_SOURCE = r"""
     gs[t][i] = metal::precise::exp(lower_bound * sig);
   }
   if (tid < uint(TOK)) {
-    betas[tid] = bailing_sigmoid<T>(
+    betas[tid] = bailing_sigmoid<BetaT>(
         proj[size_t(tid) * PROJ_W + size_t(OFF_B) + size_t(h)]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -280,6 +280,7 @@ def bailing_kda_decode_step(
     norm_eps: float,
     lower_bound: float,
     compute_y: bool = True,
+    fp32_beta: bool = False,
 ) -> tuple[mx.array | None, tuple[mx.array, mx.array, mx.array, mx.array]] | None:
     """Run one fused KDA decode, verify, or rollback replay step on Metal.
 
@@ -382,6 +383,7 @@ def bailing_kda_decode_step(
     kernel = _kda_kernel(has_conv, has_state, compute_y)
     template = [
         ("T", dtype),
+        ("BetaT", mx.float32 if fp32_beta else dtype),
         ("TOK", tokens),
         ("DK", head_dim),
         ("H", heads),

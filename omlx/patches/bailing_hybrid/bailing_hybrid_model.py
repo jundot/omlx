@@ -50,7 +50,7 @@ class ModelArgs(BaseModelArgs):
     n_group: int
     topk_group: int
     first_k_dense_replace: int
-    layer_group_size: int
+    layer_group_size: Union[int, list[int]]
     group_norm_size: int
     vocab_size: int
     rms_norm_eps: float
@@ -85,6 +85,36 @@ class ModelArgs(BaseModelArgs):
     # clamp on this layer".
     expert_swiglu_limit_list: Optional[list] = None
     share_expert_swiglu_limit_list: Optional[list] = None
+    index_compress_ratio: int = 1
+    index_topk: int = 0
+    index_n_heads: int = 0
+    index_head_dim: int = 0
+    index_weighted_pooling: bool = True
+    index_k_norm_type: str = "LayerNorm"
+    index_k_norm_eps: float = 1e-6
+    indexer_rope_interleave: bool = True
+    router_dtype: Optional[str] = None
+
+    @property
+    def fp32_router(self):
+        return self.index_compress_ratio > 1 and self.router_dtype == "fp32"
+
+    def __post_init__(self):
+        schedule = self.layer_group_size
+        if isinstance(schedule, list):
+            if len(schedule) != self.num_hidden_layers or not set(schedule) <= {0, 1}:
+                raise ValueError(
+                    "Expected one layer_group_size entry (0 or 1) per layer"
+                )
+        if self.index_compress_ratio > 1 and (
+            not self.index_weighted_pooling
+            or self.index_k_norm_type != "LayerNorm"
+            or not self.indexer_rope_interleave
+            or self.index_topk < self.index_compress_ratio
+            or self.index_head_dim < self.qk_rope_head_dim
+            or self.index_n_heads < 1
+        ):
+            raise ValueError("Unsupported Ling compressed attention indexer config")
 
 
 def recurrent_gla(
@@ -202,6 +232,163 @@ def rotate_interleaved(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
     return rotated.reshape(x.shape).astype(x.dtype)
 
 
+class CSAIndexer(nn.Module):
+    """Ling 3.3's learned index over complete groups of tokens."""
+
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+        self.ratio = args.index_compress_ratio
+        self.budget = args.index_topk // self.ratio
+        self.heads = args.index_n_heads
+        self.dim = args.index_head_dim
+        self.rotary_dim = args.qk_rope_head_dim
+        self.wq_b = nn.Linear(
+            args.q_lora_rank or args.hidden_size, self.heads * self.dim, bias=False
+        )
+        self.wk = nn.Linear(args.hidden_size, self.dim, bias=False)
+        self.weights_proj = nn.Linear(args.hidden_size, self.heads, bias=False)
+        self.k_norm = nn.LayerNorm(self.dim, eps=args.index_k_norm_eps)
+        self.wk_gate = nn.Linear(args.hidden_size, self.dim, bias=False)
+        self.wk_gate_ape = mx.zeros((self.ratio, self.dim))
+        self._freqs = args.rope_theta ** (
+            -mx.arange(0, self.rotary_dim, 2, dtype=mx.float32) / self.rotary_dim
+        )
+
+    def _rotate(self, x, cos, sin):
+        rot, rest = mx.split(x, [self.rotary_dim], axis=-1)
+        return mx.concatenate([rotate_interleaved(rot, cos, sin), rest], axis=-1)
+
+    def _pool(self, features, start):
+        batch, _, length, width = features.shape
+        r, d = self.ratio, self.rotary_dim
+        count = length // r
+        # A left-padded batch can start a different block phase in every row.
+        positions = start + mx.arange(count * r)
+        blocks = mx.take_along_axis(
+            features[:, 0], mx.minimum(positions, length - 1)[..., None], axis=1
+        ).reshape(batch, count, r, width)
+        raw, gate = mx.split(blocks[..., d:], 2, axis=-1)
+        logits = gate.astype(mx.float32) + self.wk_gate_ape.astype(mx.float32)
+        pooled = (raw.astype(mx.float32) * mx.softmax(logits, axis=2)).sum(axis=2)
+        keys = self.k_norm(pooled.astype(raw.dtype))
+        cos, sin = mx.split(blocks[:, :, 0, :d], 2, axis=-1)
+        return self._rotate(keys, cos, sin)
+
+    def _select(self, queries, weights, keys, start, end, mask, holes):
+        r = self.ratio
+        scores = queries.astype(mx.float32) @ keys[:, None].astype(mx.float32).swapaxes(
+            -1, -2
+        )
+        scores = (mx.maximum(scores, 0) * weights[..., None]).sum(axis=1)
+        complete = mx.maximum(end - start, 0) // r
+        eligible = mx.arange(keys.shape[1]) < complete[..., None]
+        if holes:
+            positions = start[..., None] + mx.arange(keys.shape[1] * r)
+            visible = mx.take_along_axis(
+                mask, mx.minimum(positions, mask.shape[-1] - 1), axis=-1
+            ).reshape(*eligible.shape, r)
+            partial = eligible & visible.any(-1) & ~visible.all(-1)
+            eligible = eligible & visible.all(-1)
+        scores = mx.where(eligible, scores, -mx.inf)
+        top = mx.argpartition(-scores, self.budget - 1, axis=-1)[..., : self.budget]
+        valid = mx.take_along_axis(eligible, top, axis=-1)
+        if holes:
+            # Only fully visible blocks spend the budget. Retain visible parts
+            # of split blocks, even when a mask has gaps before the last block.
+            n = min(holes, keys.shape[1])
+            extra = mx.argpartition(~partial, n - 1, axis=-1)[..., :n]
+            top = mx.concatenate([top, extra], axis=-1)
+            valid = mx.concatenate(
+                [valid, mx.take_along_axis(partial, extra, axis=-1)], axis=-1
+            )
+        top = top.astype(mx.int32)
+        offsets = (top[..., None] * r + mx.arange(r)).flatten(2)
+        valid = mx.repeat(valid, r, axis=-1)
+        # The visible part of the next block is outside the top-k budget.
+        tail = complete[..., None] * r + mx.arange(r - 1)
+        tokens = start[..., None] + mx.concatenate([offsets, tail], axis=-1)
+        valid = mx.concatenate([valid, tail < (end - start)[..., None]], axis=-1)
+        return mx.where(valid, tokens, 0), valid
+
+    def __call__(self, x, q_lora, query, key, cache, mask, rotary, scale):
+        batch, length, _ = x.shape
+        if isinstance(rotary, tuple):
+            cos, sin = rotary
+        else:
+            positions = mx.array(rotary).reshape(-1, 1) + mx.arange(length)
+            angles = positions[:, None, :, None] * self._freqs
+            cos, sin = mx.cos(angles), mx.sin(angles)
+        shape = (batch, 1, length, self.rotary_dim // 2)
+        features = mx.concatenate(
+            [
+                mx.broadcast_to(cos, shape),
+                mx.broadcast_to(sin, shape),
+                self.wk(x)[:, None],
+                self.wk_gate(x)[:, None],
+            ],
+            axis=-1,
+        ).astype(key.dtype)
+        if cache is not None:
+            key, features = cache.update_and_fetch(key, features)
+        total = key.shape[2]
+        values = key[..., : -self.rotary_dim]
+        if total < (self.budget + 1) * self.ratio:
+            output = mx.fast.scaled_dot_product_attention(
+                query, key, values, scale=scale, mask=mask
+            )
+            if mask is not None:
+                output = mx.where(mx.any(mask, axis=-1, keepdims=True), output, 0)
+            return output
+
+        starts = mx.zeros((batch, length), dtype=mx.int32)
+        ends = total - length + mx.arange(1, length + 1)
+        boundaries = [0]
+        holes = 0
+        if mask is not None:
+            mask = mask.reshape(-1, length, total)
+            starts = mx.argmax(mask, axis=-1).astype(mx.int32)
+            counts = mask.sum(axis=-1)
+            gaps = mx.where(counts > 0, ends - starts - counts, 0).max()
+            changes = (starts[:, 1:] != starts[:, :-1]).any(axis=0)
+            mx.eval(changes, gaps)
+            boundaries.extend(i + 1 for i, v in enumerate(changes.tolist()) if v)
+            holes = int(gaps.item())
+        boundaries.append(length)
+        q = self.wq_b(q_lora).reshape(batch, length, self.heads, self.dim)
+        q = self._rotate(q.transpose(0, 2, 1, 3), cos, sin)
+        weights = self.weights_proj(x).astype(mx.float32).transpose(0, 2, 1)
+        outputs = []
+        # Bound the gathered latent keys, not just the indexer score matrix.
+        chunk = max(1, 64 // batch)
+        for first, limit in zip(boundaries, boundaries[1:]):
+            start = starts[:, first : first + 1]
+            keys = self._pool(features, start)
+            for i in range(first, limit, chunk):
+                j = min(i + chunk, limit)
+                visible = None if mask is None else mask[:, i:j]
+                ids, keep = self._select(
+                    q[:, :, i:j],
+                    weights[:, :, i:j],
+                    keys,
+                    start,
+                    ends[i:j],
+                    visible,
+                    holes,
+                )
+                if visible is not None:
+                    keep = keep & mx.take_along_axis(visible, ids, axis=-1)
+                selected = mx.take_along_axis(key, ids[..., None], axis=2)
+                rows = query[:, :, i:j].transpose(0, 2, 1, 3).astype(mx.float32)
+                logits = rows @ selected.astype(mx.float32).swapaxes(-1, -2) * scale
+                keep = keep[:, :, None, :]
+                logits = mx.where(keep, logits, mx.finfo(mx.float32).min)
+                probs = mx.where(keep, mx.softmax(logits, axis=-1), 0).astype(
+                    query.dtype
+                )
+                outputs.append(probs @ selected[..., : -self.rotary_dim])
+        return mx.concatenate(outputs, axis=1).transpose(0, 2, 1, 3)
+
+
 class MultiLatentAttention(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -238,12 +425,20 @@ class MultiLatentAttention(nn.Module):
         )
         self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=args.rms_norm_eps)
 
-        self.embed_q = MultiLinear(
-            self.qk_nope_head_dim, self.kv_lora_rank, self.num_heads
-        )
-        self.unembed_out = MultiLinear(
-            self.kv_lora_rank, self.v_head_dim, self.num_heads
-        )
+        self.indexer = None
+        if args.index_compress_ratio > 1:
+            self.indexer = CSAIndexer(args)
+            self.w_kc = mx.zeros(
+                (self.num_heads, self.qk_nope_head_dim, self.kv_lora_rank)
+            )
+            self.w_vc = mx.zeros((self.num_heads, self.kv_lora_rank, self.v_head_dim))
+        else:
+            self.embed_q = MultiLinear(
+                self.qk_nope_head_dim, self.kv_lora_rank, self.num_heads
+            )
+            self.unembed_out = MultiLinear(
+                self.kv_lora_rank, self.v_head_dim, self.num_heads
+            )
 
         self.dense = nn.Linear(
             self.num_heads * self.v_head_dim,
@@ -286,9 +481,11 @@ class MultiLatentAttention(nn.Module):
         B, L, _ = x.shape
 
         if self.q_lora_rank is None:
+            q_lora = x
             q = self.q_proj(x)
         else:
-            q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x)))
+            q_lora = self.q_a_layernorm(self.q_a_proj(x))
+            q = self.q_b_proj(q_lora)
 
         q = q.reshape(B, L, self.num_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
@@ -310,30 +507,45 @@ class MultiLatentAttention(nn.Module):
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
-        if cache is not None:
-            kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
-
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(
+        if self.indexer is not None:
+            query = mx.concatenate([q_nope @ self.w_kc, q_pe], axis=-1)
+            key = mx.concatenate([kv_latent, k_pe], axis=-1)
+            context = self.indexer(
+                x,
+                q_lora,
+                query,
+                key,
+                cache,
                 mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
+                rotary if isinstance(rotary, tuple) else offset,
+                self.scale,
             )
-
-        absorbed = L <= _ABSORBED_MAX_L
-        if absorbed:
-            q_nope = self.embed_q(q_nope)
-            k = v = kv_latent
+            output = context @ self.w_vc
         else:
-            k = self.embed_q(kv_latent, transpose=False)
-            v = self.unembed_out(kv_latent)
+            if cache is not None:
+                kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
-        output = scaled_dot_product_attention(
-            q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
-        )
-        if absorbed:
-            output = self.unembed_out(output)
+            pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
+            if mask is not None:
+                pe_scores = mx.where(
+                    mask,
+                    pe_scores,
+                    mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
+                )
+
+            absorbed = L <= _ABSORBED_MAX_L
+            if absorbed:
+                q_nope = self.embed_q(q_nope)
+                k = v = kv_latent
+            else:
+                k = self.embed_q(kv_latent, transpose=False)
+                v = self.unembed_out(kv_latent)
+
+            output = scaled_dot_product_attention(
+                q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
+            )
+            if absorbed:
+                output = self.unembed_out(output)
 
         if self.g_proj is not None:
             gate = mx.sigmoid(self.g_proj(x).astype(mx.float32)).astype(output.dtype)
@@ -456,6 +668,7 @@ class LinearAttention(nn.Module):
         self.head_dim = args.head_dim
         self.safe_gate = args.kda_safe_gate
         self.lower_bound = args.kda_lower_bound
+        self.fp32_beta = args.index_compress_ratio > 1
 
         projection_size = self.num_attention_heads * self.head_dim
         self.q_proj = nn.Linear(args.hidden_size, projection_size, bias=False)
@@ -560,6 +773,7 @@ class LinearAttention(nn.Module):
             norm_eps=self.o_norm.eps,
             lower_bound=self.lower_bound,
             compute_y=compute_y,
+            fp32_beta=self.fp32_beta,
         )
 
     def _replay_fused(
@@ -601,7 +815,7 @@ class LinearAttention(nn.Module):
             k,
             v,
             f,
-            beta,
+            beta.astype(mx.float32) if self.fp32_beta else beta,
             self.A_log,
             self.dt_bias,
             recurrent_state,
@@ -719,13 +933,13 @@ def group_expert_select(
     orig_scores = scores
     if e_score_correction_bias is not None:
         scores = scores + e_score_correction_bias
-    if n_group > 1:
+    if n_group > topk_group:
         scores = mx.unflatten(scores, axis=-1, shape=(n_group, -1))
         group_scores = mx.topk(scores, 2, axis=-1).sum(axis=-1, keepdims=True)
         k = n_group - topk_group
         group_idx = mx.argpartition(group_scores, kth=k - 1, axis=-2)[..., :k, :]
         scores = mx.put_along_axis(
-            scores, mx.stop_gradient(group_idx), mx.array(0.0), axis=-2
+            scores, mx.stop_gradient(group_idx), mx.array(-mx.inf), axis=-2
         )
         scores = mx.flatten(scores, -2, -1)
 
@@ -746,6 +960,7 @@ class Gate(nn.Module):
         self.norm_topk_prob = args.norm_topk_prob
         self.routed_scaling_factor = args.routed_scaling_factor
         self.score_function = args.score_function
+        self.fp32_router = args.fp32_router
 
         self.gate_proj = nn.Linear(args.hidden_size, args.num_experts, bias=False)
         self.expert_bias = (
@@ -756,7 +971,7 @@ class Gate(nn.Module):
 
     def __call__(self, x: mx.array) -> Tuple[mx.array, mx.array]:
         return group_expert_select(
-            self.gate_proj(x),
+            self.gate_proj(x.astype(mx.float32) if self.fp32_router else x),
             self.expert_bias,
             self.top_k,
             self.n_group,
@@ -797,7 +1012,7 @@ class SparseMoeBlock(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         topk_idx, topk_weight = self.gate(x)
         out = self.switch_mlp(x, topk_idx)
-        out = (out * topk_weight[..., None]).sum(axis=-2)
+        out = (out * topk_weight[..., None]).sum(axis=-2).astype(out.dtype)
         if self.shared_experts is not None:
             out = out + self.shared_experts(x)
         return out
@@ -808,9 +1023,12 @@ class DecoderLayer(nn.Module):
         super().__init__()
         n_layers = args.num_hidden_layers
         group = args.layer_group_size
-        self.is_global = (
-            (layer_idx + 1) % group == 0 or layer_idx >= (n_layers // group) * group
-        )
+        if isinstance(group, list):
+            self.is_global = group[layer_idx] == 0
+        else:
+            self.is_global = (layer_idx + 1) % group == 0 or layer_idx >= (
+                n_layers // group
+            ) * group
 
         if self.is_global:
             self.attention = MultiLatentAttention(args)
@@ -1228,6 +1446,8 @@ class Model(nn.Module):
     def quant_predicate(self):
         def predicate(path, _):
             if path.endswith("mlp.gate.gate_proj"):
+                if self.args.fp32_router:
+                    return False
                 return {"group_size": 64, "bits": 8}
             return True
 

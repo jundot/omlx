@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Load Ling 3.2 Flash checkpoints for the VLM engine."""
+"""Load Ling Flash checkpoints for the VLM engine."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,17 +35,46 @@ def _escape_markers(text: str) -> str:
 
 
 class Processor(Qwen3VLProcessor):
-    """Qwen3-VL image processing with Ling's image block, which ends in a newline."""
+    """Use Ling's image and clip boundaries with the Qwen3-VL processor."""
 
-    def __call__(self, images=None, text=None, **kwargs):
+    # mlx-vlm's process_inputs forwards only named video arguments.
+    def __call__(
+        self,
+        images=None,
+        text=None,
+        videos=None,
+        fps=None,
+        video_metadata=None,
+        **kwargs,
+    ):
+        blocks = {}
         if images is not None:
             block = self.vision_start_token + self.image_token + self.vision_end_token
+            blocks[block] = block + "\n"
+        if videos is not None:
+            # Qwen3-VL expands only vision-wrapped patches into timestamped frames.
+            clip = f"<|video_start|>{self.video_token}<|video_end|>"
+            frame = self.vision_start_token + self.video_token + self.vision_end_token
+            blocks[clip] = f"<|video_start|>{frame}<|video_end|>"
+            blocks[frame] = frame
+        if blocks:
+            pattern = re.compile("(" + "|".join(map(re.escape, blocks)) + ")")
             texts = [text] if isinstance(text, str) else text
             text = [
-                f"{block}\n".join(map(_escape_markers, item.split(block)))
+                "".join(
+                    blocks[part] if part in blocks else _escape_markers(part)
+                    for part in pattern.split(item)
+                )
                 for item in texts
             ]
-        return super().__call__(images=images, text=text, **kwargs)
+        return super().__call__(
+            images=images,
+            text=text,
+            videos=videos,
+            fps=fps,
+            video_metadata=video_metadata,
+            **kwargs,
+        )
 
 
 def _register_mlx_vlm() -> None:
@@ -60,7 +90,7 @@ def _register_mlx_vlm() -> None:
 
 
 def load(model_path: str | Path):
-    """Load a Ling 3.2 Flash checkpoint with mlx-lm and its processor."""
+    """Load a Ling Flash checkpoint with mlx-lm and its processor."""
     _register_mlx_vlm()
     path = get_model_path(str(model_path))
     model, config = load_model(
@@ -74,6 +104,7 @@ def load(model_path: str | Path):
     model.config = SimpleNamespace(
         model_type=MODEL_TYPE,
         image_token_id=model.image_token_id,
+        video_token_id=model.video_token_id if model._interleaved_frames else None,
         eos_token_id=text_config.get("eos_token_id"),
         vocab_size=model.args.vocab_size,
         text_config=SimpleNamespace(
