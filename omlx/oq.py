@@ -12070,6 +12070,8 @@ class _OQGramCollector(OQImatrixCollector):
             )
             mx.eval(merged[0])
             parts = self.switch_rows[name] = [merged]
+            mx.synchronize()
+            mx.clear_cache()
         return parts[0]
 
     def expert_ranges(self, name: str, n_experts: int, in_dim: int, out_dim: int):
