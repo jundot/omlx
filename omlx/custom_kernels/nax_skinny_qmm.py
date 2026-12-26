@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Skinny tensor-unit (NAX) matmul for verify-width rows against affine weights.
 
-``y[M, N] = x[M, K] @ dequant(W[N, K])^T`` for M up to 48, group size 64, on M5 GPUs.
+``y[M, N] = x[M, K] @ dequant(W[N, K])^T`` for M up to 48, group size 64 or 128, on M5 GPUs.
 A threadgroup owns 32 output columns and all rows, so each weight is read and
 dequantized once per call. Its S simdgroups split K by quant group and reduce in
 threadgroup memory; each issues 16x32x16 ``matmul2d`` ops with x on the left and the
@@ -65,8 +65,9 @@ _SOURCE = """
         acc[t][1] = Frag::dtype_frag_t<float>(0);
     }
 
-    auto walk = [&](auto bits, const device uchar* w, const device T* sc, const device T* bi) {
+    auto walk = [&](auto bits, auto spans, const device uchar* w, const device T* sc, const device T* bi) {
         constexpr int BITS = decltype(bits)::value;
+        constexpr int SPANS = decltype(spans)::value;   // 64-code steps per quant group
         constexpr int WORDS = (2 * BITS + 3) / 4;   // uint32 words per lane per group
         constexpr uint MASK = (1u << BITS) - 1u;
         // The lane's weight rows: columns 32 tile + 16 f + fm + 8 i.
@@ -86,8 +87,8 @@ _SOURCE = """
                     brow[f][i] = bi + at + col * 4;
                 } else {
                     wrow[f][i] = w + ulong(n) * (K / 8 * BITS) + 2 * BITS * q4;
-                    srow[f][i] = sc + ulong(n) * GROUPS;
-                    brow[f][i] = bi + ulong(n) * GROUPS;
+                    srow[f][i] = sc + ulong(n) * (GROUPS / SPANS);
+                    brow[f][i] = bi + ulong(n) * (GROUPS / SPANS);
                 }
             }
         }
@@ -123,7 +124,7 @@ _SOURCE = """
                             wv[f][i][h] = lo | (hi << 16);
                         }
                     }
-                    const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g;
+                    const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g / SPANS;
                     s[f][i] = float(srow[f][i][at]);
                     b[f][i] = float(brow[f][i][at]);
                 }
@@ -235,16 +236,19 @@ _PROMPT_FRAGS = 2
 @functools.cache
 def _kernel(shapes: tuple, name: str = "omlx_nax_skinny_qmm", finish: str = "v"):
     select = ""
-    for i, (columns, bits) in enumerate(shapes):
+    for i, (columns, bits, group) in enumerate(shapes):
         tiles = columns // 32
         select += (
             f"if (tile < {tiles}) {{ y = y{i}; N = {columns};"
-            f" walk(Int<{bits}>{{}}, (const device uchar*)w{i}, sc{i}, bi{i}); }}"
+            f" walk(Int<{bits}>{{}}, Int<{group // 64}>{{}}, (const device uchar*)w{i}, sc{i},"
+            f" bi{i}); }}"
             f" else {{ tile -= {tiles}; "
         )
     count = range(len(shapes))
     return mx.fast.metal_kernel(
-        name="_".join([name, *(f"{columns}q{bits}" for columns, bits in shapes)]),
+        name="_".join(
+            [name, *(f"{columns}q{bits}g{group}" for columns, bits, group in shapes)]
+        ),
         input_names=["x"] + [f"{kind}{i}" for i in count for kind in ("w", "sc", "bi")],
         output_names=[f"y{i}" for i in count],
         header=NAX_TILE_HEADER,
@@ -318,12 +322,12 @@ def skinny_qmm(
     row_frags: int | None = None,
     finish: tuple[str, str] = (),
 ) -> mx.array:
-    """``x2`` (M, K) times affine group-64 weights (N, K) -> (M, N) in x2's dtype.
+    """``x2`` (M, K) times affine weights (N, K) -> (M, N) in x2's dtype.
 
     ``finish`` names a kernel that stores its Metal expression of the output ``v``.
     """
     layout = [("PACKED", int(packed)), ("TILE_N", tile_n)]
-    shapes = ((N, bits),)
+    shapes = ((N, bits, 64 if packed else K // scales.shape[1]),)
     return _launch(
         x2, [w, scales, biases], K, shapes, layout, parts, row_frags, finish
     )[0]
@@ -343,15 +347,18 @@ def multiply(x2: mx.array, linears) -> list[mx.array]:
     rows, width = x2.shape
     frags = _PROMPT_FRAGS if rows > MAX_ROWS else -(-rows // 16)
     weights = [a for one in linears for a in (one.weight, one.scales, one.biases)]
-    shapes = tuple((int(one.scales.shape[0]), int(one.bits)) for one in linears)
-    columns = sum(n for n, _ in shapes) * -(-rows // (16 * frags))
+    shapes = tuple(
+        (int(one.scales.shape[0]), int(one.bits), int(one.group_size))
+        for one in linears
+    )
+    columns = sum(n for n, *_ in shapes) * -(-rows // (16 * frags))
     layout = [("PACKED", 0), ("TILE_N", 128)]
     return _launch(x2, weights, width, shapes, layout, max(4, split(columns)), frags)
 
 
 def _launch(x2, weights, K, shapes, layout, parts, row_frags, finish=()):
     M = int(x2.shape[0])
-    N = sum(columns for columns, _ in shapes)
+    N = sum(columns for columns, *_ in shapes)
     s = parts or split(N)
     frags = row_frags or -(-M // 16)
     return _kernel(shapes, *finish)(
@@ -359,6 +366,6 @@ def _launch(x2, weights, K, shapes, layout, parts, row_frags, finish=()):
         template=[("T", x2.dtype), ("K", K), *layout, ("RF", frags), ("S", s)],
         grid=(32 * s * (N // 32), -(-M // (16 * frags)), 1),
         threadgroup=(32 * s, 1, 1),
-        output_shapes=[(M, columns) for columns, _ in shapes],
+        output_shapes=[(M, columns) for columns, *_ in shapes],
         output_dtypes=[x2.dtype] * len(shapes),
     )

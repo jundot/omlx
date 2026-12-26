@@ -1734,15 +1734,16 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
     Other 9..16-row calls keep stock's exact-code path, which rounds less. Outputs
     under 1024 columns are not faster.
     """
-    if not nax_skinny_qmm.MIN_ROWS <= int(M) <= nax_skinny_qmm.MAX_ROWS:
+    max_rows = 32 if int(group_size) == 128 else nax_skinny_qmm.MAX_ROWS
+    if not nax_skinny_qmm.MIN_ROWS <= int(M) <= max_rows:
         return False
     import mlx.core as mx
 
     if not (
         int(bits) in nax_skinny_qmm.BITS
-        and int(group_size) == 64
+        and int(group_size) in (64, 128)
         and dtype in (mx.bfloat16, mx.float16)
-        and int(K) % 64 == 0
+        and int(K) % int(group_size) == 0
         and int(N) % 32 == 0
         and int(N) >= 1024
         and is_nax_available()
