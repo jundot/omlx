@@ -240,6 +240,7 @@ def _schema_numeric_flags(spec: Any) -> tuple[bool, bool, bool]:
 
 
 def coerce_numeric_scalar(raw: str, spec: Any) -> tuple[bool, Any]:
+    """Parse a numeric scalar string per schema, converting whole floats to int."""
     allows_int, allows_num, allows_str = _schema_numeric_flags(spec)
     if not (allows_int or allows_num):
         return False, raw
@@ -257,7 +258,9 @@ def coerce_numeric_scalar(raw: str, spec: Any) -> tuple[bool, Any]:
         if isinstance(unwrapped, str):
             candidate = unwrapped.strip()
     try:
-        parsed = json.loads(candidate, parse_constant=_reject_constant)
+        parsed = json.loads(
+            candidate, parse_float=_finite_float, parse_constant=_reject_constant
+        )
     except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
         return False, raw
     if isinstance(parsed, bool):
@@ -276,6 +279,7 @@ def coerce_numeric_scalar(raw: str, spec: Any) -> tuple[bool, Any]:
 def normalize_tool_call_numeric_arguments(
     tool_calls: list[ToolCall] | None, tools: list[Any] | None
 ) -> None:
+    """Convert whole float tool-call arguments to int for numeric schema parameters."""
     if not tool_calls or not tools:
         return
     for tc in tool_calls:

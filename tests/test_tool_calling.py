@@ -41,6 +41,7 @@ from omlx.api.tool_calling import (
     _strip_marker_spans,
     _wrap_naked_function_calls,
     build_json_system_prompt,
+    coerce_numeric_scalar,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
     extract_json_from_text,
@@ -6321,6 +6322,8 @@ def test_whole_floats_in_numeric_tool_arguments_become_integers():
     ]:
         got = _coerce_param_value(raw, key, props, "wait_agent")
         assert got == expected and type(got) is type(expected)
+
+    assert coerce_numeric_scalar("1e400", {"type": "number"}) == (False, "1e400")
 
     tools = [
         {
