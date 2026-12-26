@@ -244,7 +244,7 @@ def routed_experts(switch, routed, indices, scores, limit):
     projections = switch.projections()
     if not all(
         type(proj) is QuantizedSwitchLinear
-        and proj.bits in (3, 4)
+        and proj.bits in (3, 4, 5, 6, 8)
         and proj.group_size in (32, 64, 128)
         and proj.input_dims == proj.output_dims == 1536
         and proj._has_affine_metadata_dtype(routed.dtype)

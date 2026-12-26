@@ -455,6 +455,8 @@ def _decode_logits(lm, cache, tokens):
         ("flash", None, True),
         ("flash", 4, False),
         ("flash", 3, True),
+        ("flash", 6, True),
+        ("flash", 8, False),
         ("flash", "mxfp8", False),
     ],
 )
