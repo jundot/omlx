@@ -31,6 +31,7 @@ from omlx.memory_monitor import (
     make_prefill_memory_profile,
 )
 from omlx.patches.moe_expert_offload import release_moe_offload_slots
+from omlx.prefill_boundaries import spread_throttled_chunk
 from omlx.prefill_transient_tracker import PrefillTransientTracker
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import (
@@ -161,6 +162,7 @@ def _throttle_ctx(
         _prefill_speed_priority=False,
         # Dedupes the once-per-request INFO throttle notice.
         _throttle_notified_requests=set(),
+        _default_step_fallback=(0, 0),
         _prefill_transient_tracker=tracker,
         memory_monitor=monitor,
         _PREFILL_STEP_TIERS=Scheduler._PREFILL_STEP_TIERS,
@@ -169,6 +171,7 @@ def _throttle_ctx(
         _PREFILL_TRANSIENT_SAFETY=Scheduler._PREFILL_TRANSIENT_SAFETY,
         _last_mlx_active_memory_bytes=0,
         _pool_release=None,
+        config=SimpleNamespace(prefill_step_size=2048),
     )
     # Bind the real helper methods so the stand-in behaves like a Scheduler.
     ns._snap_chunk_size = Scheduler._snap_chunk_size.__get__(ns, Scheduler)
@@ -219,7 +222,7 @@ def test_adaptive_throttle_probe_neither_pauses_nor_notifies():
     ns._fake_current = 50 * _GB
     request = SimpleNamespace(prefill_eviction_retries=0)
     ns.requests = {"r": request}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -238,7 +241,7 @@ def test_adaptive_throttle_requests_eviction_before_shrinking():
     ns._fake_current = 50 * _GB
     request = SimpleNamespace(prefill_eviction_retries=0)
     ns.requests = {"r": request}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -313,6 +316,122 @@ def test_throttle_shrinks_big_chunk_from_low_baseline():
     assert n >= ns._prefill_min_chunk_tokens
     # The chosen chunk's predicted peak must fit under the sizing target.
     assert current + _per_token(bpt) * n <= target + _per_token(bpt)
+
+
+@pytest.mark.parametrize("requested", [2048, 4096, 8192])
+@pytest.mark.parametrize(("current_gb", "tier"), [(30, 1024), (35, 512)])
+@pytest.mark.parametrize("fits", [2560, 2016, 640])
+def test_wide_chunk_is_not_cut_below_a_default_step_that_fits(
+    requested, current_gb, tier, fits
+):
+    """In the caution zone a wide request gets what a default one would."""
+    hard = 40 * _GB
+    current = current_gb * _GB
+    headroom = int(hard * Scheduler._PREFILL_HEADROOM_SAFETY) - current
+    bpt = headroom / (fits + 16) / Scheduler._PREFILL_TRANSIENT_SAFETY
+    ns = _throttle_ctx(current=current, hard=hard, samples_bpt=bpt)
+    ns._fake_current = current
+    expected = 2048 if fits >= 2048 else min(fits, tier)
+    assert _call(ns, requested, kv_len=5000) == expected
+
+
+def _wide_pause_ctx():
+    """A 4096-token chunk does not fit, a default step does."""
+    hard = 40 * _GB
+    current = 30 * _GB
+    ns = _throttle_ctx(current=current, hard=hard, samples_bpt=1)
+    ns._fake_current = current
+    headroom = Scheduler._prefill_peak_target(ns) - current
+    ns._predicted_chunk_transient = lambda n, *_, **__: headroom * n // 2560
+    request = SimpleNamespace(prefill_eviction_retries=0, prefill_offload_pauses=0)
+    ns.requests = {"r": request}
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
+    ns._raise_prefill_eviction_if_available = (
+        Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
+    )
+    return ns, request
+
+
+def test_wide_chunk_pauses_before_it_falls_back_to_the_default_step():
+    """The fallback leaves the eviction pauses of a wide chunk alone."""
+    ns, request = _wide_pause_ctx()
+    for _ in range(Scheduler._MAX_PREFILL_EVICTION_RETRIES):
+        with pytest.raises(_PrefillEvictionNeeded):
+            _call(ns, 4096)
+    assert _call(ns, 4096) == 2048
+
+    # Without room for the default step the tier still applies.
+    ns._fake_current += 4 * _GB
+    assert _call(ns, 4096) == 512
+
+
+@pytest.mark.parametrize("gathered", [False, True])
+@pytest.mark.parametrize(("over", "expected"), [(0, 2048), (1, 1024)])
+def test_default_step_after_a_wide_chunk_is_charged_its_whole_growth(
+    over, expected, gathered
+):
+    """The rate of a wider chunk hides its fixed cost."""
+    hard = 40 * _GB
+    ns = _throttle_ctx(current=30 * _GB, hard=hard)
+    ns._fake_current = 30 * _GB
+    headroom = Scheduler._prefill_peak_target(ns) - ns._fake_current
+    ns._prefill_transient_tracker.update(
+        4096, headroom + over, gathered_core=gathered
+    )
+    assert _call(ns, 4096, gathered_core=gathered) == expected
+
+    # A sample no wider than the default step already carries the fixed cost.
+    ns._prefill_transient_tracker.update(
+        2048, headroom // 2, gathered_core=gathered
+    )
+    assert _call(ns, 4096, gathered_core=gathered) == 2048
+
+
+def test_first_wide_chunk_of_a_model_keeps_the_tier():
+    """A static estimate alone does not lift the tier."""
+    ns, _ = _wide_pause_ctx()
+    ns._raise_prefill_eviction_if_available = lambda **_: None
+    assert _call(ns, 4096) == 2048
+    ns._prefill_transient_tracker.reset()
+    assert _call(ns, 4096) == 1024
+    assert _call(ns, 2048) == 2048
+
+
+def test_wide_chunk_without_a_prediction_keeps_the_tier():
+    """A default step is cut too when nothing predicts its peak."""
+    ns, _ = _wide_pause_ctx()
+    ns._predicted_chunk_transient = lambda *_, **__: 0.0
+    ns._fake_current = 35 * _GB
+    assert _call(ns, 2048) == _call(ns, 4096) == 512
+
+
+@pytest.mark.parametrize("grid", [32, 256, 768, 1000])
+@pytest.mark.parametrize("current_gb", [10, 30, 35])
+def test_wide_chunk_keeps_the_default_step_on_its_grid(grid, current_gb):
+    """The default step is rounded down to the grid, as the boundary split of
+    a throttled span expects, and that split keeps it."""
+    ns, request = _wide_pause_ctx()
+    request.prefill_eviction_retries = Scheduler._MAX_PREFILL_EVICTION_RETRIES
+    ns._prefill_min_chunk_tokens = grid
+    ns._fake_current = current_gb * _GB
+    headroom = Scheduler._prefill_peak_target(ns) - ns._fake_current
+    ns._predicted_chunk_transient = lambda n, *_, **__: headroom * n // 2100
+    aligned = 2048 // grid * grid
+    chunk = _call(ns, 4096)
+    assert aligned <= chunk <= 2100
+    assert chunk % grid == 0
+    assert aligned <= spread_throttled_chunk(chunk, 8192, grid) <= chunk
+
+
+def test_short_chunk_is_not_raised_to_the_default_step():
+    """The fallback is for wide requests, even if a wide chunk is priced lower."""
+    ns, request = _wide_pause_ctx()
+    fits = ns._predicted_chunk_transient
+    ns._predicted_chunk_transient = lambda n, *_, **__: fits(n if n >= 2048 else 2 * n)
+    with pytest.raises(_PrefillEvictionNeeded):
+        _call(ns, 1500)
+    request.prefill_eviction_retries = Scheduler._MAX_PREFILL_EVICTION_RETRIES
+    assert _call(ns, 1500) <= 1024
 
 
 def test_throttle_floors_at_min_chunk_when_over_ceiling():
@@ -679,11 +798,11 @@ def test_flat_overhead_throttle_keeps_the_chunk_its_prediction_fits():
     assert 4096 <= fits < 8192
     assert _call(ns, 8192, gathered_core=True) == fits
 
-    # A model sized by its EWMA keeps the tier at the same usage.
+    # A model sized by its EWMA is cut to the default step at the same usage.
     per_token = (target - ns._fake_current) / 4096 / Scheduler._PREFILL_TRANSIENT_SAFETY
     generic = _throttle_ctx(current=0, hard=hard, samples_bpt=per_token)
     generic._fake_current = ns._fake_current
-    assert _call(generic, 8192) <= Scheduler._PREFILL_STEP_TIERS[0]
+    assert _call(generic, 8192) == generic.config.prefill_step_size
 
 
 def test_qwen4_released_overhead_does_not_shrink_chunks_to_the_floor():
@@ -820,7 +939,7 @@ def test_adaptive_throttle_charges_recently_reclaimed_footprint():
     ns._prefill_headroom_safety = 110.23 / 119.17
     ns._fake_current = 97.23 * _GB
     ns.requests = {}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -1419,6 +1538,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         _supports_skip_lm_head=lambda: False,
         _adaptive_chunk_size=lambda n, **kwargs: events.append("adaptive") or n,
         _guard_prefill_chunk=lambda n, **kwargs: events.append("guard") or n,
+        _default_step_fallback=(0, 0),
         _record_chunk_transient=MagicMock(),
         _maybe_record_fixed_state_bytes=MagicMock(),
         _note_memory_admission_progress=MagicMock(),
@@ -2737,7 +2857,7 @@ def _pause_ctx(releasable, running=()):
     request = SimpleNamespace(prefill_eviction_retries=0, prefill_offload_pauses=0)
     ns.requests = {"r": request}
     ns.running = {rid: object() for rid in running}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns.moe_offload_releasable = lambda: releasable[0]
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
@@ -2774,3 +2894,77 @@ def test_offload_slot_pause_counts_without_a_release(releasable, running):
     with pytest.raises(_PrefillEvictionNeeded):
         _call(ns, 2048)
     assert (request.prefill_offload_pauses, request.prefill_eviction_retries) == (0, 1)
+
+
+def _default_step_after_a_wide_chunk(requested=8192):
+    """A 4096-token chunk with a large fixed cost was measured, and its whole
+    growth just fits: the default step runs."""
+    ns = _throttle_ctx(current=0, hard=40 * _GB, abort=50 * _GB)
+    whole = 5 * _GB
+    ns._prefill_transient_tracker.update(4096, whole)
+    ns._fake_current = Scheduler._prefill_peak_target(ns) - whole
+    ns._raise_prefill_eviction_if_available = lambda **_: None
+    assert _call(ns, requested) == 2048
+    return ns
+
+
+def _guard_route_call(ns, n):
+    ns._guard_prefill_chunk = Scheduler._guard_prefill_chunk.__get__(ns, Scheduler)
+    with (
+        patch.object(sched_mod.mx, "get_active_memory", return_value=0),
+        patch.object(sched_mod, "get_phys_footprint", return_value=ns._fake_current),
+    ):
+        return Scheduler._guard_prefill_chunk_route(
+            ns, n, lambda _: False, kv_len=0, progress=0, loop_label="test"
+        )[0]
+
+
+@pytest.mark.parametrize(
+    ("requested", "at_stop", "enlarged", "tier"),
+    [(8192, False, 2048, 1024), (3200, True, 1600, 800)],
+)
+def test_final_guard_keeps_the_default_step_only_while_its_charge_fits(
+    requested, at_stop, enlarged, tier
+):
+    """Usage can rise after a chunk is sized. The guard's own prediction is
+    lower than the charge that allowed the default step, so the charge is
+    checked again, and the tier applies once it no longer fits."""
+    for rise, expected in ((0, enlarged), (64 * 1024**2, tier)):
+        ns = _default_step_after_a_wide_chunk(requested)
+        n = 2048
+        if at_stop:
+            n = Scheduler._spread_throttled_prefill(ns, n, requested)
+        ns._fake_current += rise
+        assert _guard_call(ns, n) == n
+        assert _guard_route_call(ns, n) == expected
+
+
+def test_default_step_charge_belongs_to_one_chunk():
+    """The next chunk isn't held to it, and a probe leaves no charge behind."""
+    ns = _default_step_after_a_wide_chunk()
+    used = ns._fake_current
+    assert _guard_route_call(ns, 2048) == 2048
+    ns._fake_current += 64 * 1024**2
+    assert _guard_route_call(ns, 2048) == 2048
+
+    ns._fake_current = used
+    assert _call(ns, 8192, probe=True) == 2048
+    assert ns._default_step_fallback == (0, 0)
+
+
+def test_default_step_fallback_does_not_admit_a_packed_forward():
+    """A packed forward runs whole or not at all, so the fallback can't size it."""
+    ns = _default_step_after_a_wide_chunk()
+    ns._adaptive_chunk_size = Scheduler._adaptive_chunk_size.__get__(ns, Scheduler)
+    plan = SimpleNamespace(
+        tokens=2048,
+        gathered_core=False,
+        state=SimpleNamespace(
+            base_size=0, tokens_processed=0, request=SimpleNamespace(request_id="r")
+        ),
+    )
+    with (
+        patch.object(sched_mod.mx, "get_active_memory", return_value=0),
+        patch.object(sched_mod, "get_phys_footprint", return_value=ns._fake_current),
+    ):
+        assert not Scheduler._packed_prefill_fits(ns, [plan, plan])
