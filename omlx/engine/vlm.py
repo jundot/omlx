@@ -2401,7 +2401,10 @@ class VLMBatchedEngine(BaseEngine):
         if restored:
             logger.info("Rebound %d mlx-vlm 1-bit modules to stock MLX", restored)
 
-        if self.model_type in NATIVE_VIDEO_MODEL_TYPES:
+        if self.model_type in NATIVE_VIDEO_MODEL_TYPES or (
+            self.model_type == "bailing_moe_v3_vl"
+            and self._vlm_model.config.video_token_id is not None
+        ):
             self._native_video = attach_native_video_processor(
                 self._processor, self._model_name
             )
