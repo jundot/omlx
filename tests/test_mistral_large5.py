@@ -470,6 +470,32 @@ def test_compact_switch_preserves_score_precision(
         assert mx.all(out == expected).item()
 
 
+@needs_nax
+def test_only_chunks_past_the_row_limit_restore_the_bank() -> None:
+    assert mistral5_compact.RESTORE_MIN_TOKENS == 29960
+    empty = mx.zeros((1,))
+    ranks = mx.zeros((512, 1), dtype=mx.int32)
+    plans = frozenset(
+        nax._plan(tokens * 10, 512, 1536, 7168) for tokens in (205, 29959)
+    )
+    switch = mistral5_compact.CompactSwitch(nn.Module(), empty, empty, ranks, 8, plans)
+    switch.eval()
+    with (
+        patch.object(
+            mistral5_compact.CompactSwitch, "_prefill", return_value=mx.array(1)
+        ),
+        patch.object(
+            mistral5_compact.CompactSwitch,
+            "_expanded",
+            return_value=lambda *args: mx.array(2),
+        ),
+    ):
+        for tokens, path in ((205, 1), (29959, 1), (29960, 2)):
+            x = mx.zeros((1, tokens, 1536), dtype=mx.bfloat16)
+            idx = mx.zeros((1, tokens, 10), dtype=mx.uint32)
+            assert switch(x, idx).item() == path, tokens
+
+
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
 def test_short_row_batched_with_long_row_matches_alone(pattern: str) -> None:
     mx.random.seed(7)
