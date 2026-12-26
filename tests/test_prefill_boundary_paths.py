@@ -399,12 +399,10 @@ def test_prefill_end_emits_tail_snapshot_off_the_grid(
             scheduler._emit_final_boundary_if_needed(state)
 
     assert tails == expected_tails
-    if path == "whole_prompt":
-        at_end = [len(tokens)] if len(tokens) % 4 == 0 else []
-        assert context.snapshots == expected_snapshots + at_end
+    assert context.snapshots == expected_snapshots
+    if path == "whole_prompt" and len(tokens) % 4:
         assert context.forwarded == request.remaining_tokens
         return
-    assert context.snapshots == expected_snapshots
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
 
 

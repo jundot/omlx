@@ -4113,6 +4113,32 @@ def test_a_join_reaches_the_client_before_the_next_cycle():
         gen.close()
 
 
+def test_two_joins_at_a_block_end_replay_no_history(monkeypatch):
+    bg.apply()
+    cache_rollback.apply()
+    replays, replay = [], bg._reconcile_mtp_to_standard
+    monkeypatch.setattr(
+        bg,
+        "_reconcile_mtp_to_standard",
+        lambda batch, state: replays.append(state.uid) or replay(batch, state),
+    )
+    model = _drafted_counting_model(7)
+    model._omlx_mtp_commit_align = 4
+    gen = BatchGenerator(
+        model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=40, prefill_batch_size=1
+    )
+    try:
+        gen.insert([[1, 2]])
+        for _ in range(6):
+            gen.next_generated()
+        gen.insert([[10], [22]], all_tokens=[[], [20, 21]])
+        for _ in range(3):
+            gen.next_generated()
+    finally:
+        gen.close()
+    assert not replays
+
+
 @pytest.mark.parametrize("joiner", ["grammar", "xtc", "past_max_batch"])
 def test_a_join_without_shared_drafts_replays_no_history(monkeypatch, joiner):
     bg.apply()
