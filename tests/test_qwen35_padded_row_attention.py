@@ -355,7 +355,7 @@ def test_tail_attention_matches_the_realigned_cache(patched, block, verify):
         with dr.verifying() if verify else contextlib.nullcontext():
             h = mx.zeros((2, block, 8), dtype=DTYPE)
             mask = q35._create_qwen3_5_attention_mask(h, c)
-            decode = isinstance(mask, str)
+            decode = mask == "left_padded_decode"
             pads = c._qwen3_5_decode_left_padding if decode else None
             q35._set_qwen3_5_decode_left_padding([c, None, c2], _layers(), pads)
             keys, values = c.update_and_fetch(nk, nv)
@@ -370,6 +370,29 @@ def test_tail_attention_matches_the_realigned_cache(patched, block, verify):
                 )
     assert dr.tails(exp) == dr.tails(layer2) == ([0, 2] if verify else None)
     assert mx.array_equal(outs[0], outs[1]).item()
+
+
+def test_unpadded_tail_verify_keeps_deferred_realign(patched):
+    ref, exp = _pair([3000, 3000])
+    layer2 = _pair([3000, 3000])[1]
+    _cycle([ref, exp, layer2], 4, [3, 1], seed=11)
+    assert dr.tails(exp) == [0, 2]
+    mx.random.seed(21)
+    q = mx.random.normal((2, Q_HEADS, 4, D)).astype(DTYPE)
+    nk = mx.random.normal((2, KV_HEADS, 4, D)).astype(DTYPE)
+    nv = mx.random.normal((2, KV_HEADS, 4, D)).astype(DTYPE)
+    outs = []
+    for c, c2 in ((ref, ref), (exp, layer2)):
+        with dr.verifying():
+            h = mx.zeros((2, 4, 8), dtype=DTYPE)
+            mask = q35._create_qwen3_5_attention_mask(h, c)
+            if c is exp:
+                assert mask == "causal"
+            q35._set_qwen3_5_decode_left_padding([c, None, c2], _layers(), None)
+            keys, values = c.update_and_fetch(nk, nv)
+            outs.append(_call(q, keys, values, c, mask))
+    assert dr.tails(exp) == dr.tails(layer2) == [0, 2]
+    assert mx.allclose(outs[0], outs[1], atol=1e-3, rtol=1e-3).item()
 
 
 @pytest.mark.parametrize(

@@ -63,6 +63,27 @@ class _CapacityMethods:
     # Live rows when the bank has spare rows, else None.
     _rows = None
 
+    # Reassign, never mutate in place: the setter clears the cached flag.
+    @property
+    def left_padding(self):
+        try:
+            return self.__dict__["left_padding"]
+        except KeyError:
+            raise AttributeError("left_padding") from None
+
+    @left_padding.setter
+    def left_padding(self, value):
+        self.__dict__["left_padding"] = value
+        self.__dict__["_left_padded"] = None
+
+    def _has_left_padding(self) -> bool:
+        # Cached because a device read waits for queued GPU work.
+        cached = self.__dict__.get("_left_padded")
+        if cached is None:
+            cached = bool(mx.any(self.__dict__["left_padding"]).item())
+            self.__dict__["_left_padded"] = cached
+        return cached
+
     @property
     def keys(self):
         if self._rows is None or self._keys is None:
@@ -241,10 +262,12 @@ class _CapacityMethods:
                 self._values, shifts[:, None], width, axis=2, max_shift=max_shift
             )
             self.offset -= padding
+            new_padding = [p + r for p, r in zip(self.left_padding.tolist(), rows)]
             self.left_padding = mx.array(
-                [p + r for p, r in zip(self.left_padding.tolist(), rows)],
+                new_padding,
                 dtype=mx.result_type(self.left_padding, padding),
             )
+            self.__dict__["_left_padded"] = any(new_padding)
             self._right_padding = None
 
     def filter(self, batch_indices):
@@ -498,7 +521,9 @@ class _CapacityMethods:
 
         # No cache has content so make an empty one
         if max_length == 0:
-            return cls([0] * len(caches))
+            cache = cls([0] * len(caches))
+            cache.__dict__["_left_padded"] = False
+            return cache
 
         padding = [max_length - length for length in lengths]
         batch_size = len(caches)
@@ -519,6 +544,7 @@ class _CapacityMethods:
             values[i : i + 1, :, p : p + c.offset] = c.values[..., : c.offset, :]
 
         cache = cls(padding)
+        cache.__dict__["_left_padded"] = any(padding)
         cache.keys = keys
         cache.values = values
         cache._width = max_length
@@ -648,6 +674,23 @@ def _install_owned_extracts() -> None:
     BatchGenerator._omlx_owned_extracts = True
 
 
+def _unpadded_make_mask(cls, original):
+    def make_mask(self, n: int, return_array: bool = False, **kwargs):
+        if (
+            type(self) is cls
+            and n > 0
+            and not return_array
+            and self._right_padding is None
+            and all(value is None for value in kwargs.values())
+            and self.left_padding.size > 0
+            and not self._has_left_padding()
+        ):
+            return None if n == 1 else "causal"
+        return original(self, n, return_array=return_array, **kwargs)
+
+    return make_mask
+
+
 def install_capacity_methods(cls) -> None:
     """Put one ``BatchKVCache`` class on the capacity ladder (idempotent).
 
@@ -659,6 +702,7 @@ def install_capacity_methods(cls) -> None:
     for name, member in vars(_CapacityMethods).items():
         if not name.startswith("__"):
             setattr(cls, name, member)
+    cls.make_mask = _unpadded_make_mask(cls, cls.make_mask)
     if cls is LMBatchKVCache:
         cls.state = property(_lm_state, _set_lm_state)
     cls._omlx_capacity_managed = True
