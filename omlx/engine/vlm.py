@@ -1471,8 +1471,12 @@ _QWEN_VISION_MODELS = {
     "mimo_v2_flash",
 } | QWEN4_EXP_MODEL_TYPES
 
+# Grid-based VLMs whose tower attends within each image, so some images of a
+# request can be encoded without the others.
+_PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
+
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
+_GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -4052,8 +4056,7 @@ class VLMBatchedEngine(BaseEngine):
         model_type = self.model_type or ""
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
-            model_type not in _QWEN_VISION_MODELS
-            or hasattr(model, "encode_image")
+            model_type not in _PER_IMAGE_VISION_MODELS
             or grid_thw is None
             or pixel_values is None
             or not hasattr(pixel_values, "shape")
