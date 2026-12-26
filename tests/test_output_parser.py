@@ -198,6 +198,19 @@ class DeepSeekV4Tokenizer(CohereTokenizer):
         return parse_tool_call(text, tools)
 
 
+class Intellect4Tokenizer(CohereTokenizer):
+    has_tool_calling = True
+    tool_call_start = "<｜tool｜>"
+    tool_call_end = "</｜tool｜>"
+
+    def tool_parser(self, text: str, tools=None):
+        name = text.partition("<｜name｜>")[2].partition("</｜name｜>")[0]
+        argument = text.partition("<｜arg｜>")[2]
+        key = argument.partition("<｜name｜>")[2].partition("</｜name｜>")[0]
+        value = argument.partition("<｜content｜>")[2].partition("</｜content｜>")[0]
+        return {"name": name, "arguments": {key: value}}
+
+
 class BailingHybridTokenizer(CohereTokenizer):
     _token_ids = {
         "<role>": 157151,
@@ -1249,6 +1262,222 @@ class TestOutputParserFactory:
         detect_output_parser("model", tokenizer)
 
         assert tokenizer.tool_parser is parser
+
+    def test_detects_intellect4_from_environment_template_and_tool_marker(self):
+        template_tokenizer = CohereTokenizer({1: "x"})
+        template_tokenizer.chat_template = (
+            "INTELLECT-4 <｜tool｜> <｜environment｜> template"
+        )
+        factory = detect_output_parser("INTELLECT-4", template_tokenizer)
+        assert factory is not None
+        assert factory.kind == "intellect4"
+        assert factory.create_session_with_tools is not None
+
+        marker_tokenizer = Intellect4Tokenizer({1: "x"})
+        marker_tokenizer.chat_template = "INTELLECT-4 template"
+        factory = detect_output_parser("INTELLECT-4", marker_tokenizer)
+        assert factory is not None
+        assert factory.kind == "intellect4"
+        assert factory.create_session_with_tools is not None
+
+    def test_intellect4_streams_reasoning_then_visible_content(self):
+        tokenizer = Intellect4Tokenizer(
+            {
+                1: "17 × 23 = 391.",
+                2: "<｜user｜>",
+                3: "<｜content｜>",
+                4: "391",
+                5: "</｜content｜>",
+                6: "</｜user｜>",
+            }
+        )
+        session = detect_output_parser("INTELLECT-4", tokenizer).create_session(
+            tokenizer
+        )
+        stream_parts = []
+        visible_parts = []
+        for token_id in range(1, 7):
+            result = session.process_token(token_id)
+            assert result.stream_text == result.visible_text
+            assert result.record_token is True
+            stream_parts.append(result.stream_text)
+            visible_parts.append(result.visible_text)
+        final = session.finalize()
+        stream_parts.append(final.stream_text)
+        visible_parts.append(final.visible_text)
+        assert final.tool_calls == []
+        assert final.finish_reason is None
+        assert "".join(stream_parts) == "<think>17 × 23 = 391.</think>391"
+        assert "".join(visible_parts) == "<think>17 × 23 = 391.</think>391"
+
+    def test_intellect4_hides_tool_only_output_and_parses_call(self):
+        tokenizer = Intellect4Tokenizer(
+            {
+                1: (
+                    "<｜tool｜><｜name｜>get_weather</｜name｜>"
+                    "<｜content｜><｜arg｜><｜name｜>city</｜name｜>"
+                    "<｜content｜>Osaka</｜content｜></｜arg｜></｜content｜>"
+                    "</｜tool｜>"
+                ),
+            }
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        session = detect_output_parser(
+            "INTELLECT-4", tokenizer
+        ).create_session_with_tools(
+            tokenizer,
+            tools,
+        )
+        result = session.process_token(1)
+        assert result.stream_text == ""
+        assert result.visible_text == ""
+        assert result.record_token is True
+        final = session.finalize()
+        assert final.stream_text == ""
+        assert final.visible_text == ""
+        assert len(final.tool_calls) == 1
+        assert final.tool_calls[0]["id"] == ""
+        assert final.tool_calls[0]["name"] == "get_weather"
+        assert json.loads(final.tool_calls[0]["arguments"]) == {"city": "Osaka"}
+        assert final.finish_reason == "tool_calls"
+
+    def test_intellect4_wrapper_markers_split_across_tokens(self):
+        chunks = [
+            "17 × 23",
+            " = 391.",
+            "<｜us",
+            "er｜>",
+            "<｜cont",
+            "ent｜>",
+            "391",
+            "</｜content",
+            "｜>",
+            "</｜us",
+            "er｜>",
+        ]
+        tokenizer = Intellect4Tokenizer(
+            {index + 1: chunk for index, chunk in enumerate(chunks)}
+        )
+        session = detect_output_parser("INTELLECT-4", tokenizer).create_session(
+            tokenizer
+        )
+        stream_parts = []
+        visible_parts = []
+        for token_id in range(1, len(chunks) + 1):
+            result = session.process_token(token_id)
+            assert result.record_token is True
+            assert "<｜" not in result.stream_text
+            assert "<｜" not in result.visible_text
+            assert "</｜" not in result.stream_text
+            assert "</｜" not in result.visible_text
+            stream_parts.append(result.stream_text)
+            visible_parts.append(result.visible_text)
+        final = session.finalize()
+        stream_parts.append(final.stream_text)
+        visible_parts.append(final.visible_text)
+        assert final.tool_calls == []
+        assert final.finish_reason is None
+        assert "".join(stream_parts) == "<think>17 × 23 = 391.</think>391"
+        assert "".join(visible_parts) == "<think>17 × 23 = 391.</think>391"
+
+    def test_intellect4_tool_markers_split_across_tokens(self):
+        chunks = [
+            "<",
+            "｜",
+            "to",
+            "ol",
+            "｜>",
+            "<｜na",
+            "me｜>",
+            "get_weather",
+            "</｜na",
+            "me｜>",
+            "<｜con",
+            "tent｜>",
+            "<｜ar",
+            "g｜>",
+            "<｜name｜>",
+            "city",
+            "</｜name｜>",
+            "<｜content｜>",
+            "Osaka",
+            "</｜content｜>",
+            "</｜arg｜>",
+            "</｜content｜>",
+            "</｜to",
+            "ol｜>",
+        ]
+        tokenizer = Intellect4Tokenizer(
+            {index + 1: chunk for index, chunk in enumerate(chunks)}
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        session = detect_output_parser(
+            "INTELLECT-4", tokenizer
+        ).create_session_with_tools(
+            tokenizer,
+            tools,
+        )
+        for token_id in range(1, len(chunks) + 1):
+            result = session.process_token(token_id)
+            assert result.stream_text == ""
+            assert result.visible_text == ""
+            assert result.record_token is True
+        final = session.finalize()
+        assert final.stream_text == ""
+        assert final.visible_text == ""
+        assert len(final.tool_calls) == 1
+        assert final.tool_calls[0]["id"] == ""
+        assert final.tool_calls[0]["name"] == "get_weather"
+        assert json.loads(final.tool_calls[0]["arguments"]) == {"city": "Osaka"}
+        assert final.finish_reason == "tool_calls"
+
+    @pytest.mark.parametrize("return_marker", ["<｜return｜>", "</｜return｜>"])
+    def test_intellect4_return_marker_stops_and_closes_think(self, return_marker):
+        tokenizer = Intellect4Tokenizer(
+            {1: "reasoning", 2: return_marker, 3: "trailing"}
+        )
+        session = detect_output_parser("INTELLECT-4", tokenizer).create_session(
+            tokenizer
+        )
+        result = session.process_token(1)
+        assert result.stream_text == "<think>reasoning"
+        assert result.visible_text == "<think>reasoning"
+
+        result = session.process_token(2)
+        assert result.is_stop is True
+        assert result.stream_text == "</think>"
+        assert result.visible_text == "</think>"
+
+        result = session.process_token(3)
+        assert result.stream_text == ""
+        assert result.visible_text == ""
+        assert result.is_stop is True
+
+        final = session.finalize()
+        assert final.stream_text == ""
+        assert final.visible_text == ""
 
 
 class InklingTokenizer:
