@@ -50,6 +50,7 @@ from ..api.utils import (
 )
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
+from ..conversation_date import keep_conversation_date
 from ..exceptions import InvalidRequestError
 from ..lora_adapters import apply_adapter
 from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
@@ -3476,6 +3477,7 @@ class VLMBatchedEngine(BaseEngine):
         if prompt_only:
             prompt = formatted_messages[-1]
         else:
+            keep_conversation_date(template_target, formatted_messages, template_kwargs)
             try:
                 prompt = apply_chat_template_with_reasoning_effort_fallback(
                     template_target,
@@ -4792,6 +4794,9 @@ class VLMBatchedEngine(BaseEngine):
                 if chat_template_kwargs:
                     prefix_template_kwargs.update(chat_template_kwargs)
                 _apply_template_thinking_mode(model_type, prefix_template_kwargs)
+                keep_conversation_date(
+                    template_target, formatted_messages, prefix_template_kwargs
+                )
 
                 images_consumed = 0
                 for msg_idx, msg_num_images in image_message_ranges:
@@ -5207,6 +5212,7 @@ class VLMBatchedEngine(BaseEngine):
             if chat_template_kwargs:
                 template_kwargs.update(chat_template_kwargs)
             _apply_template_thinking_mode(self.model_type, template_kwargs)
+            keep_conversation_date(self._tokenizer, messages, template_kwargs)
 
             try:
                 return apply_chat_template_with_reasoning_effort_fallback(
