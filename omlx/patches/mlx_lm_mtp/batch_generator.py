@@ -5805,6 +5805,7 @@ def _run_verify_cycle_chain(
                 not copied
                 and is_greedy
                 and procs is None
+                and state.live_depth is None
                 and _dspark_host(gen_batch.model) is None
                 and state.drafts is not None
                 and int(state.drafts.shape[0]) > 0
@@ -5831,6 +5832,8 @@ def _run_verify_cycle_chain(
         if state.depth_sizer is not None:
             if copy_cycle:
                 state.depth_sizer.interrupt()
+            elif ext_mtp_depth > 0:
+                state.depth_sizer.note(ext_mtp_depth, min(m, ext_mtp_depth))
             else:
                 state.depth_sizer.note(verified, m)
         note_block = getattr(state.controller, "note_block", None)

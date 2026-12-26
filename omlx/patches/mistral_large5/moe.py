@@ -180,7 +180,7 @@ class SwitchClampedReLU2MLP(nn.Module):
             n_inter = w.weight.shape[1]
             use_grouped = (
                 indices.ndim == 3
-                and 2 <= indices.shape[0] * indices.shape[1] <= 16
+                and 12 <= indices.shape[0] * indices.shape[1] <= 16
                 and indices.size <= 256
             )
             grouped = group_expert_routes(indices) if use_grouped else None

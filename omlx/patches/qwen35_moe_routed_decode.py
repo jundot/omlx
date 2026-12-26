@@ -2042,7 +2042,7 @@ def routed_window(plan: _Plan, x, indices, scores):
     if (
         plan.grouped_gate_up_kernel is not None
         and plan.grouped_down_kernel is not None
-        and 2 <= rows <= 16
+        and 8 <= rows <= 16
         and rows * plan.top_k <= 256
         and plan.hidden % 16 == 0
     ):

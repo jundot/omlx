@@ -32,6 +32,7 @@ unavailable.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import mlx.core as mx
@@ -110,7 +111,10 @@ class OffloadedSwitchGLU(nn.Module):
         # A plain attribute, like the other adapters: the module with the slot
         # tensors stays out of the tree so parameter walks see the wrapper.
         self.cache = SlotCache(glu, capacity, view, projs=_PROJS)
-        self._overlap = True
+        # Opt-in: TOPK=1 split-route overlap bypasses fused multi-route GLU on
+        # GLM-5.3 when miss counts are non-trivial; keep resident-first
+        # expert-major + read_ahead active by default.
+        self._overlap = os.environ.get("OMLX_DSV4_OVERLAP", "0") == "1"
 
     def projections(self):
         return self.cache.glu.projections()

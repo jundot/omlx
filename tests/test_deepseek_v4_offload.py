@@ -456,6 +456,7 @@ def test_offloaded_switch_glu_overlap_bit_exact(tmp_path, reference, monkeypatch
 
     import omlx.patches.moe_expert_offload as meo
 
+    monkeypatch.setenv("OMLX_DSV4_OVERLAP", "1")
     monkeypatch.setattr(meo, "_IO_WORKERS", 4)
     meo._shutdown_io_pool()
     try:
@@ -496,6 +497,7 @@ def test_offloaded_switch_glu_expert_major_resident_first_and_read_ahead(
     """Over-capacity expert-major chunks keep resident experts first and issue read_ahead."""
     import omlx.patches.moe_expert_offload as meo
 
+    monkeypatch.setenv("OMLX_DSV4_OVERLAP", "1")
     monkeypatch.setattr(meo, "_IO_WORKERS", 4)
     meo._shutdown_io_pool()
     try:
