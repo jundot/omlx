@@ -3420,6 +3420,59 @@ class TestThemePackRoute:
         result = asyncio.run(admin_routes.get_global_settings(is_admin=True))
         assert result["ui"]["theme_pack"] == "midnight"
 
+    def _get(self, gs, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        return asyncio.run(admin_routes.get_global_settings(is_admin=True))
+
+    def test_get_lists_installed_packs(self, tmp_path, monkeypatch):
+        gs = GlobalSettings(base_path=tmp_path)
+        themes = tmp_path / "themes"
+        for name in ("zulu", "midnight", "Alpha_2", "sand-1"):
+            (themes / name).mkdir(parents=True)
+        result = self._get(gs, monkeypatch)
+        assert result["ui"]["installed_theme_packs"] == [
+            "Alpha_2",
+            "midnight",
+            "sand-1",
+            "zulu",
+        ]
+
+    def test_get_lists_only_usable_pack_folders(self, tmp_path, monkeypatch):
+        gs = GlobalSettings(base_path=tmp_path)
+        themes = tmp_path / "themes"
+        (themes / "midnight").mkdir(parents=True)
+        # Not folders, hidden, badly named or too long: never listed.
+        (themes / "notes.txt").write_text("not a pack")
+        (themes / ".hidden").mkdir()
+        (themes / "has space").mkdir()
+        (themes / "-leading").mkdir()
+        (themes / ("x" * 65)).mkdir()
+        # A broken link is not a usable folder.
+        (themes / "dangling").symlink_to(tmp_path / "missing")
+        # A link to a folder follows the same is_dir() test as selection.
+        target = tmp_path / "elsewhere"
+        target.mkdir()
+        (themes / "linked").symlink_to(target, target_is_directory=True)
+        result = self._get(gs, monkeypatch)
+        assert result["ui"]["installed_theme_packs"] == ["linked", "midnight"]
+
+    def test_get_lists_no_packs_without_themes_folder(self, tmp_path, monkeypatch):
+        gs = GlobalSettings(base_path=tmp_path)
+        result = self._get(gs, monkeypatch)
+        assert result["ui"]["installed_theme_packs"] == []
+
+    def test_get_lists_no_packs_when_themes_is_not_a_folder(
+        self, tmp_path, monkeypatch
+    ):
+        gs = GlobalSettings(base_path=tmp_path)
+        (tmp_path / "themes").write_text("not a folder")
+        result = self._get(gs, monkeypatch)
+        assert result["ui"]["installed_theme_packs"] == []
+
 
 class TestDashboardLayoutRoute:
     """/api/global-settings validates and persists ui_dashboard_layout."""

@@ -52,6 +52,7 @@ Tokens cover colour roles; they cannot express art direction (sky gradients, tex
 - `GET /admin/theme/<path>` serves the pack file by file (CSS, SVG, images, fonts). It resolves the target against the pack root and rejects anything that escapes it; responses are `Cache-Control: no-cache`, and the stylesheet URL is versioned by mtime.
 - `base.html` links the pack after `status.css` and sets `data-theme-pack="<name>"` on `<html>`, so a pack can scope every rule without touching the token layer.
 - Packs load on the login page too, so a signed-out first visit is themed.
+- Theme Settings lists the installed packs in an **Installed pack** picker (`Stock` clears `ui.theme_pack`); `GET /admin/api/global-settings` returns the same sorted folder names as `ui.installed_theme_packs`, and when none are installed the picker shows the `{base_path}/themes/<name>/theme.css` location to create.
 
 A pack is a directory:
 

@@ -1,12 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 """Theme pack serving and first-paint wiring for the admin pages."""
 
+import json
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jinja2 import Environment, FileSystemLoader
 from omlx_web import routes as web
+
+WEB_DIR = Path(__file__).resolve().parents[1] / "omlx_web"
+TEMPLATES = WEB_DIR / "templates"
+I18N = WEB_DIR / "i18n"
+LOCALES = sorted(path.stem for path in I18N.glob("*.json"))
+PACK_KEYS = (
+    "settings.theme.pack.title",
+    "settings.theme.pack.description",
+    "settings.theme.pack.label",
+    "settings.theme.pack.stock",
+    "settings.theme.pack.apply",
+    "settings.theme.pack.save_failed",
+    "settings.theme.pack.empty",
+    "settings.theme.pack.reload_hint",
+    "settings.theme.pack.missing",
+)
+# Strings interpolated by Jinja; the rest are resolved in the browser.
+SERVER_PACK_KEYS = (
+    "settings.theme.pack.title",
+    "settings.theme.pack.description",
+    "settings.theme.pack.label",
+    "settings.theme.pack.stock",
+    "settings.theme.pack.apply",
+    "settings.theme.pack.reload_hint",
+)
+
+
+def _render_settings(locale: str = "en") -> str:
+    """Render the Theme Settings partial alone, with that locale's strings."""
+    data = json.loads((I18N / f"{locale}.json").read_text(encoding="utf-8"))
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    env.globals.update(t=lambda key: data.get(key, key), version="test")
+    return env.get_template("dashboard/_settings.html").render()
 
 
 @pytest.fixture(autouse=True)
@@ -104,3 +139,40 @@ def test_page_has_no_pack_link_without_pack():
     assert response.status_code == 200
     assert "data-theme-pack" not in response.text
     assert "/admin/theme/theme.css" not in response.text
+
+
+def test_theme_settings_renders_pack_picker():
+    html = _render_settings()
+    assert 'id="theme-pack-select"' in html
+    assert 'x-model="themePackDraft"' in html
+    assert "installedThemePacks" in html
+    assert "applyThemePack()" in html
+    assert "Theme Pack" in html
+    assert "Installed pack" in html
+    assert "Stock (no theme pack)" in html
+    assert "Apply Pack" in html
+    assert "themePackEmptyHint()" in html
+
+
+def test_theme_settings_hides_picker_when_no_packs_are_installed():
+    html = _render_settings()
+    # The select and Apply button only exist while installed packs are listed.
+    assert '<template x-if="installedThemePacks.length || themePackSaved">' in html
+    assert 'x-show="!installedThemePacks.length"' in html
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+def test_every_locale_has_pack_strings(locale):
+    data = json.loads((I18N / f"{locale}.json").read_text(encoding="utf-8"))
+    for key in PACK_KEYS:
+        assert data.get(key), f"{locale}: {key} is missing"
+    assert "{path}" in data["settings.theme.pack.empty"]
+    assert "{name}" in data["settings.theme.pack.missing"]
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+def test_pack_picker_renders_in_every_locale(locale):
+    html = _render_settings(locale)
+    assert 'id="theme-pack-select"' in html
+    for key in SERVER_PACK_KEYS:
+        assert key not in html, f"{locale}: {key} has no translation"

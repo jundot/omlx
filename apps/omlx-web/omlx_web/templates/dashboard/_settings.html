@@ -2421,6 +2421,43 @@
                         <p class="text-sm text-neutral-500 mt-2">{{ t('settings.theme.description') }}</p>
                     </div>
 
+                    <!-- Installed theme packs: folders at {base_path}/themes/<name>/ with theme.css -->
+                    <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
+                        <div class="flex items-center gap-3 px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                            <i data-lucide="layers" class="w-4 h-4 text-neutral-500"></i>
+                            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.theme.pack.title') }}</span>
+                        </div>
+                        <div class="px-4 sm:px-6 py-4 space-y-2">
+                            <p class="text-xs text-neutral-500">{{ t('settings.theme.pack.description') }}</p>
+                            <template x-if="installedThemePacks.length || themePackSaved">
+                                <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
+                                    <label for="theme-pack-select" class="text-sm text-neutral-700 sm:mr-auto">{{ t('settings.theme.pack.label') }}</label>
+                                    <select id="theme-pack-select" x-ref="themePackSelect" x-model="themePackDraft"
+                                            @change="themePackError = ''"
+                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        <option value="">{{ t('settings.theme.pack.stock') }}</option>
+                                        <template x-if="themePackSaved && !installedThemePacks.includes(themePackSaved)">
+                                            <option :value="themePackSaved" x-text="window.t('settings.theme.pack.missing').replace('{name}', themePackSaved)"></option>
+                                        </template>
+                                        <template x-for="pack in installedThemePacks" :key="pack">
+                                            <option :value="pack" x-text="pack"></option>
+                                        </template>
+                                    </select>
+                                    <button type="button" @click="applyThemePack()"
+                                            :disabled="themePackSaving || !themePackDirty"
+                                            class="px-4 py-2 bg-neutral-900 text-white text-sm font-semibold rounded-full hover:bg-neutral-800 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:ring-offset-2 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        {{ t('settings.theme.pack.apply') }}
+                                    </button>
+                                </div>
+                            </template>
+                            <p x-show="!installedThemePacks.length" x-cloak class="text-sm text-neutral-600" x-text="themePackEmptyHint()"></p>
+                            <p x-show="installedThemePacks.length && customThemeDirty" x-cloak class="text-xs text-neutral-500">{{ t('settings.theme.pack.reload_hint') }}</p>
+                            <p x-show="themePackError" x-cloak role="alert" class="flex items-center gap-2 text-sm text-red-600">
+                                <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i><span x-text="themePackError"></span>
+                            </p>
+                        </div>
+                    </div>
+
                     <div class="theme-editor">
                         <!-- Live preview -->
                         <div class="theme-editor__aside">

@@ -1992,6 +1992,33 @@ def configured_custom_theme() -> dict[str, dict[str, str]] | None:
     return None
 
 
+_THEME_PACK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def installed_theme_packs(settings=None) -> list[str]:
+    """Return the usable theme pack folders under {base_path}/themes, sorted.
+
+    A folder is listed when its name passes the ui.theme_pack rule and it is a
+    directory, the same test selection uses. A missing or unreadable themes
+    folder lists no packs.
+    """
+    try:
+        if settings is None:
+            settings = _get_global_settings() if _get_global_settings else None
+        if settings is None:
+            return []
+        names = []
+        for folder in (settings.base_path / "themes").iterdir():
+            try:
+                if _THEME_PACK_NAME.fullmatch(folder.name) and folder.is_dir():
+                    names.append(folder.name)
+            except OSError:
+                continue
+        return sorted(names)
+    except Exception:
+        return []
+
+
 def configured_theme_pack_dir() -> Path | None:
     """Return the selected theme pack folder when it exists and is usable."""
     try:
@@ -1999,7 +2026,7 @@ def configured_theme_pack_dir() -> Path | None:
         if settings is None:
             return None
         pack = settings.ui.theme_pack
-        if not pack or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", pack):
+        if not pack or not _THEME_PACK_NAME.fullmatch(pack):
             return None
         folder = settings.base_path / "themes" / pack
         return folder if folder.is_dir() else None
@@ -5523,6 +5550,7 @@ def _global_settings_response(global_settings):
             "dashboard_layout": global_settings.ui.dashboard_layout,
             "custom_theme": global_settings.ui.custom_theme,
             "theme_pack": global_settings.ui.theme_pack,
+            "installed_theme_packs": installed_theme_packs(global_settings),
         },
         "idle_timeout": {
             "idle_timeout_seconds": global_settings.idle_timeout.idle_timeout_seconds,
@@ -6718,7 +6746,7 @@ async def update_global_settings(
         pack = request.ui_theme_pack
         if pack is not None:
             pack = pack.strip()
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", pack):
+            if not _THEME_PACK_NAME.fullmatch(pack):
                 raise HTTPException(
                     status_code=400,
                     detail="Theme pack name may only use letters, digits, '-' and '_'",
