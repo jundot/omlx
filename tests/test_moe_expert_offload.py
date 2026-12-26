@@ -11,6 +11,7 @@ output magnitude ~5), so those cases assert a rounding-scale tolerance —
 head-room for kernel choice, not for wrong experts, which show as O(1).
 """
 
+import errno
 import gc
 import json
 import threading
@@ -33,6 +34,7 @@ pytestmark = pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 if HAS_MLX:
     from omlx.custom_kernels.moe_staging import Staging
     from omlx.patches import moe_expert_offload as offload_module
+    from omlx.patches import moe_verify_gather
     from omlx.patches.moe_expert_offload import (
         CheckpointExpertStore,
         OffloadSwitchGLU,
@@ -230,6 +232,71 @@ class TestApplyAndForward:
             assert bool(mx.array_equal(ref, got))
         stats = moe_offload_stats(model)
         assert stats["layers"] == 2 and stats["misses"] > 0
+
+    @pytest.fixture
+    def native_switch(self, tmp_path):
+        if offload_module.load_routes is None:
+            pytest.skip("native route reads not built")
+        mx.random.seed(19)
+        glu = SwitchGLU(512, 320, E)
+        glu.set_dtype(mx.bfloat16)
+        glu.gate_proj = glu.gate_proj.to_quantized(group_size=64, bits=3)
+        glu.up_proj = glu.up_proj.to_quantized(group_size=64, bits=4)
+        glu.down_proj = glu.down_proj.to_quantized(group_size=32, bits=8)
+        _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+        model = _MiniMoE([glu])
+        apply_moe_expert_offload(model, tmp_path, 0.25)
+        switch = model.layers[0].experts.switch_glu
+        cache = switch.cache
+        cache.ensure(mx.arange(8))
+        mx.eval(cache.resident, cache.map)
+        mx.synchronize()
+        return switch, glu
+
+    @pytest.mark.parametrize(
+        "routes",
+        [
+            [[[7, 9], [9, 6], [12, 7]]],
+            [[[7, 9], [12, 6]], [[9, 7], [6, 12]]],
+        ],
+    )
+    def test_verify_finishes_mixed_expert_reads_on_forward_error(
+        self, native_switch, routes
+    ):
+        switch, glu = native_switch
+        cache = switch.cache
+        ids = mx.array(routes, dtype=mx.uint32)
+        x = mx.random.normal((*ids.shape[:2], 512)).astype(mx.bfloat16)
+        with (
+            pytest.raises(RuntimeError, match="later layer"),
+            moe_verify_gather.read_scope(True),
+        ):
+            result = switch(x, ids)
+            assert (cache.hits, cache.misses) == (0, 8)
+            raise RuntimeError("later layer")
+        assert (cache.hits, cache.misses) == (2, 10)
+        expected = glu(x, ids)
+        assert mx.array_equal(result.view(mx.uint16), expected.view(mx.uint16)).item()
+        assert mx.array_equal(switch(x, ids), expected).item()
+        assert (cache.hits, cache.misses) == (6, 10)
+
+    def test_short_read_drops_overwritten_slots(self, native_switch, tmp_path):
+        switch, glu = native_switch
+        shard = tmp_path / "model.safetensors"
+        saved = shard.read_bytes()
+        last = max((p for _, _, p in switch.cache._plans(9)), key=lambda p: p.offset)
+        shard.write_bytes(saved[: last.offset + last.nbytes // 2])
+        ids = mx.array([[[7, 9]]], dtype=mx.uint32)
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        with pytest.raises(OSError) as exc, moe_verify_gather.read_scope(True):
+            switch(x, ids)
+        assert exc.value.errno == errno.EIO
+        assert switch.cache.map.tolist() == [7, 6, 5, 4, 3, 2, -1, 0] + [-1] * 24
+        shard.write_bytes(saved)
+        ids = mx.array([[[6, 9]]], dtype=mx.uint32)
+        with moe_verify_gather.read_scope(True):
+            result = switch(x, ids)
+        assert mx.array_equal(result, glu(x, ids)).item()
 
     def test_chunked_prefill_bit_exact_below_sort_threshold(self, tmp_path):
         # 27 tokens x k=2 = 54 indices: below the sort threshold, above the

@@ -34,7 +34,7 @@ from omlx.utils.hardware import get_apple_gpu_generation
 from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
-from omlx.patches import half_products
+from omlx.patches import half_products, moe_verify_gather
 from omlx.patches import qwen35_deferred_realign as _deferred
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import live_rows, qwen4_gdn_packed_step, row_exact_gemv, row_exact_qmv
@@ -7059,12 +7059,19 @@ class LanguageModel(Qwen3_5LanguageModel):
         elif mtp_capture:
             kwargs["capture_layer_ids"] = []
         verify = return_hidden and (mtp_capture or drafter is not None)
+        text_ids = inputs_embeds is None and inputs is not None
+        single_token = text_ids and tuple(inputs.shape) == (1, 1)
+        batched_decode = (
+            text_ids
+            and cache is not None
+            and inputs.shape[0] > 1
+            and (inputs.shape[1] == 1 or mtp_capture)
+        )
         # One-row windows (the activation step, depth-0 cycles) have no draft to
         # reject, so they run the serial decode step rather than a verify forward.
         one_row_step = (
             verify
-            and inputs_embeds is None
-            and tuple(inputs.shape) == (1, 1)
+            and single_token
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
@@ -7075,7 +7082,12 @@ class LanguageModel(Qwen3_5LanguageModel):
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         try:
-            with half_products.scope(0 if inputs is None else inputs.shape[-1]):
+            with (
+                half_products.scope(0 if inputs is None else inputs.shape[-1]),
+                moe_verify_gather.read_scope(
+                    single_token or batched_decode or _row_exact_verify_armed()
+                ),
+            ):
                 output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
             if observe:
                 drafter.observe(scope, output.hidden_states)
