@@ -7,8 +7,7 @@ Batch rows are evaluated independently so late admission cannot share history.
 """
 
 import math
-import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from functools import cache, lru_cache
 
 import mlx.core as mx
@@ -22,6 +21,7 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
+from omlx.utils.metal_sync import prefill_cache_scope
 
 from ...oqh.trellis import TrellisExperts, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
@@ -986,31 +986,12 @@ def _prefill_cache_limit():
     return min(_PREFILL_CACHE_CAP, get_max_working_set_bytes() // _PREFILL_CACHE_SHARE)
 
 
-# The cache limit is process-global and each engine runs on its own thread, so
-# scopes can exit out of order. Only the last scope to exit restores the limit.
-_prefill_cache_scope_lock = threading.Lock()
-_prefill_cache_scope_depth = 0
-_prefill_cache_scope_saved = None
-
-
-@contextmanager
 def _prefill_cache_scope(tokens=256):
     """Bound the allocator pool for one wide-prefill layer loop."""
-    global _prefill_cache_scope_depth, _prefill_cache_scope_saved
-    with _prefill_cache_scope_lock:
-        if _prefill_cache_scope_depth == 0:
-            limit = _prefill_cache_limit()
-            if tokens < 256:
-                limit = max(limit // 2, min(limit, int(mx.get_cache_memory())))
-            _prefill_cache_scope_saved = mx.set_cache_limit(limit)
-        _prefill_cache_scope_depth += 1
-    try:
-        yield
-    finally:
-        with _prefill_cache_scope_lock:
-            _prefill_cache_scope_depth -= 1
-            if _prefill_cache_scope_depth == 0:
-                mx.set_cache_limit(_prefill_cache_scope_saved)
+    limit = _prefill_cache_limit()
+    if tokens < 256:
+        limit = max(limit // 2, min(limit, int(mx.get_cache_memory())))
+    return prefill_cache_scope(limit)
 
 
 @mx.compile

@@ -143,6 +143,7 @@ def _throttle_ctx(
         # Seed with one observation: sets last_delta/last_n AND the EWMA.
         tracker.update(1, int(samples_bpt))
     ns = SimpleNamespace(
+        _prefill_cache_limit=0,
         _memory_limit_bytes=int(hard * 0.85),  # soft = ceiling*0.85
         _memory_hard_limit_bytes=int(hard),
         _memory_abort_limit_bytes=int(abort if abort is not None else hard),
@@ -1429,6 +1430,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         config=SimpleNamespace(prefill_step_size=2, model_name="qwen4"),
         memory_monitor=monitor,
         _stream="stream",
+        _prefill_cache_limit=0,
         _memory_limit_bytes=0,
         _glm_dsa_adaptive_prefill=None,
         model=lambda *args, **kwargs: events.append("model"),

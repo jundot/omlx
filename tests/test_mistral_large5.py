@@ -4,7 +4,7 @@ import base64
 import json
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -2072,3 +2072,20 @@ def test_stacked_images_are_encoded_one_at_a_time() -> None:
 
     assert batches == [1, 1]
     assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()
+
+
+@pytest.mark.parametrize("memory_guard", [False, True])
+def test_prefill_chunk_bounds_the_buffer_pool(memory_guard: bool) -> None:
+
+    def current_limit() -> int:
+        limit = mx.set_cache_limit(0)
+        mx.set_cache_limit(limit)
+        return limit
+
+    scheduler = Scheduler(VLMModelAdapter(Model(_tiny_config())), MagicMock())
+    scheduler._prefill_memory_guard = memory_guard
+    scheduler._memory_hard_limit_bytes = 64 << 30
+    before = current_limit()
+    with scheduler._chunk_backpressure():
+        assert current_limit() == 2 << 30
+    assert current_limit() == before

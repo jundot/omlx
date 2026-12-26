@@ -263,6 +263,10 @@ class MistralLarge5Model(nn.Module):
 class LanguageModel(nn.Module):
     """Mistral Large 5 CausalLM with bundled sequential MTP speculative decoding."""
 
+    # The server pins the buffer pool limit to total memory (#300), and prefill
+    # chunks leave buffers of many sizes in it.
+    _omlx_prefill_cache_limit = 2 << 30
+
     def __init__(self, config: TextConfig) -> None:
         super().__init__()
         self.args = config
