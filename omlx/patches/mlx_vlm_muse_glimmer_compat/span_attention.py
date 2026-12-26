@@ -6,7 +6,9 @@ takes sixteen of its queries, one or two rows, and a chunk of their keys, so eac
 is read once for them, not once per query head. Other GPUs stage 32 keys at a time for
 the heads of two rows and multiply with simdgroup matrices. Causality, a sliding window,
 left padding and a shorter row are all the row's own ``[start, end)``, so no mask is
-built or read. Chunks keep their softmax maximum and sum, and a second launch joins them.
+built or read. Bit ``i`` of a span's last number hides the key ``i``
+places before the span's last key, for rows that are not each other's context. Chunks
+keep their softmax maximum and sum, and a second launch joins them.
 """
 
 from __future__ import annotations
@@ -44,11 +46,11 @@ _PARTIAL = """
     const int chunk = params[0];
     const int parts = params[1];
     const float scale = as_type<float>(params[2]);
-    const int first = (batch * rows + lead) * 3;
+    const int first = (batch * rows + lead) * 4;
     const int bank = spans[first + 2];
-    const bool pair = lead + 1 < rows && spans[first + 5] == bank;
+    const bool pair = lead + 1 < rows && spans[first + 6] == bank;
     const short2 at = Frag::get_coord();
-    int row[2], line[2], lo[2], hi[2];
+    int row[2], line[2], lo[2], hi[2], last[2], hidden[2];
     bool live[2];
     int begin = (part + 1) * chunk, end = 0;
     OMLX_NAX_UNROLL
@@ -56,7 +58,9 @@ _PARTIAL = """
         row[i] = lead + (at.y + 8 * i) / G;
         line[i] = (at.y + 8 * i) % G;
         live[i] = row[i] == lead || pair;
-        const int span = first + (live[i] ? row[i] - lead : 0) * 3;
+        const int span = first + (live[i] ? row[i] - lead : 0) * 4;
+        last[i] = spans[span + 1] - 1;
+        hidden[i] = spans[span + 3];
         lo[i] = max(int(spans[span]), part * chunk);
         hi[i] = live[i] ? min(int(spans[span + 1]), (part + 1) * chunk) : 0;
         if (lo[i] < hi[i]) {
@@ -107,7 +111,9 @@ _PARTIAL = """
                 OMLX_NAX_UNROLL
                 for (int c = 0; c < 8; ++c) {
                     const int key = page + (c >> 2) * 16 + at.x + (c & 3);
-                    s[c] = key >= lo[i] && key < hi[i] ? S[c >> 2][4 * i + (c & 3)] * scale : -INFINITY;
+                    const bool seen = key >= lo[i] && key < hi[i] &&
+                        !((hidden[i] >> clamp(last[i] - key, 0, 31)) & 1);
+                    s[c] = seen ? S[c >> 2][4 * i + (c & 3)] * scale : -INFINITY;
                     best = max(best, s[c]);
                 }
                 best = max(best, simd_shuffle_xor(best, ushort(1)));
@@ -197,15 +203,17 @@ _STAGED_PARTIAL = """
     const int parts = params[1];
     const float scale = as_type<float>(params[2]);
     if (lead < 0) return;
-    const int first = (batch * rows + lead) * 3;
+    const int first = (batch * rows + lead) * 4;
     const int bank = spans[first + 2];
-    const bool pair = lead + 1 < rows && spans[first + 5] == bank;
+    const bool pair = lead + 1 < rows && spans[first + 6] == bank;
     const bool live = line < G * (lead + 1) || pair;
     const int row = live ? line / G : lead;
-    const int lo = spans[(batch * rows + row) * 3];
-    const int hi = spans[(batch * rows + row) * 3 + 1];
-    const int begin = max(part * chunk, spans[first] / 32 * 32);
-    const int end = min((part + 1) * chunk, int(spans[first + (pair ? 4 : 1)]));
+    const int lo = spans[(batch * rows + row) * 4];
+    const int hi = spans[(batch * rows + row) * 4 + 1];
+    const int hidden = spans[(batch * rows + row) * 4 + 3];
+    const int opens = pair ? min(int(spans[first]), int(spans[first + 4])) : int(spans[first]);
+    const int begin = max(part * chunk, opens / 32 * 32);
+    const int end = min((part + 1) * chunk, int(spans[first + (pair ? 5 : 1)]));
     const long slot = (long(site) * rows + row) * parts + part;
     const device T* qh = q + batch * q_strides[0] +
         (head * G + line % G) * q_strides[1] + row * q_strides[2] + side + fn;
@@ -271,12 +279,12 @@ _STAGED_PARTIAL = """
                 ? *(const device vec<T, 4>*)(vh + (page + key) * vst + at)
                 : vec<T, 4>(0);
         }
-        if (page < lo || page + 32 > hi) {
+        if (page < lo || page + 64 > hi) {
             OMLX_UNROLL
             for (int f = 0; f < 4; ++f) {
-                const int key = page + 8 * f + fn;
-                s[f] = select(float2(-INFINITY), s[f],
-                              bool2(key >= lo && key < hi, key + 1 >= lo && key + 1 < hi));
+                const int2 key = page + 8 * f + fn + int2(0, 1);
+                const int2 off = (int2(hidden) >> clamp(hi - 1 - key, 0, 31)) & 1;
+                s[f] = select(float2(-INFINITY), s[f], key >= lo && key < hi && off == 0);
             }
         }
         float best = -INFINITY;
@@ -347,12 +355,18 @@ _JOIN = """
         mass += w * stats[at * 2 + 1];
         value += w * o_part[at * D + d];
     }
-    out[((long(site) * G + lane) * rows + row) * D + d] = T(value / mass);
+    STORE
+"""
+
+_BY_HEAD = "out[((long(site) * G + lane) * rows + row) * D + d] = T(value / mass);"
+_GATED_BY_ROW = """
+    const long at = ((long(site / KVH) * rows + row) * KVH * G + site % KVH * G + lane) * D + d;
+    out[at] = T(value / mass / (1.0f + exp(-float(gate[at]))));
 """
 
 
 @functools.cache
-def _kernels(staged: bool):
+def _kernels(staged: bool, gated: bool):
     return (
         mx.fast.metal_kernel(
             name="omlx_span_attention" + ("_staged" if staged else ""),
@@ -363,10 +377,10 @@ def _kernels(staged: bool):
             ensure_row_contiguous=False,
         ),
         mx.fast.metal_kernel(
-            name="omlx_span_attention_join",
-            input_names=["o_part", "stats", "params"],
+            name="omlx_span_attention_join" + ("_gated" if gated else ""),
+            input_names=["o_part", "stats", "params"] + ["gate"] * gated,
             output_names=["out"],
-            source=_JOIN,
+            source=_JOIN.replace("STORE", _GATED_BY_ROW if gated else _BY_HEAD),
         ),
     )
 
@@ -429,13 +443,13 @@ def _stock_is_slower(batch: int, rows: int, keys: int, window: int | None) -> bo
 def query_spans(rows: tuple, length: int, window: int | None) -> mx.array:
     """Each query row's keys when batch row ``b`` holds ``rows[b]`` after the update.
 
-    A span is the first key, the key after the last and the batch row of the keys.
+    A span is the first key, the key after the last, the batch row of the keys and 0.
     """
     spans = []
     for bank, (start, end) in enumerate(rows):
         ends = range(end - length + 1, end + 1)
         spans.append(
-            [(max(start, e - window) if window else start, e, bank) for e in ends]
+            [(max(start, e - window) if window else start, e, bank, 0) for e in ends]
         )
     return mx.array(spans, dtype=mx.int32)
 
@@ -445,11 +459,14 @@ def _every(rows: int, step: int) -> mx.array:
     return mx.arange(0, rows, step, dtype=mx.int32)
 
 
-def span_attention(queries, keys, values, scale: float, spans, leads=None) -> mx.array:
+def span_attention(
+    queries, keys, values, scale: float, spans, leads=None, gate=None
+) -> mx.array:
     """Attend each query row to its span.
 
     One batch of queries may read several batches of keys. ``leads`` then names the
-    rows that start a pair reading the same keys, padded with ``-1``.
+    rows that start a pair reading the same keys, padded with ``-1``. With a ``gate``,
+    ``(batch, rows, heads * width)``, the output has its shape, times its sigmoid.
     """
     batch, heads, rows, width = queries.shape
     kv_heads, total = keys.shape[1], keys.shape[2]
@@ -465,7 +482,7 @@ def span_attention(queries, keys, values, scale: float, spans, leads=None) -> mx
     parts = -(-total // chunk)
     bits = struct.unpack("<i", struct.pack("<f", scale))[0]
     params = mx.array([chunk, parts, bits, rows], dtype=mx.int32)
-    partial, join = _kernels(staged)
+    partial, join = _kernels(staged, gate is not None)
     threads = 16 * group if staged else 32
     template = [("T", queries.dtype), ("D", width), ("G", group), ("KVH", kv_heads)]
     lines = sites * rows * parts * group
@@ -478,11 +495,12 @@ def span_attention(queries, keys, values, scale: float, spans, leads=None) -> mx
         output_shapes=[(lines, width), (lines, 2)],
         output_dtypes=[mx.float32, mx.float32],
     )
+    by_head = (batch, heads, rows, width)
     return join(
-        inputs=[o_part, stats, params],
-        template=template[:3],
+        inputs=[o_part, stats, params] + ([] if gate is None else [gate]),
+        template=template,
         grid=(width, group * rows, sites),
         threadgroup=(width, 1, 1),
-        output_shapes=[(batch, heads, rows, width)],
+        output_shapes=[by_head if gate is None else gate.shape],
         output_dtypes=[queries.dtype],
     )[0]

@@ -676,11 +676,9 @@ def _adopt_joined_rows(gen_batch: Any, states: Dict[Any, Any], first: int) -> No
         state.next_main = token
         _attach_depth_control(row, state, drafter, depth)
         states[state.uid] = state
+        state.queue.append((int(token.item()), row._next_logprobs[0], "init"))
         jobs.append((row, state, None, token, None))
     drafter.draft(jobs)
-    for row, state, *_ in jobs:
-        token_id = int(state.next_main.item())
-        state.queue.append((token_id, row._next_logprobs[0], "init"))
     for name in ("_omlx_mtp_state", "_omlx_mtp_park_state"):
         gen_batch.__dict__.pop(name, None)
     gen_batch._omlx_mtp_batch_state = _MtpBatchState(states=states)
@@ -1394,6 +1392,7 @@ def _make_row_batch(
         model=gen_batch.model,
         prefill_step_size=getattr(gen_batch, "prefill_step_size", 512),
         uids=[gen_batch.uids[idx]],
+        group_size=len(gen_batch.uids),
         prompt_cache=prompt_cache,
         tokens=[gen_batch.tokens[idx]],
         samplers=[_row_value(getattr(gen_batch, "samplers", None), idx)],
@@ -1607,7 +1606,6 @@ def _batch_policy_for_next(gen_batch: Any):
                 depth,
                 memory.costs,
                 fixed=fixed,
-                drafted=bool(_live_drafted_states(gen_batch)),
             )
         else:
             policy = BatchPolicy(gen_batch.uids, depth, fixed=fixed)
@@ -4071,6 +4069,21 @@ def _packs_rows(gen_batch) -> bool:
     )
 
 
+def _grows_tree(gen_batch, state: _MtpState) -> bool:
+    host = getattr(gen_batch.model, "_language_model", gen_batch.model)
+    takes_trees = getattr(host, "takes_trees", None)
+    return (
+        takes_trees is not None
+        and getattr(gen_batch, "group_size", len(gen_batch.uids)) == 1
+        and state.depth_sizer is not None
+        and state.depth_sizer.trusts_drafts
+        and bool(_sparse_top_k(_resolve_sampler(gen_batch)))
+        and _proc_list(gen_batch) is None
+        and _cluster_mtp(gen_batch.model) is None
+        and takes_trees(gen_batch.prompt_cache)
+    )
+
+
 def _shares_rows(gen_batch, states) -> bool:
     if len(states) < 2 or not _packs_rows(gen_batch):
         return False
@@ -4639,6 +4652,8 @@ def _bump_emit_stat(state: _MtpState, source: str) -> None:
 
 def _run_verify_cycle(gen_batch: Any, state: _MtpState) -> None:
     """Dispatch to the depth-k chain cycle or the PR-990 depth-1 legacy cycle."""
+    if hasattr(state.draft_accept_lps, "verify_tree"):
+        return state.draft_accept_lps.verify_tree(gen_batch, state)
     if state.chain:
         return _run_verify_cycle_chain(gen_batch, state)
     return _run_verify_cycle_legacy(gen_batch, state)

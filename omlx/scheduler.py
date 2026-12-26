@@ -5093,12 +5093,14 @@ class Scheduler:
         while input_arr.shape[1] > 0:
             _trace_chunk_start = time.perf_counter()
             _trace_processed_before = processed_tokens
-            # No-op until a chunk has shaped the caches, then sizes them once.
-            Scheduler._reserve_prefill_capacity(self, prompt_cache, reserve_tokens, request)
             remaining = input_arr.shape[1]
             prefill_step_size = self._prefill_step_size_for_progress(
                 processed_tokens, remaining
             )
+            if reserve_tokens > prefill_step_size:
+                Scheduler._reserve_prefill_capacity(
+                    self, prompt_cache, reserve_tokens, request
+                )
             n_to_process = min(prefill_step_size, remaining)
 
             if processed_tokens == 0 and self._should_clear_prompt_pool(n_tokens):
