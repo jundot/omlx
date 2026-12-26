@@ -2872,6 +2872,25 @@ def _make_bound_qwen4_language_model(config):
     return model, owner
 
 
+@pytest.mark.parametrize(
+    "rows,int8_from,routed",
+    [(5, None, True), (5, 4, False), (1024, None, False)],
+)
+def test_short_prefill_tries_the_sorted_expert_route(
+    monkeypatch, rows, int8_from, routed
+):
+    model, _owner = _make_bound_qwen4_language_model(_tiny_config())
+    language = importlib.import_module(type(model).__module__)
+    for layer in model.layers:
+        setattr(layer.mlp.switch_mlp, language.INT8_ROUTE_TAG, int8_from)
+    seen = []
+    monkeypatch.setattr(
+        language, "routed_nax_moe", lambda block, x: seen.append(x.shape[1])
+    )
+    model(mx.zeros((1, rows), dtype=mx.uint32), cache=model.make_cache())
+    assert (rows in seen) == routed
+
+
 def _assert_qwen4_lightning_mtp_hidden_width(model, text_config):
     expected_width = text_config.hc_count * text_config.hidden_size
     output = model(

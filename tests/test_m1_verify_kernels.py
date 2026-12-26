@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from omlx.custom_kernels import launch, row_table_qmm
+from omlx.custom_kernels import launch, matrix_rows_qmm, row_table_qmm
 from omlx.patches import m1_verify_mma, m1_verify_qmv, qwen35_verify_qmm
 from omlx.utils import hardware
 
@@ -299,6 +299,7 @@ def load_choice(monkeypatch):
     monkeypatch.setattr(m1_verify_qmv, "enabled", lambda: False)
     monkeypatch.setattr(m1_verify_mma, "enabled", lambda: False)
     monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: False)
     monkeypatch.setattr(qwen35_verify_qmm, "_TIMED_ROUTES", {})
     monkeypatch.setattr(qwen35_verify_qmm, "_TABLE_ROUTES", {})
     monkeypatch.setattr(qwen35_verify_qmm, "faster_on_this_gpu", timing)
@@ -398,3 +399,53 @@ def test_a_row_table_past_the_thread_limit_never_runs(monkeypatch, load_choice):
     x = mx.random.normal((1, 16, 1024)).astype(mx.bfloat16)
     assert "row_table" not in timed
     assert mx.array_equal(_armed_project(x, linear)[0], linear(x)).item()
+
+
+@pytest.mark.parametrize(
+    "bits,group_size,width,outputs",
+    [
+        (4, 32, 512, 4096),
+        (5, 64, 2048, 272),
+        (6, 64, 2048, 4096),
+        (8, 128, 256, 8192),
+        (8, 64, 8192, 256),
+    ],
+)
+def test_matrix_rows_match_fp32_and_ignore_the_row_count(
+    bits, group_size, width, outputs
+):
+    w, scales, biases = _quantized(width, outputs, bits, group_size, mx.bfloat16)
+    x = mx.random.normal((32, width)).astype(mx.bfloat16)
+    ref = (
+        x.astype(mx.float32)
+        @ mx.dequantize(
+            w, scales.astype(mx.float32), biases.astype(mx.float32), group_size, bits
+        ).T
+    )
+    whole = matrix_rows_qmm.multiply(
+        x, w, scales, biases, bits=bits, group_size=group_size
+    )
+    assert mx.linalg.norm(whole - ref) < 2e-3 * mx.linalg.norm(ref)
+    for rows in (9, 17):
+        part = matrix_rows_qmm.multiply(
+            x[:rows], w, scales, biases, bits=bits, group_size=group_size
+        )
+        assert mx.array_equal(part.view(mx.uint16), whole[:rows].view(mx.uint16))
+
+
+@pytest.mark.parametrize(
+    "generation,rows,dtype,route",
+    [
+        (14, 32, mx.bfloat16, "matrix_rows"),
+        (14, 24, mx.float16, "matrix_rows"),
+        (14, 8, mx.bfloat16, "mma"),
+        (14, 25, mx.float16, None),
+        (15, 16, mx.bfloat16, "mma"),
+    ],
+)
+def test_matrix_rows_run_where_they_are_faster(
+    qmv_off, monkeypatch, generation, rows, dtype, route
+):
+    monkeypatch.setattr(m1_verify_mma, "enabled", lambda: False)
+    monkeypatch.setattr(matrix_rows_qmm, "get_apple_gpu_generation", lambda: generation)
+    assert qwen35_verify_qmm._verify_route(rows, 2048, 12352, 8, 64, dtype) == route

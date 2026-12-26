@@ -34,8 +34,10 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.custom_kernels import matrix_rows_qmm
 from omlx.patches import live_rows
 from omlx.patches.module_cache import cached_per_module, stacked_weights
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 
 from . import hc_prefill_nax
 from .hc_projection import _HEADER
@@ -584,6 +586,40 @@ _TI_SOURCE = r"""
     }
 """
 
+_ROW_TAIL_MAX_HIDDEN = 3072
+_ROW_TAIL_SOURCE = r"""
+    const uint row = threadgroup_position_in_grid.y;
+    const uint h = 4 * thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float part[HC][H / 128];
+    float4 mix = 0.0f;
+    float dots[HC] = {0.0f};
+    for (int s = 0; s < HC; ++s) {
+        const uint n = s * H + h;
+        const float4 x = float4(((const device vec<T, 4>*)(xn + row * HC * H + n))[0]);
+        const float4 u = float4(((const device vec<T, 4>*)(up + row * HC * H + n))[0]);
+        mix += x / (1.0f + metal::exp(-u));
+        for (int r = 0; r < HC; ++r) {
+            const uint g = (r * HC * H + n) / GS_I;
+            const float4 q = float4(((const device uchar4*)((const device uchar*)inject_w + r * HC * H + n))[0]);
+            dots[r] += metal::dot(x, float(inject_s[g]) * q + float(inject_b[g]));
+        }
+    }
+    vec<T, 4> mean = vec<T, 4>(mix / float(HC));
+    ((device vec<T, 4>*)(mixed + row * H + h))[0] = mean;
+    for (int r = 0; r < HC; ++r) {
+        const float v = simd_sum(dots[r]);
+        if (lane == 0) part[r][simdgroup_index_in_threadgroup] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = thread_index_in_threadgroup;
+    if (r < HC) {
+        float v = 0.0f;
+        for (int i = 0; i < H / 128; ++i) v += part[r][i];
+        inj[row * HC + r] = T(2.0f / (1.0f + metal::exp(-v / float(HC))));
+    }
+"""
+
 # hc_load_vector for a threadgroup-staged vector; same arithmetic as the device form.
 _TG_HEADER = r"""
 template <typename T, int N, int bits>
@@ -717,17 +753,28 @@ def compatible(module, hyper_input) -> bool:
     return (
         len(shape) == 3
         and 1 <= shape[0] * shape[1] <= MAX_ROWS
+        and not _shares_matrix_rows(shape[0] * shape[1])
         and _layout_compatible(module, hyper_input)
     )
 
 
+def _shares_matrix_rows(rows: int) -> bool:
+    """Whether a verify's projections read each weight once for all ``rows``."""
+    return (
+        rows >= matrix_rows_qmm.MIN_ROWS
+        and is_verify_armed()
+        and matrix_rows_qmm.runs_here()
+        and not live_rows.active(rows)
+    )
+
+
 def prefill_compatible(module, hyper_input) -> bool:
-    """Whether rows above MAX_ROWS can use the compiled prefill mean."""
+    """Whether the rows can use the compiled prefill mean."""
     rows = _rows_of(hyper_input)
     return (
         enabled()
         and rows is not None
-        and rows > MAX_ROWS
+        and (rows > MAX_ROWS or _shares_matrix_rows(rows))
         and _layout_compatible(module, hyper_input)
     )
 
@@ -1089,6 +1136,27 @@ def _act(hc: int):
     return fn
 
 
+def _down_silu(down, normed, rows: int, hc: int):
+    lowrank, width = down.weight.shape[0], normed.shape[-1]
+    if not (
+        _shares_matrix_rows(rows)
+        and matrix_rows_qmm.eligible(
+            rows, width, lowrank, down.bits, down.group_size, normed.dtype
+        )
+    ):
+        return _act(hc)(down(normed))
+    mix = matrix_rows_qmm.multiply(
+        normed.reshape(rows, width),
+        down.weight,
+        down.scales,
+        down.biases,
+        bits=down.bits,
+        group_size=down.group_size,
+        silu=hc,
+    )
+    return mix.reshape(*normed.shape[:-1], lowrank)
+
+
 def _inj_act(hc: int):
     """Compiled 2 * sigmoid(inj / hc): one launch that rounds like the eager ops."""
     fn = _INJ_ACTS.get(hc)
@@ -1204,6 +1272,8 @@ def _nax_prefill(
                 # MLX splits K for this few row tiles: keep its kernel.
                 act = nn.silu(down(normed) / hc)
             else:
+                act = hc_prefill_nax.few_rows_down_silu(normed, down, rows, hc)
+            if act is None:
                 down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
                     rows, module.hc_lowrank
                 )
@@ -1328,18 +1398,26 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             )
             hyper_input = written.reshape(hyper_input.shape)
         normed = normed.reshape(hyper_input.shape)
-        mix = _act(hc)(module.input_mix_weight_down(normed))
+        mix = _down_silu(module.input_mix_weight_down, normed, rows, hc)
         up = module.input_mix_weight_up(mix)
         if inject is None or width % (256 * _pack_factor(inject.bits)):
             # Each of the 256 threads dots whole packs of the inject row.
             mixed = _tail(hc, hidden)(up, normed)
             injection = None if inject is None else 2 * mx.sigmoid(inject(normed) / hc)
         else:
+            per_row = (
+                _shares_matrix_rows(rows)
+                and inject.bits == 8
+                and hidden % 128 == 0
+                and hidden <= _ROW_TAIL_MAX_HIDDEN
+            )
             mixed, injection = _kernel(
-                "omlx_qwen4_hc_prefill_tail_inject",
+                "omlx_qwen4_hc_row_tail"
+                if per_row
+                else "omlx_qwen4_hc_prefill_tail_inject",
                 ["up", "xn", "inject_w", "inject_s", "inject_b"],
                 ["mixed", "inj"],
-                _TI_SOURCE,
+                _ROW_TAIL_SOURCE if per_row else _TI_SOURCE,
                 header=_HEADER + _TG_HEADER,
             )(
                 inputs=[
@@ -1357,8 +1435,8 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
                     ("H", hidden),
                     ("HC", hc),
                 ],
-                grid=(256, 1, rows),
-                threadgroup=(256, 1, 1),
+                grid=(hidden // 4, rows, 1) if per_row else (256, 1, rows),
+                threadgroup=(hidden // 4 if per_row else 256, 1, 1),
                 output_shapes=[(rows, hidden), (rows, hc)],
                 output_dtypes=[dtype, dtype],
             )

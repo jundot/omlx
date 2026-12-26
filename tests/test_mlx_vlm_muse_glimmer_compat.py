@@ -1114,11 +1114,20 @@ def test_fused_norms_match_the_separate_norms(applied):
 
 
 @pytest.mark.parametrize(
-    "staged,width", [(False, 128), (True, 64), (True, 96), (True, 128), (True, 160)]
+    "staged,width,heads",
+    [
+        (False, 128, 32),
+        (False, 256, 16),
+        (True, 64, 32),
+        (True, 96, 32),
+        (True, 128, 32),
+        (True, 160, 32),
+        (True, 256, 16),
+    ],
 )
 @pytest.mark.parametrize("window", [None, 512])
 def test_span_attention_reads_each_rows_own_keys(
-    applied, monkeypatch, window, staged, width
+    applied, monkeypatch, window, staged, width, heads
 ):
     if mx.default_device() != mx.gpu:
         pytest.skip("needs Metal")
@@ -1126,7 +1135,7 @@ def test_span_attention_reads_each_rows_own_keys(
         pytest.skip("needs a tensor-unit GPU")
     monkeypatch.setattr(span_attention, "is_nax_available", lambda: not staged)
     mx.random.seed(5)
-    q = (3 * mx.random.normal((2, 32, 9, width))).astype(mx.bfloat16)
+    q = (3 * mx.random.normal((2, heads, 9, width))).astype(mx.bfloat16)
     k, v = (mx.random.normal((2, 2, 600, width)).astype(mx.bfloat16) for _ in range(2))
     spans = span_attention.query_spans(((0, 600), (77, 594)), 9, window)
     columns = mx.arange(600)
@@ -1138,8 +1147,11 @@ def test_span_attention_reads_each_rows_own_keys(
     assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
 
 
+@pytest.mark.parametrize("heads,width", [(32, 128), (16, 256)])
 @pytest.mark.parametrize("window", [None, 512])
-def test_span_attention_reads_the_keys_of_each_packed_rows_request(applied, window):
+def test_span_attention_reads_the_keys_of_each_packed_rows_request(
+    applied, window, heads, width
+):
     counts, ends = [3, 8, 2, 4], (560, 300, 77, 591)
     layout = packed_rows.RowLayout(
         mx.array([row for row, n in enumerate(counts) for _ in range(n)]),
@@ -1148,8 +1160,8 @@ def test_span_attention_reads_the_keys_of_each_packed_rows_request(applied, wind
         cap=8,
     )
     mx.random.seed(5)
-    q = (3 * mx.random.normal((1, 32, 17, 128))).astype(mx.bfloat16)
-    k, v = (mx.random.normal((4, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    q = (3 * mx.random.normal((1, heads, 17, width))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((4, 2, 600, width)).astype(mx.bfloat16) for _ in range(2))
     spans = layout.spans((0, 9, 0, 40), ends, window)
     columns = mx.arange(600)
     mask = (columns >= spans[:, :1]) & (columns < spans[:, 1:2])

@@ -24,6 +24,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from omlx.custom_kernels import matrix_rows_qmm
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.lora_adapters import lora_add, lora_base
 from omlx.memory_monitor import qwen4_gathered_prefill_route
@@ -35,13 +36,19 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches import half_products, moe_verify_gather
 from omlx.patches import qwen35_deferred_realign as _deferred
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
-from omlx.patches import live_rows, row_exact_gemv, row_exact_qmv
+from omlx.patches import live_rows, qwen4_gdn_packed_step, row_exact_gemv, row_exact_qmv
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention_fits
+from omlx.patches.mlx_vlm_muse_glimmer_compat import span_attention
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.qwen35_gdn_prework import _decode_quantized_linears_fused
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
+from omlx.patches.m5_gather_qmm_a8 import _TAG as INT8_ROUTE_TAG
+from omlx.patches.qwen35_moe_routed_decode import routed_grouped_rows
+from omlx.patches.qwen35_moe_weighted_sum import _MIN_TOKENS as WEIGHTED_SUM_MIN_TOKENS
+from omlx.patches.qwen35_moe_weighted_sum import routed_nax_moe
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
 from .cache import (
@@ -1194,21 +1201,8 @@ class BatchQSAKVCache:
         # An append keeps every row's content in place: the bank stays.
         start = int(cached_keys.shape[1])
         end = start + int(keys.shape[1])
-        if not self._index_capacity_managed or end > int(self._index_keys.shape[1]):
-            capacity = _ladder_capacity(end, self.index_step)
-            new_keys = mx.zeros(
-                (cached_keys.shape[0], capacity, cached_keys.shape[-1]),
-                dtype=cached_keys.dtype,
-            )
-            new_positions = mx.zeros(
-                (*cached_positions.shape[:-1], capacity),
-                dtype=cached_positions.dtype,
-            )
-            if start:
-                new_keys[:, :start] = cached_keys
-                new_positions[..., :start] = cached_positions
-            self._adopt_index_capacity(new_keys, new_positions, start)
-        elif cached_positions.ndim != self._index_position_ids.ndim:
+        self._reserve_index(end, cached_keys, cached_positions)
+        if cached_positions.ndim != self._index_position_ids.ndim:
             self._index_position_ids, _ = _promote_indexer_positions(
                 self._index_position_ids, position_ids
             )
@@ -1216,6 +1210,49 @@ class BatchQSAKVCache:
         self._index_position_ids[..., start:end] = position_ids
         self.index_offset = end
         return self.index_keys, self.index_position_ids
+
+    def _reserve_index(self, end: int, keys: mx.array, positions: mx.array) -> None:
+        if self._index_capacity_managed and end <= int(self._index_keys.shape[1]):
+            return
+        start = int(keys.shape[1])
+        capacity = _ladder_capacity(end, self.index_step)
+        new_keys = mx.zeros((keys.shape[0], capacity, keys.shape[-1]), dtype=keys.dtype)
+        new_positions = mx.zeros(
+            (*positions.shape[:-1], capacity), dtype=positions.dtype
+        )
+        if start:
+            new_keys[:, :start] = keys
+            new_positions[..., :start] = positions
+        self._adopt_index_capacity(new_keys, new_positions, start)
+
+    def takes_rows(self, index_keys_dtype, positions: mx.array) -> bool:
+        """Whether ``append_rows`` can write a packed step in place."""
+        held = self.index_position_ids
+        return (
+            self._independent is None
+            and held is not None
+            and self.index_offset == self._idx
+            and self._index_keys.dtype == index_keys_dtype
+            and held.ndim == positions.ndim + 1
+            and held.dtype == positions.dtype
+        )
+
+    def append_rows(self, keys, values, index_keys, positions, layout):
+        """Write a packed step's rows, each behind its request's last token.
+
+        Every request advances by ``layout.cap`` columns, as in a rectangular block.
+        """
+        kv, end = self._kv, self.index_offset + layout.cap
+        self._reserve_index(end, self.index_keys, self.index_position_ids)
+        starts, ends = _deferred.open_rows(kv, layout.cap)
+        columns = layout.columns(ends)
+        self._index_keys[layout.request, columns] = index_keys
+        self._index_position_ids[..., layout.request, columns] = positions
+        self.index_offset = end
+        bank = _deferred.append_rows(kv, keys, values, layout)
+        kv.offset += layout.cap
+        kv._idx += layout.cap
+        return *bank, layout.spans(starts, ends, None)
 
     def prepare(self, **kwargs):
         self.realign_tails()
@@ -2019,15 +2056,16 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         return out
 
 
-# Dispatch decoder layers' graphs to the GPU as they are built (decode and verify
-# rows only) so the GPU executes earlier layers while the host builds later ones.
+# Dispatch decoder layers' graphs to the GPU as they are built (decode, verify
+# and short prefills) so the GPU executes earlier layers while the host builds
+# later ones.
 # The first _EAGER_DISPATCH_WARMUP layers commit one by one (the GPU starts as
 # early as before and its queue fills), then every _EAGER_DISPATCH_EVERY-th
 # layer: each commit costs ~20 us of host CPU, and the queued GPU work covers
 # the host's build of the next group.
 # Scheduling only: outputs are bit-identical.
 _EAGER_DISPATCH = True
-_EAGER_DISPATCH_MAX_ROWS = 64
+_EAGER_DISPATCH_MAX_ROWS = 1024
 _EAGER_DISPATCH_EVERY = 3
 _EAGER_DISPATCH_WARMUP = 6
 # The batched indexer keeps each row's completed-block bank across steps and
@@ -3703,6 +3741,59 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_ids=position_ids,
             position_embeddings=position_embeddings,
         )
+
+    def verify_rows(self, x, cache, position_ids) -> Optional[mx.array]:
+        """The output for the rows ``[1, total, width]`` of a packed verify whose
+        requests all fit the sparse budget, or None."""
+        layout = packed_rows.current()
+        indexer = self.indexer
+        if (
+            layout is None
+            or type(cache) is not BatchQSAKVCache
+            or _row_exact_verify_armed()
+            or not (span_attention.available() or matrix_rows_qmm.runs_here())
+            or not span_attention.takes(
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                x.dtype,
+            )
+            or (cache._idx + layout.cap) // indexer.compress_ratio > indexer.block_topk
+        ):
+            return None
+        if layout.positions is None:
+            layout.positions = (
+                cache.offset[layout.request] + layout.depth
+                if position_ids is None
+                else position_ids[..., layout.request, layout.depth]
+            )
+        positions = layout.positions
+        if not cache.takes_rows(x.dtype, positions) or not self._prep_ready(
+            x, positions.ndim + 1
+        ):
+            return None
+        rows, kv_heads = layout.total, self.num_key_value_heads
+        projections = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+        projected = _decode_quantized_linears_fused(
+            projections, x.reshape(rows, 1, -1), matrix_rows_qmm.quantized_matmul
+        )
+        if projected is None:
+            projected = [_target_verify_linear(linear, x) for linear in projections]
+        q_out, k_out, v_out, index_out = (part.reshape(rows, -1) for part in projected)
+        queries, keys = self._prep_qk(q_out, k_out, positions[..., None, :])
+        keys, values, spans = cache.append_rows(
+            keys[0].swapaxes(0, 1),
+            v_out.reshape(rows, kv_heads, -1),
+            index_out[:, indexer.n_heads * indexer.head_dim :],
+            positions,
+            layout,
+        )
+        output = span_attention.span_attention(
+            queries, keys, values, self.scale, spans, layout.leads
+        )
+        gate = q_out.reshape(1, rows, self.num_attention_heads, 2, -1)[..., 1, :]
+        output = output.swapaxes(1, 2) * mx.sigmoid(gate)
+        return _target_verify_linear(self.o_proj, output.reshape(1, rows, -1))
 
     def _verify_single_position(self, x, mask, rows, position_ids, position_embeddings):
         # mlx: SDPA reduction order follows the key width; keep padded columns.
@@ -6299,6 +6390,16 @@ def _hc_write(hyper_input, branch, weights):
     return hyper_input + injection.reshape(*hyper_input.shape)
 
 
+def _prefill_moe(mlp, x):
+    routed, rows = None, x.shape[1]
+    if rows > 1 and isinstance(mlp, Qwen3_5MoeSparseMoeBlock):
+        limit = getattr(mlp.switch_mlp, INT8_ROUTE_TAG, None) or WEIGHTED_SUM_MIN_TOKENS
+        routed = routed_grouped_rows(mlp, x)
+        if routed is None and rows < limit:
+            routed = routed_nax_moe(mlp, x)
+    return mlp(x) if routed is None else routed
+
+
 class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
@@ -6359,28 +6460,34 @@ class Qwen4ExpDecoderLayer(nn.Module):
             attention_sink.append(mixed)
         if self.is_linear:
             linear_attn = self["linear_attn"]
-            verify = partial(_VERIFIER._gated_delta, linear_attn)
-            branch = (
-                packed_rows.by_request(verify, mixed, mask, cache)
-                if target_verify
-                else linear_attn(mixed, mask=mask, cache=cache)
-            )
+            if not target_verify:
+                branch = linear_attn(mixed, mask=mask, cache=cache)
+            else:
+                branch = qwen4_gdn_packed_step.verify_rows(
+                    linear_attn, mixed, mask, cache
+                )
+                if branch is None:
+                    verify = partial(_VERIFIER._gated_delta, linear_attn)
+                    branch = packed_rows.by_request(verify, mixed, mask, cache)
         else:
-            branch = packed_rows.by_request(
-                self["self_attn"],
-                mixed,
-                mask=mask,
-                cache=cache,
-                position_ids=position_ids,
-                target_verify=target_verify,
-            )
+            attention = self["self_attn"]
+            branch = attention.verify_rows(mixed, cache, position_ids)
+            if branch is None:
+                branch = packed_rows.by_request(
+                    attention,
+                    mixed,
+                    mask=mask,
+                    cache=cache,
+                    position_ids=position_ids,
+                    target_verify=target_verify,
+                )
         mixed, hyper_input, injection_weights = self["mlp_hyper_connection"](
             hyper_input,
             target_verify=target_verify,
             write=(branch, injection_weights),
         )
-        mlp = self["mlp"]
-        branch = _VERIFIER._feed_forward(mlp, mixed) if target_verify else mlp(mixed)
+        feed_forward = _VERIFIER._feed_forward if target_verify else _prefill_moe
+        branch = feed_forward(self["mlp"], mixed)
         if defer_write:
             return hyper_input, branch, injection_weights
         return _hc_write(hyper_input, branch, injection_weights)
@@ -6894,6 +7001,8 @@ class LanguageModel(Qwen3_5LanguageModel):
         # Invariant: only the one-row kernels skip the rows past a live window.
         end = cache[self.model.fa_idx].offset + rows
         return not live_rows.active(rows) or end <= self.args.indexer_budget
+
+    prefills_last_token = True
 
     def make_cache(self):
         caches = []

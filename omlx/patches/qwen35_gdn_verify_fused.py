@@ -766,8 +766,8 @@ def deferred_states_ready(cache, index, length) -> bool:
 def record_deferred_states(cache, index, start, final, length, resolve):
     """Record a recurrent slot without its per-token states: a commit keeping
     ``0 < m < length`` tokens assigns ``resolve(m)`` (a lazy recomputation
-    of the state after ``m`` tokens), ``m = length`` keeps ``final`` and
-    ``m = 0`` restores ``start``."""
+    of the state after ``m`` tokens), ``m = length`` keeps ``final``, or resolves
+    too without one, and ``m = 0`` restores ``start``."""
     transaction = cache._speculation
     transaction["records"][int(index)] = ("deferred", start, final, int(length), resolve)
 
@@ -776,7 +776,7 @@ def _commit_deferred(cache, index, record, lengths):
     _, start, final, length, resolve = record
     if all(value == 0 for value in lengths):
         cache[index] = start
-    elif all(value == length for value in lengths):
+    elif final is not None and all(value == length for value in lengths):
         cache[index] = final
     elif len(set(lengths)) == 1:
         cache[index] = resolve(lengths[0])
