@@ -10,7 +10,8 @@ namespace mx = mlx::core;
 
 namespace omlx::quant_matmul {
 
-// oQ mixed-bit QxA8 path (Q4/Q5/Q6/Q8, GS64, affine) on the M5 tensor units.
+// oQ mixed-bit QxA8 path (Q4/Q5/Q6/Q8 at GS64 and Q4 at GS128, affine) on the
+// M5 tensor units.
 
 // True when the INT8 NAX GEMM can actually run here: tensor units present,
 // the NAX metallib built next to the extension, and no earlier launch failure.
@@ -30,7 +31,8 @@ std::vector<mx::array> oq_a8_quantize(
 // metadata in the PackedLinear tile layout. Q8 reads scales/biases in the
 // checkpoint layout [N, K/64]. Q4-Q6 read Qa in Stage A v8's permuted K order;
 // Q8 reads it in checkpoint order. `variant` selects the Q4-Q6 tile; Q8 picks
-// its tile from the row count.
+// its tile from the row count. `group_size` 128 takes Q4 with act_mode 0 and
+// reads scales/biases in the checkpoint layout [N, K/128].
 mx::array oq_a8_qmm_t(
     const mx::array& qa,
     const mx::array& sa,
@@ -42,6 +44,7 @@ mx::array oq_a8_qmm_t(
     int act_mode = 0,
     int variant = 800,
     bool packed = false,
+    int group_size = 64,
     mx::StreamOrDevice s = {});
 
 // Test helper: unpack Q4-Q6/Q8 codes to INT8 [N, group_count * 64] (Q8 is

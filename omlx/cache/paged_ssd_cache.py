@@ -457,6 +457,15 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("a8-prefill-1")
+    # A8 left group-128 projections on 16-bit activations before it had a kernel
+    # for them, under the same "a8-prefill-1".
+    if any(
+        getattr(module, "_omlx_oq_a8_config", None) is not None
+        and (getattr(module, "bits", None), getattr(module, "group_size", None))
+        == (4, 128)
+        for module in modules
+    ):
+        revisions.add("a8-g128-1")
     return ",".join(sorted(revisions)) or None
 
 

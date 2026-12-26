@@ -25,13 +25,16 @@ from .qwen35_q4_mlp import apply_muse_glimmer_q4_prefill_patch
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_BITS = frozenset((4, 5, 6, 8))
+# Weight (bits, group size) pairs with a kernel. Activations are always
+# quantized and summed per _GROUP_SIZE inputs.
+_SUPPORTED = frozenset(((4, 64), (5, 64), (6, 64), (8, 64), (4, 128)))
 _GROUP_SIZE = 64
 
 _PLAN_ATTR = "_omlx_oq_a8_plan"
 _PREPARED_ATTR = "_omlx_oq_a8_prepared"
 
-# Packed weights and Q8 metadata are reused; Q4/Q5 metadata is transposed once.
+# Packed weights, Q8 and GS128 metadata are reused; Q4/Q5 GS64 metadata is
+# transposed once.
 # Rowwise and GS64 activation scaling are supported independently per bit width.
 _ACT_MODE_ROW = 0
 _ACT_MODE_G64 = 1
@@ -140,7 +143,7 @@ _DEFAULT_VARIANT_Q5 = 800
 
 _VARIANT_MIN = 800
 
-# Q8 picks its tile by row count and ignores the variant; both tiles are this wide.
+# Q8 and GS128 ignore the variant; their tiles are this wide.
 _Q8_TILE_N = 64
 
 
@@ -176,7 +179,7 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
         return None
     bits = getattr(linear, "bits", None)
     group_size = getattr(linear, "group_size", None)
-    if bits not in _SUPPORTED_BITS or group_size != _GROUP_SIZE:
+    if (bits, group_size) not in _SUPPORTED:
         return None
     if "bias" in linear:
         return None
@@ -197,16 +200,18 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
 
     # The packed layout is the one MLX already stores and oMLX already
     # validates; no checkpoint conversion is required.
-    input_dim = scales.shape[1] * _GROUP_SIZE
+    input_dim = scales.shape[1] * group_size
     if weight.shape[1] * 32 != input_dim * int(bits):
         return None
-    return _plan_for(int(bits), weight.shape[0])
+    return _plan_for(int(bits), weight.shape[0], group_size=group_size)
 
 
-def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
+def _plan_for(
+    bits: int, n: int, packed: bool = False, group_size: int = _GROUP_SIZE
+) -> OqA8Plan | None:
     plan = OqA8Plan(
         bits=bits,
-        group_size=_GROUP_SIZE,
+        group_size=group_size,
         act_mode=_act_mode_for_bits(bits),
         variant=_variant_for_bits(bits),
         packed=packed,
@@ -216,7 +221,8 @@ def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
 
     # N must tile exactly; the kernel refuses partial column tiles so the
     # weight decoder can stay bounds-check free.
-    tile_bn = _Q8_TILE_N if bits == 8 else _variant_bn(plan.variant)
+    fixed_tile = bits == 8 or group_size == 128
+    tile_bn = _Q8_TILE_N if fixed_tile else _variant_bn(plan.variant)
     if n % tile_bn != 0:
         logger.debug(
             "oq_a8: N=%d is not a multiple of BN=%d; leaving this projection "
@@ -254,8 +260,10 @@ def _variant_bn(variant: int) -> int:
 
 
 def _prepared_weights(linear: Any):
-    """Cache transposed Q4/Q5 metadata; Q8 and PackedLinear are read as stored."""
-    if not isinstance(linear, PackedLinear) and linear.bits == 8:
+    """Cache transposed Q4/Q5 metadata; Q8, GS128 and PackedLinear are read as stored."""
+    if not isinstance(linear, PackedLinear) and (
+        linear.bits == 8 or linear.group_size == 128
+    ):
         return (linear.weight, linear.scales, linear.biases)
     cached = getattr(linear, _PREPARED_ATTR, None)
     if cached is not None:
@@ -341,6 +349,7 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
         plan.act_mode,
         plan.variant,
         packed=plan.packed,
+        group_size=plan.group_size,
     )
 
 

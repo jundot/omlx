@@ -495,12 +495,73 @@ def test_output_width_that_does_not_tile_has_no_a8_plan(bits):
     assert dispatch.classify_linear(_quantized_linear(256, 64, bits)) is not None
 
 
-@pytest.mark.parametrize("bits", [4, 6, 8])
-def test_group_size_128_is_not_claimed(bits):
+@pytest.mark.parametrize("bits", [5, 6, 8])
+def test_group_size_128_is_not_claimed_beyond_q4(bits):
     from omlx.patches import qwen35_oq_a8 as dispatch
 
     linear = _quantized_linear(256, 128, bits, group_size=128)
     assert dispatch.classify_linear(linear) is None
+
+
+@requires_kernels
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("m", [1, 17, 130, 256])
+def test_q4_gs128_gemm_matches_affine_reference(dtype, m):
+    fast = _kernels()
+    k, n = 384, 128
+    rng = np.random.default_rng(m)
+    weight = mx.array((rng.standard_normal((n, k)) * 0.05).astype(np.float32), dtype)
+    packed, scales, biases = mx.quantize(weight, group_size=128, bits=4)
+    x = mx.array((rng.standard_normal((m, k)) * 0.5).astype(np.float32), dtype)
+
+    qa, sa, ra = fast.oq_a8_quantize(x, 0)
+    got = fast.oq_a8_qmm_t(
+        *fast.oq_a8_stage_a_v8(x, 0), packed, scales, biases, 4, group_size=128
+    )
+    expected = affine_reference(
+        np.array(qa),
+        np.array(sa),
+        np.array(ra),
+        unpack_codes(np.array(packed), 4, k),
+        *(
+            np.repeat(np.array(t.astype(mx.float32)), 2, axis=1)
+            for t in (scales, biases)
+        ),
+        0,
+    )
+    assert got.dtype == dtype
+    np.testing.assert_allclose(
+        np.array(got.astype(mx.float32)),
+        expected,
+        rtol=2**-8,
+        atol=1e-6 * np.abs(expected).max(),
+    )
+
+
+@requires_kernels
+def test_mlp_with_gs128_and_gs64_projections_routes(monkeypatch):
+    """oQ mixes Q4 GS128 with Q5 GS64 projections in one block."""
+    import mlx.nn as nn
+
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    class MLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = _quantized_linear(256, 512, 4, group_size=128)
+            self.up_proj = _quantized_linear(256, 512, 5)
+            self.down_proj = _quantized_linear(512, 256, 4, group_size=128)
+
+    mlp = _opt_in(MLP())
+    x = mx.random.normal((1, 256, 256), key=mx.random.key(1)).astype(mx.float16)
+    calls = _stage_a_counter(monkeypatch, dispatch)
+    got = dispatch.oq_a8_mlp(mlp, x, lambda g, u: nn.silu(g) * u)
+    ref = mlp.down_proj(nn.silu(mlp.gate_proj(x)) * mlp.up_proj(x))
+    mx.eval(got, ref)
+
+    assert calls == [dispatch._LAYOUT_V8] * 2
+    g, r = (np.array(a.astype(mx.float32)) for a in (got, ref))
+    assert 0.0 < np.abs(g - r).max() / np.abs(r).max() < 0.08
 
 
 def test_disabled_without_opt_in():
@@ -963,6 +1024,9 @@ def test_opted_in_model_gets_its_own_ssd_numerics_revision():
 
     assert numerics_revision_for_model(nn.Linear(4, 4)) is None
     assert numerics_revision_for_model(_opt_in(nn.Linear(4, 4))) == "a8-prefill-1"
+    gs128 = _quantized_linear(256, 128, 4, group_size=128)
+    assert numerics_revision_for_model(gs128) is None
+    assert numerics_revision_for_model(_opt_in(gs128)) == "a8-g128-1,a8-prefill-1"
 
 
 @pytest.mark.parametrize("batch", [1, 4])

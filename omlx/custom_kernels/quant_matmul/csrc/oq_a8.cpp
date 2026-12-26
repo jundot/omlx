@@ -1,4 +1,5 @@
-// Host side of the oQ mixed-bit QxA8 prefill path (Q4, Q5, Q6 and Q8, GS64 affine).
+// Host side of the oQ mixed-bit QxA8 prefill path (Q4, Q5, Q6 and Q8 at GS64
+// and Q4 at GS128, affine).
 //
 // Three ops:
 //
@@ -34,6 +35,7 @@ namespace {
 
 using namespace mlx::core;
 
+// Activations are quantized and summed per 64 inputs, whatever the weight group.
 constexpr int kGroupSize = 64;
 // Column tile of the PackedLinear layout; must match kPackedTileN in
 // oq_a8_nax.metal.
@@ -113,7 +115,7 @@ std::atomic<bool> oq_nax_runtime_ok{true};
 
 // Q8 uses the (2,2) tile up to this many rows and (1,2) above.
 constexpr int kQ8WideTileMaxRows = 1024;
-// Both Q8 tiles are this many weight rows wide.
+// Both Q8 tiles and the GS128 tile are this many weight rows wide.
 constexpr int kQ8TileN = 64;
 
 // ---------------------------------------------------------------------------
@@ -212,12 +214,14 @@ class OqA8QmmTPrimitive : public Primitive {
       int bits,
       int act_mode,
       int variant,
-      bool packed)
+      bool packed,
+      int group_size)
       : Primitive(stream),
         bits_(bits),
         act_mode_(act_mode),
         variant_(variant),
-        packed_(packed) {
+        packed_(packed),
+        group_size_(group_size) {
     if (!oq_a8_bits_supported(bits_)) {
       std::ostringstream msg;
       msg << "Unsupported oQ A8 bits " << bits_ << " (expected 4, 5, 6 or 8).";
@@ -258,7 +262,11 @@ class OqA8QmmTPrimitive : public Primitive {
 
     std::string kname;
     OqA8NaxVariant cfg;
-    if (bits_ == 8) {
+    if (group_size_ == 128) {
+      cfg = OqA8NaxVariant{32, kQ8TileN, 1, 2};
+      concatenate(kname, "oq_q4_g128_a8_qmm_t_nax_", oq_type_name(out.dtype()),
+                  "_wm_", cfg.wm, "_wn_", cfg.wn);
+    } else if (bits_ == 8) {
       cfg = M <= kQ8WideTileMaxRows ? OqA8NaxVariant{64, kQ8TileN, 2, 2}
                                     : OqA8NaxVariant{32, kQ8TileN, 1, 2};
       concatenate(kname, "oq_q8_a8_qmm_t_nax_am", act_mode_, "_",
@@ -302,10 +310,11 @@ class OqA8QmmTPrimitive : public Primitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const OqA8QmmTPrimitive&>(other);
     return bits_ == rhs.bits_ && act_mode_ == rhs.act_mode_ &&
-        variant_ == rhs.variant_ && packed_ == rhs.packed_;
+        variant_ == rhs.variant_ && packed_ == rhs.packed_ &&
+        group_size_ == rhs.group_size_;
   }
   auto state() const {
-    return std::make_tuple(bits_, act_mode_, variant_, packed_);
+    return std::make_tuple(bits_, act_mode_, variant_, packed_, group_size_);
   }
 
  private:
@@ -313,6 +322,7 @@ class OqA8QmmTPrimitive : public Primitive {
   int act_mode_;
   int variant_;
   bool packed_;
+  int group_size_;
 };
 
 // ---------------------------------------------------------------------------
@@ -448,6 +458,7 @@ array oq_a8_qmm_t(
     int act_mode,
     int variant,
     bool packed,
+    int group_size,
     StreamOrDevice s) {
   if (!oq_a8_bits_supported(bits)) {
     std::ostringstream msg;
@@ -458,6 +469,14 @@ array oq_a8_qmm_t(
   if (bits == 8 && packed) {
     throw std::invalid_argument(
         "[quant_matmul.oq_a8_qmm_t] Q8 has no packed layout.");
+  }
+  if (group_size != 64 &&
+      (group_size != 128 || bits != 4 || act_mode != 0 || packed)) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.oq_a8_qmm_t] group size " << group_size
+        << " unsupported (expected 64, or 128 for row-major Q4 with one "
+        << "activation scale per row).";
+    throw std::invalid_argument(msg.str());
   }
   if (qa.dtype() != int8 || sa.dtype() != float32 || ra.dtype() != int16) {
     std::ostringstream msg;
@@ -502,7 +521,7 @@ array oq_a8_qmm_t(
   const int M = qa.size() / K;
   const int groups = K / kGroupSize;
 
-  if (K <= 0 || N <= 0 || M <= 0 || K % kGroupSize != 0) {
+  if (K <= 0 || N <= 0 || M <= 0 || K % group_size != 0) {
     std::ostringstream msg;
     msg << "[quant_matmul.oq_a8_qmm_t] bad shape M=" << M
         << " N=" << N << " K=" << K << ".";
@@ -516,7 +535,8 @@ array oq_a8_qmm_t(
     throw std::invalid_argument(msg.str());
   }
   // Ra is [K/64, M].
-  // Q4/Q5/Q6 scales/biases are [K/64, N]; Q8 reads the checkpoint's [N, K/64].
+  // Q4/Q5/Q6 scales/biases are [K/64, N]; Q8 and GS128 read the checkpoint's
+  // [N, K/group].
   // Packed metadata holds the same N * K/64 values in the PackedLinear order.
   (void)oq_a8_nax_variant(variant);
   if (packed) {
@@ -531,9 +551,10 @@ array oq_a8_qmm_t(
     }
   }
   const size_t sc_size = static_cast<size_t>(N) * static_cast<size_t>(groups);
+  const bool as_stored = bits == 8 || group_size == 128;
   const bool sc_ok = packed
       ? scales.size() == sc_size && biases.size() == sc_size
-      : (bits == 8 ? scales.shape(0) == N && scales.shape(1) == groups
+      : (as_stored ? scales.shape(0) == N && scales.shape(1) == K / group_size
                    : scales.shape(0) == groups && scales.shape(1) == N) &&
           biases.shape() == scales.shape();
   if (!sc_ok) {
@@ -558,7 +579,7 @@ array oq_a8_qmm_t(
 
   // N must tile exactly so the weight decoder can stay bounds-check free; M
   // is the token count and is handled with masked loads and stores.
-  const int tile_bn = bits == 8 ? kQ8TileN : oq_a8_nax_variant(variant).bn;
+  const int tile_bn = as_stored ? kQ8TileN : oq_a8_nax_variant(variant).bn;
   if (N % tile_bn != 0) {
     std::ostringstream msg;
     msg << "[quant_matmul.oq_a8_qmm_t] N=" << N
@@ -583,7 +604,7 @@ array oq_a8_qmm_t(
       std::move(out_shape),
       out_dtype,
       std::make_shared<OqA8QmmTPrimitive>(
-          stream, bits, act_mode, variant, packed),
+          stream, bits, act_mode, variant, packed, group_size),
       {qa, sa, ra, weight, scales, biases});
 }
 

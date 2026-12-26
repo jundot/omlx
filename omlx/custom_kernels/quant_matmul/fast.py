@@ -447,6 +447,7 @@ def oq_a8_qmm_t(
     variant: int = 800,
     *,
     packed: bool = False,
+    group_size: int = 64,
     stream=None,
 ) -> mx.array:
     if _ext is None or not hasattr(_ext, "oq_a8_qmm_t"):
@@ -462,6 +463,7 @@ def oq_a8_qmm_t(
         act_mode,
         variant,
         packed=packed,
+        group_size=group_size,
         **_native_stream_kwargs(stream),
     )
 

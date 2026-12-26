@@ -70,6 +70,7 @@ def _custom_kernel_build_kwargs() -> dict:
                     f"{quant}/affine_qmm_nax.metal",
                     f"{quant}/oq_a8_nax.metal",
                     f"{quant}/oq_q8_a8_nax.metal",
+                    f"{quant}/oq_q4_g128_a8_nax.metal",
                 ],
                 deployment_target="26.2",
             )
