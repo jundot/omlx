@@ -61,7 +61,8 @@ brew install jundot/omlx/omlx --with-custom-kernel   # 包含原生自定义内�
 # 没有完整 Xcode 时，用 brew install jundot/omlx/omlx 安装不含内核的版本
 
 # 升级到最新版本
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
+# 请始终写 tap 全名：homebrew-cask 现在也有同名 cask（omlx），裸写 omlx 会被解析成 cask，而不是这个 formula
 
 # 作为后台服务运行（崩溃时自动重启）
 omlx start
@@ -123,10 +124,10 @@ omlx start                    # 通过 brew services 启动
 omlx stop                     # 停止
 omlx restart                  # 重启
 
-brew services start omlx    # 启动（崩溃时自动重启）
-brew services stop omlx     # 停止
-brew services restart omlx  # 重启
-brew services info omlx     # 查看状态
+brew services start jundot/omlx/omlx # 启动（崩溃时自动重启）
+brew services stop jundot/omlx/omlx # 停止
+brew services restart jundot/omlx/omlx # 重启
+brew services info jundot/omlx/omlx # 查看状态
 ```
 
 服务使用零配置默认值运行 `omlx serve`（`~/.omlx/models`，端口 8000）。`omlx start`、`omlx stop` 和 `omlx restart` 为便携式生命周期命令，Homebrew 安装会将其委托给 `brew services`。要自定义配置，可以运行一次 `omlx serve --model-dir /your/path` 将设置保存到 `~/.omlx/settings.json`。
