@@ -307,3 +307,82 @@ def test_transformers_qsa_cache_trim_and_serialize():
     assert cache.offset == 0
     assert cache.state == (None, None, None, None)
     assert cache.trim(1) == 0
+
+
+def test_sparse_rows_and_batch_takes_rows_with_restored_pooled_state():
+    q4_lang = _load_qwen4_lang()
+    config = q4_lang.TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=16,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=3,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=16,
+        moe_intermediate_size=16,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        num_key_value_heads=2,
+        max_position_embeddings=65536,
+        head_dim=256,
+        layer_types=["full_attention"],
+        ple_layer_ids=[],
+        ple_embed_dim=32,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        eos_token_id=1,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [3, 3, 2],
+            "rope_theta": 10_000_000,
+            "partial_rotary_factor": 0.25,
+        },
+    )
+    mx.random.seed(5)
+    attention = q4_lang.Qwen4ExpAttention(config)
+    attention.set_dtype(mx.bfloat16)
+    mx.eval(attention.parameters())
+
+    key_len = 2052
+    keys = mx.random.normal((1, 2, key_len, 256)).astype(mx.bfloat16)
+    values = mx.random.normal((1, 2, key_len, 256)).astype(mx.bfloat16)
+    index_keys = mx.random.normal((1, key_len, 128)).astype(mx.bfloat16)
+    past_positions = mx.arange(key_len, dtype=mx.int32)[None]
+
+    live = q4_lang.QSAKVCache()
+    live.update_and_fetch(keys, values)
+    live.update_indexer(index_keys, past_positions)
+    pooled = live.pooled_indexer_keys(
+        4, attention.indexer.k_layernorm, attention.indexer._apply_rope, cache_tag=attention.indexer
+    )
+    mx.eval(pooled)
+
+    restored = q4_lang.QSAKVCache()
+    restored.state = (keys, values, pooled)
+    assert restored._index_keys is None
+    assert attention._reads_blocks_in_place(restored) is True
+
+    x = mx.random.normal((1, 1, config.hidden_size)).astype(mx.bfloat16)
+    positions = mx.array([[key_len]], dtype=mx.int32)
+    assert attention._sparse_rows_ready(x, None, restored, positions, None, False) is True
+    out_restored = attention(x, cache=restored, position_ids=positions)
+    out_live = attention(x, cache=live, position_ids=positions)
+    mx.eval(out_restored, out_live)
+    assert mx.array_equal(out_restored, out_live).item()
+    assert restored.offset == key_len + 1
+    assert restored.indexer_aligned_with(key_len + 1)
+
+    batch_cache = q4_lang.BatchQSAKVCache.merge([restored])
+    assert batch_cache._raw_tail_start > 0
+    assert (
+        batch_cache.takes_rows(mx.bfloat16, mx.array([key_len + 1], dtype=mx.int32))
+        is False
+    )
