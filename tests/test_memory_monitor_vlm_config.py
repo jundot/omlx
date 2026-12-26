@@ -121,7 +121,7 @@ class _VLMConfigEmptySubConfigs:
     text_config = MagicMock(spec=["something_else"])  # no layer count
 
 
-def test_qwen4_qsa_memory_includes_indexer_and_mrope_state():
+def test_qwen4_qsa_memory_uses_pooled_indexer():
     caches = [QSAKVCache() for _ in range(12)]
 
     full_layers, rotating, arrays = collect_kv_layer_specs(caches)
@@ -132,7 +132,7 @@ def test_qwen4_qsa_memory_includes_indexer_and_mrope_state():
     )
 
     assert (full_layers, rotating, arrays) == (12, [], 0)
-    assert estimate == 12 * (2 * 2 * 128 * 2 + 128 * 2 + 3 * 8)
+    assert estimate == 12 * (2 * 2 * 128 * 2 + (128 * 2) / 4)
 
 
 def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only():
@@ -220,7 +220,7 @@ def test_qwen4_affine8_admission_prices_packed_qsa_kv():
     sched._set_model_info_for_monitor()
 
     assert sched.memory_monitor.is_qwen4_gathered_prefill_profile() is True
-    per_token = 9 * 2 * 2 * 272 + 2 * 2 * 512 + 10 * 280
+    per_token = 9 * 2 * 2 * 272 + 2 * 2 * 512 + 10 * 64
     assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == per_token * 1000
     dequantized_layer = 2 * 2 * 256 * 2 * 131_072
     assert (

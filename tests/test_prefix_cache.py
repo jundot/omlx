@@ -1067,17 +1067,16 @@ class TestBlockAwarePrefixCacheWithSSD:
     def test_qwen4_qsa_misaligned_auxiliary_state_is_not_stored(
         self, prefix_cache_with_ssd
     ):
-        """A QSA block with shorter indexer state must fail closed."""
+        """A QSA block with mismatched pooled_index_keys must fail closed."""
         mx = pytest.importorskip("mlx.core")
         keys = mx.zeros((1, 2, 8, 64))
         values = mx.zeros((1, 2, 8, 64))
-        index_keys = mx.zeros((1, 4, 64))
-        positions = mx.zeros((1, 1, 4), dtype=mx.int32)
+        pooled = mx.zeros((1, 1, 64))
 
         block = prefix_cache_with_ssd._extract_block_tensor_slice(
             [
                 {
-                    "state": (keys, values, index_keys, positions),
+                    "state": (keys, values, pooled),
                     "cache_type": "QSAKVCache",
                 }
             ],
@@ -1088,7 +1087,7 @@ class TestBlockAwarePrefixCacheWithSSD:
         assert block is None
 
     def test_qwen4_qsa_sliceable_nstate_blocks_round_trip(self):
-        """Valid QSA blocks preserve K/V, index keys, and positions."""
+        """Valid QSA blocks preserve K/V and pooled indexer blocks."""
         mx = pytest.importorskip("mlx.core")
         paged_cache = PagedCacheManager(
             block_size=4,
@@ -1121,12 +1120,11 @@ class TestBlockAwarePrefixCacheWithSSD:
 
         keys = mx.arange(1 * 2 * 8 * 64, dtype=mx.float32).reshape(1, 2, 8, 64)
         values = keys + 1_000
-        index_keys = mx.arange(1 * 8 * 64, dtype=mx.float32).reshape(1, 8, 64)
-        positions = mx.arange(8, dtype=mx.int32).reshape(1, 1, 8)
-        mx.eval(keys, values, index_keys, positions)
+        pooled = mx.arange(1 * 2 * 64, dtype=mx.float32).reshape(1, 2, 64)
+        mx.eval(keys, values, pooled)
         cache_data = [
             {
-                "state": (keys, values, index_keys, positions),
+                "state": (keys, values, pooled),
                 "cache_type": "QSAKVCache",
                 "class_name": "QSAKVCache",
                 "meta_state": (),
@@ -1148,8 +1146,7 @@ class TestBlockAwarePrefixCacheWithSSD:
         restored_state = restored[0].state
         assert restored_state[0].tolist() == keys.tolist()
         assert restored_state[1].tolist() == values.tolist()
-        assert restored_state[2].tolist() == index_keys.tolist()
-        assert restored_state[3].tolist() == positions[:, 0, :].tolist()
+        assert restored_state[2].tolist() == pooled.tolist()
 
     def test_llama4_chunked_kv_blocks_round_trip(self, tmp_path):
         cache, _, ssd = TestBlockAwarePrefixCache._make_ssd_prefix_cache(tmp_path)

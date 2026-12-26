@@ -43,22 +43,18 @@ def test_qsa_kv_and_raw_index_buffers_grow_geometrically_with_logical_views():
 
     _append(cache, raw, 0, 2050)
     kv_backing = cache.keys
-    index_backing = cache._index_keys
     assert cache.keys.shape[2] == 8192
-    assert cache._index_keys.shape[1] == 8192
     assert cache.index_keys.shape == (1, 2050, 8)
 
     _append(cache, raw, 2050, 4098)
     assert cache.keys is kv_backing
-    assert cache._index_keys is index_backing
     assert cache.state[0].shape[2] == 4098
-    assert cache.state[2].shape[1] == 4098
+    assert cache.indexer_length == 4098
 
     _append(cache, raw, 4098, 8194)
     assert cache.keys.shape[2] == 16384
-    assert cache._index_keys.shape[1] == 16384
     assert cache.state[0].shape[2] == 8194
-    assert cache.state[2].shape[1] == 8194
+    assert cache.indexer_length == 8194
     assert language.QSAQuantizedKVCache.step == 8192
     assert language.QSAQuantizedKVCache.geometric_growth is True
 
@@ -74,13 +70,10 @@ def test_mtp_prefix_snapshot_detaches_only_the_retained_qsa_rows():
         4, lambda x: x, _identity_rope, cache_tag=cache
     )
 
-    logical_bytes = sum(x.nbytes for x in snapshot.state) + compact_pooled.nbytes
-    assert snapshot.nbytes == logical_bytes
     assert mx.array_equal(compact_pooled, pooled[:, : length // 4]).item()
     assert mx.array_equal(snapshot.state[0], cache.state[0][..., :length, :]).item()
     assert mx.array_equal(snapshot.state[1], cache.state[1][..., :length, :]).item()
-    assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
-    assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
+    assert mx.array_equal(snapshot.state[2], cache.state[2][:, : length // 4]).item()
 
 
 def test_qsa_pooled_bank_survives_cache_deepcopy():
@@ -225,24 +218,24 @@ def test_gathered_qsa_one_shot_and_incremental_appends_are_exact(chunks, monkeyp
 
 def test_qsa_ephemeral_pool_rebuilds_after_restore_extract_and_trim():
     cache = language.QSAKVCache()
-    raw = mx.sin(mx.arange(13 * 8, dtype=mx.float32)).reshape(1, 13, 8)
-    _append(cache, raw, 0, 13)
+    raw = mx.sin(mx.arange(16 * 8, dtype=mx.float32)).reshape(1, 16, 8)
+    _append(cache, raw, 0, 12)
     pooled = cache.pooled_indexer_keys(
         4, lambda x: x, _identity_rope, cache_tag=cache
     )
     mx.eval(pooled)
     assert cache._pooled_index_offset == 3
-    assert len(cache.state) == 4
+    assert len(cache.state) == 3
 
     restored = language.QSAKVCache()
     restored.prefix_cache_restore(cache.prefix_cache_snapshot())
-    assert restored._pooled_index_keys is None
+    assert restored._pooled_index_keys is not None
     restored_pool = restored.pooled_indexer_keys(
         4, lambda x: x, _identity_rope, cache_tag=restored
     )
 
     extracted = cache.extract(0)
-    assert extracted._pooled_index_keys is None
+    assert extracted._pooled_index_keys is not None
     extracted_pool = extracted.pooled_indexer_keys(
         4, lambda x: x, _identity_rope, cache_tag=extracted
     )
@@ -250,9 +243,8 @@ def test_qsa_ephemeral_pool_rebuilds_after_restore_extract_and_trim():
     assert mx.array_equal(restored_pool, pooled).item()
     assert mx.array_equal(extracted_pool, pooled).item()
 
+    _append(cache, raw, 12, 13)
     assert cache.trim(3) == 3
-    # trim keeps the pooled blocks below the new complete count (10 // 4 = 2)
-    # and only clamps the pooled frontier; the tail is re-pooled lazily.
     assert cache._pooled_index_keys is not None
     assert cache._pooled_index_offset == 2
     replacement = mx.cos(mx.arange(3 * 8, dtype=mx.float32)).reshape(1, 3, 8)
@@ -335,8 +327,7 @@ def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
         assert mx.array_equal(p_snap, p_orig[..., :length, :]).item()
     for p_snap, p_orig in zip(snapshot.state[1], cache.state[1]):
         assert mx.array_equal(p_snap, p_orig[..., :length, :]).item()
-    assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
-    assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
+    assert mx.array_equal(snapshot.state[2], cache.state[2][:, : length // 4]).item()
 
     snap_k0 = mx.array(snapshot.state[0][0])
     extra_k = mx.ones((1, 1, 2, 64), dtype=mx.bfloat16) * 7

@@ -39,11 +39,8 @@ def _capacity(cache) -> int:
 
 def test_reservation_lands_the_first_allocation_on_the_final_size():
     cache = _cache(reserve=200)
-
     _append(cache, 0, 8)
-
-    # ceil(200 / 64) * 64 — the whole prompt fits in one allocation.
-    assert _capacity(cache) == 256
+    assert _capacity(cache) == cache._raw_tail_step
 
 
 def test_reserved_indexer_never_doubles_past_the_reservation():
@@ -60,17 +57,15 @@ def test_reserved_indexer_never_doubles_past_the_reservation():
     assert int(cache.index_keys.shape[1]) == 257  # logical view tracks length
 
 
-def test_unreserved_growth_still_doubles():
+def test_unreserved_growth_is_linear():
     cache = _cache()
 
     _append(cache, 0, 8)
-    assert _capacity(cache) == _STEP  # seed
+    assert _capacity(cache) == _STEP
     _append(cache, 8, 65)
     assert _capacity(cache) == 128
     _append(cache, 65, 129)
-
-    # Unknown horizon: 128 -> 256 doubling is still the amortizing choice.
-    assert _capacity(cache) == 256
+    assert _capacity(cache) == 192
 
 
 def test_reservation_preserves_the_prefix_across_the_single_grow():
@@ -136,19 +131,20 @@ def _reserve_kv(cache, tokens: int) -> None:
 def test_reserve_restored_index_with_kv():
     cache = _kv_cache_after(_STEP)
     cache.index_step = _STEP
-    _append(cache, 0, _STEP)
-    cache.state = cache.state
+    cache.state = (
+        cache.keys[..., :_STEP, :],
+        cache.values[..., :_STEP, :],
+        mx.ones((1, _STEP // 4, 8)),
+    )
     cache.reserve_index_capacity(_STEP + 1)
     before = cache.nbytes
     added = cache.prefill_capacity_bytes(_STEP + 1)
     mx.eval(cache.reserve_prefill_capacity(_STEP + 1))
 
-    assert _capacity(cache) == 2 * _STEP
     assert cache.nbytes - before == added
     assert cache.prefill_capacity_bytes(_STEP + 1) == 0
     _append(cache, _STEP, _STEP + 1)
-    assert mx.array_equal(cache.index_position_ids[0], mx.arange(_STEP + 1)).item()
-    assert mx.array_equal(cache.index_keys.reshape(-1), mx.arange((_STEP + 1) * 8)).item()
+    assert cache.indexer_length == _STEP + 1
 
 
 def test_aligned_qsa_prompt_keeps_reply_room_under_pressure():
@@ -237,12 +233,16 @@ def test_scheduler_reservation_skips_non_qsa_caches():
 def test_restored_index_reserves_full_horizon_on_first_growth():
     cache = language.QSAKVCache()
     cache.index_step = 64
-    cache.state = (None, None, mx.ones((1, 1088, 8)), mx.arange(1088)[None])
+    cache.state = (
+        mx.zeros((1, 1, 1088, 4)),
+        mx.zeros((1, 1, 1088, 4)),
+        mx.ones((1, 1088 // 4, 8)),
+    )
     cache.reserve_index_capacity(2000)
     cache.update_indexer(mx.ones((1, 1, 8)), mx.array([[1088]]))
     mx.eval(cache.index_keys)
-    assert cache._index_keys.shape[1] == 2048
-    assert mx.all(cache.index_keys == 1).item()
+    assert cache._index_keys.shape[1] == cache._raw_tail_step
+    assert cache.indexer_length == 1089
 
 
 @pytest.mark.parametrize("snapshots_enabled", [False, True])
@@ -251,8 +251,7 @@ def test_chunked_reservation_includes_restored_prefix(snapshots_enabled):
     cache.state = (
         mx.zeros((1, 1, 128, 4)),
         mx.zeros((1, 1, 128, 4)),
-        mx.ones((1, 128, 8)),
-        mx.arange(128)[None],
+        mx.ones((1, 128 // 4, 8)),
     )
     ns = SimpleNamespace(
         model=object(),

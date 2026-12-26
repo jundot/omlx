@@ -1367,8 +1367,7 @@ class _Qwen4ExpPrefillMemoryProfile:
             return 0
         per_layer = (
             2 * self.num_kv_heads * self.head_dim * self.kv_dtype_size
-            + self.indexer_head_dim * self.dtype_size
-            + 3 * 8
+            + (self.indexer_head_dim * self.dtype_size) / max(self.compress_ratio, 1)
         )
         return int(self.qsa_layers * per_layer * int(num_tokens))
 
@@ -2126,7 +2125,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     *,
     kv_dtype_size: float | None = None,
 ) -> float | None:
-    """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions."""
+    """Price Qwen4 QSA K/V plus its pooled indexer block bank."""
     if not is_qwen4_exp_model_type(_cfg_get(config, "model_type", "")):
         return None
     if cache_list is None:
@@ -2154,13 +2153,12 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     if not isinstance(effective_kv_dtype, (int, float)) or effective_kv_dtype <= 0:
         return None
 
-    # QSA keeps ordinary K/V, one raw index-key vector, and up to three int64
-    # MRoPE coordinates for every cached token. Text-only positions use one
-    # coordinate, but charging all three keeps image requests conservative.
+    compress_ratio = _cfg_get(config, "indexer_compress_ratio")
+    if not _pos_int(compress_ratio):
+        compress_ratio = 4
     per_layer = (
         2 * num_kv_heads * head_dim * float(effective_kv_dtype)
-        + indexer_head_dim * float(dtype_size)
-        + 3 * 8
+        + (indexer_head_dim * float(dtype_size)) / float(compress_ratio)
     )
     return float(qsa_layers * per_layer)
 

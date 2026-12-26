@@ -2715,9 +2715,33 @@ class BlockAwarePrefixCache(CacheManager):
                                 and info.sequence_axis < len(elem.shape)
                             ):
                                 slices = [slice(None)] * len(elem.shape)
-                                slices[info.sequence_axis] = slice(
-                                    start_idx, actual_end
-                                )
+                                stride = getattr(info, "sequence_stride", 1)
+                                if (
+                                    stride > 1
+                                    and info.name == "pooled_index_keys"
+                                    and hasattr(elem, "shape")
+                                ):
+                                    blocks = int(elem.shape[info.sequence_axis])
+                                    for ratio in (4, 2):
+                                        if blocks * ratio <= seq_len < (blocks + 1) * ratio:
+                                            stride = ratio
+                                            break
+                                if stride > 1:
+                                    if (
+                                        start_idx % stride != 0
+                                        or actual_end % stride != 0
+                                    ):
+                                        raise ValueError(
+                                            f"{cache_type_name} tensor {info.name!r} requires "
+                                            f"stride-{stride} aligned slice, got [{start_idx}, {actual_end})"
+                                        )
+                                    slices[info.sequence_axis] = slice(
+                                        start_idx // stride, actual_end // stride
+                                    )
+                                else:
+                                    slices[info.sequence_axis] = slice(
+                                        start_idx, actual_end
+                                    )
                                 sliced_elements.append(
                                     self._clone_tensor(elem[tuple(slices)])
                                 )

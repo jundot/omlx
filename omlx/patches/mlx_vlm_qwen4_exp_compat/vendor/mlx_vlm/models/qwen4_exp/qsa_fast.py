@@ -2118,8 +2118,8 @@ def contiguous_causal_gathered_qsa(
     keys: mx.array | tuple[mx.array, mx.array, mx.array],
     values: mx.array | tuple[mx.array, mx.array, mx.array],
     index_queries: mx.array,
-    index_keys: mx.array,
-    index_position_ids: mx.array,
+    index_keys: mx.array | None,
+    index_position_ids: mx.array | None,
     *,
     num_query_heads: int,
     num_key_value_heads: int,
@@ -2168,9 +2168,13 @@ def contiguous_causal_gathered_qsa(
         raise ValueError("QSA index queries do not match the current prompt")
     if index_queries.shape[-1] != indexer_head_dim:
         raise ValueError("QSA index queries have the wrong head dimension")
-    if index_keys.shape != (batch, key_tokens, indexer_head_dim):
+    if index_keys is not None and index_keys.shape != (
+        batch,
+        key_tokens,
+        indexer_head_dim,
+    ):
         raise ValueError("QSA raw index keys do not match cached K/V")
-    if (
+    if index_position_ids is not None and (
         index_position_ids.ndim not in {2, 3}
         or index_position_ids.shape[-1] != key_tokens
     ):
