@@ -14,7 +14,8 @@ The server is the one process that already holds the answer: its own
 ``sys.executable`` plus the ``PYTHONHOME``/``PYTHONPATH`` its launcher
 assembled.  Writing those into a tiny shell shim makes the peer discoverable
 from any install mode — packaged app, pip, uv, or a source checkout — without
-asking anybody to create a file by hand.
+asking anybody to create a file by hand.  The server writes it under the
+node's base path; the default base spells the same well-known path above.
 """
 
 from __future__ import annotations
@@ -29,10 +30,11 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-#: The exact candidate ``discover_remote_python_executable`` looks for.
+#: The candidate a coordinator probes on a peer, spelling the default base.
+#: A peer on a custom base relies on per-host ``python_executable`` or the
+#: app's fixed ``~/.omlx/bin`` shim.
 CLUSTER_PYTHON_SHIM = "~/.omlx/bin/omlx-cluster-python"
 
-_SHIM_DIRECTORY = (".omlx", "bin")
 _SHIM_NAME = "omlx-cluster-python"
 _SHIM_MODE = 0o755
 
@@ -44,11 +46,10 @@ _INHERITED_VARIABLES = (
     "PYTHONPATH",
     "PYTHONDONTWRITEBYTECODE",
     "PYTHONNOUSERSITE",
-    "OMLX_BASE_PATH",
 )
 
 
-def _render(executable: str, environ: Mapping[str, str]) -> str:
+def _render(executable: str, environ: Mapping[str, str], base_path: Path) -> str:
     exports = "".join(
         f"export {name}={shlex.quote(value)}\n"
         for name in _INHERITED_VARIABLES
@@ -58,6 +59,7 @@ def _render(executable: str, environ: Mapping[str, str]) -> str:
         "#!/bin/sh\n"
         "# Written by oMLX so another Mac can run this node's interpreter over\n"
         "# SSH. Do not edit; it is rewritten on every server start.\n"
+        f"export OMLX_BASE_PATH={shlex.quote(str(base_path))}\n"
         f"{exports}"
         f"exec {shlex.quote(executable)} \"$@\"\n"
     )
@@ -65,14 +67,14 @@ def _render(executable: str, environ: Mapping[str, str]) -> str:
 
 def ensure_cluster_python_shim(
     *,
-    home: Path | None = None,
+    base_path: Path,
     executable: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> Path | None:
     """Install the shim a coordinator discovers over SSH.
 
     Best effort by design: this runs during server start-up, and a read-only or
-    unusual home directory must never keep the node from serving inference.
+    unusual base path must never keep the node from serving inference.
     Returns the shim path on success, ``None`` when it could not be written.
     """
 
@@ -85,9 +87,9 @@ def ensure_cluster_python_shim(
         logger.debug("Not publishing a cluster shim for %r: not absolute", executable)
         return None
 
-    directory = (home or Path.home()).joinpath(*_SHIM_DIRECTORY)
+    directory = base_path / "bin"
     target = directory / _SHIM_NAME
-    script = _render(executable, environ)
+    script = _render(executable, environ, base_path)
     temporary = directory / f".{_SHIM_NAME}.new"
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -104,9 +106,7 @@ def ensure_cluster_python_shim(
         temporary.chmod(_SHIM_MODE)
         os.replace(temporary, target)
     except OSError as exc:
-        logger.warning(
-            "Could not publish %s for %s: %r", CLUSTER_PYTHON_SHIM, executable, exc
-        )
+        logger.warning("Could not publish %s for %s: %r", target, executable, exc)
         try:
             temporary.unlink(missing_ok=True)
         except OSError as cleanup_exc:  # pragma: no cover - nothing further to try
@@ -114,5 +114,5 @@ def ensure_cluster_python_shim(
                 "Could not remove the partial shim at %s: %r", temporary, cleanup_exc
             )
         return None
-    logger.info("Published %s -> %s", CLUSTER_PYTHON_SHIM, executable)
+    logger.info("Published %s -> %s", target, executable)
     return target
