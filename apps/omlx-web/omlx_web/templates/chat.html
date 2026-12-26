@@ -2770,8 +2770,8 @@
 
     <!-- Keyboard Shortcuts Help -->
     <div x-show="showShortcutsHelp" x-cloak x-transition.opacity
-        class="fixed inset-0 z-[200] flex items-center justify-center px-4"
-        style="background-color: rgb(var(--palette-black) / 0.6);" @click="showShortcutsHelp = false">
+        class="fixed inset-0 z-[200] flex items-center justify-center px-4 modal-scrim"
+        @click="showShortcutsHelp = false">
         <div class="w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
             <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
                 <h3 class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>

@@ -9,6 +9,9 @@ CSS = WEB / "static" / "css"
 TEMPLATES = WEB / "templates"
 
 HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+INLINE_SCRIM = re.compile(
+    r"<[^>]*\binset-0\b[^>]*style=\"[^\"]*background(?:-color)?:\s*rgb\(var\(--palette-black\)"
+)
 
 
 def test_overlay_token_exists_per_mode():
@@ -29,6 +32,7 @@ def test_no_template_hardcodes_a_scrim():
         p.relative_to(TEMPLATES)
         for p in TEMPLATES.glob("**/*.html")
         if re.search(r"bg-black/(?:40|50)", p.read_text())
+        or INLINE_SCRIM.search(p.read_text())
     ]
     assert offenders == []
 
