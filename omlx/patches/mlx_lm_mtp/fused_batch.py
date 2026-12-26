@@ -393,6 +393,20 @@ def _settle_drafts(drafter, jobs, counts, predrafted, vocab):
         bg._draft_from_copy(row, state, copied, vocab)
 
 
+def _write_unread_index_rows(caches) -> None:
+    banks = [
+        bank
+        for layer in caches
+        for bank in (
+            getattr(layer, "_index_keys", None),
+            getattr(layer, "_index_position_ids", None),
+        )
+        if bank is not None
+    ]
+    if banks:
+        mx.async_eval(banks)
+
+
 def _advance_packed(batch, batch_state, total) -> None:
     drafter = bg._drafter_for(batch.model)
     cache = batch.prompt_cache
@@ -439,6 +453,7 @@ def _advance_packed(batch, batch_state, total) -> None:
         ],
         packed=(mx.concatenate(captured, axis=-1), layout),
     )
+    _write_unread_index_rows(cache)
     lines = packet.tolist()
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     batch_state.shared_rows = [

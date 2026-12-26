@@ -40,6 +40,7 @@ class RowLayout:
         self.first = mx.cumsum(self.counts) - self.counts
         self.positions = None
         self._columns = {}
+        self._spans = {}
         self._spread = None
         self._leads = None
 
@@ -53,11 +54,14 @@ class RowLayout:
 
     def spans(self, starts: tuple, ends: tuple, window: int | None) -> mx.array:
         """``(first key, end, request)`` of the keys each row reads."""
-        ends_at = self.columns(ends) + 1
-        starts_at = mx.array(starts, dtype=mx.int32)[self.request]
-        if window:
-            starts_at = mx.maximum(starts_at, ends_at - window)
-        return mx.stack([starts_at, ends_at, self.request], axis=1)
+        key = starts, ends, window
+        if key not in self._spans:
+            ends_at = self.columns(ends) + 1
+            starts_at = mx.array(starts, dtype=mx.int32)[self.request]
+            if window:
+                starts_at = mx.maximum(starts_at, ends_at - window)
+            self._spans[key] = mx.stack([starts_at, ends_at, self.request], axis=1)
+        return self._spans[key]
 
     @property
     def leads(self) -> mx.array:

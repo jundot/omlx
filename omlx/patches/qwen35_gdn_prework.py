@@ -43,6 +43,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..custom_kernels import matrix_rows_qmm
 from ..lora_adapters import lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
@@ -1643,22 +1644,15 @@ def _one_row_fused_projections(linears, dtype):
     )
 
 
-def _decode_quantized_linears_fused(linears, x):
+def _decode_quantized_linears_fused(linears, x, product=None):
     if x.ndim != 3 or x.shape[1] != 1 or len(linears) != 4:
         return None
     fused = _one_row_fused_projections(linears, x.dtype)
     if fused is None:
         return None
     weights, scales, biases, split_indices, group_size, bits, mode = fused
-    output = mx.quantized_matmul(
-        x,
-        weights,
-        scales=scales,
-        biases=biases,
-        transpose=True,
-        group_size=group_size,
-        bits=bits,
-        mode=mode,
+    output = (product or mx.quantized_matmul)(
+        x, weights, scales, biases, group_size=group_size, bits=bits, mode=mode
     )
     return tuple(mx.split(output, split_indices, axis=-1))
 
@@ -1982,13 +1976,18 @@ def _build_qwen4_verify_plan(module):
             b=bits,
             m=mode,
         ):
+            batch, steps, width = x.shape
+            rows = batch * steps
             if (
                 m == "affine"
                 and qwen35_verify_qmm._is_armed()
-                and _ultra_without_nax()
+                and (
+                    _ultra_without_nax()
+                    or matrix_rows_qmm.eligible(
+                        rows, width, sc.shape[0], b, gs, x.dtype
+                    )
+                )
             ):
-                batch, steps, width = x.shape
-                rows = batch * steps
                 route = qwen35_verify_qmm._verify_route(
                     rows, width, sc.shape[0], b, gs, x.dtype
                 )

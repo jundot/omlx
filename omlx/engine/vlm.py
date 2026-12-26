@@ -162,6 +162,7 @@ OCR_MODEL_TYPES = {
     "dots_ocr",
     "glm_ocr",
     "paddleocr_vl",
+    "nemotron_parse_v3_5",
 }
 
 # OCR model types and their default markdown conversion prompts.
@@ -176,6 +177,10 @@ OCR_MODEL_PROMPTS: Dict[str, str] = {
     "dots_ocr": "Convert this page to clean Markdown while preserving reading order.",
     "glm_ocr": "Text Recognition:",
     "paddleocr_vl": "OCR:",
+    "nemotron_parse_v3_5": (
+        "</s><s><predict_bbox><predict_classes><output_markdown>"
+        "<predict_text_in_pic>"
+    ),
 }
 # Unlimited-OCR-2 (DASH decoder) defaults to this prompt for any page count.
 UNLIMITED_OCR_2_PROMPT = "Multi page parsing."
@@ -240,6 +245,13 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "paddleocr_vl": {
         "temperature": 0.0,
         "max_tokens": 8192,
+    },
+    "nemotron_parse_v3_5": {
+        # mlx-lm: repetition_context_size 0 slices the whole token history.
+        "temperature": 0.0,
+        "repetition_penalty": 1.1,
+        "repetition_context_size": 0,
+        "max_tokens": 8744,
     },
 }
 
@@ -2069,6 +2081,14 @@ class VLMBatchedEngine(BaseEngine):
     @property
     def is_ocr_model(self) -> bool:
         return (self.model_type or "") in OCR_MODEL_TYPES
+
+    def _repetition_context_size(self, kwargs: Dict[str, Any]) -> Optional[int]:
+        value = kwargs.get("repetition_context_size")
+        if value is not None:
+            return value
+        return OCR_MODEL_GENERATION_DEFAULTS.get(self.model_type or "", {}).get(
+            "repetition_context_size"
+        )
 
     @property
     def is_diffusion_model(self) -> bool:
@@ -5360,7 +5380,7 @@ class VLMBatchedEngine(BaseEngine):
             xtc_probability=kwargs.get("xtc_probability", 0.0),
             xtc_threshold=kwargs.get("xtc_threshold", 0.1),
             repetition_penalty=repetition_penalty,
-            repetition_context_size=kwargs.get("repetition_context_size"),
+            repetition_context_size=self._repetition_context_size(kwargs),
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
             presence_penalty=presence_penalty,
@@ -5486,7 +5506,7 @@ class VLMBatchedEngine(BaseEngine):
             xtc_probability=kwargs.get("xtc_probability", 0.0),
             xtc_threshold=kwargs.get("xtc_threshold", 0.1),
             repetition_penalty=repetition_penalty,
-            repetition_context_size=kwargs.get("repetition_context_size"),
+            repetition_context_size=self._repetition_context_size(kwargs),
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
             presence_penalty=presence_penalty,
@@ -5585,6 +5605,7 @@ class VLMBatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         """Chat completion with vision support (non-streaming)."""
@@ -5618,7 +5639,6 @@ class VLMBatchedEngine(BaseEngine):
                 cached_tokens=0,
             )
 
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5629,13 +5649,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5663,7 +5677,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_image_hash=image_hash,
             vlm_cache_key_start=image_cache_key_start,
             vlm_cache_key_ranges=image_cache_key_ranges,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         )
 
@@ -5853,6 +5867,7 @@ class VLMBatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """Stream chat completion with vision support."""
@@ -5884,11 +5899,6 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # Run vision encoding on the MLX executor thread to avoid blocking
-        # the event loop.  Blocking here (synchronous mx.eval) prevents
-        # uvicorn from managing HTTP keep-alive connections, causing
-        # TransferEncodingError on the next request (issue #80).
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5899,13 +5909,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region from token dropping.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5933,7 +5937,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_image_hash=image_hash,
             vlm_cache_key_start=image_cache_key_start,
             vlm_cache_key_ranges=image_cache_key_ranges,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         ):
             yield output
@@ -6059,6 +6063,18 @@ class VLMBatchedEngine(BaseEngine):
             self._tokenizer,
             image_token,
             f"{request_text}\n{self._tokenizer.chat_template or ''}",
+        )
+
+    async def _chat_inputs(self, messages, tools, kwargs):
+        if isinstance(kwargs.get("_prepared_prompt"), _VLMPreparedPrompt):
+            return self._process_chat_messages(messages, tools, kwargs)
+        # uvicorn: a blocked event loop breaks keep-alive connections (issue #80).
+        return await asyncio.get_running_loop().run_in_executor(
+            self._engine._mlx_executor,
+            self._process_chat_messages,
+            messages,
+            tools,
+            kwargs,
         )
 
     def _process_chat_messages(

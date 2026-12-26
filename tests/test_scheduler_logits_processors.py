@@ -17,6 +17,8 @@ longer crash ``GenerationBatch._step``. oMLX still pins:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -494,6 +496,23 @@ class TestRowRealignment:
         # Alignment restored: exactly one slot per uid.
         assert len(batch.logits_processors) == len(batch.uids)
         assert len(batch.samplers) == len(batch.uids)
+
+    def test_first_step_reads_the_scores_of_the_prefill_once(self, monkeypatch):
+        def model(tokens):
+            return "forward"
+
+        monkeypatch.setattr(
+            scheduler,
+            "_original_generation_batch_step",
+            lambda batch: batch.model(None),
+        )
+        batch = SimpleNamespace(
+            model=model, uids=[7], logits_processors=[[]], samplers=[None]
+        )
+        batch._next_tokens = None
+        scheduler._register_uid_rows(model, [7], [None], [[]], "scores")
+        steps = [scheduler._patched_generation_batch_step(batch) for _ in range(2)]
+        assert steps == ["scores", "forward"]
 
     def test_registry_is_bounded(self):
         """A missed cleanup must never grow the registry unbounded."""

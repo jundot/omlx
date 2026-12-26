@@ -1,8 +1,8 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.8.tar.gz"
-  sha256 "5449a023373eacbd482f59f397f0b0229b0d4af9ed1d70082cf978d008706147"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.9.tar.gz"
+  sha256 "ba9f37369862fd60eab4e24ddc1f3a1c9c37216d5fe484a6d1c08e956f9b48da"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"

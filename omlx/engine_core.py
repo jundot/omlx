@@ -565,14 +565,6 @@ class EngineCore:
         hold the GIL continuously (in-process sync loop hits ~80 tok/s vs ~74
         through the per-token async hand-off).
 
-        scheduler.step() services aborts/admission/finish every step, so
-        correctness is unchanged; the only cost is event-loop responsiveness,
-        bounded by decode_burst_budget_s. Stops early when no work remains, a
-        request has not yet produced visible text, a request finishes while a
-        chunked prefill is in flight, a prefill eviction needs the (async)
-        callback, or the budget elapses — the budget also ends the burst when
-        a slow prefill-chunk step lands, including the first one.
-
         Runs on the MLX executor thread. Returns the SchedulerOutputs in order.
         """
         max_steps = self.config.decode_burst_max_steps
@@ -604,15 +596,10 @@ class EngineCore:
             # No short-circuit: every item must update its request.
             if any([self._awaits_first_text(item, running) for item in last.outputs]):
                 break
-            # A finished request's last output (finish reason, usage) would
-            # otherwise wait for the rest of the burst, which can be a whole
-            # prefill chunk while a prefill is in flight.
-            if last.finished_request_ids and getattr(
-                self.scheduler, "prefilling", None
-            ):
-                break
             if (
                 not last.has_work  # throttled/idle: stop and let the loop wait
+                or last.finished_request_ids
+                or self._mlx_executor._work_queue.qsize()
                 or not self.scheduler.has_requests()
                 or last.prefill_eviction_request is not None
                 or time.monotonic() >= deadline

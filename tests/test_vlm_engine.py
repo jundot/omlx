@@ -10,10 +10,12 @@ Tests cover:
 - Engine stop safety (close() exception guard)
 """
 
+import asyncio
 import base64
 import importlib
 import io
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -297,6 +299,26 @@ class TestVLMToolForwarding:
             cached_tokens=0,
             first_token_at=None,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    async def test_prepared_text_prompt_does_not_wait_for_the_engine_thread(self):
+        executor = ThreadPoolExecutor(max_workers=1)
+        busy = threading.Event()
+        executor.submit(busy.wait)
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        engine._engine = SimpleNamespace(_mlx_executor=executor)
+        prepared = vlm_module._VLMPreparedPrompt("hi", [1, 2])
+        try:
+            inputs = await asyncio.wait_for(
+                engine._chat_inputs([], None, {"_prepared_prompt": prepared}), 5
+            )
+        finally:
+            busy.set()
+            executor.shutdown(wait=False)
+        assert inputs[0] == [1, 2]
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(
@@ -1274,6 +1296,22 @@ class TestApplyOcrPrompt:
 
         custom = self._make_image_messages("Table Recognition:")
         assert engine._apply_ocr_prompt(custom) == custom
+
+    def test_nemotron_parse_default_prompt_and_ocr_membership(self):
+        engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
+        assert engine.is_ocr_model is True
+
+        injected = engine._apply_ocr_prompt(self._make_image_messages(""))
+        assert injected[0]["content"][0]["text"].startswith(
+            "</s><s><predict_bbox><predict_classes><output_markdown>"
+        )
+
+    def test_nemotron_parse_repetition_context_default(self):
+        engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
+        assert engine._repetition_context_size({}) == 0
+        assert engine._repetition_context_size({"repetition_context_size": 64}) == 64
+        other = _make_loaded_engine(model_type="glm_ocr")
+        assert other._repetition_context_size({}) is None
 
     @pytest.mark.parametrize(
         "sparse, expected",

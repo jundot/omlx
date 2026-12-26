@@ -4096,6 +4096,47 @@ def test_a_join_keeps_the_drafts_of_the_running_requests(monkeypatch, align, kep
     assert any(shape[0] == 3 for shape in _verify_widths(model))
 
 
+def test_a_join_reaches_the_client_before_the_next_cycle():
+    bg.apply()
+    cache_rollback.apply()
+    model = _drafted_counting_model(7)
+    gen = BatchGenerator(model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=40)
+    try:
+        gen.insert([[1, 2]])
+        for _ in range(6):
+            gen.next_generated()
+        [joining] = gen.insert([[10]])
+        assert joining in {response.uid for response in gen.next_generated()}
+    finally:
+        gen.close()
+
+
+def test_two_joins_at_a_block_end_replay_no_history(monkeypatch):
+    bg.apply()
+    cache_rollback.apply()
+    replays, replay = [], bg._reconcile_mtp_to_standard
+    monkeypatch.setattr(
+        bg,
+        "_reconcile_mtp_to_standard",
+        lambda batch, state: replays.append(state.uid) or replay(batch, state),
+    )
+    model = _drafted_counting_model(7)
+    model._omlx_mtp_commit_align = 4
+    gen = BatchGenerator(
+        model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=40, prefill_batch_size=1
+    )
+    try:
+        gen.insert([[1, 2]])
+        for _ in range(6):
+            gen.next_generated()
+        gen.insert([[10], [22]], all_tokens=[[], [20, 21]])
+        for _ in range(3):
+            gen.next_generated()
+    finally:
+        gen.close()
+    assert not replays
+
+
 @pytest.mark.parametrize("joiner", ["grammar", "xtc", "past_max_batch"])
 def test_a_join_without_shared_drafts_replays_no_history(monkeypatch, joiner):
     bg.apply()
@@ -7466,6 +7507,7 @@ def test_verify_qmm_routes_batched_rows_through_mma_kernel(
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_TIMED_ROUTES", {})
     monkeypatch.setattr(qwen35_verify_qmm, "_beats_stock", lambda *args: True)
+    monkeypatch.setattr(qwen35_verify_qmm.matrix_rows_qmm, "runs_here", lambda: False)
     routed = []
     original = qwen35_verify_qmm.vk_qmm_mma
 
@@ -7515,6 +7557,7 @@ def _batched_decode_spy(monkeypatch, nax=False, bits=4, out=288):
     monkeypatch.setattr(nn.QuantizedLinear, "__call__", _stock_quantized_linear_call)
     monkeypatch.setattr(batched_decode_qmm, "_PATCHED", False)
     monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: nax)
+    monkeypatch.setattr(qwen35_verify_qmm.matrix_rows_qmm, "runs_here", lambda: False)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_SG8_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_MMA_ROUTE_N", 256)
@@ -7579,6 +7622,16 @@ def test_batched_decode_stops_at_sixteen_rows_on_nax(monkeypatch, rows, out, rou
     layer, calls = _batched_decode_spy(monkeypatch, nax=True, out=out)
     layer((mx.random.normal((rows, 1, 512)) * 0.5).astype(mx.bfloat16))
     assert calls == ([routed] if routed else [])
+
+
+def test_batched_decode_keeps_a_compiled_block_on_stock(monkeypatch, caplog):
+    layer, calls = _batched_decode_spy(monkeypatch)
+    monkeypatch.setattr(batched_decode_qmm, "_CHECKED", {})
+    x = (mx.random.normal((8, 1, 512)) * 0.5).astype(mx.bfloat16)
+    mx.eval(mx.compile(lambda x: layer(x))(x))
+    assert calls == ["sg8"] and not caplog.records
+    layer(x)
+    assert True in batched_decode_qmm._CHECKED.values()
 
 
 @pytest.mark.parametrize("mode", ["verify", "row_exact", "deepseek", "fp32_scales"])
@@ -8010,6 +8063,11 @@ def test_later_cohorts_size_their_step_from_the_costs_of_earlier_ones():
     assert settle(later, [unsure] * 4) == 8
     assert later.should_park()
     assert StepPolicy(range(3), 7, costs).needs_standard()
+    for cycle in range(StepPolicy.SETTLED_CYCLES):
+        drafted = StepPolicy(range(3), 7, costs, drafted=True)
+        assert not drafted.needs_standard()
+        drafted.cycle_time_ms("mtp", cycle, cycle + 1)
+    assert StepPolicy(range(3), 7, costs, drafted=True).needs_standard()
 
 
 @pytest.mark.parametrize(

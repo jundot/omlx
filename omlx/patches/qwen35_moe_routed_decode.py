@@ -92,6 +92,7 @@ from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
+from .qwen35_moe_grouped_rows import beats_stock_kernels, grouped_formats, grouped_rows
 from .qwen35_moe_router import (
     TOPK_HEADER,
     VERIFY_MAX_ROWS,
@@ -124,6 +125,7 @@ _PROVEN = False
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
 WINDOW_MAX_ROWS = 64
+_ROUTER_MAX_ROWS = 32
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -906,6 +908,7 @@ class _Plan(NamedTuple):
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
+    grouped_formats: tuple | None = None
 
 
 def _mxfp8_activation_dtype(block) -> mx.Dtype | None:
@@ -1107,6 +1110,9 @@ def _build_plan(block) -> _Plan | None:
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
+        grouped_formats=grouped_formats(gu_fmt, d_fmt, sgu_fmt, sd_fmt, g_fmt, inter)
+        if width == inter
+        else None,
     )
 
 
@@ -1486,6 +1492,31 @@ def routed_verify_window(block, x):
     return y
 
 
+def routed_grouped_rows(block, x):
+    """The block's output for ``x`` ([B, L, hidden]) with each expert read once
+    for all of its rows, or None outside ``qwen35_moe_grouped_rows``' layout."""
+    rows = x.size // x.shape[-1]
+    if not beats_stock_kernels(rows, block.num_experts):
+        return None
+    plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
+    if plan is None or plan.grouped_formats is None or plan.dtype != x.dtype:
+        return None
+    flat = x.reshape(rows, -1)
+    one_row_router = plan.router_logits is not None and rows <= _ROUTER_MAX_ROWS
+    logits = plan.router_logits(flat) if one_row_router else block["gate"](flat)
+    if logits.dtype != x.dtype or not softmax_topk_eligible(logits, rows):
+        return None
+    y = grouped_rows(
+        flat,
+        logits,
+        plan.top_k,
+        (plan.gate_up_operands, plan.down_operands),
+        (plan.shared_gate_up_operands, plan.shared_down_operands),
+        plan.grouped_formats,
+    )
+    return y.reshape(x.shape)
+
+
 def _ensure_verify_window_patch(cls) -> None:
     """Serve verify MoE blocks through ``routed_verify_window``.
 
@@ -1505,7 +1536,9 @@ def _ensure_verify_window_patch(cls) -> None:
             if _is_offloaded(feed_forward):
                 y = offload_routed(feed_forward, x)
                 return original(self, feed_forward, x) if y is None else y
-            y = None if row_exact else routed_nax_moe(feed_forward, x)
+            y = None if row_exact else routed_grouped_rows(feed_forward, x)
+            if y is None and not row_exact:
+                y = routed_nax_moe(feed_forward, x)
             if y is None:
                 y = routed_verify_window(feed_forward, x)
             if y is not None:

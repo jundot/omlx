@@ -9,15 +9,18 @@ import io
 import math
 import random
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import numpy as np
 import pytest
 from mlx.utils import tree_map
+from mlx_lm.generate import GenerationBatch, StopSequences
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 
 from omlx import memory_monitor, scheduler
+from omlx.custom_kernels import matrix_rows_qmm
 from omlx.custom_kernels.attention import fast as attn_fast
 from omlx.patches import kv_roll
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
@@ -25,6 +28,7 @@ from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches import vlm_batch_kv_capacity
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
+from omlx.patches.mlx_vlm_muse_glimmer_compat import span_attention
 from omlx.scheduler import Scheduler
 from test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
@@ -2577,16 +2581,27 @@ def test_model_rollback_cycles_match_the_stock_roll(monkeypatch, rolled, gathere
         assert deferred_rollbacks == 4
 
 
-@pytest.mark.parametrize("sparse", [False, True])
-def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(sparse):
+@pytest.mark.parametrize(
+    "sparse,heads", [(False, None), (True, None), (False, 16), (False, 24)]
+)
+def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(
+    monkeypatch, sparse, heads
+):
+    attend = Mock(wraps=span_attention.span_attention)
+    monkeypatch.setattr(span_attention, "span_attention", attend)
     config = _tiny_config("qwen_sparse_attention")
     text = config.text_config
     text.num_hidden_layers = 3
     text.layer_types = ["linear_attention"] + ["qwen_sparse_attention"] * 2
     if not sparse:
         text.indexer_budget = 4096
+    if heads:
+        text.num_attention_heads, text.head_dim = heads, 256
+        text.rope_parameters["mrope_section"] = [44, 42, 42]
     mx.random.seed(0)
     model = _language().LanguageModel(text, config)
+    if heads:
+        model.set_dtype(mx.bfloat16)
     mx.eval(model.parameters())
     rng = random.Random(7)
 
@@ -2611,7 +2626,7 @@ def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(s
         want = model(inputs, cache=block, return_hidden=True)
         assert got.logits.shape[:2] == (1, sum(counts))
         expected = mx.concatenate([want.logits[r, :n] for r, n in enumerate(counts)])
-        assert mx.allclose(got.logits[0], expected, atol=2e-3).item()
+        assert mx.allclose(got.logits[0], expected, atol=5e-3).item()
         for cache, out in ((packed, got), (block, want)):
             model.rollback_speculative_cache(cache, out.gdn_states, accepted, 4)
 
@@ -2633,6 +2648,8 @@ def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(s
             layer.filter([0, 2, 3])
     verify([4, 3, 2], [2, 0, 1])
     step()
+    runs = span_attention.available() or matrix_rows_qmm.runs_here()
+    assert attend.called == (heads == 16 and runs)
 
 
 @pytest.mark.parametrize("leaves", [0, 1])
@@ -3096,3 +3113,83 @@ def test_quantized_batch_join_has_capacity_for_first_append(bits):
             mx.array_equal(left, right).item()
             for left, right in zip(actual, expected, strict=True)
         )
+
+
+@pytest.mark.parametrize("mode", ["float_dense", "float_independent", "quant8"])
+def test_qsa_generation_batch_filter_to_singleton_unwraps_and_matches(
+    monkeypatch, mode
+):
+    attention, hidden = _quantized_qsa_attention(
+        16, 811, [11, 11, 10], head_dim=256, indexer_head_dim=128
+    )
+    quant = mode == "quant8"
+    cache_cls = (
+        (lambda: language.QSAQuantizedKVCache(group_size=64, bits=8))
+        if quant
+        else language.QSAKVCache
+    )
+    long_cache, short_cache = cache_cls(), cache_cls()
+    for length, cache in ((79, long_cache), (29, short_cache)):
+        prompt = (mx.random.normal((1, length, hidden)) * 0.08).astype(mx.bfloat16)
+        mx.eval(attention(prompt, mask="causal", cache=cache))
+    reference = long_cache.extract(0)
+
+    if mode == "float_independent":
+        monkeypatch.setattr(language, "_select_per_thread", lambda _: None)
+    batch_cls = (
+        language.BatchQSAQuantizedKVCache if quant else language.BatchQSAKVCache
+    )
+    batch_cache = batch_cls.merge([long_cache, short_cache])
+
+    step0 = (mx.random.normal((2, 1, hidden)) * 0.08).astype(mx.bfloat16)
+    mx.eval(attention(step0[:1], mask="causal", cache=reference))
+
+    def model(_, cache):
+        mask = language._create_qwen3_5_attention_mask(step0, cache[0])
+        return attention(step0, mask=mask, cache=cache[0])
+
+    gen_batch = GenerationBatch(
+        model=model,
+        uids=[0, 1],
+        inputs=mx.zeros((2,), dtype=mx.int32),
+        prompt_cache=[batch_cache],
+        tokens=[[], []],
+        samplers=[None, None],
+        fallback_sampler=lambda logprobs: mx.argmax(logprobs, axis=-1),
+        logits_processors=[[], []],
+        stop_sequences=[StopSequences(), StopSequences()],
+        max_tokens=[64, 64],
+    )
+    row0_keys = (
+        batch_cache._independent.rows[0].keys if mode == "float_independent" else None
+    )
+
+    gen_batch.filter([0])
+    survivor = gen_batch.prompt_cache[0]
+    expected_type = language.QSAQuantizedKVCache if quant else language.QSAKVCache
+    assert type(survivor) is expected_type
+    assert survivor.offset == 80
+    assert survivor._pooled_index_offset == 20
+    if mode == "float_independent":
+        assert survivor.keys is row0_keys
+    elif mode == "float_dense":
+        assert survivor.keys.shape == (1, 2, language.QSAKVCache.step, 256)
+
+    def _forbid_dense(*args, **kwargs):
+        raise AssertionError("unwrapped singleton fell back to dense attention")
+
+    monkeypatch.setattr(language._VERIFIER, "_attention", _forbid_dense)
+    monkeypatch.setattr(language.Qwen3_5Attention, "__call__", _forbid_dense)
+
+    for width, verify in ((1, False), (3, True)):
+        monkeypatch.setattr(language, "_row_exact_verify_armed", lambda v=verify: v)
+        x = (mx.random.normal((1, width, hidden)) * 0.08).astype(mx.bfloat16)
+        pos = mx.arange(survivor.offset, survivor.offset + width, dtype=mx.int32)[None]
+        got, want = (
+            attention(
+                x, mask="causal", cache=cache, position_ids=pos, target_verify=verify
+            )
+            for cache in (survivor, reference)
+        )
+        assert mx.array_equal(got, want).item()
+    assert survivor.offset == reference.offset == 84

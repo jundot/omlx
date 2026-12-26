@@ -55,6 +55,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Optional, Union
 
@@ -111,7 +112,11 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
-from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
+from .api.grammar import (
+    compile_mistral5_grammar,
+    compile_qwen4_grammar,
+    with_tool_call_alternative,
+)
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -178,6 +183,7 @@ from .api.responses_utils import (
     convert_responses_tools,
     format_sse_event,
     normalize_response_output_to_messages,
+    resolve_additional_tools,
     split_namespace_tool_name,
 )
 from .api.decisions import (
@@ -2190,6 +2196,14 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
     return {"no_repeat_ngram_size": size, "ngram_window": window}
 
 
+def _reject_unsupported_fields(request, engine: BaseEngine) -> None:
+    for name in engine.unsupported_request_fields:
+        if getattr(request, name, None):
+            raise InvalidRequestError(
+                f"{name} is not supported for this model.", field=name
+            )
+
+
 _MAX_LOGIT_BIAS_ENTRIES = 300
 
 
@@ -2230,6 +2244,43 @@ def _parse_logit_bias(request, engine: BaseEngine) -> dict[str, dict[int, float]
             )
         bias[token_id] = float(value)
     return {"logit_bias": bias}
+
+
+_SAMPLING_NUMBER_RANGES = (
+    ("min_p", 0.0, 1.0),
+    ("xtc_probability", 0.0, 1.0),
+    ("xtc_threshold", 0.0, 0.5),
+    ("repetition_penalty", 0.0, None),
+    ("temperature", None, None),
+    ("top_p", None, None),
+    ("presence_penalty", None, None),
+    ("frequency_penalty", None, None),
+)
+
+
+def _validate_sampling_params(request) -> None:
+    for name, low, high in _SAMPLING_NUMBER_RANGES:
+        if name == "xtc_threshold" and not getattr(request, "xtc_probability", None):
+            continue
+        value = getattr(request, name, None)
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or (low is not None and value < low)
+            or (high is not None and value > high)
+        ):
+            expected = "a finite number"
+            if low is not None and high is not None:
+                expected = f"a number between {low} and {high}"
+            elif low is not None:
+                expected = f"a number of at least {low}"
+            raise InvalidRequestError(
+                f"{name} must be {expected}, but is {value!r}.",
+                field=name,
+            )
 
 
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
@@ -4025,6 +4076,20 @@ async def _list_visible_models() -> list[ModelInfo]:
                     max_model_len=get_max_context_window(model_id),
                 )
             )
+            extra_ids = (
+                [a for a in ms.all_aliases() if a != display_id] if ms else []
+            )
+            for extra_id in extra_ids:
+                if ms.is_favorite:
+                    favorite_ids.add(extra_id)
+                models.append(
+                    ModelInfo(
+                        id=extra_id,
+                        owned_by="omlx",
+                        model_type=m.get("model_type"),
+                        max_model_len=get_max_context_window(model_id),
+                    )
+                )
         # Both sets are needed by the exposed-profile and Claude tier-alias
         # blocks below, and the latter runs with or without a settings manager,
         # so they are built here rather than inside the settings guard.
@@ -4062,8 +4127,7 @@ async def _list_visible_models() -> list[ModelInfo]:
             custom_aliases = set()
             if settings_manager:
                 for _ms in settings_manager.get_all_settings().values():
-                    if _ms.model_alias:
-                        custom_aliases.add(_ms.model_alias)
+                    custom_aliases.update(_ms.all_aliases())
             created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             for slot_id, tier_model in tier_aliases.items():
                 if (
@@ -4182,6 +4246,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             base_ms = sm.get_settings(source_model_id)
             if base_ms and base_ms.model_alias and source_model_id == model_id:
                 m["model_alias"] = base_ms.model_alias
+            if (
+                base_ms
+                and base_ms.additional_aliases
+                and source_model_id == model_id
+            ):
+                m["additional_aliases"] = list(base_ms.additional_aliases)
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
         else:
@@ -4835,6 +4905,7 @@ async def create_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        _reject_unsupported_fields(request, engine)
         logit_bias_kwargs = _parse_logit_bias(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
@@ -4867,6 +4938,8 @@ async def create_completion(
             engine,
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
+
+        _validate_sampling_params(request)
 
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -5219,9 +5292,13 @@ def _resolve_template_tools(
         )
         effective_tools = _server_state.mcp_manager.get_merged_tools(user_tools_dicts)
 
-    tools_for_template = (
-        convert_tools_for_template(effective_tools) if effective_tools else None
-    )
+    return _tools_for_template(effective_tools, resolved_model)
+
+
+def _tools_for_template(
+    tools: list | None, resolved_model: str | None
+) -> list[dict] | None:
+    tools_for_template = convert_tools_for_template(tools)
     # Gemma 4 drops required params that lack descriptions — enrich them
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
@@ -5359,6 +5436,7 @@ async def create_chat_completion(
             raise InvalidRequestError(
                 "logprobs is not supported for this model.", field="logprobs"
             )
+        _reject_unsupported_fields(request, engine)
         logit_bias_kwargs = _parse_logit_bias(request, engine)
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
@@ -5432,6 +5510,7 @@ async def create_chat_completion(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -6103,6 +6182,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "mistral_large5":
+        return "mistral_large5"
     return reasoning_parser
 
 
@@ -6149,6 +6230,10 @@ def _compile_with_structural_tag(
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+        )
+    if reasoning_parser == "mistral_large5":
+        return compile_mistral5_grammar(
+            compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
     if reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
@@ -8405,6 +8490,7 @@ async def create_anthropic_message(
         merged_ct_kwargs = prompt.chat_template_kwargs
         ms = prompt.model_settings
 
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -9024,6 +9110,7 @@ async def create_response(
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        _reject_unsupported_fields(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
 
         resolved_model = _serving_model_id(lease, request.model)
@@ -9064,6 +9151,32 @@ async def create_response(
         # namespace member's wire name back for the return path.
         namespace_aliases: dict = {}
         openai_tools = convert_responses_tools(request.tools, namespace_aliases)
+        is_diffusion = getattr(engine, "is_diffusion_model", False)
+        tools_disabled = (
+            request.tool_choice == "none"
+            and not _keeps_uncallable_tools(
+                engine,
+                openai_tools
+                or [m for m in messages if m["role"] == "additional_tools"],
+            )
+        ) or (is_diffusion and not getattr(engine, "supports_tool_calling", False))
+        adds_tools_in_place = (
+            type(engine) in (BatchedEngine, VLMBatchedEngine)
+            and not is_diffusion
+            and not tools_disabled
+        )
+        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
+            openai_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
+        messages, openai_tools, callable_tools = resolve_additional_tools(
+            messages,
+            openai_tools,
+            namespace_aliases,
+            to_template=(
+                partial(_tools_for_template, resolved_model=resolved_model)
+                if adds_tools_in_place
+                else None
+            ),
+        )
         apply_namespace_tool_aliases(messages, namespace_aliases)
         if (
             getattr(engine, "is_diffusion_model", False)
@@ -9110,16 +9223,7 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
-        tools_disabled = (
-            request.tool_choice == "none"
-            and not _keeps_uncallable_tools(engine, openai_tools)
-        ) or (
-            getattr(engine, "is_diffusion_model", False)
-            and not getattr(engine, "supports_tool_calling", False)
-        )
         effective_tools = None if tools_disabled else openai_tools
-        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
-            effective_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
         tools_for_template = (
             convert_tools_for_template(effective_tools) if effective_tools else None
         )
@@ -9224,6 +9328,7 @@ async def create_response(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
+        _validate_sampling_params(request)
         # Build sampling kwargs
         (
             temperature,
@@ -9297,6 +9402,10 @@ async def create_response(
             tools_for_template = None
         elif tools_for_template:
             chat_kwargs["tools"] = tools_for_template
+        parser_tools = tools_for_template
+        if callable_tools:
+            parser_tools = _tools_for_template(callable_tools, resolved_model)
+            chat_kwargs["parser_tools"] = parser_tools
         if merged_ct_kwargs:
             chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
 
@@ -9429,7 +9538,7 @@ async def create_response(
                     thinking_content,
                     regular_content,
                     tokenizer=engine.tokenizer,
-                    tools=tools_for_template,
+                    tools=parser_tools,
                     finish_reason=output.finish_reason,
                 )
                 cleaned_text = extraction.cleaned_text
@@ -9439,7 +9548,7 @@ async def create_response(
                     regular_content,
                     output,
                     engine.tokenizer,
-                    tools_for_template,
+                    parser_tools,
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
@@ -9578,7 +9687,8 @@ async def stream_responses_api(
     accumulated_text = ""
     accumulated_reasoning = ""
     message_deltas = []
-    has_tools = bool(kwargs.get("tools"))
+    parser_tools = kwargs.get("parser_tools") or kwargs.get("tools")
+    has_tools = bool(parser_tools)
     # Some templates open the thinking block in the prompt itself, so the
     # generated text starts with reasoning body and only later emits </think>.
     # Template-level preserve_thinking does not imply this prompt leaves it open.
@@ -9850,14 +9960,14 @@ async def stream_responses_api(
     if has_tools:
         _content_filter = ToolCallStreamFilter(
             engine.tokenizer,
-            tools=kwargs.get("tools"),
+            tools=parser_tools,
         )
         # The thinking channel never contains a separator-prefixed DSML
         # block; holding trailing newlines would flush them as a late
         # reasoning delta after the channel closed.
         _thinking_filter = ToolCallStreamFilter(
             engine.tokenizer,
-            tools=kwargs.get("tools"),
+            tools=parser_tools,
             consume_dsml_separator=False,
         )
         if _content_filter.active:
@@ -9982,7 +10092,7 @@ async def stream_responses_api(
             thinking_content,
             regular_content,
             tokenizer=engine.tokenizer,
-            tools=kwargs.get("tools"),
+            tools=parser_tools,
             finish_reason=last_output.finish_reason if last_output else "stop",
         )
         cleaned_text = extraction.cleaned_text
