@@ -228,17 +228,19 @@ class StepPolicy(BatchPolicy):
     """``BatchPolicy`` that sizes one verify for all requests of the cohort.
 
     Timing ordinary decode costs every request its drafts, and requests often
-    join again within a cycle or two of a finish. Cohorts formed with live drafts
-    share ``SETTLED_CYCLES`` cycles per request count before one of them times it.
+    join again within a cycle or two of a finish. The cohorts of one request count
+    share ``SETTLED_CYCLES`` cycles before one of them times it.
+    A step that beats ordinary decode by ``CLEAR_GAIN`` at its estimated cost starts
+    the count anew.
     """
 
     HOPE = 1.25
     SETTLED_CYCLES = 16
+    CLEAR_GAIN = 2.0
 
-    def __init__(self, uids, max_depth, costs, *, fixed=False, drafted=False):
+    def __init__(self, uids, max_depth, costs, *, fixed=False):
         super().__init__(uids, max_depth, fixed=fixed)
-        unsettled = costs.unsettled.pop(len(self.uids), self.SETTLED_CYCLES)
-        self.unsettled = unsettled if drafted else 0
+        self.unsettled = costs.unsettled.pop(len(self.uids), self.SETTLED_CYCLES)
         self.shared = costs
         self.confidences = None
         self.drifting = 0
@@ -307,6 +309,10 @@ class StepPolicy(BatchPolicy):
             return
         self.decisions += 1
         score, plain = self._rows_score(total, len(confidences[0])), self.score(0)
+        estimate = requests / self.shared.cycle_ms(requests, requests)
+        if self.unsettled and score > self.CLEAR_GAIN * estimate:
+            self.unsettled = self.SETTLED_CYCLES
+            self.shared.unsettled[requests] = self.unsettled
         self.losing = self.losing + 1 if score <= plain * 1.03 else 0
         clear = score < plain * _CLEAR_LOSS
         self.clear_losing = self.clear_losing + 1 if clear else 0

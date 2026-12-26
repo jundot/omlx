@@ -151,17 +151,23 @@ def open_rows(cache, rows: int) -> tuple:
 
 def append_rows(cache, keys, values, layout) -> tuple:
     """Write a packed step's rows, each behind its own request's last token."""
-    columns = layout.columns(_row_ends(cache))
-    cache._keys[layout.request, :, columns] = keys
-    cache._values[layout.request, :, columns] = values
+    ends = _row_ends(cache)
+    layout.write(cache._keys, keys, ends)
+    layout.write(cache._values, values, ends)
     width = cache._idx + cache.__dict__["_omlx_open_rows"]
     live = slice(cache._rows)
     return cache._keys[live, :, :width], cache._values[live, :, :width]
 
 
-def commit_rows(cache, kept) -> None:
-    """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``."""
-    ends = [end + count for end, count in zip(_row_ends(cache), kept)]
+def commit_rows(cache, kept, path=None) -> None:
+    """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``.
+
+    ``path`` (``packed_rows.KeptPath``) first puts the rows a lone request keeps there.
+    """
+    written = _row_ends(cache)
+    if path is not None:
+        path.close_up(written[0], cache._keys, cache._values)
+    ends = [end + count for end, count in zip(written, kept)]
     cache.offset = cache.offset + mx.array(kept, dtype=cache.offset.dtype)
     cache._idx = max(ends)
     cache.__dict__[TAIL] = [cache._idx - end for end in ends]

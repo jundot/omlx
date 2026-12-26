@@ -439,6 +439,26 @@ def split_gate_up_swiglu_oai(
     return None if hidden is None else (hidden, idx, inv_order)
 
 
+def split_gate_up_swiglu_rounded(gate, up, x, row_map, indices, route_weights, limit):
+    """``m5_gather_qmm_nax.sorted_gather_qmm_swiglu_rounded`` for two MXFP4
+    switch projections where the sorted gathers run on the tensor units."""
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return None
+    if any(p.mode != "mxfp4" or p.group_size != 32 for p in (gate, up)):
+        return None
+    if not _nax_rows_ok(int(row_map.shape[0]), gate["weight"]):
+        return None
+    return _nax.sorted_gather_qmm_swiglu_rounded(
+        x,
+        (gate["weight"], gate["scales"]),
+        (up["weight"], up["scales"]),
+        indices.astype(mx.uint32),
+        row_map.astype(mx.uint32),
+        route_weights,
+        limit=limit,
+    )
+
+
 def apply_m5_gather_qmm_workaround() -> bool:
     """Install the reroute wrapper on ``mx.gather_qmm``.
 

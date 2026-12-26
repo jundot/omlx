@@ -2,6 +2,7 @@
 """Resident/SSD equivalence and bounded Engram prefetch lifecycle."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
 from types import SimpleNamespace
@@ -67,6 +68,74 @@ def test_packed_resident_and_prefetched_rows_match(tmp_path, monkeypatch):
         prefetch.close()
         disk.close()
         resident.close()
+
+
+@pytest.mark.skipif(storage._READ_ROWS is None, reason="needs the built extension")
+def test_started_rows_match_and_never_serve_other_ids(tmp_path):
+    disk, resident = table(tmp_path), table(tmp_path)
+    resident.make_resident()
+    try:
+        assert not resident.start([[5]])
+        for asked in ([[5, 1, 5, 0]], [[2, 3]]):
+            assert disk.start([[5, 1, 5, 0]])
+            rows, expected = disk(mx.array(asked)), resident(mx.array(asked))
+            np.testing.assert_array_equal(rows.astype(mx.float32), expected.astype(mx.float32))
+    finally:
+        disk.close()
+        resident.close()
+    raw = np.random.default_rng(3).integers(0, 120, (3, 16), dtype=np.uint8)
+    for tag, dtype in storage.SAFETENSORS_NUMPY_DTYPES.items():
+        by_host = storage.decode_array(raw.view(dtype), tag)
+        by_mlx = storage.decode_array(mx.array(raw), tag)
+        assert mx.array_equal(by_host.astype(mx.float32), by_mlx.astype(mx.float32)).item(), tag
+
+
+@pytest.mark.skipif(storage._READ_ROWS is None, reason="needs the built extension")
+def test_a_table_cut_short_fails_the_verify_even_when_its_read_ends_late(converted):
+    model, _ = load(converted, engram_ssd_offload=True)
+    path = converted / "engram" / "model.safetensors"
+    whole = path.read_bytes()
+
+    def verify():
+        cache = model.language_model.make_cache()
+        mx.eval(model.language_model(mx.array([[3, 4, 5, 6, 7]]), cache=cache))
+        yield
+        yield model.language_model(mx.array([[8, 9, 10]]), cache=cache, n_confirmed=1)
+
+    try:
+        _, expected = verify()
+        broken = verify()
+        next(broken)
+        table = model.language_model.layers[3].engram.embed
+        os.truncate(path, table._weights.row_offsets(table._weight_key, [0])[1][0])
+        late = mx.sort(mx.random.uniform(shape=(1 << 23,), stream=mx.cpu), stream=mx.cpu)
+        mx.async_eval(late)
+        with pytest.raises(RuntimeError, match="n-gram"):
+            next(broken)
+        path.write_bytes(whole)
+        _, again = verify()
+        assert mx.array_equal(again, expected).item()
+    finally:
+        model.close()
+
+
+def test_a_drafted_cycle_leaves_another_requests_prefill_alone(converted, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_ROWS", None)
+    model, _ = load(converted, engram_ssd_offload=True)
+    lm = model.language_model
+    try:
+        running, filling = lm.make_cache(), lm.make_cache()
+        mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=running))
+        first, second, third = (mx.array([[i, i + 1, i + 2]]) for i in (7, 10, 13))
+        lm.prefetch_engram(first, first[:, :0], cache=filling)
+        lm.prefetch_engram(second, first, cache=filling)
+        mx.eval(lm(first, cache=filling))
+        lm.dspark_expect(running, 7)
+        lm.prefetch_engram(third, second, cache=filling)
+        mx.eval(lm(second, cache=filling))
+        assert filling[0].size() == 6
+    finally:
+        model.close()
 
 
 def test_prefetch_of_a_wide_verify_block_reads_the_rows_engram_asks_for(
@@ -1006,6 +1075,33 @@ def test_decode_lookup_advises_every_page_before_copying(tmp_path, monkeypatch):
         # The I/O pool reads one tensor at a time; advice starts all of them.
         assert not reads
         assert [kind for kind, _ in events] == ["advise"] * 3 + ["read"] * 3
+    finally:
+        embed.close()
+
+
+def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
+    path = tmp_path / "scales.safetensors"
+    raw = np.arange(8192 * 64, dtype=np.uint8).reshape(8192, 64) % 120
+    scales = np.arange(8192 * 2, dtype=np.uint8).reshape(8192, 2) % 100 + 60
+    raw_safetensors(path, {"a_weight": (raw, "F8_E4M3"), "b_scale": (scales, "F8_E8M0")})
+    embed = DiskEngramEmbedding(path, "a_weight", "b_scale")
+    first_scale = embed._scales._start + raw.nbytes
+    original, offsets = storage.os.pread, []
+
+    def counted(fd, count, offset):
+        offsets.append(offset)
+        return original(fd, count, offset)
+
+    monkeypatch.setattr(storage.os, "pread", counted)
+    try:
+        enough = storage.SCALE_CACHE_SHARE * scales.nbytes
+        assert storage.cache_scales([embed], enough - 1) is None
+        storage.cache_scales([embed], enough).join()
+        rows = np.arange(0, 8192, 8)
+        (weight, _), (scale, _) = embed._read_rows(rows)
+        np.testing.assert_array_equal(weight, raw[rows])
+        np.testing.assert_array_equal(scale, scales[rows])
+        assert offsets and max(offsets) < first_scale
     finally:
         embed.close()
 

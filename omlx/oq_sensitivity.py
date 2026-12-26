@@ -119,6 +119,16 @@ def _rms_norm_sigmoid_gate(x, gate, *, eps):
     return (normed * mx.sigmoid(gate.astype(mx.float32))).astype(x.dtype)
 
 
+def _ngram_gate(layer, hidden, keys, values):
+    streams = (*hidden.shape[:-1], layer.hc_count, layer.hidden_size)
+    k = layer.norm_key(keys).reshape(streams)
+    q = layer.norm_query(hidden).reshape(streams)
+    gate = (k * q).sum(axis=-1, keepdims=True) / layer.hidden_size**0.5
+    gate = mx.sign(gate) * mx.sqrt(mx.maximum(mx.abs(gate), 1e-6))
+    gated = (mx.sigmoid(gate) * values[..., None, :]).reshape(hidden.shape)
+    return gated, layer.norm_conv(gated)
+
+
 _MUSE_SPARK_MODULES = ("mlx_lm.models.muse_spark", "mlx_vlm.models.muse_spark.language")
 _MUSE_SPARK_KERNELS = {
     "norm_add_norm": _norm_add_norm,
@@ -154,7 +164,7 @@ def _gpu_hidden(module):
 
 
 _V41 = "omlx.patches.deepseek_v41."
-_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection")
+_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection", "engram")
 _V41_ACTIVATION_MODULES = ("language", "quantization")
 _V41_ATTENTION_KV_FORMATS = frozenset({(8, 32, False), (4, 16, True)})
 
@@ -212,6 +222,16 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
             **m._DEPTHWISE_CONV_STATE,
             "enabled": _Flag(False, m._DEPTHWISE_CONV_STATE["enabled"]),
         },
+    ),
+    (
+        "mlx_vlm.models.qwen4_exp.language",
+        "_ngram_gate",
+        lambda m: _while_measuring(_ngram_gate, m._ngram_gate),
+    ),
+    (
+        "omlx.patches.prompt_tiles",
+        "narrow_product",
+        lambda m: _while_measuring(lambda *args, **layout: None, m.narrow_product),
     ),
     (
         "mlx_vlm.models.glm5_next.hc_prefill",
