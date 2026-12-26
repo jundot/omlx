@@ -36,6 +36,7 @@ from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
 from omlx.affine4 import Affine8KVCache
 from omlx.api.grammar import GrammarConstraintProcessor
+from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings
 from omlx.models.vlm import VLMModelAdapter
@@ -59,6 +60,7 @@ from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
 from omlx.speculative.dflash import selection
+from omlx.speculative.dflash.depth import ConfidenceSizer, SizerStats
 from omlx.utils.model_loading import (
     _has_mtp_heads,
     _is_mtp_compatible,
@@ -4442,6 +4444,53 @@ def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
     assert "adopt" not in calls
 
 
+@pytest.mark.parametrize(
+    "budget,plain,closed",
+    [(1000, set(), []), (21, {17, 21}, [20]), (20, {12, 20}, [19])],
+)
+def test_a_lone_drafted_request_leaves_the_fast_path_only_where_its_budget_acts(
+    monkeypatch, budget, plain, closed
+):
+    model = _drafted_counting_model(7, adaptive=True)
+    drafter = model._omlx_drafter
+    draft, verify = drafter.draft, bg._run_verify_cycle_chain
+    sizer = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
+    sizer.depth = lambda conf: mx.array([4], dtype=mx.int32)
+    cycles, windows, predrafts = set(), set(), set()
+
+    def draft_with_confidence(jobs):
+        draft(jobs)
+        for _, state, *_ in jobs:
+            state.draft_accept_lps = selection.GreedyDraft(mx.ones((7,)))
+
+    def predraft(batch, *_):
+        predrafts.add(batch._num_tokens[0])
+        return False
+
+    def record_cycle(batch, state):
+        emitted = batch._num_tokens[0]
+        verify(batch, state)
+        cycles.add(emitted)
+        if state.live_depth is not None:
+            windows.add(emitted)
+
+    drafter.draft = draft_with_confidence
+    drafter.predraft = predraft
+    drafter.depth_sizer = lambda batch, depth: sizer
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+
+    def run():
+        processors = [[ThinkingBudgetProcessor([60], budget)]]
+        return generate(model, [[1, 2]], [40], processors=processors)[0]
+
+    drafted = run()
+    assert cycles - windows == cycles - predrafts == plain
+    model._omlx_mtp_decode_enabled = False
+    assert drafted == run()
+    assert [at for at, token in enumerate(drafted[0]) if token == 60] == closed
+
+
 def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
     model = _drafted_counting_model(2)
     model._omlx_mtp_commit_align = 4
@@ -4831,12 +4880,17 @@ def _tiny_drafter_target(family):
         ),
     ],
 )
+@pytest.mark.parametrize("budget,apart", [(None, set()), (1000, set()), (24, {20, 24})])
 def test_packed_steps_with_uneven_rows_match_each_request_alone(
-    monkeypatch, apply_drafter_target, family
+    monkeypatch, apply_drafter_target, family, budget, apart
 ):
     monkeypatch.setattr(packed_rows, "_BANK_STEP", 4)
     prompts = [[1, 2, 3, 4], list(range(10, 22)), list(range(30, 42))]
     limits = [40, 30, 12]
+
+    def processors(uid=0):
+        return [[ThinkingBudgetProcessor([1], budget)] if budget and not uid else []]
+
     device = mx.cpu if family == "muse" else mx.default_device()
     # mlx-lm: the default generation stream stays on the device it was imported on.
     stream = mx.new_thread_local_stream(device)
@@ -4848,7 +4902,9 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
             alone = _tiny_drafter_target(family)
             alone._language_model._omlx_mtp_decode_enabled = False
             alone._omlx_mtp_decode_enabled = False
-            expected[uid] = generate(alone, [prompt], [limit], stream=stream)[0][0]
+            expected[uid] = generate(
+                alone, [prompt], [limit], processors=processors(uid), stream=stream
+            )[0][0]
         rng = random.Random(0)
         scripted = {
             uid: [(token + (rng.random() < 0.25)) % 64 for token in tokens]
@@ -4884,8 +4940,8 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
                 2 * len(self.uids), len(self.uids) * (drafts + 1)
             ),
         )
-        cycle = bg._run_verify_cycle_batched
-        shared = []
+        cycle, advance = bg._run_verify_cycle_batched, fused_batch.advance
+        shared, shared_at, cycles_at = [], set(), set()
 
         def scripted_cycle(batch, batch_state):
             for index, uid in enumerate(batch.uids):
@@ -4903,13 +4959,28 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
             shared.append([drafted for drafted, _ in batch_state.shared_rows])
             return result
 
+        def record_advance(batch, batch_state, total=None):
+            if 0 in batch.uids:
+                cycles_at.add(batch._num_tokens[0])
+                if total is not None:
+                    shared_at.add(batch._num_tokens[0])
+            return advance(batch, batch_state, total)
+
         monkeypatch.setattr(bg, "_run_verify_cycle_batched", scripted_cycle)
+        monkeypatch.setattr(fused_batch, "advance", record_advance)
         output, _ = generate(
-            model, prompts, limits, late_join=True, join_step=6, stream=stream
+            model,
+            prompts,
+            limits,
+            late_join=True,
+            join_step=6,
+            processors=processors(),
+            stream=stream,
         )
     finally:
         mx.set_default_device(previous_device)
     assert output == expected
+    assert cycles_at - shared_at == apart
     assert any(len(set(counts)) > 1 for counts in shared)
     assert any(len(counts) == 3 for counts in shared)
 
