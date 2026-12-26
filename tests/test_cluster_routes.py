@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
 from omlx.cluster.planner import ModelLayout
-from omlx.exceptions import ModelBusyError
+from omlx.exceptions import ModelBusyError, ModelUnavailableError
 
 
 def _client() -> TestClient:
@@ -1628,3 +1628,153 @@ def test_forget_member_maps_pairing_errors(monkeypatch):
     response = TestClient(app).delete("/admin/api/cluster/forget?node_id=busy")
     assert response.status_code == 404
     assert response.json()["detail"] == "approval is already in progress"
+
+
+class _LoadRetryPool:
+    """EnginePool's load-failure cache and resident-engine gate for /load."""
+
+    def __init__(self, deployment, *, engine=None, load_failure=None, fail_retry=False):
+        self.deployment = deployment
+        self.model_path = deployment.model
+        self.model_id = "public-model"
+        self.entry = SimpleNamespace(
+            engine=engine,
+            load_failed=load_failure is not None,
+            load_failure_message=load_failure,
+            pending_unload_reason=None,
+        )
+        self.fail_retry = fail_retry
+        self.reloads = 0
+        self.load_attempts = 0
+
+    def resolve_cluster_model_id(self, model_path):
+        assert model_path == self.model_path
+        return self.model_id
+
+    def get_entry(self, model_id):
+        assert model_id == self.model_id
+        return self.entry
+
+    async def prepare_cluster_reload(self, model_id):
+        assert model_id == self.model_id
+        self.reloads += 1
+        self.entry.pending_unload_reason = None
+        self.entry.engine = None
+        self.entry.load_failed = False
+        self.entry.load_failure_message = None
+
+    async def get_engine(self, model_id):
+        assert model_id == self.model_id
+        if self.entry.engine is not None:
+            return self.entry.engine
+        if self.entry.load_failed:
+            raise ModelUnavailableError(
+                self.model_id,
+                f"Model '{self.model_id}' is unavailable after a previous load "
+                f"failure: {self.entry.load_failure_message}. "
+                "Reload models after fixing the files to retry.",
+            )
+        self.load_attempts += 1
+        if self.fail_retry:
+            detail = (
+                "SSH preflight failed for peer: Command timed out after 8.0 seconds"
+            )
+            self.entry.load_failed = True
+            self.entry.load_failure_message = detail
+            raise ModelUnavailableError(
+                self.model_id,
+                f"Model '{self.model_id}' failed to load: {detail}. "
+                "Reload models after fixing the files to retry.",
+            )
+        self.entry.engine = _ReadyClusterEngine(self.deployment)
+        return self.entry.engine
+
+
+def _load_test_deployment():
+    from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+    from omlx.cluster.planner import PipelineAssignment
+
+    return ClusterDeployment(
+        deployment_id="retry-load",
+        model="org/model",
+        backend="ring",
+        hosts=(
+            ClusterHost("local", "127.0.0.1", ("10.0.0.1",)),
+            ClusterHost("peer", "peer.local", ("10.0.0.2",)),
+        ),
+        assignments=(
+            PipelineAssignment("local", 0, 2, 4, 2, 0, 0, 4),
+            PipelineAssignment("peer", 1, 0, 2, 2, 0, 0, 4),
+        ),
+        plan_hash="d" * 64,
+    )
+
+
+@pytest.mark.parametrize("peer_recovered", [True, False])
+def test_cluster_load_retries_after_cached_preflight_failure(
+    tmp_path, monkeypatch, peer_recovered
+):
+    from omlx.cluster.registry import configure_cluster_registry
+
+    deployment = _load_test_deployment()
+    configure_cluster_registry(tmp_path).upsert(deployment)
+    pool = _LoadRetryPool(
+        deployment,
+        load_failure="SSH preflight failed for peer: Command timed out after 8.0 seconds",
+        fail_retry=not peer_recovered,
+    )
+    monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)
+
+    response = _client().post(
+        f"/admin/api/cluster/deployments/{deployment.deployment_id}/load"
+    )
+
+    assert pool.reloads >= 1
+    assert pool.load_attempts == 1
+    if peer_recovered:
+        assert response.status_code == 200
+        assert not pool.entry.load_failed
+    else:
+        assert response.status_code == 503
+        assert "SSH preflight failed for peer" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("runtime_execution", [True, False])
+def test_cluster_load_checks_placement_not_runtime_settings(
+    tmp_path, monkeypatch, runtime_execution
+):
+    from dataclasses import replace
+
+    from omlx.cluster.registry import configure_cluster_registry
+
+    saved = replace(_load_test_deployment(), tensor_parallel_size=2)
+    configure_cluster_registry(tmp_path).upsert(saved)
+    if runtime_execution:
+        engine_deployment = replace(
+            saved,
+            execution=replace(
+                saved.execution,
+                mtp=True,
+                mtp_depth=5,
+                ced_prefill=True,
+                a8_prefill=True,
+                a8_prefill_min_tokens=128,
+            ),
+        )
+    else:
+        engine_deployment = replace(saved, plan_hash="0" * 64)
+    pool = _LoadRetryPool(saved, engine=_ReadyClusterEngine(engine_deployment))
+    monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)
+
+    response = _client().post(
+        f"/admin/api/cluster/deployments/{saved.deployment_id}/load"
+    )
+
+    if runtime_execution:
+        assert response.status_code == 200
+        assert response.json()["canary_completion_tokens"] == 1
+    else:
+        assert response.status_code == 503
+        assert (
+            "did not load the configured distributed plan" in response.json()["detail"]
+        )
