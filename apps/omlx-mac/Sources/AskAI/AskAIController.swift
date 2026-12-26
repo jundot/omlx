@@ -35,6 +35,7 @@ final class AskAIController {
     /// panel controller.
     private(set) var panelWidth = CGFloat(AskAIPrefs.defaultPanelWidth)
     private(set) var maxPanelHeight: CGFloat = 600
+    private(set) var modelAliases: [String: String] = [:]
 
     @ObservationIgnored let inputFocus = AskAIInputFocus()
     @ObservationIgnored private let hotKey = GlobalHotKey()
@@ -45,7 +46,7 @@ final class AskAIController {
     @ObservationIgnored private var copiedToken = 0
     /// Model id -> `model_type` from the server's model list, for the image check.
     @ObservationIgnored private var modelTypes: [String: String] = [:]
-    @ObservationIgnored private var modelTypesSource: AskAIEndpoint?
+    @ObservationIgnored private var modelMetadataSource: AskAIEndpoint?
     @ObservationIgnored private var isSubmitting = false
     @ObservationIgnored private var lastClosedAt = Date.distantPast
     /// The app in front when the panel opened, for the `{app}` placeholder.
@@ -148,12 +149,8 @@ final class AskAIController {
         self.panel = panel
         panel.show(animated: animated)
         inputFocus.focus()
-        // Model types only feed the image check and rarely change; a miss
-        // refreshes on demand.
-        dropModelTypesIfServerChanged()
-        if modelTypes.isEmpty {
-            Task { await refreshModelTypes() }
-        }
+        dropModelMetadataIfServerChanged()
+        Task { await refreshModelMetadata() }
     }
 
     func hidePanel() {
@@ -237,7 +234,7 @@ final class AskAIController {
             return
         }
         notice = nil
-        dropModelTypesIfServerChanged()
+        dropModelMetadataIfServerChanged()
         let images = attachments
         let submittedDraft = draft
         guard let pending = resolveSend(hasImages: !images.isEmpty) else { return }
@@ -259,7 +256,7 @@ final class AskAIController {
                 return
             }
             if modelTypes[model] == nil {
-                await refreshModelTypes()
+                await refreshModelMetadata()
             }
             start(pending, images: images, submittedDraft: submittedDraft)
         }
@@ -325,11 +322,35 @@ final class AskAIController {
         return try await client.listModels().models
     }
 
-    private func dropModelTypesIfServerChanged() {
+    func displayName(for modelID: String) -> String {
+        modelAliases[modelID] ?? modelID
+    }
+
+    func updateModelMetadata(from models: [ModelDTO], endpoint: AskAIEndpoint? = nil) {
+        if let endpoint {
+            modelMetadataSource = endpoint
+        }
+        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
+                                uniquingKeysWith: { first, _ in first })
+        let aliases = Dictionary(
+            models.compactMap { model in
+                model.displayAlias.map { (model.id, $0) }
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        if modelAliases != aliases {
+            modelAliases = aliases
+        }
+    }
+
+    private func dropModelMetadataIfServerChanged() {
         let current = currentEndpoint()
-        guard current != modelTypesSource else { return }
+        guard current != modelMetadataSource else { return }
         modelTypes = [:]
-        modelTypesSource = current
+        if !modelAliases.isEmpty {
+            modelAliases = [:]
+        }
+        modelMetadataSource = current
     }
 
     private func start(_ pending: PendingSend, images: [AskAIImage], submittedDraft: String) {
@@ -364,33 +385,33 @@ final class AskAIController {
     /// cannot go to `model`.
     private func imageRefusal(model: String) async -> Notice? {
         if modelTypes[model] == nil {
-            await refreshModelTypes()
+            await refreshModelMetadata()
         }
+        let name = displayName(for: model)
         switch modelTypes[model] {
         case .some("vlm"):
             return nil
         case .none:
             return Notice(text: String(
                 localized: "askai.notice.model_type_unknown",
-                defaultValue: "Couldn't check whether \(model) reads images. Make sure the server is running.",
+                defaultValue: "Couldn't check whether \(name) reads images. Make sure the server is running.",
                 comment: "Shown when the model list cannot be loaded to check image support"
             ))
         default:
             return Notice(text: String(
                 localized: "askai.notice.model_no_images",
-                defaultValue: "\(model) can't read images. Use a vision (VLM) model for questions with images.",
+                defaultValue: "\(name) can't read images. Use a vision (VLM) model for questions with images.",
                 comment: "Shown when an image is pasted or sent but the target model is not a vision model"
             ), offersSettings: true)
         }
     }
 
-    private func refreshModelTypes() async {
-        dropModelTypesIfServerChanged()
+    private func refreshModelMetadata() async {
+        dropModelMetadataIfServerChanged()
         guard let endpoint = currentEndpoint(),
               let models = try? await listModels(on: endpoint) else { return }
-        modelTypesSource = endpoint
-        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
-                                uniquingKeysWith: { first, _ in first })
+        guard currentEndpoint() == endpoint else { return }
+        updateModelMetadata(from: models, endpoint: endpoint)
     }
 
     private static func unknownPresetNotice(_ command: String) -> Notice {
