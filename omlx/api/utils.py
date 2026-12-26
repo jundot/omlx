@@ -13,6 +13,7 @@ from typing import Any, List
 from .openai_models import Message
 from .responses_utils import _flush_pending_tool_images
 from .thinking import extract_thinking
+from .tool_calling import generated_tool_call_arguments
 
 # Model families whose chat templates consume message.reasoning_content directly.
 _NATIVE_REASONING_MODEL_TYPES = {
@@ -1276,7 +1277,9 @@ def extract_text_content(
                                 },
                             }
                         )
-                msg_dict["tool_calls"] = tool_calls_list
+                msg_dict["tool_calls"] = generated_tool_call_arguments(
+                    tool_calls_list, tokenizer
+                )
             else:
                 # Text fallback for models without native tool calling
                 tool_calls_text = []
@@ -1451,7 +1454,9 @@ def extract_multimodal_content(
                                 },
                             }
                         )
-                msg_dict["tool_calls"] = tool_calls_list
+                msg_dict["tool_calls"] = generated_tool_call_arguments(
+                    tool_calls_list, tokenizer
+                )
             else:
                 tool_calls_text = []
                 for tc in msg.tool_calls:

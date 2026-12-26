@@ -1649,6 +1649,54 @@ def test_reasoning_effort_renders_a_trained_level(kwargs, effort) -> None:
     )
 
 
+def test_echoed_tool_call_renders_as_generated() -> None:
+    from mlx_lm.tool_parsers import mistral
+
+    from omlx.api.openai_models import Message
+    from omlx.api.tool_calling import parse_tool_calls
+    from omlx.api.utils import extract_text_content
+
+    tok = _TemplateTok()
+    tok.has_tool_calling = True
+    tok.tool_call_start = mistral.tool_call_start
+    tok.tool_call_end = mistral.tool_call_end
+    tok.tool_parser = mistral.parse_tool_call
+    # Keys out of alphabetical order, and spacing json.dumps does not write.
+    generated = (
+        '[TOOL_CALLS]terminal[ARGS]{"workdir": "/w", "command":"ls -la"}'
+        '[TOOL_CALLS]read_file[ARGS]{"path": "/w/a.py"}'
+    )
+    _, calls = parse_tool_calls(generated, tok)
+
+    def echoed(arguments: str) -> str:
+        history = [
+            Message(role="user", content="hi"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.function.name, "arguments": args},
+                    }
+                    for call, args in zip(calls, arguments, strict=True)
+                ],
+            ),
+        ]
+        return tok.apply_chat_template(extract_text_content(history, tokenizer=tok))
+
+    as_sent = [call.function.arguments for call in calls]
+    resorted = [
+        json.dumps(json.loads(a), separators=(",", ":"), sort_keys=True)
+        for a in as_sent
+    ]
+    assert generated in echoed(as_sent)
+    assert generated in echoed(resorted)
+    # A call the model did not generate keeps the client's arguments.
+    assert '[ARGS]{"path": "/other"}' in echoed(['{"path":"/other"}', as_sent[1]])
+
+
 def test_chat_template_keeps_mid_system_and_history_prefix() -> None:
     tok = _TemplateTok()
     assert chat_template_preserves_mid_system(

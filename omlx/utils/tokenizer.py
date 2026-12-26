@@ -160,6 +160,14 @@ def is_mimo_tool_template(template: Any) -> bool:
     return isinstance(template, str) and "<tool_call><function=" in template
 
 
+def writes_string_tool_arguments(template: Any) -> bool:
+    """Whether the template writes a call's string arguments as they are (NemoChonk)."""
+    return (
+        isinstance(template, str)
+        and "fn['arguments'] if fn['arguments'] is string" in template
+    )
+
+
 def is_gemma4_model(model_name: str, config: dict[str, Any] | None = None) -> bool:
     """
     Check if the model is a Gemma 4 model.
