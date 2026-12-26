@@ -28,6 +28,7 @@ FAMILIES: dict[str, Family] = {
     "deepseek_v41": Family(1, "omlx_cuda_helper.families.deepseek_v41", oqh=(1, 2)),
     "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5", (1, 2), streams=True),
     "inkling2": Family(1, "omlx_cuda_helper.families.inkling2"),
+    "mistral_large5": Family(1, "omlx_cuda_helper.families.mistral_large5"),
     "muse_glimmer": Family(1, "omlx_cuda_helper.families.muse_glimmer", streams=True),
 }
 
