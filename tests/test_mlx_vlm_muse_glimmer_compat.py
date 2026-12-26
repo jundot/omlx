@@ -1400,3 +1400,143 @@ def test_left_padded_batch_decode_matches_solo(applied):
 
     for i, expected in enumerate(solo):
         assert mx.allclose(batched[i], expected, atol=1e-4).item()
+
+
+_MUSE_PROCESSORS = [
+    (
+        "mlx_vlm.models.muse_glimmer.processing_muse_glimmer",
+        "MuseGlimmerProcessor",
+        "muse_glimmer",
+    ),
+    (
+        "mlx_vlm.models.muse_spark.processing_muse_spark",
+        "MuseSparkProcessor",
+        "muse_spark",
+    ),
+]
+
+
+def _muse_processor(module_name, class_name):
+    """Processor with a chat template that emits BOS and a BOS-adding tokenizer."""
+    import re
+
+    from mlx_vlm.models.muse_glimmer.processing_muse_glimmer import (
+        MuseGlimmerImageProcessor,
+    )
+    from transformers import BatchEncoding
+
+    special = re.compile(r"(<bos>|<\|image_start\|>|<\|image_end\|>|<\|patch\|>)")
+    ids = {
+        "<bos>": 200000,
+        "<|image_start|>": 200001,
+        "<|image_end|>": 200002,
+        "<|patch|>": 7,
+    }
+
+    class _Tokenizer:
+        model_input_names = ["input_ids", "attention_mask"]
+        pad_token = None
+        eos_token = "<|end|>"
+
+        def convert_tokens_to_ids(self, token):
+            return ids.get(token, 0)
+
+        def __call__(self, text, add_special_tokens=True, **kwargs):
+            def encode(prompt):
+                out = [200000] if add_special_tokens else []
+                for part in special.split(prompt):
+                    if part in ids:
+                        out.append(ids[part])
+                    else:
+                        out.extend(ord(c) for c in part if c.isalpha())
+                return out
+
+            encoded = [encode(prompt) for prompt in text]
+            return BatchEncoding(
+                {
+                    "input_ids": encoded,
+                    "attention_mask": [[1] * len(row) for row in encoded],
+                }
+            )
+
+    cls = getattr(importlib.import_module(module_name), class_name)
+    return cls(
+        image_processor=MuseGlimmerImageProcessor(
+            patch_size=14, temporal_patch_size=2, merge_size=2, max_image_tokens=4096
+        ),
+        tokenizer=_Tokenizer(),
+    )
+
+
+@pytest.mark.parametrize("module_name, class_name, model_type", _MUSE_PROCESSORS)
+def test_image_path_keeps_chat_template_bos(
+    applied, spark_applied, module_name, class_name, model_type
+):
+    from mlx_vlm.utils import prepare_inputs
+    from PIL import Image
+
+    processor = _muse_processor(module_name, class_name)
+    text_ids = prepare_inputs(processor, prompts=["<bos>abc"])["input_ids"][0].tolist()
+    image_ids = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (28, 28))],
+        prompts=["<bos>abc<|patch|>hi"],
+    )["input_ids"][0].tolist()
+    assert text_ids == [200000, 97, 98, 99]
+    assert image_ids == [200000, 97, 98, 99, 200001, 7, 200002, 104, 105]
+
+
+@pytest.mark.parametrize("module_name, class_name, model_type", _MUSE_PROCESSORS)
+def test_vision_cache_boundary_starts_at_first_image(
+    applied, spark_applied, module_name, class_name, model_type
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from mlx_vlm.utils import prepare_inputs
+    from PIL import Image
+
+    from omlx.engine.vlm import VLMBatchedEngine
+    from omlx.utils.image import compute_image_hash
+
+    processor = _muse_processor(module_name, class_name)
+    engine = VLMBatchedEngine(model_name="muse-boundary-test")
+    engine._processor = processor
+    engine._vlm_model = MagicMock()
+    engine._vlm_model.__contains__.return_value = True
+    engine._vlm_model.config.model_type = model_type
+    engine._vlm_model.config.image_token_id = 7
+    engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
+        inputs_embeds=mx.zeros((1, 9, 8))
+    )
+    engine._vision_cache = None
+    engine._enable_thinking = None
+
+    prompt = "<bos>abc<|patch|>hi"
+    messages = [
+        {"role": "user", "content": "abc"},
+        {"role": "user", "content": [{"type": "image"}]},
+    ]
+    formatted = [
+        {"role": "user", "content": "abc"},
+        {"role": "user", "content": prompt},
+    ]
+    template = SimpleNamespace(
+        apply_chat_template=lambda msgs, **kwargs: "<bos>abc"
+        if len(msgs) == 1
+        else prompt
+    )
+    engine._render_vlm_prompt = MagicMock(
+        return_value=(prompt, [(1, 1)], formatted, template)
+    )
+    images = [Image.new("RGB", (28, 28))]
+    tokens, _, _, image_hash, start, ranges = engine._prepare_vision_inputs(
+        messages, images
+    )
+    assert tokens == [200000, 97, 98, 99, 200001, 7, 200002, 104, 105]
+    assert start == 4
+    assert ranges == [(4, compute_image_hash(images))]
+    assert image_hash == compute_image_hash(images)
+    assert prepare_inputs(processor, prompts=["<bos>abc"])["input_ids"][0].tolist() == (
+        tokens[:4]
+    )
