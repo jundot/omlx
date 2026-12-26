@@ -57,14 +57,15 @@
 
 ```bash
 brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
-# フルXcodeがない場合は brew install omlx でカーネルなしでインストール
+brew install jundot/omlx/omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
+# フルXcodeがない場合は brew install jundot/omlx/omlx でカーネルなしでインストール
 
 # 最新バージョンへアップグレード
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
+# タップ指定の名前を使ってください: homebrew-cask にも同名の omlx cask が追加されたため、名前だけの omlx は cask に解決されることがあります
 
 # バックグラウンドサービスとして実行（クラッシュ時に自動再起動）
-brew services start omlx
+brew services start jundot/omlx/omlx
 
 # オプション: MCP（Model Context Protocol）サポート。読み込むには再起動
 /opt/homebrew/opt/omlx/libexec/bin/pip install mcp
@@ -113,10 +114,10 @@ omlx serve --model-dir ~/models
 Homebrewでインストールした場合、oMLXをマネージドバックグラウンドサービスとして実行できます：
 
 ```bash
-brew services start omlx    # 起動（クラッシュ時に自動再起動）
-brew services stop omlx     # 停止
-brew services restart omlx  # 再起動
-brew services info omlx     # ステータス確認
+brew services start jundot/omlx/omlx # 起動（クラッシュ時に自動再起動）
+brew services stop jundot/omlx/omlx # 停止
+brew services restart jundot/omlx/omlx # 再起動
+brew services info jundot/omlx/omlx # ステータス確認
 ```
 
 サービスはデフォルト設定で`omlx serve`を実行します（`~/.omlx/models`、ポート8000）。カスタマイズするには、`omlx serve --model-dir /your/path`を一度実行して`~/.omlx/settings.json`に設定を保存してください。
