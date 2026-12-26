@@ -4093,6 +4093,11 @@ class TestXetHTTPFallback:
         monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
         hub_chunk = hub_constants.DOWNLOAD_CHUNK_SIZE
         monkeypatch.setattr(hub_constants, "DOWNLOAD_CHUNK_SIZE", hub_chunk)
+        monkeypatch.setattr(
+            hub_constants,
+            "MAX_HTTP_DOWNLOAD_SIZE",
+            hub_constants.MAX_HTTP_DOWNLOAD_SIZE,
+        )
         payload = b"x" * hub_chunk
         response = httpx.Response(
             200, content=payload, request=httpx.Request("GET", "https://hub.test/f")
@@ -4122,6 +4127,36 @@ class TestXetHTTPFallback:
 
         assert sum(writes) == len(payload)
         assert len(writes) > 1
+
+    def test_worker_downloads_files_above_the_hub_http_limit(self, monkeypatch):
+        monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
+        monkeypatch.setattr(
+            hub_constants, "DOWNLOAD_CHUNK_SIZE", hub_constants.DOWNLOAD_CHUNK_SIZE
+        )
+        monkeypatch.setattr(hub_constants, "MAX_HTTP_DOWNLOAD_SIZE", 1)
+        payload = b"xx"
+        response = httpx.Response(
+            200, content=payload, request=httpx.Request("GET", "https://hub.test/f")
+        )
+        monkeypatch.setattr(
+            hub_file_download,
+            "http_stream_backoff",
+            lambda *args, **kwargs: contextlib.nullcontext(response),
+        )
+        sink = io.BytesIO()
+
+        def fake_snapshot_download(**kwargs):
+            hub_file_download.http_get(
+                "https://hub.test/f", sink, expected_size=len(payload)
+            )
+
+        monkeypatch.setattr(
+            huggingface_hub, "snapshot_download", fake_snapshot_download
+        )
+
+        _download_without_xet({"repo_id": "owner/model"})
+
+        assert sink.getvalue() == payload
 
     @pytest.mark.asyncio
     async def test_http_fallback_starts_wire_progress_from_zero(
