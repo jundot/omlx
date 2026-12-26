@@ -313,9 +313,9 @@ def _fused_multirow_mse_attention(
 # online softmax, and accumulate their own quarter of the output (PV, the value
 # norms folded into P). Pass 2 is turboquant's decode reduction. The states are
 # read from the caches' step-allocated buffers, so no per-call copy of the
-# sliced KV is made. In a left-padded batch every row ends at the same column,
-# so the head index spans batch x KV heads and each row starts its token
-# blocks at its own left padding.
+# sliced KV is made. In a left-padded batch rows may end at different columns
+# after a ragged rollback, so the head index spans batch x KV heads and each
+# row starts its token blocks at its own left padding and masks past its end.
 _MMA_SIMDGROUPS = 4
 
 _MMA_SOURCE = """
@@ -337,6 +337,7 @@ _MMA_SOURCE = """
     const int TOK = tokens[0];
     const long CAP = key_norms_shape[2];
     const int start = starts[head / key_norms_shape[1]];
+    const int end = ends[head / key_norms_shape[1]];
 
     threadgroup float cbk[1 << KB];
     threadgroup float cbv[1 << VB];
@@ -350,9 +351,9 @@ _MMA_SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Row rep * L + l sits at global position TOK - L + l.
+    // Row rep * L + l sits at global position end - L + l.
     const int row = rtile * 8 + int(fm);
-    const int last_visible = TOK - L + (min(row, R - 1) % L);
+    const int last_visible = end - L + (min(row, R - 1) % L);
 
     simdgroup_matrix<float, 8, 8> om[QT];
     for (int j = 0; j < QT; ++j) om[j] = simdgroup_matrix<float, 8, 8>(0.0f);
@@ -468,6 +469,7 @@ def _mma_mse_attention_kernel():
             "val_codebook",
             "tokens",
             "starts",
+            "ends",
         ],
         output_names=["out_acc", "out_sums", "out_maxs"],
         source=_MMA_SOURCE,
@@ -583,16 +585,17 @@ def _full_states(real_cache, keys_state, values_state, total):
 
 
 def _mma_mse_attention(
-    real_cache, queries, keys, values, scale, starts=None, sinks=None
+    real_cache, queries, keys, values, scale, starts=None, ends=None, sinks=None
 ):
     """Decode and causal verify attention over MSE states.
 
-    ``starts`` holds each row's first key column for a left-padded batch
-    whose rows end at the same column; without it only one sequence is
-    accepted. ``sinks`` (one logit per query head) join the softmax
-    denominator in the reduction pass. Returns None outside the kernel's
-    envelope (other codecs, bit widths that straddle packed words, odd head
-    dims).
+    ``starts`` and ``ends`` hold each row's first and exclusive last key
+    column of a left-padded batch; ``ends`` defaults to the cached length
+    when every row ends at the same column. Without ``starts`` only one
+    sequence is accepted. ``sinks`` (one logit per query head) join the
+    softmax denominator in the reduction pass. Returns None outside the
+    kernel's envelope (other codecs, bit widths that straddle packed words,
+    odd head dims).
     """
     from mlx_vlm import turboquant as _tq
 
@@ -636,6 +639,14 @@ def _mma_mse_attention(
     total = keys_state.norms.shape[2]
     if total < L:
         return None
+    if ends is None:
+        ends = mx.full((B,), total, dtype=mx.int32)
+    elif isinstance(ends, (mx.array, list, tuple)):
+        ends = mx.array(ends, dtype=mx.int32)
+        if ends.shape != (B,):
+            return None
+    else:
+        return None
     keys_full, values_full = _full_states(real_cache, keys_state, values_state, total)
     n_repeats = n_q_heads // n_kv_heads
     rows = n_repeats * L
@@ -654,6 +665,7 @@ def _mma_mse_attention(
             value_codec.codebook,
             mx.array([total], dtype=mx.int32),
             starts.astype(mx.int32),
+            ends,
         ],
         template=[
             ("D", D),
@@ -859,9 +871,10 @@ def _patch_update_eval_policy() -> None:
 def _left_padded_batch_attention(real_cache, queries, keys, values, scale, mask):
     """Decode and verify attention for a left-padded B>1 TurboQuant batch.
 
-    ``mask`` is the cache's own padding + causal mask: rows end at one column
-    and row b starts at ``left_padding[b]``, so the MMA kernel reads
-    ``left_padding`` instead. Returns None for verify rows outside its envelope.
+    ``mask`` is the cache's own padding + causal mask. Row b starts at
+    ``left_padding[b]`` and ends at its written row end when a ragged
+    rollback left rows at different columns, so the MMA kernel reads those
+    bounds instead. Returns None for verify rows outside its envelope.
     """
     from ..affine4 import Affine4KVCache, Affine8KVCache
 
@@ -869,8 +882,17 @@ def _left_padded_batch_attention(real_cache, queries, keys, values, scale, mask)
         return real_cache.attention(
             queries, keys_state=keys, values_state=values, scale=scale, mask=mask
         )
+    row_ends = getattr(real_cache, "_row_ends", None)
+    if not (isinstance(row_ends, list) and len(row_ends) == queries.shape[0]):
+        row_ends = None
     out = _mma_mse_attention(
-        real_cache, queries, keys, values, scale, starts=real_cache.left_padding
+        real_cache,
+        queries,
+        keys,
+        values,
+        scale,
+        starts=real_cache.left_padding,
+        ends=row_ends,
     )
     if out is None and queries.shape[2] == 1:
         out = real_cache.decode_attention(
