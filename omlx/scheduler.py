@@ -1003,13 +1003,65 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
-    if prompt_logits is None:
-        return _original_generation_batch_step(self)
-    self.model = lambda *args, **kwargs: prompt_logits
+    active_lps = None
+    deferred = []
+    for e in range(len(self.uids)):
+        procs = self.logits_processors[e]
+        if not procs:
+            continue
+        active = []
+        inert = []
+        for proc in procs:
+            if hasattr(proc, "inert_for") and proc.inert_for(1):
+                inert.append(proc)
+            else:
+                active.append(proc)
+        if not inert:
+            continue
+        if active_lps is None:
+            active_lps = list(self.logits_processors)
+        active_lps[e] = active
+        deferred.append((e, inert, not active))
+
+    if not deferred:
+        if prompt_logits is None:
+            return _original_generation_batch_step(self)
+        self.model = lambda *args, **kwargs: prompt_logits
+        try:
+            return _original_generation_batch_step(self)
+        finally:
+            self.model = model
+
+    orig_lps = self.logits_processors
+    self.logits_processors = active_lps
+    if prompt_logits is not None:
+        self.model = lambda *args, **kwargs: prompt_logits
     try:
-        return _original_generation_batch_step(self)
+        inputs, logprobs = _original_generation_batch_step(self)
     finally:
-        self.model = model
+        if prompt_logits is not None:
+            self.model = model
+        self.logits_processors = orig_lps
+
+    updated_contexts = []
+    for e, inert_procs, skipped_context in deferred:
+        if skipped_context:
+            ctx = self._token_context[e].update_and_fetch(
+                mx.array([inputs[e]], dtype=mx.int32)
+            )
+            updated_contexts.append(ctx)
+            ctx_size = len(ctx)
+        else:
+            ctx_size = len(self._token_context[e].tokens)
+        row_tokens = self.tokens[e]
+        history = (
+            row_tokens if len(row_tokens) == ctx_size else row_tokens[:ctx_size]
+        )
+        for proc in inert_procs:
+            proc(history, None)
+    if updated_contexts:
+        mx.async_eval(updated_contexts)
+    return inputs, logprobs
 
 
 GenerationBatch._omlx_realign_rows = _omlx_realign_generation_batch_rows

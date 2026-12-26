@@ -296,6 +296,56 @@ class TestThinkingBudgetProcessor:
             logits = _make_logits()
             assert mx.array_equal(proc(_make_tokens(*history), logits), logits).item()
 
+    def test_done_without_start_ids_skips_token_reads(self):
+        class CountingArray:
+            def __init__(self, vals):
+                self._vals = list(vals)
+                self.reads = 0
+
+            def __len__(self):
+                return len(self._vals)
+
+            def __getitem__(self, idx):
+                self.reads += 1
+                return mx.array(self._vals[idx])
+
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=1,
+            think_start_token_ids=None,
+            start_in_thinking=True,
+        )
+        toks = CountingArray([5, 6, 7, 1])
+        logits = _make_logits()
+        forced = proc(toks, logits)
+        assert forced[0, self.THINK_END_ID].item() == 0.0
+        assert toks.reads == 0
+
+        toks._vals.append(self.THINK_END_ID)
+        out = proc(toks, logits)
+        assert mx.array_equal(out, logits)
+        assert proc._done
+        assert proc.inert_for(1)
+        reads_after_close = toks.reads
+
+        toks._vals.append(10)
+        out = proc(toks, logits)
+        assert out is logits
+        assert toks.reads == reads_after_close
+
+        idle = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=1,
+            think_start_token_ids=None,
+            start_in_thinking=False,
+        )
+        idle_toks = CountingArray([5, 6, 7])
+        assert idle.inert_for(1)
+        assert idle(idle_toks, logits) is logits
+        idle_toks._vals.append(10)
+        assert idle(idle_toks, logits) is logits
+        assert idle_toks.reads == 0
+
 
 # ---------------------------------------------------------------------------
 # ModelSettings serialization
