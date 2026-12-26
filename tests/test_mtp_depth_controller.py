@@ -970,3 +970,17 @@ def test_a_reader_measures_shallow_depths_until_room_is_known():
     assert sizer.choose(sure) > 2
     elsewhere = ConfidenceSizer(sizer.stats, 15, 7, greedy=True, context=40000, reads=True)
     assert elsewhere.choose(sure) > 2
+
+
+@pytest.mark.parametrize("cheap", [True, False])
+def test_a_draft_tree_is_grown_and_widened_where_it_pays(cheap):
+    def after(*accepted):
+        sizer = ConfidenceSizer(SizerStats(), 15, 7, reads=True, cheap_rows=cheap)
+        for count in accepted * 20:
+            sizer.note(8, count)
+        return sizer.trusts_drafts, sizer.wide_tree
+
+    assert after(0) == (False, cheap)
+    assert after(1, 1, 1, 0) == (cheap, cheap)
+    assert after(3) == (True, cheap)
+    assert after(7) == (True, True)

@@ -20,7 +20,8 @@ try:
     from mlx_vlm.models import cache as vlm_cache
 
     from omlx.custom_kernels import launch
-    from omlx.patches.mlx_lm_mtp import cache_rollback, packed_rows
+    from omlx.patches import qwen35_verify_qmm
+    from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
     from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
@@ -61,7 +62,7 @@ def _tiny_config():
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=4,
+        head_dim=8,
         max_position_embeddings=128,
         sliding_window=8,
         layer_types=["sliding_attention", "full_attention"],
@@ -244,6 +245,40 @@ def test_tiny_text_forward_and_logit_tail(applied):
     expected = expected * lm.final_logit_softcapping
     assert bool(mx.allclose(output.logits, expected))
     assert float(mx.abs(output.logits).max()) <= lm.final_logit_softcapping
+    last = model.language_model(ids, logits_to_keep=1).logits
+    assert mx.allclose(last, output.logits[:, -1:], atol=1e-5)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("seen", [3, 24])
+def test_a_lone_verify_takes_the_packed_step(applied, monkeypatch, seen):
+    muse_glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    cache_rollback.apply()
+    mx.random.seed(0)
+    model = muse_glimmer.Model(_tiny_config()).language_model
+    tokens = mx.array([[(7 * i) % 60 for i in range(seen + 9)]])
+
+    def run(armed, takes=True):
+        monkeypatch.setattr(type(model.model), "takes_spans", lambda self: takes)
+        cache = model.make_cache()
+        model(tokens[:, :seen], cache=cache)
+        qwen35_verify_qmm.set_verify_qmm_armed(armed)
+        cache_rollback.set_undo_armed(True)
+        try:
+            verified = model(tokens[:, seen : seen + 5], cache=cache).logits
+            banked = "_omlx_bank" in cache[0].__dict__
+            assert all(layer.trim(3) == 3 for layer in cache)
+            again = model(tokens[:, seen + 2 : seen + 6], cache=cache).logits
+        finally:
+            qwen35_verify_qmm.set_verify_qmm_armed(False)
+            cache_rollback.set_undo_armed(False)
+        step = model(tokens[:, seen + 6 : seen + 7], cache=cache).logits
+        assert cache[0].offset == cache[1].offset == seen + 7
+        return banked, mx.concatenate([verified, again, step], axis=1)
+
+    (banked, packed), (plain, separate) = run(True), run(False)
+    assert banked and not plain and not run(True, takes=False)[0]
+    assert mx.allclose(packed, separate, atol=1e-4)
 
 
 def test_sliding_window_decode_past_window(applied):
@@ -1174,6 +1209,64 @@ def test_span_attention_reads_the_keys_of_each_packed_rows_request(
     ).transpose(2, 1, 0, 3)
     got = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads)
     assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
+    gate = mx.random.normal((1, 17, heads * width)).astype(mx.bfloat16)
+    gated = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads, gate)
+    want = got.transpose(0, 2, 1, 3).reshape(gate.shape) * mx.sigmoid(gate)
+    assert mx.allclose(gated, want, rtol=2**-5, atol=0)
+
+
+@pytest.mark.parametrize("theta", [500000.0, 0])
+def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(6)
+    positions = mx.array([4, 5, 6, 3000, 90001])
+    norm = muse_lang.RMSNormNoScale(1e-5)
+    rows = [
+        mx.random.normal((5, heads, 1, 128)).astype(mx.bfloat16) for heads in (32, 2)
+    ]
+    want = [muse_lang._rescale(norm(rows[0]), 3.87), norm(rows[1])]
+    if theta:
+        want = [
+            mx.fast.rope(
+                x, 128, traditional=False, base=theta, scale=1.0, offset=positions
+            )
+            for x in want
+        ]
+    queries, keys = norm_kernels.queries_keys(
+        *(x.reshape(5, -1) for x in rows), (32, 2), 1e-5, 3.87, positions, theta or None
+    )
+    assert mx.allclose(queries, want[0].transpose(2, 1, 0, 3), rtol=2**-6, atol=1e-3)
+    assert mx.allclose(keys, want[1].squeeze(2), rtol=2**-6, atol=1e-3)
+
+
+@pytest.mark.parametrize("window, end", [(None, 560), (512, 573)])
+def test_span_attention_hides_the_rows_beside_a_draft_trees_path(applied, window, end):
+    if not span_attention.takes(32, 2, 128, mx.bfloat16):
+        pytest.skip("needs a GPU that runs the kernels")
+    paths = [[0]]
+    for node, parent in enumerate([0, 1, 0, 3, 3, 5, 5], start=1):
+        paths.append([*paths[parent], node])
+    bits = [sum(1 << node for node in path) for path in paths]
+    layout = draft_tree.TreeLayout(
+        mx.array([len(path) - 1 for path in paths]), mx.array(bits, dtype=mx.uint32)
+    )
+    mask = mx.zeros((8, 600), dtype=mx.bool_)
+    for row, path in enumerate(paths):
+        first = max(0, end + len(path) - window) if window else 0
+        mask[row, first:end] = True
+        mask[row, end + mx.array(path)] = True
+    mx.random.seed(5)
+    q = (3 * mx.random.normal((1, 32, 8, 128))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((1, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    v[:, :, 63] *= 100
+    exact = mx.fast.scaled_dot_product_attention(
+        *(x.astype(mx.float32) for x in (q, k, v)), scale=128**-0.5, mask=mask
+    )
+    spans = layout.spans((0,), (end,), window)
+    got = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads)
+    assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
 
 
 @pytest.mark.parametrize("cache_cls", ["BatchKVCache", "BatchRotatingKVCache"])
@@ -1196,7 +1289,7 @@ def test_batch_spans_hold_the_keys_the_mask_shows(applied, cache_cls):
         if rows is not None:
             spans = span_attention.query_spans(tuple(rows), length, window).tolist()
             for held, shown, row in zip(keys, mask, spans):
-                for query, (start, end, _) in zip(shown, row):
+                for query, (start, end, *_) in zip(shown, row):
                     visible = sorted(key for key, on in zip(held, query) if on)
                     assert sorted(held[start:end]) == visible
         if length in drops:
