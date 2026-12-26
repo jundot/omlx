@@ -616,6 +616,119 @@ def test_preflight_rejection_path_invokes_release_helper():
     assert req.request_id not in scheduler.requests
 
 
+def _force_preflight_reject(scheduler, req):
+    """Queue ``req`` and force the preflight check to reject it."""
+    from omlx.scheduler import _PreflightRejection
+
+    scheduler.requests[req.request_id] = req
+    scheduler.waiting.append(req)
+    scheduler.batch_generator = MagicMock()
+    return patch.object(
+        scheduler,
+        "_preflight_memory_check",
+        side_effect=lambda _r: _PreflightRejection(
+            message="forced rejection for test",
+            estimated_bytes=1,
+            limit_bytes=1,
+        ),
+    )
+
+
+def test_prefill_memory_rejection_defers_while_requests_are_admitted():
+    """A guard rejection next to admitted work requeues instead of erroring.
+
+    Running requests are about to free KV cache, so the request waits at the
+    head of the queue with its prefix state attached rather than failing
+    with prefill_memory_exceeded.
+    """
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1  # forces rejection
+
+    req = _make_request(65536)
+    scheduler.running["first"] = _make_request(1)
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert scheduled == []
+    assert rejected == []
+    assert list(scheduler.waiting) == [req]
+    assert req.request_id in scheduler.requests
+    assert req.prefill_memory_wait_deadline is not None
+    assert req.prefill_memory_wait_not_before > 0
+
+
+def test_prefill_memory_rejection_fails_when_idle():
+    """With nothing admitted, no future memory relief exists: reject as before."""
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+
+    req = _make_request(65536)
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert scheduled == []
+    assert len(rejected) == 1
+    assert rejected[0].request_id == req.request_id
+    assert rejected[0].finish_reason == "error"
+    assert list(scheduler.waiting) == []
+    assert req.request_id not in scheduler.requests
+    assert req.prefill_memory_wait_deadline is None
+
+
+def test_prefill_memory_defer_rejects_after_deadline():
+    """An expired wait deadline falls through to the normal rejection."""
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+
+    req = _make_request(65536)
+    req.prefill_memory_wait_deadline = float("-inf")
+    scheduler.running["first"] = _make_request(1)
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert scheduled == []
+    assert len(rejected) == 1
+    assert list(scheduler.waiting) == []
+    assert req.request_id not in scheduler.requests
+
+
+def test_prefill_memory_wait_throttles_guard_retries():
+    """Inside the retry interval the head request is not re-evaluated."""
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+
+    req = _make_request(65536)
+    scheduler.running["first"] = _make_request(1)
+
+    with (
+        _force_preflight_reject(scheduler, req) as check,
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduler._schedule_waiting()
+        assert check.call_count == 1
+        scheduler._schedule_waiting()
+        # Still inside _PREFILL_MEMORY_WAIT_RETRY_SECONDS: the throttled head
+        # breaks the pass before the guard runs again.
+        assert check.call_count == 1
+        assert list(scheduler.waiting) == [req]
+
+
 def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):
     paged = PagedCacheManager(
         block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100

@@ -5713,6 +5713,14 @@ class Scheduler:
     _MAX_PREFILL_EVICTION_RETRIES = 2
     # A sized offload slot release reaches the floor in at most four steps.
     _MAX_OFFLOAD_SLOT_PAUSES = 4
+    # Seconds a prefill memory-guard rejection may wait for admitted
+    # requests to finish and free KV cache before it fails. Long enough for
+    # a typical decode batch to drain; bounded so a request that can never
+    # fit still errors instead of queueing forever.
+    _PREFILL_MEMORY_WAIT_SECONDS = 300.0
+    # Minimum interval between guard re-evaluations for a waiting request.
+    # Each retry re-runs prefix-cache preparation, so it is throttled.
+    _PREFILL_MEMORY_WAIT_RETRY_SECONDS = 1.0
 
     def _offload_slot_pause(self, request_id: str, request: Any) -> bool:
         """True when this pause's ladder will release MoE offload slots.
@@ -11767,6 +11775,8 @@ class Scheduler:
                 continue
             if self._should_defer_for_ssd_prefetch(request):
                 continue
+            if self._prefill_memory_wait_pending(request):
+                continue
             del self.waiting[index]
             self.waiting.appendleft(request)
             return True
@@ -14480,6 +14490,7 @@ class Scheduler:
             if (
                 self._should_defer_for_live_prefix(request)
                 or self._should_defer_for_ssd_prefetch(request)
+                or self._prefill_memory_wait_throttled(request)
             ) and not self._promote_past_deferred_head(pinned):
                 break
 
@@ -14529,6 +14540,8 @@ class Scheduler:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
             except PrefillMemoryExceededError as e:
+                if self._defer_for_prefill_memory(request):
+                    break
                 logger.warning(
                     "Request %s rejected by prefill memory guard before its "
                     "cached prefix was restored: %s",
@@ -14687,6 +14700,8 @@ class Scheduler:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
             if preflight_rejection is not None:
+                if self._defer_for_prefill_memory(request):
+                    break
                 logger.warning(
                     f"Request {request.request_id} rejected by prefill "
                     f"memory guard: {preflight_rejection.message}"
@@ -16937,6 +16952,50 @@ class Scheduler:
             request.request_id,
             eviction.reason,
         )
+
+    def _prefill_memory_wait_pending(self, request: "Request") -> bool:
+        """True while a memory-guard defer is inside its wait deadline."""
+        deadline = request.prefill_memory_wait_deadline
+        return deadline is not None and time.monotonic() < deadline
+
+    def _prefill_memory_wait_throttled(self, request: "Request") -> bool:
+        """True while a memory-waiting request is inside its retry interval."""
+        return self._prefill_memory_wait_pending(
+            request
+        ) and time.monotonic() < request.prefill_memory_wait_not_before
+
+    def _defer_for_prefill_memory(self, request: "Request") -> bool:
+        """Requeue a memory-guard rejection while admitted work may free memory.
+
+        Mirrors _pause_for_prefill_eviction: prefix-cache state (prompt_cache,
+        block_table, cached_tokens, remaining_tokens) stays attached so the
+        retry resumes the cached prefix instead of prefilling cold. Returns
+        False — the caller emits the usual rejection — when nothing is
+        admitted (no future memory relief) or the wait deadline has passed.
+        """
+        admitted = self._num_admitted_requests()
+        if admitted == 0:
+            return False
+        now = time.monotonic()
+        deadline = request.prefill_memory_wait_deadline
+        if deadline is None:
+            deadline = now + self._PREFILL_MEMORY_WAIT_SECONDS
+            request.prefill_memory_wait_deadline = deadline
+        elif now >= deadline:
+            return False
+        request.prefill_memory_wait_not_before = (
+            now + self._PREFILL_MEMORY_WAIT_RETRY_SECONDS
+        )
+        request.status = RequestStatus.WAITING
+        request.batch_uid = None
+        self.waiting.appendleft(request)
+        logger.info(
+            "Request %s deferred by prefill memory guard; "
+            "retrying while %d request(s) are admitted",
+            request.request_id,
+            admitted,
+        )
+        return True
 
     def step(self) -> SchedulerOutput:
         """
