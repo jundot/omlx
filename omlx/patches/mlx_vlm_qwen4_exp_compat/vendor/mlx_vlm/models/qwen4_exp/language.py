@@ -3606,15 +3606,22 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
 
     def _reads_blocks_in_place(self, cache) -> bool:
+        if type(cache) is not QSAKVCache:
+            return False
+        source = (
+            cache._index_keys
+            if cache._index_keys is not None
+            else cache._pooled_index_keys
+        )
         return (
-            type(cache) is QSAKVCache
-            and cache._index_keys is not None
+            source is not None
+            and cache.keys is not None
             and qsa_rows.takes(
                 self.num_attention_heads,
                 self.num_key_value_heads,
                 self.head_dim,
                 self.indexer.compress_ratio,
-                cache._index_keys.dtype,
+                cache.keys.dtype,
             )
         )
 
@@ -3636,7 +3643,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 or tuple(position_ids.shape) in ((1, rows), (3, 1, rows))
             )
             and isinstance(cache.offset, int)
-            and cache._index_offset == cache.offset
+            and cache.indexer_aligned_with(cache.offset)
             and (cache.offset + rows) // indexer.compress_ratio > indexer.block_topk
         )
 
