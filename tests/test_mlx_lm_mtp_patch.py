@@ -8369,3 +8369,14 @@ def test_min_p_draft_reports_the_cut_distribution_it_drew_from():
     want = want - mx.logsumexp(want, axis=-1, keepdims=True)
     assert mx.allclose(mx.exp(logq), mx.exp(want[:, ids]), atol=1e-6).item()
     assert mx.isfinite(want[0, token]).all().item()
+
+
+def test_dense_qwen35_text_runtime_opts_into_row_exact_verify():
+    from mlx_lm.models import qwen3_5 as q35_lm
+
+    from omlx.patches.mlx_lm_mtp import qwen35_model
+
+    qwen35_model.apply()
+
+    model = q35_lm.TextModel.__new__(q35_lm.TextModel)
+    assert bg._row_exact_verify(model) is True
