@@ -85,6 +85,7 @@ from .qsa_fast import (
     decode_block_selection_mask,
     decode_block_selection_masks_rows,
     decode_block_selection_scores_masks,
+    indexer_products,
     masked_decode_sdpa,
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
@@ -2391,14 +2392,15 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
             if fused_mask is not None:
                 return fused_mask.reshape(1, 1, 1, key_len)
+        if batch == 1 and seq_len == 1 and past_len == key_len - 1:
+            scores = indexer_products(query[:, :, 0], pooled_keys)[:, :, None]
+            return self.aligned_row_mask(scores, key_len)
         pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
         scores = query.astype(mx.float32) @ pooled_keys.astype(mx.float32).transpose(
             0, 1, 3, 2
         )
-        if batch == 1 and seq_len == 1 and past_len == key_len - 1:
-            return self.aligned_row_mask(scores, key_len)
         return self._selection_mask(
             scores, past_len, key_len, key_len // self.compress_ratio
         )
@@ -3322,11 +3324,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries.dtype, indexer.n_heads, indexer.head_dim, length
             ):
                 max_blocks = n_last // indexer.compress_ratio
-                pooled_keys = mx.expand_dims(
-                    raw_pooled_keys[:, :max_blocks], axis=1
-                ).astype(mx.float32)
-                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
-                    0, 1, 3, 2
+                all_scores = mx.unflatten(
+                    indexer_products(
+                        index_queries.flatten(1, 2), raw_pooled_keys[:, :max_blocks]
+                    ),
+                    1,
+                    index_queries.shape[1:3],
                 )
                 masks_2d = decode_block_selection_masks_rows(
                     all_scores,
@@ -3336,16 +3339,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     block_topk=indexer.block_topk,
                 )
         if masks_2d is None:
-            pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
             row_masks = []
             for row in range(length):
                 key_tokens = past_len + row + 1
                 blocks = key_tokens // indexer.compress_ratio
-                # A contiguous one-row FP32 query, as the serial step builds it: a
-                # strided row view takes another matmul kernel (other FP32 sums).
-                scores = index_queries[:, :, row : row + 1].astype(
-                    mx.float32
-                ) @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                scores = indexer_products(
+                    index_queries[:, :, row], raw_pooled_keys[:, :blocks]
+                )[:, :, None]
                 row_masks.append(indexer.aligned_row_mask(scores, key_tokens))
             if all(m.dtype == mx.bool_ and m.shape == (1, 1, 1, past_len + r + 1) for r, m in enumerate(row_masks)):
                 padded = [

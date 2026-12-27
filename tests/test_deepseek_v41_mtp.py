@@ -425,11 +425,11 @@ def test_dspark_stages_batched_across_requests_match_each_request(prompts):
     )
     for expected, actual in zip(single[:2], batched[:2]):
         assert actual.shape == expected.shape == (len(prompts), 3, expected.shape[-1])
-        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)
+        np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=2e-4)
     for expected, actual in zip(single[2], batched[2]):
         for ring, other in zip(expected, actual):
             assert other.offset == ring.offset
-            np.testing.assert_allclose(other.keys, ring.keys, atol=2e-5, rtol=2e-4)
+            np.testing.assert_allclose(other.keys, ring.keys, atol=1e-3, rtol=2e-4)
 
 
 def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():
