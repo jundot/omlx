@@ -67,6 +67,77 @@ using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
 """
 
+_DENSE_ROWS = r"""
+    const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
+    const device bfloat* kb = (const device bfloat*)k + kvh * k_strides[1] + dh * 128 + fcol;
+    const device bfloat* vb = (const device bfloat*)v + kvh * v_strides[1] + dh * 128 + fcol;
+    #define K_ROW8(r, jj) (*(const device vec<bfloat, 8>*)(kb + (krow[r] * skl + 32 * (jj))))
+    #define V_ROW8(r, id) (*(const device vec<bfloat, 8>*)(vb + (krow[r] * svl + 16 * (id))))
+"""
+
+_AFFINE_HEADER = r"""
+template <int BITS>
+inline vec<bfloat, 8> qsa_row8(const device uint* w, float s, float z) {
+  float4 a, b;
+  if (BITS == 4) {
+    const uint4 x = uint4(w[0]);
+    a = float4((x >> uint4(0, 4, 8, 12)) & 15u);
+    b = float4((x >> uint4(16, 20, 24, 28)) & 15u);
+  } else {
+    a = float4(as_type<uchar4>(w[0]));
+    b = float4(as_type<uchar4>(w[1]));
+  }
+  a = a * s + z;
+  b = b * s + z;
+  vec<bfloat, 8> r;
+  UNROLL for (short i = 0; i < 4; ++i) {
+    r[i] = bfloat(a[i]);
+    r[4 + i] = bfloat(b[i]);
+  }
+  return r;
+}
+"""
+
+_AFFINE_ROWS = r"""
+    constexpr int PW = 32 / BITS;
+    const int d0 = dh * 128 + fcol;
+    const device uint* kwp = (const device uint*)kw + kvh * kw_strides[1];
+    const device bfloat* ksp = (const device bfloat*)ks + kvh * ks_strides[1];
+    const device bfloat* kzp = (const device bfloat*)kz + kvh * kz_strides[1];
+    const device uint* vwp = (const device uint*)vw + kvh * vw_strides[1];
+    const device bfloat* vsp = (const device bfloat*)vs + kvh * vs_strides[1];
+    const device bfloat* vzp = (const device bfloat*)vz + kvh * vz_strides[1];
+    const uint kwl = uint(kw_strides[2]), ksl = uint(ks_strides[2]), kzl = uint(kz_strides[2]);
+    const uint vwl = uint(vw_strides[2]), vsl = uint(vs_strides[2]), vzl = uint(vz_strides[2]);
+    #define K_WORDS(r, jj) (kwp + (krow[r] * kwl + uint(d0 + 32 * (jj)) / PW))
+    #define V_WORDS(r, id) (vwp + (krow[r] * vwl + uint(d0 + 16 * (id)) / PW))
+"""
+
+_AFFINE_LOADS = {
+    8: r"""
+    #define K_ROW8(r, jj) qsa_row8<BITS>(K_WORDS(r, jj), float(ksp[krow[r] * ksl + uint(d0 + 32 * (jj)) / 64]), float(kzp[krow[r] * kzl + uint(d0 + 32 * (jj)) / 64]))
+    #define V_ROW8(r, id) qsa_row8<BITS>(V_WORDS(r, id), float(vsp[krow[r] * vsl + uint(d0 + 16 * (id)) / 64]), float(vzp[krow[r] * vzl + uint(d0 + 16 * (id)) / 64]))
+""",
+    4: r"""
+    #define K_ROW8(r, jj) qsa_row8<BITS>(K_WORDS(r, jj), ks_step[r][(jj) >> 1], kz_step[r][(jj) >> 1])
+    #define V_ROW8(r, id) qsa_row8<BITS>(V_WORDS(r, id), vs_step[r][(id) >> 2], vz_step[r][(id) >> 2])
+""",
+}
+_AFFINE_STEP = {
+    8: "",
+    4: r"""      float ks_step[4][2], kz_step[4][2], vs_step[4][2], vz_step[4][2];
+      UNROLL for (short r = 0; r < 4; ++r) {
+        UNROLL for (short g = 0; g < 2; ++g) {
+          const uint at = uint(d0) / 64 + g;
+          ks_step[r][g] = float(ksp[krow[r] * ksl + at]);
+          kz_step[r][g] = float(kzp[krow[r] * kzl + at]);
+          vs_step[r][g] = float(vsp[krow[r] * vsl + at]);
+          vz_step[r][g] = float(vzp[krow[r] * vzl + at]);
+        }
+      }
+""",
+}
+
 _ATTN_SOURCE = r"""
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
@@ -106,11 +177,8 @@ _ATTN_SOURCE = r"""
     // feeds both fragments. Q and K share the permutation (only the Q K^T
     // summation order changes); O undoes V's at the store.
     const int64_t sqh = q_strides[1], sql = q_strides[2];
-    const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
     const short fcol = 2 * fn;
-    const device bfloat* kb = (const device bfloat*)k + kvh * k_strides[1] + dh * 128 + fcol;
-    const device bfloat* vb = (const device bfloat*)v + kvh * v_strides[1] + dh * 128 + fcol;
-    const device bfloat* qp0 = (const device bfloat*)q + h0 * sqh + tq * sql + dh * 128 + fcol;
+@KV_ROWS@    const device bfloat* qp0 = (const device bfloat*)q + h0 * sqh + tq * sql + dh * 128 + fcol;
     const device bfloat* qp1 = (const device bfloat*)q + h1 * sqh + tq * sql + dh * 128 + fcol;
     const device int* blk = sel + size_t(tq) * TOPK;
 
@@ -178,7 +246,7 @@ _ATTN_SOURCE = r"""
         fetch((step + 1) * SB);
       }
 
-      // S = Q K^T over this half of D: one 16x32x32 op per 32 head dims.
+@STEP_ROWS@      // S = Q K^T over this half of D: one 16x32x32 op per 32 head dims.
       auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
       UNROLL for (short i = 0; i < 16; ++i) {
         s_ct[i] = 0.0f;
@@ -186,10 +254,10 @@ _ATTN_SOURCE = r"""
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
         const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
-        const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
-        const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
-        const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
-        const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
+        const vec<bfloat, 8> a0 = K_ROW8(0, jj);
+        const vec<bfloat, 8> a1 = K_ROW8(1, jj);
+        const vec<bfloat, 8> a2 = K_ROW8(2, jj);
+        const vec<bfloat, 8> a3 = K_ROW8(3, jj);
         UNROLL for (short j = 0; j < 4; ++j) {
           qa_ct[j] = qa[j];
           qa_ct[4 + j] = qb[j];
@@ -289,8 +357,8 @@ _ATTN_SOURCE = r"""
           }
         }
         UNROLL for (short id = 0; id < TDH; id += 2) {
-          const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
-          const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
+          const vec<bfloat, 8> ra = V_ROW8(2 * f, id);
+          const vec<bfloat, 8> rb = V_ROW8(2 * f + 1, id);
           UNROLL for (short j = 0; j < 4; ++j) {
             vb_ct[j] = ra[j];
             vb_ct[4 + j] = rb[j];
@@ -357,13 +425,21 @@ _ATTN_SOURCE = r"""
 
 
 @functools.lru_cache(maxsize=None)
-def _attn_kernel():
+def _attn_kernel(bits: int | None = None):
+    if bits is None:
+        kv = ["k", "v"]
+        rows, step, header = _DENSE_ROWS, "", _ATTN_HEADER
+    else:
+        kv = ["kw", "ks", "kz", "vw", "vs", "vz"]
+        rows = _AFFINE_ROWS + _AFFINE_LOADS[bits]
+        step, header = _AFFINE_STEP[bits], _ATTN_HEADER + _AFFINE_HEADER
     return mx.fast.metal_kernel(
-        name="omlx_qwen4_qsa_nax_query_attention",
-        input_names=["q", "k", "v", "sel", "params", "scale"],
+        name="omlx_qwen4_qsa_nax_query_attention"
+        + ("" if bits is None else f"_affine{bits}"),
+        input_names=["q", *kv, "sel", "params", "scale"],
         output_names=["out"],
-        source=_ATTN_SOURCE,
-        header=_ATTN_HEADER,
+        source=_ATTN_SOURCE.replace("@KV_ROWS@", rows).replace("@STEP_ROWS@", step),
+        header=header,
         ensure_row_contiguous=False,
     )
 
@@ -386,9 +462,33 @@ def sparse_gqa_attention(
     the native kernel.
     """
 
+    return _attend(
+        queries, (keys, values), keys.shape, selected_blocks, q_offset, scale, None
+    )
+
+
+def sparse_gqa_attention_affine(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array, mx.array],
+    values: tuple[mx.array, mx.array, mx.array],
+    selected_blocks: mx.array,
+    *,
+    q_offset: int,
+    bits: int,
+    scale: float | None = None,
+) -> mx.array:
+    """:func:`sparse_gqa_attention` over MLX affine-quantized (group 64) K/V."""
+    if bits not in (4, 8):
+        raise ValueError("affine QSA K/V must be 4 or 8 bit")
+    return _attend(
+        queries, (*keys, *values), keys[0].shape, selected_blocks, q_offset, scale, bits
+    )
+
+
+def _attend(queries, kv, key_shape, selected_blocks, q_offset, scale, bits):
     lq = queries.shape[2]
-    kl = keys.shape[2]
-    gqa = queries.shape[1] // keys.shape[1]
+    kv_heads, kl = key_shape[1], key_shape[2]
+    gqa = queries.shape[1] // kv_heads
     if scale is None:
         scale = HEAD_DIM**-0.5
     sel = selected_blocks.reshape(lq, TOPK)
@@ -397,22 +497,13 @@ def sparse_gqa_attention(
     sel = mx.contiguous(sel)
     pt, terms = _PV_MODES[PV_MODE]
     params = mx.array([q_offset, kl], dtype=mx.int32)
-    (out,) = _attn_kernel()(
-        inputs=[
-            queries,
-            keys,
-            values,
-            sel,
-            params,
-            mx.array([scale], dtype=mx.float32),
-        ],
-        template=[
-            ("GQA", gqa),
-            ("TOPK", TOPK),
-            ("PT", pt),
-            ("PV_TERMS", terms),
-        ],
-        grid=(lq * 64, keys.shape[1], 1),
+    template = [("GQA", gqa), ("TOPK", TOPK), ("PT", pt), ("PV_TERMS", terms)]
+    if bits is not None:
+        template.append(("BITS", bits))
+    (out,) = _attn_kernel(bits)(
+        inputs=[queries, *kv, sel, params, mx.array([scale], dtype=mx.float32)],
+        template=template,
+        grid=(lq * 64, kv_heads, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(1, lq, queries.shape[1], HEAD_DIM)],
         output_dtypes=[queries.dtype],

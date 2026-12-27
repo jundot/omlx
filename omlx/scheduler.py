@@ -18157,6 +18157,7 @@ class Scheduler:
 
             kv_bytes_per_token = None
             qsa_kv_dtype_size = None
+            qsa_kv_bits = None
             if estimate_qwen4_exp_kv_bytes_per_token is not None:
                 qsa_kv_dtype_size = base_dtype_size
                 if (
@@ -18169,9 +18170,9 @@ class Scheduler:
                     and isinstance(head_dim, int)
                     and head_dim > 0
                 ):
-                    qsa_bits = int(round(float(self._turboquant_kv_bits)))
+                    qsa_kv_bits = int(round(float(self._turboquant_kv_bits)))
                     quant_dtype_size = (
-                        (head_dim * qsa_bits + 31) // 32 * 4
+                        (head_dim * qsa_kv_bits + 31) // 32 * 4
                         + 2 * max(1, head_dim // 64) * base_dtype_size
                     ) / head_dim
                     qsa_count = sum(1 for c in cache_list_for_tq if _is_qsa_kv_cache(c))
@@ -18208,6 +18209,7 @@ class Scheduler:
                     compute_dtype_size=base_dtype_size,
                     wsdpa_dtype_supported=_dtype_matches(model_dtype, mx.bfloat16),
                     kv_dtype_size=qsa_kv_dtype_size,
+                    kv_bits=qsa_kv_bits,
                 )
                 if make_prefill_memory_profile is not None
                 else None

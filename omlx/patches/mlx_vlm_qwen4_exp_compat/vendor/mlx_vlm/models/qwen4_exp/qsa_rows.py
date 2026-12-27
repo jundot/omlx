@@ -138,7 +138,128 @@ _SELECT = """
     }
 """
 
-_ATTEND = LANE + """
+_DENSE_KV_INIT = """
+    const device ushort* key = (const device ushort*)keys + (size_t)kv * keys_strides[1] + 32 * r;
+    const device ushort* value =
+        (const device ushort*)values + (size_t)kv * values_strides[1] + 64 * c;
+"""
+
+_DENSE_K_DOT = """
+            const device uint4* k =
+                (const device uint4*)(key + ((size_t)block * RATIO + token.x) * keys_strides[2]);
+            s[g] = 0;
+            UNROLL for (int i = 0; i < 4; i++) {
+                const uint4 even = k[i], odd = k[keys_strides[2] / 8 + i];
+                UNROLL for (int j = 0; j < 4; j++) {
+                    const vec<W, 2> x = pair<T, W>(even[j]), y = pair<T, W>(odd[j]);
+                    mma<W, W>(s[g], q[8 * i + 2 * j], vec<W, 2>(x.x, y.x));
+                    mma<W, W>(s[g], q[8 * i + 2 * j + 1], vec<W, 2>(x.y, y.y));
+                }
+            }
+"""
+
+_DENSE_V_ACCUM = """
+            const device uint4* v = (const device uint4*)(value + (size_t)token * values_strides[2]);
+            UNROLL for (int i = 0; i < 8; i++) {
+                const uint4 word = v[i];
+                UNROLL for (int j = 0; j < 4; j++)
+                    mma<float, W>(o[4 * i + j], s[g], ranged<T, W>(word[j]));
+            }
+"""
+
+_AFFINE_HEADER = HEADER + """
+template <typename T, typename W>
+inline vec<W, 2> affine_pair(float a, float b) {
+    return pair<T, W>(as_type<uint>(vec<T, 2>(T(a), T(b))));
+}
+
+template <typename T, typename W>
+inline vec<W, 2> affine_ranged(float a, float b) {
+    return ranged<T, W>(as_type<uint>(vec<T, 2>(T(a), T(b))));
+}
+"""
+
+_AFFINE_KV_INIT = """
+    const device uint* kwp = (const device uint*)kw + (size_t)kv * kw_strides[1] + (size_t)r * BITS;
+    const device T* ksp = (const device T*)ks + (size_t)kv * ks_strides[1] + (r >> 1);
+    const device T* kbp = (const device T*)kb + (size_t)kv * kb_strides[1] + (r >> 1);
+    const device uint* vwp = (const device uint*)vw + (size_t)kv * vw_strides[1] + (size_t)c * (2 * BITS);
+    const device T* vsp = (const device T*)vs + (size_t)kv * vs_strides[1] + c;
+    const device T* vbp = (const device T*)vb + (size_t)kv * vb_strides[1] + c;
+    const size_t kwl = kw_strides[2], ksl = ks_strides[2], kbl = kb_strides[2];
+    const size_t vwl = vw_strides[2], vsl = vs_strides[2], vbl = vb_strides[2];
+"""
+
+_AFFINE_K_DOT = """
+            const size_t k0 = (size_t)min(block * RATIO + token.x, seen - 1);
+            const size_t k1 = (size_t)min(block * RATIO + token.y, seen - 1);
+            const float se = float(ksp[k0 * ksl]), be = float(kbp[k0 * kbl]);
+            const float so = float(ksp[k1 * ksl]), bo = float(kbp[k1 * kbl]);
+            const device uint4* ke = (const device uint4*)(kwp + k0 * kwl);
+            const device uint4* ko = (const device uint4*)(kwp + k1 * kwl);
+            s[g] = 0;
+            if (BITS == 4) {
+                const uint4 we = ke[0], wo = ko[0];
+                UNROLL for (int i = 0; i < 4; i++) {
+                    const uint ew = we[i], ow = wo[i];
+                    UNROLL for (int j = 0; j < 4; j++) {
+                        const float2 ef = float2((ew >> (8 * j)) & 15u, (ew >> (8 * j + 4)) & 15u) * se + be;
+                        const float2 of = float2((ow >> (8 * j)) & 15u, (ow >> (8 * j + 4)) & 15u) * so + bo;
+                        const vec<W, 2> x = affine_pair<T, W>(ef.x, ef.y);
+                        const vec<W, 2> y = affine_pair<T, W>(of.x, of.y);
+                        mma<W, W>(s[g], q[8 * i + 2 * j], vec<W, 2>(x.x, y.x));
+                        mma<W, W>(s[g], q[8 * i + 2 * j + 1], vec<W, 2>(x.y, y.y));
+                    }
+                }
+            } else {
+                UNROLL for (int p = 0; p < 2; p++) {
+                    const uint4 we = ke[p], wo = ko[p];
+                    UNROLL for (int w = 0; w < 4; w++) {
+                        const float4 ef = float4(as_type<uchar4>(we[w])) * se + be;
+                        const float4 of = float4(as_type<uchar4>(wo[w])) * so + bo;
+                        const vec<W, 2> x0 = affine_pair<T, W>(ef.x, ef.y);
+                        const vec<W, 2> y0 = affine_pair<T, W>(of.x, of.y);
+                        const vec<W, 2> x1 = affine_pair<T, W>(ef.z, ef.w);
+                        const vec<W, 2> y1 = affine_pair<T, W>(of.z, of.w);
+                        const int base = 16 * p + 4 * w;
+                        mma<W, W>(s[g], q[base], vec<W, 2>(x0.x, y0.x));
+                        mma<W, W>(s[g], q[base + 1], vec<W, 2>(x0.y, y0.y));
+                        mma<W, W>(s[g], q[base + 2], vec<W, 2>(x1.x, y1.x));
+                        mma<W, W>(s[g], q[base + 3], vec<W, 2>(x1.y, y1.y));
+                    }
+                }
+            }
+"""
+
+_AFFINE_V_ACCUM = """
+            const float sv = float(vsp[(size_t)token * vsl]), bv = float(vbp[(size_t)token * vbl]);
+            const device uint4* vp = (const device uint4*)(vwp + (size_t)token * vwl);
+            if (BITS == 4) {
+                UNROLL for (int p = 0; p < 2; p++) {
+                    const uint4 vw4 = vp[p];
+                    UNROLL for (int w = 0; w < 4; w++) {
+                        const uint bits = vw4[w];
+                        const int base = 16 * p + 4 * w;
+                        UNROLL for (int j = 0; j < 4; j++) {
+                            const float2 vf = float2((bits >> (8 * j)) & 15u, (bits >> (8 * j + 4)) & 15u) * sv + bv;
+                            mma<float, W>(o[base + j], s[g], affine_ranged<T, W>(vf.x, vf.y));
+                        }
+                    }
+                }
+            } else {
+                UNROLL for (int p = 0; p < 4; p++) {
+                    const uint4 vw4 = vp[p];
+                    UNROLL for (int w = 0; w < 4; w++) {
+                        const float4 vf = float4(as_type<uchar4>(vw4[w])) * sv + bv;
+                        const int base = 8 * p + 2 * w;
+                        mma<float, W>(o[base], s[g], affine_ranged<T, W>(vf.x, vf.y));
+                        mma<float, W>(o[base + 1], s[g], affine_ranged<T, W>(vf.z, vf.w));
+                    }
+                }
+            }
+"""
+
+_ATTEND_BODY = LANE + """
     constexpr int STEP = 2 * FRAGMENTS, STEPS = TOPK / STEP + 1;
     constexpr int STEPS_A_SPLIT = (STEPS + SPLITS - 1) / SPLITS;
     const int split = threadgroup_position_in_grid.x;
@@ -148,10 +269,7 @@ _ATTEND = LANE + """
     const device uint* list = selected + (size_t)row * TOPK;
     const device ushort* query = (const device ushort*)queries
         + (size_t)(8 * kv + r) * queries_strides[1] + (size_t)row * queries_strides[2] + 64 * c;
-    const device ushort* key = (const device ushort*)keys + (size_t)kv * keys_strides[1] + 32 * r;
-    const device ushort* value =
-        (const device ushort*)values + (size_t)kv * values_strides[1] + 64 * c;
-    vec<W, 2> q[32];
+@KV_INIT@    vec<W, 2> q[32];
     float2 o[32];
     UNROLL for (int f = 0; f < 32; f++) {
         q[f] = pair<T, W>(uint(query[f]) | uint(query[32 + f]) << 16);
@@ -166,18 +284,7 @@ _ATTEND = LANE + """
             const int slot = at + 2 * g + (c >> 1);
             const int block = slot < blocks ? int(list[slot]) : slot < slots ? complete : 0;
             const int2 token = 2 * (c & 1) + int2(0, 1);
-            const device uint4* k =
-                (const device uint4*)(key + ((size_t)block * RATIO + token.x) * keys_strides[2]);
-            s[g] = 0;
-            UNROLL for (int i = 0; i < 4; i++) {
-                const uint4 even = k[i], odd = k[keys_strides[2] / 8 + i];
-                UNROLL for (int j = 0; j < 4; j++) {
-                    const vec<W, 2> x = pair<T, W>(even[j]), y = pair<T, W>(odd[j]);
-                    mma<W, W>(s[g], q[8 * i + 2 * j], vec<W, 2>(x.x, y.x));
-                    mma<W, W>(s[g], q[8 * i + 2 * j + 1], vec<W, 2>(x.y, y.y));
-                }
-            }
-            const bool2 visible = bool2(slot < blocks) || (bool2(slot < slots) && token < tail);
+@K_DOT@            const bool2 visible = bool2(slot < blocks) || (bool2(slot < slots) && token < tail);
             s[g] = select(float2(-INFINITY), s[g] * scale[0], visible);
             best = max(best, max(s[g].x, s[g].y));
         }
@@ -197,15 +304,20 @@ _ATTEND = LANE + """
             const int slot = at + 2 * g + (r >> 2);
             const int block = slot < blocks ? int(list[slot]) : slot < slots ? complete : 0;
             const int token = min(block * RATIO + (r & 3), seen - 1);
-            const device uint4* v = (const device uint4*)(value + (size_t)token * values_strides[2]);
-            UNROLL for (int i = 0; i < 8; i++) {
-                const uint4 word = v[i];
-                UNROLL for (int j = 0; j < 4; j++)
-                    mma<float, W>(o[4 * i + j], s[g], ranged<T, W>(word[j]));
-            }
-        }
+@V_ACCUM@        }
     }
 """
+
+_ATTEND = (
+    _ATTEND_BODY.replace("@KV_INIT@", _DENSE_KV_INIT)
+    .replace("@K_DOT@", _DENSE_K_DOT)
+    .replace("@V_ACCUM@", _DENSE_V_ACCUM)
+)
+_ATTEND_AFFINE = (
+    _ATTEND_BODY.replace("@KV_INIT@", _AFFINE_KV_INIT)
+    .replace("@K_DOT@", _AFFINE_K_DOT)
+    .replace("@V_ACCUM@", _AFFINE_V_ACCUM)
+)
 
 _STORE_ROW = """
     device T* out = output + ((size_t)row * HEADS * KV_HEADS + 8 * kv + r) * 256 + 64 * c;
@@ -259,6 +371,18 @@ def _kernel(name, inputs, outputs, source, row, header="", contiguous=True):
 
 
 _ATTEND_INPUTS = ["queries", "keys", "values", "selected", "first_seen", "scale"]
+_ATTEND_AFFINE_INPUTS = [
+    "queries",
+    "kw",
+    "ks",
+    "kb",
+    "vw",
+    "vs",
+    "vb",
+    "selected",
+    "first_seen",
+    "scale",
+]
 _score = _kernel(
     "score",
     ["queries", "pooled", "scores_width"],
@@ -296,6 +420,24 @@ _attend_split = _kernel(
     _ATTEND + _STORE_SPLIT,
     "threadgroup_position_in_grid",
     HEADER,
+    contiguous=False,
+)
+_attend_affine = _kernel(
+    "attend_affine",
+    _ATTEND_AFFINE_INPUTS,
+    ["output"],
+    _ATTEND_AFFINE + _STORE_ROW,
+    "threadgroup_position_in_grid",
+    _AFFINE_HEADER,
+    contiguous=False,
+)
+_attend_affine_split = _kernel(
+    "attend_affine_split",
+    _ATTEND_AFFINE_INPUTS,
+    ["parts", "tops"],
+    _ATTEND_AFFINE + _STORE_SPLIT,
+    "threadgroup_position_in_grid",
+    _AFFINE_HEADER,
     contiguous=False,
 )
 _combine = _kernel(
@@ -378,6 +520,40 @@ def attend_blocks(
 
     ``prompt`` keeps a row in one simdgroup, for launches with many rows.
     """
+    return _attend_blocks(
+        queries, (keys, values), selected, past, scale, prompt=prompt, bits=None
+    )
+
+
+def attend_blocks_affine(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array, mx.array],
+    values: tuple[mx.array, mx.array, mx.array],
+    selected: mx.array,
+    past: int,
+    scale: float,
+    *,
+    bits: int,
+    prompt: bool = False,
+) -> mx.array:
+    """:func:`attend_blocks` over MLX affine-quantized (group 64) K/V."""
+    if bits not in (4, 8):
+        raise ValueError("affine QSA K/V must be 4 or 8 bit")
+    return _attend_blocks(
+        queries, (*keys, *values), selected, past, scale, prompt=prompt, bits=bits
+    )
+
+
+def _attend_blocks(
+    queries: mx.array,
+    kv: tuple[mx.array, ...],
+    selected: mx.array,
+    past: int,
+    scale: float,
+    *,
+    prompt: bool,
+    bits: int | None,
+) -> mx.array:
     rows, topk = selected.shape
     dtype = queries.dtype
     splits = 1 if prompt else _DECODE_SPLITS
@@ -391,11 +567,12 @@ def attend_blocks(
         ("SPLITS", splits),
         ("FRAGMENTS", 4 if prompt else 2),
     ]
+    if bits is not None:
+        template.append(("BITS", bits))
     launch = {
         "inputs": [
             queries,
-            keys,
-            values,
+            *kv,
             selected,
             mx.array([past + 1], dtype=mx.int32),
             mx.array([scale], dtype=mx.float32),
@@ -406,8 +583,10 @@ def attend_blocks(
     }
     shape = (1, rows, _HEADS * _KV_HEADS, _DIM)
     if prompt:
-        return _attend(**launch, output_shapes=[shape], output_dtypes=[dtype])[0]
-    parts, tops = _attend_split(
+        kernel = _attend if bits is None else _attend_affine
+        return kernel(**launch, output_shapes=[shape], output_dtypes=[dtype])[0]
+    kernel = _attend_split if bits is None else _attend_affine_split
+    parts, tops = kernel(
         **launch,
         output_shapes=[
             (rows, _KV_HEADS * splits, _HEADS, _DIM),

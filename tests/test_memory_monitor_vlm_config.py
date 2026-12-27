@@ -194,7 +194,8 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     assert gathered < 12 * 1024**3
 
 
-def test_qwen4_affine8_admission_prices_packed_qsa_kv():
+def test_qwen4_affine8_admission_prices_packed_qsa_kv(monkeypatch):
+    monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: False)
     config = SimpleNamespace(
         model_type="qwen4_exp",
         num_hidden_layers=40,
@@ -227,12 +228,25 @@ def test_qwen4_affine8_admission_prices_packed_qsa_kv():
     assert sched.memory_monitor.is_qwen4_gathered_prefill_profile() is True
     per_token = 9 * 2 * 2 * 272 + 2 * 2 * 512 + 10 * 280
     assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == per_token * 1000
-    dequantized_layer = 2 * 2 * 256 * 2 * 131_072
+    assert (
+        sched.memory_monitor.estimate_chunk_transient_bytes(
+            32, 16_384, gathered_core=True
+        )
+        > 2 * 2 * 256 * 2 * 16_384
+    )
     assert (
         sched.memory_monitor.estimate_chunk_transient_bytes(
             32, 131_072, gathered_core=True
         )
-        > dequantized_layer
+        < 2 * 2 * 256 * 2 * 131_072
+    )
+    config.num_attention_heads = 24
+    sched._set_model_info_for_monitor()
+    assert (
+        sched.memory_monitor.estimate_chunk_transient_bytes(
+            32, 131_072, gathered_core=True
+        )
+        > 2 * 2 * 256 * 2 * 131_072
     )
 
 

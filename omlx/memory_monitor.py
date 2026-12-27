@@ -75,6 +75,17 @@ def qwen4_gathered_prefill_route(
     )
 
 
+_QWEN4_DENSE_KV_MAX_TOKENS = {
+    False: {4: 32_768, 8: 32_768},
+    True: {4: 262_144, 8: 262_144},
+}
+
+
+def qwen4_dense_kv_max_tokens(bits: int, *, tensor_units: bool) -> int:
+    """Longest cache prefill still reads through a dense copy of affine K/V."""
+    return _QWEN4_DENSE_KV_MAX_TOKENS[bool(tensor_units)][bits]
+
+
 _SDPA_FULL_SUPPORTED_HEAD_DIMS = frozenset({64, 72, 80, 96, 128})
 _SDPA_VECTOR_SUPPORTED_HEAD_DIMS = frozenset({64, 96, 128, 256})
 # Default bytes/elem for the materialized unfused score matrix when the model's
@@ -1364,6 +1375,7 @@ class _Qwen4ExpPrefillMemoryProfile:
     dtype_size: float
     score_dtype_size: float
     kv_dtype_size: float
+    packed_kv_min_tokens: int | None = None
 
     def estimate_resident_kv_bytes(
         self, num_tokens: int, *, chunk_tokens: int = 1
@@ -1434,7 +1446,12 @@ class _Qwen4ExpPrefillMemoryProfile:
                 self.num_attention_heads * query_tokens * self.head_dim * 4
             )
             core = int(output + tile_scores)
-        if self.kv_dtype_size != self.dtype_size:
+        if self.kv_dtype_size != self.dtype_size and not (
+            gathered_core
+            and kv_len > self.indexer_budget
+            and self.packed_kv_min_tokens is not None
+            and kv_len > self.packed_kv_min_tokens
+        ):
             core += int(
                 2
                 * self.num_kv_heads
@@ -1680,7 +1697,9 @@ def _make_qwen4_exp_prefill_memory_profile(
     config: Any,
     *,
     compute_dtype_size: float,
+    wsdpa_dtype_supported: bool = False,
     kv_dtype_size: float | None = None,
+    kv_bits: int | None = None,
 ) -> PrefillMemoryProfile | None:
     num_layers = _cfg_get(config, "num_hidden_layers")
     num_attention_heads = _cfg_get(config, "num_attention_heads")
@@ -1717,6 +1736,24 @@ def _make_qwen4_exp_prefill_memory_profile(
         qsa_layers = int(num_layers) // int(interval)
     if qsa_layers <= 0:
         return None
+    packed_kv_min_tokens: int | None = None
+    if (
+        kv_bits in (4, 8)
+        and compute_dtype_size == 2
+        and int(head_dim) == 256
+        and int(num_kv_heads) == 2
+        and int(compress_ratio) == 4
+        and int(indexer_budget) // int(compress_ratio) == 512
+    ):
+        from .custom_kernels.nax import is_nax_available
+
+        use_nax = wsdpa_dtype_supported and is_nax_available()
+        if (use_nax and int(num_attention_heads) in (16, 24)) or (
+            not use_nax and int(num_attention_heads) == 16
+        ):
+            packed_kv_min_tokens = qwen4_dense_kv_max_tokens(
+                int(kv_bits), tensor_units=use_nax
+            )
     return _Qwen4ExpPrefillMemoryProfile(
         qsa_layers=qsa_layers,
         num_attention_heads=int(num_attention_heads),
@@ -1731,6 +1768,7 @@ def _make_qwen4_exp_prefill_memory_profile(
         kv_dtype_size=float(
             compute_dtype_size if kv_dtype_size is None else kv_dtype_size
         ),
+        packed_kv_min_tokens=packed_kv_min_tokens,
     )
 
 
@@ -1954,6 +1992,7 @@ def make_prefill_memory_profile(
     compute_dtype_size: float,
     wsdpa_dtype_supported: bool = False,
     kv_dtype_size: float | None = None,
+    kv_bits: int | None = None,
 ) -> PrefillMemoryProfile | None:
     """Build a model-specific prefill strategy when the uniform formulas fail.
 
@@ -1966,7 +2005,9 @@ def make_prefill_memory_profile(
         return _make_qwen4_exp_prefill_memory_profile(
             config,
             compute_dtype_size=compute_dtype_size,
+            wsdpa_dtype_supported=wsdpa_dtype_supported,
             kv_dtype_size=kv_dtype_size,
+            kv_bits=kv_bits,
         )
     if model_type.startswith("glm5_next"):
         return _make_glm5_next_prefill_memory_profile(
