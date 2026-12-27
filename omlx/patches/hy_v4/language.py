@@ -300,10 +300,12 @@ def engram_inputs(
     total = length
     parts = []
     if history is not None:
-        tokens, _ = history.update_and_fetch(
+        tokens, held = history.update_and_fetch(
             ids.astype(mx.int32)[:, None, :, None],
             _history_values(history, planes, b, length),
         )
+        # mlx: positions that text never reads keep every step's buffers until evaluated.
+        tokens = mx.depends(tokens, held)
         tokens = tokens[:, 0, :, 0]
         total = tokens.shape[1]
         lead = tokens[:, max(0, total - length - width) : total - length]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import zlib
 
@@ -896,6 +897,16 @@ def test_calibration_walk_matches_native_forward(model):
     engram = lm._engram_inputs(tokens, None) if lm.config.engram_layer_ids else None
     native = core(tokens, engram_inputs=engram)
     assert mx.array_equal(core.norm(core.hc_head(inputs)), native).item()
+
+
+def test_text_decode_leaves_no_unread_position_history():
+    lm = _model(_flash_config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache[0].caches[2].values)
+    assert graph.getvalue().count("SliceUpdate") <= 1
 
 
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
