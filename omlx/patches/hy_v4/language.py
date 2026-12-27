@@ -14,6 +14,7 @@ from mlx_vlm.models.base import LanguageModelOutput, create_attention_mask
 
 from ...oqh.modules import OqhAffineSwitchLinear
 from ...oqh.trellis import TrellisExperts
+from ..deepseek_v4 import verify_qmv
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
@@ -410,15 +411,16 @@ class LanguageModel(nn.Module):
             or hidden is None
             or hidden.shape[:2] != (1, width)
             or hidden.dtype != mx.bfloat16
-            or not 2 <= width <= 6
-            or not 1 <= depth <= 5
+            or not 2 <= width <= self.dfly.cfg.block_size
+            or not 1 <= depth < self.dfly.cfg.block_size
             or self.training
             or mx.default_device() != mx.gpu
             or not verify_dispatch._supported_gpu()
         ):
             return None
 
-        extent = _latent_cache(cache[0])
+        dfly = self.dfly
+        extent = _latent_cache(cache[dfly.cfg.kv_layers[0]])
         padded_end = getattr(extent, "_idx", None)
         left = getattr(extent, "left_padding", None)
         if padded_end is None:
@@ -429,7 +431,6 @@ class LanguageModel(nn.Module):
         # num_drafts - row. The retained keys themselves are unchanged.
         first = left.reshape(1) if left is not None else mx.zeros((1,), dtype=mx.int32)
         end = padded_end - num_drafts + row
-        dfly = self.dfly
         histories = []
         for kv_layer, index_layer in zip(dfly.cfg.kv_layers, dfly.cfg.index_layers):
             kv = _latent_cache(cache[kv_layer])
@@ -455,17 +456,24 @@ class LanguageModel(nn.Module):
         if self._position_delta.value is not None:
             start = start + self._position_delta.value
         return partial(
-            dfly.block_hidden,
-            self.model.embed_tokens,
+            self._draft_block,
             mx.take(hidden, row, axis=1),
             anchor,
             start,
             histories,
-            depth + 1,
+            depth,
         )
 
+    def _draft_block(self, hidden, anchor, start, histories, depth):
+        dfly = self.dfly
+        skip = 0 if dfly.cfg.sample_from_anchor else 1
+        rows = dfly.block_hidden(
+            self.model.embed_tokens, hidden, anchor, start, histories, depth + skip
+        )[:, skip:]
+        return rows, self.project(rows, dfly) if dfly.cfg.logit_correction else None
+
     def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
-        """Final-normed hidden of one draft block.
+        """Final-normed rows of one draft block and, for DFly2.1, their base logits.
 
         ``hidden_rows`` ends with the target's post-norm hidden of the row
         that produced ``anchor``; the target caches were already rolled back,
@@ -475,8 +483,8 @@ class LanguageModel(nn.Module):
         if target is None:
             raise RuntimeError("DFly2 needs a target forward before drafting")
         dfly = self.dfly
-        width = 1 + int(draft_length or dfly.cfg.block_size - 1)
-        first, end = _cache_extent(_latent_cache(target[0]))
+        depth = int(draft_length or dfly.cfg.block_size - 1)
+        first, end = _cache_extent(_latent_cache(target[dfly.cfg.kv_layers[0]]))
         row = hidden_rows.shape[1] - 1
         histories = []
         for kv_layer, index_layer in zip(dfly.cfg.kv_layers, dfly.cfg.index_layers):
@@ -499,22 +507,18 @@ class LanguageModel(nn.Module):
         if self._position_delta.value is not None:
             # Image context: the anchor's position is its slot plus the delta.
             start = start + self._position_delta.value
-        block = dfly.block_hidden(
-            self.model.embed_tokens,
-            hidden_rows[:, -1:],
-            anchor.reshape(-1)[:1],
-            start,
-            histories,
-            width,
+        block = self._draft_block(
+            hidden_rows[:, -1:], anchor.reshape(-1)[:1], start, histories, depth
         )
         return block, None
 
     def dspark_step_logits(self, block, index, previous):
         """Logits of draft slot ``index`` corrected with the previous token."""
-        hidden = self.dfly.correct(
-            self.model.embed_tokens, block[:, index + 1], previous
-        )
-        return self.project(hidden)
+        rows, base = block
+        embed, hidden = self.model.embed_tokens, rows[:, index]
+        if base is None:
+            return self.project(self.dfly.correct(embed, hidden, previous), self.dfly)
+        return self.dfly.correct_logits(embed, hidden, previous, index, base[:, index])
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         """Drop the rejected drafts from every target cache.
@@ -595,15 +599,24 @@ class LanguageModel(nn.Module):
             delta = positions.planes[0, :1, -1] - (slot + length - 1)
         self._position_delta.value = delta
 
-    def project(self, hidden: mx.array) -> mx.array:
+    def project(self, hidden: mx.array, draft=None) -> mx.array:
+        fp32 = (
+            self.config.enable_lm_head_fp32 if draft is None else draft.cfg.lm_head_fp32
+        )
         head = (
             self.model.embed_tokens.as_linear
             if self.config.tie_word_embeddings
             else self.lm_head
         )
-        if self.config.enable_lm_head_fp32 and isinstance(head, nn.Linear):
+        if fp32 and isinstance(head, nn.Linear):
             return exact.fp32_head(head, hidden)
-        if self.config.enable_lm_head_fp32:
+        if (
+            draft is not None
+            and isinstance(head, nn.Linear)
+            and verify_qmv.dense_eligible(head, hidden, max_rows=draft.cfg.block_size)
+        ):
+            return verify_qmv.exact_verify_gemv(head, hidden)
+        if fp32:
             hidden = hidden.astype(mx.float32)
         return exact.linear(head, hidden)
 
