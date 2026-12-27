@@ -57,7 +57,7 @@ struct RouteReads {
   std::vector<float> scores;
   float decay;
   int hits = 0, misses = 0, error = 0;
-  bool invalid_index = false;
+  bool invalid_routes = false;
 
   void read(const int* ids, int* slots, size_t n) {
     // Queued GPU gathers must stay in bounds until the host checks the read.
@@ -67,7 +67,7 @@ struct RouteReads {
     for (size_t i = 0; i < n; ++i) {
       int e = ids[i];
       if (e < 0 || size_t(e) >= scores.size()) {
-        invalid_index = true;
+        invalid_routes = true;
         return;
       }
       scores[e] += 1;
@@ -75,6 +75,10 @@ struct RouteReads {
       protected_ids[e] = true;
       if (positions[e] < 0) missing.push_back(e);
       else ++hits;
+    }
+    if (hits + missing.size() > experts.size()) {
+      invalid_routes = true;
+      return;
     }
     if (decay != 1) {
       for (auto& score : scores) score *= decay;
@@ -154,7 +158,7 @@ nb::object load_routes(const array& indices, const nb::list& tables,
                        const nb::bytes& scores, float decay) {
   const size_t count = scores.size() / sizeof(float);
   if ((indices.dtype() != mx::uint32 && indices.dtype() != mx::int32) ||
-      experts.empty() || indices.size() > experts.size() || !count ||
+      experts.empty() || !count ||
       scores.size() % sizeof(float) || count > std::numeric_limits<int>::max() ||
       plans.empty() || plans.size() != nb::len(tables))
     throw std::invalid_argument("Invalid expert read layout");
@@ -201,7 +205,7 @@ nb::object load_routes(const array& indices, const nb::list& tables,
     // MLX detaches evaluated inputs before the caller collects the new slot map.
     r->inputs.clear();
     // Only an invalid route is guaranteed to have left every table untouched.
-    if (r->invalid_index) return nb::none();
+    if (r->invalid_routes) return nb::none();
     nb::object update = nb::none();
     if (r->misses || r->error) {
       nb::dict assigned;

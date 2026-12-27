@@ -865,12 +865,13 @@ class OffloadSwitchGLU(nn.Module):
 
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
         c = self.cache
+        do_sort = _sorted_qmm(indices.size, c.n_experts)
         reads = moe_verify_gather.pending_reads.get()
         if (
             reads is not None
             and x.dtype == self._verify_dtype
             and not c.warm
-            and indices.size <= c.capacity
+            and not do_sort
             and mx.default_device() == mx.gpu
         ):
             slots = self._schedule_reads(indices, reads)
@@ -886,7 +887,6 @@ class OffloadSwitchGLU(nn.Module):
         c.ensure(indices)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
-        do_sort = _sorted_qmm(indices.size, c.n_experts)
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
@@ -1034,7 +1034,7 @@ class OffloadSwitchGLU(nn.Module):
             c._allocate(c.capacity)
             raise
         if outcome is None:
-            raise ValueError("Invalid expert index")
+            raise ValueError("Invalid expert index or too many distinct experts")
         c._calls += 1
         c.hits += hits
         c.misses += misses

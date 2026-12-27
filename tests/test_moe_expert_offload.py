@@ -258,6 +258,7 @@ class TestApplyAndForward:
         [
             [[[7, 9], [9, 6], [12, 7]]],
             [[[7, 9], [12, 6]], [[9, 7], [6, 12]]],
+            [[[7, 9], [12, 6], [9, 7]], [[6, 12], [7, 12], [6, 9]]],
         ],
     )
     def test_verify_finishes_mixed_expert_reads_on_forward_error(
