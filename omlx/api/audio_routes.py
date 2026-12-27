@@ -36,6 +36,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 
+from ..admin.auth import check_api_key, is_other_site_page, verify_any_api_key
 from ..engine.audio_utils import wav_bytes_to_pcm_frames, wav_header
 from ..engine.lfm3_speech import SPEECH_MODEL_TYPES, VOICES
 from ..engine.realtime_voice import (
@@ -732,23 +733,15 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     WebSocket connections from browsers cannot carry an Authorization
     header, so the key arrives inside the {"type": "start"} message.
     """
-    from omlx.server import (
-        _accepts_requests_without_key,
-        _server_state,
-        allows_unauthenticated_inference,
-    )
+    from omlx.server import _server_state, allows_unauthenticated_inference
 
-    from omlx.admin.auth import check_api_key, is_local_origin, verify_any_api_key
-
-    local = is_local_origin(websocket)
-    if not local and _accepts_requests_without_key():
-        raise HTTPException(status_code=401, detail="API key required")
-    if local and allows_unauthenticated_inference():
+    keyless_allowed = not is_other_site_page(websocket)
+    if keyless_allowed and allows_unauthenticated_inference():
         return True
     if _server_state.api_key is None:
-        return local
+        return keyless_allowed
     gs = _server_state.global_settings
-    if local and gs is not None and gs.auth.skip_api_key_verification:
+    if keyless_allowed and gs is not None and gs.auth.skip_api_key_verification:
         return True
     if not api_key or not isinstance(api_key, str):
         return False

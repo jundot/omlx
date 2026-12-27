@@ -417,6 +417,12 @@ async def verify_api_key(
     """
     if _accepts_requests_without_key():
         return True
+    return _verify_presented_key(request, credentials)
+
+
+def _verify_presented_key(
+    request: FastAPIRequest, credentials: HTTPAuthorizationCredentials | None
+) -> bool:
     if _server_state.api_key is None:
         raise HTTPException(status_code=401, detail="API key required")
 
@@ -465,11 +471,18 @@ async def verify_tool_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> bool:
-    if not is_local_origin(request):
-        if _accepts_requests_without_key():
-            raise HTTPException(status_code=401, detail="API key required")
-        return await verify_api_key(request, credentials)
+    if is_other_site_page(request):
+        return _verify_presented_key(request, credentials)
     return await verify_inference_api_key(request, credentials)
+
+
+async def verify_mcp_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if _accepts_requests_without_key() and not is_local_origin(request):
+        return _verify_presented_key(request, credentials)
+    return await verify_tool_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -837,7 +850,7 @@ from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
 
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_tool_api_key)])
+app.include_router(mcp_router, dependencies=[Depends(verify_mcp_api_key)])
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -870,6 +883,7 @@ from .admin.auth import (
     check_api_key,
     fingerprint_key,
     is_local_origin,
+    is_other_site_page,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,
@@ -2723,10 +2737,9 @@ def init_server(
     if allows_unauthenticated_inference():
         logger.warning(
             "Unauthenticated inference is enabled on %s. Anyone who can connect "
-            "can use inference, stored Responses, and audio without a key. "
-            "MCP tools and web search/fetch accept keyless requests only from "
-            "local/direct clients. Management endpoints still require "
-            "authentication on non-loopback binds.",
+            "can use inference, stored Responses, audio, MCP tools, and web "
+            "search/fetch. Management endpoints still require authentication "
+            "on non-loopback binds.",
             _server_state.bind_host,
         )
     if mlx_lacks_nax_kernels():
