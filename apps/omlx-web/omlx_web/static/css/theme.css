@@ -275,7 +275,6 @@
     --btn-primary-text: rgb(var(--palette-white));
     --text-danger: rgb(var(--palette-red-500));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.1);
-    /* Dialog scrim; dark needs a heavier veil over a dark page. */
     --overlay: rgb(var(--palette-black) / 0.5);
     --timeline-accent: rgb(var(--palette-blue-500));
     --focus-ring-color: rgb(var(--palette-neutral-900));
