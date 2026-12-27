@@ -1768,6 +1768,7 @@ def _audio_feature_cache_key_ranges(
     input_features_mask: Any,
     audio_token_id: int | None,
     image_ranges: list[tuple[int, str]],
+    feature_lens: list[list[int]] | None = None,
 ) -> list[tuple[int, str]]:
     """Extend image cache boundaries with cumulative audio-clip identities.
 
@@ -1798,6 +1799,8 @@ def _audio_feature_cache_key_ranges(
             position += 1
 
     audio_hash = hashlib.sha256()
+    if feature_lens is not None:
+        audio_hash.update(str(feature_lens).encode())
     audio_events = []
     if features.ndim >= 2 and len(runs) == features.shape[0]:
         for i, start in enumerate(runs):
@@ -4887,7 +4890,10 @@ class VLMBatchedEngine(BaseEngine):
         # ``input_features``; MiMo's tokenizer produces discrete
         # ``audio_codes``, and Nemotron-3 Nano Omni passes raw waveforms as
         # ``sound_clips``.
-        has_audio = any(
+        # mlx-vlm: MiniCPM-o returns empty ``audio_features`` without audio
+        audio_features = extra_model_inputs.get("audio_features")
+        has_audio_features = audio_features is not None and audio_features.size > 0
+        has_audio = has_audio_features or any(
             key in extra_model_inputs
             for key in ("input_features", "audio_codes", "sound_clips")
         )
@@ -5151,6 +5157,20 @@ class VLMBatchedEngine(BaseEngine):
                     extra_model_inputs.get("input_features_mask"),
                     audio_token_id,
                     image_ranges,
+                )
+                image_cache_key_start = image_cache_key_ranges[0][0]
+                image_hash = image_cache_key_ranges[-1][1]
+            elif has_audio_features:
+                image_ranges = image_cache_key_ranges
+                if image_hash is not None and not image_ranges:
+                    image_ranges = [(0, image_hash)]
+                image_cache_key_ranges = _audio_feature_cache_key_ranges(
+                    token_ids,
+                    audio_features,
+                    None,
+                    self._processor.tokenizer.audio_start_id,
+                    image_ranges,
+                    extra_model_inputs["audio_feature_lens"],
                 )
                 image_cache_key_start = image_cache_key_ranges[0][0]
                 image_hash = image_cache_key_ranges[-1][1]
