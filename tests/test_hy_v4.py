@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import json
+import weakref
 import zlib
 
 import numpy as np
@@ -366,9 +368,9 @@ def _with_dfly21(config):
     )
 
 
-def _draft_block(lm, hidden, row, anchor):
+def _draft_block(lm, hidden, row, anchor, cache):
     block, _ = lm.dspark_forward(
-        hidden[:, : row + 1], mx.array([int(anchor)]), draft_length=3
+        hidden[:, : row + 1], mx.array([int(anchor)]), cache, draft_length=3
     )
     return np.array(lm.dspark_step_logits(block, 2, mx.array([int(anchor)])))
 
@@ -397,14 +399,16 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
     row = committed - 1
     for accepted in (3, 0, 1, 2, 3):
         anchor = seq[committed]
-        drafted = _draft_block(lm, out.hidden_states[0], row, anchor)
+        drafted = _draft_block(lm, out.hidden_states[0], row, anchor, cache)
         fresh = model.make_cache()
         plain = lm(
             mx.array(seq[None, :committed].astype(np.int32)),
             cache=fresh,
             return_hidden=True,
         )
-        expected = _draft_block(lm, plain.hidden_states[0], committed - 1, anchor)
+        expected = _draft_block(
+            lm, plain.hidden_states[0], committed - 1, anchor, fresh
+        )
         np.testing.assert_allclose(drafted, expected, atol=2e-4)
 
         block = seq[committed : committed + 4].copy()
@@ -702,7 +706,7 @@ def test_dfly21_block_prepared_before_the_rollback_matches_one_after(monkeypatch
         )()
         assert lm.mtp_partial_rollback(cache, accepted, 7)
         late, _ = lm.dspark_forward(
-            hidden[:, : accepted + 1], anchor, draft_length=depth
+            hidden[:, : accepted + 1], anchor, cache, draft_length=depth
         )
         assert early[0].shape[1] == depth
         for before, after in zip(early, late, strict=True):
@@ -841,19 +845,26 @@ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
     assert apply_mlx_lm_mtp_patch()
     model = _quantized_model(kind, None, dfly=True, calm=True, dtype=mx.float32)
     lm = model.language_model
-    drafts = []
-    original = type(lm).dspark_forward
+    drafts, caches = [], []
+    original, note = type(lm).dspark_forward, type(lm)._note_position_delta
 
     def tracked(self, *args, **kwargs):
         drafts.append(1)
         return original(self, *args, **kwargs)
 
+    def noted(self, positions, cache, length):
+        caches.append(weakref.ref(cache[0]))
+        return note(self, positions, cache, length)
+
     monkeypatch.setattr(type(lm), "dspark_forward", tracked)
+    monkeypatch.setattr(type(lm), "_note_position_delta", noted)
     prompts = [_ids(11, n=26), _ids(12, n=19)]
     expected = [_generate(model, [p], 10, use_mtp=False)[0] for p in prompts]
     drafts.clear()
     assert _generate(model, prompts, 10, use_mtp=True) == expected
     assert len(drafts) > 2
+    gc.collect()
+    assert caches and not any(ref() for ref in caches)
 
 
 def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
@@ -1555,18 +1566,19 @@ def test_dfly_anchor_position_includes_the_image_delta(kind):
     lm = model.language_model
     lm.configure_mtp(True, 3)
     ids, merged = _image_prompt(model)
+    cache = model.make_cache()
     out = lm(
         mx.array(ids[None]),
-        cache=model.make_cache(),
+        cache=cache,
         inputs_embeds=merged.inputs_embeds,
         position_ids=merged.position_ids,
         return_hidden=True,
     )
     assert lm._position_delta.value.tolist() == [-21]
     hidden = out.hidden_states[0]
-    shifted = _draft_block(lm, hidden, len(ids) - 1, ids[-1])
+    shifted = _draft_block(lm, hidden, len(ids) - 1, ids[-1], cache)
     lm._position_delta.value = None
-    plain = _draft_block(lm, hidden, len(ids) - 1, ids[-1])
+    plain = _draft_block(lm, hidden, len(ids) - 1, ids[-1], cache)
     assert np.abs(shifted - plain).max() > 1e-3
 
 
