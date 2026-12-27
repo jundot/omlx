@@ -1104,25 +1104,19 @@ class Inkling2Layer(nn.Module):
         self.mlp_conv = mx.zeros((h, args.sconv_kernel_size))
         self._conv_scale = 1.0 / math.sqrt(args.sconv_kernel_size + 1)
         self._conv_k = args.sconv_kernel_size
+        self.reset_projection_state()
+
+    def reset_projection_state(self) -> None:
+        """Compile the layer halves; their traces hold the current projections."""
         # A weak proxy: compiled bound methods would make each layer a
         # reference cycle, so a released model would wait for the cyclic GC.
         layer = weakref.proxy(self)
-        lora = []
-        object.__setattr__(self, "_omlx_lora_modules", lora)
-        self._pre_compiled = mx.compile(
-            lambda *a: Inkling2Layer._pre(layer, *a), inputs=lora
-        )
-        self._post_compiled = mx.compile(
-            lambda *a: Inkling2Layer._post(layer, *a), inputs=lora
-        )
+        self._pre_compiled = mx.compile(lambda *a: Inkling2Layer._pre(layer, *a))
+        self._post_compiled = mx.compile(lambda *a: Inkling2Layer._post(layer, *a))
         # The row-exact flag is read while tracing, so its rows get their own
         # traces instead of reusing those of an unflagged forward of that width.
-        self._pre_exact = mx.compile(
-            lambda *a: Inkling2Layer._pre(layer, *a), inputs=lora
-        )
-        self._post_exact = mx.compile(
-            lambda *a: Inkling2Layer._post(layer, *a), inputs=lora
-        )
+        self._pre_exact = mx.compile(lambda *a: Inkling2Layer._pre(layer, *a))
+        self._post_exact = mx.compile(lambda *a: Inkling2Layer._post(layer, *a))
 
     def _pre(self, h, blocks, ks, vs, tau=None, messages=None):
         dtype = h.dtype
@@ -1198,9 +1192,8 @@ class Inkling2Layer(nn.Module):
 
     def _post_with_eager_moe(self):
         proxy = weakref.proxy(self)
-        lora = self._omlx_lora_modules
-        attn = mx.compile(lambda *a: Inkling2Layer._post_attn(proxy, *a), inputs=lora)
-        mlp = mx.compile(lambda *a: Inkling2Layer._post_mlp(proxy, *a), inputs=lora)
+        attn = mx.compile(lambda *a: Inkling2Layer._post_attn(proxy, *a))
+        mlp = mx.compile(lambda *a: Inkling2Layer._post_mlp(proxy, *a))
 
         def post(out, gate, h, mlp_blocks, s2, s3, messages=None):
             residual, x, x32, s2 = attn(out, gate, h, mlp_blocks, s2, messages)

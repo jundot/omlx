@@ -51,7 +51,7 @@ from ..api.utils import (
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
-from ..lora_adapters import apply_adapter, apply_adapter_set
+from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
 from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
@@ -1948,7 +1948,7 @@ class VLMBatchedEngine(BaseEngine):
         self._prefill_eviction_callback = prefill_eviction_callback
         self.lora_adapters = lora_adapters
         self.lora_default: str | None = None
-        self._lora_wrappers: list = []
+        self._lora_switch: AdapterSwitch | None = None
         self.lora_errors: dict[str, str] = {}
 
         self._vlm_model = None
@@ -2542,7 +2542,7 @@ class VLMBatchedEngine(BaseEngine):
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
         if self.lora_adapters:
-            self._lora_wrappers, self.lora_errors = await loop.run_in_executor(
+            self._lora_switch, self.lora_errors = await loop.run_in_executor(
                 get_mlx_executor(),
                 apply_adapter_set,
                 self._vlm_model,
@@ -2551,7 +2551,7 @@ class VLMBatchedEngine(BaseEngine):
             logger.info(
                 "LoRA adapters %s: %d projections",
                 self.lora_adapters,
-                len(self._lora_wrappers),
+                len(self._lora_switch),
             )
             for path, reason in self.lora_errors.items():
                 logger.warning("LoRA adapter %s could not be loaded: %s", path, reason)
@@ -2870,7 +2870,7 @@ class VLMBatchedEngine(BaseEngine):
             scheduler._prefill_helper_retry = self._prefill_helper.retry_if_offline
             self.configure_prefill_helper(self._model_settings)
 
-        scheduler._lora_wrappers = self._lora_wrappers
+        scheduler._lora_switch = self._lora_switch
         # TurboQuant KV cache
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release

@@ -11,16 +11,16 @@ from omlx.cache.paged_ssd_cache import numerics_revision_for_model  # noqa: E402
 from omlx.lora_adapters import (  # noqa: E402
     AdapterError,
     LoRALinear,
-    MultiLoRALinear,
+    _linear_dims,
     adapter_info,
     apply_adapter,
     apply_adapter_set,
     compatibility_problem,
-    set_adapter,
 )
 from omlx.patches import mlx_vlm_glm5_next_compat  # noqa: E402
 from omlx.patches.inkling2.model import Inkling2Attention, TextArgs  # noqa: E402
 from tests import (  # noqa: E402
+    test_hy_v4,
     test_inkling_vlm_mtp,
     test_mistral_large5,
     test_mlx_vlm_glm5_next_compat,
@@ -149,19 +149,18 @@ def test_adapter_set_switches_adapters_and_leaves_out_a_refused_one(tmp_path):
     q_plain = model.layers[1].self_attn.q_proj(x)
     down_plain = model.layers[0].mlp.down_proj(h)
 
-    wrappers, errors = apply_adapter_set(model, [None, bad, one, two])
+    switch, errors = apply_adapter_set(model, [None, bad, one, two])
     assert list(errors) == [bad] and "Cannot read" in errors[bad]
-    q, down = model.layers[1].self_attn.q_proj, model.layers[0].mlp.down_proj
-    assert isinstance(q, MultiLoRALinear) and set(q.adapters) == {one, two}
     revision = numerics_revision_for_model(model)
     assert revision.startswith("lora-")
     for adapter, q_scale, down_scale in ((one, 2, 2), (two, -2, 0), (None, 0, 0)):
-        set_adapter(wrappers, adapter)
+        switch.select(adapter)
+        q, down = model.layers[1].self_attn.q_proj, model.layers[0].mlp.down_proj
         assert _rel(q(x), q_plain + q_scale * (x @ qa.T) @ qb.T) < 0.02
         assert _rel(down(h), down_plain + down_scale * (h @ da.T) @ db.T) < 0.02
         assert numerics_revision_for_model(model) == revision
     with pytest.raises(AdapterError, match="not loaded"):
-        set_adapter(wrappers, bad)
+        switch.select(bad)
 
 
 def test_refused_adapter_leaves_the_model_unchanged(tmp_path):
@@ -380,8 +379,8 @@ def test_inkling_sidecar_applies_beside_another_adapters_in_proj(tmp_path):
     path = str(_write(tmp_path / "segment", "peft", segment))
     apply_adapter(static, path)
     other = str(_write(tmp_path / "fused", "peft", fused))
-    wrappers, _ = apply_adapter_set(model, [other, path])
-    set_adapter(wrappers, path)
+    switch, _ = apply_adapter_set(model, [other, path])
+    switch.select(path)
 
     x = mx.ones((1, 3, 32))
     expected = _project(static.layers[0].attn, x, 2 * x, 3 * x)[1]
@@ -531,14 +530,15 @@ def test_switching_adapters_reaches_compiled_layers(tmp_path, build):
         mx.eval(outputs)
         return outputs
 
-    wrappers, errors = apply_adapter_set(model, [None, one, two])
+    switch, errors = apply_adapter_set(model, [None, one, two])
     assert not errors
     last = {}
     for adapter in (one, None, two, one):
-        set_adapter(wrappers, adapter)
+        switch.select(adapter)
         got = decode(model)
         alone, *_ = load()
-        set_adapter(apply_adapter_set(alone, [None, one, two])[0], adapter)
+        if adapter:
+            apply_adapter(alone, adapter)
         for actual, expected in zip(got, decode(alone), strict=True):
             assert mx.array_equal(actual, expected).item()
         last[adapter] = got[-1]
@@ -546,17 +546,26 @@ def test_switching_adapters_reaches_compiled_layers(tmp_path, build):
     assert not mx.array_equal(last[one], last[None]).item()
 
 
-def test_base_requests_run_the_plain_hyper_connection_projections(tmp_path):
-    model, name, (in_dims, out_dims) = _qwen4_hyper_connection()
-    factors = {
-        f"layers.0.{name}": (mx.ones((RANK, in_dims)), mx.ones((out_dims, RANK)))
-    }
+def test_base_requests_run_the_original_modules(tmp_path):
+    model = test_hy_v4._quantized_model("flash", 4).language_model
+    # The compressed indexer reads this projection's weight, which a wrapper lacks.
+    names = [
+        "layers.1.engram_layer.key_projs.1",
+        "layers.1.self_attn.o_proj",
+        "layers.1.self_attn.compressed_indexer.key_gate_projection",
+    ]
+    modules = dict(model.model.named_modules())
+    factors = {}
+    for name in names:
+        out_dims, in_dims = _linear_dims(modules[name])[::-1]
+        factors[name] = (mx.ones((RANK, in_dims)), mx.ones((out_dims, RANK)))
     adapter = str(_write(tmp_path / "one", "peft", factors))
-    connection = model.layers[0].attn_hyper_connection
-    base = connection.input_mix_weight_down
-    wrappers, _ = apply_adapter_set(model, [None, adapter])
-    set_adapter(wrappers, adapter)
-    assert connection.input_mix_weight_down.base is base
-    set_adapter(wrappers, None)
-    assert connection.input_mix_weight_down is base
+    switch, errors = apply_adapter_set(model, [None, adapter])
+    assert not errors
+    for selected in (None, adapter, None):
+        switch.select(selected)
+        current = dict(model.model.named_modules())
+        for name in names:
+            assert isinstance(current[name], LoRALinear) == (selected == adapter)
+    assert all(current[name] is module for name, module in modules.items())
     assert numerics_revision_for_model(model) is not None

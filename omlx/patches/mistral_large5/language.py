@@ -83,6 +83,11 @@ class MistralLarge5DecoderLayer(nn.Module):
                     config.activation_tanh_clamp_scale,
                 )
 
+    def reset_projection_state(self) -> None:
+        """Drop the compiled decode blocks; they hold the old projections."""
+        for key in [key for key in self.__dict__ if key.startswith("_gdp_block_")]:
+            object.__delattr__(self, key)
+
     def __call__(
         self,
         streams: mx.array,

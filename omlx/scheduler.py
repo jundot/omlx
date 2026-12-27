@@ -78,7 +78,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_cache_corruption_error,
 )
-from .lora_adapters import AdapterError, set_adapter
+from .lora_adapters import AdapterError, AdapterSwitch
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -2880,7 +2880,7 @@ class Scheduler:
         # Chunked prefill queue: requests whose prefill spans multiple steps.
         # Populated when chunked_prefill=True and prompt exceeds prefill_step_size.
         self.prefilling: deque[Request] = deque()
-        self._lora_wrappers: list = []
+        self._lora_switch: AdapterSwitch | None = None
         self._prefill_states: dict[str, _PrefillState] = {}
         # Prefill Accelerator session for this model (see attach_prefill_helper).
         self._prefill_helper = None
@@ -14570,7 +14570,8 @@ class Scheduler:
 
             request = self.waiting.popleft()
             try:
-                set_adapter(self._lora_wrappers, request.adapter)
+                if self._lora_switch is not None:
+                    self._lora_switch.select(request.adapter)
             except AdapterError as exc:
                 self.requests.pop(request.request_id, None)
                 self._clear_request_admission_bookkeeping(request.request_id)

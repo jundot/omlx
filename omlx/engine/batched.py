@@ -17,7 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter, apply_adapter_set
+from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
@@ -106,7 +106,7 @@ class BatchedEngine(BaseEngine):
         self._prefill_eviction_callback = prefill_eviction_callback
         self.lora_adapters = lora_adapters
         self.lora_default: str | None = None
-        self._lora_wrappers: list = []
+        self._lora_switch: AdapterSwitch | None = None
         self.lora_errors: dict[str, str] = {}
 
         self._model = None
@@ -461,13 +461,13 @@ class BatchedEngine(BaseEngine):
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
         if self.lora_adapters:
-            self._lora_wrappers, self.lora_errors = await loop.run_in_executor(
+            self._lora_switch, self.lora_errors = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter_set, self._model, self.lora_adapters
             )
             logger.info(
                 "LoRA adapters %s: %d projections",
                 self.lora_adapters,
-                len(self._lora_wrappers),
+                len(self._lora_switch),
             )
             for path, reason in self.lora_errors.items():
                 logger.warning("LoRA adapter %s could not be loaded: %s", path, reason)
@@ -818,7 +818,7 @@ class BatchedEngine(BaseEngine):
 
         # TurboQuant KV cache: propagate bits to scheduler
         scheduler = self._engine.engine.scheduler
-        scheduler._lora_wrappers = self._lora_wrappers
+        scheduler._lora_switch = self._lora_switch
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release
         scheduler.moe_offload_restore = offload_restore

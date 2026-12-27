@@ -40,7 +40,7 @@ from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
-from omlx.lora_adapters import MultiLoRALinear
+from omlx.lora_adapters import AdapterSwitch, LoRALinear
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -9998,10 +9998,16 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
 class _AdapterMarkerModel(nn.Module):
     def __init__(self):
         super().__init__()
-        one = mx.ones((1, 1))
-        self.projection = MultiLoRALinear(
-            nn.Identity(), {"tone": (one, one), "style": (one, 3 * one)}
-        )
+        self.projection = nn.Identity()
+
+    def adapter_switch(self):
+        base, one = self.projection, mx.ones((1, 1))
+        wrapped = {
+            "tone": LoRALinear(base, one, one),
+            "style": LoRALinear(base, one, 3 * one),
+        }
+        linears = [(self, "projection", base, wrapped)]
+        return AdapterSwitch(self, list(wrapped), linears, [])
 
     def make_cache(self):
         return [KVCache()]
@@ -10030,7 +10036,7 @@ class TestSchedulerAdapterGrouping:
         def make(**config):
             model = _AdapterMarkerModel()
             scheduler = Scheduler(model, mock_tokenizer, SchedulerConfig(**config))
-            scheduler._lora_wrappers = [model.projection]
+            scheduler._lora_switch = model.adapter_switch()
             schedulers.append(scheduler)
             return scheduler
 

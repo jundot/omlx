@@ -48,10 +48,14 @@ class DecoderLayer(nn.Module):
         )
         self.hc_attn_layer = HyperConnection(args)
         self.hc_mlp_layer = HyperConnection(args)
-        self._verify_moe_graph = None
-        self._verify_tail_graph = None
+        self.reset_projection_state()
         if args.engram_layer_ids and layer + 1 in args.engram_layer_ids:
             self.engram_layer = Engram(args, layer + 1)
+
+    def reset_projection_state(self) -> None:
+        """Drop the compiled verify graphs; they hold the old projections."""
+        self._verify_moe_graph = None
+        self._verify_tail_graph = None
 
     def _can_compile_moe(self, x):
         mlp = self.mlp
@@ -168,9 +172,13 @@ class TextModel(nn.Module):
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self._verify_stack = None
+        self.reset_projection_state()
         kinds = args.attention_kinds
         self._first = {k: kinds.index(k) for k in ("sparse", "sliding") if k in kinds}
+
+    def reset_projection_state(self) -> None:
+        """Drop the compiled verify stack; it holds the old projections."""
+        self._verify_stack = None
 
     def _masks(self, h, cache):
         masks = {}
