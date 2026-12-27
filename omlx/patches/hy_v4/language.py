@@ -73,8 +73,10 @@ class DecoderLayer(nn.Module):
             return all(
                 type(proj) is QuantizedSwitchLinear
                 and proj.mode == "affine"
-                and proj.bits == 4
-                and proj.group_size == 64
+                and (
+                    (proj.bits == 4 and proj.group_size == 64)
+                    or (proj.bits in (5, 6, 8) and proj.group_size in (32, 64, 128))
+                )
                 for proj in projs
             )
         return (
