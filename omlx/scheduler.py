@@ -6529,11 +6529,6 @@ class Scheduler:
         return max(0, keep_from - start)
 
     def _dflash_prepare_request(self, request: "Request", cached: int) -> None:
-        """Let the drafter restore context for the cached prompt tokens.
-
-        Cached tokens skip prefill; a finished request may have kept the
-        drafter context for them.
-        """
         drafter = _block_drafter_for(self.model)
         if drafter is None or request.bypass_prefix_cache:
             return

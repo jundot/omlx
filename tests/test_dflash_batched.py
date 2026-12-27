@@ -629,8 +629,6 @@ def test_cache_bypass_discards_drafter_context(mock_model, mock_tokenizer):
 def test_image_chat_restores_context_only_for_its_own_images(
     mock_model, mock_tokenizer
 ):
-    """Different images share their placeholder tokens, so a kept context is
-    reused only when every image before the cached position is the same."""
     drafter = _tiny_drafter()
     mock_model._omlx_drafter = drafter
     scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
@@ -662,8 +660,8 @@ def test_image_chat_restores_context_only_for_its_own_images(
         assert restored_rows(request("first", (2, "fox"), (6, "fox+dog")), 9) == 0
         assert restored_rows(request("second", (2, "cat"), (6, "cat+fox")), 9) == 0
         assert restored_rows(request("text"), 9) == 0
-        # The second image starts after the cached tokens.
-        assert restored_rows(request("early", (2, "cat"), (6, "cat+fox")), 6) == 6
+        before_second_image = request("early", (2, "cat"), (6, "cat+fox"))
+        assert restored_rows(before_second_image, 6) == 6
     finally:
         scheduler.shutdown()
 
