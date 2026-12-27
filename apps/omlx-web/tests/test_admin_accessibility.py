@@ -132,35 +132,28 @@ def test_toggle_controls_expose_their_state():
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
 
 
-TAG = re.compile(r"<[a-zA-Z][^>]*>", re.DOTALL)
-PRIMARY_BACKGROUND = re.compile(r"(?<![\w-])bg-neutral-900(?![\w-])")
+class _ColorStepParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.offenders = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = " ".join(v or "" for name, v in attrs if name in ("class", ":class"))
+        steps = set(re.findall(r"[\w:-]+", classes))
+        if (
+            ("text-red-500" in steps and tag not in ("i", "button"))
+            or {"bg-neutral-900", "hover:bg-neutral-700"} <= steps
+            or "hover:bg-neutral-150" in steps
+        ):
+            self.offenders.append(f"line {self.getpos()[0]}: <{tag}> {classes}")
 
 
-def test_primary_buttons_use_the_remapped_hover_step():
-    # dashboard.css remaps only bg-neutral-900 and hover:bg-neutral-800 onto
-    # --btn-primary*, so hover:bg-neutral-700 is 1.71:1 in dark mode.
+def test_error_text_and_hovers_use_a_readable_color_step():
     offenders = []
     for page in PAGES:
         if page.suffix != ".html":
             continue
-        source = page.read_text(encoding="utf-8")
-        for match in TAG.finditer(source):
-            tag = match.group(0)
-            if PRIMARY_BACKGROUND.search(tag) and "hover:bg-neutral-700" in tag:
-                line = source.count("\n", 0, match.start()) + 1
-                offenders.append(f"{page.relative_to(ROOT)}:{line}")
-    assert not offenders, "use hover:bg-neutral-800 instead:\n" + "\n".join(offenders)
-
-
-def test_templates_do_not_use_a_neutral_step_that_does_not_exist():
-    # neutral-150 is not in tailwind.config.js, so the hover utility compiles
-    # to nothing; neutral-200 is the next real step above bg-neutral-100.
-    offenders = []
-    for page in PAGES:
-        if page.suffix != ".html":
-            continue
-        lines = page.read_text(encoding="utf-8").splitlines()
-        for line_number, line in enumerate(lines, start=1):
-            if "hover:bg-neutral-150" in line:
-                offenders.append(f"{page.relative_to(ROOT)}:{line_number}")
-    assert not offenders, "use a real neutral step:\n" + "\n".join(offenders)
+        parser = _ColorStepParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        offenders += [f"{page.relative_to(ROOT)} {item}" for item in parser.offenders]
+    assert not offenders, "\n".join(offenders)
