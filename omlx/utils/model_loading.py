@@ -824,6 +824,14 @@ def maybe_apply_pre_load_patches(
         if apply_moondream2_compat_patch():
             logger.info("Moondream2 compatibility patch applied for %s", model_name)
 
+    if for_vlm and model_type == "llava":
+        from ..patches.mlx_vlm_llava_compat import apply_mlx_vlm_llava_compat_patch
+
+        if apply_mlx_vlm_llava_compat_patch():
+            logger.info(
+                "LLaVA processor compatibility patch applied for %s", model_name
+            )
+
     if model_type == "deepseek_v41":
         from ..patches.deepseek_v41 import apply_patch
 

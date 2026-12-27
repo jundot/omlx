@@ -122,11 +122,12 @@ class MistralLarge5MTP(nn.Module):
 
     def __call__(
         self,
-        inputs_embeds: mx.array,
         hidden_states: mx.array,
+        input_ids: mx.array,
+        embed_tokens: nn.Module,
         cache: list[Any] | None = None,
     ) -> mx.array:
-        x = self._project_inputs(inputs_embeds, hidden_states)
+        x = self._project_inputs(embed_tokens(input_ids), hidden_states)
         first_kv = None
         if cache:
             first_kv = cache[0][0] if isinstance(cache[0], CacheList) else cache[0]

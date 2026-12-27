@@ -12,6 +12,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from ...cluster.planner import _safetensors_header
+from .kernels import decode_exact_linear, project
 from .loading import _MTP_PREFIX, _quantize_model_for_weights
 from .mtp import MistralLarge5MTP
 
@@ -279,8 +280,8 @@ class NanoMTP:
         self.position, self._pending = position, hidden
 
     def _fold(self, ids: list[int], hidden: mx.array) -> mx.array:
-        inputs = self._draft_table(mx.array([ids], dtype=mx.int32))
-        out = self._head(inputs, hidden, cache=self._cache)
+        input_ids = mx.array([ids], dtype=mx.int32)
+        out = self._head(hidden, input_ids, self._draft_table, cache=self._cache)
         mx.eval(out, [c.state for c in self._cache])
         return out
 
@@ -329,7 +330,7 @@ class NanoMTP:
         inputs = self._draft_table(mx.array([[token]], dtype=mx.int32))
         x = layer.input_layernorm(self._head._project_inputs(inputs, self._pending))
         _, k, v = mx.split(
-            attention.qkv_proj(x),
+            project(attention.qkv_proj, x),
             [attention.q_size, attention.q_size + attention.k_size],
             axis=-1,
         )
@@ -339,7 +340,8 @@ class NanoMTP:
         )
         indexer = attention.indexer
         if indexer is not None:
-            key = indexer.k_norm(indexer.wk(x)).reshape(1, 1, 1, indexer.head_dim)
+            key = indexer.k_norm(decode_exact_linear(indexer.wk, x))
+            key = key.reshape(1, 1, 1, indexer.head_dim)
             self._cache[1].update_and_fetch(
                 key, mx.zeros((1, 1, 1, 0), dtype=key.dtype)
             )

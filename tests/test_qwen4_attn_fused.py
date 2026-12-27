@@ -374,13 +374,13 @@ def _mlx_sdpa_gate(queries, keys, values, gate, scale):
     return out * mx.sigmoid(gate)
 
 
-# FP32 end to end: every accumulation order shows in the output. Key counts
-# cover one pass (1..1023, partial last chain groups) and two passes (1024+).
 @requires_kernels
 @pytest.mark.parametrize("keys", [1, 5, 33, 130, 1000, 1023, 1024, 1027, 1500, 2051])
 @pytest.mark.parametrize("rows", [1, 3, 4, 8, 16])
-@pytest.mark.parametrize("spread", [1.0, 6.0])
-def test_fp32_sdpa_gate_matches_mlx(keys, rows, spread):
+@pytest.mark.parametrize(
+    "spread,dtype", [(1.0, mx.float32), (6.0, mx.float32), (1.0, mx.float16)]
+)
+def test_sdpa_gate_matches_mlx(keys, rows, spread, dtype):
     if keys < rows:
         pytest.skip("fewer keys than rows")
     plan = attn_fused.row_plan(keys - rows + 1, keys)
@@ -388,13 +388,13 @@ def test_fp32_sdpa_gate_matches_mlx(keys, rows, spread):
         pytest.skip("rows straddle a plan boundary")
     mx.random.seed(keys * 16 + rows)
     capacity = 2304
-    key_buffer = mx.random.normal((1, 2, capacity, 256)) * spread
-    value_buffer = mx.random.normal((1, 2, capacity, 256))
-    queries = mx.random.normal((1, 24, rows, 256))
-    gate = mx.random.normal((rows, 24 * 256)) * 4
+    key_buffer = (mx.random.normal((1, 2, capacity, 256)) * spread).astype(dtype)
+    value_buffer = mx.random.normal((1, 2, capacity, 256)).astype(dtype)
+    queries = mx.random.normal((1, 24, rows, 256)).astype(dtype)
+    gate = (mx.random.normal((rows, 24 * 256)) * 4).astype(dtype)
     k = key_buffer[..., :keys, :]
     v = value_buffer[..., :keys, :]
-    assert attn_fused.ready(mx.float32, 24, 2, 256, 64, 3)
+    assert attn_fused.ready(dtype, 24, 2, 256, 64, 3)
     got = attn_fused.dense_sdpa_gate(queries, k, v, mx.sigmoid(gate), 0.0625, plan)
     want = _mlx_sdpa_gate(queries, k, v, gate, 0.0625)
     assert _bit_equal(got, want)

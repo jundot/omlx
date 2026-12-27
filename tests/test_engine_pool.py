@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -809,6 +810,31 @@ class TestQwenCpuShareMemoryEstimate:
         assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
         assert pool._entry_runtime_resident_size(entry, skip) == 700
 
+    def test_mistral5_packed_experts_are_not_charged(self, monkeypatch):
+        entry = EngineEntry(
+            model_id="ml5",
+            model_path="/tmp/ml5",
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=1000,
+            text_only_size=700,
+            config_model_type="mistral_large5",
+        )
+        pool = _make_pool()
+        monkeypatch.setattr(
+            engine_pool_module, "compaction_saving_bytes", lambda path: 250
+        )
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: True)
+        text_only = ModelSettings(skip_vision_encoder=True)
+        offload = ModelSettings(moe_expert_offload_enabled=True)
+
+        assert pool._entry_runtime_resident_size(entry, None) == 750
+        assert pool._entry_runtime_resident_size(entry, text_only) == 450
+        assert pool._entry_runtime_resident_size(entry, offload) == 1000
+
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: False)
+        assert pool._entry_runtime_resident_size(entry, None) == 1000
+
     @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
     def test_qwen4_ple_offload_reduces_resident_projection(
         self, tmp_path, config_model_type
@@ -1563,6 +1589,56 @@ class TestVLMFallback:
         assert "vision encoder weights missing" in msg
         assert isinstance(excinfo.value.__cause__, RuntimeError)
         assert isinstance(excinfo.value.__cause__.__cause__, TypeError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [False, True])
+    async def test_fallback_starts_after_failed_load_is_freed(
+        self, small_mock_model_dir, force_lm
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+
+        class Weights:
+            pass
+
+        loaded = []
+        alive_at_cache_clear = []
+
+        class FailedEngine:
+            def __init__(self, **kwargs):
+                loaded.append(weakref.ref(self))
+
+            async def start(self):
+                weights = Weights()
+                loaded.append(weakref.ref(weights))
+                try:
+                    _ = weights.language_model
+                except AttributeError as e:
+                    raise RuntimeError("load failed") from e
+
+            async def stop(self):
+                raise RuntimeError("stop failed")
+
+        def clear_cache():
+            alive_at_cache_clear.append([ref() is not None for ref in loaded])
+
+        fallback = MagicMock()
+        fallback.start = AsyncMock()
+        fallback_factory = MagicMock(return_value=fallback)
+        engines = (FailedEngine, fallback_factory)
+        batched, vlm = engines if force_lm else reversed(engines)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", batched),
+            patch("omlx.engine_pool.VLMBatchedEngine", vlm),
+            patch("omlx.engine_pool.mx.clear_cache", side_effect=clear_cache),
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        assert alive_at_cache_clear[0] == [False, False]
 
 
 class TestEnginePoolLRU:
