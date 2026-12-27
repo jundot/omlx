@@ -1628,7 +1628,7 @@ def test_output_parser_normalizes_mistral5_think_tokens() -> None:
     assert factory is not None
     assert factory.kind == "mistral_large5"
     session = factory.create_session(tok)
-    assert session.process_token(34).stream_text == "<think>\n"
+    assert session.process_token(34).stream_text == "<think>"
     assert session.process_token(100).stream_text == "hi"
     assert session.process_token(35).stream_text == "</think>"
 

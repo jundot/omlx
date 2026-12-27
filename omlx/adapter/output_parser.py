@@ -1425,7 +1425,7 @@ class Ernie55OutputParserSession:
             if opens == self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = opens
-            return self._emit(self._flush() + ("<think>\n" if opens else "</think>"))
+            return self._emit(self._flush() + ("<think>" if opens else "</think>"))
         return self._emit(
             _decode_output_token(self._tokenizer, self._detokenizer, token_id)
         )
