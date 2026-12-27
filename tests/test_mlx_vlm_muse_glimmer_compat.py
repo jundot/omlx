@@ -19,6 +19,7 @@ try:
     import mlx.core as mx
     from mlx_vlm.models import cache as vlm_cache
 
+    from omlx import affine4
     from omlx.custom_kernels import launch
     from omlx.patches import qwen35_verify_qmm
     from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
@@ -1243,8 +1244,6 @@ def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
 
 def test_affine_kv_takes_packed_rows_only_where_its_kernels_run(applied, monkeypatch):
     from mlx_vlm.models.muse_glimmer.language import LanguageModel
-
-    from omlx import affine4
 
     monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {})
     single = affine4.Affine8KVCache()

@@ -1238,7 +1238,6 @@ def _native_attention(
     banks = mx.array(list(range(batch)), dtype=mx.int32)
     hidden = mx.array([0] * batch, dtype=mx.int32)
     if spans is not None:
-        # The kernels read these four without strides.
         valid_starts, valid_ends, banks, hidden = mx.contiguous(spans.T)
 
     if (
@@ -1937,7 +1936,6 @@ class Affine4KVCache(TurboQuantKVCache):
         )
         if output is not None:
             return output
-        # One block per request unpacks the bank once instead of once per row.
         block = layout.spread(queries[:, :, 0]).transpose(0, 2, 1, 3)
         mask = layout.spread(layout.seen(spans, keys.shape[2]))[:, None]
         single = Affine8KVCache() if self.bits == 8 else Affine4KVCache()

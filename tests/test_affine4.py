@@ -1152,7 +1152,6 @@ def test_tree_rows_match_their_paths_as_chains(
     )
     queries = random((1, 32, 16, dim), mx.bfloat16, 1)
     keys, values = (random((1, 2, 16, dim), mx.bfloat16, seed) for seed in (2, 3))
-    # Drafts that outweigh the history, so that one row too many shows.
     keys = keys + 0.5 * queries[:, ::16]
 
     def history(length):
@@ -1162,7 +1161,6 @@ def test_tree_rows_match_their_paths_as_chains(
         )
         return cache
 
-    # The tree ends a 64-key tile, crosses into the next one, and starts one.
     for length in (304, 314, 320):
         cache = history(length)
         if batched:
