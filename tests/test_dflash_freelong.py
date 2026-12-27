@@ -555,3 +555,136 @@ def test_seed_request_abort_inside_final_window_preserves_tail_seeds():
     row = drafter._rows[99]
     assert row.pending_len == 2047
     assert row.end == 3072
+
+
+@pytest.mark.parametrize("window", [1024, 2048])
+@pytest.mark.parametrize("offset", [-1, 0])
+def test_retrieve_same_peak_when_last_copy_leaves_ring(window, offset):
+    prompt_len, peak = 4096, 900
+    attn = _StubAttn()
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
+    ctrl = FreeLongController(model, layer_idx=0, heads=(0, 1, 2, 3), window=window)
+    try:
+        ctrl.start_request("r", prompt_len)
+        context = mx.zeros((1, prompt_len, 128), dtype=mx.bfloat16)
+        context[:, peak] = 4
+        ctrl.append_request("r", context, 0)
+        ctrl.bind_uid("r", 3)
+        x = mx.ones((1, 4, 128), dtype=mx.bfloat16)
+        kv = _aligned_kv_cache(attn, x, ctrl, prompt_len, peak)
+        batch = SimpleNamespace(uids=[3], prompt_cache=[kv])
+        slots = window - 1
+        ctrl.record_committed(3, 4)
+        first = ctrl.maybe_rebuild(3, batch, [], slots, 4, history_end=prompt_len)
+        assert first is not None
+        rows = np.asarray(first[0, :, 0].astype(mx.float32))
+        copies = np.flatnonzero(rows > 2)
+        assert len(copies) >= (1 if window == 1024 else 2)
+        trailing = len(rows) - 1 - int(copies[-1])
+        advance = slots - trailing - 4 + offset
+        for start in range(0, advance, 4):
+            ctrl.record_committed(3, min(4, advance - start))
+        assert ctrl.wants_score(3)
+        history = [mx.zeros((1, advance, 128), dtype=mx.bfloat16)]
+        refreshed = ctrl.maybe_rebuild(
+            3, batch, history, slots, 4, history_end=prompt_len + advance
+        )
+        if offset < 0:
+            assert refreshed is None
+        else:
+            assert refreshed is not None
+            assert float(mx.max(refreshed).item()) > 2
+    finally:
+        ctrl.detach()
+
+
+def test_secondary_span_and_scrolled_near_peak_eviction():
+    prompt_len, window, slots = 4096, 2048, 2047
+    attn = _StubAttn()
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
+    ctrl = FreeLongController(model, layer_idx=0, heads=(0, 1, 2, 3), window=window)
+    try:
+        # Part 1: near peak in the initial ring is skipped until it scrolls out.
+        near_peak = 2500
+        ctrl.start_request("near", prompt_len)
+        ctx_near = mx.zeros((1, prompt_len, 128), dtype=mx.bfloat16)
+        ctx_near[:, near_peak] = 5.0
+        ctrl.append_request("near", ctx_near, 0)
+        ctrl.bind_uid("near", 1)
+        x = mx.ones((1, 4, 128), dtype=mx.bfloat16)
+        kv_near = _aligned_kv_cache(attn, x, ctrl, prompt_len, near_peak)
+        batch_near = SimpleNamespace(uids=[1], prompt_cache=[kv_near])
+        ctrl.record_committed(1, 4)
+        # prompt_len - near_peak = 1596 <= slots - 4 = 2043 -> still in initial ring.
+        assert (
+            ctrl.maybe_rebuild(1, batch_near, [], slots, 4, history_end=prompt_len)
+            is None
+        )
+        # Advance to generated = 452 (slots - 452 = 1595 < 1596) -> scrolled out.
+        advance_near = slots - (prompt_len - near_peak) - 3
+        for start in range(0, advance_near, 4):
+            ctrl.record_committed(1, min(4, advance_near - start))
+        hist_near = [mx.zeros((1, advance_near, 128), dtype=mx.bfloat16)]
+        rebuilt_near = ctrl.maybe_rebuild(
+            1, batch_near, hist_near, slots, 4, history_end=prompt_len + advance_near
+        )
+        assert rebuilt_near is not None
+        assert float(mx.max(rebuilt_near).item()) > 3.5
+
+        # Part 2: secondary span loaded on rebuild 1 suppresses rebuild until evicted.
+        peak1, peak2 = 900, 1800
+        ctrl.start_request("two", prompt_len)
+        ctx_two = mx.zeros((1, prompt_len, 128), dtype=mx.bfloat16)
+        ctx_two[:, peak1] = 4.0
+        ctx_two[:, peak2] = 6.0
+        ctrl.append_request("two", ctx_two, 0)
+        ctrl.bind_uid("two", 2)
+        kv_two = _aligned_kv_cache(attn, x, ctrl, prompt_len, peak1)
+        # Plant a slightly weaker secondary peak at peak2 so both spans load together.
+        kv_two.keys[:, :, peak2 : peak2 + 1, :] = (
+            kv_two.keys[:, :, peak1 : peak1 + 1, :] * 0.85
+        )
+        batch_two = SimpleNamespace(uids=[2], prompt_cache=[kv_two])
+        ctrl.record_committed(2, 4)
+        first = ctrl.maybe_rebuild(2, batch_two, [], slots, 4, history_end=prompt_len)
+        assert first is not None
+        rows = np.asarray(first[0, :, 0].astype(mx.float32))
+        sec_hits = np.flatnonzero(rows > 5.0)
+        assert len(sec_hits) == 1
+        trailing = len(rows) - 1 - int(sec_hits[-1])
+        advance_evict = slots - trailing - 4
+
+        # Query now peaks exclusively at peak2.
+        kv_peak2 = _aligned_kv_cache(attn, x, ctrl, prompt_len, peak2)
+        batch_peak2 = SimpleNamespace(uids=[2], prompt_cache=[kv_peak2])
+        for start in range(0, advance_evict - 1, 4):
+            ctrl.record_committed(2, min(4, advance_evict - 1 - start))
+        hist_before = [mx.zeros((1, advance_evict - 1, 128), dtype=mx.bfloat16)]
+        assert (
+            ctrl.maybe_rebuild(
+                2,
+                batch_peak2,
+                hist_before,
+                slots,
+                4,
+                history_end=prompt_len + advance_evict - 1,
+            )
+            is None
+        )
+        # Advance past rolling cooldown so the next score sees peak2 evicted.
+        extra = 64
+        for start in range(0, extra, 4):
+            ctrl.record_committed(2, min(4, extra - start))
+        hist_after = [mx.zeros((1, advance_evict - 1 + extra, 128), dtype=mx.bfloat16)]
+        rebuilt_sec = ctrl.maybe_rebuild(
+            2,
+            batch_peak2,
+            hist_after,
+            slots,
+            4,
+            history_end=prompt_len + advance_evict - 1 + extra,
+        )
+        assert rebuilt_sec is not None
+        assert float(mx.max(rebuilt_sec).item()) > 4.5
+    finally:
+        ctrl.detach()

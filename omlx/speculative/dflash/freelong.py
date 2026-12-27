@@ -39,17 +39,16 @@ SCORE_CHUNK = 16384
 
 SINK_SKIP = 16
 RECENT_TOKENS = 512
-SPAN_PRE = 32
-SPAN_POST = 160
-HOT_REPEATS = 2
-HOT_TOP_K = 2
+SPAN_PRE = 64
+SPAN_POST = 256
+HOT_REPEATS = 1
+HOT_TOP_K = 1
 SCORE_GATE = 0.015
 INITIAL_SCORE_TOKENS = 4
 ROLLING_INTERVAL = 32
 GATED_INTERVAL = 48
 MAX_GATED_INTERVAL = 384
 LOW_ACC_COOLDOWN = 16
-PEAK_MOVE_THRESHOLD = 128
 MAX_QUERY_TOKENS = 8
 MAX_GEN_HISTORY = 256
 
@@ -428,12 +427,28 @@ class _RequestState:
     base_pos: int = 0
     prompt_len: int = 0
     recent_q: list[mx.array | _DeferredQuery] = field(default_factory=list)
-    active_peak: int | None = None
+    spans_until: list[tuple[int, int, int]] = field(default_factory=list)
     last_score_at: int = 0
     gated_interval: int = 0
     consecutive_low_acc: int = 0
     gen_count: int = 0
     rebuilds: int = 0
+
+
+def _covered_spans(
+    indices: Sequence[int], limit: int, end: int
+) -> list[tuple[int, int, int]]:
+    runs: list[tuple[int, int, int]] = []
+    i = 0
+    while i < len(indices) and indices[i] < limit:
+        j = i + 1
+        while j < len(indices) and indices[j] == indices[j - 1] + 1:
+            j += 1
+        runs.append(
+            (indices[i], min(indices[j - 1] + 1, limit), end - len(indices) + i + 1)
+        )
+        i = j
+    return runs
 
 
 def _install_query_hook(attn_cls: type) -> None:
@@ -773,15 +788,21 @@ class FreeLongController:
                 gen_len = take_gen
 
         budget = ring_slots - pending_len - gen_len
-        if budget < RECENT_TOKENS + SPAN_PRE + SPAN_POST:
+        # Fit narrow windows (e.g. W=1024) even once MAX_GEN_HISTORY is full.
+        span_pre = SPAN_PRE if budget >= RECENT_TOKENS + SPAN_PRE + SPAN_POST else 32
+        span_post = SPAN_POST if budget >= RECENT_TOKENS + SPAN_PRE + SPAN_POST else 160
+        if budget < RECENT_TOKENS + span_pre + span_post:
             return None
 
+        generated = post_prompt + pending_len
         indices, peak_pos, _ = select_working_set(
             req.prompt_len,
             scores,
             budget=budget,
+            pre=span_pre,
+            post=span_post,
             sink_skip=max(SINK_SKIP, req.base_pos),
-            check_near=req.active_peak is None,
+            check_near=False,
         )
         if indices is None:
             req.gated_interval = (
@@ -792,10 +813,12 @@ class FreeLongController:
             req.consecutive_low_acc = 0
             return None
         req.gated_interval = 0
-        if (
-            req.active_peak is not None
-            and peak_pos is not None
-            and abs(peak_pos - req.active_peak) <= PEAK_MOVE_THRESHOLD
+        if peak_pos is not None and (
+            (not req.rebuilds and req.prompt_len - peak_pos <= ring_slots - generated)
+            or any(
+                a <= peak_pos < b and generated < until + peak_pos - a
+                for a, b, until in req.spans_until
+            )
         ):
             req.consecutive_low_acc = 0
             return None
@@ -807,7 +830,9 @@ class FreeLongController:
             if keep_gen is not None
             else ws_prompt
         )
-        req.active_peak = peak_pos
+        req.spans_until = _covered_spans(
+            indices, max(SINK_SKIP, req.prompt_len - RECENT_TOKENS), generated + budget
+        )
         req.rebuilds += 1
         req.consecutive_low_acc = 0
         logger.info(
