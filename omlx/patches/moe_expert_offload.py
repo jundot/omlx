@@ -1034,7 +1034,6 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
                     c.warm = len(c.slot_of) == c.n_experts
                 c.score[:] = np.frombuffer(scores, dtype=np.float32)
         except BaseException:
-            # A failed handoff can leave old mappings pointing to new weights.
             c._allocate(c.capacity)
             raise
         if outcome is None:
@@ -1048,6 +1047,7 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
 
     def prepare_routes(self, indices, scores, expert_reads):
         """Schedule independent expert reads before attention."""
+        expert_reads.settle()
         batch = self._start_reads(indices)
         if batch is None:
             mx.async_eval(indices, scores)
@@ -1055,6 +1055,7 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         slots, result = batch
         expert_reads.callback(self._finish_reads, slots, result)
         mx.async_eval(slots)
+        expert_reads.slots = slots
         return indices, scores, slots
 
     def decode(self, shared_experts, ffn_input, x, indices, scores, slots):
@@ -1325,8 +1326,6 @@ def _mistral_capacities(layout, count, capacity, minimum):
         or not minimum < target < capacity < count
     ):
         return [capacity] * layers
-    # Nano's early layers miss most often. Spend the slots above a quarter
-    # residency on full layers, retaining at least top-k slots in the rest.
     full = round(layers * (capacity - target) / (count - target))
     full = min(full, layers * (capacity - minimum) // (count - minimum))
     slots, extra = divmod(layers * capacity - full * count, layers - full)

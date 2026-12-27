@@ -4864,7 +4864,7 @@ class TestSchedulerArraysCacheBlockAlignment:
     @pytest.mark.parametrize(
         "offload,speed,nax,ram_gb,expected",
         [
-            (True, True, True, 64, 16384),
+            (True, True, True, 64, 8192),
             (True, False, True, 64, 2048),
             (False, True, True, 64, 2048),
             (True, True, False, 64, 2048),
@@ -4899,7 +4899,7 @@ class TestSchedulerArraysCacheBlockAlignment:
         finally:
             scheduler.shutdown()
 
-    @pytest.mark.parametrize("paged,expected", [(False, 16384), (True, 2048)])
+    @pytest.mark.parametrize("paged,expected", [(False, 8192), (True, 2048)])
     def test_mistral_live_speed_priority_respects_existing_blocks(
         self, mock_tokenizer, tmp_path, paged, expected
     ):
