@@ -136,12 +136,17 @@ def test_select_working_set_near_rule_sink_and_post_rebuild():
     causal_scores = np.full((prompt_len,), 1e-4, dtype=np.float32)
     causal_scores[5755:5950] = 0.005
     causal_scores[5946] = 0.06
-    c_idxs, c_peak, _ = select_working_set(prompt_len, causal_scores, budget=budget)
-    assert c_idxs is not None
-    assert c_peak == 5946
-    assert 5755 in c_idxs and 5946 in c_idxs
+    # A 1,024-token ring with four pending rows has room for one source span.
+    for available in (budget, 1023 - 4):
+        c_idxs, c_peak, _ = select_working_set(
+            prompt_len, causal_scores, budget=available
+        )
+        assert c_idxs is not None
+        assert c_peak == 5946
+        assert len(c_idxs) <= available
+        assert set(range(5755, 5950)).issubset(c_idxs)
 
-    # Peak in [prompt_len - budget, prompt_len - 512) triggers near-rule before rebuild,
+    # Peak in [prompt_len - budget, prompt_len - RECENT_TOKENS) triggers near-rule before rebuild,
     # but still retrieves when check_near=False (after a prior rebuild evicted it).
     near_scores = np.full((prompt_len,), 1e-4, dtype=np.float32)
     near_scores[prompt_len - 1000] = 0.09
