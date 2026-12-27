@@ -14,10 +14,17 @@ import importlib
 from pathlib import Path
 
 import pytest
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from tokenizers.processors import TemplateProcessing
+from transformers import PreTrainedTokenizerFast
 
 try:
     import mlx.core as mx
     from mlx_vlm.models import cache as vlm_cache
+    from mlx_vlm.utils import prepare_inputs
 
     from omlx import affine4
     from omlx.custom_kernels import launch
@@ -1413,3 +1420,41 @@ def test_left_padded_batch_decode_matches_solo(applied):
 
     for i, expected in enumerate(solo):
         assert mx.allclose(batched[i], expected, atol=1e-4).item()
+
+
+@pytest.mark.parametrize(
+    "model_type, class_name",
+    [("muse_glimmer", "MuseGlimmerProcessor"), ("muse_spark", "MuseSparkProcessor")],
+)
+def test_image_prompt_keeps_the_text_prompt_tokens(
+    spark_applied, model_type, class_name
+):
+    specials = ["<bos>", "<|image_start|>", "<|patch|>", "<|image_end|>"]
+    vocab = {token: i for i, token in enumerate([*specials, "hello"])}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<bos>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", 0)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        additional_special_tokens=specials,
+        pad_token="<bos>",
+    )
+    package = f"mlx_vlm.models.{model_type}.processing_{model_type}"
+    glimmer = importlib.import_module(
+        "mlx_vlm.models.muse_glimmer.processing_muse_glimmer"
+    )
+    processor = getattr(importlib.import_module(package), class_name)(
+        image_processor=glimmer.MuseGlimmerImageProcessor(), tokenizer=tokenizer
+    )
+
+    text = prepare_inputs(processor, prompts=["<bos>hello"])
+    image = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (28, 28))],
+        prompts=["<bos>hello<|patch|>"],
+    )
+
+    assert text["input_ids"].tolist() == [[0, 4]]
+    assert image["input_ids"].tolist() == [[0, 4, 1, 2, 3]]
