@@ -281,6 +281,71 @@ class TestApplyAndForward:
         assert mx.array_equal(switch(x, ids), expected).item()
         assert (cache.hits, cache.misses) == (6, 10)
 
+    @pytest.mark.parametrize("tokens", [1, 5])
+    def test_next_layer_waits_for_pending_reads(self, tmp_path, monkeypatch, tokens):
+        load = offload_module.load_routes
+        if load is None:
+            pytest.skip("native route reads not built")
+        glus = []
+        for _ in range(2):
+            glu = SwitchGLU(512, 320, E)
+            glu.set_dtype(mx.bfloat16)
+            nn.quantize(glu, group_size=64, bits=4)
+            glus.append(glu)
+        tensors = {}
+        for i, glu in enumerate(glus):
+            tensors |= _glu_tensors(glu, f"layers.{i}.experts.switch_glu")
+        _save_checkpoint(tmp_path, tensors)
+        model = _MiniMoE(glus)
+        apply_moe_expert_offload(model, tmp_path, 0.25)
+        offload_module.materialize_offload_state(model)
+        mx.synchronize()
+        ids = mx.array([[[7, 9]] * tokens], dtype=mx.uint32)
+        x = mx.random.normal((1, tokens, 512)).astype(mx.bfloat16)
+        with moe_verify_gather.read_scope(True):
+            mx.eval(model(x, ids))
+        mx.synchronize()
+        settle = moe_verify_gather.ExpertReads.settle
+        results, waits = [], []
+
+        def slow_load(indices, *args):
+            assert len(waits) == len(results)
+            busy = mx.ones((2048, 2048))
+            for _ in range(40):
+                busy = busy @ busy * 0
+            slots, result = load(indices + busy[0, 0].astype(mx.uint32), *args)
+            results.append(result)
+            return slots, result
+
+        def spy(reads):
+            if reads.slots is not None:
+                with pytest.raises(RuntimeError, match="still pending"):
+                    results[-1]()
+                waits.append(reads.slots)
+            settle(reads)
+
+        monkeypatch.setattr(offload_module, "load_routes", slow_load)
+        monkeypatch.setattr(moe_verify_gather.ExpertReads, "settle", spy)
+        with moe_verify_gather.read_scope(True):
+            for layer in model.layers:
+                x = x + layer.experts.switch_glu(x, ids).sum(axis=-2)
+                ids = ids + (x * 0).sum().astype(mx.uint32)
+        mx.eval(x)
+        assert (len(results), len(waits)) == (2, 1)
+
+    def test_routes_beyond_the_slots_leave_the_cache_untouched(self, native_switch):
+        switch, glu = native_switch
+        cache = switch.cache
+        before = (cache.map.tolist(), cache.score.tolist(), cache.misses)
+        reads = moe_verify_gather.ExpertReads()
+        with pytest.raises(ValueError, match="too many distinct experts"), reads:
+            switch._schedule_reads(mx.arange(4, 13, dtype=mx.uint32), reads)
+        assert (cache.map.tolist(), cache.score.tolist(), cache.misses) == before
+        ids = mx.array([[[0, 7]]], dtype=mx.uint32)
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        assert mx.array_equal(switch(x, ids), glu(x, ids)).item()
+        assert cache.misses == before[2]
+
     def test_short_read_drops_overwritten_slots(self, native_switch, tmp_path):
         switch, glu = native_switch
         shard = tmp_path / "model.safetensors"

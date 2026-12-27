@@ -6610,8 +6610,14 @@ class Qwen4ExpModel(nn.Module):
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+            reads = moe_verify_gather.pending_reads.get()
+            if (
+                eager
+                and (reads is None or reads.slots is None)
+                and (
+                    index < _EAGER_DISPATCH_WARMUP
+                    or index % _EAGER_DISPATCH_EVERY == 0
+                )
             ):
                 mx.async_eval(hidden_states, *(write or ()))
             if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:

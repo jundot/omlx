@@ -60,7 +60,7 @@ struct RouteReads {
   bool invalid_routes = false;
 
   void read(const int* ids, int* slots, size_t n) {
-    // Queued GPU gathers must stay in bounds until the host checks the read.
+    // Invariant: a failed read leaves every slot in bounds for the queued GPU gathers.
     std::fill_n(slots, n, 0);
     std::vector<bool> protected_ids(scores.size());
     std::vector<int> missing;
@@ -114,7 +114,6 @@ struct RouteReads {
       for (const auto& s : reads) {
         if (!s.error) continue;
         error = s.error;
-        // A failed batch may have overwritten any of its victim slots.
         for (int e : missing) {
           experts[positions[e]] = -1;
           free.push_back(positions[e]);
@@ -182,7 +181,7 @@ nb::object load_routes(const array& indices, const nb::list& tables,
   r->inputs.push_back(indices);
   for (size_t i = 0; i < plans.size(); ++i) {
     const auto& t = nb::cast<const array&>(tables[i]);
-    // Check exclusive ownership before the primitive retains the table.
+    // mlx: is_donatable() turns false once r->inputs holds the table.
     if (!t.is_available() || !t.is_donatable() || !t.flags().row_contiguous)
       return nb::none();
     auto [fd, offset, bytes] = plans[i];
@@ -202,9 +201,7 @@ nb::object load_routes(const array& indices, const nb::list& tables,
   auto result = nb::cpp_function([slots, r]() -> nb::object {
     if (!slots.is_available())
       throw std::logic_error("Expert reads are still pending");
-    // MLX detaches evaluated inputs before the caller collects the new slot map.
     r->inputs.clear();
-    // Only an invalid route is guaranteed to have left every table untouched.
     if (r->invalid_routes) return nb::none();
     nb::object update = nb::none();
     if (r->misses || r->error) {

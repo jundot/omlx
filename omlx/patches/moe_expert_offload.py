@@ -782,7 +782,6 @@ class OffloadSwitchGLU(nn.Module):
         if not disk._per_expert and all(
             moe_verify_gather.supported(glu[name], dtype) for name in _PROJS
         ):
-            # Native reads write raw bytes, without the cast used by slot assignment.
             types = {np.uint32: mx.uint32, np.float16: mx.float16}
             if all(
                 (plan.mx_view or types.get(plan.np_dtype))
@@ -982,6 +981,9 @@ class OffloadSwitchGLU(nn.Module):
         # set = batch x top_k) takes the no-sync fast path; larger calls pay
         # one readback to decide, and go expert-major only when the distinct
         # working set genuinely exceeds capacity.
+        reads = moe_verify_gather.pending_reads.get()
+        if reads is not None:
+            reads.settle()
         c = self.cache
         flat_i = indices.reshape(-1, indices.shape[-1])
         n_tok, k = flat_i.shape
@@ -1016,6 +1018,7 @@ class OffloadSwitchGLU(nn.Module):
         slots, result = batch
         reads.callback(self._finish_reads, slots, result)
         mx.async_eval(slots)
+        reads.slots = slots
         return slots
 
     def _finish_reads(self, slots, result):
@@ -1030,7 +1033,6 @@ class OffloadSwitchGLU(nn.Module):
                     c.warm = len(c.slot_of) == c.n_experts
                 c.score[:] = np.frombuffer(scores, dtype=np.float32)
         except BaseException:
-            # A failed handoff can leave old mappings pointing to new weights.
             c._allocate(c.capacity)
             raise
         if outcome is None:
@@ -1062,8 +1064,6 @@ class OffloadSwitchGLU(nn.Module):
 
     def _masked_gather(self, x, indices, slots):
         c = self.cache
-        # Native reads protect every routed hit before writing any slot.
-        # Keep the old map lookup in bounds until the loader reports bad IDs.
         old = mx.take(c.map, mx.minimum(indices.astype(mx.uint32), c.n_experts - 1))
         resident = self._gather_slots(x, old)
         missing = old < 0

@@ -26,7 +26,19 @@ import mlx.core as mx
 MAX_ROWS = 8
 _BITS = (2, 3, 4, 5, 6, 8)
 _GROUP_SIZES = (32, 64, 128)
-pending_reads: ContextVar[ExitStack | None] = ContextVar("moe_reads", default=None)
+
+
+class ExpertReads(ExitStack):
+    slots: mx.array | None = None
+
+    def settle(self) -> None:
+        # Metal: a command buffer that waits about 5 s for an event is killed.
+        if self.slots is not None:
+            mx.eval(self.slots)
+            self.slots = None
+
+
+pending_reads: ContextVar[ExpertReads | None] = ContextVar("moe_reads", default=None)
 
 
 @contextmanager
@@ -35,7 +47,7 @@ def read_scope(enabled: bool):
     if not enabled:
         yield
         return
-    with ExitStack() as reads:
+    with ExpertReads() as reads:
         token = pending_reads.set(reads)
         try:
             yield
