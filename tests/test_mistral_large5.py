@@ -2912,6 +2912,21 @@ def test_metal3_indexer_matches_reference() -> None:
         assert error <= 2e-2 * scale
 
 
+def test_merge_image_features_preserves_bf16_values() -> None:
+    image_token = 9
+    input_ids = mx.array([[1, 1, 1], [9, 1, 9], [1, 9, 1]])
+    inputs_embeds = mx.ones((3, 3, 1), dtype=mx.bfloat16)
+    image_features = mx.array([[1 / 512], [2], [3]], dtype=mx.bfloat16)
+
+    merged = Model._merge_image_features(
+        image_token, image_features, inputs_embeds, input_ids
+    )
+
+    assert merged.dtype == mx.bfloat16
+    assert merged.squeeze(-1).tolist() == [[1, 1, 1], [1 / 512, 1, 2], [1, 3, 1]]
+    assert mx.all(inputs_embeds == 1).item()
+
+
 def test_stacked_images_are_encoded_one_at_a_time() -> None:
     model = Model(_tiny_config(with_vision=True))
     img = model.config.image_token_index
