@@ -261,26 +261,6 @@ def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ..
     return tuple(meta)
 
 
-# Batch and single-request TurboQuant caches persist the same packed
-# per-request state (the save path records whichever class name it
-# extracted; the restore path rebuilds a TurboQuantKVCache from either).
-# Collapsing them keeps the predicted layout from
-# refresh_ssd_layer_signature — which always says "TurboQuantKVCache" —
-# from sweeping valid batch-form blocks.
-_CACHE_TYPE_WRAPPER_TO_CANONICAL = {
-    "SizedArraysCache": "ArraysCache",
-    "PrefillReadyRotatingKVCache": "RotatingKVCache",
-    POOLING_CACHE_DELTA_CLASS: "PoolingCache",
-    "BatchTurboQuantKVCache": "TurboQuantKVCache",
-    "BatchAffine4KVCache": "Affine4KVCache",
-    "BatchAffine8KVCache": "Affine8KVCache",
-    # Batch and single-request TurboQuant caches persist the same packed
-    # per-request state; collapsing keeps the predicted layout from
-    # refresh_ssd_layer_signature from sweeping valid batch-form blocks.
-    "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
-}
-
-
 def _canonicalize_layer_cache_types(
     layer_cache_types: list[str] | tuple[str, ...] | None,
 ) -> list[str] | None:
@@ -293,8 +273,25 @@ def _canonicalize_layer_cache_types(
     """
     if layer_cache_types is None:
         return None
-    get = _CACHE_TYPE_WRAPPER_TO_CANONICAL.get
-    return [get(cache_type, cache_type) for cache_type in layer_cache_types]
+    wrapper_to_canonical = {
+        "SizedArraysCache": "ArraysCache",
+        "PrefillReadyRotatingKVCache": "RotatingKVCache",
+        POOLING_CACHE_DELTA_CLASS: "PoolingCache",
+        # Batch and single-request TurboQuant caches persist the same packed
+        # per-request state (the save path records whichever class name it
+        # extracted; the restore path rebuilds a TurboQuantKVCache from
+        # either). Collapsing them keeps the predicted layout from
+        # refresh_ssd_layer_signature — which always says
+        # "TurboQuantKVCache" — from sweeping valid batch-form blocks.
+        "BatchTurboQuantKVCache": "TurboQuantKVCache",
+        "BatchAffine4KVCache": "Affine4KVCache",
+        "BatchAffine8KVCache": "Affine8KVCache",
+        "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
+    }
+    return [
+        wrapper_to_canonical.get(cache_type, cache_type)
+        for cache_type in layer_cache_types
+    ]
 
 
 def _cache_compat_signature(
@@ -458,19 +455,6 @@ def numerics_revision_for_model(model: Any) -> str | None:
     ):
         revisions.add("a8-prefill-1")
     return ",".join(sorted(revisions)) or None
-
-
-def _signature_numerics(cache_signature: str) -> str | None:
-    """Extract ``numerics`` from a stored signature, or None."""
-    if not cache_signature:
-        return None
-    try:
-        payload = json.loads(cache_signature)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return payload.get("numerics")
 
 
 def cache_signature_for(
@@ -1969,11 +1953,6 @@ class PagedSSDCacheManager(CacheManager):
         self._expected_num_layers = expected_num_layers
         self._expected_block_size = expected_block_size
         self._expected_layer_cache_types = expected_layer_cache_types
-        # Canonical form is invariant between signature adoptions; comparing
-        # blocks re-derives it per candidate otherwise.
-        self._expected_layer_cache_types_canonical = _canonicalize_layer_cache_types(
-            expected_layer_cache_types
-        )
         self._gdn_ssd_split_enabled = bool(gdn_ssd_split_enabled)
         self._gdn_sidecar_state_dtype = str(gdn_sidecar_state_dtype).lower()
         if self._gdn_sidecar_state_dtype not in {
@@ -2976,10 +2955,9 @@ class PagedSSDCacheManager(CacheManager):
             if metadata.block_size != self._expected_block_size:
                 return False
         if self._expected_layer_cache_types is not None:
-            if (
-                _canonicalize_layer_cache_types(metadata.layer_cache_types)
-                != self._expected_layer_cache_types_canonical
-            ):
+            if _canonicalize_layer_cache_types(
+                metadata.layer_cache_types
+            ) != _canonicalize_layer_cache_types(self._expected_layer_cache_types):
                 return False
         # Always gate the payload layout.  A manager without any other
         # expectation still must not index a split block as an embedded block
@@ -2997,8 +2975,8 @@ class PagedSSDCacheManager(CacheManager):
             # split block and therefore must not enter the split index.
             return (
                 self._payload_layout == "embedded"
-                and self._signature_bits_match("")
-                and self._signature_numerics_match("")
+                and self._signature_bits_match({})
+                and self._signature_numerics_match({})
             )
 
         try:
@@ -3045,10 +3023,9 @@ class PagedSSDCacheManager(CacheManager):
             layer_cache_types = payload.get("layer_cache_types")
             if not isinstance(layer_cache_types, (list, tuple)):
                 return False
-            if (
-                _canonicalize_layer_cache_types(layer_cache_types)
-                != self._expected_layer_cache_types_canonical
-            ):
+            if _canonicalize_layer_cache_types(
+                layer_cache_types
+            ) != _canonicalize_layer_cache_types(self._expected_layer_cache_types):
                 return False
 
         # The block must PROVE a matching CacheList sub composition — an
@@ -3060,27 +3037,21 @@ class PagedSSDCacheManager(CacheManager):
         ):
             return False
 
-        if not self._signature_bits_match_payload(payload):
+        if not self._signature_bits_match(payload):
             return False
 
-        if not self._signature_numerics_match_payload(payload):
+        if not self._signature_numerics_match(payload):
             return False
 
         return True
 
-    def _signature_numerics_match(self, cache_signature: str) -> bool:
+    def _signature_numerics_match(self, signature_payload: dict) -> bool:
         """True when a block was computed with the live model's numerics."""
         if not self._expected_numerics_known:
             return True
-        return _signature_numerics(cache_signature) == self._expected_numerics
+        return signature_payload.get("numerics") == self._expected_numerics
 
-    def _signature_numerics_match_payload(self, payload: dict) -> bool:
-        """``_signature_numerics_match`` on an already-parsed signature."""
-        if not self._expected_numerics_known:
-            return True
-        return payload.get("numerics") == self._expected_numerics
-
-    def _signature_bits_match(self, cache_signature: str) -> bool:
+    def _signature_bits_match(self, signature_payload: dict) -> bool:
         """True when a block's recorded TurboQuant depth satisfies expectations.
 
         With no expected depth every block passes. With one, the block must
@@ -3092,16 +3063,7 @@ class PagedSSDCacheManager(CacheManager):
         """
         if self._expected_turboquant_kv_bits is None:
             return True
-        return (
-            _signature_turboquant_bits(cache_signature)
-            == self._expected_turboquant_kv_bits
-        )
-
-    def _signature_bits_match_payload(self, payload: dict) -> bool:
-        """``_signature_bits_match`` on an already-parsed signature."""
-        if self._expected_turboquant_kv_bits is None:
-            return True
-        bits = payload.get("turboquant_kv_bits")
+        bits = signature_payload.get("turboquant_kv_bits")
         if bits is None:
             return False
         try:
@@ -3126,7 +3088,7 @@ class PagedSSDCacheManager(CacheManager):
             signature_payload = {}
         if not isinstance(signature_payload, dict):
             return "invalid cache signature payload"
-        expected_types = self._expected_layer_cache_types_canonical
+        expected_types = _canonicalize_layer_cache_types(self._expected_layer_cache_types)
         actual_types = signature_payload.get("layer_cache_types")
         if not isinstance(actual_types, list) or not all(
             isinstance(name, str) for name in actual_types
@@ -3154,17 +3116,17 @@ class PagedSSDCacheManager(CacheManager):
                 f"payload layout: expected {self._payload_layout}, "
                 f"got {actual_layout}"
             )
-        if not self._signature_bits_match(cache_signature):
+        if not self._signature_bits_match(signature_payload):
             actual_bits = _signature_turboquant_bits(cache_signature)
             actual = "missing" if actual_bits is None else str(actual_bits)
             return (
                 "TurboQuant depth: expected "
                 f"{self._expected_turboquant_kv_bits}, got {actual}"
             )
-        if not self._signature_numerics_match(cache_signature):
+        if not self._signature_numerics_match(signature_payload):
             return (
                 f"numerics: expected {self._expected_numerics}, "
-                f"got {_signature_numerics(cache_signature)}"
+                f"got {signature_payload.get('numerics')}"
             )
 
         expected_subtypes = self._expected_cachelist_subtypes
@@ -4957,7 +4919,6 @@ class PagedSSDCacheManager(CacheManager):
             if self._expected_layer_cache_types is not None:
                 return False  # raced with another adopter
             self._expected_layer_cache_types = list(layer_cache_types)
-            self._expected_layer_cache_types_canonical = canonical
             self._signature_sweep_completed = False
         logger.info(
             "PagedSSDCacheManager adopted layer cache signature "
@@ -5020,15 +4981,9 @@ class PagedSSDCacheManager(CacheManager):
             ):
                 if old_signature != new_signature:
                     self._expected_layer_cache_types = new_signature
-                    self._expected_layer_cache_types_canonical = (
-                        _canonicalize_layer_cache_types(new_signature)
-                    )
                 return False
 
             self._expected_layer_cache_types = new_signature
-            self._expected_layer_cache_types_canonical = (
-                _canonicalize_layer_cache_types(new_signature)
-            )
             self._expected_turboquant_kv_bits = new_bits
             self._expected_cachelist_subtypes = cachelist_subtypes
             self._expected_numerics = numerics
@@ -5104,18 +5059,18 @@ class PagedSSDCacheManager(CacheManager):
                 ):
                     stale.append(h)
                     continue
-                if not self._signature_bits_match_payload(signature_payload):
+                if not self._signature_bits_match(signature_payload):
                     stale.append(h)
                     continue
-                if not self._signature_numerics_match_payload(signature_payload):
+                if not self._signature_numerics_match(signature_payload):
                     stale.append(h)
                     continue
-                if self._expected_cachelist_subtypes is not None:
-                    subtypes = signature_payload.get("cachelist_subtypes")
-                    if (
-                        subtypes if isinstance(subtypes, dict) else None
-                    ) != self._expected_cachelist_subtypes:
-                        stale.append(h)
+                subtypes = signature_payload.get("cachelist_subtypes")
+                if self._expected_cachelist_subtypes is not None and (
+                    (subtypes if isinstance(subtypes, dict) else None)
+                    != self._expected_cachelist_subtypes
+                ):
+                    stale.append(h)
 
         for h in stale:
             self.forget_block(h)
