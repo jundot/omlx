@@ -5454,7 +5454,9 @@ async def create_chat_completion(
                 engine,
                 structured_outputs=structured_outputs,
                 response_format=response_format,
-                chat_template_kwargs=merged_ct_kwargs or None,
+                chat_template_kwargs=(
+                    {"enable_thinking": False} if is_partial else merged_ct_kwargs
+                ),
                 reasoning_parser=reasoning_parser,
                 tools=tools_for_template,
             )

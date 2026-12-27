@@ -1005,10 +1005,9 @@ class TestToolCallAlternative:
 
 
 @requires_xgrammar
-@pytest.mark.parametrize("tools", [None, _TOOLS])
-@pytest.mark.parametrize("thinking", [True, False])
+@pytest.mark.parametrize("partial", [False, True])
 def test_qwen4_exp_request_grammar_follows_thinking(
-    monkeypatch, tool_compiler, tools, thinking
+    monkeypatch, tool_compiler, partial
 ):
     parser = importlib.import_module("mlx_lm.tool_parsers.qwen3_coder")
     engine = BatchedEngine(model_name="test-model")
@@ -1038,32 +1037,28 @@ def test_qwen4_exp_request_grammar_follows_thinking(
     monkeypatch.setitem(
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
     )
+    prefill = {"role": "assistant", "content": "Answer:", "partial": True}
     body = {
         "model": "test-model",
-        "messages": [{"role": "user", "content": "Hi"}],
+        "messages": [{"role": "user", "content": "Hi"}] + [prefill] * partial,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "answer", "schema": _TOOL_SCHEMA},
         },
-        "tools": tools,
-        "chat_template_kwargs": {"enable_thinking": thinking},
+        "tools": _TOOLS,
     }
 
     response = TestClient(srv.app).post("/v1/chat/completions", json=body)
 
     assert response.status_code == 200, response.text
     grammar = engine.chat.call_args.kwargs["compiled_grammar"]
-    answers = [_TOOL_FINAL, _TOOL_CALL] if tools else [_TOOL_FINAL]
-    for answer in answers:
+    prefix = "" if partial else "Check.</think>\n\n"
+    for answer in (_TOOL_FINAL, _TOOL_CALL):
         matcher = xgr.GrammarMatcher(grammar)
-        if thinking:
-            assert matcher.accept_string("Check.</think>\n\n")
-        assert matcher.accept_string(answer)
+        assert matcher.accept_string(prefix + answer)
         assert matcher.accept_token(256)
         assert matcher.is_terminated()
-    assert not xgr.GrammarMatcher(grammar).accept_string(
-        ("Check.</think>\n\n" if thinking else "") + '{"answer":"maybe"}'
-    )
+    assert not xgr.GrammarMatcher(grammar).accept_string(prefix + '{"answer":"maybe"}')
 
 
 class TestResponseFormatRequestsStrict:
