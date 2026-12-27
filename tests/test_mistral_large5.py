@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -33,6 +34,7 @@ from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
 from omlx.patches.mistral_large5 import compact as mistral5_compact
+from omlx.patches.mistral_large5 import compact_estimate as mistral5_estimate
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
@@ -900,6 +902,48 @@ def test_pack_experts_counts_metadata_in_the_saving() -> None:
     w2[:, :, :45] = 0x88888888
     assert pack_experts(w1, s1, mx.array(w2), s2) is None
     assert pack_experts(w1, s1, mx.array(w2), s2, min_saving=0.04) is not None
+
+
+@needs_metal
+@pytest.mark.parametrize("bank_kind", ["sparse", "dense", "empty", "nan_scale"])
+def test_compaction_estimate_matches_the_packer(tmp_path, monkeypatch, bank_kind):
+    w1, s1, w2, s2 = _bank()[0]
+    if bank_kind == "dense":
+        w2[:] = 0x11111111
+    elif bank_kind == "empty":
+        w2[1] = 0x88888888
+    elif bank_kind == "nan_scale":
+        s1[-1, -1, -1] = 255
+    bank = [mx.array(a) for a in (w1, s1, w2, s2)]
+    packed = pack_experts(*bank, min_saving=mistral5_estimate.MIN_SAVING)
+    expected = 0
+    if packed is not None:
+        expected = sum(a.nbytes for a in bank) - sum(a.nbytes for a in packed[:7])
+    names = ("w1.weight", "w1.scales", "w2.weight", "w2.scales")
+    shard = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(shard), {f"bank.{n}": a for n, a in zip(names, bank)})
+    (tmp_path / "config.json").write_text(json.dumps(_tiny_config().to_dict()))
+    monkeypatch.setattr(
+        mistral5_estimate, "_compact_candidates", lambda cfg: {"bank.": 2}
+    )
+    monkeypatch.setattr(
+        mistral5_estimate, "get_settings", lambda: SimpleNamespace(base_path=tmp_path)
+    )
+
+    assert (expected > 0) == (bank_kind == "sparse")
+    assert mistral5_estimate.compaction_saving_bytes(tmp_path) == expected
+
+    mistral5_estimate._saving.cache_clear()
+    with patch.object(mistral5_estimate, "_layer_saving", return_value=7) as scan:
+        assert mistral5_estimate.compaction_saving_bytes(tmp_path) == expected
+        scan.assert_not_called()
+        os.utime(shard, ns=(1, 1))
+        assert mistral5_estimate.compaction_saving_bytes(tmp_path) == 7
+        scan.side_effect = OSError("read failed")
+        os.utime(shard, ns=(2, 2))
+        for _ in range(2):
+            assert mistral5_estimate.compaction_saving_bytes(tmp_path) == 0
+        assert scan.call_count == 2
 
 
 @needs_metal

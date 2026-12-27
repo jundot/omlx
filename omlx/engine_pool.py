@@ -81,6 +81,7 @@ from .model_discovery import (
     format_size,
     is_realtime_stt_model,
 )
+from .custom_kernels.nax import is_nax_available
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     InitialSettingsResult,
@@ -103,6 +104,7 @@ from .patches.inkling2.dspark import (
     load_inkling2_dspark_drafter,
 )
 from .patches.minimax_m3_dspark import bundled_dspark_path, load_minimax_dspark_drafter
+from .patches.mistral_large5.compact_estimate import compaction_saving_bytes
 from .patches.qwen35_yarn import yarn_factor
 from .prefill_helper.adapters import adapter_for_model as prefill_stage_adapter
 from .prefill_helper.lending import lending_note
@@ -637,6 +639,18 @@ class EnginePool:
             else entry.estimated_size
         )
 
+    @staticmethod
+    def _mistral5_compaction_saving(
+        entry: EngineEntry, runtime_settings: object
+    ) -> int:
+        if (
+            entry.config_model_type != "mistral_large5"
+            or getattr(runtime_settings, "moe_expert_offload_enabled", False)
+            or not is_nax_available()
+        ):
+            return 0
+        return compaction_saving_bytes(entry.model_path)
+
     def _entry_runtime_resident_size(
         self,
         entry: EngineEntry,
@@ -700,6 +714,15 @@ class EnginePool:
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
             base = min(base, entry.text_only_size)
+        saved = self._mistral5_compaction_saving(entry, runtime_settings)
+        if saved:
+            if log_decision:
+                logger.info(
+                    "Expert compaction takes %s off the projected memory for %s",
+                    format_size(saved),
+                    entry.model_id,
+                )
+            base -= saved
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -3233,6 +3256,9 @@ class EnginePool:
             # in-process footprint, so report why Splash cannot serve first.
             self._selected_splash_target(entry, load_settings, entry.engine_type)
             self._uses_transformers(entry, load_settings, entry.engine_type)
+            await asyncio.to_thread(
+                self._mistral5_compaction_saving, entry, load_settings
+            )
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,

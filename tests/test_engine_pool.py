@@ -810,6 +810,31 @@ class TestQwenCpuShareMemoryEstimate:
         assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
         assert pool._entry_runtime_resident_size(entry, skip) == 700
 
+    def test_mistral5_packed_experts_are_not_charged(self, monkeypatch):
+        entry = EngineEntry(
+            model_id="ml5",
+            model_path="/tmp/ml5",
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=1000,
+            text_only_size=700,
+            config_model_type="mistral_large5",
+        )
+        pool = _make_pool()
+        monkeypatch.setattr(
+            engine_pool_module, "compaction_saving_bytes", lambda path: 250
+        )
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: True)
+        text_only = ModelSettings(skip_vision_encoder=True)
+        offload = ModelSettings(moe_expert_offload_enabled=True)
+
+        assert pool._entry_runtime_resident_size(entry, None) == 750
+        assert pool._entry_runtime_resident_size(entry, text_only) == 450
+        assert pool._entry_runtime_resident_size(entry, offload) == 1000
+
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: False)
+        assert pool._entry_runtime_resident_size(entry, None) == 1000
+
     @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
     def test_qwen4_ple_offload_reduces_resident_projection(
         self, tmp_path, config_model_type
