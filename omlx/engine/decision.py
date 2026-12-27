@@ -2,8 +2,8 @@
 """
 Decision engine for oMLX.
 
-Serves decision models (Clef, OpenJev, Decision 3.0, d1, Hindsight) through
-``/v1/systemone``. A request runs prompt forwards and no decoding. The engine
+Serves decision models (Clef, OpenJev, Decision 3.0, d1, Hindsight, autotrust
+JEV) through ``/v1/systemone``. A request runs prompt forwards and no decoding. The engine
 steps the model's generator one chunk per executor call, so active chat
 decodes get the GPU between chunks.
 """
@@ -20,6 +20,7 @@ import mlx.core as mx
 
 from ..engine_core import get_mlx_executor
 from ..model_discovery import decision_kind
+from ..models.autotrust_jev import AutoTrustJevModel
 from ..models.clef import ClefModel
 from ..models.d1 import D1Model
 from ..models.d3 import D3Model
@@ -38,8 +39,11 @@ _MODEL_CLASSES = {
     "d3": D3Model,
     "d1": D1Model,
     "hindsight": HindsightModel,
+    "autotrust-jev": AutoTrustJevModel,
 }
-DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model | HindsightModel
+DecisionModel = (
+    ClefModel | OpenJevModel | D3Model | D1Model | HindsightModel | AutoTrustJevModel
+)
 
 DECISION_PREFIX_CACHE_BYTES = 1024**3
 
@@ -90,7 +94,7 @@ class DecisionEngine(BaseNonStreamingEngine):
         if kind is None:
             raise ValueError(
                 f"{self._model_name} is not a supported decision model "
-                "(Clef, OpenJev, Decision 3.0, d1 or Hindsight)"
+                "(Clef, OpenJev, Decision 3.0, d1, Hindsight or autotrust JEV)"
             )
         logger.info(f"Starting decision engine ({kind}): {self._model_name}")
         model = _MODEL_CLASSES[kind](
