@@ -1695,6 +1695,48 @@ class TestMuseGlimmerOutputParserSession:
         assert args["zip"] == "04524"
         assert args["days"] == 3
 
+    @pytest.mark.parametrize(
+        ("emitted", "expected"),
+        [
+            ("bash.bash", "bash"),
+            ("bash.command", "bash.command"),
+            ("bash.", "bash"),
+            ("functions.bash", "bash"),
+            ("dup.dup", "dup.dup"),
+        ],
+    )
+    def test_dotted_name_maps_to_registered_bare_tool(self, emitted, expected):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                    },
+                },
+            }
+            for name in ("bash", "dup", "dup.dup")
+        ]
+        token_map = {
+            1: f"to={emitted}",
+            2: "<|message|>",
+            3: (
+                f'<atem:function_calls>\n<atem:invoke name="{emitted}">\n'
+                '<atem:parameter name="command">007</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            4: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        *_, final = self._run(session, [1, 2, 3, 4])
+
+        assert [call["name"] for call in final.tool_calls] == [expected]
+        if expected == "bash":
+            assert json.loads(final.tool_calls[0]["arguments"]) == {"command": "007"}
+
     def test_marker_split_across_tokens(self):
         token_map = {
             1: " to=self",

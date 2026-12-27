@@ -208,6 +208,17 @@ class _MuseChannelSplitter:
         return stream, visible
 
 
+def _normalize_tool_name(name: str, registered: dict[str, dict[str, Any]]) -> str:
+    if name in registered:
+        return name
+    head, _, tail = name.partition(".")
+    if head == "functions" and tail in registered:
+        return tail
+    if head in registered and tail in ("", head):
+        return head
+    return name
+
+
 def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, Any]]:
     """Map function name -> {param name -> JSON schema} from an OpenAI tools list."""
     schemas: dict[str, dict[str, Any]] = {}
@@ -216,12 +227,13 @@ def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, Any]]:
             continue
         fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
         name = fn.get("name")
-        parameters = fn.get("parameters")
-        if not isinstance(name, str) or not isinstance(parameters, dict):
+        if not isinstance(name, str):
             continue
-        properties = parameters.get("properties")
-        if isinstance(properties, dict):
-            schemas[name] = properties
+        parameters = fn.get("parameters")
+        properties = (
+            parameters.get("properties") if isinstance(parameters, dict) else None
+        )
+        schemas[name] = properties if isinstance(properties, dict) else {}
     return schemas
 
 
@@ -296,7 +308,7 @@ def _extract_tool_calls(
         if recipient in ("self", "user"):
             continue
         for invoke in _INVOKE_RE.finditer(body):
-            name = invoke.group(1)
+            name = _normalize_tool_name(invoke.group(1), schemas)
             arguments: dict[str, Any] = {}
             for param in _PARAM_RE.finditer(invoke.group(2)):
                 arguments[param.group(1)] = _coerce_param_value(
