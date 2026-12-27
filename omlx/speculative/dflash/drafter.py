@@ -421,10 +421,10 @@ class DFlashDrafter:
             self.seed(uid, [layer[index : index + 1] for layer in captured])
 
     def start_prefill(self, request_id: str, prompt_len: int, start: int) -> bool:
-        """Start long-context capture for cold prefills longer than ``window``."""
-        if self.freelong is None or start != 0 or prompt_len <= self.window:
+        """Start long-context capture when the uncached prefill exceeds ``window``."""
+        if self.freelong is None or prompt_len - start <= self.window:
             return False
-        self.freelong.start_request(request_id, prompt_len)
+        self.freelong.start_request(request_id, prompt_len, start=start)
         return True
 
     def captures_full_prefill(self, request_id: str) -> bool:
@@ -723,12 +723,16 @@ class DFlashDrafter:
             )
             if self.freelong is not None:
                 if n_new > 0:
-                    batch_uids = getattr(gen_batch, "uids", None)
-                    row_idx = (
-                        list(batch_uids).index(state.uid)
-                        if batch_uids is not None and state.uid in batch_uids
-                        else job_idx
-                    )
+                    cache_row = getattr(gen_batch, "_omlx_cache_row", None)
+                    if cache_row is not None:
+                        row_idx = int(cache_row)
+                    else:
+                        batch_uids = getattr(gen_batch, "uids", None)
+                        row_idx = (
+                            list(batch_uids).index(state.uid)
+                            if batch_uids is not None and state.uid in batch_uids
+                            else job_idx
+                        )
                     self.freelong.record_committed(state.uid, n_new, row_idx=row_idx)
                 rebuilt = self.freelong.maybe_rebuild(
                     state.uid,

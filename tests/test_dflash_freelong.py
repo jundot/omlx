@@ -190,9 +190,10 @@ def test_controller_captures_queries_rebuilds_once_and_respects_cooldown():
     with ctrl.capture_queries():
         layers[2].self_attn(x_step)
     assert ctrl._last_verify_q is not None
+    q_captured, _ = ctrl._last_verify_q
     # Align KV head 0 with mean of Q heads 0,1 and KV head 1 with mean of Q heads 2,3.
-    q0 = ctrl._last_verify_q[0, 0:2, 0, :].mean(axis=0)
-    q1 = ctrl._last_verify_q[0, 2:4, 0, :].mean(axis=0)
+    q0 = q_captured[0, 0:2, 0, :].mean(axis=0)
+    q1 = q_captured[0, 2:4, 0, :].mean(axis=0)
     k_peak = mx.stack(
         [
             (q0 / (mx.linalg.norm(q0.astype(mx.float32)) + 1e-6)) * 40.0,
@@ -222,3 +223,152 @@ def test_controller_captures_queries_rebuilds_once_and_respects_cooldown():
     assert not ctrl.wants_score(7)
     ctrl.release([7])
     assert not ctrl.has_active_rows()
+
+
+def test_batched_affine8_cache_with_left_padding_scores_each_row():
+    from omlx.affine4 import BatchAffine8KVCache
+
+    n_heads = 32
+    n_kv = 2
+    head_dim = 128
+    # Row 0: prompt_len=768 (left_padding=256); row 1: prompt_len=1024 (pad=0).
+    needle0, needle1 = 120, 410
+    d0 = mx.ones((head_dim,), dtype=mx.bfloat16) * (head_dim**-0.5) * 4.0
+    d1 = -d0
+
+    k0 = mx.zeros((1, n_kv, 768, head_dim), dtype=mx.bfloat16)
+    k0 = mx.concatenate(
+        [
+            k0[:, :, :needle0, :],
+            mx.broadcast_to(d0[None, None, None, :], (1, n_kv, 1, head_dim)),
+            k0[:, :, needle0 + 1 :, :],
+        ],
+        axis=2,
+    )
+    k1 = mx.zeros((1, n_kv, 1024, head_dim), dtype=mx.bfloat16)
+    k1 = mx.concatenate(
+        [
+            k1[:, :, :needle1, :],
+            mx.broadcast_to(d1[None, None, None, :], (1, n_kv, 1, head_dim)),
+            k1[:, :, needle1 + 1 :, :],
+        ],
+        axis=2,
+    )
+    c0 = Affine8KVCache(seed=13)
+    c0.update_and_fetch(k0, mx.zeros_like(k0))
+    c1 = Affine8KVCache(seed=13)
+    c1.update_and_fetch(k1, mx.zeros_like(k1))
+    merged = BatchAffine8KVCache.merge([c0, c1])
+
+    q0 = mx.broadcast_to(d0[None, None, None, :], (1, n_heads, 4, head_dim))
+    q1 = mx.broadcast_to(d1[None, None, None, :], (1, n_heads, 4, head_dim))
+    s0 = score_cached_keys(
+        [q0], merged, row_idx=0, prompt_len=768, heads=(8, 11, 28, 2), n_heads=n_heads
+    )
+    s1 = score_cached_keys(
+        [q1], merged, row_idx=1, prompt_len=1024, heads=(8, 11, 28, 2), n_heads=n_heads
+    )
+    assert s0 is not None and int(np.argmax(s0)) == needle0
+    assert s1 is not None and int(np.argmax(s1)) == needle1
+
+
+def test_packed_layout_captures_distinct_queries_per_request():
+    from omlx.patches.mlx_lm_mtp import packed_rows
+
+    n_heads = 4
+    head_dim = 32
+    layers = [
+        SimpleNamespace(self_attn=_StubAttn(128, n_heads, head_dim)) for _ in range(4)
+    ]
+    target = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    ctrl = FreeLongController(target, layer_idx=2, heads=(0, 1, 2, 3), window=2048)
+
+    for rid, uid in (("r0", 10), ("r1", 11)):
+        ctrl.start_request(rid, 3072)
+        for s in range(0, 3072, 1024):
+            ctrl.append_request(rid, mx.zeros((1, 1024, 128), dtype=mx.bfloat16), s)
+        ctrl.bind_uid(rid, uid)
+
+    # Packed verify: req 0 has 3 rows (x=+1), req 1 has 4 rows (x=-1), total=7.
+    layout = packed_rows.RowLayout(
+        mx.array([0, 0, 0, 1, 1, 1, 1], dtype=mx.int32),
+        mx.array([0, 1, 2, 0, 1, 2, 3], dtype=mx.int32),
+        requests=2,
+        cap=4,
+    )
+    x_packed = mx.concatenate(
+        [
+            mx.ones((1, 3, 128), dtype=mx.bfloat16),
+            -mx.ones((1, 4, 128), dtype=mx.bfloat16),
+        ],
+        axis=1,
+    )
+    with packed_rows.window(layout):
+        with ctrl.capture_queries():
+            layers[2].self_attn(x_packed)
+
+    ctrl.record_committed(10, count=2, row_idx=0)
+    ctrl.record_committed(11, count=3, row_idx=1)
+    q0 = ctrl._by_uid[10].recent_q[0]
+    q1 = ctrl._by_uid[11].recent_q[0]
+    mx.eval(q0, q1)
+    assert q0.shape == (1, n_heads, 2, head_dim)
+    assert q1.shape == (1, n_heads, 3, head_dim)
+    # Row 1 input was -x0, so its captured queries must equal -q0.
+    assert mx.allclose(q1[:, :, :2, :], -q0, atol=1e-3, rtol=1e-3).item()
+
+
+def test_partial_prefix_hit_with_long_suffix_rebuilds_from_base_pos():
+    base_pos = 256
+    suffix_len = 4096
+    prompt_len = base_pos + suffix_len
+    n_heads = 4
+    n_kv = 2
+    head_dim = 32
+    needle_pos = 900  # strictly inside [base_pos, prompt_len - 2048)
+
+    layers = [
+        SimpleNamespace(self_attn=_StubAttn(128, n_heads, head_dim)) for _ in range(4)
+    ]
+    target = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    ctrl = FreeLongController(target, layer_idx=2, heads=(0, 1, 2, 3), window=2048)
+
+    ctrl.start_request("cached_bos", prompt_len + 1, start=base_pos)
+    for offset in range(0, suffix_len, 1024):
+        chunk = (
+            mx.random.normal((1, 1024, 128), key=mx.random.key(offset + 1)) * 0.1
+        ).astype(mx.bfloat16)
+        ctrl.append_request("cached_bos", chunk, base_pos + offset)
+    ctrl.bind_uid("cached_bos", uid=3)
+    assert ctrl._by_uid[3].base_pos == base_pos
+    assert ctrl._by_uid[3].prompt_len == prompt_len
+
+    x_step = mx.ones((1, 4, 128), dtype=mx.bfloat16)
+    with ctrl.capture_queries():
+        layers[2].self_attn(x_step)
+    q_cap, _ = ctrl._last_verify_q
+    q0 = q_cap[0, 0:2, 0, :].mean(axis=0)
+    q1 = q_cap[0, 2:4, 0, :].mean(axis=0)
+    k_peak = mx.stack(
+        [
+            (q0 / (mx.linalg.norm(q0.astype(mx.float32)) + 1e-6)) * 40.0,
+            (q1 / (mx.linalg.norm(q1.astype(mx.float32)) + 1e-6)) * 40.0,
+        ],
+        axis=0,
+    ).astype(mx.bfloat16)[None, :, None, :]
+    k = mx.zeros((1, n_kv, prompt_len, head_dim), dtype=mx.bfloat16)
+    k = mx.concatenate(
+        [k[:, :, :needle_pos, :], k_peak, k[:, :, needle_pos + 1 :, :]],
+        axis=2,
+    )
+    kv = KVCache()
+    kv.update_and_fetch(k, mx.zeros_like(k))
+    gen_batch = SimpleNamespace(uids=[3], prompt_cache=[None, None, kv, None])
+
+    ctrl.record_committed(3, count=4, row_idx=0)
+    rebuilt = ctrl.maybe_rebuild(
+        3, gen_batch, history=[], ring_slots=2047, pending_len=4
+    )
+    assert rebuilt is not None
+    assert ctrl._by_uid[3].active_peak == needle_pos
+    assert ctrl._by_uid[3].rebuilds == 1

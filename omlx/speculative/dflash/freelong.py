@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
+from ...patches.mlx_lm_mtp import packed_rows
+
 logger = logging.getLogger(__name__)
 
 # Calibrated retrieval heads per (language model_type, layer count):
@@ -137,11 +139,8 @@ def _row_slice_bounds(layer_cache, row_idx: int, prompt_len: int) -> tuple[int, 
     left_pad = getattr(layer_cache, "left_padding", None)
     pad = 0
     if left_pad is not None:
-        pad = (
-            int(left_pad[row_idx].item())
-            if hasattr(left_pad, "item")
-            else int(left_pad[row_idx])
-        )
+        val = left_pad[row_idx]
+        pad = int(val.item()) if hasattr(val, "item") else int(val)
     return pad, pad + prompt_len
 
 
@@ -180,7 +179,10 @@ def score_cached_keys(
         and hasattr(keys_state, "norms")
         and hasattr(keys_state, "indices")
     ):
-        if int(keys_state.norms.shape[2]) < end:
+        if (
+            row_idx >= int(keys_state.norms.shape[0])
+            or int(keys_state.norms.shape[2]) < end
+        ):
             return None
         n_kv = int(keys_state.norms.shape[1])
         group = n_heads // n_kv
@@ -349,6 +351,7 @@ def select_working_set(
 @dataclass
 class _RequestState:
     store: Q4ContextStore
+    base_pos: int = 0
     prompt_len: int = 0
     contiguous: bool = True
     recent_q: list[mx.array] = field(default_factory=list)
@@ -371,7 +374,7 @@ def _install_query_hook(attn_cls: type) -> None:
             box is not None
             and getattr(self, "_omlx_freelong_layer", False)
             and x.ndim == 3
-            and int(x.shape[1]) <= 48
+            and int(x.shape[1]) <= 128
         ):
             batch, length, _ = x.shape
             q = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
@@ -381,7 +384,7 @@ def _install_query_hook(attn_cls: type) -> None:
             scale_factor = getattr(self, "qk_scale_factor", None)
             if scale_factor is not None:
                 q = (q.astype(mx.float32) * scale_factor).astype(q.dtype)
-            box.append(q.transpose(0, 2, 1, 3))
+            box.append((q.transpose(0, 2, 1, 3), packed_rows.current()))
         return orig_call(self, x, mask=mask, cache=cache)
 
     attn_cls.__call__ = hooked
@@ -411,7 +414,7 @@ class FreeLongController:
         self.window = int(window)
         self._by_request: dict[str, _RequestState] = {}
         self._by_uid: dict[object, _RequestState] = {}
-        self._last_verify_q: mx.array | None = None
+        self._last_verify_q: tuple[mx.array, object] | None = None
 
     def has_active_rows(self) -> bool:
         return bool(self._by_uid)
@@ -422,7 +425,7 @@ class FreeLongController:
         if not self._by_uid:
             yield
             return
-        box: list[mx.array] = []
+        box: list[tuple[mx.array, object]] = []
         prev = getattr(_CAPTURE_LOCAL, "box", None)
         _CAPTURE_LOCAL.box = box
         try:
@@ -431,11 +434,14 @@ class FreeLongController:
             _CAPTURE_LOCAL.box = prev
             self._last_verify_q = box[-1] if box else None
 
-    def start_request(self, request_id: str, prompt_len: int) -> None:
-        if prompt_len <= self.window:
+    def start_request(
+        self, request_id: str, prompt_len: int, *, start: int = 0
+    ) -> None:
+        if prompt_len - start <= self.window:
             return
         self._by_request[request_id] = _RequestState(
             store=Q4ContextStore(),
+            base_pos=int(start),
             prompt_len=int(prompt_len),
         )
 
@@ -445,7 +451,8 @@ class FreeLongController:
         req = self._by_request.get(request_id)
         if req is None or not req.contiguous:
             return
-        if position is not None and int(position) != req.store.total_len:
+        expected = req.base_pos + req.store.total_len
+        if position is not None and int(position) != expected:
             req.contiguous = False
             self._by_request.pop(request_id, None)
             return
@@ -458,7 +465,7 @@ class FreeLongController:
         # Prefill may leave the last prompt token for BatchGenerator.insert.
         if not req.contiguous or req.store.total_len <= self.window:
             return
-        req.prompt_len = req.store.total_len
+        req.prompt_len = req.base_pos + req.store.total_len
         self._by_uid[uid] = req
 
     def release_request(self, request_id: str) -> None:
@@ -484,17 +491,29 @@ class FreeLongController:
             return
         req.gen_count += int(count)
         req.consecutive_low_acc = (req.consecutive_low_acc + 1) if count <= 2 else 0
-        q_batch = self._last_verify_q
-        if q_batch is not None and row_idx < int(q_batch.shape[0]):
+        captured = self._last_verify_q
+        if captured is None:
+            return
+        q_batch, layout = captured
+        q_row = None
+        if layout is not None and row_idx < int(layout.requests):
+            start = int(layout.first[row_idx].item())
+            avail = int(layout.counts[row_idx].item())
+            take = min(int(count), avail)
+            if take > 0:
+                q_row = q_batch[0:1, :, start : start + take, :]
+        elif row_idx < int(q_batch.shape[0]):
             take = min(int(count), int(q_batch.shape[2]))
             if take > 0:
-                req.recent_q.append(q_batch[row_idx : row_idx + 1, :, :take, :])
-                total = sum(int(q.shape[2]) for q in req.recent_q)
-                while (
-                    len(req.recent_q) > 1
-                    and total - int(req.recent_q[0].shape[2]) >= MAX_QUERY_TOKENS
-                ):
-                    total -= int(req.recent_q.pop(0).shape[2])
+                q_row = q_batch[row_idx : row_idx + 1, :, :take, :]
+        if q_row is not None:
+            req.recent_q.append(q_row)
+            total = sum(int(q.shape[2]) for q in req.recent_q)
+            while (
+                len(req.recent_q) > 1
+                and total - int(req.recent_q[0].shape[2]) >= MAX_QUERY_TOKENS
+            ):
+                total -= int(req.recent_q.pop(0).shape[2])
 
     def _should_score(self, req: _RequestState) -> bool:
         if not req.recent_q:
@@ -528,14 +547,18 @@ class FreeLongController:
         caches = getattr(gen_batch, "prompt_cache", None)
         if not caches or self.layer_idx >= len(caches):
             return None
-        uids = getattr(gen_batch, "uids", None)
-        if uids is None:
-            row_idx = 0
+        cache_row = getattr(gen_batch, "_omlx_cache_row", None)
+        if cache_row is not None:
+            row_idx = int(cache_row)
         else:
-            try:
-                row_idx = list(uids).index(uid)
-            except ValueError:
-                return None
+            uids = getattr(gen_batch, "uids", None)
+            if uids is None:
+                row_idx = 0
+            else:
+                try:
+                    row_idx = list(uids).index(uid)
+                except ValueError:
+                    return None
 
         req.last_score_at = req.gen_count
         scores = score_cached_keys(
@@ -565,7 +588,12 @@ class FreeLongController:
         budget = max(
             RECENT_TOKENS + SPAN_PRE + SPAN_POST, ring_slots - pending_len - gen_len
         )
-        indices, peak_pos, _ = select_working_set(req.prompt_len, scores, budget=budget)
+        indices, peak_pos, _ = select_working_set(
+            req.prompt_len,
+            scores,
+            budget=budget,
+            sink_skip=max(SINK_SKIP, req.base_pos),
+        )
         req.last_was_gated = indices is None
         if indices is None or peak_pos is None:
             return None
@@ -575,7 +603,8 @@ class FreeLongController:
         ):
             return None
 
-        ws_prompt = req.store.gather(indices)
+        store_indices = [i - req.base_pos for i in indices] if req.base_pos else indices
+        ws_prompt = req.store.gather(store_indices)
         rebuilt = (
             mx.concatenate([ws_prompt, keep_gen.astype(ws_prompt.dtype)], axis=1)
             if keep_gen is not None

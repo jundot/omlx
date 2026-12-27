@@ -1392,6 +1392,7 @@ def _make_row_batch(
     prompt_cache: Optional[List[Any]] = None,
     state: Optional[_MtpState] = None,
 ) -> Any:
+    shared_cache = prompt_cache is not None
     if prompt_cache is None:
         prompt_cache = gen_batch.extract_cache(idx)
 
@@ -1403,6 +1404,7 @@ def _make_row_batch(
         uids=[gen_batch.uids[idx]],
         group_size=len(gen_batch.uids),
         prompt_cache=prompt_cache,
+        _omlx_cache_row=idx if shared_cache else 0,
         tokens=[gen_batch.tokens[idx]],
         samplers=[_row_value(getattr(gen_batch, "samplers", None), idx)],
         fallback_sampler=gen_batch.fallback_sampler,
