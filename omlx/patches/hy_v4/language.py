@@ -338,36 +338,6 @@ def set_dspark_verify_armed(flag: bool) -> None:
     verify_dispatch.set_armed(flag)
 
 
-def _dfly_block(host, hidden, anchor, start, histories, width):
-    draft = host.dfly
-    block = draft.block_hidden(
-        host.model.embed_tokens, hidden, anchor, start, histories, width
-    )
-    cfg = draft.cfg
-    if (
-        width < 2
-        or not cfg.sample_from_anchor
-        or not cfg.enable_logit_correction
-        or cfg.enable_hidden_correction
-        or cfg.enable_lm_head_fp32 is not False
-        or host.training
-        or block.shape[0] != 1
-        or block.dtype != mx.bfloat16
-        or mx.default_device() != mx.gpu
-        or not verify_dispatch._supported_gpu(draft_projection=True)
-    ):
-        return block
-    if not cfg.has_own_lm_head and host.config.tie_word_embeddings:
-        return block
-    head = draft.lm_head if cfg.has_own_lm_head else host.lm_head
-    if not isinstance(head, nn.Linear) or not verify_qmv.dense_eligible(
-        head, block, max_rows=cfg.block_size - 1
-    ):
-        return block
-    # Only the base projection is independent of the sampled token.
-    return block, exact._dense_rows(head, block)
-
-
 class LanguageModel(nn.Module):
     """Hy4 text model, also the embedded-drafter host for oMLX's MTP loop.
 
@@ -479,17 +449,24 @@ class LanguageModel(nn.Module):
         if self._position_delta.value is not None:
             start = start + self._position_delta.value
         return partial(
-            _dfly_block,
-            self,
+            self._draft_block,
             mx.take(hidden, row, axis=1),
             anchor,
             start,
             histories,
-            depth + int(not dfly.cfg.sample_from_anchor),
+            depth,
         )
 
+    def _draft_block(self, hidden, anchor, start, histories, depth):
+        dfly = self.dfly
+        skip = 0 if dfly.cfg.sample_from_anchor else 1
+        rows = dfly.block_hidden(
+            self.model.embed_tokens, hidden, anchor, start, histories, depth + skip
+        )[:, skip:]
+        return rows, self.project(rows, dfly) if dfly.cfg.logit_correction else None
+
     def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
-        """Final-normed draft rows, optionally paired with their base logits.
+        """Final-normed rows of one draft block and, for DFly2.1, their base logits.
 
         ``hidden_rows`` ends with the target's post-norm hidden of the row
         that produced ``anchor``; the target caches were already rolled back,
@@ -499,13 +476,7 @@ class LanguageModel(nn.Module):
         if target is None:
             raise RuntimeError("DFly2 needs a target forward before drafting")
         dfly = self.dfly
-        # Only DFly2 needs a separate anchor row before the first prediction.
-        depth = (
-            int(draft_length) if draft_length is not None else dfly.cfg.block_size - 1
-        )
-        if not 1 <= depth < dfly.cfg.block_size:
-            raise ValueError("Draft length exceeds the configured DFly slots")
-        width = depth + int(not dfly.cfg.sample_from_anchor)
+        depth = int(draft_length or dfly.cfg.block_size - 1)
         first, end = _cache_extent(_latent_cache(target[dfly.cfg.kv_layers[0]]))
         row = hidden_rows.shape[1] - 1
         histories = []
@@ -529,42 +500,18 @@ class LanguageModel(nn.Module):
         if self._position_delta.value is not None:
             # Image context: the anchor's position is its slot plus the delta.
             start = start + self._position_delta.value
-        block = _dfly_block(
-            self,
-            hidden_rows[:, -1:],
-            anchor.reshape(-1)[:1],
-            start,
-            histories,
-            width,
+        block = self._draft_block(
+            hidden_rows[:, -1:], anchor.reshape(-1)[:1], start, histories, depth
         )
         return block, None
 
     def dspark_step_logits(self, block, index, previous):
         """Logits of draft slot ``index`` corrected with the previous token."""
-        draft = self.dfly
-        cfg = draft.cfg
-        if isinstance(block, tuple):
-            rows, base = block
-            return draft.correct_logits(
-                self.model.embed_tokens, rows[:, index], previous, index, base[:, index]
-            )
-        hidden = block[:, index + int(not cfg.sample_from_anchor)]
-        if cfg.enable_hidden_correction:
-            hidden = draft.correct(self.model.embed_tokens, hidden, previous)
-
-        if cfg.has_own_lm_head:
-            head = draft.lm_head
-            if cfg.enable_lm_head_fp32:
-                logits = exact.fp32_head(head, hidden)
-            else:
-                logits = exact.linear(head, hidden)
-        else:
-            logits = self.project(hidden, fp32=cfg.enable_lm_head_fp32)
-        if cfg.enable_logit_correction:
-            logits = draft.correct_logits(
-                self.model.embed_tokens, hidden, previous, index, logits
-            )
-        return logits
+        rows, base = block
+        embed, hidden = self.model.embed_tokens, rows[:, index]
+        if base is None:
+            return self.project(self.dfly.correct(embed, hidden, previous), self.dfly)
+        return self.dfly.correct_logits(embed, hidden, previous, index, base[:, index])
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         """Drop the rejected drafts from every target cache.
@@ -645,9 +592,10 @@ class LanguageModel(nn.Module):
             delta = positions.planes[0, :1, -1] - (slot + length - 1)
         self._position_delta.value = delta
 
-    def project(self, hidden: mx.array, *, fp32: bool | None = None) -> mx.array:
-        if fp32 is None:
-            fp32 = self.config.enable_lm_head_fp32
+    def project(self, hidden: mx.array, draft=None) -> mx.array:
+        fp32 = (
+            self.config.enable_lm_head_fp32 if draft is None else draft.cfg.lm_head_fp32
+        )
         head = (
             self.model.embed_tokens.as_linear
             if self.config.tie_word_embeddings
@@ -655,6 +603,12 @@ class LanguageModel(nn.Module):
         )
         if fp32 and isinstance(head, nn.Linear):
             return exact.fp32_head(head, hidden)
+        if (
+            draft is not None
+            and isinstance(head, nn.Linear)
+            and verify_qmv.dense_eligible(head, hidden, max_rows=draft.cfg.block_size)
+        ):
+            return verify_qmv.exact_verify_gemv(head, hidden)
         if fp32:
             hidden = hidden.astype(mx.float32)
         return exact.linear(head, hidden)

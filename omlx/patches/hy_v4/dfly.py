@@ -39,149 +39,59 @@ class DFlyConfig:
     ffn_width: int
     post_proj_norm: bool
     sample_from_anchor: bool = False
-    enable_lm_head_fp32: bool | None = None
-    use_mtp_fuse012: bool = False
-    enable_hidden_correction: bool = True
-    hidden_correction_intermediate_size: int | None = None
-    enable_logit_correction: bool = False
-    logit_correction_intermediate_size: int | None = None
-    logit_correction_rank: int = 128
-    logit_correction_num_slots: int = 0
-    enable_confidence_head: bool = False
-    confidence_head_with_lc: bool = False
-    has_own_lm_head: bool = False
+    fuse012: bool = False
+    lm_head_fp32: bool = True
+    logit_correction: bool = False
+    logit_correction_width: int = 0
+    logit_correction_rank: int = 0
+    logit_correction_slots: int = 0
 
     @classmethod
     def from_model(cls, config: ModelConfig, ffn_width: int, post_proj_norm: bool):
-        n = config.dfly_num_hidden_layers
-        if type(n) is not int or n < 1:
-            raise ValueError(
-                f"dfly_num_hidden_layers must be a positive integer, got {n!r}"
-            )
-        text = config.text_config
-        kinds = text.attention_kinds
-        # Hy4 shared layers inherit the last sparse indexer's selection.
-        first_indexed = next(
-            (
-                i
-                for i, kind in enumerate(kinds)
-                if kind == "sparse"
-                and (text.is_flash or text.indexer_types[i] == "full")
-            ),
-            len(kinds),
-        )
-        kv = config.dfly_target_kv_layers
-        index = config.dfly_target_index_layer
-        if index is None:
-            index = kv
-        for field, layers in (
-            ("dfly_target_kv_layers", kv),
-            ("dfly_target_index_layer", index),
-        ):
-            if not isinstance(layers, (list, tuple)) or len(layers) != n:
-                raise ValueError(f"{field} needs one target layer per DFly layer")
-            for layer in layers:
-                if type(layer) is not int or not 0 <= layer < len(kinds):
-                    raise ValueError(f"{field} has an invalid target layer: {layer!r}")
-                if kinds[layer] != "sparse":
-                    raise ValueError(f"{field} target layer {layer} is not sparse")
-                if field == "dfly_target_index_layer" and layer < first_indexed:
-                    raise ValueError(f"{field} layer {layer} has no index selection")
-        mask = config.dfly_mask_token_id
-        if type(mask) is not int or not 0 <= mask < text.vocab_size:
-            raise ValueError(
-                "dfly_mask_token_id must be an integer in the target vocabulary, "
-                f"got {mask!r}"
-            )
+        n = int(config.dfly_num_hidden_layers or 0)
+        kv = tuple(config.dfly_target_kv_layers or ())
+        index = tuple(config.dfly_target_index_layer or kv)
+        if not n or len(kv) != n or len(index) != n:
+            raise ValueError("DFly needs one target KV and index layer per layer")
         if config.dfly_context_local_window:
             raise ValueError("DFly local-window context is not supported")
         if not config.dfly_attn_causal or config.dfly_enable_ihc:
             raise ValueError("Only the causal, single-stream DFly layout is supported")
-        block = config.dfly_block_size
-        if block is None:
-            speculative = config.speculative_config
-            if speculative is not None and not isinstance(speculative, dict):
-                raise ValueError("speculative_config must be an object")
-            depth = (speculative or {}).get("num_speculative_tokens", 5)
-            if type(depth) is not int or depth < 1:
-                raise ValueError(
-                    f"num_speculative_tokens must be a positive integer, got {depth!r}"
-                )
-            block = depth + 1
-        elif type(block) is not int or block < 2:
-            raise ValueError(
-                f"dfly_block_size must be an integer of at least 2, got {block!r}"
-            )
-        for flag in (
-            "dfly_enable_hidden_correction",
-            "dfly_enable_logit_correction",
-            "dfly_sample_from_anchor",
-            "dfly_has_own_lm_head",
-            "dfly_enable_lm_head_fp32",
-            "dfly_use_mtp_fuse012",
-            "dfly_enable_confidence_head",
-            "dfly_confidence_head_with_lc",
-        ):
-            value = getattr(config, flag)
-            if value is None and flag in (
-                "dfly_enable_hidden_correction",
-                "dfly_enable_lm_head_fp32",
-            ):
-                continue
-            if not isinstance(value, bool):
-                raise ValueError(f"{flag} must be a boolean, got {value!r}")
-        fusion = config.dfly_mtp_fusion
-        if fusion is None:
-            fusion = "fuse012" if config.dfly_use_mtp_fuse012 else "slot0"
+        speculative = config.speculative_config or {}
+        # Hy4-flash's config carries no block size; its serving default is 6.
+        block = config.dfly_block_size or (
+            int(speculative.get("num_speculative_tokens", 5)) + 1
+        )
+        fusion = config.dfly_mtp_fusion or "slot0"
         if fusion not in ("slot0", "fuse012"):
             raise ValueError(f"Unsupported DFly fusion: {fusion!r}")
-        logit_correction = config.dfly_enable_logit_correction
-        hidden_correction = config.dfly_enable_hidden_correction
-        if hidden_correction is None:
-            hidden_correction = not logit_correction
-        if hidden_correction and logit_correction:
-            raise ValueError("DFly cannot enable both hidden and logit correction")
-        rank = config.dfly_logit_correction_rank
-        if type(rank) is not int or rank < 1:
-            raise ValueError(
-                "dfly_logit_correction_rank must be a positive integer, "
-                f"got {rank!r}"
-            )
-        slots = config.dfly_logit_correction_num_slots
-        if slots is None:
-            slots = 0
-        # Scales index draft tokens, not hidden rows, even with anchor sampling.
-        if logit_correction and (
-            type(slots) is not int or (slots != 0 and slots < block - 1)
-        ):
-            raise ValueError(
-                "dfly_logit_correction_num_slots must be 0 or an integer "
-                f"covering all {block - 1} drafts, got {slots!r}"
-            )
+        logit = config.dfly_enable_logit_correction
+        if config.dfly_enable_hidden_correction not in (None, not logit):
+            raise ValueError("DFly needs either hidden or logit correction")
+        fp32 = config.dfly_enable_lm_head_fp32
+        slots = config.dfly_logit_correction_num_slots or 0
+        if logit and 0 < slots < block - 1:
+            raise ValueError(f"DFly scales {slots} slots of a {block - 1}-draft block")
         return cls(
             layers=n,
-            block_size=block,
-            mask_token_id=mask,
-            kv_layers=tuple(kv),
-            index_layers=tuple(index),
+            block_size=int(block),
+            mask_token_id=int(config.dfly_mask_token_id),
+            kv_layers=kv,
+            index_layers=index,
             ffn_width=ffn_width,
             post_proj_norm=post_proj_norm,
             sample_from_anchor=config.dfly_sample_from_anchor,
-            has_own_lm_head=config.dfly_has_own_lm_head,
-            enable_lm_head_fp32=config.dfly_enable_lm_head_fp32,
-            use_mtp_fuse012=fusion == "fuse012",
-            enable_hidden_correction=hidden_correction,
-            hidden_correction_intermediate_size=(
-                config.dfly_hidden_correction_intermediate_size
+            fuse012=fusion == "fuse012",
+            lm_head_fp32=(
+                config.text_config.enable_lm_head_fp32 if fp32 is None else fp32
             ),
-            enable_logit_correction=logit_correction,
-            logit_correction_intermediate_size=(
+            logit_correction=logit,
+            logit_correction_width=(
                 config.dfly_logit_correction_intermediate_size
+                or config.text_config.hidden_size
             ),
-            logit_correction_rank=rank,
-            logit_correction_num_slots=slots,
-            enable_confidence_head=config.dfly_enable_confidence_head,
-            confidence_head_with_lc=config.dfly_confidence_head_with_lc,
+            logit_correction_rank=config.dfly_logit_correction_rank,
+            logit_correction_slots=slots,
         )
 
 
@@ -290,17 +200,16 @@ class DFlyLayer(nn.Module):
 
 
 class DFlyFusion(nn.Module):
-    """Project the anchor once; apply per-channel gates to slot 0 or slots 0-2."""
+    """Add the gated ``eh_proj([enorm(E[bonus]), hnorm(h)])`` to slot 0 or 0-2."""
 
-    def __init__(self, args: TextConfig, use_fuse012: bool):
+    def __init__(self, args: TextConfig, fuse012: bool):
         super().__init__()
         d = args.hidden_size
-        self.use_fuse012 = use_fuse012
         self.enorm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.hnorm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.eh_proj = nn.Linear(2 * d, d, bias=False)
         self.gate = mx.zeros((d,))
-        if use_fuse012:
+        if fuse012:
             self.gate1 = mx.zeros((d,))
             self.gate2 = mx.zeros((d,))
 
@@ -309,70 +218,47 @@ class DFlyFusion(nn.Module):
         fused = self.eh_proj(
             mx.concatenate([self.enorm(anchor), self.hnorm(hidden)], axis=-1)
         )
-        if not self.use_fuse012:
+        if "gate1" not in self:
             return mx.concatenate([anchor + self.gate * fused, x[:, 1:]], axis=1)
-        width = min(3, x.shape[1])
-        gates = mx.stack([self.gate, self.gate1, self.gate2])[:width]
-        # The reference uses addcmul with one cast back to the activation dtype.
-        delta = gates.astype(mx.float32) * fused.astype(mx.float32)
-        rows = x[:, :width].astype(mx.float32) + delta
-        return mx.concatenate([rows.astype(x.dtype), x[:, width:]], axis=1)
+        gates = mx.stack([self.gate, self.gate1, self.gate2])[: x.shape[1]]
+        rows = x[:, :3].astype(mx.float32) + gates.astype(mx.float32) * fused
+        return mx.concatenate([rows.astype(x.dtype), x[:, 3:]], axis=1)
 
 
-class _DFlyConditionedProjection(nn.Module):
-    def __init__(self, args: TextConfig, width: int, output_size: int):
+class DFlyCorrection(nn.Module):
+    """``down(silu(gate(z)) * up(z))`` with ``z = [hnorm(h), enorm(E[prev])]``."""
+
+    def __init__(self, args: TextConfig, width: int, out: int):
         super().__init__()
         d = args.hidden_size
         self.hidden_norm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.embed_norm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.gate_proj = nn.Linear(2 * d, width, bias=False)
         self.up_proj = nn.Linear(2 * d, width, bias=False)
-        self.down_proj = nn.Linear(width, output_size, bias=False)
+        self.down_proj = nn.Linear(width, out, bias=False)
 
-    def _residual(self, hidden, previous):
+    def __call__(self, hidden, previous):
         z = mx.concatenate(
             [self.hidden_norm(hidden), self.embed_norm(previous)], axis=-1
         )
         return self.down_proj(nn.silu(self.gate_proj(z)) * self.up_proj(z))
 
 
-class DFlyCorrection(_DFlyConditionedProjection):
-    """Add the conditioned MLP residual in hidden space."""
-
-    def __init__(self, args: TextConfig, width: int):
-        super().__init__(args, width, args.hidden_size)
-
-    def __call__(self, hidden, previous):
-        return hidden + self._residual(hidden, previous)
-
-
-class DFlyLogitCorrection(_DFlyConditionedProjection):
-    """Project a slot-scaled, low-rank residual into the shared vocabulary."""
+class DFlyLogitCorrection(DFlyCorrection):
+    """The same residual at low rank, scaled per draft slot, in the vocabulary."""
 
     def __init__(self, args: TextConfig, cfg: DFlyConfig):
-        width = cfg.logit_correction_intermediate_size or args.hidden_size
         rank = cfg.logit_correction_rank
-        super().__init__(args, width, rank)
+        super().__init__(args, cfg.logit_correction_width, rank)
         self.out_proj = nn.Linear(rank, args.vocab_size, bias=False)
-        if cfg.logit_correction_num_slots:
-            self.slot_scale = mx.ones((cfg.logit_correction_num_slots,))
+        if cfg.logit_correction_slots:
+            self.slot_scale = mx.ones((cfg.logit_correction_slots,))
 
-    def __call__(self, hidden, previous, index):
-        low_rank = self._residual(hidden, previous)
+    def __call__(self, hidden, previous, slot):
+        low_rank = super().__call__(hidden, previous)
         if "slot_scale" in self:
-            low_rank = low_rank * self.slot_scale[index].astype(low_rank.dtype)
+            low_rank = low_rank * self.slot_scale[slot].astype(low_rank.dtype)
         return self.out_proj(low_rank)
-
-
-class DFlyConfidenceHead(nn.Module):
-    """Checkpoint weights for the confidence predictor, not used to sample."""
-
-    def __init__(self, args: TextConfig, cfg: DFlyConfig):
-        super().__init__()
-        width = args.hidden_size
-        if cfg.enable_logit_correction and cfg.confidence_head_with_lc:
-            width += cfg.logit_correction_rank
-        self.proj = nn.Linear(width, 1)
 
 
 class DFlyModel(nn.Module):
@@ -381,17 +267,13 @@ class DFlyModel(nn.Module):
         self.cfg = cfg
         self.layers = [DFlyLayer(args, cfg) for _ in range(cfg.layers)]
         self.final_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self.mtp_fusion = DFlyFusion(args, cfg.use_mtp_fuse012)
-        if cfg.has_own_lm_head:
-            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
-        if cfg.enable_hidden_correction:
-            self.hidden_correction = DFlyCorrection(
-                args, cfg.hidden_correction_intermediate_size or correction_width
-            )
-        if cfg.enable_logit_correction:
+        self.mtp_fusion = DFlyFusion(args, cfg.fuse012)
+        if cfg.logit_correction:
             self.logit_correction = DFlyLogitCorrection(args, cfg)
-        if cfg.enable_confidence_head:
-            self.confidence_head = DFlyConfidenceHead(args, cfg)
+        else:
+            self.hidden_correction = DFlyCorrection(
+                args, correction_width, args.hidden_size
+            )
 
     def block_hidden(self, embed, target_hidden, bonus, start, histories, width):
         """Final-normed hidden of the block ``[bonus, MASK x (width - 1)]``.
@@ -414,14 +296,11 @@ class DFlyModel(nn.Module):
 
     def correct(self, embed, hidden, previous):
         """Hidden of one draft slot corrected with its previous token."""
-        if not self.cfg.enable_hidden_correction:
-            return hidden
         prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
-        return self.hidden_correction(hidden, prev.astype(hidden.dtype))
+        return hidden + self.hidden_correction(hidden, prev.astype(hidden.dtype))
 
-    def correct_logits(self, embed, hidden, previous, index, logits):
-        """Correct [B, V] logits for zero-based draft index using [B, D] hidden."""
-        if not self.cfg.enable_logit_correction:
-            return logits
-        prev = embed(previous.astype(mx.int32)).astype(hidden.dtype)
-        return logits + self.logit_correction(hidden, prev, index).astype(logits.dtype)
+    def correct_logits(self, embed, hidden, previous, slot, logits):
+        """Logits of one draft slot corrected with its previous token."""
+        prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
+        residual = self.logit_correction(hidden, prev.astype(hidden.dtype), slot)
+        return logits + residual.astype(logits.dtype)
