@@ -288,17 +288,17 @@ def write_sidecars(source, output, config):
 
 
 def calibration_bytes(index, config):
-    """Release bytes resident across the peak calibration phase (embed or largest block)."""
+    """Release bytes resident while calibration embeds or runs the largest block."""
     blocks = blocks_of_sublayers(config["text_config"]["hybrid_layer_pattern"])
-    per_block, shared, embed = Counter(), 0, 0
+    per_block, trunk, embed = Counter(), 0, 0
     for key, (_, _, start, end, _, _) in index._index.items():
         if match := _SUBLAYER.fullmatch(key):
             per_block[blocks[int(match[1])]] += end - start
         elif key == "tok_embeddings.weight":
-            embed += end - start
+            embed = end - start
         elif key in _TOP and not _TOP[key].startswith(("mtp.", "lm_head.")):
-            shared += end - start
-    return shared + max(embed, max(per_block.values(), default=0))
+            trunk += end - start
+    return trunk + max(embed, *per_block.values())
 
 
 def _load(module, plan, prefix, keys):

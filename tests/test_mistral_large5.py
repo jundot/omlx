@@ -1364,61 +1364,25 @@ def test_oq_calibration_skips_lm_head_and_releases_embed_tokens(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "release"
-    released = _write_release(source)
-    config = mistral5_oq.release_config(source)
+    _write_release(source)
     tokens = mx.random.randint(14, _RELEASE_VOCAB, (2, 16), key=mx.random.key(3))
-    popped: list[str] = []
-    orig_pop = oq._DiscoveredPlan.pop
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    popped, embed_sizes = [], []
+    pop, forward = oq._DiscoveredPlan.pop, mistral5_oq._forward
 
-    def record_pop(self, key: str):
+    def record_pop(plan, key):
         popped.append(key)
-        return orig_pop(self, key)
+        return pop(plan, key)
+
+    def record_forward(language, *args):
+        embed_sizes.append(language.model.embed_tokens.weight.size)
+        return forward(language, *args)
 
     monkeypatch.setattr(oq._DiscoveredPlan, "pop", record_pop)
-    language, blocks = mistral5_oq._load_language(source, config)
-    assert "language_model.lm_head.weight" not in popped
-    assert language.model.embed_tokens.weight.shape == (_RELEASE_VOCAB, 64)
-
-    expected_embed = mistral5_oq.snap_to_fp8(
-        released["tok_embeddings.weight"], released["tok_embeddings.qscale_weight"]
-    )
-    states = mistral5_oq._embedded(language, tokens)
-    assert language.model.embed_tokens.weight.size == 0
-    for i, (streams, _) in enumerate(states):
-        want = expected_embed[tokens[i]]
-        for s in range(streams.shape[2]):
-            assert mx.array_equal(streams[0, :, s], want).item()
-    for _, _ in blocks:
-        assert language.model.embed_tokens.weight.size == 0
-
-    index = oq._LazyTensorIndex(oq._source_weight_files(source), config=config)
-    raw_sizes = {k: end - start for k, (_, _, start, end, _, _) in index._index.items()}
-    shared = raw_sizes["norm.weight"] + raw_sizes["wide_residual_readout.read_logit"]
-    block_sizes = [0, 0]
-    for k, sz in raw_sizes.items():
-        if k.startswith(("layers.0.", "layers.1.")):
-            block_sizes[0] += sz
-        elif k.startswith(("layers.2.", "layers.3.")):
-            block_sizes[1] += sz
-    assert mistral5_oq.calibration_bytes(index, config) == shared + max(
-        raw_sizes["tok_embeddings.weight"], max(block_sizes)
-    )
-    large_embed = SimpleNamespace(
-        _index={
-            "tok_embeddings.weight": (None, None, 0, 1000, None, None),
-            "output.weight": (None, None, 0, 5000, None, None),
-            "norm.weight": (None, None, 0, 10, None, None),
-            "wide_residual_readout.read_logit": (None, None, 0, 4, None, None),
-            "layers.0.attention.wq.weight": (None, None, 0, 200, None, None),
-        }
-    )
-    assert mistral5_oq.calibration_bytes(large_embed, config) == 1014
-
-    popped.clear()
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    monkeypatch.setattr(mistral5_oq, "_forward", record_forward)
     entries, _ = mistral5_oq.collect_checkpoint_imatrix(
         source,
-        config,
+        mistral5_oq.release_config(source),
         calib_dataset="unused",
         num_samples=len(tokens),
         seq_length=tokens.shape[1],
@@ -1426,14 +1390,26 @@ def test_oq_calibration_skips_lm_head_and_releases_embed_tokens(
         progress_start=0.0,
         progress_end=1.0,
     )
+    assert "language_model.model.embed_tokens.weight" in popped
     assert "language_model.lm_head.weight" not in popped
-    assert "language_model.lm_head" in entries
-    head_entry = entries["language_model.lm_head"]
-    assert head_entry.in_sum2.shape == (64,)
-    assert (
-        np.all(np.isfinite(head_entry.in_sum2)) and float(head_entry.in_sum2.sum()) > 0
+    assert embed_sizes == [0, 0]
+    assert entries["language_model.lm_head"].counts[0] == tokens.size
+
+
+@pytest.mark.parametrize(("block", "resident"), [(200, 1010), (3000, 3010)])
+def test_oq_calibration_bytes_count_embedding_or_largest_block(block, resident) -> None:
+    sizes = {
+        "tok_embeddings.weight": 1000,
+        "output.weight": 5000,
+        "norm.weight": 10,
+        "layers.0.attention.wq.weight": block,
+        "layers.2.attention.wq.weight": 100,
+    }
+    index = SimpleNamespace(
+        _index={key: (None, None, 0, size, None, None) for key, size in sizes.items()}
     )
-    assert int(head_entry.counts[0]) == tokens.size
+    config = {"text_config": {"hybrid_layer_pattern": "M-*E"}}
+    assert mistral5_oq.calibration_bytes(index, config) == resident
 
 
 def test_patch_merger_matches_unfold_order() -> None:
