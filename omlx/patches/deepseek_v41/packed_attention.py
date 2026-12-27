@@ -240,14 +240,17 @@ def _unpack_kernel():
     )
 
 
-def nax_packed_sparse_attention(q, window, pooled, ci, sink, scale, start, ratio, size):
+def nax_packed_sparse_attention(
+    q, window, pooled, ci, sink, scale, start, ratio, size, *, q_tail=None
+):
     """Prefill sparse attention on the tensor units, or None to keep the native kernel.
 
     q: [1, L, H, 512] bf16; window: [1, S, 528] packed local rows; pooled:
     [1, P, 288] packed compressed rows; ci: [1, L, K] selected pooled rows.
     The packed rows are decoded once into BF16 (exact), then the DeepSeek V4
     tensor-unit kernel attends with a single fp16 piece of P, finer than the
-    native kernel's BF16 P. Returns [1, H, L, 512] (heads-major).
+    native kernel's BF16 P. ``q_tail`` [1, L, H, R] replaces the last R channels
+    of ``q``. Returns [1, H, L, 512] (heads-major).
     """
     if (
         not nax_sparse_attention_available()
@@ -281,6 +284,7 @@ def nax_packed_sparse_attention(q, window, pooled, ci, sink, scale, start, ratio
         max(ratio, 1),
         q_token_major=True,
         p_lo=False,
+        q_tail=q_tail,
     )
 
 

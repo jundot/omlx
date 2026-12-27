@@ -128,6 +128,7 @@ from omlx.oq import (
     _OQRefineWriter,
     _refine_affine_codes,
     _shrunk_gram,
+    _unpack_affine_codes,
     _weighted_lsq_refit,
     _weighted_lsq_refit_metal,
     estimate_bpw_and_size,
@@ -1947,6 +1948,31 @@ class TestLevelBudgetPlan:
         )
         assert all(b.get("group_size") != 128 for b in plan.boost_map.values())
 
+    @pytest.mark.parametrize(
+        "projection,target,cap,expected",
+        [
+            ("self_attn.q_proj", 4.5, 4.53, {7: 5}),
+            ("mlp.down_proj", 4.6, 4.7, {7: 6, 6: 6}),
+        ],
+    )
+    def test_capped_dense_boosts_go_to_the_most_sensitive_layers(
+        self, projection, target, cap, expected
+    ):
+        config = {
+            "num_hidden_layers": 8,
+            "layer_types": (["sliding_attention"] * 3 + ["full_attention"]) * 2,
+            "_oq_use_budget_plan": True,
+            "_oq_sensitivity_map": {str(i): float(i + 1) for i in range(8)},
+        }
+        plan = _build_quant_plan(
+            self._dense_shapes(), config, 4, target_bpw=target, hard_cap_bpw=cap
+        )
+        assert {
+            path: boost["bits"]
+            for path, boost in plan.boost_map.items()
+            if path.endswith(projection)
+        } == {f"model.layers.{i}.{projection}": bits for i, bits in expected.items()}
+
     def test_moe_always_on_tensors_climb_together(self):
         shapes = {"lm_head": (2000, 2048)}
         for i in range(8):
@@ -3438,6 +3464,28 @@ class TestQuantizeChunked:
         new_packed, before, after = out
         assert after < before
         assert hessian_error(new_packed) < hessian_error(packed)
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_code_refinement_panels_match_group_by_group_updates(self, monkeypatch):
+        mx.random.seed(3)
+        w = mx.random.normal((2, 32, 640)).astype(mx.bfloat16)
+        x = mx.random.normal((2, 512, 160)) @ mx.random.normal((2, 160, 640))
+        hessian = _shrunk_gram(x.swapaxes(-1, -2) @ x)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
+
+        def refine(columns):
+            monkeypatch.setattr(oq, "_OQE_REFINE_PANEL_COLS", columns)
+            refined, _, after = _refine_affine_codes(
+                w, packed, scales, biases, hessian, 4, 64
+            )
+            return _unpack_affine_codes(refined, 4, 64, 640), after
+
+        codes, after = refine(256)
+        reference, reference_after = refine(64)
+        assert mx.mean((codes == reference).astype(mx.float32)).item() > 0.999
+        assert after == pytest.approx(reference_after, rel=1e-4)
 
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"

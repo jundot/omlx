@@ -316,7 +316,9 @@ def _make_affine_gdn(bits, group_size):
 
 @pytest.mark.parametrize("sequence_length", [2048, 4096])
 def test_configure_scheduler_preserves_wide_prompt_chunks(sequence_length):
+    language_model = SimpleNamespace(prefills_last_token=True)
     scheduler = SimpleNamespace(
+        model=SimpleNamespace(_language_model=language_model),
         config=SimpleNamespace(prefill_step_size=2048),
         _qwen35_prefill_floor=4096,
     )
@@ -327,6 +329,7 @@ def test_configure_scheduler_preserves_wide_prompt_chunks(sequence_length):
     )
 
     assert configured is True
+    assert language_model.prefills_last_token is False
     assert scheduler.config.prefill_step_size == 2048
     assert scheduler._qwen35_prefill_floor == 4096
 

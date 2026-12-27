@@ -13,6 +13,8 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...cache.paged_cache import resolve_block_extra_keys
+from ...custom_kernels.nax import is_nax_available
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from ...utils.gpu_timing import faster_on_this_gpu
@@ -28,6 +30,13 @@ _KEPT_QUANT_GROUP_SIZE = 64
 _RELEASED_ROWS = 32
 # metal: the matrix kernels compute rows in whole tiles of 8 or 16.
 _SHARED_BLOCK_ROWS = 8
+_SHARED_DRAFT_ROWS = 24
+
+
+def _shared_block_rows(requests: int) -> int:
+    if is_nax_available():
+        return _SHARED_BLOCK_ROWS
+    return min(_SHARED_BLOCK_ROWS, max(3, _SHARED_DRAFT_ROWS // requests))
 
 
 @dataclass
@@ -68,6 +77,7 @@ class _KeptContext:
     context: mx.array | tuple[mx.array, mx.array, mx.array]
     end: int
     dtype: mx.Dtype
+    cache_keys: tuple[Any, ...]
 
 
 @dataclass
@@ -216,12 +226,14 @@ class DFlashDrafter:
             return self.depth
         return self.fixed_block - 1
 
-    def _next_block(self, states) -> int:
+    def _next_block(self, states, tree: bool = False) -> int:
         block = self.block_size
+        if tree:
+            return block if states[0].depth_sizer.wide_tree else self.fixed_block
         shared = any(getattr(state, "shares_rows", False) for state in states)
         if self.reads_block:
             if shared:
-                return min(self.fixed_block, _SHARED_BLOCK_ROWS)
+                return min(self.fixed_block, _shared_block_rows(len(states)))
             lone = states[0] if len(states) == 1 else None
             if not getattr(getattr(lone, "depth_sizer", None), "wide_block", False):
                 return self.fixed_block
@@ -235,6 +247,15 @@ class DFlashDrafter:
             verify_next = max(self._proposal_count(state) for state in states)
             block = min(self.batch_depth_limit(states) + 1, max(1, verify_next) + 2)
         return block
+
+    def _grows_tree(self, jobs) -> bool:
+        gen_batch, state = jobs[0][:2]
+        return (
+            len(jobs) == 1
+            and self.sizes_verify
+            and gen_batch is not None
+            and bg._grows_tree(gen_batch, state)
+        )
 
     def depth_controller_factory(self, gen_batch):
         """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
@@ -272,6 +293,7 @@ class DFlashDrafter:
             greedy=greedy,
             context=int(offsets[0]) if offsets else 0,
             reads=self.reads_block or not wide,
+            cheap_rows=self.fixed_block > _SHARED_BLOCK_ROWS,
         )
 
     def _block_attention(
@@ -415,21 +437,29 @@ class DFlashDrafter:
                 self._request_starts.setdefault(request_id, int(position))
 
     def prepare_request(
-        self, request_id: str, prompt_tokens: Sequence[int], cached: int
+        self,
+        request_id: str,
+        prompt_tokens: Sequence[int],
+        cached: int,
+        cache_keys: tuple[Any, ...] = (),
     ) -> int:
         """Restore the context of a prefix-cache hit from a finished request.
 
         Cached tokens skip prefill, so the drafter never sees their layer
-        captures. A kept request whose tokens match the first ``cached``
-        prompt tokens supplies the rows just before ``cached``. Returns the
-        number of restored rows. Only the first call per request counts: a
-        prefill resumed after a pause keeps what its first attempt captured.
+        captures. A kept request whose tokens and media match the first
+        ``cached`` prompt tokens supplies the rows just before ``cached``.
+        ``cache_keys`` are the request's prefix-cache keys; each one covers
+        all media before it, so the key at ``cached`` identifies them all.
+        Returns the number of restored rows. Only the first call per request
+        counts: a prefill resumed after a pause keeps what its first attempt
+        captured.
         """
         cached = int(cached)
         if cached <= 0 or request_id in self._request_starts:
             return 0
         self._request_starts[request_id] = cached
         prefix = list(prompt_tokens[:cached])
+        media = resolve_block_extra_keys(cached, *cache_keys)
         for key in reversed(self._kept):
             kept = self._kept[key]
             ctx_len = (
@@ -439,6 +469,8 @@ class DFlashDrafter:
             )
             start = kept.end - ctx_len
             if not start < cached <= kept.end or kept.tokens[:cached] != prefix:
+                continue
+            if resolve_block_extra_keys(cached, *kept.cache_keys) != media:
                 continue
             take = min(self.ring_slots, cached - start)
             offset = cached - start
@@ -482,7 +514,10 @@ class DFlashDrafter:
         self._bound_pending(row)
 
     def release_request(
-        self, request_id: str, tokens: Sequence[int] | None = None
+        self,
+        request_id: str,
+        tokens: Sequence[int] | None = None,
+        cache_keys: tuple[Any, ...] = (),
     ) -> None:
         """Forget a request; with its ``tokens``, keep its context for hits."""
         self._request_seeds.pop(request_id, None)
@@ -524,6 +559,7 @@ class DFlashDrafter:
             context=stored,
             end=end,
             dtype=ctx_dtype,
+            cache_keys=cache_keys,
         )
         while len(self._kept) > _KEPT_REQUESTS:
             self._kept.popitem(last=False)
@@ -648,7 +684,9 @@ class DFlashDrafter:
         head_rows = self._head_rows_for([(job[0], job[1]) for job in jobs])
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows, head_rows=head_rows)
+            proposals = self._draft_batched(
+                rows, head_rows=head_rows, tree=self._grows_tree(jobs)
+            )
         finally:
             set_verify_qmm_armed(False)
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
@@ -723,6 +761,7 @@ class DFlashDrafter:
                 commit=False,
                 head_rows=head_rows,
                 packed=packed,
+                tree=self._grows_tree(items),
             )
         finally:
             set_verify_qmm_armed(False)
@@ -881,6 +920,7 @@ class DFlashDrafter:
         commit=True,
         head_rows=None,
         packed=None,
+        tree=False,
     ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
@@ -893,7 +933,7 @@ class DFlashDrafter:
         slots = self.ring_slots
         capacity = self.capacity
         batch = len(rows)
-        block = self._next_block([state for state, *_ in rows])
+        block = self._next_block([state for state, *_ in rows], tree)
         dtype = getattr(model, "context_dtype", None)
         if dtype is None:
             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc
@@ -978,8 +1018,7 @@ class DFlashDrafter:
             mx.array([(b + j) % capacity for j in range(n)], dtype=mx.int32)
             for b, n in zip(bases, lengths)
         ]
-        # Fresh wrappers: an index assignment rebinds the wrapped array, and a
-        # predraft must leave the cohort's rings untouched.
+        # Invariant: index assignment rebinds the array; a dropped predraft needs the old positions.
         pos = mx.stop_gradient(cohort.pos)
         for index, (b, n, slots_b) in enumerate(zip(bases, lengths, write_slots)):
             if not n:
@@ -1008,6 +1047,11 @@ class DFlashDrafter:
             mask = mx.concatenate(
                 [ring_valid, mx.ones((batch, block), dtype=mx.bool_)], axis=1
             )[:, None, None, :]
+
+        if packed:
+            # mlx: scatter casts every index unless all have one type.
+            ring_row = mx.arange(batch, dtype=mx.uint32)[:, None, None]
+            ring_slot = mx.stack(write_slots)[:, None].astype(mx.uint32)
 
         new_keys, new_values = [], []
         for layer_index, layer in enumerate(model.layers):
@@ -1049,11 +1093,18 @@ class DFlashDrafter:
 
             ring_keys = mx.stop_gradient(cohort.keys[layer_index])
             ring_values = mx.stop_gradient(cohort.values[layer_index])
-            for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
-                if not n:
-                    continue
-                ring_keys[index, :, slots_b, :] = ctx_keys[index, :, :n, :]
-                ring_values[index, :, slots_b, :] = ctx_values[index, :, :n, :]
+            if packed:
+                heads = mx.arange(attn.n_kv_heads, dtype=mx.uint32)[:, None]
+                ring_keys[ring_row, heads, ring_slot] = ctx_keys
+                ring_values[ring_row, heads, ring_slot] = ctx_values
+            else:
+                for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
+                    if not n:
+                        continue
+                    # mlx: a scalar index beside an array index moves the array's axis first.
+                    row = slice(index, index + 1)
+                    ring_keys[row, :, slots_b, :] = ctx_keys[row, :, :n, :]
+                    ring_values[row, :, slots_b, :] = ctx_values[row, :, :n, :]
             new_keys.append(ring_keys)
             new_values.append(ring_values)
 
@@ -1103,6 +1154,9 @@ class DFlashDrafter:
             ):
                 row.fed = b + n
                 self._remember(row, h_ctx[index : index + 1, :n])
+        elif width <= self.capacity - slots:
+            # Invariant: these rows went to slots whose old positions are never attended.
+            cohort.keys, cohort.values = new_keys, new_values
 
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h[:, 1:])
         if wide:
@@ -1149,7 +1203,8 @@ class DFlashDrafter:
         elif selector is not None and selection.fused_select_eligible(
             selector, draft_hidden
         ):
-            proposals = selection.select_fused(
+            select = selection.grow_tree if tree else selection.select_fused
+            proposals = select(
                 selector,
                 draft_hidden,
                 logits,

@@ -8,7 +8,6 @@ next conv-state slice) at every verify width it claims (S in 3..9).
 
 from __future__ import annotations
 
-from functools import partial
 from types import ModuleType, SimpleNamespace
 
 import mlx.core as mx
@@ -22,8 +21,9 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
+from omlx.custom_kernels import launch
 from omlx.lora_adapters import LoRALinear
-from omlx.patches import live_rows, qwen35_verify_qmm
+from omlx.patches import live_rows, qwen4_gdn_packed_step, qwen35_verify_qmm
 from omlx.patches import qwen35_gdn_prework as prework_mod
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.row_exact_qmv import OneRowQmv
@@ -1440,9 +1440,7 @@ def qwen4_verify(monkeypatch):
     qwen35_verify_qmm.set_verify_qmm_armed(False)
 
 
-def _verify_block(
-    module, inputs, conv_state, recurrent_state, *, row_exact=True, layout=None
-):
+def _verify_block(module, inputs, conv_state, recurrent_state, *, row_exact=True):
     from mlx_vlm.models.cache import ArraysCache
     from mlx_vlm.models.qwen4_exp import language as q4
 
@@ -1456,10 +1454,7 @@ def _verify_block(
         # The compat vendor's verifier, or upstream mlx-vlm's when a test
         # earlier in the session imported that first (as the patch resolves).
         verifier = (getattr(q4, "_Qwen4Verifier", None) or q4.Qwen4ExpBatchInvariantForward)()
-        verify = partial(verifier._gated_delta, module)
-        rows = inputs if layout is None else layout.pack(inputs)[None]
-        with packed_rows.window(layout):
-            out = packed_rows.by_request(verify, rows, None, cache)
+        out = verifier._gated_delta(module, inputs, None, cache)
     finally:
         qwen35_verify_qmm.set_verify_qmm_armed(False)
     mx.eval(out, cache.state)
@@ -1894,23 +1889,67 @@ def test_qwen4_batch_verify_rollback_matches_b1(
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("signatures", [None, "trellis"])
-def test_packed_verify_rows_equal_the_rows_of_their_block(qwen4_verify, signatures):
+def test_packed_steps_equal_the_blocks_of_their_requests(qwen4_verify, signatures):
     module = _real_qwen4_decode_module(signatures, 53)
     mx.random.seed(59)
-    conv = (mx.random.normal((3, 3, module.conv_dim)) * 0.5).astype(mx.bfloat16)
-    state = mx.random.normal((3, HV, DV, DK)) * 0.05
-    inputs = (mx.random.normal((3, 5, 2560)) * 0.5).astype(mx.bfloat16)
-    rows = [(r, d) for r, count in enumerate([2, 5, 3]) for d in range(count)]
-    layout = packed_rows.RowLayout(*mx.array(rows, dtype=mx.int32).T, 3, 5)
-    want, got = (
-        _verify_block(module, inputs, conv, state, row_exact=False, layout=packed)
-        for packed in (None, layout)
-    )
-    for _, _, transaction in (want, got):
-        transaction.commit([2, 4, 1])
-    assert mx.abs(layout.pack(want[0])[None] - got[0]).max().item() < 0.05
-    for a, b in zip(want[1].state, got[1].state):
+    state = [
+        (mx.random.normal((3, 3, module.conv_dim)) * 0.5).astype(mx.bfloat16),
+        mx.random.normal((3, HV, DV, DK)) * 0.05,
+    ]
+    packed = ArraysCache(size=2)
+    packed.cache = list(state)
+    for counts, kept, stay in (
+        ([2, 5, 3], [2, 4, 1], [0, 1, 2]),
+        ([4, 2, 8], [4, 2, 8], [0, 2]),
+        ([3, 8], [1, 7], [0, 1]),
+        ([2, 2], [2, 2], [0]),
+    ):
+        cap = max(counts)
+        inputs = (mx.random.normal((len(counts), cap, 2560)) * 0.5).astype(mx.bfloat16)
+        want, block, transaction = _verify_block(
+            module, inputs, *state, row_exact=False
+        )
+        transaction.commit(kept)
+        rows = [(r, d) for r, count in enumerate(counts) for d in range(count)]
+        layout = packed_rows.RowLayout(
+            *mx.array(rows, dtype=mx.int32).T, len(counts), cap
+        )
+        transaction = start_speculative_cache([packed], cap)
+        with packed_rows.window(layout):
+            got = qwen4_gdn_packed_step.verify_rows(
+                module, layout.pack(inputs)[None], None, packed
+            )
+        transaction.commit(kept)
+        assert mx.abs(layout.pack(want)[None] - got).max().item() < 0.05
+        if len(stay) < len(counts):
+            block.filter(stay)
+            packed.filter(stay)
+        state = [mx.array(part) for part in block.state]
+    for a, b in zip(state, packed.state, strict=True):
         assert mx.abs(a - b).max().item() < 0.05
+    assert qwen4_gdn_packed_step.verify_rows(module, inputs[:1], None, packed) is None
+    assert qwen4_gdn_packed_step._PENDING not in packed.__dict__
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_packed_steps_keep_the_blocks_on_a_gpu_with_fewer_threads(monkeypatch):
+    def refuse(**call):
+        raise ValueError("Thread group size (512) exceeds threads per threadgroup")
+
+    monkeypatch.setattr(qwen4_gdn_packed_step, "_step_kernel", lambda: refuse)
+    monkeypatch.setattr(launch, "_LAUNCHES", {})
+    module = _real_qwen4_decode_module(None, 53)
+    cache = ArraysCache(size=2)
+    cache.cache = [
+        mx.zeros((1, 3, module.conv_dim), dtype=mx.bfloat16),
+        mx.zeros((1, HV, DV, DK)),
+    ]
+    layout = packed_rows.RowLayout(mx.array([0, 0]), mx.array([0, 1]), 1, 2)
+    start_speculative_cache([cache], 2)
+    with packed_rows.window(layout):
+        rows = mx.zeros((1, 2, 2560), dtype=mx.bfloat16)
+        out = qwen4_gdn_packed_step.verify_rows(module, rows, None, cache)
+    assert out is None and not cache._speculation["records"]
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -1989,6 +2028,7 @@ def test_qwen4_batch_verify_routes_in_projection_on_ultra_without_nax(
         return run_route(layer, x2, route, **kwargs)
 
     monkeypatch.setattr(qwen35_verify_qmm, "run_route", counted)
+    monkeypatch.setattr(prework_mod.matrix_rows_qmm, "runs_here", lambda: False)
     outputs = []
     for ultra in (False, True):
         monkeypatch.setattr(prework_mod, "_ultra_without_nax", lambda v=ultra: v)
