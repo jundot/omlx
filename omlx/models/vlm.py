@@ -148,7 +148,6 @@ class VLMModelAdapter(nn.Module):
         self._qwen4_step_text_positions = False
         # Full prompt ids for the next prefill call (see bind_prefill_prompt_ids).
         self._prefill_prompt_ids: Optional[List[int]] = None
-        # generation_config.suppress_tokens, set by the scheduler.
         self.suppress_token_ids: tuple[int, ...] = ()
 
     def release_resources(self) -> None:
@@ -778,7 +777,6 @@ class VLMModelAdapter(nn.Module):
                 result = self._language_model(input_ids, cache=cache, **kwargs)
 
         if self.suppress_token_ids and not skip_lm_head:
-            # Some language models return (logits, hidden) for return_hidden.
             logits = (
                 result[0]
                 if isinstance(result, tuple)

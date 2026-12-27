@@ -244,10 +244,10 @@ def _make_suppress_logits_processor(
 
 
 def _masks_suppress_tokens(model: Any) -> bool:
-    # A language model with mtp_verify_rows verifies drafts without the adapter.
-    return _is_vlm_adapter(model) and not hasattr(
-        model._language_model, "mtp_verify_rows"
-    )
+    if not _is_vlm_adapter(model):
+        return False
+    verifies_without_adapter = hasattr(model._language_model, "mtp_verify_rows")
+    return not verifies_without_adapter
 
 
 def _make_suppressing_sampler(
