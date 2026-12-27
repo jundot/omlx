@@ -340,3 +340,25 @@ def test_paragraph_tail(
     request.skip_cache_store = skip
     sched._resolve_paragraph_end(request)
     assert request.junction_end == expected
+
+
+@pytest.mark.parametrize(
+    "end,cached,recurrent,expected",
+    [(68, 0, False, 68), (67, 0, False, 0), (149, 1, False, 0), (149, 0, True, 0)],
+)
+def test_paragraph_tail_uses_the_measured_prefill_cost(
+    end, cached, recurrent, expected
+):
+    sched = _make_scheduler()
+    sched._boundary_snapshot_required = True
+    layers = [KVCache(), ArraysCache(2) if recurrent else RotatingKVCache(8)]
+    sched.model = SimpleNamespace(make_cache=lambda: layers)
+    sched._note_prefill_speed(320, 700.0)
+    sched._paragraph_break_token_ids = frozenset({271})
+    prompt = [7] * (end - 1) + [271] + [8] * 30
+    request = _request(prompt, cached_tokens=cached)
+    request.generation_prompt_start = len(prompt) - 1
+    request.junction_end = request.system_prefix_end = 0
+    request.skip_cache_store = False
+    sched._resolve_paragraph_end(request)
+    assert request.junction_end == expected

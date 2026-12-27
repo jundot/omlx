@@ -9296,11 +9296,10 @@ class Scheduler:
         tokens = request.prompt_token_ids
         block_size = self.config.paged_cache_block_size
         limit = request.generation_prompt_start or len(tokens) - 1
-        if (
-            block_size <= 0
-            or limit - request.cached_tokens <= self._JUNCTION_MIN_TOKENS
-            or not self._detect_boundary_snapshot_need()
-        ):
+        if block_size <= 0 or not self._detect_boundary_snapshot_need():
+            return
+        min_tokens = self._junction_min_tokens(request)
+        if limit - request.cached_tokens <= min_tokens:
             return
         breaks = self._paragraph_break_token_ids
         if not breaks:
@@ -9308,7 +9307,9 @@ class Scheduler:
         start = max(request.cached_tokens, limit - self._PARAGRAPH_TAIL_WINDOW)
         for index in range(limit - 2, start - 1, -1):
             if tokens[index] in breaks:
-                request.junction_end = junction_end(request, index + 1, block_size)
+                request.junction_end = junction_end(
+                    request, index + 1, block_size, min_tokens
+                )
                 return
 
     def _resolve_junction_end(self, request: "Request") -> None:
