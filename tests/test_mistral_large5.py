@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import dataclasses
 import errno
 import json
+import os
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,10 +28,18 @@ from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels import moe_staging
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
+from omlx.lora_adapters import (
+    AdapterError,
+    adapter_info,
+    apply_adapter,
+    compatibility_problem,
+)
 from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
+from omlx.patches.mistral_large5 import a8 as mistral5_a8
 from omlx.patches.mistral_large5 import compact as mistral5_compact
+from omlx.patches.mistral_large5 import compact_estimate as mistral5_estimate
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
@@ -79,6 +89,7 @@ from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 from omlx.utils.model_loading import cast_bf16_params_to_fp16
+from omlx.utils.sampling import make_sampler
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -372,6 +383,19 @@ def test_tiny_model_prefill_decode_equivalence_and_sparse_topk() -> None:
     assert mx.max(mx.abs(mx.concatenate(steps, axis=1) - full)).item() < 1e-3
 
 
+def test_cached_forward_hands_layers_to_the_gpu_as_built() -> None:
+    lm = Model(_tiny_config(index_topk=4, pattern="M-M*E" * 3)).language_model
+    rows = mistral5_language._HAND_OFF_MIN_TOKENS + 1
+    tokens = (mx.arange(rows, dtype=mx.int32)[None] * 7 + 3) % lm.config.vocab_size
+    for inputs, calls in ((tokens, 8), (tokens[:, :4], 1)):
+        with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
+            cached = lm(inputs, cache=lm.make_cache()).logits
+        assert handed.call_count == calls
+        with patch.object(mx, "async_eval"):
+            whole = lm(inputs, cache=lm.make_cache()).logits
+        assert mx.array_equal(cached, whole).item()
+
+
 def test_fp16_recast_keeps_image_features_finite() -> None:
     model = Model(_tiny_config(with_vision=True))
     down_proj = model.vision_tower.transformer.layers[-1].feed_forward.down_proj
@@ -521,6 +545,89 @@ def test_decode_switch_mlp_matches_stock_expert_order(
 
 
 @needs_nax
+@pytest.mark.parametrize("routed", ["mxfp4", "affine"])
+def test_a8_prefill_tags_the_backbone_and_keeps_short_rows_exact(routed) -> None:
+    mx.random.seed(13)
+    config = _tiny_config()
+    config.text_config = dataclasses.replace(
+        config.text_config,
+        hidden_size=128,
+        head_dim=64,
+        v_head_dim=64,
+        intermediate_size=256,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        moe_intermediate_size=128,
+        moe_latent_size=128,
+    )
+    model = Model(config)
+    lm = model.language_model
+    lm.attach_mtp()
+    model.set_dtype(mx.bfloat16)
+    expert_spec = (
+        {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+        if routed == "mxfp4"
+        else {"group_size": 64, "bits": 4, "mode": "affine"}
+    )
+
+    def spec(path, module):
+        if ".switch_mlp." in path:
+            return expert_spec
+        if isinstance(module, nn.Linear) and not path.endswith(
+            (".indexer.wk", ".indexer.weights_proj")
+        ):
+            return {"group_size": 64, "bits": 8, "mode": "affine"}
+        return False
+
+    nn.quantize(model, class_predicate=spec)
+    model.eval()
+    switch = lm.model.layers[2].mlp.switch_mlp
+    x = mx.random.normal((1, 128, 128)).astype(mx.bfloat16)
+    routes = mx.random.randint(0, 8, (1, 128, 2)).astype(mx.uint32)
+    short = mx.random.randint(0, 128, (1, 4))
+    long = mx.random.randint(0, 128, (1, 128))
+    reference = [switch(x, routes), model(short).logits, model(long).logits]
+    mx.eval(reference)
+    assert numerics_revision_for_model(model) is None
+
+    assert mistral5_a8.tag(model, min_tokens=1) == 13
+
+    assert {
+        name
+        for name, module in model.named_modules()
+        if hasattr(module, mistral5_a8.A8_CALL)
+    } == {
+        f"language_model.model.layers.{name}"
+        for name in (
+            "0.self_attn.wqkv_gate",
+            "0.self_attn.o_proj",
+            "0.mlp.w1",
+            "0.mlp.w2",
+            "1.self_attn.wqkv_gate",
+            "1.self_attn.o_proj",
+            "2.self_attn.qkv_proj",
+            "2.self_attn.o_proj",
+            "2.mlp.routed_expert_down_proj",
+            "2.mlp.routed_expert_up_proj",
+            "2.mlp.shared_experts.w1",
+            "2.mlp.shared_experts.w2",
+            "2.mlp.switch_mlp.w1",
+        )
+    }
+    assert numerics_revision_for_model(model) == "a8-prefill-1"
+    routed_out = switch(x, routes)
+    assert not mx.array_equal(routed_out, reference[0]).item()
+    assert mx.linalg.norm(routed_out - reference[0]) < 0.05 * mx.linalg.norm(
+        reference[0]
+    )
+    assert mx.array_equal(model(short).logits, reference[1]).item()
+    cosine = nn.losses.cosine_similarity_loss(
+        model(long).logits.flatten(), reference[2].flatten(), axis=0
+    )
+    assert cosine.item() > 0.98
+
+
+@needs_nax
 def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch):
     mx.random.seed(5)
     cfg = _tiny_config()
@@ -584,6 +691,32 @@ def test_compact_switch_preserves_score_precision(
         expected = 0.030029296875 if native and length == 3 else 0.0301513671875
         assert out.shape == x.shape and out.dtype == x.dtype
         assert mx.all(out == expected).item()
+
+
+@needs_nax
+def test_only_chunks_past_the_row_limit_restore_the_bank() -> None:
+    assert mistral5_compact.RESTORE_MIN_TOKENS == 29960
+    empty = mx.zeros((1,))
+    ranks = mx.zeros((512, 1), dtype=mx.int32)
+    plans = frozenset(
+        nax._plan(tokens * 10, 512, 1536, 7168) for tokens in (205, 29959)
+    )
+    switch = mistral5_compact.CompactSwitch(nn.Module(), empty, empty, ranks, 8, plans)
+    switch.eval()
+    with (
+        patch.object(
+            mistral5_compact.CompactSwitch, "_prefill", return_value=mx.array(1)
+        ),
+        patch.object(
+            mistral5_compact.CompactSwitch,
+            "_expanded",
+            return_value=lambda *args: mx.array(2),
+        ),
+    ):
+        for tokens, path in ((205, 1), (29959, 1), (29960, 2)):
+            x = mx.zeros((1, tokens, 1536), dtype=mx.bfloat16)
+            idx = mx.zeros((1, tokens, 10), dtype=mx.uint32)
+            assert switch(x, idx).item() == path, tokens
 
 
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
@@ -783,7 +916,12 @@ def test_offloaded_mtp_limits_native_and_copied_drafts(tmp_path):
 
     source = list(range(120))
     batch = SimpleNamespace(
-        model=adapter, tokens=[source + source[:80]], max_tokens=[400], _num_tokens=[0]
+        model=adapter,
+        tokens=[source + source[:80]],
+        max_tokens=[400],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.7)],
+        fallback_sampler=None,
     )
     state = mtp_bg._MtpState(uid=0)
     assert mtp_bg._context_copy_drafts(batch, state, []) == source[80:87]
@@ -973,6 +1111,15 @@ def test_next_layer_waits_for_pending_reads(native_experts, monkeypatch):
     with ExpertReads() as reads:
         switch.prepare_routes(ids, ids, reads)
         switch.prepare_routes(ids, ids, reads)
+
+
+def test_decode_hand_off_skips_layers_with_pending_reads(native_experts, monkeypatch):
+    lm = native_experts[0].language_model
+    monkeypatch.setattr(mistral5_language, "_DECODE_HAND_OFF_LAYERS", 1)
+    with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
+        lm(mx.array([[11]]), cache=lm.make_cache())
+    streams = [c for c in handed.call_args_list if c.args[0].ndim == 4]
+    assert len(streams) == len(lm.model.layers) - 1
 
 
 def test_forward_reports_overlapped_read_failure_before_return(
@@ -1262,6 +1409,48 @@ def test_pack_experts_counts_metadata_in_the_saving() -> None:
     w2[:, :, :45] = 0x88888888
     assert pack_experts(w1, s1, mx.array(w2), s2) is None
     assert pack_experts(w1, s1, mx.array(w2), s2, min_saving=0.04) is not None
+
+
+@needs_metal
+@pytest.mark.parametrize("bank_kind", ["sparse", "dense", "empty", "nan_scale"])
+def test_compaction_estimate_matches_the_packer(tmp_path, monkeypatch, bank_kind):
+    w1, s1, w2, s2 = _bank()[0]
+    if bank_kind == "dense":
+        w2[:] = 0x11111111
+    elif bank_kind == "empty":
+        w2[1] = 0x88888888
+    elif bank_kind == "nan_scale":
+        s1[-1, -1, -1] = 255
+    bank = [mx.array(a) for a in (w1, s1, w2, s2)]
+    packed = pack_experts(*bank, min_saving=mistral5_estimate.MIN_SAVING)
+    expected = 0
+    if packed is not None:
+        expected = sum(a.nbytes for a in bank) - sum(a.nbytes for a in packed[:7])
+    names = ("w1.weight", "w1.scales", "w2.weight", "w2.scales")
+    shard = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(shard), {f"bank.{n}": a for n, a in zip(names, bank)})
+    (tmp_path / "config.json").write_text(json.dumps(_tiny_config().to_dict()))
+    monkeypatch.setattr(
+        mistral5_estimate, "_compact_candidates", lambda cfg: {"bank.": 2}
+    )
+    monkeypatch.setattr(
+        mistral5_estimate, "get_settings", lambda: SimpleNamespace(base_path=tmp_path)
+    )
+
+    assert (expected > 0) == (bank_kind == "sparse")
+    assert mistral5_estimate.compaction_saving_bytes(tmp_path) == expected
+
+    mistral5_estimate._saving.cache_clear()
+    with patch.object(mistral5_estimate, "_layer_saving", return_value=7) as scan:
+        assert mistral5_estimate.compaction_saving_bytes(tmp_path) == expected
+        scan.assert_not_called()
+        os.utime(shard, ns=(1, 1))
+        assert mistral5_estimate.compaction_saving_bytes(tmp_path) == 7
+        scan.side_effect = OSError("read failed")
+        os.utime(shard, ns=(2, 2))
+        for _ in range(2):
+            assert mistral5_estimate.compaction_saving_bytes(tmp_path) == 0
+        assert scan.call_count == 2
 
 
 @needs_metal
@@ -1665,6 +1854,90 @@ def _write_release(path):
     return tensors
 
 
+def _write_release_adapter(path, targets, *, b_rows=0):
+    shapes = _release_shapes()
+    path.mkdir()
+    tensors, deltas = {}, {}
+    for seed, name in enumerate(targets):
+        rows, cols = shapes.get(f"{name}.weight", (64, 64))
+        keys = mx.random.split(mx.random.key(seed))
+        a = 0.1 * mx.random.normal((4, cols), key=keys[0])
+        b = 0.1 * mx.random.normal((rows + b_rows, 4), key=keys[1])
+        tensors[f"base_model.model.{name}.lora_A.weight"] = a
+        tensors[f"base_model.model.{name}.lora_B.weight"] = b
+        deltas[f"{name}.weight"] = 2.0 * (b @ a)
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (path / "adapter_config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(path / "adapter_model.safetensors"), tensors)
+    return deltas
+
+
+def _release_model(tmp_path):
+    (tmp_path / "params.json").write_text(json.dumps(_release_params()))
+    config = mistral5_oq.release_config(tmp_path)
+    model = Model(ModelConfig.from_dict(config))
+    released = {
+        name: mx.random.normal(shape, key=mx.random.key(seed))
+        for seed, (name, shape) in enumerate(_release_shapes().items())
+    }
+    sanitize = mistral5_oq.sanitizer(config, text_only=True)
+    model.load_weights(list(sanitize(dict(released)).items()), strict=False)
+    return config, model, released, sanitize
+
+
+def test_release_adapter_matches_the_merged_release(tmp_path) -> None:
+    config, model, released, sanitize = _release_model(tmp_path)
+    deltas = _write_release_adapter(
+        tmp_path / "adapter",
+        [
+            *(f"layers.0.attention.{name}" for name in ("wq", "wk", "wv", "wo")),
+            "layers.0.attention.wo_gate",
+            "layers.0.attention.w_beta",
+            "layers.1.ffn.ffn.w1",
+            *(f"layers.2.attention.{name}" for name in ("wq", "wv", "wo")),
+            "layers.2.attention.indexer.wq_b",
+            "layers.3.shared_experts.w1",
+        ],
+    )
+    base = sanitize(dict(released))
+    merged = sanitize(
+        {name: value + deltas.get(name, 0) for name, value in released.items()}
+    )
+    changed = [
+        name for name in merged if not mx.array_equal(merged[name], base[name]).item()
+    ]
+
+    info = adapter_info(tmp_path / "adapter")
+    assert compatibility_problem(info, config) is None
+    assert apply_adapter(model, tmp_path / "adapter") == len(changed) == 8
+    modules = dict(model.named_modules())
+    for name in changed:
+        x = mx.random.normal((3, merged[name].shape[1]))
+        got = modules[name.removesuffix(".weight")](x)
+        assert mx.allclose(got, x @ merged[name].T, rtol=1e-4, atol=1e-4).item(), name
+
+
+@pytest.mark.parametrize(
+    "target, b_rows, problem",
+    [
+        ("layers.0.attention.wk", 1, "attention.wk of block 0 is 64 -> 192"),
+        ("layers.3.experts.0.w1", 0, "Unmapped"),
+        ("layers.4.attention.wq", 0, "sublayer 4; the model has 4"),
+    ],
+)
+def test_refused_release_adapter_leaves_the_model_unchanged(
+    tmp_path, target, b_rows, problem
+) -> None:
+    _, model, _, _ = _release_model(tmp_path)
+    before = {name: type(module) for name, module in model.named_modules()}
+    _write_release_adapter(
+        tmp_path / "adapter", ["layers.0.attention.wo", target], b_rows=b_rows
+    )
+    with pytest.raises(AdapterError, match=problem):
+        apply_adapter(model, tmp_path / "adapter")
+    assert {name: type(module) for name, module in model.named_modules()} == before
+
+
 def test_oq_builds_load_from_the_release_directory(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1754,6 +2027,58 @@ def test_oq_replay_snaps_qscaled_weights_like_eager_sanitize(tmp_path) -> None:
     assert changed
 
 
+def test_oq_calibration_skips_lm_head_and_releases_embed_tokens(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (2, 16), key=mx.random.key(3))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    popped, embed_sizes = [], []
+    pop, forward = oq._DiscoveredPlan.pop, mistral5_oq._forward
+
+    def record_pop(plan, key):
+        popped.append(key)
+        return pop(plan, key)
+
+    def record_forward(language, *args):
+        embed_sizes.append(language.model.embed_tokens.weight.size)
+        return forward(language, *args)
+
+    monkeypatch.setattr(oq._DiscoveredPlan, "pop", record_pop)
+    monkeypatch.setattr(mistral5_oq, "_forward", record_forward)
+    entries, _ = mistral5_oq.collect_checkpoint_imatrix(
+        source,
+        mistral5_oq.release_config(source),
+        calib_dataset="unused",
+        num_samples=len(tokens),
+        seq_length=tokens.shape[1],
+        progress_callback=None,
+        progress_start=0.0,
+        progress_end=1.0,
+    )
+    assert "language_model.model.embed_tokens.weight" in popped
+    assert "language_model.lm_head.weight" not in popped
+    assert embed_sizes == [0, 0]
+    assert entries["language_model.lm_head"].counts[0] == tokens.size
+
+
+@pytest.mark.parametrize(("block", "resident"), [(200, 1010), (3000, 3010)])
+def test_oq_calibration_bytes_count_embedding_or_largest_block(block, resident) -> None:
+    sizes = {
+        "tok_embeddings.weight": 1000,
+        "output.weight": 5000,
+        "norm.weight": 10,
+        "layers.0.attention.wq.weight": block,
+        "layers.2.attention.wq.weight": 100,
+    }
+    index = SimpleNamespace(
+        _index={key: (None, None, 0, size, None, None) for key, size in sizes.items()}
+    )
+    config = {"text_config": {"hybrid_layer_pattern": "M-*E"}}
+    assert mistral5_oq.calibration_bytes(index, config) == resident
+
+
 def test_patch_merger_matches_unfold_order() -> None:
     merger = MistralLarge5PatchMerger(_tiny_config(with_vision=True))
     x = mx.arange(16 * 32, dtype=mx.float32).reshape(16, 32)
@@ -1795,23 +2120,30 @@ def test_output_parser_normalizes_mistral5_think_tokens() -> None:
     assert factory is not None
     assert factory.kind == "mistral_large5"
     session = factory.create_session(tok)
-    assert session.process_token(34).stream_text == "<think>\n"
+    assert session.process_token(34).stream_text == "<think>"
     assert session.process_token(100).stream_text == "hi"
     assert session.process_token(35).stream_text == "</think>"
 
 
-@pytest.mark.parametrize("accepted", [0, 1, 3])
-def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None:
+@pytest.mark.parametrize(
+    ("rows", "accepted"), [(4, 0), (4, 1), (4, 3), (16, 9), (256, 0), (256, 200)]
+)
+def test_mtp_verify_and_gdp_rollback_matches_clean_decode(
+    rows: int, accepted: int
+) -> None:
     mx.random.seed(123)
     lm = Model(_tiny_config()).language_model
+    assert rows <= lm._omlx_mtp_wide_copy_rows
     prefix = mx.array([[3, 7, 11]], dtype=mx.int32)
-    draft_block = mx.array([[15, 21, 29, 37]], dtype=mx.int32)
+    draft_block = (mx.arange(rows, dtype=mx.int32)[None] * 7 + 15) % (
+        lm.config.vocab_size
+    )
     next_tok = mx.array([[42]], dtype=mx.int32)
 
     spec_cache = lm.make_cache()
     lm(prefix, cache=spec_cache)
     verify_out = lm(draft_block, cache=spec_cache, return_hidden=True)
-    lm.rollback_speculative_cache(spec_cache, verify_out.gdn_states, accepted, 4)
+    lm.rollback_speculative_cache(spec_cache, verify_out.gdn_states, accepted, rows)
     spec_next = lm(next_tok, cache=spec_cache).logits
 
     ref_cache = lm.make_cache()
@@ -1820,6 +2152,26 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None
     ref_next = lm(next_tok, cache=ref_cache).logits
 
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
+
+
+def test_context_copies_widen_in_steps() -> None:
+    source = list(range(1000, 2000))
+    batch = SimpleNamespace(
+        model=Model(_tiny_config()).language_model,
+        tokens=[source + source[:12]],
+        max_tokens=[4096],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.7)],
+        fallback_sampler=None,
+    )
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
+    widths = []
+    for _ in range(4):
+        copied = mtp_bg._context_copy_drafts(batch, state, [])
+        state.context_copy.observe(len(copied), len(copied))
+        batch.tokens = [batch.tokens[0] + copied]
+        widths.append(len(copied))
+    assert widths == [7, 15, 63, 255]
 
 
 @pytest.mark.parametrize("offload", [False, True])
@@ -2094,6 +2446,66 @@ def test_chat_template_keeps_mid_system_and_history_prefix() -> None:
         {"role": "user", "content": "next"},
     ]
     assert tok.apply_chat_template(t2).startswith(tok.apply_chat_template(t1))
+
+
+def test_preserve_thinking_false_drops_history_and_stays_append_only() -> None:
+    tok = _TemplateTok()
+    t1 = [{"role": "user", "content": "hi"}]
+    t2 = t1 + [
+        {
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": [
+                {"type": "thinking", "thinking": "more"},
+                {"type": "text", "text": "answer"},
+            ],
+        },
+        {"role": "tool", "content": "ok"},
+    ]
+    t3 = t2 + [{"role": "user", "content": "automated notice"}]
+    kept = tok.apply_chat_template(t2)
+    assert "[THINK]plan[/THINK][THINK]more[/THINK]answer" in kept
+    assert tok.apply_chat_template(t2, preserve_thinking=True) == kept
+
+    p1, p2, p3 = (
+        tok.apply_chat_template(t, preserve_thinking=False) for t in (t1, t2, t3)
+    )
+    assert p2 == p1 + "answer</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]"
+    assert p3 == p2 + "[INST]automated notice[/INST]"
+
+
+def test_load_tokenizer_replaces_the_first_shipped_template_in_memory(tmp_path) -> None:
+    Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    first = "".join(
+        line
+        for line in CHAT_TEMPLATE.splitlines(keepends=True)
+        if "set keep_thinking" not in line
+    ).replace("keep_thinking and ", "")
+    path = tmp_path / "chat_template.jinja"
+    path.write_text(first, encoding="utf-8")
+    tokenizer = load_tokenizer(tmp_path)
+    assert tokenizer.chat_template == CHAT_TEMPLATE
+    assert path.read_text(encoding="utf-8") == first
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "reasoning_content": "old", "content": "answer"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "reasoning_content": "now", "content": "partial"},
+        ],
+        tokenize=False,
+        continue_final_message=True,
+        preserve_thinking=False,
+    )
+    assert prompt.endswith(
+        "[INST]hi[/INST]answer[INST]next[/INST][THINK]now[/THINK]partial"
+    )
+
+    path.write_text(first + "custom", encoding="utf-8")
+    assert load_tokenizer(tmp_path).chat_template == first + "custom"
 
 
 def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:

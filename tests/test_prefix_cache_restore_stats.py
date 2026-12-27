@@ -252,14 +252,14 @@ class _RecordingDrafter:
     def __init__(self):
         self.prepared = []
 
-    def prepare_request(self, request_id, prompt_tokens, cached):
+    def prepare_request(self, request_id, prompt_tokens, cached, cache_keys):
         self.prepared.append((request_id, list(prompt_tokens), cached))
         return 0
 
     def bind_uid(self, request_id, uid):
         pass
 
-    def release_request(self, request_id, tokens=None):
+    def release_request(self, request_id, tokens=None, cache_keys=()):
         pass
 
 
