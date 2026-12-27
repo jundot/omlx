@@ -1678,6 +1678,66 @@ def test_chat_template_keeps_mid_system_and_history_prefix() -> None:
     assert tok.apply_chat_template(t2).startswith(tok.apply_chat_template(t1))
 
 
+def test_preserve_thinking_false_drops_history_and_stays_append_only() -> None:
+    tok = _TemplateTok()
+    t1 = [{"role": "user", "content": "hi"}]
+    t2 = t1 + [
+        {
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": [
+                {"type": "thinking", "thinking": "more"},
+                {"type": "text", "text": "answer"},
+            ],
+        },
+        {"role": "tool", "content": "ok"},
+    ]
+    t3 = t2 + [{"role": "user", "content": "automated notice"}]
+    kept = tok.apply_chat_template(t2)
+    assert "[THINK]plan[/THINK][THINK]more[/THINK]answer" in kept
+    assert tok.apply_chat_template(t2, preserve_thinking=True) == kept
+
+    p1, p2, p3 = (
+        tok.apply_chat_template(t, preserve_thinking=False) for t in (t1, t2, t3)
+    )
+    assert p2 == p1 + "answer</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]"
+    assert p3 == p2 + "[INST]automated notice[/INST]"
+
+
+def test_load_tokenizer_replaces_the_first_shipped_template_in_memory(tmp_path) -> None:
+    Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    first = "".join(
+        line
+        for line in CHAT_TEMPLATE.splitlines(keepends=True)
+        if "set keep_thinking" not in line
+    ).replace("keep_thinking and ", "")
+    path = tmp_path / "chat_template.jinja"
+    path.write_text(first, encoding="utf-8")
+    tokenizer = load_tokenizer(tmp_path)
+    assert tokenizer.chat_template == CHAT_TEMPLATE
+    assert path.read_text(encoding="utf-8") == first
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "reasoning_content": "old", "content": "answer"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "reasoning_content": "now", "content": "partial"},
+        ],
+        tokenize=False,
+        continue_final_message=True,
+        preserve_thinking=False,
+    )
+    assert prompt.endswith(
+        "[INST]hi[/INST]answer[INST]next[/INST][THINK]now[/THINK]partial"
+    )
+
+    path.write_text(first + "custom", encoding="utf-8")
+    assert load_tokenizer(tmp_path).chat_template == first + "custom"
+
+
 def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:
     cfg = _tiny_config(with_vision=False, index_topk=8)
     model = Model(cfg)
