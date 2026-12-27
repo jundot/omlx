@@ -46,6 +46,7 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
+from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -4776,7 +4777,7 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
-    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+    def _superseded_snapshots(f, size: int) -> list[tuple[int, int]]:
         length = int.from_bytes(f.read(8), "little")
         if not 0 < length <= min(size - 8, 8 * 1024**2):
             return []
@@ -4787,6 +4788,7 @@ class PagedSSDCacheManager(CacheManager):
                 f"layer_{i}_state_"
                 for i, kind in enumerate(types)
                 if kind in _ROTATING_CACHE_TYPES
+                or CacheTypeRegistry.is_arrays_family(kind)
             )
             if not prefixes:
                 return []
@@ -4808,7 +4810,7 @@ class PagedSSDCacheManager(CacheManager):
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
-        skip_superseded_rotating: bool = False,
+        skip_superseded_snapshots: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
         """Warm the pages consumed by a prefix restore.
@@ -4824,8 +4826,8 @@ class PagedSSDCacheManager(CacheManager):
                 with open(path, "rb", buffering=0) as f:
                     size = os.fstat(f.fileno()).st_size
                     skips = []
-                    if skip_superseded_rotating and i + 1 < len(files):
-                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                    if skip_superseded_snapshots and i + 1 < len(files):
+                        skips = PagedSSDCacheManager._superseded_snapshots(f, size)
                         n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
