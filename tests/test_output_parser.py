@@ -1666,6 +1666,13 @@ class TestMuseGlimmerOutputParserSession:
                 '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
                 '<atem:parameter name="zip">04524</atem:parameter>\n'
                 '<atem:parameter name="days">3</atem:parameter>\n'
+                '<atem:parameter name="timeout_ms">120000</atem:parameter>\n'
+                '<atem:parameter name="retry_ms">60000.0</atem:parameter>\n'
+                '<atem:parameter name="chat_id">9007199254740993.0</atem:parameter>\n'
+                '<atem:parameter name="ratio">.5</atem:parameter>\n'
+                '<atem:parameter name="opt_ms">60000.0</atem:parameter>\n'
+                '<atem:parameter name="any_ms">3.0</atem:parameter>\n'
+                '<atem:parameter name="version">1.0</atem:parameter>\n'
                 "</atem:invoke>\n</atem:function_calls>"
             ),
             4: "<|eot|>",
@@ -1680,6 +1687,15 @@ class TestMuseGlimmerOutputParserSession:
                         "properties": {
                             "zip": {"type": "string"},
                             "days": {"type": "integer"},
+                            "timeout_ms": {"type": "number"},
+                            "retry_ms": {"type": "number"},
+                            "chat_id": {"type": "number"},
+                            "ratio": {"type": "number"},
+                            "opt_ms": {"type": ["number", "null"]},
+                            "any_ms": {
+                                "anyOf": [{"type": "integer"}, {"type": "null"}]
+                            },
+                            "version": {"type": ["string", "number"]},
                         },
                     },
                 },
@@ -1691,9 +1707,11 @@ class TestMuseGlimmerOutputParserSession:
         _, _, stopped, final = self._run(session, [1, 2, 3, 4])
 
         assert stopped
-        args = json.loads(final.tool_calls[0]["arguments"])
-        assert args["zip"] == "04524"
-        assert args["days"] == 3
+        assert final.tool_calls[0]["arguments"] == (
+            '{"zip":"04524","days":3,"timeout_ms":120000,"retry_ms":60000,'
+            '"chat_id":9007199254740993,"ratio":0.5,"opt_ms":60000,"any_ms":3,'
+            '"version":1.0}'
+        )
 
     @pytest.mark.parametrize(
         ("emitted", "expected"),
