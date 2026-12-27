@@ -68,7 +68,7 @@ brew install jundot/omlx/omlx --with-custom-kernel   # Con i kernel personalizza
 # Senza Xcode completo? brew install jundot/omlx/omlx installa senza i kernel
 
 # Aggiorna all'ultima versione
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Esegui come servizio in background (si riavvia automaticamente in caso di crash)
 omlx start

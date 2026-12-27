@@ -67,7 +67,7 @@ brew install jundot/omlx/omlx --with-custom-kernel   # 包含原生自定义内�
 # 没有完整 Xcode 时，用 brew install jundot/omlx/omlx 安装不含内核的版本
 
 # 升级到最新版本
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # 作为后台服务运行（崩溃时自动重启）
 omlx start

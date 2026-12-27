@@ -63,11 +63,11 @@ brew install --cask omlx
 
 ```bash
 brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
-# フルXcodeがない場合は brew install omlx でカーネルなしでインストール
+brew install jundot/omlx/omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
+# フルXcodeがない場合は brew install jundot/omlx/omlx でカーネルなしでインストール
 
 # 最新バージョンへアップグレード
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # バックグラウンドサービスとして実行（クラッシュ時に自動再起動）
 brew services start omlx

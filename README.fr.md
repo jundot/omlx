@@ -64,11 +64,11 @@ Ou téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/
 
 ```bash
 brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
-# Sans Xcode complet : brew install omlx installe sans les kernels
+brew install jundot/omlx/omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
+# Sans Xcode complet : brew install jundot/omlx/omlx installe sans les kernels
 
 # Mettre à jour vers la dernière version
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Lancer en service en arrière-plan (redémarre automatiquement en cas de crash)
 brew services start omlx

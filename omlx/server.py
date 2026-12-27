@@ -6464,7 +6464,7 @@ def _compile_grammar_for_request(
             if method == "homebrew":
                 detail = (
                     "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
+                    "Reinstall with: brew reinstall jundot/omlx/omlx --with-grammar"
                 )
             elif method == "dmg":
                 # DMG bundles xgrammar with a torch stub; reaching this
