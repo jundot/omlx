@@ -32,6 +32,10 @@ class VisionAdapter(nn.Module):
 
 
 class Model(nn.Module):
+    # oMLX: Float16 Activations leaves these in bfloat16. Recast to float16,
+    # they garble every image.
+    bf16_only_prefixes = ("vision_tower.", "vision_adapter.", "vision_projection.")
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
