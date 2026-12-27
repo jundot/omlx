@@ -1016,7 +1016,6 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
                     c.warm = len(c.slot_of) == c.n_experts
                 c.score[:] = np.frombuffer(scores, dtype=np.float32)
         except BaseException:
-            # A failed handoff can leave old mappings pointing to new weights.
             c._allocate(c.capacity)
             raise
         if outcome is None:
@@ -1030,6 +1029,7 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
 
     def prepare_routes(self, indices, scores, expert_reads):
         """Schedule independent expert reads before attention."""
+        expert_reads.settle()
         batch = self._start_reads(indices)
         if batch is None:
             mx.async_eval(indices, scores)
@@ -1037,6 +1037,7 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         slots, result = batch
         expert_reads.callback(self._finish_reads, slots, result)
         mx.async_eval(slots)
+        expert_reads.slots = slots
         return indices, scores, slots
 
     def decode(self, shared_experts, ffn_input, x, indices, scores, slots):
