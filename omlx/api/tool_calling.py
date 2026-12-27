@@ -317,6 +317,153 @@ def _repair_json_value(val: str) -> Optional[Any]:
         return None
 
 
+_ARGS_HEADER_RE = re.compile(r"\s*([\w-]+)\s*\[ARGS\]\s*")
+_JSON_KEY_RE = re.compile(r'"([^"\\]+)"\s*:\s*')
+_KEY_BOUNDARY_RE = re.compile(r'\s*,\s*"[\w-]+"\s*:')
+
+
+def _skip_json_ws(text: str, i: int) -> int:
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    return i
+
+
+def _repair_unescaped_quotes(payload: str, keys: Any) -> Optional[dict]:
+    """Escape stray double quotes inside the top-level string values of an object.
+
+    Models writing long text into a string argument sometimes leave a quote
+    inside it unescaped (``"content": "the "social contract" essay"``), which
+    ends the string early. Here a quote ends a top-level string only where
+    the next declared key or the object's final ``}`` follows it; every other
+    quote inside the value is escaped. Returns None when the text is
+    ambiguous: a stray quote followed by something shaped like ``, "key":``,
+    an undeclared or repeated key, a non-string value that does not decode,
+    or anything after the closing brace.
+    """
+    text = payload.strip()
+    if not text.startswith("{"):
+        return None
+    keys = set(keys)
+    seen: set = set()
+    out = ["{"]
+    i = _skip_json_ws(text, 1)
+    while True:
+        if i < len(text) and text[i] == "}":
+            if _skip_json_ws(text, i + 1) != len(text):
+                return None
+            out.append("}")
+            break
+        key_match = _JSON_KEY_RE.match(text, i)
+        if key_match is None:
+            return None
+        key = key_match.group(1)
+        if key not in keys or key in seen:
+            return None
+        seen.add(key)
+        out.append(json.dumps(key) + ": ")
+        i = key_match.end()
+        if i < len(text) and text[i] == '"':
+            j = i + 1
+            value: List[str] = []
+            close = None
+            while j < len(text):
+                ch = text[j]
+                if ch == "\\" and j + 1 < len(text):
+                    value.append(text[j : j + 2])
+                    j += 2
+                    continue
+                if ch == '"':
+                    k = _skip_json_ws(text, j + 1)
+                    if k < len(text) and text[k] == "}" and _skip_json_ws(text, k + 1) == len(text):
+                        close = j
+                        break
+                    if k < len(text) and text[k] == ",":
+                        next_key = _JSON_KEY_RE.match(text, _skip_json_ws(text, k + 1))
+                        if next_key and next_key.group(1) in keys and next_key.group(1) not in seen:
+                            close = j
+                            break
+                    if _KEY_BOUNDARY_RE.match(text, j + 1):
+                        return None
+                    value.append('\\"')
+                    j += 1
+                    continue
+                value.append(ch)
+                j += 1
+            if close is None:
+                return None
+            out.append('"' + "".join(value) + '"')
+            i = close + 1
+        else:
+            try:
+                _, end = _TOOL_CALL_JSON_DECODER.raw_decode(text, i)
+            except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
+                return None
+            out.append(text[i:end])
+            i = end
+        i = _skip_json_ws(text, i)
+        if i < len(text) and text[i] == ",":
+            out.append(", ")
+            i = _skip_json_ws(text, i + 1)
+        elif not (i < len(text) and text[i] == "}"):
+            return None
+    try:
+        value = json.loads("".join(out), strict=False)
+    except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _tool_required_params(func_name: str, tools: Optional[List]) -> List[str]:
+    for tool in tools or ():
+        func = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(func, dict) and func.get("name") == func_name:
+            params = func.get("parameters")
+            required = params.get("required") if isinstance(params, dict) else None
+            return [r for r in required if isinstance(r, str)] if isinstance(required, list) else []
+    return []
+
+
+def _repair_args_header_call(segment: str, tools: Optional[List]) -> Optional[Tuple[str, dict, str]]:
+    """Recover a ``name[ARGS]{...}`` call whose JSON arguments do not decode.
+
+    Two slips account for every such failure seen in long agent sessions:
+    a stray unescaped quote inside a long string argument, and a wrong or
+    extra closing bracket near the end. Each repair must yield an object
+    whose keys are all declared by the tool, with every required key
+    present and every string-typed key holding a string; otherwise the call
+    stays dropped. A tool without declared properties is never repaired.
+    Returns (name, arguments, kind).
+    """
+    header = _ARGS_HEADER_RE.match(segment)
+    if header is None:
+        return None
+    name = header.group(1)
+    props = _tool_param_properties(name, tools)
+    if not props:
+        return None
+    required = _tool_required_params(name, tools)
+    body = segment[header.end() :].strip()
+
+    def fits(value: Any) -> bool:
+        if not isinstance(value, dict) or not value:
+            return False
+        if any(key not in props for key in value) or any(key not in value for key in required):
+            return False
+        for key, val in value.items():
+            spec = props.get(key)
+            if isinstance(spec, dict) and spec.get("type") == "string" and not isinstance(val, str):
+                return False
+        return True
+
+    value = _repair_unescaped_quotes(body, props)
+    if fits(value):
+        return name, value, "unescaped quotes"
+    value = _repair_json_value(body)
+    if fits(value):
+        return name, value, "mismatched brackets"
+    return None
+
+
 def _matches_union_type(value: Any, types: list) -> bool | None:
     """Check declared alternatives, preserving malformed schemas' legacy behavior."""
     if not types:
@@ -2441,6 +2588,22 @@ def _parse_tool_calls_impl(
                     # in this module (#2545).
                     *_DEEP_NEST_ERRORS,
                 ) as primary_err:
+                    if not tool_call_end:
+                        repaired = _repair_args_header_call(match, tools)
+                        if repaired is not None:
+                            name, arguments, kind = repaired
+                            _built = _build_tool_call(name, arguments)
+                            if _built is not None:
+                                tool_calls.append(_built)
+                                logger.warning(
+                                    "Native tool parser failed (%s); recovered "
+                                    "%.80r by repairing %s.",
+                                    type(primary_err).__name__,
+                                    name,
+                                    kind,
+                                )
+                                continue
+
                     # Gemma 4 only: try robust fallback that handles bare
                     # string values and colons in function names.
                     gemma4_handled = False

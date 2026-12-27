@@ -6296,3 +6296,116 @@ def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
+
+
+class TestArgsHeaderCallRepair:
+    """``name[ARGS]{...}`` calls whose JSON slipped: stray quotes and closers."""
+
+    WRITE = {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+        },
+    }
+    BATCH = {
+        "type": "function",
+        "function": {
+            "name": "batch",
+            "parameters": {
+                "type": "object",
+                "properties": {"calls": {"type": "array"}},
+                "required": ["calls"],
+            },
+        },
+    }
+
+    def _parse(self, raw, tools=None):
+        tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.mistral")
+        errors = []
+        cleaned, calls = parse_tool_calls(
+            raw, tok, [self.WRITE, self.BATCH] if tools is None else tools, errors
+        )
+        return cleaned, calls, errors
+
+    def test_stray_quotes_in_a_string_argument_are_escaped(self):
+        raw = (
+            '[TOOL_CALLS]write_file[ARGS]{"path": "notes.md", "content": '
+            '"Searched `"social contract" Streshinsky`; Crossref gives '
+            '`"published-online": {"date-parts": [[2026, 12, 21]]}`.\\n"}'
+        )
+        _, calls, errors = self._parse(raw)
+        assert errors == []
+        assert len(calls) == 1
+        args = json.loads(calls[0].function.arguments)
+        assert args["path"] == "notes.md"
+        assert args["content"] == (
+            'Searched `"social contract" Streshinsky`; Crossref gives '
+            '`"published-online": {"date-parts": [[2026, 12, 21]]}`.\n'
+        )
+
+    def test_key_order_does_not_matter(self):
+        raw = '[TOOL_CALLS]write_file[ARGS]{"content": "a "b" c", "path": "x.md"}'
+        _, calls, _ = self._parse(raw)
+        assert json.loads(calls[0].function.arguments) == {"content": 'a "b" c', "path": "x.md"}
+
+    def test_mismatched_closer_is_rebalanced(self):
+        raw = (
+            '[TOOL_CALLS]batch[ARGS]{"calls": [{"arguments": {"id": "24f0"}, '
+            '"name": "get_event"}}]}'
+        )
+        _, calls, errors = self._parse(raw)
+        assert errors == []
+        assert json.loads(calls[0].function.arguments) == {
+            "calls": [{"arguments": {"id": "24f0"}, "name": "get_event"}]
+        }
+
+    def test_repaired_call_keeps_its_valid_sibling(self):
+        raw = (
+            '[TOOL_CALLS]write_file[ARGS]{"path": "a.md", "content": "ok"}'
+            '[TOOL_CALLS]write_file[ARGS]{"path": "b.md", "content": "say "hi""}'
+        )
+        _, calls, _ = self._parse(raw)
+        assert [json.loads(c.function.arguments)["path"] for c in calls] == ["a.md", "b.md"]
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            # A stray quote that looks like the start of another key is ambiguous.
+            '{"content": "see ", "path": "fake" here", "path": "a.md"}',
+            # Undeclared keys are never invented or absorbed.
+            '{"path": "a.md", "content": "x "y"", "mode": "w"}',
+            # A required key must survive the repair.
+            '{"content": "x "y" z"}',
+            # Cut off mid-value: nothing to close.
+            '{"path": "a.md", "content": "q "a" and more',
+            # A string-typed key must hold a string.
+            '{"path": ["a.md"]], "content": "x"}',
+        ],
+        ids=["ambiguous", "undeclared-key", "missing-required", "truncated", "wrong-type"],
+    )
+    def test_unsafe_repairs_leave_the_call_dropped(self, args):
+        _, calls, errors = self._parse(f"[TOOL_CALLS]write_file[ARGS]{args}")
+        assert not calls
+        assert errors == ["malformed"]
+
+    def test_tool_without_declared_properties_is_not_repaired(self):
+        tools = [{"type": "function", "function": {"name": "write_file"}}]
+        raw = '[TOOL_CALLS]write_file[ARGS]{"content": "a "b" c"}'
+        _, calls, _ = self._parse(raw, tools)
+        assert not calls
+
+    def test_valid_calls_never_reach_the_repair(self, monkeypatch):
+        import omlx.api.tool_calling as tc
+
+        def boom(*_):
+            raise AssertionError("repair ran on a valid call")
+
+        monkeypatch.setattr(tc, "_repair_args_header_call", boom)
+        raw = '[TOOL_CALLS]write_file[ARGS]{"path": "a.md", "content": "say \\"hi\\""}'
+        _, calls, _ = self._parse(raw)
+        assert json.loads(calls[0].function.arguments)["content"] == 'say "hi"'
