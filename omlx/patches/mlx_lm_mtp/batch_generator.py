@@ -5676,8 +5676,7 @@ def _run_verify_cycle_chain(
         _restore_snapshotable(verify_procs, row_snaps[m])
     if deferred_procs:
         # Rows 0..m consumed next_main and the m accepted drafts.
-        emitted_ids = [int(state.next_main.reshape(-1)[0].item())]
-        emitted_ids += [int(d) for d in draft_ids[:m]]
+        emitted_ids = state.next_main.tolist() + draft_ids[:m]
         _advance_processors(deferred_procs, rows_from, emitted_ids)
 
     # A clamp can put the final verify token on the boundary, while a full
