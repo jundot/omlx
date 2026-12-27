@@ -20,6 +20,7 @@ from .config import TextConfig
 from .kernels import (
     a8_or_none,
     clamped_relu2_fast,
+    decode_exact_linear,
     mxfp4_relu2,
     mxfp4_w2_weighted_sum,
     project,
@@ -284,6 +285,7 @@ class MistralLatentMoE(nn.Module):
         )
 
     def _route(self, router_input: mx.array) -> tuple[mx.array, mx.array]:
+        logits = decode_exact_linear(self.gate, router_input)
         if (
             self.scoring_func == "sigmoid"
             and self.norm_topk_prob
@@ -292,7 +294,6 @@ class MistralLatentMoE(nn.Module):
             and self.num_experts % 32 == 0
             and mx.default_device() == mx.gpu
         ):
-            logits = self.gate(router_input)
             inds, weights = route_topk(
                 logits.reshape(-1, self.num_experts),
                 self.router_biases,
@@ -302,7 +303,7 @@ class MistralLatentMoE(nn.Module):
             shape = (*logits.shape[:-1], self.top_k)
             return inds.reshape(shape), weights.reshape(shape)
         scores, neg_keys = _route_scores(
-            self.gate(router_input),
+            logits,
             self.router_biases,
             self.scoring_func == "sigmoid",
             self.router_bias_space == "logit",

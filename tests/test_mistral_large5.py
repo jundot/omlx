@@ -16,6 +16,7 @@ import pytest
 from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
+from mlx_lm.models.cache import KVCache
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
@@ -69,6 +70,7 @@ from omlx.patches.mistral_large5.kernels import (
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import (
     ExpertReads,
+    MistralLatentMoE,
     SwitchClampedReLU2MLP,
     clamped_relu2,
 )
@@ -80,6 +82,7 @@ from omlx.patches.moe_expert_offload import (
     moe_offload_caches,
 )
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+from omlx.patches.mlx_lm_mtp import batched_head
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
@@ -309,6 +312,64 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
         assert sorted(picked[0, row].tolist()) == sorted(expected[0, row].tolist())
 
 
+@needs_nax
+@pytest.mark.parametrize("heads", [4, 8])
+def test_eight_row_verify_index_scores_match_serial_decode(heads: int) -> None:
+    mx.random.seed(23)
+    indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
+        hidden_size=128, n_heads=heads, head_dim=128, topk=512
+    )
+    q = mx.random.normal((1, 8, heads, 128)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 1, 600, 128)).astype(mx.bfloat16)
+    w = mx.random.normal((1, 8, heads))
+    serial = [
+        indexer._score_chunk(
+            q[:, i : i + 1], k[:, :, : 593 + i], w[:, i : i + 1], 592 + i, None
+        )
+        for i in range(8)
+    ]
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        scores = indexer._score_chunk(q, k, w, 592, None)
+    finally:
+        set_verify_qmm_armed(False)
+    for i, expected in enumerate(serial):
+        assert mx.array_equal(scores[:, i : i + 1, : 593 + i], expected).item()
+
+
+def test_verify_routes_and_index_keys_match_serial_decode() -> None:
+    mx.random.seed(23)
+    cfg = _tiny_config().text_config
+    cfg.hidden_size = 3072
+    cfg.n_routed_experts = 512
+    cfg.num_experts_per_tok = 10
+    moe = MistralLatentMoE(cfg)
+    indexer = mistral5_sparse_mqa.MistralLarge5Indexer(3072, 4, 128, 2048)
+    for module in (moe, indexer):
+        module.set_dtype(mx.bfloat16)
+    half = 4 * mx.random.normal((1, 8, 1536)).astype(mx.bfloat16)
+    x = mx.concatenate([half, -half], axis=-1)
+    for projection in (moe.gate, indexer.wk):
+        w = projection.weight[:, :1536]
+        projection.weight = mx.concatenate([w, w], axis=-1)
+
+    serial, verify = KVCache(), KVCache()
+    routes = []
+    for i in range(8):
+        row = x[:, i : i + 1]
+        routes.append(moe._route(row))
+        indexer(row, cache=serial)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        actual = moe._route(x)
+        indexer(x, cache=verify)
+    finally:
+        set_verify_qmm_armed(False)
+    for got, expected in zip(actual, zip(*routes, strict=True), strict=True):
+        assert mx.array_equal(got, mx.concatenate(expected, axis=1)).item()
+    assert mx.array_equal(verify.state[0], serial.state[0]).item()
+
+
 def test_tiny_model_prefill_decode_equivalence_and_sparse_topk() -> None:
     mx.random.seed(123)
     lm = Model(_tiny_config(index_topk=4)).language_model
@@ -366,6 +427,30 @@ def test_logits_are_projected_in_float32() -> None:
     assert mx.max(mx.abs(lm._project_logits(h) - expected)).item() < 1e-4
 
 
+@pytest.mark.parametrize("tied", [False, True])
+def test_verify_dense_logits_match_serial_decode(tied):
+    mx.random.seed(23)
+    cfg = _tiny_config()
+    cfg.text_config.tie_word_embeddings = tied
+    lm = Model(cfg).language_model
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    head = lm.model.embed_tokens if tied else lm.lm_head
+    half = mx.random.normal((1, 8, 32)).astype(mx.bfloat16)
+    h = mx.concatenate([half, -half], axis=-1)
+    w = head.weight[:, :32]
+    head.weight = mx.concatenate([w, w], axis=-1)
+    serial = mx.concatenate(
+        [lm._project_logits(h[:, i : i + 1]) for i in range(8)], axis=1
+    )
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        actual = lm._project_logits(h)
+    finally:
+        set_verify_qmm_armed(False)
+    assert mx.array_equal(actual, serial).item()
+
+
 @needs_metal
 @pytest.mark.parametrize("hidden", [3072, 5632])
 def test_decode_logits_match_fp32_quantized_head(
@@ -376,7 +461,7 @@ def test_decode_logits_match_fp32_quantized_head(
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((4, 5, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
+    h = mx.random.normal((4, 8, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
     shapes = ((1, 1), (1, 2), (2, 1), (1, 4), (4, 1), (2, 4), (2, 5), (4, 3))
     expected = [lm.lm_head(h[:b, :t].astype(mx.float32)) for b, t in shapes]
     mx.eval(expected)
@@ -396,6 +481,20 @@ def test_decode_logits_match_fp32_quantized_head(
         assert actual.dtype == mx.float32
         assert mx.allclose(actual, reference, rtol=1e-5, atol=2e-5).item()
     assert fallback_rows == [12]
+    h = h[:1]
+    serial = mx.concatenate(
+        [lm._project_logits(h[:, i : i + 1]) for i in range(8)], axis=1
+    )
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        for n in range(2, 9):
+            actual = lm._project_logits(h[:, :n])
+            assert mx.array_equal(
+                actual.view(mx.uint8), serial[:, :n].view(mx.uint8)
+            ).item()
+    finally:
+        set_verify_qmm_armed(False)
+    assert fallback_rows == [12]
 
 
 @needs_metal
@@ -407,9 +506,9 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
     x = mx.random.normal((16, 16, 768), key=mx.random.key(23)).astype(mx.bfloat16)
-    indices = (
-        (mx.arange(16 * 16 * 10).reshape(16, 16, 10) * 7 + 9) % experts
-    ).astype(mx.uint32)
+    indices = ((mx.arange(16 * 16 * 10).reshape(16, 16, 10) * 7 + 9) % experts).astype(
+        mx.uint32
+    )
     scores = mx.softmax(mx.random.normal((16, 16, 10), key=mx.random.key(31)), axis=-1)
     shapes = ((1, 1), (1, 6), (1, 16), (2, 4), (16, 1))
     expected = []
@@ -529,6 +628,7 @@ def test_a8_prefill_tags_the_backbone_and_keeps_short_rows_exact(routed) -> None
 
 @needs_nax
 def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch):
+    mx.random.seed(5)
     cfg = _tiny_config()
     cfg.text_config.n_routed_experts = 20
     cfg.text_config.num_experts_per_tok = 10
@@ -544,8 +644,17 @@ def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch)
     def unexpected_fallback(name, *args):
         pytest.fail(f"{name} fell back to gather_qmm")
 
-    monkeypatch.setattr(mlp.switch_mlp.cache, "qmm", unexpected_fallback)
     x = mx.random.normal((1, 6, 768), key=mx.random.key(42)).astype(mx.bfloat16)
+    ids = ((mx.arange(60).reshape(1, 6, 10) * 7) % 20).astype(mx.uint32)
+    serial = [mlp.switch_mlp(x[:, i : i + 1], ids[:, i : i + 1]) for i in range(6)]
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        split = mlp.switch_mlp(x, ids)
+    finally:
+        set_verify_qmm_armed(False)
+    assert mx.array_equal(split, mx.concatenate(serial, axis=1)).item()
+
+    monkeypatch.setattr(mlp.switch_mlp.cache, "qmm", unexpected_fallback)
     for n in range(1, 7):
         ids = ((mx.arange(n * 10).reshape(1, n, 10) * 7) % 10 + 10 * (n % 2)).astype(
             mx.uint32
@@ -757,6 +866,83 @@ def test_offloaded_top10_matches_resident_logits(tmp_path, experts, tokens):
     assert mx.array_equal(actual, expected).item()
 
 
+def test_offloaded_mtp_limits_native_and_copied_drafts(tmp_path):
+    cfg = _tiny_config()
+    cfg.text_config.mtp_config["depth"] = 8
+    model = Model(cfg)
+    lm = model.language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True, depth=8, depth_fixed=True)
+    _save_offload_checkpoint(model, tmp_path)
+    apply_moe_expert_offload(model, tmp_path, 0.5, mtp_resident=True)
+    adapter = VLMModelAdapter(model)
+    assert mtp_bg._resolve_mtp_chain_depth(adapter) == (True, 7, False)
+
+    source = list(range(120))
+    batch = SimpleNamespace(
+        model=adapter,
+        tokens=[source + source[:80]],
+        max_tokens=[400],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.7)],
+        fallback_sampler=None,
+    )
+    state = mtp_bg._MtpState(uid=0)
+    assert mtp_bg._context_copy_drafts(batch, state, []) == source[80:87]
+    state.context_copy.observe(7, 7)
+    batch.tokens[0].extend(source[80:87])
+    assert mtp_bg._context_copy_drafts(batch, state, []) == source[87:94]
+
+
+@needs_nax
+@pytest.mark.parametrize(
+    "topk,head_dim,recovered", [(512, 128, False), (2048, 256, True)]
+)
+def test_offloaded_verify_matches_decode_across_sparse_threshold(
+    tmp_path, topk, head_dim, recovered
+):
+    mx.random.seed(23)
+    cfg = _tiny_config(index_topk=topk)
+    cfg.text_config.n_routed_experts = 32
+    cfg.text_config.num_experts_per_tok = 10
+    cfg.text_config.index_n_heads = 4
+    cfg.text_config.index_head_dim = 128
+    cfg.text_config.head_dim = cfg.text_config.v_head_dim = head_dim
+    cfg.text_config.linear_key_head_dim = 128
+    model = Model(cfg)
+    lm = model.language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    _save_offload_checkpoint(model, tmp_path)
+    apply_moe_expert_offload(model, tmp_path, 0.5, mtp_resident=True)
+    prefix = mx.arange(topk - 3)[None] % cfg.text_config.vocab_size
+    block = mx.arange(8)[None] + 5
+    cache, serial = lm.make_cache(), lm.make_cache()
+    mx.eval(lm(prefix, cache=cache).logits, lm(prefix, cache=serial).logits)
+    if recovered:
+        cache = [layer.merge([layer, layer]) for layer in cache]
+        serial = [layer.merge([layer, layer]) for layer in serial]
+        for layer in cache + serial:
+            layer.filter(mx.array([0]))
+    expected = []
+    for i in range(8):
+        expected.append(lm(block[:, i : i + 1], cache=serial, return_hidden=True))
+        if i == 2:
+            at_boundary = [layer[1] for layer in serial[:2]]
+    logits, hidden, states = mtp_bg._call_backbone(lm, block, cache, n_confirmed=1)
+    assert mx.array_equal(
+        hidden, mx.concatenate([row.hidden_states for row in expected], axis=1)
+    ).item()
+    assert mx.argmax(logits, axis=-1).tolist()[0] == [
+        mx.argmax(row.logits).item() for row in expected
+    ]
+    lm.rollback_speculative_cache(cache, states, accepted=2, block_size=8)
+    for layer, state in zip(cache[:2], at_boundary, strict=True):
+        assert mx.array_equal(layer[1], state).item()
+
+
 @needs_nax
 def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path):
     mx.random.seed(123)
@@ -916,6 +1102,44 @@ def test_forward_reports_overlapped_read_failure_before_return(
     assert switch.cache.map.tolist() == [7, 6, 5, 4, 3, 2] + [-1] * 10
 
 
+@pytest.mark.parametrize("hidden", [64, 128])
+def test_offloaded_greedy_chain_uses_resident_draft_head(tmp_path, monkeypatch, hidden):
+    mx.random.seed(23)
+    cfg = _tiny_config()
+    cfg.text_config.hidden_size = hidden
+    cfg.text_config.n_routed_experts = 16
+    model = Model(cfg)
+    lm = model.language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True)
+    model.eval()
+    _save_offload_checkpoint(model, tmp_path)
+    lm.lm_head.weight = lm.lm_head.weight.astype(mx.bfloat16)
+    if hidden == 64:
+        lm.lm_head = nn.QuantizedLinear.from_linear(lm.lm_head, group_size=64, bits=8)
+    monkeypatch.setattr(mtp_bg, "_COARSE_MIN_VOCAB", cfg.text_config.vocab_size)
+    apply_moe_expert_offload(model, tmp_path, 0.5, mtp_resident=True)
+    (cache,) = moe_offload_caches(model)
+    assert cache.capacity == 8
+    assert not lm.mtp.layers[0].mlp.switch_mlp.offloaded
+    assert mtp_bg._coarse_draft_head(lm) is None
+    batch = SimpleNamespace(
+        model=VLMModelAdapter(model),
+        samplers=[lambda lp: mx.argmax(lp, -1)],
+        logits_processors=None,
+    )
+    h = mx.random.normal((1, 2, hidden), key=mx.random.key(42)).astype(mx.bfloat16)
+    ids = mx.array([5, 12], dtype=mx.uint32)
+    expected = lm.mtp_forward(h, ids[None], lm.make_mtp_cache(), logits_keep=1)
+    state = mtp_bg._MtpState(uid=0, mtp_cache=lm.make_mtp_cache(), depth=1)
+    mtp_bg._chain_next_drafts(batch, state, h, ids, None)
+    assert state.drafts.tolist() == [mx.argmax(expected[:, -1]).item()]
+    assert state.hist_offset == 2
+    expected_lps = mtp_bg._logprobs(expected[:, -1]).tolist() if hidden == 64 else []
+    assert [row.tolist() for row in state.draft_lps] == expected_lps
+    assert [row.tolist() for row in state.draft_accept_lps] == expected_lps
+
+
 def test_load_reads_per_path_quantization(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -934,8 +1158,9 @@ def test_load_reads_per_path_quantization(
         model,
         group_size=32,
         bits=4,
-        class_predicate=lambda path, module: hasattr(module, "to_quantized")
-        and quantization.get(path, True),
+        class_predicate=lambda path, module: (
+            hasattr(module, "to_quantized") and quantization.get(path, True)
+        ),
     )
     mx.save_safetensors(
         str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
@@ -2337,7 +2562,6 @@ def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
     assert p_prefix == p_text
 
 
-
 def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
     """Force rejection at every accept length (0, 1, 2) for depth=3 (block_size=4)
     and verify conv_state, GDP state, cache offsets, and subsequent decode logits
@@ -2359,7 +2583,9 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
         _ = lm(prompt, cache=spec_cache)
         mx.eval(spec_cache)
 
-        v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+        v_out = lm(
+            mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True
+        )
         mx.eval(v_out.logits, spec_cache)
         assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
         assert all(entry[0] == "snapshot" for entry in v_out.gdn_states)
@@ -2396,8 +2622,12 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
         for sc, rc in zip(spec_cache, ser_cache):
             if isinstance(sc, ArraysCache):
                 gdp_checked += 1
-                conv_diff = mx.max(mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))).item()
-                gdp_diff = mx.max(mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))).item()
+                conv_diff = mx.max(
+                    mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))
+                ).item()
+                gdp_diff = mx.max(
+                    mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))
+                ).item()
                 assert conv_diff < 1e-4, f"accepted={accepted} conv_diff={conv_diff}"
                 assert gdp_diff < 1e-4, f"accepted={accepted} gdp_diff={gdp_diff}"
             elif isinstance(sc, KVCache):
@@ -2486,6 +2716,38 @@ def test_batched_rollback_ragged_accepted_matches_serial() -> None:
             assert mx.allclose(batched[step][r : r + 1], reference, atol=1e-3).item()
 
 
+def test_batched_mtp_drafts_match_ragged_serial_heads() -> None:
+    mx.random.seed(23)
+    model = Model(_tiny_config())
+    lm = model.language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True)
+    model.eval()
+    adapter = VLMModelAdapter(model)
+    owner = mtp_bg._MtpBatchState()
+    batch = SimpleNamespace(model=adapter, _omlx_mtp_batch_state=owner)
+    jobs = []
+    expected = []
+    for uid, history in enumerate(([3, 5], [7, 11, 13])):
+        row = SimpleNamespace(
+            model=adapter,
+            samplers=[lambda lp: mx.argmax(lp, -1)],
+            logits_processors=None,
+        )
+        tokens = mx.array(history, dtype=mx.uint32)
+        hidden = mx.random.normal((1, len(history), lm.args.hidden_size))
+        state = mtp_bg._MtpState(uid=uid, mtp_cache=lm.make_mtp_cache(), depth=2)
+        jobs.append((row, state, hidden, tokens, None))
+        ref = mtp_bg._MtpState(uid=uid, mtp_cache=lm.make_mtp_cache(), depth=2)
+        mtp_bg._chain_next_drafts(row, ref, hidden, tokens, None)
+        expected.append(ref.drafts.tolist())
+
+    batched_head.draft(batch, jobs)
+    batched_head.flush(owner)
+    assert [job[1].drafts.tolist() for job in jobs] == expected
+    assert [job[1].mtp_cache[0].offset for job in jobs] == [3, 4]
+
+
 def test_batched_mtp_stops_above_two_rows() -> None:
     model = Model(_tiny_config())
     model.language_model.attach_mtp()
@@ -2502,6 +2764,7 @@ def test_batched_mtp_stops_above_two_rows() -> None:
 
     assert mtp_bg._is_mtp_batch_eligible(batch(2))
     assert not mtp_bg._is_mtp_batch_eligible(batch(3))
+
 
 @needs_metal
 def test_batched_verify_compiled_gdp_rollback_matches_serial() -> None:

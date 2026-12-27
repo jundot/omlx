@@ -16,7 +16,12 @@ from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
-from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
+from .kernels import (
+    affine_decode_head,
+    affine_q4_decode_head,
+    decode_exact_linear,
+    wide_read2_rms_norm,
+)
 from .moe import (
     ClampedReLU2FeedForward,
     ExpertReads,
@@ -386,14 +391,13 @@ class LanguageModel(nn.Module):
                 and head.scales.dtype == head.biases.dtype == mx.bfloat16
                 and "bias" not in head
                 and mx.default_device() == mx.gpu
-                and not qwen35_verify_qmm.is_row_exact_armed()
             ):
                 out = affine_decode_head(
                     h.reshape(1, -1, h.shape[2]), head.weight, head.scales, head.biases
                 )
                 return out.reshape(*h.shape[:2], -1)
-            return head(h)
-        return self.model.embed_tokens.as_linear(h)
+            return decode_exact_linear(head, h)
+        return decode_exact_linear(self.model.embed_tokens.as_linear, h)
 
     def _get_mtp_draft_lm_head(
         self,
@@ -474,8 +478,7 @@ class LanguageModel(nn.Module):
         """Run one sequential MTP draft step and project logits via shared lm_head."""
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
-        inputs_embeds = self.model.embed_tokens(input_ids)
-        out_h = self.mtp(inputs_embeds, h, cache=cache)
+        out_h = self.mtp(h, input_ids, self.model.embed_tokens, cache)
         logits_src = (
             out_h[:, -logits_keep:, :]
             if logits_keep and out_h.shape[1] > logits_keep
