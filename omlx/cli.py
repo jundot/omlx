@@ -15,13 +15,21 @@ Usage:
 """
 
 import argparse
+import asyncio
+import contextlib
 import errno
 import faulthandler
+import http.client
+import json
 import math
+import os
 import socket
 import sys
+import time
+from pathlib import Path
 
 from ._version import __version__
+from .torch_runtime import latest_transformers, torch_runtime
 
 
 def _positive_float(value: str) -> float:
@@ -76,6 +84,9 @@ def _has_cli_overrides(args) -> bool:
         "https_proxy",
         "no_proxy",
         "ca_bundle",
+        "tls_port",
+        "tls_cert",
+        "tls_key",
     )
     if any(getattr(args, field, None) is not None for field in persisted_fields):
         return True
@@ -86,9 +97,7 @@ def _has_cli_overrides(args) -> bool:
 
 def _migrate_saved_network_auth(settings, args) -> None:
     import json
-    import os
     import tempfile
-    from pathlib import Path
 
     from .utils.network import is_valid_bind_host, network_auth_error
 
@@ -149,25 +158,93 @@ def _migrate_saved_network_auth(settings, args) -> None:
             temporary.unlink(missing_ok=True)
 
     if notice_path:
-        print(f"Warning: {message}", flush=True)
+        _post_startup_notice(message)
 
-        notice = Path(notice_path)
-        temporary = notice.with_suffix(".tmp")
-        try:
-            temporary.write_text(message, encoding="utf-8")
-            os.replace(temporary, notice)
-        finally:
-            temporary.unlink(missing_ok=True)
+
+def _post_startup_notice(message: str) -> None:
+    print(f"Warning: {message}", flush=True)
+    notice_path = os.environ.get("OMLX_STARTUP_NOTICE_PATH")
+    if not notice_path:
+        return
+    notice = Path(notice_path)
+    earlier = notice.read_text(encoding="utf-8") + "\n\n" if notice.exists() else ""
+    temporary = notice.with_suffix(".tmp")
+    try:
+        temporary.write_text(earlier + message, encoding="utf-8")
+        os.replace(temporary, notice)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _activate_runtimes(settings) -> str:
+    latest = latest_transformers(settings.base_path)
+    failure = latest.activate(settings.integrations.latest_transformers_enabled)
+    if failure:
+        settings.save_setting("integrations", "latest_transformers_enabled", False)
+    if latest.active_path:
+        print(f"Transformers {latest.active_version}: {latest.active_path}", flush=True)
+    runtime = torch_runtime(settings.base_path)
+    if settings.integrations.transformers_engine_enabled and runtime.activate():
+        print(f"PyTorch runtime: {runtime.site_packages}", flush=True)
+    return failure
 
 
 def _is_local_address(host: str) -> bool:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family) as probe:
         try:
-            probe.bind((host, 0))
+            probe.bind(socket.getaddrinfo(host, 0, family)[0][4])
         except OSError as exc:
             return exc.errno != errno.EADDRNOTAVAIL
     return True
+
+
+def _connect_host(host: str, tls_enabled: bool) -> str:
+    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
+    if tls_enabled or first_bind in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return first_bind
+
+
+def _bind_socket(config) -> socket.socket:
+    if "%" not in config.host:
+        return config.bind_socket()
+    # uvicorn: bind_socket() binds (host, port), which drops the IPv6 zone.
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(socket.getaddrinfo(config.host, config.port, socket.AF_INET6)[0][4])
+    sock.set_inheritable(True)
+    return sock
+
+
+def _with_https_listener(http_config, https_config, https_sockets):
+    import uvicorn
+
+    class HTTPSListener(uvicorn.Server):
+        # uvicorn: serve() installs SIGINT/SIGTERM handlers and re-raises them on exit
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    https = HTTPSListener(https_config)
+
+    class ServerWithHTTPS(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if not self.started:
+                return
+            self.https_task = asyncio.create_task(https.serve(https_sockets))
+            self.https_task.add_done_callback(
+                lambda _: setattr(self, "should_exit", True)
+            )
+
+        async def shutdown(self, sockets=None):
+            https.should_exit = True
+            await asyncio.wait({self.https_task})
+            await super().shutdown(sockets=sockets)
+            self.https_task.result()
+
+    return ServerWithHTTPS(http_config)
 
 
 def serve_command(args):
@@ -179,11 +256,16 @@ def serve_command(args):
     from ._version import __version__
     from . import process_title
     from .integrations.base import bracket_host
-    from .settings import burst_decode_env, init_settings
+    from .settings import (
+        GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        burst_decode_env,
+        init_settings,
+    )
     from .logging_config import (
         AdminStatsAccessFilter,
         configure_file_logging,
         console_log_level,
+        discard_unwatched_output,
         is_console_handler,
     )
 
@@ -206,6 +288,7 @@ def serve_command(args):
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
+    runtime_failure = _activate_runtimes(settings)
 
     # The native ANE compile-cache gate reads this env var once, at the first
     # compile, so it must be exported before any engine loads. setdefault
@@ -256,6 +339,8 @@ def serve_command(args):
     # Apply HuggingFace endpoint if configured
     if settings.huggingface.endpoint:
         os.environ["HF_ENDPOINT"] = settings.huggingface.endpoint
+    if settings.huggingface.token:
+        os.environ["HF_TOKEN"] = settings.huggingface.token
 
     # Apply ModelScope endpoint if configured
     if settings.modelscope.endpoint:
@@ -287,6 +372,8 @@ def serve_command(args):
     except (OSError, ValueError) as error:
         print(f"Configuration error: {error}")
         sys.exit(1)
+    if runtime_failure:
+        _post_startup_notice(runtime_failure)
     errors = settings.validate()
     if errors:
         for error in errors:
@@ -294,28 +381,37 @@ def serve_command(args):
         sys.exit(1)
 
     # Save CLI args to settings.json if non-default values provided
+    saved_overrides: list[str] = []
     if _has_cli_overrides(args):
         try:
-            settings.save_cli_overrides(args)
+            saved_overrides = settings.save_cli_overrides(args)
             print("Saved CLI arguments to settings.json")
         except Exception as e:
             print(f"Warning: Failed to save settings: {e}")
 
     # Configure file logging (writes to {base_path}/logs/server.log)
     log_dir = settings.logging.get_log_dir(settings.base_path)
-    configure_file_logging(
-        log_dir=log_dir,
-        level=settings.server.log_level,
-        include_request_id=True,
-        retention_days=settings.logging.retention_days,
-    )
-    print(f"Log directory: {log_dir}")
+    if settings.logging.save_to_disk:
+        configure_file_logging(
+            log_dir=log_dir,
+            level=settings.server.log_level,
+            include_request_id=True,
+            retention_days=settings.logging.retention_days,
+        )
+        print(f"Log directory: {log_dir}")
+        _crash_file = open(log_dir / "crash.log", "a")
+    else:
+        print("Logs: not saved to disk")
+        _crash_file = sys.stderr
+    for change in saved_overrides:
+        logging.getLogger("omlx.cli").info(
+            "CLI flag changed a saved setting, it also applies to future runs: %s",
+            change,
+        )
 
     # Enable native crash diagnostics (SIGABRT, SIGSEGV, SIGFPE, SIGBUS).
     # On Metal/MLX crashes (#511, #520), this dumps all Python thread
     # tracebacks to the server log before the process terminates.
-    crash_log_path = log_dir / "crash.log"
-    _crash_file = open(crash_log_path, "a")
     faulthandler.enable(file=_crash_file, all_threads=True)
 
     # Bind the socket before importing/initializing the server. Uvicorn's
@@ -327,7 +423,9 @@ def serve_command(args):
         if not _is_local_address(h):
             print(f"Warning: skipping {h}, it is not assigned to any local interface")
             bind_hosts.remove(h)
-    for h in bind_hosts:
+    tls_enabled = settings.tls.enabled
+    http_hosts = ["127.0.0.1"] if tls_enabled else bind_hosts
+    for h in http_hosts:
         print(f"Binding server at http://{bracket_host(h)}:{settings.server.port}")
     # uvicorn does not support "trace" — map to "debug" for its internal logging
     uvicorn_level = (
@@ -335,25 +433,44 @@ def serve_command(args):
     )
     # Only show access logs at trace level
     show_access_log = settings.server.log_level == "trace"
-    uvicorn_config = uvicorn.Config(
-        "omlx.server:app",
-        host=bind_hosts[0],
-        port=settings.server.port,
-        log_level=uvicorn_level,
-        access_log=show_access_log,
-    )
-    # Bind a socket per host so an occupied port fails fast before model preload.
-    # uvicorn.Server.run(sockets=[...]) accepts a list and listens on all of them.
-    serve_sockets = [uvicorn_config.bind_socket()]
-    for h in bind_hosts[1:]:
-        extra_cfg = uvicorn.Config(
+
+    def bind_listener(hosts, port, **options):
+        config = uvicorn.Config(
             "omlx.server:app",
-            host=h,
-            port=settings.server.port,
+            host=hosts[0],
+            port=port,
             log_level=uvicorn_level,
             access_log=show_access_log,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
+            **options,
         )
-        serve_sockets.append(extra_cfg.bind_socket())
+        sockets = [_bind_socket(config)]
+        for h in hosts[1:]:
+            extra_cfg = uvicorn.Config(
+                "omlx.server:app",
+                host=h,
+                port=port,
+                log_level=uvicorn_level,
+                access_log=show_access_log,
+            )
+            sockets.append(_bind_socket(extra_cfg))
+        return config, sockets
+
+    uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)
+    https_config, https_sockets = None, []
+    if tls_enabled:
+        for h in bind_hosts:
+            print(f"Binding HTTPS at https://{bracket_host(h)}:{settings.tls.port}")
+        https_config, https_sockets = bind_listener(
+            bind_hosts,
+            settings.tls.port,
+            ssl_certfile=str(Path(settings.tls.cert_file).expanduser()),
+            ssl_keyfile=str(Path(settings.tls.key_file).expanduser()),
+            lifespan="off",
+        )
+
+    if not settings.logging.save_to_disk:
+        discard_unwatched_output()
 
     # Read by omlx.server at import time.
     if getattr(args, "headless", False):
@@ -456,17 +573,25 @@ def serve_command(args):
             api_key=settings.auth.api_key,
             global_settings=settings,
         )
+        latest_transformers(settings.base_path).finish_boot()
 
-        for h in bind_hosts:
+        for h in http_hosts:
             print(f"Starting server at http://{bracket_host(h)}:{settings.server.port}")
+        server = uvicorn.Server(uvicorn_config)
+        if https_config is not None:
+            for h in bind_hosts:
+                print(
+                    f"Starting HTTPS at https://{bracket_host(h)}:{settings.tls.port}"
+                )
+            server = _with_https_listener(uvicorn_config, https_config, https_sockets)
         try:
-            uvicorn.Server(uvicorn_config).run(sockets=serve_sockets)
+            server.run(sockets=serve_sockets)
         except KeyboardInterrupt:
             pass
     finally:
         # Uvicorn closes sockets during normal shutdown; this covers failures
         # after bind succeeds but before the server takes ownership.
-        for sock in serve_sockets:
+        for sock in serve_sockets + https_sockets:
             sock.close()
 
 
@@ -508,10 +633,7 @@ def launch_command(args, extra_args: list[str] | None = None):
     # host may be a comma-separated list of bind addresses; pick the first one
     # for connecting. Wildcard addresses (0.0.0.0, ::) are valid bind targets
     # but not connectable — fall back to localhost in that case.
-    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
-    connect_host = (
-        first_bind if first_bind not in ("", "0.0.0.0", "::") else "127.0.0.1"
-    )
+    connect_host = _connect_host(host, settings.tls.enabled)
     base_url = f"http://{bracket_host(connect_host)}:{port}"
 
     # Claude Desktop resolves tier aliases server-side, so it needs no
@@ -783,6 +905,64 @@ def _wait_app_control_state(states: set[str], timeout: float) -> dict:
     return last
 
 
+def _probe_omlx_health(host: str, port: int, timeout: float):
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/health")
+        response = conn.getresponse()
+        body = response.read()
+    except ConnectionRefusedError:
+        return "stopped", None
+    except OSError as exc:
+        return "unknown", str(exc)
+    finally:
+        conn.close()
+
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("pid"), int):
+        return "running", payload
+    return "unknown", f"HTTP {response.status} from a service that is not oMLX"
+
+
+def _stop_app_server(timeout: float) -> int:
+    from .settings import GlobalSettings
+
+    settings = GlobalSettings.load()
+    host = _connect_host(settings.server.host, settings.tls.enabled)
+    port = settings.server.port
+    deadline = time.monotonic() + timeout
+
+    try:
+        response = _send_app_control("stop", timeout=timeout)
+    except (OSError, ValueError):
+        response = None
+    if response is not None and not response.get("ok"):
+        print(response.get("message") or "oMLX stop failed")
+        return 1
+
+    while True:
+        state, detail = _probe_omlx_health(
+            host, port, max(0.05, min(1.0, deadline - time.monotonic()))
+        )
+        if state == "stopped":
+            print("oMLX stopped")
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    if state == "running":
+        print(f"oMLX server is still running on port {port} (PID {detail['pid']}).")
+    else:
+        print(f"Could not verify that oMLX stopped on port {port}: {detail}")
+    if response is not None:
+        print(f"oMLX.app reported state: {response.get('state', 'unknown')}.")
+    return 1
+
+
 def _run_brew_services(command: str) -> int:
     import shutil
     import subprocess
@@ -806,18 +986,13 @@ def lifecycle_command(args) -> int:
     if is_app_bundle():
         try:
             if command == "stop":
-                try:
-                    response = _send_app_control(command)
-                except OSError:
-                    print("oMLX stopped")
-                    return 0
-            else:
-                response = _send_app_control_with_launch(command, timeout=timeout)
+                return _stop_app_server(timeout)
+            response = _send_app_control_with_launch(command, timeout=timeout)
             if not response.get("ok"):
                 print(response.get("message") or f"oMLX {command} failed")
                 return 1
 
-            if command in {"start", "restart"} and not no_wait:
+            if not no_wait:
                 response = _wait_app_control_state({"running", "unresponsive"}, timeout)
                 if response.get("state") not in {"running", "unresponsive"}:
                     print(
@@ -826,13 +1001,11 @@ def lifecycle_command(args) -> int:
                     )
                     return 1
 
-            if command == "stop":
-                print("oMLX stopped")
-            elif command == "start":
+            if command == "start":
                 print(
                     f"oMLX server {response.get('state')} on port {response.get('port')}"
                 )
-            elif command == "restart":
+            else:
                 print(f"oMLX server restarted on port {response.get('port')}")
             return 0
         except Exception as exc:
@@ -939,6 +1112,10 @@ def diagnose_menubar() -> int:
     print()
     print("Note: Restore edits ControlCenter's own StatusKit approval, which")
     print("needs Full Disk Access. Without it, use the System Settings toggle.")
+    print()
+    print("If the log shows notch=true, the icon is behind the camera notch:")
+    print("  the menu bar is full. Quit or turn off a few other menu bar icons,")
+    print("  or use a menubar manager like Ice or Bartender.")
     return 0
 
 
@@ -1360,6 +1537,25 @@ Example directory structure:
         default=None,
         help="Path to CA bundle PEM file for TLS interception environments",
     )
+    serve_parser.add_argument(
+        "--tls-port",
+        type=int,
+        default=None,
+        help="HTTPS port on the configured host (default: 8443)",
+    )
+    serve_parser.add_argument(
+        "--tls-cert",
+        type=str,
+        default=None,
+        help="Path to the PEM certificate chain for HTTPS. The server "
+        "certificate comes first, followed by any intermediates",
+    )
+    serve_parser.add_argument(
+        "--tls-key",
+        type=str,
+        default=None,
+        help="Path to the PEM private key for HTTPS. Must match --tls-cert",
+    )
 
     # Base path and auth
     serve_parser.add_argument(
@@ -1387,9 +1583,8 @@ Example directory structure:
         help="Launch an external tool with oMLX integration",
         description=(
             "Configure and launch external coding tools (Claude Code, Claude Desktop, "
-            "Copilot, Codex, Codex App, OpenCode, OpenClaw, Hermes Agent, Pi, Mistral Vibe, "
-            "DeepSeek "
-            "Harness) to use the running oMLX server."
+            "Copilot, Codex, Codex App, OpenCode, OpenClaw, Hermes Agent, Pi, Oh My Pi, "
+            "Mistral Vibe, DeepSeek Harness) to use the running oMLX server."
         ),
     )
     launch_parser.add_argument(
@@ -1397,7 +1592,7 @@ Example directory structure:
         type=str,
         help=(
             "Tool to launch: claude, claude_desktop, copilot, codex, codex_app, opencode, "
-            "openclaw, hermes, pi, vibe, dsh, or 'list' to show available"
+            "openclaw, hermes, pi, omp, vibe, dsh, or 'list' to show available"
         ),
     )
     launch_parser.add_argument(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import platform
 import re
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+
+from omlx.utils.hardware import get_apple_gpu_generation
 
 from .._loader import load_extension
 from .._loader import native_stream_kwargs as _native_stream_kwargs
@@ -27,17 +30,6 @@ def import_error() -> Exception | None:
 
 def has_symbol(name: str) -> bool:
     return hasattr(_ext, name)
-
-
-def set_command_buffer_caps(ops: int, mb: int) -> tuple[int, int] | None:
-    """Set MLX's per-command-buffer caps and return the previous pair.
-
-    Returns None when the native extension is unavailable; MLX keeps its caps.
-    """
-    setter = getattr(_ext, "set_command_buffer_caps", None)
-    if setter is None:
-        return None
-    return tuple(setter(int(ops), int(mb)))
 
 
 def share_command_queue(stream) -> int | None:
@@ -167,6 +159,17 @@ def _stock_mlx_has_nax(lib_path: Path | None = None) -> bool:
     return found
 
 
+def _has_nax_hardware() -> bool:
+    if _EXT_HAS_NAX:
+        return bool(_ext.is_nax_available())
+    return _nax_available_fallback()
+
+
+def mlx_lacks_nax_kernels() -> bool:
+    """True when this Mac supports NAX but mlx.metallib has no NAX kernels."""
+    return _has_nax_hardware() and not _stock_mlx_has_nax()
+
+
 def is_nax_available() -> bool:
     """True when stock MLX will dispatch to the M5 tensor-unit (NAX) kernels.
 
@@ -175,11 +178,7 @@ def is_nax_available() -> bool:
     """
     global _nax_available_cache
     if _nax_available_cache is None:
-        if _EXT_HAS_NAX:
-            hardware = bool(_ext.is_nax_available())
-        else:
-            hardware = _nax_available_fallback()
-        _nax_available_cache = hardware and _stock_mlx_has_nax()
+        _nax_available_cache = _has_nax_hardware() and _stock_mlx_has_nax()
     return _nax_available_cache
 
 
@@ -240,6 +239,89 @@ def affine_q2_qmm_t(
     raise RuntimeError("affine_q2_qmm_t native kernel is unavailable")
 
 
+_HALF_TILE_VARIANT = 8
+_HALF_TILE_SCALE = 16
+_NATIVE_BF16_GENERATION = 15
+
+# mlx: with more 64x64 output tiles than this, the NAX qmm does not split K.
+_NAX_UNSPLIT_TILES = 128
+
+
+def _stock_nax_qmm_matches(x: mx.array, weight: mx.array) -> bool:
+    rows, out = x.shape[-2], weight.shape[0]
+    return (
+        rows >= 64
+        and (out // 64) * ((rows + 63) // 64) > _NAX_UNSPLIT_TILES
+        and is_nax_available()
+    )
+
+
+@functools.cache
+def _ext_has_half_tiles() -> bool:
+    if not has_symbol("affine_q4_qmm_t"):
+        return False
+    scales = mx.zeros((64, 1), dtype=mx.bfloat16)
+    try:
+        _ext.affine_q4_qmm_t(
+            mx.zeros((64, 64), dtype=mx.float16),
+            mx.zeros((64, 8), dtype=mx.uint32),
+            scales,
+            scales,
+            _HALF_TILE_VARIANT,
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def multiplies_half_tiles() -> bool:
+    """Whether bf16 rows run on fp16 tiles, as on GPUs that emulate bf16."""
+    emulated = 0 < get_apple_gpu_generation() < _NATIVE_BF16_GENERATION
+    return emulated and _ext_has_half_tiles()
+
+
+def _half_tile_rows(x: mx.array, variant: int) -> mx.array:
+    half = variant == _HALF_TILE_VARIANT and multiplies_half_tiles()
+    if not half or x.dtype != mx.bfloat16:
+        return x
+    return (x * (1 / _HALF_TILE_SCALE)).astype(mx.float16)
+
+
+def _affine_qmm_t(
+    bits: int,
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    variant: int,
+    group_size: int,
+    stream,
+) -> mx.array:
+    name = f"affine_q{bits}_qmm_t"
+    if not has_symbol(name):
+        raise RuntimeError(f"{name} native kernel is unavailable")
+    if _stock_nax_qmm_matches(x, weight):
+        return mx.quantized_matmul(
+            x,
+            weight,
+            scales,
+            biases,
+            group_size=group_size,
+            bits=bits,
+            **_native_stream_kwargs(stream),
+        )
+    return getattr(_ext, name)(
+        _half_tile_rows(x, variant),
+        weight,
+        scales,
+        biases,
+        variant,
+        **_qmm_nax_kwargs(bits),
+        **_qmm_group_size_kwargs(group_size),
+        **_native_stream_kwargs(stream),
+    )
+
+
 def affine_q4_qmm_t(
     x: mx.array,
     weight: mx.array,
@@ -250,18 +332,7 @@ def affine_q4_qmm_t(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "affine_q4_qmm_t"):
-        return _ext.affine_q4_qmm_t(
-            x,
-            weight,
-            scales,
-            biases,
-            variant,
-            **_qmm_nax_kwargs(4),
-            **_qmm_group_size_kwargs(group_size),
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("affine_q4_qmm_t native kernel is unavailable")
+    return _affine_qmm_t(4, x, weight, scales, biases, variant, group_size, stream)
 
 
 def affine_q5_qmm_t(
@@ -274,18 +345,7 @@ def affine_q5_qmm_t(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "affine_q5_qmm_t"):
-        return _ext.affine_q5_qmm_t(
-            x,
-            weight,
-            scales,
-            biases,
-            variant,
-            **_qmm_nax_kwargs(5),
-            **_qmm_group_size_kwargs(group_size),
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("affine_q5_qmm_t native kernel is unavailable")
+    return _affine_qmm_t(5, x, weight, scales, biases, variant, group_size, stream)
 
 
 def affine_q6_qmm_t(
@@ -298,18 +358,7 @@ def affine_q6_qmm_t(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "affine_q6_qmm_t"):
-        return _ext.affine_q6_qmm_t(
-            x,
-            weight,
-            scales,
-            biases,
-            variant,
-            **_qmm_nax_kwargs(6),
-            **_qmm_group_size_kwargs(group_size),
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("affine_q6_qmm_t native kernel is unavailable")
+    return _affine_qmm_t(6, x, weight, scales, biases, variant, group_size, stream)
 
 
 def affine_q8_qmm_t(
@@ -322,18 +371,7 @@ def affine_q8_qmm_t(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "affine_q8_qmm_t"):
-        return _ext.affine_q8_qmm_t(
-            x,
-            weight,
-            scales,
-            biases,
-            variant,
-            **_qmm_nax_kwargs(8),
-            **_qmm_group_size_kwargs(group_size),
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("affine_q8_qmm_t native kernel is unavailable")
+    return _affine_qmm_t(8, x, weight, scales, biases, variant, group_size, stream)
 
 
 def moe_weighted_sum(
@@ -663,6 +701,25 @@ def affine_gather_qmm_blocks(
             **_native_stream_kwargs(stream),
         )
     raise RuntimeError("affine_gather_qmm_blocks native kernel is unavailable")
+
+
+def nvfp4_gather_qmm_rhs(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    indices: mx.array,
+    *,
+    stream=None,
+) -> mx.array:
+    if _ext is not None and hasattr(_ext, "nvfp4_gather_qmm_rhs"):
+        return _ext.nvfp4_gather_qmm_rhs(
+            x,
+            weight,
+            scales,
+            indices,
+            **_native_stream_kwargs(stream),
+        )
+    raise RuntimeError("nvfp4_gather_qmm_rhs native kernel is unavailable")
 
 
 def affine_gather_qmm_pair_concat_blocks(

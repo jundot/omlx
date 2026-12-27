@@ -82,25 +82,55 @@ inline float fp4_qdot16(uint2 w, thread const float* x, float scale) {
 }
 """
 
-# Pair p = row * TOPK + k uses expert inds[p]. The threadgroup of the first
-# pair that picked an expert computes every pair that picked it and the later
-# pairs' threadgroups exit. An expert appears at most once per row, so MAXDUP
-# (the row count) always covers its pairs.
+# Invariant: plan row p (pair p = row * TOPK + k) holds MAXDUP + 1 entries.
+# - entry 0 is the expert, or NONE (0xFFFFFFFF) when an earlier pair picked it
+# - the next entries list every pair that picked it, from p on, padded with NONE
+# - an expert appears at most once per row, so MAXDUP (the row count) covers them
+# - so one row has no shared expert and a one-row call reads ``inds`` as its plan
+_PLAN_SOURCE = r"""
+    constexpr uint NONE = 0xFFFFFFFFu;
+    const uint p = thread_position_in_grid.x;
+    const uint e = inds[p];
+    const size_t slot = size_t(p) * (MAXDUP + 1);
+    for (uint q = 0; q < p; ++q) {
+        if (inds[q] == e) {
+            plan[slot] = NONE;
+            return;
+        }
+    }
+    plan[slot] = e;
+    uint count = 0;
+    for (uint q = p; q < NPAIRS && count < MAXDUP; ++q) {
+        if (inds[q] == e) {
+            plan[slot + 1 + count++] = q;
+        }
+    }
+    for (; count < MAXDUP; ++count) {
+        plan[slot + 1 + count] = NONE;
+    }
+"""
+
 _PAIRS = r"""
     const uint pid = threadgroup_position_in_grid.x;
     const uint simdgroup = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint e = inds[pid];
-    for (uint q = 0; q < pid; ++q) {
-        if (inds[q] == e) {
-            return;
-        }
-    }
+    uint e;
     uint members[MAXDUP];
     int count = 0;
-    for (uint q = pid; q < NPAIRS && count < MAXDUP; ++q) {
-        if (inds[q] == e) {
-            members[count++] = q;
+    if (MAXDUP == 1) {
+        e = plan[pid];
+        members[count++] = pid;
+    } else {
+        const size_t slot = size_t(pid) * (MAXDUP + 1);
+        e = plan[slot];
+        if (e == 0xFFFFFFFFu) {
+            return;
+        }
+        for (int j = 0; j < MAXDUP; ++j) {
+            const uint member = plan[slot + 1 + j];
+            if (member != 0xFFFFFFFFu) {
+                members[count++] = member;
+            }
         }
     }
     const int n0 = (int(threadgroup_position_in_grid.y) * NSG + int(simdgroup)) * RPS;
@@ -226,7 +256,7 @@ class Activation:
 def _gate_up_kernel(activation: Activation):
     return mx.fast.metal_kernel(
         name=f"omlx_fp4_gate_up_{activation.name}",
-        input_names=["x", "inds", "wg", "sg", "wu", "su", *activation.inputs],
+        input_names=["x", "plan", "wg", "sg", "wu", "su", *activation.inputs],
         output_names=["act"],
         header=_HEADER,
         source=_GATE_UP_SOURCE.replace("ACTIVATION", activation.source),
@@ -237,25 +267,45 @@ def _gate_up_kernel(activation: Activation):
 def _down_kernel():
     return mx.fast.metal_kernel(
         name="omlx_fp4_down",
-        input_names=["a", "inds", "w", "s"],
+        input_names=["a", "plan", "w", "s"],
         output_names=["y"],
         header=_HEADER,
         source=_DOWN_SOURCE,
     )
 
 
-def _launch(kernel, inputs, template, inds, n_out, dtype, rps):
+@cache
+def _plan_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_fp4_plan",
+        input_names=["inds"],
+        output_names=["plan"],
+        source=_PLAN_SOURCE,
+    )
+
+
+def _launch(kernel, x, weights, template, inds, n_out, rps):
     topk = int(inds.shape[-1])
     pairs = int(inds.size)
     rows = pairs // topk
     nsg = 2
     assert n_out % (nsg * rps) == 0
+    plan = inds
+    if rows > 1:
+        plan = _plan_kernel()(
+            inputs=[inds],
+            template=[("NPAIRS", pairs), ("MAXDUP", rows)],
+            grid=(pairs, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, rows + 1)],
+            output_dtypes=[mx.uint32],
+        )[0]
     return kernel(
-        inputs=inputs,
+        inputs=[x, plan, *weights],
         template=template
         + [
+            ("T", x.dtype),
             ("TOPK", topk),
-            ("NPAIRS", pairs),
             ("MAXDUP", rows),
             ("NSG", nsg),
             ("RPS", rps),
@@ -264,7 +314,7 @@ def _launch(kernel, inputs, template, inds, n_out, dtype, rps):
         grid=(32 * pairs, nsg * (n_out // (nsg * rps)), 1),
         threadgroup=(32, nsg, 1),
         output_shapes=[(pairs, n_out)],
-        output_dtypes=[dtype],
+        output_dtypes=[x.dtype],
     )[0]
 
 
@@ -293,9 +343,9 @@ def gate_up(
     """
     return _launch(
         _gate_up_kernel(activation),
-        [x, inds, wg, sg, wu, su, *extra],
+        x,
+        [wg, sg, wu, su, *extra],
         [
-            ("T", x.dtype),
             ("KDIM", int(x.shape[-1])),
             ("NOUT", int(n_out)),
             ("GROWS", int(wg.shape[1])),
@@ -305,7 +355,6 @@ def gate_up(
         ],
         inds,
         int(n_out),
-        x.dtype,
         rps,
     )
 
@@ -315,15 +364,14 @@ def down(a, inds, w, s, *, scale_group_size, rps=4):
     n_out = int(w.shape[1])
     return _launch(
         _down_kernel(),
-        [a, inds, w, s],
+        a,
+        [w, s],
         [
-            ("T", a.dtype),
             ("KDIM", int(a.shape[-1])),
             ("NOUT", n_out),
             ("SCALE_GS", int(scale_group_size)),
         ],
         inds,
         n_out,
-        a.dtype,
         rps,
     )

@@ -117,3 +117,105 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     assert.match(html.match(/x-effect="([^"\n]*oqApplyModelPolicy[^"\n]*)"/)[1], /oqPreserveNgram/);
     console.log('PASS: Engram toggle reaches the oQ start payload for DeepSeek V4.1 only');
 })().catch(error => {console.error(error); process.exitCode = 1});
+
+(async () => {
+    let pending;
+    const queries = [];
+    const alpineContext = vm.createContext({
+        window: {t: k => k, Element: class {}},
+        document: {createElement: () => ({})},
+        MutationObserver: class {},
+        queueMicrotask: () => {},
+        localStorage: {getItem: () => null},
+        URLSearchParams,
+        console,
+        setTimeout: callback => { pending = callback; return 1; },
+        clearTimeout: () => { pending = null; },
+        fetch: async url => {
+            const query = Object.fromEntries(new URLSearchParams(url.split('?')[1]));
+            queries.push(query);
+            if (query.mtp_assistant_model_path === 'incompatible') {
+                return {ok: false, json: async () => ({detail: 'Donor mismatch'})};
+            }
+            return {ok: true, json: async () => ({output_size_bytes: queries.length})};
+        },
+    });
+    const js = path.join(root, 'omlx_web/static/js');
+    vm.runInContext(fs.readFileSync(path.join(js, 'alpine.min.js'), 'utf8'), alpineContext);
+    alpineContext.queueMicrotask = queueMicrotask;
+    vm.runInContext(fs.readFileSync(path.join(js, 'dashboard.js'), 'utf8'), alpineContext);
+    const app = alpineContext.window.Alpine.reactive(alpineContext.dashboard());
+    app.oqModels = [{path: 'source', model_type: 'qwen3_5', has_mtp_heads: true}];
+    app.oqAllModels = ['donor', 'incompatible'].map(path => ({
+        path, model_type: 'qwen3_5', has_mtp_heads: true,
+    }));
+    app.oqSelectedModelPath = 'source';
+    const html = fs.readFileSync(path.join(root,
+        'omlx_web/templates/dashboard/_models.html'), 'utf8');
+    const effect = html.match(/x-effect="([^"\n]*oqRefreshEstimate[^"\n]*)"/)[1];
+    const runEffect = vm.runInNewContext(`(app) => { with (app) { ${effect} } }`);
+    alpineContext.window.Alpine.effect(() => runEffect(app));
+    async function refreshed() {
+        await new Promise(setImmediate);
+        assert.equal(typeof pending, 'function', 'Option change must refresh the estimate');
+        const run = pending;
+        pending = null;
+        await run();
+        return queries.at(-1);
+    }
+
+    assert.equal((await refreshed()).preserve_mtp, 'true');
+    const mtpClick = html.match(/@click="([^"\n]*oqPreserveMtp = !oqPreserveMtp)"/)[1];
+    vm.runInNewContext(`with (app) { ${mtpClick} }`, {app});
+    assert.equal((await refreshed()).preserve_mtp, 'false');
+    app.oqDtype = 'float16';
+    const query = await refreshed();
+    assert.equal(query.dtype, 'float16');
+    assert.equal(query.preserve_mtp, 'false');
+    app.oqTextOnly = true;
+    assert.equal((await refreshed()).text_only, 'true');
+    app.oqMtpAssistantPath = 'incompatible';
+    await refreshed();
+    assert.equal(app.oqEstimate, null);
+    assert.equal(app.oqEstimateError, 'Donor mismatch');
+    app.oqMtpAssistantPath = 'donor';
+    assert.equal((await refreshed()).mtp_assistant_model_path, 'donor');
+    assert.equal(app.oqEstimateError, '');
+    app.oqModels = [...app.oqModels, {path: 'plain', model_type: 'llama'}];
+    app.oqSelectedModelPath = 'plain';
+    await refreshed();
+    assert.equal(app.oqPreserveMtp, false);
+    app.oqSelectedModelPath = 'source';
+    assert.equal((await refreshed()).preserve_mtp, 'true');
+    console.log('PASS: every oQ output option refreshes the size estimate, and Preserve MTP follows the source');
+})().catch(error => {console.error(error); process.exitCode = 1});
+
+(async () => {
+    const oqContext = {localStorage: {getItem: () => null}, window: {t: k => k}, console};
+    vm.createContext(oqContext);
+    vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js'), 'utf8'), oqContext);
+    const app = oqContext.dashboard();
+    app.oqModels = [{path: 'qwen', oqh_supported: true}, {path: 'llama'}];
+    const payloads = [];
+    oqContext.fetch = async (_url, init) => {
+        payloads.push(JSON.parse(init.body));
+        return {ok: false, json: async () => ({detail: 'stop'})};
+    };
+    app.oqSelectedModelPath = 'qwen';
+    app.oqSearchHelperIds = ['spark'];
+    for (const precision of ['oq', 'oqe', 'oqh']) {
+        app.oqPrecision = precision;
+        await app.startOQQuantization();
+    }
+    assert.deepEqual(payloads.map(p => [p.enhanced, p.hadamard, p.search_helpers]),
+                     [[undefined, undefined, undefined], [true, false, undefined], [true, true, ['spark']]]);
+    const html = fs.readFileSync(path.join(root,
+        'omlx_web/templates/dashboard/_models.html'), 'utf8');
+    const effect = html.match(/x-model="oqPrecision" x-effect="([^"\n]+)"/)[1];
+    vm.runInNewContext(`with (app) { ${effect} }`, {app});
+    assert.equal(app.oqPrecision, 'oqh');
+    app.oqSelectedModelPath = 'llama';
+    vm.runInNewContext(`with (app) { ${effect} }`, {app});
+    assert.equal(app.oqPrecision, 'oqe');
+    console.log('PASS: the oQ precision sets enhanced, hadamard and search helpers, and oQh falls back to oQe');
+})().catch(error => {console.error(error); process.exitCode = 1});

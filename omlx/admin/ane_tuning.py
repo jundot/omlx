@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, field_validator
 
+from ..utils import hardware
 from .benchmark import (
     BenchmarkContextProfile,
     _generate_prompt,
@@ -55,6 +56,7 @@ class ANETuningRequest(BaseModel):
     allow_ane_gdn: bool = True
     allow_cpu_gdn: bool = True
     allow_cpu_shared_resource: bool = True
+    allow_causal_pipeline: bool = True
 
     @field_validator("sequence_length")
     @classmethod
@@ -87,6 +89,9 @@ class _Candidate:
     stage: str = "verification"
     backend: str = "qwen"
     shared_fraction: float = 1.0
+    causal_pipeline: bool = False
+    attn_mlp_fraction: float | None = None
+    attn_q_gate: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,11 +106,19 @@ class _CalibrationChoice:
     cpu_shared_resource: bool
     cpu_gdn_fraction: float = 0.0
     fused_down: bool = False
+    causal_pipeline: bool = False
+    attn_mlp_fraction: float | None = None
+    attn_q_gate: bool = False
     alternate_mlp_fraction: float | None = None
     alternate_cpu_fraction: float | None = None
+    alternate_cpu_down_fraction: float = 0.0
     alternate_cpu_threads: int | None = None
     alternate_gdn_fraction: float | None = None
     alternate_cpu_gdn_fraction: float | None = None
+    alternate_fused_down: bool | None = None
+    alternate_causal_pipeline: bool | None = None
+    alternate_attn_mlp_fraction: float | None = None
+    alternate_attn_q_gate: bool | None = None
     alternate_reason: str | None = None
 
 
@@ -197,6 +210,11 @@ def _cpu_thread_grid() -> list[int]:
 
 def _gdn_fraction_grid() -> list[float]:
     return [0.35, 0.40, 0.45, 0.50, 0.53, 0.56, 0.60]
+
+
+def _causal_mlp_fraction_grid() -> list[float]:
+    """MLP ANE shares evaluated in causal 2-chunk symmetric pipeline mode."""
+    return [0.88, 0.92, 0.96, 1.0]
 
 
 def _planned_rows() -> list[_Candidate]:
@@ -383,6 +401,9 @@ def _complete_phase(
     cpu_gdn_fraction: float | None = None,
     fused_down: bool = False,
     cpu_threads: int | None = None,
+    causal_pipeline: bool = False,
+    attn_mlp_fraction: float | None = None,
+    attn_q_gate: bool = False,
 ) -> None:
     _check_calibration_cancelled(run)
     result = run.results[slot]
@@ -400,6 +421,9 @@ def _complete_phase(
             "cpu_gdn_fraction": cpu_gdn_fraction,
             "fused_down": fused_down,
             "cpu_threads": cpu_threads,
+            "causal_pipeline": causal_pipeline,
+            "attn_mlp_fraction": attn_mlp_fraction,
+            "attn_q_gate": attn_q_gate,
         }
     )
 
@@ -444,6 +468,7 @@ async def _measure_result_slot(
 
 def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Candidate):
     settings = replace(base)
+    settings.a8_prefill_enabled = False
     settings.qwen35_ane_prefill_enabled = candidate.enabled
     settings.qwen35_ane_prefill_sequence_length = request.sequence_length
     if candidate.backend == "k2":
@@ -511,6 +536,24 @@ def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Ca
     settings.qwen35_ane_prefill_dual_ane = bool(
         getattr(base, "qwen35_ane_prefill_dual_ane", True)
     )
+    causal_active = bool(
+        candidate.enabled
+        and candidate.causal_pipeline
+        and request.allow_causal_pipeline
+        and not candidate.fused_down
+    )
+    settings.qwen35_ane_prefill_causal_pipeline = causal_active
+    settings.qwen35_ane_prefill_attn_mlp_fraction = (
+        candidate.attn_mlp_fraction if causal_active else None
+    )
+    settings.qwen35_ane_prefill_attn_q_gate = bool(
+        causal_active and candidate.attn_q_gate
+    )
+    if causal_active:
+        settings.qwen35_ane_prefill_cpu_enabled = False
+        settings.qwen35_ane_prefill_cpu_fraction = 0.0
+        settings.qwen35_ane_prefill_cpu_down_fraction = 0.0
+        settings.qwen35_ane_prefill_cpu_gdn_fraction = 0.0
     # The tuner reaches into the engine for the raw model and compares prompt
     # throughput across slots, so it must stage the plain LM engine: a DFlash
     # drafter would skew every measurement (issue #2914).
@@ -610,8 +653,20 @@ async def _measure_candidate(
             "The ANE candidate loaded, but no eligible ANE layers were compiled"
         )
 
+    pipeline = None
+    if candidate.causal_pipeline:
+        model = _loaded_model(engine)
+        pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
+        if pipeline is None or not pipeline.active:
+            raise RuntimeError("ANE did not process two chunks together")
+        candidate = replace(candidate, attn_q_gate=pipeline.attn_q_gate)
+
     tokenizer = engine.tokenizer
-    warmup_length = run.request.sequence_length + 1
+    warmup_length = (
+        run.request.sequence_length * 2 + 1
+        if candidate.causal_pipeline
+        else run.request.sequence_length + 1
+    )
     # stream_generate reserves the final token. Measure complete prefill tiles.
     measure_length = run.request.sequence_length * 4 + 1
     warmup = _generate_prompt(
@@ -664,6 +719,7 @@ async def _measure_candidate(
         )
         for sample_index in range(measurement_repeats):
             _check_k2_budget(run)
+            pairs = pipeline.pairs if pipeline else 0
             metrics = await _run_single_test(
                 engine=engine,
                 prompt=prompt,
@@ -683,6 +739,8 @@ async def _measure_candidate(
                     else None
                 ),
             )
+            if pipeline and (not pipeline.active or pipeline.pairs == pairs):
+                raise RuntimeError("ANE did not process two chunks together")
             samples.append(float(metrics["processing_tps"]))
             if candidate.backend == "k2" and (
                 not math.isfinite(samples[-1]) or samples[-1] <= 0
@@ -805,6 +863,8 @@ def _profile_refinement(
     gdn_floor: float | None = None,
 ) -> _Candidate:
     """Use full-model branch completion rates for one bounded correction."""
+    if candidate.causal_pipeline:
+        return candidate
     profile = result.get("_profile") or {}
     mlp = profile.get("mlp") or {}
     gdn = profile.get("gdn") or {}
@@ -1725,6 +1785,388 @@ async def _calibrate_components(
     return future.result()
 
 
+def _make_calibration_block_caches(block: list[Any]) -> list[Any]:
+    is_vlm = any(
+        getattr(layer, "__class__", type).__module__.startswith("mlx_vlm")
+        for layer in block
+    )
+    if is_vlm:
+        from mlx_vlm.models.cache import ArraysCache, KVCache
+    else:
+        from mlx_lm.models.cache import ArraysCache, KVCache
+    return [
+        ArraysCache(size=2) if getattr(layer, "is_linear", False) else KVCache()
+        for layer in block
+    ]
+
+
+def _causal_chunk_width_supported(engine: Any, sequence_length: int) -> bool:
+    """True unless block-aware prefix caching caps delivered chunks below 2 * sequence_length."""
+    scheduler = getattr(engine, "scheduler", None)
+    if scheduler is None:
+        inner_engine = getattr(getattr(engine, "_engine", None), "engine", None)
+        scheduler = getattr(inner_engine, "scheduler", None)
+    if scheduler is None or getattr(scheduler, "block_aware_cache", None) is None:
+        return True
+    config = getattr(scheduler, "config", None) or getattr(
+        engine, "_scheduler_config", None
+    )
+    try:
+        block_size = int(getattr(config, "paged_cache_block_size", 0) or 0)
+    except (TypeError, ValueError):
+        block_size = 0
+    target_width = 2 * sequence_length
+    if not (0 < block_size < target_width):
+        return True
+    # The baseline GPU-only engine starts with causal_pipeline=False, so
+    # ArraysCache models (like dense Qwen3.5/3.6/3.8) default to block_size=2048.
+    # Check whether reloading with causal_pipeline=True raises paged_cache_block_size
+    # to >= 2 * sequence_length via Scheduler._align_paged_cache_block_size().
+    model = (
+        getattr(scheduler, "model", None)
+        or getattr(engine, "_model", None)
+        or getattr(engine, "_vlm_model", None)
+    )
+    if model is not None and hasattr(model, "make_cache"):
+        try:
+            from ..scheduler import paged_cache_block_size
+
+            caches = model.make_cache()
+            if caches is not None:
+                step = int(getattr(config, "prefill_step_size", 0) or 0)
+                aligned = paged_cache_block_size(
+                    caches,
+                    block_size,
+                    step,
+                    arrays_floor=target_width,
+                )
+                return aligned >= target_width
+        except Exception:
+            logger.debug(
+                "Could not probe aligned paged_cache_block_size for causal ANE tuning",
+                exc_info=True,
+            )
+    return False
+
+
+def _calibrate_causal_pipeline_sync(
+    run: ANETuningRun,
+    model: Any,
+    base_choice: _CalibrationChoice,
+    dual_ane: bool,
+    fast: Any,
+    patch: Any,
+    *,
+    engine: Any = None,
+) -> _CalibrationChoice:
+    """Calibrate causal 2-chunk staggered pipelining on one 4-layer block.
+
+    Evaluates high MLP ANE shares ([0.88, 0.92, 0.96, 1.0]) and optional
+    Full-Attention q_proj gate offload on a real 3-GDN + 1-Full-Attention block
+    at 2 * sequence_length tokens. Promotes the causal optimum when it
+    outperforms GPU-only on the representative block, keeping a calibrated
+    runner-up for full-model verification.
+    """
+    import mlx.core as mx
+
+    if not _causal_chunk_width_supported(engine, run.request.sequence_length):
+        logger.info(
+            "Skipping causal 2-chunk ANE pipeline calibration: block-aware "
+            "paged cache caps delivered chunks below 2 * sequence_length (%d)",
+            2 * run.request.sequence_length,
+        )
+        return base_choice
+
+    if not (
+        run.request.allow_causal_pipeline
+        and dual_ane
+        and run.request.allow_ane_gdn
+        and run.gdn_floor is not None
+        and hasattr(fast, "ane_fw_events_available")
+        and fast.ane_fw_events_available()
+        and fast.has_symbol("ane_dual_launch")
+        and fast.has_symbol("ane_dual_consume")
+        and fast.has_symbol("ane_dual_only_t")
+    ):
+        return base_choice
+
+    text_models = patch._find_qwen35_text_models(model)
+    block: list[Any] | None = None
+    for text_model in text_models:
+        layers = list(getattr(text_model, "layers", ()))
+        if len(layers) < 4:
+            continue
+        candidate_block = layers[:4]
+        if (
+            all(getattr(layer, "is_linear", False) for layer in candidate_block[:3])
+            and not getattr(candidate_block[3], "is_linear", True)
+            and all(patch._eligible_pair(layer.mlp) for layer in candidate_block)
+            and all(patch._eligible_gdn(layer.linear_attn) for layer in candidate_block[:3])
+        ):
+            block = candidate_block
+            break
+    if block is None:
+        return base_choice
+
+    _check_calibration_cancelled(run)
+    seq_len = run.request.sequence_length
+    gdn_floor = float(run.gdn_floor)
+    gdn_layers = block[:3]
+    fa_layer = block[3]
+    causal_fractions = _causal_mlp_fraction_grid()
+    qgate_eligible = patch._eligible_attn_q_gate(fa_layer.self_attn)
+
+    run.phase = "compiling_calibration"
+    run.message = "Compiling 4-layer causal pipeline calibration bank…"
+    prepared: list[tuple[str, Any, Any, Any, Any]] = []
+
+    gdn_cfg = patch._AneGDNConfig(seq_len, gdn_floor, 8, True)
+    for idx, layer in enumerate(gdn_layers):
+        val = patch._prepare_gdn_for_bank(layer.linear_attn, gdn_cfg)
+        if val is None or val[2] is None:
+            return base_choice
+        state, d0, d1 = val
+        prepared.append(("gdn", idx, state, d0, d1))
+
+    if qgate_eligible:
+        qg_cfg = patch._AnePrefillConfig(seq_len, 1.0, 8, True, attn_q_gate=True)
+        qg_val = patch._prepare_attn_q_gate_for_bank(fa_layer.self_attn, qg_cfg)
+        if qg_val is not None:
+            prepared.append(("qgate", 3, qg_val[0], qg_val[1], qg_val[2]))
+        else:
+            qgate_eligible = False
+
+    valid_fractions: list[float] = []
+    for frac in causal_fractions:
+        frac_entries = []
+        cfg = patch._AnePrefillConfig(seq_len, frac, 8, True)
+        ok = True
+        for idx, layer in enumerate(block):
+            val = patch._prepare_pair_for_bank(layer.mlp, cfg)
+            if val is None or val[2] is None:
+                ok = False
+                break
+            frac_entries.append(("mlp", (idx, frac), val[0], val[1], val[2]))
+        if ok:
+            prepared.extend(frac_entries)
+            valid_fractions.append(frac)
+
+    if not valid_fractions:
+        return base_choice
+
+    dense0 = [entry[3] for entry in prepared]
+    dense1 = [entry[4] for entry in prepared]
+    mx.eval(*dense0, *dense1)
+    banked = patch._compile_dual_banks(dense0, dense1, seq_len)
+    if banked is None:
+        logger.warning(
+            "4-layer causal pipeline calibration bank failed to load; keeping "
+            "sequential/fused calibration result"
+        )
+        return base_choice
+    models0, models1, _ = banked
+    for m0, m1 in zip(models0, models1, strict=True):
+        patch._pair_dual_models(m0, m1)
+    patch._warm_ane_models([*models0, *models1])
+
+    gdn_states: dict[int, Any] = {}
+    mlp_states: dict[tuple[int, float], Any] = {}
+    qgate_state = None
+    for idx, (kind, key, state, _, _) in enumerate(prepared):
+        bound = replace(state, model=models0[idx], model1=models1[idx])
+        if kind == "gdn":
+            gdn_states[key] = bound
+        elif kind == "qgate":
+            qgate_state = bound
+        elif kind == "mlp":
+            mlp_states[key] = bound
+    prepared.clear()
+    mx.clear_cache()
+
+    gate = block[0].mlp.gate_proj
+    hidden_size = int(gate.weight.shape[1]) * 32 // int(gate.bits)
+    x_4k = mx.zeros((1, 2 * seq_len, hidden_size), dtype=gate.scales.dtype)
+    mx.eval(x_4k)
+
+    def _time_gpu_block() -> float:
+        is_vlm = fa_layer.__class__.__module__.startswith("mlx_vlm")
+        if is_vlm:
+            import importlib
+
+            vlm_mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+            make_fa_mask = vlm_mod._create_qwen3_5_attention_mask
+        else:
+            from mlx_lm.models.base import create_attention_mask as make_fa_mask
+
+        def _once() -> float:
+            caches = _make_calibration_block_caches(block)
+            fa_mask = make_fa_mask(x_4k, caches[3])
+            h = x_4k
+            started = time.perf_counter()
+            for layer, c in zip(block, caches):
+                h = layer(h, mask=None if layer.is_linear else fa_mask, cache=c)
+            mx.eval(h)
+            mx.synchronize()
+            return (time.perf_counter() - started) * 1000.0
+
+        _once()
+        return statistics.median(_once() for _ in range(2))
+
+    gpu_block_ms = _time_gpu_block()
+
+    missing = object()
+    saved: list[tuple[Any, str, Any]] = []
+    for layer in block:
+        for attr in ("_omlx_ane_prefill_state", "_omlx_ane_prefill_failed"):
+            saved.append((layer.mlp, attr, getattr(layer.mlp, attr, missing)))
+        if layer.is_linear:
+            for attr in ("_omlx_ane_gdn_state", "_omlx_ane_gdn_failed"):
+                saved.append(
+                    (layer.linear_attn, attr, getattr(layer.linear_attn, attr, missing))
+                )
+        else:
+            for attr in ("_omlx_ane_qgate_state", "_omlx_ane_qgate_failed"):
+                saved.append(
+                    (layer.self_attn, attr, getattr(layer.self_attn, attr, missing))
+                )
+
+    qgate_options = [False, True] if (qgate_eligible and qgate_state is not None) else [False]
+    ranked: list[tuple[float, float, bool]] = []
+    try:
+        for idx, layer in enumerate(gdn_layers):
+            layer.linear_attn._omlx_ane_gdn_state = gdn_states[idx]
+            layer.linear_attn._omlx_ane_gdn_failed = False
+
+        for frac in valid_fractions:
+            for idx, layer in enumerate(block):
+                layer.mlp._omlx_ane_prefill_state = mlp_states[(idx, frac)]
+                layer.mlp._omlx_ane_prefill_failed = False
+            for use_qgate in qgate_options:
+                _check_calibration_cancelled(run)
+                fa_layer.self_attn._omlx_ane_qgate_state = (
+                    qgate_state if use_qgate else None
+                )
+                fa_layer.self_attn._omlx_ane_qgate_failed = False
+                run.phase = "calibrating"
+                run.message = (
+                    f"Causal pipeline 4L: MLP {frac:.0%}, "
+                    f"q_gate={'on' if use_qgate else 'off'}…"
+                )
+
+                def _run_causal_once() -> float:
+                    caches = _make_calibration_block_caches(block)
+                    started = time.perf_counter()
+                    out = patch.run_qwen35_causal_pipeline_layers(
+                        block,
+                        x_4k,
+                        caches,
+                        sequence_length=seq_len,
+                        variant=8,
+                    )
+                    mx.eval(out)
+                    mx.synchronize()
+                    return (time.perf_counter() - started) * 1000.0
+
+                _run_causal_once()
+                samples_ms = [_run_causal_once() for _ in range(3)]
+                med_ms = statistics.median(samples_ms)
+                ranked.append((med_ms, frac, use_qgate))
+                logger.info(
+                    "[ane-tuner-causal-4l] mlp=%.2f attn_mlp=%.2f q_gate=%s "
+                    "latency_ms=%.2f gpu_ms=%.2f speedup=%.3fx",
+                    frac,
+                    frac,
+                    use_qgate,
+                    med_ms,
+                    gpu_block_ms,
+                    gpu_block_ms / max(med_ms, 1e-6),
+                )
+    finally:
+        for target, attr, prev in saved:
+            _restore_attr(target, attr, prev, missing)
+        mx.clear_cache()
+
+    if not ranked:
+        return base_choice
+    ranked.sort()
+    best_ms, best_frac, best_qgate = ranked[0]
+    if best_ms >= gpu_block_ms * 0.95:
+        logger.info(
+            "[ane-tuner-causal-4l] causal pipeline (%.2f ms) did not beat GPU "
+            "(%.2f ms); keeping sequential/fused choice",
+            best_ms,
+            gpu_block_ms,
+        )
+        return base_choice
+
+    second = ranked[1] if len(ranked) > 1 else None
+    if second is not None and best_ms < gpu_block_ms * 0.72:
+        _sec_ms, sec_frac, sec_qgate = second
+        alt_causal = True
+        alt_mlp = sec_frac
+        alt_attn_mlp = sec_frac
+        alt_qgate = sec_qgate
+        alt_fused = False
+        alt_cpu = 0.0
+        alt_threads = base_choice.cpu_threads
+        alt_gdn = gdn_floor
+        alt_gdn_cpu = 0.0
+        alt_reason = "causal pipeline split"
+    else:
+        alt_causal = False
+        alt_mlp = base_choice.mlp_fraction
+        alt_attn_mlp = None
+        alt_qgate = False
+        alt_fused = base_choice.fused_down
+        alt_cpu = base_choice.cpu_fraction
+        alt_threads = base_choice.cpu_threads
+        alt_gdn = base_choice.gdn_fraction
+        alt_gdn_cpu = base_choice.cpu_gdn_fraction
+        alt_reason = "sequential/fused baseline"
+
+    _complete_phase(
+        run,
+        _GATE_SLOT,
+        detail=(
+            f"Causal 2-chunk · MLP {best_frac:.0%} · "
+            f"q_gate {'on' if best_qgate else 'off'} ({gpu_block_ms / best_ms:.2f}x 4L)"
+        ),
+        latency_ms=best_ms,
+        mlp_fraction=best_frac,
+        gdn_enabled=True,
+        gdn_fraction=gdn_floor,
+        causal_pipeline=True,
+        attn_mlp_fraction=best_frac,
+        attn_q_gate=best_qgate,
+    )
+    return _CalibrationChoice(
+        mlp_fraction=best_frac,
+        cpu_fraction=0.0,
+        cpu_down_fraction=0.0,
+        cpu_gdn_fraction=0.0,
+        gdn_enabled=True,
+        gdn_fraction=gdn_floor,
+        cpu_enabled=False,
+        cpu_threads=base_choice.cpu_threads,
+        cpu_shared_resource=base_choice.cpu_shared_resource,
+        fused_down=False,
+        causal_pipeline=True,
+        attn_mlp_fraction=best_frac,
+        attn_q_gate=best_qgate,
+        alternate_mlp_fraction=alt_mlp,
+        alternate_cpu_fraction=alt_cpu,
+        alternate_cpu_down_fraction=0.0 if alt_causal else base_choice.cpu_down_fraction,
+        alternate_cpu_threads=alt_threads,
+        alternate_gdn_fraction=alt_gdn,
+        alternate_cpu_gdn_fraction=alt_gdn_cpu,
+        alternate_fused_down=alt_fused,
+        alternate_causal_pipeline=alt_causal,
+        alternate_attn_mlp_fraction=alt_attn_mlp,
+        alternate_attn_q_gate=alt_qgate,
+        alternate_reason=alt_reason,
+    )
+
+
 def _calibrate_components_sync(
     run: ANETuningRun,
     engine: Any,
@@ -1764,13 +2206,16 @@ def _calibrate_components_sync(
         )
     )
     if fused_supported:
-        return _calibrate_fused_components_sync(
+        fused_choice = _calibrate_fused_components_sync(
             run,
             base_settings,
             mlp,
             gdn,
             fast,
             patch,
+        )
+        return _calibrate_causal_pipeline_sync(
+            run, model, fused_choice, dual_ane, fast, patch, engine=engine
         )
 
     bits = int(gate.bits)
@@ -2086,7 +2531,7 @@ def _calibrate_components_sync(
             gdn_enabled=False,
         )
 
-    return _CalibrationChoice(
+    seq_choice = _CalibrationChoice(
         mlp_fraction=best_mlp,
         cpu_fraction=best_cpu,
         cpu_down_fraction=best_down,
@@ -2096,6 +2541,9 @@ def _calibrate_components_sync(
         cpu_enabled=best_cpu > 0 or best_down > 0 or best_gdn_cpu > 0,
         cpu_threads=cpu_threads,
         cpu_shared_resource=cpu_shared,
+    )
+    return _calibrate_causal_pipeline_sync(
+        run, model, seq_choice, dual_ane, fast, patch, engine=engine
     )
 
 
@@ -2160,6 +2608,8 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         if settings_manager is None:
             raise RuntimeError("Model settings are unavailable")
         base_settings = settings_manager.get_settings(run.request.model_id)
+        if hardware.parse_chip_info(hardware.get_chip_name())[1] != "Ultra":
+            base_settings = replace(base_settings, qwen35_ane_prefill_dual_ane=False)
 
         run.phase = "unloading"
         run.message = "Unloading models before tuning…"
@@ -2197,6 +2647,9 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
             cpu_gdn_fraction=choice.cpu_gdn_fraction,
             fused_down=choice.fused_down,
             cpu_threads=choice.cpu_threads,
+            causal_pipeline=choice.causal_pipeline,
+            attn_mlp_fraction=choice.attn_mlp_fraction,
+            attn_q_gate=choice.attn_q_gate,
         )
         active_slot = _VERIFY_SLOT
         await _measure_result_slot(
@@ -2212,7 +2665,44 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
             getattr(profiled, name) != getattr(candidate, name)
             for name in ("gdn_fraction", "cpu_gdn_fraction")
         )
-        if choice.fused_down and gdn_profile_changed:
+        if choice.causal_pipeline and choice.alternate_mlp_fraction is not None:
+            alt_is_causal = bool(choice.alternate_causal_pipeline)
+            alt_is_fused = bool(choice.alternate_fused_down)
+            alt_cpu = float(choice.alternate_cpu_fraction or 0.0)
+            alt_gdn_cpu = float(choice.alternate_cpu_gdn_fraction or 0.0)
+            refined = _Candidate(
+                label=(
+                    f"Full-model {choice.alternate_reason} runner-up"
+                    if choice.alternate_reason
+                    else "Full-model causal runner-up"
+                ),
+                enabled=True,
+                mlp_fraction=choice.alternate_mlp_fraction,
+                gdn_enabled=(
+                    choice.alternate_gdn_fraction is not None
+                    if not alt_is_causal
+                    else True
+                ),
+                gdn_fraction=(
+                    choice.alternate_gdn_fraction
+                    if choice.alternate_gdn_fraction is not None
+                    else candidate.gdn_fraction
+                ),
+                cpu_enabled=bool(
+                    not alt_is_causal
+                    and (alt_cpu or alt_gdn_cpu or choice.alternate_cpu_down_fraction)
+                ),
+                cpu_fraction=0.0 if alt_is_causal else alt_cpu,
+                cpu_down_fraction=choice.alternate_cpu_down_fraction,
+                cpu_gdn_fraction=0.0 if alt_is_causal else alt_gdn_cpu,
+                fused_down=alt_is_fused,
+                cpu_threads=choice.alternate_cpu_threads or choice.cpu_threads,
+                causal_pipeline=alt_is_causal,
+                attn_mlp_fraction=choice.alternate_attn_mlp_fraction,
+                attn_q_gate=bool(choice.alternate_attn_q_gate),
+            )
+            refinement_changed = True
+        elif choice.fused_down and gdn_profile_changed:
             # The representative GDN call cannot reproduce contention with all
             # surrounding layers. Let the aggregate three-sample native profile
             # propose a stateless correction and spend the existing runner-up
@@ -2342,6 +2832,7 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         )
         run.recommendation = {
             "enabled": bool(best["enabled"]),
+            "dual_ane": base_settings.qwen35_ane_prefill_dual_ane,
             "mlp_fraction": best["mlp_fraction"],
             "gdn_enabled": gdn_enabled,
             "gdn_fraction": gdn_fraction,
@@ -2350,6 +2841,9 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
             "cpu_down_fraction": best.get("cpu_down_fraction"),
             "cpu_gdn_fraction": best.get("cpu_gdn_fraction"),
             "fused_down": bool(best.get("fused_down", False)),
+            "causal_pipeline": bool(best.get("causal_pipeline", False)),
+            "attn_mlp_fraction": best.get("attn_mlp_fraction"),
+            "attn_q_gate": bool(best.get("attn_q_gate", False)),
             "cpu_threads": best.get("cpu_threads") or choice.cpu_threads,
             "cpu_shared_resource": choice.cpu_shared_resource,
             "processing_tps": best["processing_tps"],

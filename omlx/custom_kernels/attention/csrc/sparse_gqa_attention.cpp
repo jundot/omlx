@@ -66,8 +66,9 @@ public:
       return true;
     }
     if (q.shape(0) != 1 || k.shape(0) != 1 || v.shape(0) != 1 ||
-        selected.shape(0) != 1 || q.shape(1) != 24 || k.shape(1) != 2 ||
-        v.shape(1) != 2 || q.shape(3) != 256 || k.shape(3) != 256 ||
+        selected.shape(0) != 1 || (q.shape(1) != 16 && q.shape(1) != 24) ||
+        k.shape(1) != 2 || v.shape(1) != 2 || q.shape(3) != 256 ||
+        k.shape(3) != 256 ||
         v.shape(3) != 256 || k.shape(2) != v.shape(2) || q.shape(2) <= 0 ||
         selected.shape(1) != 1 || selected.shape(2) != q.shape(2) ||
         selected.shape(3) != 512) {
@@ -96,7 +97,7 @@ public:
     const auto &selected = inputs[3];
     auto &out = outputs[0];
 
-    constexpr int gqa = 12;
+    const int gqa = q.shape(1) / k.shape(1);
     constexpr int dim = 256;
     constexpr int wm = 2;
     constexpr int hpad = 16;
@@ -104,8 +105,8 @@ public:
     out.set_data(allocator::malloc(out.nbytes()));
     Qwen4QSASparseGQAParams params{
         /* int B = */ 1,
-        /* int q_heads = */ 24,
-        /* int kv_heads = */ 2,
+        q.shape(1),
+        k.shape(1),
         /* int qL = */ q.shape(2),
         /* int kL = */ k.shape(2),
         /* int topk = */ selected.shape(3),
@@ -171,7 +172,7 @@ array sparse_gqa_attention(const array &queries, const array &keys,
           dimension_tile, stream)) {
     std::ostringstream msg;
     msg << "[attention.sparse_gqa_attention] expected "
-        << "q=[1,24,M,256], k/v=[1,2,K,256], uint32 selected blocks="
+        << "q=[1,16|24,M,256], k/v=[1,2,K,256], uint32 selected blocks="
         << "[1,1,M,512], q_offset>=0, (BK,DC) in "
         << "{(128,32),(256,32),(64,64),(128,64)}; got " << queries.shape()
         << ", " << keys.shape() << ", " << values.shape() << ", "

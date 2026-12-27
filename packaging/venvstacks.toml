@@ -12,7 +12,7 @@
 
 [[runtimes]]
 name = "cpython-3.11"
-python_implementation = "cpython@3.11.10"
+python_implementation = "cpython@3.11.18"
 requirements = []
 platforms = [
     "macosx_arm64",

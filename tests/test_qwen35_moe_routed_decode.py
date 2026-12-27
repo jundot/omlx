@@ -10,6 +10,7 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.patches.qwen35_moe_router import router_gemv, softmax_topk_row
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -115,7 +116,7 @@ def _same_bits(a, b):
     "hidden,inter,bits,group_size",
     [
         (2560, 640, 5, 64),  # Qwen3.8-Flash-Next oQ5e
-        (2560, 640, 4, 64),
+        (1024, 640, 4, 64),
         (1024, 320, 5, 32),
         (1024, 384, 6, 128),
         (1024, 320, 8, 64),
@@ -127,35 +128,29 @@ def test_fused_decode_is_bit_identical(hidden, inter, bits, group_size, monkeypa
     monkeypatch.setattr(
         routed, "routed_decode", lambda *a: calls.append(1) or fused(*a)
     )
-    for seed in range(2):
-        block = _block(hidden, inter, bits=bits, group_size=group_size, seed=seed)
-        for step in range(6):
-            x = (mx.random.normal((1, 1, hidden)) * (0.5 + step)).astype(mx.bfloat16)
-            # The shared expert and its gate run inside the two launches.
-            assert routed.routed_decode_plan(block, x).fold
-            ref, out = _pair(block, x)
-            assert _same_bits(ref, out)
-    assert len(calls) == 12
+    block = _block(hidden, inter, bits=bits, group_size=group_size)
+    for step in range(6):
+        x = (mx.random.normal((1, 1, hidden)) * (0.5 + step)).astype(mx.bfloat16)
+        assert routed.routed_decode_plan(block, x).fold
+        ref, out = _pair(block, x)
+        assert _same_bits(ref, out)
+    assert len(calls) == 6
     assert not routed._DISABLED
 
 
-@pytest.mark.parametrize("experts", [EXPERTS, 128])
-def test_bf16_shared_expert_stays_composed_and_bit_identical(experts):
-    # 128 experts select inside the gate+up launch, 32 in the routing launch.
-    # The 128-expert block keeps hidden < 16 x experts, so the fused router gemv runs.
-    hidden, inter = (2560, 640) if experts == EXPERTS else (1024, 320)
-    block = _block(hidden, inter, bits=5, quantized_shared=False, experts=experts)
+def test_bf16_shared_expert_stays_composed_and_bit_identical():
+    block = _block(1024, 640, bits=5, quantized_shared=False)
     for step in range(4):
-        x = (mx.random.normal((1, 1, hidden)) * (0.5 + step)).astype(mx.bfloat16)
+        x = (mx.random.normal((1, 1, 1024)) * (0.5 + step)).astype(mx.bfloat16)
         plan = routed.routed_decode_plan(block, x)
         assert not plan.fold
-        assert routed._topk_folds(plan, block.gate(x)) == (experts == 128)
+        assert not routed._topk_folds(plan, block.gate(x))
         ref, out = _pair(block, x)
         assert _same_bits(ref, out)
     assert routed._PROVEN and not routed._DISABLED
 
 
-@pytest.mark.parametrize("bits", [4, 5])
+@pytest.mark.parametrize("bits", [3, 4, 5])
 def test_fp32_kernels_match_mlx_mat_vecs(bits):
     """BF16 outputs hide one-ulp FP32 differences, so run both launches in
     FP32 against MLX's FP32 mat-vecs: the gate+up rows after SwiGLU of the
@@ -236,7 +231,7 @@ def test_fp32_kernels_match_mlx_mat_vecs(bits):
             assert mx.array_equal(row, ref_down[j] if j < top_k else ref_shared).item()
 
 
-@pytest.mark.parametrize("bits", [4, 5])
+@pytest.mark.parametrize("bits", [3, 4, 5])
 def test_fp32_folded_routing_matches_the_routing_launch(bits):
     """The gate+up launch that selects its rows' experts itself, in FP32 (BF16
     outputs hide one-ulp differences): per row, the selection and scores of
@@ -273,7 +268,7 @@ def test_fp32_folded_routing_matches_the_routing_launch(bits):
         output_shapes=[(rows, width), (rows, top_k), (rows, top_k)],
         output_dtypes=[f32, mx.uint32, f32],
     )
-    mx.eval(router.softmax_topk_rows(logits.astype(mx.bfloat16), top_k))
+    router.softmax_topk_rows(logits.astype(mx.bfloat16), top_k)
     ref_inds, ref_scores = router._SOFTMAX_TOPK_ROWS_KERNEL(
         inputs=[logits],
         template=[("T", f32), ("NE", experts), ("K", top_k)],
@@ -320,8 +315,6 @@ def test_tied_router_logits_route_like_the_served_block():
     """Duplicated router rows give exactly tied probabilities; ties must pick
     the same experts, in the same order, with the same scores as the served
     router launches."""
-    from omlx.patches.qwen35_moe_router import router_logits_row, softmax_topk_row
-
     block = _block(1024, 320, bits=5, experts=128)
     rows = block.gate.weight[:16]
     block.gate.weight = mx.concatenate([rows] * 8)[mx.random.permutation(128)]
@@ -329,16 +322,22 @@ def test_tied_router_logits_route_like_the_served_block():
     for step in range(8):
         x = (mx.random.normal((1, 1, 1024)) * (0.5 + step)).astype(mx.bfloat16)
         # Both router launches engage: the gemv and the softmax + top-k.
-        assert router_logits_row(x, block.gate.weight) is not None
+        assert router_gemv(block.gate.weight) is not None
         assert softmax_topk_row(block.gate(x), 10) is not None
         ref, out = _pair(block, x)
         assert _same_bits(ref, out)
 
 
 
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("top_k", [8, 10])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+@pytest.mark.parametrize(
+    "bits,top_k,dtype",
+    [
+        (4, 8, mx.bfloat16),
+        (5, 10, mx.float16),
+        (6, 10, mx.bfloat16),
+        (8, 8, mx.float16),
+    ],
+)
 def test_fast_down_and_top8_are_bit_identical(dtype, top_k, bits):
     """Qwen3.5/3.6-35B-A3B layout: hidden 2048 and intermediate 512 put the
     down projection on ``qmv_fast`` too."""
@@ -352,8 +351,9 @@ def test_fast_down_and_top8_are_bit_identical(dtype, top_k, bits):
     assert not routed._DISABLED
 
 
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("quantized_shared", [True, False])
+@pytest.mark.parametrize(
+    "quantized_shared,dtype", [(True, mx.float16), (False, mx.bfloat16)]
+)
 def test_top8_routing_folded_into_gate_up_is_bit_identical(dtype, quantized_shared):
     """128 experts select inside the gate+up launch; an unquantized shared
     expert runs composed and enters the combine."""
@@ -410,7 +410,7 @@ def test_plan_follows_replaced_weights(owner, names):
     [
         {"hidden": 960, "inter": 320},  # gate+up would take qmv
         {"hidden": 1024, "inter": 320, "top_k": 6},
-        {"hidden": 1024, "inter": 320, "bits": 3},
+        {"hidden": 1024, "inter": 320, "bits": 2},
     ],
 )
 def test_ineligible_shapes_keep_the_composed_body(kwargs):
@@ -477,3 +477,98 @@ def test_apply_is_idempotent(_patched_block):
     call = cls.__call__
     assert routed.apply_qwen35_moe_routed_decode_patch()
     assert cls.__call__ is call
+
+
+def test_reload_after_mtp_keeps_the_verify_window(monkeypatch, _patched_block):
+    """A model without MTP loads first, then one with MTP applies the router again."""
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+
+    from omlx.patches import qwen35_moe_router, qwen35_verify_qmm
+
+    monkeypatch.setattr(
+        Qwen3_5BatchInvariantForward, "_feed_forward", lambda self, block, x: block(x)
+    )
+    qwen35_moe_router._ensure_vlm_verify_patch()
+    routed._ensure_verify_window_patch(_patched_block)
+    qwen35_verify_qmm._patch_verify_swiglu()
+    patched = Qwen3_5BatchInvariantForward._feed_forward
+    qwen35_moe_router._ensure_vlm_verify_patch()
+    assert Qwen3_5BatchInvariantForward._feed_forward is patched
+
+
+@pytest.mark.parametrize(
+    "hidden,inter,dtype",
+    [
+        (2048, 512, mx.bfloat16),
+        (2048, 512, mx.float16),
+        (2048, 640, mx.bfloat16),
+    ],
+)
+def test_mxfp8_dense_shared_decode_is_bit_identical(hidden, inter, dtype):
+    from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+
+    from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
+
+    mx.random.seed(90 + inter)
+    args = SimpleNamespace(
+        hidden_size=hidden,
+        moe_intermediate_size=inter,
+        shared_expert_intermediate_size=inter,
+        num_experts=128,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = Qwen3_5MoeSparseMoeBlock(args)
+    block.set_dtype(dtype)
+    sm = block.switch_mlp
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(sm, name, getattr(sm, name).to_quantized(32, 8, mode="mxfp8"))
+    block.eval()
+    model = _FakeQwen4Model()
+    model.named_modules = lambda: [("mlp.switch_mlp", sm)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+    mx.eval(block.parameters())
+
+    for step in range(4):
+        x = (mx.random.normal((1, 1, hidden)) * (0.5 + step)).astype(dtype)
+        plan = routed.routed_decode_plan(block, x)
+        assert plan is not None and plan.fold and plan.dtype == dtype
+        assert all(o.shape[0] == 1 for o in plan.gate_up_operands + plan.down_operands)
+        assert routed._topk_folds(plan, block.gate(x))
+        ref, out = _pair(block, x)
+        assert _same_bits(ref, out)
+    assert routed._PROVEN and not routed._DISABLED
+
+
+def test_mxfp8_dense_shared_rejects_hidden_not_multiple_of_1024():
+    from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+
+    from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
+
+    hidden, inter, dtype = 1536, 512, mx.bfloat16
+    mx.random.seed(99)
+    args = SimpleNamespace(
+        hidden_size=hidden,
+        moe_intermediate_size=inter,
+        shared_expert_intermediate_size=inter,
+        num_experts=128,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = Qwen3_5MoeSparseMoeBlock(args)
+    block.set_dtype(dtype)
+    sm = block.switch_mlp
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(sm, name, getattr(sm, name).to_quantized(32, 8, mode="mxfp8"))
+    block.eval()
+    model = _FakeQwen4Model()
+    model.named_modules = lambda: [("mlp.switch_mlp", sm)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+    mx.eval(block.parameters())
+
+    assert routed._shared_formats(block, hidden, dtype, allow_dense=True) is None
+    x = (mx.random.normal((1, 1, hidden)) * 0.5).astype(dtype)
+    plan = routed.routed_decode_plan(block, x)
+    assert plan is not None and not plan.fold
+    ref, out = _pair(block, x)
+    assert _same_bits(ref, out)

@@ -12,7 +12,8 @@ from functools import cache
 
 import mlx.core as mx
 
-from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, nax_indexer_available
+from ..glm_moe_dsa.indexer_nax import nax_indexer_available
+from . import index_rows_nax
 from .packed_attention import rounded_packed_attention
 
 _HEADER = r"""
@@ -233,18 +234,22 @@ _INDEX_MMA = r"""
     constexpr uint COLS = HEAD_SPLIT ? 16 : 32;
     const uint key_group = HEAD_SPLIT ? sg % 2 : sg;
     const uint block = threadgroup_position_in_grid.x * COLS;
-    const int H = HEADS, N = meta[1], M = meta[2], start = meta[3], ratio = RATIO;
+    const int H = HEADS, MS = meta[2], ratio = RATIO;
+    // This query row's key count N, score width M (of the row stride MS), causal key
+    // count and key buffer kp: one request's (meta), or each row its own request's.
+    ROW_GEOMETRY
+    if (int(block) >= M) return;   // A shorter row's tiles past its own width.
     const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
     const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
     threadgroup float tile[D * COLS];
     for (uint i = tid; i < D * COLS; i += 128) {
         const uint d = i / COLS, col = i % COLS, pos = block + col;
-        const int row = pos < M ? (CANDIDATES ? candidates[query * M + pos] : int(pos)) : -1;
+        const int row = pos < M ? (CANDIDATES ? candidates[query * MS + pos] : int(pos)) : -1;
         float value = 0.0f;
-        if (row >= 0 && row < N && row + meta[5] < (start + int(query) + 1) / ratio) {
+        if (row >= 0 && row < N && row + meta[5] < visible) {
             const size_t base = size_t(row) * (D / 2 + D / 32);
-            const uchar code = (keys[base + d / 2] >> ((d % 2) * 4)) & 15;
-            value = ldexp(v41_fp4(code), int(keys[base + D / 2 + d / 32]) - 127);
+            const uchar code = (kp[base + d / 2] >> ((d % 2) * 4)) & 15;
+            value = ldexp(v41_fp4(code), int(kp[base + D / 2 + d / 32]) - 127);
         }
         tile[i] = value;
     }
@@ -285,17 +290,17 @@ _INDEX_MMA = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < COLS && block + tid < M) {
             const uint pos = block + tid;
-            const int row = CANDIDATES ? candidates[query * M + pos] : int(pos);
-            const bool valid = row >= 0 && row < N && row + meta[5] < (start + int(query) + 1) / ratio;
-            scores[query * M + pos] = valid ? float(R(head_totals[tid] + head_totals[tid + COLS])) : -INFINITY;
+            const int row = CANDIDATES ? candidates[query * MS + pos] : int(pos);
+            const bool valid = row >= 0 && row < N && row + meta[5] < visible;
+            scores[query * MS + pos] = valid ? float(R(head_totals[tid] + head_totals[tid + COLS])) : -INFINITY;
         }
     } else if (fm == 0) {
         for (uint j = 0; j < 2; ++j) {
             const uint pos = block + sg * 8 + fn + j;
             if (pos >= M) continue;
-            const int row = CANDIDATES ? candidates[query * M + pos] : int(pos);
-            const bool valid = row >= 0 && row < N && row + meta[5] < (start + int(query) + 1) / ratio;
-            scores[query * M + pos] = valid ? float(R(j == 0 ? total0 : total1)) : -INFINITY;
+            const int row = CANDIDATES ? candidates[query * MS + pos] : int(pos);
+            const bool valid = row >= 0 && row < N && row + meta[5] < visible;
+            scores[query * MS + pos] = valid ? float(R(j == 0 ? total0 : total1)) : -INFINITY;
         }
     }
 """
@@ -337,9 +342,25 @@ def _kernel(kind):
     elif kind == "merge":
         inputs = ["partial", "sink", "meta"]
         outputs, source = ["out"], _MERGE
+    elif kind.startswith("index_mma_rows"):
+        # One query row per request of a decode batch, each scoring its own key buffer.
+        b_n = int(kind[len("index_mma_rows"):])
+        keys = [f"keys{r}" for r in range(b_n)]
+        chain = " : ".join(f"query == {r} ? {k}" for r, k in enumerate(keys[:-1]))
+        geometry = (
+            "const int N = rows[query * 3], M = rows[query * 3 + 1];\n"
+            "    const int visible = (rows[query * 3 + 2] + 1) / ratio;\n"
+            f"    const device uint8_t* kp = {chain + ' : ' if chain else ''}{keys[-1]};"
+        )
+        inputs = ["q", *keys, "weights", "candidates", "meta", "rows"]
+        outputs, source = ["scores"], _INDEX_MMA.replace("ROW_GEOMETRY", geometry)
     else:
         inputs = ["q", "keys", "weights", "candidates", "meta"]
-        outputs, source = ["scores"], _INDEX_MMA if kind == "index_mma" else _INDEX
+        geometry = (
+            "const int N = meta[1], M = MS, visible = (meta[3] + int(query) + 1) / ratio;\n"
+            "    const auto kp = keys;   // constant space when MLX binds an empty cache's stand-in"
+        )
+        outputs, source = ["scores"], _INDEX_MMA.replace("ROW_GEOMETRY", geometry) if kind == "index_mma" else _INDEX
     return mx.fast.metal_kernel(
         name="deepseek_v41_packed_" + kind,
         input_names=inputs,
@@ -409,56 +430,152 @@ def packed_sparse_attention(q, window, pooled, wi, ci, sink, scale):
     )[0]
 
 
-# One thread per value: 64 FP4 code bytes, then 4 power-of-two scale bytes.
-_INDEX_UNPACK = r"""
-    const uint i = thread_position_in_grid.x;
-    if (i >= uint(rows[0]) * D) return;
-    const uint row = i / D, d = i % D;
-    const size_t base = size_t(row) * (D / 2 + D / 32);
+_INDEX_TILE_ROWS = r"""
+    const uint row = thread_position_in_grid.y, i = thread_position_in_grid.x;
+    const uint head = i / D, group = (i % D) / 32;
+    const float value = float(q[(size_t(row) * H + head) * D + i % D]);
+    const float peak = simd_max(abs(value));
+    const float unit =
+        peak > 0.0f ? as_type<float>((as_type<uint>(peak) & 0x7F800000u) - (3u << 23)) : 1.0f;
+    const size_t tile = size_t(row / 32) * H + head;
+    const size_t at = (tile * (D / 32) + group) * 32 + row % 32;
+    codes[at * 32 + i % 32] = char(value / unit);
+    if (i % 32 == 0) {
+        units[at] = unit;
+        if (group == 0) route[tile * 32 + row % 32] = weights[size_t(row) * H + head];
+    }
+"""
+
+_INDEX_TILE_KEYS = r"""
+    const uint key = thread_position_in_grid.y, d = thread_position_in_grid.x;
+    const size_t base = size_t(key) * (D / 2 + D / 32);
+    const size_t at = (size_t(key / 32) * (D / 32) + d / 32) * 32 + key % 32;
     const uchar code = (keys[base + d / 2] >> ((d % 2) * 4)) & 15;
-    out[i] = bfloat16_t(ldexp(v41_fp4(code), int(keys[base + D / 2 + d / 32]) - 127));
+    codes[at * 32 + d % 32] = char(2.0f * v41_fp4(code));
+    if (d % 32 == 0) units[at] = ldexp(0.5f, int(keys[base + D / 2 + d / 32]) - 127);
+"""
+
+_INDEX_INT8 = r"""
+    typedef tensor<device int8_t, extents<int, 32, 32>, tensor_inline> Tile;
+    constexpr auto shape = matmul2d_descriptor(
+        32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<shape, execution_simdgroup> product;
+    auto part = product.template get_destination_cooperative_tensor<Tile, Tile, int32_t>();
+    const int S = params[0], P = params[1], before = params[2], ratio = params[3];
+    const int row_tile = int(threadgroup_position_in_grid.y);
+    const int key_tile = int(threadgroup_position_in_grid.x);
+    device int8_t* rows = (device int8_t*)row_codes + size_t(row_tile) * (H * D * 32);
+    device int8_t* keys = (device int8_t*)key_codes + size_t(key_tile) * (D * 32);
+    const device float* row_unit = row_units + size_t(row_tile) * (H * D);
+    const device float* key_unit = key_units + size_t(key_tile) * D;
+    const device float* weight = route + size_t(row_tile) * (H * 32);
+    constexpr ushort HELD = 32;
+    ushort r[HELD], c[HELD];
+    float total[HELD];
+    for (ushort i = 0; i < HELD; ++i) {
+        const auto at = part.get_multidimensional_index(i);
+        c[i] = ushort(at[0]);
+        r[i] = ushort(at[1]);
+        total[i] = 0.0f;
+    }
+    const int last_row = min(row_tile * 32 + 31, S - 1);
+    if ((key_tile * 32 + 1) * ratio - 1 <= before + last_row) {
+        for (int h = 0; h < H; ++h) {
+            float dot[HELD] = {};
+            for (int g = 0; g < D / 32; ++g) {
+                Tile left(rows + (h * (D / 32) + g) * 1024, extents<int, 32, 32>{});
+                Tile right(keys + g * 1024, extents<int, 32, 32>{});
+                product.run(left, right, part);
+                for (ushort i = 0; i < HELD; ++i) {
+                    dot[i] += float(part[i])
+                        * (row_unit[(h * (D / 32) + g) * 32 + r[i]] * key_unit[g * 32 + c[i]]);
+                }
+            }
+            for (ushort i = 0; i < HELD; ++i) {
+                const float positive = max(float(bfloat(dot[i])), 0.0f);
+                total[i] += float(bfloat(positive * weight[h * 32 + r[i]]));
+            }
+        }
+    }
+    for (ushort i = 0; i < HELD; ++i) {
+        const int row = row_tile * 32 + r[i], key = key_tile * 32 + c[i];
+        if (row >= S || key >= P) continue;
+        out[size_t(row) * P + key] =
+            (key + 1) * ratio - 1 <= before + row ? float(bfloat(total[i])) : -INFINITY;
+    }
+"""
+
+_TENSOR_HEADER = """
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
 """
 
 # Shorter query blocks (decode, verify) stay on the native kernel.
 _NAX_INDEX_MIN_ROWS = 64
+_NAX_CANDIDATE_KEYS = 4
+_CANDIDATE_ROWS = 512
 
 
 @cache
-def _index_unpack_kernel():
-    return mx.fast.metal_kernel(
-        name="deepseek_v41_unpack_index_keys",
-        input_names=["keys", "rows"],
-        output_names=["out"],
-        source=_INDEX_UNPACK,
-        header=_HEADER,
+def _index_int8_kernels():
+    return tuple(
+        mx.fast.metal_kernel(
+            name=f"deepseek_v41_index_{name}",
+            input_names=inputs,
+            output_names=outputs,
+            source=source,
+            header=_HEADER + extra,
+        )
+        for name, inputs, outputs, source, extra in (
+            ("rows", ["q", "weights"], ["codes", "units", "route"], _INDEX_TILE_ROWS, ""),
+            ("keys", ["keys"], ["codes", "units"], _INDEX_TILE_KEYS, ""),
+            (
+                "int8",
+                ["row_codes", "row_units", "route", "key_codes", "key_units", "params"],
+                ["out"],
+                _INDEX_INT8,
+                _TENSOR_HEADER,
+            ),
+        )
     )
 
 
 def _nax_index_scores(q, keys, weights, start, ratio, key_start):
-    """Source-key scores on the tensor units, or None.
-
-    FP4 values with power-of-two scales are exact in bf16, so the head dot
-    products match the native kernel and only the FP32 head sum order differs.
-    """
-    rows, dim = keys.shape[1], q.shape[-1]
-    unpacked = _index_unpack_kernel()(
-        inputs=[keys, mx.array([rows], mx.int32)],
-        template=[("D", dim)],
-        grid=(rows * dim, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(rows, dim)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
-    scores = indexer_scores_nax(
-        q[0],
-        unpacked,
-        weights[0].astype(mx.float32),
-        start - key_start * ratio,
-        rows,
-        ratio,
-        rounded=True,
+    _, rows, heads, dim = q.shape
+    width = keys.shape[1]
+    row_tiles, key_tiles = -(-rows // 32), -(-width // 32)
+    shape = [("H", heads), ("D", dim)]
+    tile_rows, tile_keys, scores = _index_int8_kernels()
+    row_codes, row_units, route = tile_rows(
+        inputs=[q, weights.astype(mx.float32)],
+        template=shape,
+        grid=(heads * dim, rows, 1),
+        threadgroup=(dim, 1, 1),
+        output_shapes=[
+            (row_tiles, heads * dim, 32),
+            (row_tiles, heads * dim),
+            (row_tiles, heads, 32),
+        ],
+        output_dtypes=[mx.int8, mx.float32, mx.float32],
     )
-    return None if scores is None else scores[None]
+    key_codes, key_units = tile_keys(
+        inputs=[keys],
+        template=shape[1:],
+        grid=(dim, width, 1),
+        threadgroup=(dim, 1, 1),
+        output_shapes=[(key_tiles, dim, 32), (key_tiles, dim)],
+        output_dtypes=[mx.int8, mx.float32],
+    )
+    params = mx.array([rows, width, start - key_start * ratio, ratio], mx.int32)
+    return scores(
+        inputs=[row_codes, row_units, route, key_codes, key_units, params],
+        template=shape,
+        grid=(key_tiles * 32, row_tiles, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, rows, width)],
+        output_dtypes=[mx.float32],
+    )[0]
 
 
 def packed_index_scores(
@@ -488,9 +605,11 @@ def packed_index_scores(
         and q.dtype == mx.bfloat16
         and nax_indexer_available()
     ):
-        scores = _nax_index_scores(q, keys, weights, start, ratio, key_start)
-        if scores is not None:
-            return scores
+        return _nax_index_scores(q, keys, weights, start, ratio, key_start)
+    if keys.size and index_rows_nax.supported(q):
+        ids = None if candidates is None else candidates.astype(mx.int32)
+        at = start - key_start * ratio
+        return index_rows_nax.index_row_scores(q, keys, weights.astype(mx.float32), at, ratio, ids)
     mma = dim <= 128 and heads >= 8
     head_split = mma and heads >= 32
     cols = 16 if head_split else 32
@@ -523,6 +642,97 @@ def packed_index_scores(
         output_shapes=[(1, length, width)],
         output_dtypes=[mx.float32],
     )[0]
+
+
+def candidate_index_topk(q, keys, weights, start, ratio, candidates, count):
+    """The ``count`` best candidate key ids of each query row, ascending, -1 where masked.
+
+    Tensor units score every key faster than the native kernel scores the candidates,
+    until the keys outnumber them ``_NAX_CANDIDATE_KEYS`` times."""
+    length, width = q.shape[1], keys.shape[1]
+    all_keys = (
+        length >= _NAX_INDEX_MIN_ROWS
+        and q.shape[-1] == 128
+        and q.dtype == mx.bfloat16
+        and width <= _NAX_CANDIDATE_KEYS * candidates.shape[-1]
+        and nax_indexer_available()
+    )
+    picked = []
+    for begin in range(0, length, _CANDIDATE_ROWS):
+        rows = slice(begin, begin + _CANDIDATE_ROWS)
+        ids, at = candidates[:, rows], start + begin
+        if all_keys:
+            full = packed_index_scores(q[:, rows], keys, weights[:, rows], at, ratio)
+            held = (ids >= 0) & (ids < width)
+            scores = mx.take_along_axis(full, mx.where(held, ids, 0), axis=-1)
+            scores = mx.where(held, scores, -mx.inf)
+        else:
+            scores = packed_index_scores(
+                q[:, rows], keys, weights[:, rows], at, ratio, ids
+            )
+        picked.append(index_select(scores, count, ids))
+    return mx.concatenate(picked, axis=1)
+
+
+def packed_index_scores_rows(q, keys, weights, positions, ratio, widths, candidates=None):
+    """packed_index_scores of B decode requests in one kernel: query row r of q
+    [1, B, H, D] / weights [1, B, H] (one token at positions[r]) scores its own request's
+    keys[r] ([1, N_r, row]) over its first widths[r] keys, or over its row of candidates
+    ([1, B, MS], MS = max(widths)). Returns [1, B, MS] fp32: row r's first widths[r]
+    scores are those packed_index_scores gives the request alone, the rest unset."""
+    _, b_n, heads, dim = q.shape
+    if not (dim <= 128 and heads >= 8 and dim % 32 == 0) or len(keys) != b_n or b_n > 16:
+        raise ValueError("Row-batched index scores need the MMA geometry and one key buffer per row")
+    if any(k.ndim != 3 or k.dtype != mx.uint8 or k.shape[-1] != dim // 2 + dim // 32 for k in keys):
+        raise ValueError("Expected packed FP4 index keys")
+    ms = max(widths)
+    head_split = heads >= 32
+    cols = 16 if head_split else 32
+    return _kernel(f"index_mma_rows{b_n}")(
+        inputs=[
+            q,
+            # An empty cache's stand-in stays in device memory (tiny inputs bind as constant).
+            *(k if k.size else mx.zeros((dim,), mx.uint8) for k in keys),
+            weights.astype(mx.float32),
+            mx.zeros((1,), mx.int32) if candidates is None else candidates.astype(mx.int32),
+            mx.array([heads, 0, ms, 0, ratio, 0], mx.int32),
+            mx.array([[k.shape[1], w, p] for k, w, p in zip(keys, widths, positions)], mx.int32),
+        ],
+        template=[
+            ("D", dim),
+            ("CANDIDATES", candidates is not None),
+            ("HEAD_SPLIT", head_split),
+            ("HEADS", heads),
+            ("RATIO", ratio),
+            ("R", q.dtype),
+        ],
+        grid=((ms + cols - 1) // cols * 128, b_n, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, b_n, ms)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def index_select_rows(scores, widths, counts, candidates=None):
+    """index_select of each row r of scores [1, B, MS] over its first widths[r] scores
+    (and candidates), with counts[r] slots: one kernel, row r's ids [1, 1, counts[r]] as
+    index_select gives them for that row alone (widths and counts positive)."""
+    b_n, ms = scores.shape[1], scores.shape[2]
+    ks = max(counts)
+    ids = _index_select_kernel(rows=True)(
+        inputs=[
+            scores.astype(mx.float32),
+            mx.zeros((8,), mx.int32) if candidates is None else candidates.astype(mx.int32),
+            mx.array([ms, ks, 0, 0, 0, 0, 0, 0], mx.uint32),
+            mx.array([[w, k] for w, k in zip(widths, counts)], mx.uint32),
+        ],
+        template=[("CAND", candidates is not None)],
+        grid=(1024 * b_n, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(1, b_n, ks)],
+        output_dtypes=[mx.int32],
+    )[0]
+    return [ids[:, r : r + 1, :k] for r, k in enumerate(counts)]
 
 
 _TOPK = r"""
@@ -793,187 +1003,6 @@ inline uint v41_score_key(float x) {
 }
 """
 
-# Exact top-k of each score row with two reads of the row:
-# - Pass 1 builds a histogram of the top 12 key bits and finds the bin that
-#   holds the K-th largest key.
-# - Pass 2 writes every id above that bin and gathers the bin members, which
-#   are sorted by (key desc, id asc) in threadgroup memory.
-# - A threshold bin larger than CAP falls back to four 8-bit radix passes.
-# The selected set equals a full sort with ties broken by the lower id.
-_RADIX_TOPK = r"""
-    constexpr uint CAP = 2048, BINS = 4096;
-    const uint tid = thread_index_in_threadgroup;
-    const uint row = threadgroup_position_in_grid.x;
-    const uint n = scores_shape[2], K = meta[0];
-    const device float* s = scores + size_t(row) * n;
-    device int* out = ids + size_t(row) * K;
-    threadgroup ulong buf[CAP];
-    threadgroup atomic_uint* hist = (threadgroup atomic_uint*)buf;
-    threadgroup atomic_uint counters[2];
-    threadgroup uint part[256];
-    threadgroup uint threshold_bin, above, need;
-    for (uint b = tid; b < BINS; b += 256)
-        atomic_store_explicit(hist + b, 0, memory_order_relaxed);
-    if (tid < 2) atomic_store_explicit(counters + tid, 0, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < n; i += 256)
-        atomic_fetch_add_explicit(
-            hist + (v41_score_key(s[i]) >> 20), 1, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Thread t owns 16 bins counted down from the top bin.
-    uint local = 0;
-    for (uint j = 0; j < 16; ++j)
-        local += atomic_load_explicit(
-            hist + (BINS - 1 - (tid * 16 + j)), memory_order_relaxed);
-    part[tid] = local;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint acc = 0, t = 0;
-        for (; t < 255; ++t) {
-            if (acc + part[t] >= K) break;
-            acc += part[t];
-        }
-        for (uint j = 0; j < 16; ++j) {
-            const uint bin = BINS - 1 - (t * 16 + j);
-            const uint c = atomic_load_explicit(hist + bin, memory_order_relaxed);
-            if (acc + c >= K || j == 15) {
-                threshold_bin = bin;
-                above = acc;
-                need = K - acc;
-                break;
-            }
-            acc += c;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint bin = threshold_bin;
-    for (uint i = tid; i < n; i += 256) {
-        const uint key = v41_score_key(s[i]), high = key >> 20;
-        if (high > bin) {
-            out[atomic_fetch_add_explicit(counters, 1, memory_order_relaxed)] = int(i);
-        } else if (high == bin) {
-            const uint c = atomic_fetch_add_explicit(counters + 1, 1, memory_order_relaxed);
-            if (c < CAP) buf[c] = (ulong(key) << 32) | ulong(0xFFFFFFFFu - i);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    const uint count = atomic_load_explicit(counters + 1, memory_order_relaxed);
-    if (count <= CAP) {
-        uint size = 1;
-        while (size < count) size <<= 1;
-        for (uint i = count + tid; i < size; i += 256) buf[i] = 0;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Bitonic sort, descending by key, then ascending by id.
-        for (uint k = 2; k <= size; k <<= 1) {
-            for (uint j = k >> 1; j > 0; j >>= 1) {
-                for (uint i = tid; i < size; i += 256) {
-                    const uint l = i ^ j;
-                    if (l > i) {
-                        const ulong a = buf[i], b = buf[l];
-                        if ((i & k) == 0 ? a < b : a > b) {
-                            buf[i] = b;
-                            buf[l] = a;
-                        }
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-        for (uint r = tid; r < need; r += 256)
-            out[above + r] = int(0xFFFFFFFFu - uint(buf[r] & 0xFFFFFFFFul));
-        return;
-    }
-    threadgroup uint prefix, remaining, greater[256], equal[256];
-    if (tid == 0) {
-        prefix = 0;
-        remaining = K;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        atomic_store_explicit(hist + tid, 0, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < n; i += 256) {
-            const uint key = v41_score_key(s[i]);
-            if (shift == 24 || (key >> (shift + 8)) == prefix)
-                atomic_fetch_add_explicit(
-                    hist + ((key >> shift) & 255u), 1, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            for (int b = 255; b >= 0; --b) {
-                const uint c = atomic_load_explicit(hist + b, memory_order_relaxed);
-                if (remaining > c) {
-                    remaining -= c;
-                } else {
-                    prefix = (prefix << 8) | uint(b);
-                    break;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    // prefix is now the K-th largest key. Write greater keys, then equal keys
-    // by ascending id, using per-thread ranges for a stable order.
-    const uint first = (n * tid) / 256, last = (n * (tid + 1)) / 256;
-    uint ng = 0, ne = 0;
-    for (uint i = first; i < last; ++i) {
-        const uint key = v41_score_key(s[i]);
-        ng += key > prefix;
-        ne += key == prefix;
-    }
-    greater[tid] = ng;
-    equal[tid] = ne;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint g = 0, e = 0;
-        for (uint t = 0; t < 256; ++t) {
-            const uint a = greater[t], b = equal[t];
-            greater[t] = g;
-            equal[t] = e;
-            g += a;
-            e += b;
-        }
-        remaining = g;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint g = greater[tid], e = equal[tid];
-    for (uint i = first; i < last; ++i) {
-        const uint key = v41_score_key(s[i]);
-        if (key > prefix) {
-            out[g++] = int(i);
-        } else if (key == prefix) {
-            if (remaining + e < K) out[remaining + e] = int(i);
-            ++e;
-        }
-    }
-"""
-
-# Below this many visible keys the tile sort is as fast.
-_RADIX_MIN_KEYS = 4096
-
-
-@cache
-def _radix_topk_kernel():
-    return mx.fast.metal_kernel(
-        name="deepseek_v41_radix_topk",
-        input_names=["scores", "meta"],
-        output_names=["ids"],
-        source=_RADIX_TOPK,
-        header=_RADIX_HEADER,
-    )
-
-
-def _radix_topk(scores, count):
-    """Unordered ids of each row's top ``count`` scores, ties by lower id."""
-    return _radix_topk_kernel()(
-        inputs=[scores, mx.array([count], mx.uint32)],
-        grid=(256 * scores.shape[0] * scores.shape[1], 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(*scores.shape[:2], count)],
-        output_dtypes=[mx.int32],
-    )[0]
-
-
 # Exact top K of each score row in one threadgroup, written the way the selection pipelines
 # return it: -1 for each selected -inf score (and for K beyond the row) first, then the
 # selected ids ascending (ids are row positions, or candidates[position], which ascend with
@@ -985,9 +1014,11 @@ _INDEX_SELECT = r"""
     constexpr uint TPG = 1024, BINS = 4096;
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup, row = threadgroup_position_in_grid.x;
-    const uint n = meta[0], K = meta[1], k = min(K, n);
-    const auto s = scores + size_t(row) * n;
-    device int* out = ids + size_t(row) * K;
+    // Row width n and count K; SN / KS: the row strides of scores (and cand) / ids.
+    ROW_SELECT
+    const uint k = min(K, n);
+    const auto s = scores + size_t(row) * SN;
+    device int* out = ids + size_t(row) * KS;
     threadgroup atomic_uint hist[BINS];
     threadgroup uint part[32];
     threadgroup uint found_bin, found_above;
@@ -1050,18 +1081,25 @@ _INDEX_SELECT = r"""
         const uint key = v41_score_key(s[i]);
         const bool take = key > prefix || (key == prefix && r < ties);
         r += key == prefix;
-        if (take) out[o++] = CAND ? cand[size_t(row) * n + i] : int(i);
+        if (take) out[o++] = CAND ? cand[size_t(row) * SN + i] : int(i);
     }
 """
 
 
 @cache
-def _index_select_kernel():
+def _index_select_kernel(rows=False):
+    """rows: each row has its own width and count (rows[2r], rows[2r + 1]); the row strides
+    are meta[0] (scores, candidates) and meta[1] (ids)."""
+    select = (
+        "const uint n = rows[row * 2], K = rows[row * 2 + 1], SN = meta[0], KS = meta[1];"
+        if rows
+        else "const uint n = meta[0], K = meta[1], SN = n, KS = K;"
+    )
     return mx.fast.metal_kernel(
-        name="deepseek_v41_index_select",
-        input_names=["scores", "cand", "meta"],
+        name="deepseek_v41_index_select" + ("_rows" if rows else ""),
+        input_names=["scores", "cand", "meta"] + (["rows"] if rows else []),
         output_names=["ids"],
-        source=_INDEX_SELECT,
+        source=_INDEX_SELECT.replace("ROW_SELECT", select),
         header=_RADIX_HEADER,
     )
 
@@ -1087,21 +1125,20 @@ def index_select(scores, count, candidates=None):
     )[0]
 
 
-def _radix_index_topk(
+_SCORE_GROUP_BYTES = 256 << 20
+
+
+def _select_index_topk(
     q, keys, weights, start, ratio, count, block_count=0, block_size=0
 ):
-    """Score bounded query groups, then select with the radix kernel."""
-    # At most 64 MiB of FP32 scores per group.
-    group = min(1024, max(1, (64 << 20) // (4 * keys.shape[1])))
+    group = max(1, _SCORE_GROUP_BYTES // (4 * keys.shape[1]))
     results, block_results, pending = [], [], ()
     for begin in range(0, q.shape[1], group):
         end = min(begin + group, q.shape[1])
         scores = packed_index_scores(
             q[:, begin:end], keys, weights[:, begin:end], start + begin, ratio
         )
-        ids = _radix_topk(scores, count)
-        valid = mx.take_along_axis(scores, ids, -1) > -float("inf")
-        ids = mx.sort(mx.where(valid, ids, -1), axis=-1)
+        ids = index_select(scores, count)
         if block_count:
             values, blocks = _tile_topk(
                 scores,
@@ -1117,12 +1154,11 @@ def _radix_index_topk(
         # Build the next group while this one runs; keep one group in flight.
         if pending:
             mx.eval(*pending)
-        pending = (ids, blocks)
-        mx.async_eval(*pending)
         results.append(ids)
         block_results.append(blocks)
-    if pending:
-        mx.eval(*pending)
+        if end < q.shape[1]:
+            pending = (ids, blocks)
+            mx.async_eval(*pending)
     return mx.concatenate(results, 1), mx.concatenate(block_results, 1)
 
 
@@ -1148,6 +1184,7 @@ def packed_index_topk(
     submitting another, and the final batch is drained before returning.
     Returns chronological IDs, with -1 padding.
     """
+    streams = chunk_size is not None or query_chunk_size is not None
     if query_chunk_size is None:
         # Fill the score budget with queries when the key prefix is short.
         # A fixed 16-query tile creates many unnecessary submission barriers.
@@ -1175,11 +1212,12 @@ def packed_index_topk(
         q.shape[1] > 8
         and count
         and block_count <= 2048
-        and visible >= max(_RADIX_MIN_KEYS, count, block_count * block_size)
+        and visible >= count
+        and not streams
     ):
         # Candidate-source layers share the same bounded score scan. Only
         # block maxima need tile sorting; sorting every source key is wasted.
-        return _radix_index_topk(
+        return _select_index_topk(
             q, keys[:, :visible], weights, start, ratio, count, block_count, block_size
         )
     results, block_results = [], []

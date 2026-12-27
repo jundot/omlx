@@ -26,10 +26,8 @@ def _native_available() -> bool:
 
 
 def _reference_scores(q, k, *, mask_ratio=4, mask_q_offset=2048):
-    # Native q is [B,H,M,D]; the portable QSA expression uses [B,M,H,D].
-    q_bmhd = q.transpose(0, 2, 1, 3)
-    scores = q_bmhd.astype(mx.float32) @ k.astype(mx.float32).swapaxes(-1, -2)
-    scores = mx.sum(mx.maximum(scores, 0), axis=-2) / math.sqrt(q.shape[-1])
+    scores = q.astype(mx.float32) @ k.astype(mx.float32).swapaxes(-1, -2)
+    scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(q.shape[-1])
     valid = mx.arange(k.shape[2])[None, None, :] < (
         mask_q_offset + mx.arange(q.shape[2])[None, :, None] + 1
     ) // mask_ratio
@@ -339,3 +337,28 @@ def test_native_sparse_attention_yields_to_gathered_sdpa_for_verify_rows(fake_na
 def test_native_sparse_attention_keeps_native_for_prefill_rows(fake_native_sparse_attention, rows):
     assert _attention_rows(rows) is not None
     assert fake_native_sparse_attention == [(1, 24, rows, 256)]
+
+
+@pytest.mark.skipif(
+    not qsa_fast.nax_indexer_available(),
+    reason="tensor-unit (NAX) indexer kernel needs an M5-class GPU",
+)
+@pytest.mark.parametrize(("rows", "pooled", "offset"), [(64, 521, 2048), (2048, 10240, 38912)])
+def test_qwen4_qsa_nax_scores_rank_like_the_fp32_reference(rows, pooled, offset):
+    mx.random.seed(rows)
+    q = (mx.random.normal((1, rows, 4, 128)) * 0.25).astype(mx.bfloat16)
+    k = (mx.random.normal((1, pooled, 128)) * 0.25).astype(mx.bfloat16)
+
+    actual = qsa_fast._nax_indexer_scores(q, k, compress_ratio=4, mask_q_offset=offset)
+    expected = _reference_scores(
+        q.transpose(0, 2, 1, 3), k[:, None], mask_ratio=4, mask_q_offset=offset
+    ) * math.sqrt(128)
+    mx.eval(actual, expected)
+
+    assert actual.shape == (1, rows, pooled)
+    assert actual.dtype == mx.float32
+    valid = expected > -1e30
+    assert mx.array_equal(actual <= -1e30, ~valid).item()
+    err = mx.where(valid, mx.abs(actual - expected), 0.0)
+    assert mx.max(err).item() <= 1e-5 * mx.max(mx.abs(mx.where(valid, expected, 0.0))).item()
+    assert mx.array_equal(_topk_sets(actual, 64), _topk_sets(expected, 64)).item()

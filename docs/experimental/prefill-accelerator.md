@@ -10,12 +10,14 @@ It suits a large model that fits on one Mac with fast memory (good for decoding)
 
 | Family | `model_type` | Notes |
 |---|---|---|
-| DeepSeek V4.1 | `deepseek_v41` | Engram rows are read on this Mac and sent with each chunk |
+| DeepSeek V4.1 | `deepseek_v41` | Checkpoints converted by oMLX (any oQ level), not the original one. Engram rows are read on this Mac and sent with each chunk |
 | GLM-5.3 Flash | `glm5_next` | Works with a DFlash drafter |
 | Qwen3.8 Flash-Next | `qwen4_exp` | PLE rows are read on this Mac and sent with each chunk |
+| Qwen4 35B | `qwen4_moe` | The same code as Qwen3.8 Flash-Next |
 | MiniMax M3 / M3.1 | `minimax_m3_vl` | Works with the DSpark drafter |
 | Qwen3.8 27B (Qwen3.5 architecture) | `qwen3_5` | Checkpoints served by the VLM engine. With a context window above the native one, prompts stay on this Mac when the helper holds an attention layer |
 | Inkling 2 Small | `inkling2` | Checkpoints served by the VLM engine; prompts with images stay on this Mac. Works with the DSpark drafter |
+| Muse Glimmer 1.5 30B | `muse_glimmer` | Tested with a 4-bit MLX conversion of the INT4 checkpoint. Works with a DFlash drafter |
 
 Measured on an M3 Ultra (512 GB) with an M5 Max over Thunderbolt 5, for a 64K-token prompt:
 
@@ -26,8 +28,9 @@ Measured on an M3 Ultra (512 GB) with an M5 Max over Thunderbolt 5, for a 64K-to
 | Qwen3.8 Flash-Next oQ4e | 1,310 tok/s | 3,670 tok/s | 2,860 tok/s |
 | MiniMax M3.1 Flash oQ4e | 300 tok/s | 570 tok/s | 390 tok/s |
 | Inkling 2 Small (NVFP4) | 410 tok/s | 580 tok/s | not measured |
+| Muse Glimmer 1.5 30B (4-bit) | 420 tok/s | 1,080 tok/s | not measured |
 
-Inkling 2 Small used its published checkpoint and the Code (Python) benchmark context; an M5 Max 128 GB holds 15 of its 48 layers. The 64 GB column keeps the helper to the layers a 64 GB M5 Max can hold, on the same GPU. A helper holding fewer layers takes a smaller share of each chunk, so models with large layers gain less from a smaller Mac.
+Inkling 2 Small used its published checkpoint and the Code (Python) benchmark context; an M5 Max 128 GB holds 15 of its 48 layers. Muse Glimmer used a 59K-token prompt. The 64 GB column keeps the helper to the layers a 64 GB M5 Max can hold, on the same GPU. A helper holding fewer layers takes a smaller share of each chunk, so models with large layers gain less from a smaller Mac.
 
 DeepSeek V4.1 and Qwen3.8 ran the helper's layers with INT8 Activation Prefill turned on. It changes numerics as it does on a single M5-series Mac. Greedy output matched the helper-off output on the tested prompts for DeepSeek V4.1 (INT8), GLM-5.3, and Qwen3.8 with 16-bit activations on the helper. MiniMax split and whole-model caches were identical on a partial checkpoint with 16-bit activations; MiniMax helper layers use INT8 Activation Prefill too when it is turned on.
 
@@ -62,10 +65,16 @@ The Cluster tab's Prefill Accelerator checks report which of these the Macs use.
 1. On both Macs, enable Distributed Inference and restart oMLX, then pair the two Macs in the Cluster tab.
 2. After pairing, choose **Prefill Accelerator** and run its checks (SSH, link, version, GPU memory, free disk, power).
 3. Open the model's settings, go to **Acceleration**, and choose the Mac under **Prefill Accelerator**.
-4. If the helper Mac lacks the model files, they are copied to `~/.omlx/prefill-helper/models` there. The copy starts on its own when at least 50 GB stays free. When deleting older copies there would keep 50 GB free, the row names them and **Delete and copy** removes them first. Otherwise the row shows the space left after copying and **Copy anyway** fills the disk past 50 GB. A model that does not fit at all is refused.
+4. If the helper Mac lacks the model files, they are copied to `~/.omlx/prefill-helper/models` there. The copy starts on its own when at least 50 GB stays free. When deleting older copies there would keep 50 GB free, the row names them and **Delete and copy** removes them first. Otherwise the row shows the space left after copying and **Copy anyway** fills the disk past 50 GB. A model that does not fit at all is refused. On **Auto**, for a model whose layers can read from the helper's SSD (see below), the files of its remaining layers follow in the background once the helper is ready. That can be most of the model; it stops where less than 50 GB would stay free, and the server log notes its start and end.
 5. When the model is loaded the helper starts, loads its layers and reports **Ready**. Long prompts then show "via <Mac>" in the prefill progress.
 
-**Layers on the helper** is **Auto** by default: each prompt is split by the measured speed of both Macs, and the measurements are kept per model and Mac so a restarted helper splits its first prompt the same way. A fixed number is available for testing.
+**Layers on the helper** is **Auto** by default. The helper loads every layer that fits, and each prompt is split by the measured speed of both Macs and the link, so a prompt can use fewer layers than the helper holds. The measurements are kept per model and Mac so a restarted helper splits its first prompt the same way. A fixed number asks for that many layers on every prompt instead of splitting by speed. More layers on the helper is not always faster, because the slower side of the split sets the pace: a fixed number above the one Auto picks can be slower than Auto.
+
+**Layers that do not fit.** On **Auto**, a helper Mac can run more layers than its memory holds. Some layers keep their weights in memory. The others read theirs from the helper's SSD into three shared buffers, which fill while earlier layers run. On a long prompt the helper then runs up to 8 chunks (at most 16,384 tokens) together, layer by layer, so each layer is read once for all of them. The output does not change.
+
+After each prompt, oMLX estimates how much time other numbers of layers would have saved and adds it up since that number was last behind. When one of them would have saved more time than a start of the helper takes, and at least 10% of the time of those prompts, oMLX restarts the helper with it. That can also mean going back to only the layers that fit. The next load starts with that number.
+
+This works for GLM-5.3, Qwen3.8 Flash-Next, Qwen3.8 27B, MiniMax M3 / M3.1 and Muse Glimmer 1.5 checkpoints in MLX format. On a helper Mac it leaves out oQh checkpoints and needs INT8 Activation Prefill and Float16 Activations off. A Linux helper does it from version 0.1.11 on, also on Windows, though not tested on a Windows machine yet.
 
 DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. **INT8 Activation Prefill** is off unless turned on there. On a Mac without INT8 tensor units (M4 and earlier), INT8 Activation Prefill applies only to the helper's layers, and changing it restarts the helper without reloading the model.
 
@@ -74,9 +83,10 @@ DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. *
 `omlx-cuda-helper` (`apps/omlx-cuda-helper/`) turns a Linux machine with NVIDIA GPUs into a helper. This Mac uses it like a helper Mac: choose it under **Prefill Accelerator** in the model's settings. Its README covers the build and the options. What differs from a helper Mac:
 
 - **No SSH and no oMLX on the helper.** The helper is a small daemon without a UI. Pair it in the Cluster tab with the 6-digit code it prints in its log; this Mac then drives it over a control channel that the pairing key protects. In the Cluster tab it has no Join button, because it can only be a prefill helper.
-- **Compatibility is per model family**, not per oMLX version. The checks list the families the helper serves and name the side to update when they disagree.
+- **Compatibility is per model family**, not per oMLX version. The checks list the families the helper serves and name the side to update when they disagree. A helper older than the one this oMLX comes with gets a warning with the update command.
 - **Two GPUs run as a pipeline.** Each GPU holds a range of layers. GPU memory decides how many layers the helper takes, and with it the speedup.
-- **Long prompts drop layers.** When the next chunk's cache would not fit in the helper's GPU memory, the helper drops its last layers one at a time and this Mac runs them from that chunk on. The helper loads them again while no prompt waits.
+- **Layers that do not fit** wait in the helper's RAM, and on its SSD when the RAM is too small. On **Auto** the helper starts with all layers it can bring to the GPU in time, once their files are there, instead of adding them after some prompts. Each prompt uses as many as save time. This also works on a GPU too small to keep any layer; the helper's README says how much memory each model needs. With two GPUs, the one with the faster PCIe link runs them. On DGX Spark the GPU shares the RAM, so they always come from the SSD. On Windows, Docker gets half of the PC's RAM by default; `memory` in `.wslconfig` raises it, see the helper's README.
+- **Long prompts drop layers.** When the next chunk's cache would not fit in the helper's GPU memory, the helper drops the layers the prompt does not use first, then its last layers one at a time, and this Mac runs them from that chunk on. The helper loads them again while no prompt waits.
 - **INT8 Activation Prefill** does not apply to the helper's layers.
 - **The link matters more.** The checks warn below 5 GbE. **Auto** measures the link and what each layer sends, uses fewer layers on a slow link, and keeps a prompt on this Mac when the transfer alone would take longer than prefilling here.
 - **A direct Ethernet cable** to the helper is used when it is faster than the network both machines share. It needs no addresses (the helper is reached at its IPv6 link-local address), but discovery and pairing run on the shared network, so the helper stays on it too.
@@ -84,7 +94,7 @@ DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. *
 Setup:
 
 1. On the machine with the NVIDIA GPU, start the helper with Docker. The Cluster tab shows the commands for Linux, Windows and DGX Spark under **Add a PC with an NVIDIA GPU**; building from source is described in the helper's README.
-2. In the Cluster tab, press **Pair** on the helper and type the code from its log (`docker logs omlx-helper`). On Windows the helper asks this Mac to pair instead, because Docker Desktop does not pass discovery through.
+2. In the Cluster tab, press **Pair** on the helper and type the code from its log (`docker logs omlx-helper`). On Windows the helper asks this Mac to pair instead, because Docker Desktop does not pass discovery through. If this Mac cannot reach the helper at the address it sees, start the helper with `--advertise-address <address this Mac can reach>`; the Mac keeps it when it answers as the helper.
 3. Run the Prefill Accelerator checks (control channel, link, model families, GPU memory, free disk).
 4. Choose the helper in the model's settings. Missing model files are copied over the control channel to the helper's models folder.
 
@@ -107,6 +117,8 @@ Inkling 2 Small (published NVFP4 checkpoint, Code (Python) benchmark context, Li
 | DGX Spark | 14 of 48 | 458 / 412 tok/s | 594 / 563 tok/s (+30% / +37%) | 95 KB |
 
 Each Inkling 2 layer takes 6.6 GiB, so the layers that stay on this Mac set the speed: per 2,048-token chunk the helper took 0.24 s (A6000) or 1.2 s (Spark) and this Mac 3.0 to 3.4 s.
+
+Muse Glimmer 1.5 30B at 4 bits fits on one RTX A6000 limited to 24 GB, 50 of its 52 layers in 13.4 GiB. **Auto** used 37 of them for a 59K-token prompt: 1,270 tok/s instead of 420 tok/s on this Mac alone, over 2.5 GbE.
 
 At 2.5 GbE the link was busy for about two thirds of each Qwen3.8 run and peaked at 308 MB/s. For DeepSeek V4.1, GLM-5.3 and MiniMax the layers that stay on this Mac set the speed, because only 10 to 22 of their layers fit in the two GPUs. On a slower link Auto uses fewer layers. It can keep DeepSeek V4.1 on this Mac there: most of the 45 KB each token sends is the boundary between layers (about 42 KB), which does not shrink when the helper takes fewer layers. Auto times a prompt on this Mac alone before it trusts a close call.
 
@@ -138,6 +150,13 @@ Each prompt is cut into a fixed chunk grid when it is admitted. For every chunk 
 Large lookup tables (DeepSeek V4.1 Engram, Qwen3.8 PLE) stay on this Mac. It reads each chunk's rows and sends them ahead, so the helper holds no table and reads nothing from its SSD.
 
 A benchmark waits up to 10 minutes for the helper to be ready, and an uploaded result names the helper's chip, memory, layers and link (never its name). Prompts shorter than 2,048 tokens and prompts with images prefill here. Other prompts queue for the helper in arrival order. If the helper disconnects or is stopped, the prompt continues here from the last finished chunk.
+
+## Measuring prefill speed
+
+- Prompts that go to the helper always prefill in chunks. The model's chunked prefill setting does not decide whether the helper runs.
+- The speed in the prefill progress is measured per chunk and moves from chunk to chunk. For a whole prompt, read the helper row in the model's settings ("last prompt N tokens in S s", `last_prompt` in `GET /admin/api/prefill-helper/models/{id}`) or run the built-in benchmark.
+- A repeated prompt hits the prefix cache and prefills only its new tokens. Check `usage.prompt_tokens_details.cached_tokens` in the response, or change the prompt between runs.
+- When the helper fails a prompt, this Mac logs `Prefill helper <name> left request <id> to this Mac: <reason>` and prefills the rest itself.
 
 ## On the helper Mac
 

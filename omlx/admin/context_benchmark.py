@@ -407,6 +407,7 @@ async def run_context_benchmark(run: ContextBenchmarkRun, engine_pool: Any) -> N
     """
     request = run.request
     overall_start = time.perf_counter()
+    leased = False
 
     try:
         # Phase 1: prepare — unload everything, load the target model.
@@ -425,7 +426,8 @@ async def run_context_benchmark(run: ContextBenchmarkRun, engine_pool: Any) -> N
                     )
 
         await _progress(run, "prepare", 0.4, f"Loading {request.model_id}...")
-        engine = await engine_pool.get_engine(request.model_id)
+        engine = await engine_pool.get_engine(request.model_id, _lease=True)
+        leased = True
         logger.info("Context bench: loaded %s", request.model_id)
 
         scheduler = _resolve_scheduler(engine)
@@ -748,6 +750,8 @@ async def run_context_benchmark(run: ContextBenchmarkRun, engine_pool: Any) -> N
         await _send_event(run, {"type": "result", "data": result})
 
         # Phase 6: cleanup — unload the bench model (throughput parity).
+        leased = False
+        await engine_pool.release_engine(request.model_id)
         try:
             await engine_pool._unload_engine(request.model_id)
             logger.info("Context bench: unloaded %s after run", request.model_id)
@@ -772,6 +776,8 @@ async def run_context_benchmark(run: ContextBenchmarkRun, engine_pool: Any) -> N
     except asyncio.CancelledError:
         run.status = "cancelled"
         run.error_message = "Context benchmark cancelled by user"
+        if leased:
+            await engine_pool.release_engine(request.model_id)
         await _send_event(run, {"type": "error", "message": run.error_message})
         with contextlib.suppress(Exception):
             await engine_pool._unload_engine(request.model_id)
@@ -780,6 +786,8 @@ async def run_context_benchmark(run: ContextBenchmarkRun, engine_pool: Any) -> N
         logger.error("Context bench error: %s", exc, exc_info=True)
         run.status = "error"
         run.error_message = str(exc)
+        if leased:
+            await engine_pool.release_engine(request.model_id)
         await _send_event(run, {"type": "error", "message": str(exc)})
         with contextlib.suppress(Exception):
             await engine_pool._unload_engine(request.model_id)

@@ -146,6 +146,30 @@ final class AppUpdaterTests: XCTestCase {
         }
     }
 
+    func testMountDMGMountsIntoTheDMGFolder() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-update-test-mount-\(UUID().uuidString)")
+        let source = tmpDir.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try Data("payload".utf8).write(to: source.appendingPathComponent("marker.txt"))
+        let dmg = tmpDir.appendingPathComponent("test.dmg")
+        let create = try UpdateInstaller.runProcess(
+            "/usr/bin/hdiutil",
+            arguments: ["create", "-quiet", "-srcfolder", source.path, "-format", "UDZO", dmg.path]
+        )
+        XCTAssertEqual(create.status, 0, "test setup: hdiutil create failed: \(create.stderr)")
+
+        let mountPoint = try AppUpdater.mountDMG(at: dmg)
+        defer { try? AppUpdater.unmountDMG(at: mountPoint) }
+
+        XCTAssertEqual(mountPoint, tmpDir.appendingPathComponent("mount", isDirectory: true))
+        XCTAssertEqual(
+            try String(contentsOf: mountPoint.appendingPathComponent("marker.txt"), encoding: .utf8),
+            "payload"
+        )
+    }
+
     func testVerifyAppSignatureRejectsUnsignedBundle() throws {
         let appURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("omlx-update-test-unsigned-\(UUID().uuidString).app")

@@ -9,12 +9,19 @@ import types
 from types import SimpleNamespace
 
 import pytest
-from mlx_lm.tokenizer_utils import TokenizerWrapper
+from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
 from mlx_lm.tool_parsers import json_tools, qwen3_coder
 
-from omlx.adapter.gemma4 import Gemma4OutputParserSession
+from omlx.adapter.gemma4 import (
+    _THINK_CLOSE,
+    _THINK_OPEN,
+    Gemma4OutputParserSession,
+)
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.api.tool_calling import parse_tool_calls
+from omlx.api.utils import _chat_template_supports_tool_role
+from omlx.patches.ernie5_5.processing import Processor
 
 
 class FakeDetokenizer:
@@ -127,6 +134,61 @@ def test_k2_reasoning_modes_and_tool_envelopes():
         assert clean == "answer"
         assert calls[0].function.name == "weather"
         assert json.loads(calls[0].function.arguments) == {"city": "Paris"}
+
+
+class ErnieTokenizer:
+    tokens = [
+        "<ernie:tool_call>",
+        "</ernie:tool_call>",
+        "<ernie:think>",
+        "</ernie:think>",
+        "Hi",
+        "\u0120",
+        "ok",
+        '<invoke\u0120name="weather"><parameter\u0120name="days">3</parameter></invoke>',
+    ]
+
+    def __len__(self):
+        return len(self.tokens)
+
+    def convert_ids_to_tokens(self, ids):
+        return [self.tokens[i] for i in ids]
+
+    def convert_tokens_to_ids(self, token):
+        return self.tokens.index(token) if token in self.tokens else -1
+
+    @property
+    def detokenizer(self):
+        return BPEStreamingDetokenizer(self)
+
+
+def test_ernie55_think_markers_and_tool_calls():
+    tokenizer = ErnieTokenizer()
+    Processor(tokenizer)
+    factory = detect_output_parser("ernie", tokenizer, {"model_type": "ernie5_5_moe"})
+    session = factory.create_session(tokenizer)
+    session.notify_prefilled_thought()
+    text = "".join(
+        session.process_token(token).stream_text for token in (4, 5, 3, 6, 0, 7, 1)
+    )
+    text += session.finalize().stream_text
+    call = '<invoke name="weather"><parameter name="days">3</parameter></invoke>'
+    assert text == f"Hi </think>ok<ernie:tool_call>{call}</ernie:tool_call>"
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "parameters": {"properties": {"days": {"type": "integer"}}},
+            },
+        }
+    ]
+    clean, calls = parse_tool_calls(text.split("</think>")[1], tokenizer, tools)
+    assert clean == "ok"
+    assert json.loads(calls[0].function.arguments) == {"days": 3}
+    broken = "ok<ernie:tool_call>not a call</ernie:tool_call>"
+    assert parse_tool_calls(broken, tokenizer, tools) == (broken, None)
+    assert _chat_template_supports_tool_role(tokenizer)
 
 
 class DeepSeekV4Tokenizer(CohereTokenizer):
@@ -260,7 +322,8 @@ class ByteFallbackTokenizer:
 
 
 class TestBailingHybridOutputParserSession:
-    def test_role_boundary_tokens_are_suppressed(self):
+    @pytest.mark.parametrize("model_type", ["bailing_hybrid", "bailing_moe_v3_vl"])
+    def test_role_boundary_tokens_are_suppressed(self, model_type):
         tokenizer = BailingHybridTokenizer(
             {
                 1: "Now I have ",
@@ -272,7 +335,7 @@ class TestBailingHybridOutputParserSession:
         factory = detect_output_parser(
             "Ling-3.0-flash-mxfp4",
             tokenizer,
-            {"model_type": "bailing_hybrid"},
+            {"model_type": model_type},
         )
 
         assert factory is not None
@@ -555,7 +618,7 @@ class TestGemma4OutputParserSession:
         full_stream = "".join(stream)
         full_visible = "".join(visible)
 
-        assert full_stream == "<think>\nreasoning</think>\nfinal answer"
+        assert full_stream == "<think>reasoning</think>final answer"
         assert full_visible == full_stream
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
@@ -574,7 +637,29 @@ class TestGemma4OutputParserSession:
             parts.append(session.process_token(token_id).stream_text)
         parts.append(session.finalize().stream_text)
 
-        assert "".join(parts) == "<think>\n</think>\nanswer"
+        assert "".join(parts) == "<think></think>answer"
+
+    def test_only_the_leading_thought_block_gets_think_tags(self):
+        token_map = {
+            1: "<|channel>thought\n",
+            2: "plan",
+            3: "<channel|>",
+            4: "Write <think> literally.",
+            5: "<|channel>thought\n",
+            6: "<channel|>",
+            7: "<|channel>thought\n",
+            8: " Late.",
+            9: "<channel|>",
+            10: "<|channel>thought\n",
+        }
+        session = Gemma4OutputParserSession(GemmaTokenizer(token_map))
+
+        results = [session.process_token(token_id) for token_id in token_map]
+        results.append(session.finalize())
+
+        expected = f"{_THINK_OPEN}plan{_THINK_CLOSE}Write <think> literally. Late."
+        assert "".join(r.stream_text for r in results) == expected
+        assert "".join(r.visible_text for r in results) == expected
 
     def test_partial_marker_across_tokens(self):
         token_map = {
@@ -593,7 +678,7 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nstep 1 and step 2</think>\ndone"
+        assert text == "<think>step 1 and step 2</think>done"
         assert "<|channel>thought" not in text
         assert "<channel|>" not in text
 
@@ -617,7 +702,7 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nreasoning</think>\nanswer"
+        assert text == "<think>reasoning</think>answer"
         assert "<turn|>" not in text
 
     def test_stray_close_marker_outside_thought_dropped(self):
@@ -641,7 +726,7 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nreasoning</think>\nanswermore"
+        assert text == "<think>reasoning</think>answermore"
         assert "<channel|>" not in text
 
     def test_prefilled_thought_closes_before_visible_content(self):
@@ -665,7 +750,7 @@ class TestGemma4OutputParserSession:
             parts.append(session.process_token(token_id).stream_text)
         parts.append(session.finalize().stream_text)
 
-        assert "".join(parts) == "reasoning</think>\nanswer"
+        assert "".join(parts) == "reasoning</think>answer"
 
     def test_stray_open_marker_inside_thought_dropped(self):
         """A nested ``<|channel>thought\\n`` while already inside a thought
@@ -688,9 +773,9 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nstep 1step 2</think>\nanswer"
-        assert text.count("<think>\n") == 1
-        assert text.count("</think>\n") == 1
+        assert text == "<think>step 1step 2</think>answer"
+        assert text.count("<think>") == 1
+        assert text.count("</think>") == 1
 
     def test_tool_call_markers_pass_through(self):
         """Tool-call markup must reach the buffered output text untouched so
@@ -881,6 +966,57 @@ class TestOutputParserFactory:
         assert final.tool_calls == [{"name": "lookup", "arguments": '{"query":"mlx"}'}]
         assert final.finish_reason == "tool_calls"
 
+    def test_minimax_m3_parser_flags_a_call_it_cannot_parse(self, monkeypatch):
+        module = types.ModuleType("mlx_vlm.tools.parsers.minimax_m3")
+
+        def parse_tool_call(text):
+            raise ValueError("MiniMax M3 tool invocation has invalid tag")
+
+        module.parse_tool_call = parse_tool_call
+        monkeypatch.setitem(sys.modules, "mlx_vlm.tools.parsers.minimax_m3", module)
+        ns = "]<]minimax[>["
+        tokenizer = CohereTokenizer(
+            {
+                1: "Let me validate the policy.",
+                2: f'{ns}<tool_call>{ns}<invoke name="validate">{ns}</invoke>'
+                f"{ns}</tool_call>",
+            }
+        )
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tokenizer,
+            {"model_type": "minimax_m3_vl"},
+        )
+        session = factory.create_session(tokenizer)
+        for token_id in (1, 2):
+            session.process_token(token_id)
+
+        assert session.finalize().tool_call_failed
+
+    @pytest.mark.parametrize(
+        "key", ["ec2:ResourceTag/lab:managed", "/index.html", "Order Date"]
+    )
+    def test_minimax_m3_parser_keeps_any_argument_key(self, key):
+        ns = "]<]minimax[>["
+        tokenizer = CohereTokenizer(
+            {
+                1: f'{ns}<tool_call>{ns}<invoke name="save">{ns}<files>'
+                f"{ns}<{key}>x{ns}</{key}>{ns}</files>{ns}</invoke>{ns}</tool_call>"
+            }
+        )
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tokenizer,
+            {"model_type": "minimax_m3_vl"},
+        )
+        session = factory.create_session(tokenizer)
+        session.process_token(1)
+
+        final = session.finalize()
+
+        assert final.finish_reason == "tool_calls"
+        assert json.loads(final.tool_calls[0]["arguments"]) == {"files": {key: "x"}}
+
     def test_minimax_m3_parser_normalizes_thinking_and_strips_eos(self):
         tokenizer = CohereTokenizer(
             {
@@ -934,7 +1070,7 @@ class TestOutputParserFactory:
         )
 
         assert factory.thinking_start_text == "<mm:think>"
-        assert factory.thinking_start_output_text == "<think>\n"
+        assert factory.thinking_start_output_text == "<think>"
         assert factory.thinking_end_text == "</mm:think>"
         assert factory.stop_token_ids == {200020}
 
@@ -949,7 +1085,7 @@ class TestOutputParserFactory:
         assert factory is not None
         assert factory.kind == "gemma4"
         assert factory.thinking_start_text == "<|channel>thought"
-        assert factory.thinking_start_output_text == "<think>\n"
+        assert factory.thinking_start_output_text == "<think>"
         assert factory.thinking_end_text == "<channel|>"
 
     def test_session_receives_model_path_when_provided(self, monkeypatch):
@@ -1530,6 +1666,13 @@ class TestMuseGlimmerOutputParserSession:
                 '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
                 '<atem:parameter name="zip">04524</atem:parameter>\n'
                 '<atem:parameter name="days">3</atem:parameter>\n'
+                '<atem:parameter name="timeout_ms">120000</atem:parameter>\n'
+                '<atem:parameter name="retry_ms">60000.0</atem:parameter>\n'
+                '<atem:parameter name="chat_id">9007199254740993.0</atem:parameter>\n'
+                '<atem:parameter name="ratio">.5</atem:parameter>\n'
+                '<atem:parameter name="opt_ms">60000.0</atem:parameter>\n'
+                '<atem:parameter name="any_ms">3.0</atem:parameter>\n'
+                '<atem:parameter name="version">1.0</atem:parameter>\n'
                 "</atem:invoke>\n</atem:function_calls>"
             ),
             4: "<|eot|>",
@@ -1544,6 +1687,15 @@ class TestMuseGlimmerOutputParserSession:
                         "properties": {
                             "zip": {"type": "string"},
                             "days": {"type": "integer"},
+                            "timeout_ms": {"type": "number"},
+                            "retry_ms": {"type": "number"},
+                            "chat_id": {"type": "number"},
+                            "ratio": {"type": "number"},
+                            "opt_ms": {"type": ["number", "null"]},
+                            "any_ms": {
+                                "anyOf": [{"type": "integer"}, {"type": "null"}]
+                            },
+                            "version": {"type": ["string", "number"]},
                         },
                     },
                 },
@@ -1555,9 +1707,53 @@ class TestMuseGlimmerOutputParserSession:
         _, _, stopped, final = self._run(session, [1, 2, 3, 4])
 
         assert stopped
-        args = json.loads(final.tool_calls[0]["arguments"])
-        assert args["zip"] == "04524"
-        assert args["days"] == 3
+        assert final.tool_calls[0]["arguments"] == (
+            '{"zip":"04524","days":3,"timeout_ms":120000,"retry_ms":60000,'
+            '"chat_id":9007199254740993,"ratio":0.5,"opt_ms":60000,"any_ms":3,'
+            '"version":1.0}'
+        )
+
+    @pytest.mark.parametrize(
+        ("emitted", "expected"),
+        [
+            ("bash.bash", "bash"),
+            ("bash.command", "bash.command"),
+            ("bash.", "bash"),
+            ("functions.bash", "bash"),
+            ("dup.dup", "dup.dup"),
+        ],
+    )
+    def test_dotted_name_maps_to_registered_bare_tool(self, emitted, expected):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                    },
+                },
+            }
+            for name in ("bash", "dup", "dup.dup")
+        ]
+        token_map = {
+            1: f"to={emitted}",
+            2: "<|message|>",
+            3: (
+                f'<atem:function_calls>\n<atem:invoke name="{emitted}">\n'
+                '<atem:parameter name="command">007</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            4: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        *_, final = self._run(session, [1, 2, 3, 4])
+
+        assert [call["name"] for call in final.tool_calls] == [expected]
+        if expected == "bash":
+            assert json.loads(final.tool_calls[0]["arguments"]) == {"command": "007"}
 
     def test_marker_split_across_tokens(self):
         token_map = {
@@ -1660,6 +1856,13 @@ class TestMuseGlimmerOutputParserSession:
     )
     def test_muse_spark_uses_channel_parser(self, model_name, model_config):
         factory = detect_output_parser(model_name, InklingTokenizer({}), model_config)
+        assert factory is not None
+        assert factory.kind == "muse_glimmer"
+
+    def test_text_only_muse_glimmer_uses_channel_parser(self):
+        factory = detect_output_parser(
+            "100", InklingTokenizer({}), {"model_type": "muse_glimmer_text"}
+        )
         assert factory is not None
         assert factory.kind == "muse_glimmer"
 

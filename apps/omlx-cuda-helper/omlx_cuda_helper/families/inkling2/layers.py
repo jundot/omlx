@@ -17,6 +17,7 @@ import mlx.core as mx
 
 from ... import checkpoint
 from ...tensors import Linear
+from ..qwen4_exp.kernels import gather_experts
 from . import kernels
 
 # ModelOpt NVFP4 tensor scale: amax / (FP8 E4M3 max * FP4 E2M1 max).
@@ -374,19 +375,8 @@ class Experts:
             return [a for a in own if a is not None]
 
         def __call__(self, x: mx.array, experts: mx.array) -> mx.array:
-            q = self.quant
-            return mx.gather_qmm(
-                x,
-                self.weight,
-                self.scales,
-                self.biases,
-                rhs_indices=experts,
-                transpose=True,
-                group_size=q["group_size"],
-                bits=q["bits"],
-                mode=q["mode"],
-                sorted_indices=True,
-            )
+            bank = self.weight, self.scales, self.biases, self.quant
+            return gather_experts(x, bank, experts)
 
     def __init__(self, w: dict, cfg: Config, specs: tuple = ()):
         self.cfg = cfg

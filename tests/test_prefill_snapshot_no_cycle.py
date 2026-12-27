@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 
+from omlx.patches.inkling2 import cache as window_cache
 from omlx.scheduler import Scheduler
 
 
@@ -115,3 +116,24 @@ def test_prefill_snapshot_extraction_still_evaluates_leaves():
     # mx.eval() on the leaves means reading them needs no further evaluation.
     assert keys.shape == (1, 1, 3, 2)
     assert values.shape == (1, 1, 3, 2)
+
+
+def test_prefill_snapshot_owns_only_the_reachable_window():
+    stub = _stub()
+    gc.collect()
+    mx.clear_cache()
+    before = mx.get_active_memory()
+
+    state = window_cache.ArraysCache(window=1024)
+    for step in range(40):
+        chunk = mx.full((1, 8, 32, 128), step, dtype=mx.float16)
+        window_cache.append(state, chunk, chunk)
+    _, extracted = Scheduler._extract_prefill_snapshot_states(stub, [state])
+    keys, values = extracted[0]["state"][:2]
+    del state, chunk
+    mx.synchronize()
+    held = mx.get_active_memory() - before
+
+    newest_1024 = [float(step) for step in range(8, 40) for _ in range(32)]
+    assert keys[0, 0, :, 0].tolist() == newest_1024
+    assert held - (keys.nbytes + values.nbytes) < 16 * 1024

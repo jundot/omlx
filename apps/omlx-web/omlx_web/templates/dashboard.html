@@ -33,8 +33,8 @@
             <!-- Status Main Tab -->
             {% include "dashboard/_status.html" %}
 
-            <!-- Cluster Main Tab: the v2 wizard is the sole dashboard flow. -->
-            {% include "dashboard/_cluster_v2.html" %}
+            <!-- Cluster Main Tab: the wizard is the sole dashboard flow. -->
+            {% include "dashboard/_cluster.html" %}
 
             <!-- Settings Main Tab -->
             {% include "dashboard/_settings.html" %}
@@ -63,7 +63,7 @@
          role="dialog" aria-modal="true" aria-labelledby="hf-mirror-modal-title"
          @keydown.tab="trapDialogFocus($event)"
          @cancel.prevent="showHfMirrorModal = false">
-        <div class="fixed inset-0 bg-black/50" @click="showHfMirrorModal = false"></div>
+        <div class="fixed inset-0 modal-scrim" @click="showHfMirrorModal = false"></div>
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-white rounded-2xl shadow-2xl max-w-md w-[28rem] overflow-hidden"
                  @click.stop>
@@ -114,7 +114,7 @@
 <script src="{{ static('js/marked.umd.js') }}"></script>
 <script src="{{ static('js/count_format.js') }}"></script>
 <script src="{{ static('js/usage.js') }}"></script>
-<script src="{{ static('js/cluster_v2.js') }}"></script>
+<script src="{{ static('js/cluster.js') }}"></script>
 <script src="{{ static('js/gridstack-all.js') }}"></script>
 <script src="{{ static('js/dashboard_layout.js') }}"></script>
 <script src="{{ static('js/logs.js') }}"></script>

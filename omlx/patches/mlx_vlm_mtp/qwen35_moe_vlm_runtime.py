@@ -35,6 +35,7 @@ in ``maybe_apply_pre_load_patches`` which satisfies that requirement.
 
 from __future__ import annotations
 
+import copy
 import logging
 import weakref
 from typing import Any
@@ -104,8 +105,18 @@ def _patch_text_config(q35moe_config: Any) -> None:
             instance.mtp_num_hidden_layers = int(
                 params.get("mtp_num_hidden_layers", 0) or 0
             )
+            raw_mtp_exp = params.get("mtp_num_experts", None)
+            instance.mtp_num_experts = (
+                int(raw_mtp_exp) if raw_mtp_exp is not None else None
+            )
+            raw_mtp_topk = params.get("mtp_num_experts_per_tok", None)
+            instance.mtp_num_experts_per_tok = (
+                int(raw_mtp_topk) if raw_mtp_topk is not None else None
+            )
         else:
             instance.mtp_num_hidden_layers = 0
+            instance.mtp_num_experts = None
+            instance.mtp_num_experts_per_tok = None
         return instance
 
     cls.from_dict = classmethod(patched_from_dict)
@@ -147,8 +158,19 @@ def _register_mtp_classes_for_vlm(q35moe_lang: Any) -> None:
             self.post_attention_layernorm = nn.RMSNorm(
                 args.hidden_size, eps=args.rms_norm_eps
             )
-            if int(getattr(args, "num_experts", 0) or 0) > 0:
-                self.mlp = SparseMoeBlock(args)
+            mtp_exp = getattr(args, "mtp_num_experts", None)
+            eff_exp = (
+                int(mtp_exp)
+                if mtp_exp is not None
+                else int(getattr(args, "num_experts", 0) or 0)
+            )
+            if eff_exp > 0:
+                mtp_args = copy.copy(args)
+                mtp_args.num_experts = eff_exp
+                mtp_topk = getattr(args, "mtp_num_experts_per_tok", None)
+                if mtp_topk is not None:
+                    mtp_args.num_experts_per_tok = int(mtp_topk)
+                self.mlp = SparseMoeBlock(mtp_args)
             else:
                 self.mlp = MoeMLP(args.hidden_size, args.intermediate_size)
 
@@ -188,8 +210,16 @@ def _register_mtp_classes_for_vlm(q35moe_lang: Any) -> None:
                 cache = [None] * len(self.layers)
 
             mask = create_attention_mask(fused, cache[0] if cache else None)
+            # mlx-vlm builds a single (3, 1, L) row from an int cache offset, but
+            # its fused MRoPE kernel reads one row per batch row.
+            offset = getattr(cache[0], "offset", 0) if cache else 0
+            position_ids = None
+            if isinstance(offset, int):
+                batch, length = fused.shape[:2]
+                positions = mx.arange(offset, offset + length)
+                position_ids = mx.broadcast_to(positions, (3, batch, length))
             for layer, c in zip(self.layers, cache):
-                fused = layer(fused, mask, c)
+                fused = layer(fused, mask, c, position_ids)
 
             return self.norm(fused)
 
@@ -217,13 +247,6 @@ def _patch_vlm_language_model(q35moe_lang: Any) -> None:
         from ..mlx_lm_mtp import is_mtp_active
 
         original_init(self, args, config)
-        # Attach MTPModule when the config declares MTP heads, so mlx-vlm's
-        # load_weights (which skips Model.sanitize for is_mlx_format
-        # checkpoints) can place the persisted mtp.* tensors. MTP speculative
-        # decode invocation is gated downstream by
-        # ``mlx_lm_mtp.batch_generator._is_mtp_eligible`` via the per-instance
-        # ``_omlx_mtp_decode_enabled`` marker.
-        #
         # Gated by ``is_mtp_attach_enabled()`` so checkpoints that declare
         # mtp_num_hidden_layers > 0 but ship no mtp.* weights (unsloth
         # Qwen3.6 UD MLX builds, issue #1426) don't trip strict load_weights
@@ -234,9 +257,8 @@ def _patch_vlm_language_model(q35moe_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
-            self.mtp = q35moe_lang.MTPModule(args)
         if self._omlx_mtp_decode_enabled:
+            self.mtp = q35moe_lang.MTPModule(args)
             # Depth-k chained drafting works on this path: mtp_forward
             # supports return_hidden below, and rollback uses mlx-vlm's
             # stock rollback_speculative_cache (native partial accepts).
@@ -513,7 +535,12 @@ def _patch_vlm_outer_model_sanitize(q35moe_outer: Any) -> None:
                 if f"{prefix}.switch_mlp.gate_proj.weight" in weights:
                     continue
                 if not _unfuse_layer_experts(weights, prefix):
-                    _stack_per_expert(weights, prefix, num_experts)
+                    mtp_exp = sum(
+                        k.startswith(f"{prefix}.experts.")
+                        and k.endswith(".gate_proj.weight")
+                        for k in weights
+                    )
+                    _stack_per_expert(weights, prefix, mtp_exp)
 
         norm_keys = (
             ".input_layernorm.weight",

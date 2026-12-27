@@ -1,6 +1,10 @@
 """Regression tests for admin speculative draft-model filters."""
 
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 def _dashboard_js() -> str:
@@ -62,3 +66,31 @@ def test_vlm_mtp_set_does_not_claim_muse_glimmer_assistant():
         "VLM_MTP_DRAFTER_CONFIG_MODEL_TYPES = new Set([", 1
     )[1].split("])", 1)[0]
     assert "muse_glimmer_assistant" not in vlm_mtp_set
+
+
+def test_dflash_draft_filter_accepts_backend_dflash_flag():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for dashboard behavior tests")
+    script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const context = {localStorage: {getItem: () => null}, window: {t: key => key}, console};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8'), context);
+const app = context.dashboard();
+assert.equal(app.isDflashDraftModel({
+    id: 'Muse-Glimmer-1.5-30B-assistant',
+    config_model_type: 'qwen3',
+    is_dflash_draft: true,
+}), true);
+"""
+    result = subprocess.run(
+        [node, "-e", script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

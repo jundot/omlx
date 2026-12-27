@@ -7,12 +7,14 @@ import json
 import shutil
 import socket
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 _NO_MEMORY = ("[N/A]", "[Not Supported]")
 # The OS and other apps of a machine whose GPU shares its RAM, as the host keeps.
 _OS_BYTES = 16 << 30
+_GEN4_LANE_BPS = 1.6e9
 
 
 def _run(*command: str) -> str:
@@ -25,7 +27,8 @@ def _run(*command: str) -> str:
 
 
 def gpus(only: list[int] | None = None) -> list[dict[str, Any]]:
-    """NVIDIA GPUs as {index, name, total, free, integrated}, sizes in bytes.
+    """NVIDIA GPUs as {index, name, total, free, integrated, link_bps}, sizes in
+    bytes.
 
     An integrated GPU (DGX Spark) has no memory of its own, so nvidia-smi
     reports none: it holds its layers in the system RAM, and its free memory
@@ -33,13 +36,14 @@ def gpus(only: list[int] | None = None) -> list[dict[str, Any]]:
     """
     out = _run(
         "nvidia-smi",
-        "--query-gpu=index,name,memory.total,memory.free",
+        "--query-gpu=index,name,memory.total,memory.free,"
+        "pcie.link.gen.max,pcie.link.width.current",
         "--format=csv,noheader,nounits",
     )
     found = []
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) != 4:
+        if len(parts) != 6:
             continue
         integrated = parts[2] in _NO_MEMORY
         try:
@@ -59,19 +63,38 @@ def gpus(only: list[int] | None = None) -> list[dict[str, Any]]:
                     "total": total,
                     "free": free,
                     "integrated": integrated,
+                    "link_bps": _link_bps(parts[4], parts[5]),
                 }
             )
     return found
 
 
+def _link_bps(generation: str, width: str) -> float:
+    try:
+        gen4_lanes = 2.0 ** (int(generation) - 4) * int(width) or 1.0
+    except ValueError:
+        gen4_lanes = 1.0
+    return gen4_lanes * _GEN4_LANE_BPS
+
+
+def smi_error() -> str:
+    """Why ``gpus`` found none; nvidia-smi writes its errors to stdout."""
+    return " ".join(_run("nvidia-smi", "-L").split())
+
+
+# What MLX does not count on a card: CUDA's context and the cuBLAS and cuDNN
+# work buffers, which grow with a long prompt.
+UNCOUNTED_BYTES = 2 << 30
+
+
 def memory_limit(gpu: dict[str, Any]) -> int:
     """Bytes a stage on *gpu* may hold before it hands a prompt back.
 
-    On an integrated GPU the OS keeps its share of the RAM.
+    On an integrated GPU that is the free RAM its layers were planned with.
     """
     if gpu.get("integrated"):
-        return max(0, gpu["total"] - _OS_BYTES)
-    return int(gpu["total"] * 0.95)
+        return gpu["free"]
+    return gpu["free"] - max(int(gpu["total"] * 0.05), UNCOUNTED_BYTES)
 
 
 def wsl() -> bool:
@@ -101,7 +124,11 @@ def memory() -> tuple[int, int]:
             values[key] = int(rest.split()[0]) << 10
     except (OSError, ValueError, IndexError):
         return 0, 0
-    return values.get("MemTotal", 0), values.get("MemAvailable", 0)
+    available = values.get("MemAvailable", 0)
+    with suppress(OSError, ValueError):
+        container_limit = int(Path("/sys/fs/cgroup/memory.max").read_text())
+        available = min(available, container_limit)
+    return values.get("MemTotal", 0), available
 
 
 def disk_free(path: Path) -> int:

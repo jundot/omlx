@@ -123,14 +123,13 @@ class TestPreflightOrRaise:
         )
         scheduler._memory_hard_limit_bytes = est.estimated - gb
         scheduler._memory_hot_cache_reserved_bytes = est.kv_exact + 4 * gb
-        # Up to the prompt's own KV may be its protected prefix, not credit.
         hot = [est.kv_exact + 2 * gb]
         monkeypatch.setattr(scheduler, "_hot_cache_cpu_bytes", lambda: hot[0])
 
         scheduler.preflight_or_raise(num_prompt_tokens=65536, request_id="r")
         assert scheduler.preflight_eviction_request(num_prompt_tokens=65536) is None
 
-        hot[0] = est.kv_exact + gb // 2
+        hot[0] = gb // 2
         with pytest.raises(PrefillMemoryExceededError):
             scheduler.preflight_or_raise(num_prompt_tokens=65536, request_id="r")
 
@@ -180,6 +179,7 @@ def _build_engine_with_stub_scheduler(engine_cls, scheduler):
     # The encoded length drives what we pass to preflight_or_raise.
     tokenizer.encode = MagicMock(return_value=list(range(110_000)))
     engine._tokenizer = tokenizer
+    engine._literal_media_pattern = None
 
     # Wrapper chain that _resolve_scheduler / preflight_chat traverse:
     #   engine._engine.engine.scheduler

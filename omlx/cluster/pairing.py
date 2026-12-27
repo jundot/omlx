@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Code-based cluster pairing and enrollment bridge (cluster v2, Module B).
+"""Code-based cluster pairing and enrollment bridge (Module B).
 
 Replaces the 3-step copy-paste relay (shared secret + key-exchange tokens in
 both directions) with an exo-style flow:
@@ -19,10 +19,9 @@ both directions) with an exo-style flow:
 5. The joiner polls ``/api/cluster/pair/status/{node_id}`` and unwraps the
    cluster key locally with the code only it possesses.
 
-``DELETE /api/cluster/devices/{node_id}`` unpairs: the device-store entry and
-the stored cluster key are removed, any legacy ``enrolled-nodes.json`` entry
-is dropped, and the SSH trust installed at approve time is revoked
-best-effort.
+``DELETE /admin/api/cluster/forget`` unpairs: the device-store entry and
+the stored cluster key are removed, and the SSH trust installed at approve
+time is revoked best-effort.
 
 Module A (identity + discovery) is built concurrently on another branch.
 Every interaction with it is feature-detected: a real ``DeviceRegistry`` /
@@ -38,6 +37,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -53,6 +53,7 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,7 +63,7 @@ from .registry import SSH_USER_PATTERN
 
 logger = logging.getLogger(__name__)
 
-# --- Pairing policy (from ops/notes/omlx_cluster_v2_spec.md, Module B) ------
+# --- Pairing policy (Module B) -----------------------------------------------
 
 CODE_DIGITS = 6
 CODE_TTL_SECONDS = 10 * 60
@@ -226,7 +227,7 @@ def coordinator_identity_tag(
     ).hexdigest()
 
 
-# --- Small persisted stores (same conventions as registry.py/enrollment.py) -
+# --- Small persisted stores (same conventions as registry.py) ---------------
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -371,8 +372,8 @@ class JsonDeviceStore:
     class is unused (``DeviceRegistryBridge`` adapts it instead).
 
     Pending (``awaiting_approval``) requests are deliberately NOT written
-    here: like enrollment.py join keys, they are memory-only so a restart
-    invalidates half-finished pairings.
+    here: they are memory-only so a restart invalidates half-finished
+    pairings.
     """
 
     def __init__(self, base_path: Path) -> None:
@@ -594,7 +595,7 @@ def load_node_identity(base_path: Path) -> dict[str, Any]:
     }
 
 
-# --- Pending requests (memory-only, like enrollment.py join keys) ------------
+# --- Pending requests (memory-only) -------------------------------------------
 
 
 @dataclass
@@ -614,6 +615,7 @@ class _PendingRequest:
     locked_until: float | None = None
     approving: bool = False
     cancel_token_hash: str | None = None
+    source_addr: str = ""
 
     def to_dict(self, now: float) -> dict[str, Any]:
         locked = self.locked_until is not None and self.locked_until > now
@@ -736,7 +738,8 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any
 
 
 def _default_http_get(url: str, timeout: float) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoPairingRedirects())
+    with opener.open(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -846,9 +849,6 @@ class PairingManager:
       :class:`DeviceRegistryBridge`), an object already speaking the
       device-store protocol, or ``None`` for the schema-compatible
       :class:`JsonDeviceStore` fallback.
-    * ``enrollment_store`` — the legacy ``ClusterEnrollmentStore``; consulted
-      on ``unpair`` so CUDA-enrolled entries with the same node_id are
-      dropped too.  Optional.
     * ``identity`` — dict with ``node_id``/``friendly_name``; default bridges
       to Module A's identity module (or the compatible local file).
     * ``enrollment_driver`` / ``revocation_driver`` — SSH TOFU trust
@@ -862,7 +862,6 @@ class PairingManager:
     def __init__(
         self,
         registry: Any = None,
-        enrollment_store: Any = None,
         *,
         base_path: Path | None = None,
         identity: dict[str, Any] | None = None,
@@ -888,7 +887,6 @@ class PairingManager:
             else load_node_identity(self.base_path)
         )
         self._devices = _coerce_device_store(registry, self.base_path)
-        self._enrollment_store = enrollment_store
         self._key_store = (
             key_store
             if key_store is not None
@@ -988,9 +986,9 @@ class PairingManager:
         if not host_key:
             # macOS creates host keys when sshd first accepts a connection.
             raise PairingRequestError(
-                "This Mac has no SSH host key yet. Turn on Remote Login in "
-                "System Settings > General > Sharing. If it is already on, run "
-                "ssh localhost once in Terminal to create the key, then retry."
+                f"{self.friendly_name} has no SSH host key yet. On that Mac, turn "
+                "on Remote Login in System Settings > General > Sharing, run "
+                "sudo ssh-keygen -A in Terminal, then retry."
             )
         return normalize_ssh_public_key(host_key)
 
@@ -1242,7 +1240,9 @@ class PairingManager:
 
     # -- coordinator side -----------------------------------------------------
 
-    def handle_join_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def handle_join_request(
+        self, payload: dict[str, Any], *, source: str | None = None
+    ) -> dict[str, Any]:
         """Register a joiner's pair/request as ``awaiting_approval``.
 
         The code itself never arrives — only a salted PBKDF2 verifier bound to
@@ -1300,6 +1300,13 @@ class PairingManager:
                 ) from exc
             if raw not in normalized_addrs:
                 normalized_addrs.append(raw)
+        if source is not None:
+            try:
+                ipaddress.ip_address(source.split("%", 1)[0])
+            except ValueError:
+                source = None
+            if source is not None and source not in normalized_addrs:
+                normalized_addrs.insert(0, source)
         if http_port is not None and not (1 <= int(http_port) <= 65535):
             raise PairingRequestError("join request http_port is out of range")
         if _agent_controlled(caps):
@@ -1350,6 +1357,7 @@ class PairingManager:
                 ssh_host_public_key=ssh_host_public_key,
                 created_at=now,
                 expires_at=now + CODE_TTL_SECONDS,
+                source_addr=source or "",
             )
             self._pending[node_id] = request
             self._denied.pop(node_id, None)
@@ -1367,6 +1375,33 @@ class PairingManager:
             now = self._clock()
             self._prune_pending(now)
             return [self._pending[key].to_dict(now) for key in sorted(self._pending)]
+
+    def _verified_join_addrs(self, pending: _PendingRequest) -> list[str]:
+        source = pending.source_addr
+        port = pending.http_port
+        if not port or not pending.addrs:
+            return [source] if source else []
+
+        def probe(address: str) -> bool:
+            return self._probe_join_addr(address, port, pending.node_id)
+
+        with ThreadPoolExecutor(max_workers=len(pending.addrs)) as pool:
+            verified = [
+                address
+                for address, ok in zip(pending.addrs, pool.map(probe, pending.addrs))
+                if ok
+            ]
+        if source and source not in verified:
+            verified.append(source)
+        return verified
+
+    def _probe_join_addr(self, address: str, port: int, node_id: str) -> bool:
+        host = f"[{address}]" if ":" in address else address
+        try:
+            reply = self._http_get(f"http://{host}:{port}/api/cluster/node_id", 3.0)
+        except (OSError, ValueError, http.client.HTTPException):
+            return False
+        return isinstance(reply, dict) and reply.get("node_id") == node_id
 
     def approve(self, node_id: str, code: str) -> dict[str, Any]:
         """Verify the displayed code, issue the cluster key, enroll the peer.
@@ -1435,6 +1470,7 @@ class PairingManager:
             # race an enrollment that has already passed code verification.
             pending.approving = True
 
+        addrs = self._verified_join_addrs(pending)
         agent = _agent_controlled(pending.caps)
         try:
             coordinator_material = self.local_ssh_material(ssh=not agent)
@@ -1462,7 +1498,7 @@ class PairingManager:
             "node_id": pending.node_id,
             "friendly_name": pending.friendly_name,
             "caps": pending.caps,
-            "addrs": list(pending.addrs),
+            "addrs": list(addrs),
             "http_port": pending.http_port,
             "ssh_public_key": pending.ssh_public_key,
             "ssh_host_public_key": pending.ssh_host_public_key,
@@ -1486,7 +1522,7 @@ class PairingManager:
             "friendly_name": pending.friendly_name,
             "caps": pending.caps,
             "paired_at": paired_at,
-            "last_addrs": list(pending.addrs),
+            "last_addrs": list(addrs),
             "http_port": pending.http_port,
             "state": "paired",
             "role": "peer",
@@ -1503,7 +1539,7 @@ class PairingManager:
             "coordinator_http_port": self.http_port,
             "coordinator_identity_tag": coordinator_tag,
             "peer_public_key": pending.ssh_public_key,
-            "addrs": list(pending.addrs),
+            "addrs": list(addrs),
             "paired_at": paired_at,
             "role": "peer",
         }
@@ -1534,7 +1570,7 @@ class PairingManager:
                     self._revocation_driver(
                         {
                             "peer_public_key": pending.ssh_public_key,
-                            "addrs": list(pending.addrs),
+                            "addrs": list(addrs),
                         }
                     )
             except Exception as rollback_exc:
@@ -1657,8 +1693,6 @@ class PairingManager:
 
         Registry removal is the trust anchor and happens first (fail-closed);
         SSH material retraction is best-effort and reported, never raised.
-        Also drops any legacy ``enrolled-nodes.json`` entry with the same
-        node_id so both trusted-node inventories stay in step.
         """
 
         with self._lock:
@@ -1675,13 +1709,6 @@ class PairingManager:
             self._key_store.remove(node_id)
         if not (removed_device or key_record or was_pending):
             raise PairingStateError("unknown device")
-
-        removed_enrollment = False
-        if self._enrollment_store is not None:
-            remove_node = getattr(self._enrollment_store, "remove_node", None)
-            if callable(remove_node):
-                with suppress(Exception):
-                    removed_enrollment = bool(remove_node(node_id))
 
         revocation: dict[str, Any] = {"authorized_key_removed": False, "errors": []}
         material = {
@@ -1703,7 +1730,6 @@ class PairingManager:
             detail={
                 "removed_device": removed_device,
                 "removed_key": key_record is not None,
-                "removed_enrollment": removed_enrollment,
                 "was_pending": was_pending,
             },
         )
@@ -1712,7 +1738,6 @@ class PairingManager:
             "unpaired": True,
             "removed_device": removed_device,
             "removed_key": key_record is not None,
-            "removed_enrollment": removed_enrollment,
             "was_pending": was_pending,
             "revocation": revocation,
         }
@@ -1744,7 +1769,7 @@ class PairingManager:
         }
 
 
-# --- Configured singleton (mirrors enrollment.py's configure/get pattern) ----
+# --- Configured singleton ----------------------------------------------------
 
 _manager_lock = threading.Lock()
 _configured_manager: PairingManager | None = None
@@ -1754,7 +1779,6 @@ def configure_pairing_manager(
     base_path: Path,
     *,
     registry: Any = None,
-    enrollment_store: Any = None,
     join_watch_s: float | None = 2.0,
     **kwargs: Any,
 ) -> PairingManager:
@@ -1768,7 +1792,6 @@ def configure_pairing_manager(
     with _manager_lock:
         _configured_manager = PairingManager(
             registry,
-            enrollment_store,
             base_path=base_path,
             join_watch_s=join_watch_s,
             **kwargs,

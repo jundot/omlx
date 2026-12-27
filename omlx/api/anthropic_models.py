@@ -48,7 +48,7 @@ class ContentBlockToolResult(BaseModel):
 
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: str | list[dict[str, Any]] | dict[str, Any] | list[Any] | Any
+    content: str | list[dict[str, Any]] | dict[str, Any] | list[Any] | Any = ""
     is_error: bool | None = None
     cache_control: dict[str, str] | None = None
 
@@ -214,6 +214,12 @@ class ThinkingConfig(BaseModel):
     budget_tokens: int | None = None
 
 
+class OutputConfig(BaseModel):
+    """Output options sent in the Anthropic ``output_config`` field."""
+
+    effort: str | int | float | None = None
+
+
 # =============================================================================
 # Request
 # =============================================================================
@@ -235,6 +241,7 @@ class MessagesRequest(BaseModel):
     tools: list[AnthropicTool] | None = None
     tool_choice: ToolChoice | dict[str, Any] | None = None
     thinking: ThinkingConfig | None = None
+    output_config: OutputConfig | None = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: dict[str, Any] | None = None
 
@@ -253,6 +260,7 @@ class TokenCountRequest(BaseModel):
     tools: list[AnthropicTool] | None = None
     tool_choice: ToolChoice | dict[str, Any] | None = None
     thinking: ThinkingConfig | None = None
+    output_config: OutputConfig | None = None
 
 
 class TokenCountResponse(BaseModel):

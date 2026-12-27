@@ -67,6 +67,10 @@ bool affine_qmm_packed_shape_matches(int packed_dim, int K, int bits) {
 
 constexpr const char* kNaxMetallibName = "omlx_quant_matmul_kernels_nax";
 
+bool half_tile(const array& x, const array& scales, int variant) {
+  return variant == 8 && x.dtype() == float16 && scales.dtype() == bfloat16;
+}
+
 // Set to false once loading the NAX metallib (or one of its pipelines) fails
 // so every later call degrades to the classic kernels without re-probing.
 std::atomic<bool> nax_qmm_runtime_ok{true};
@@ -183,8 +187,8 @@ class AffineQmmTPrimitive : public Primitive {
     if (x.dtype() != float16 && x.dtype() != bfloat16) {
       return true;
     }
-    if (weight.dtype() != uint32 || scales.dtype() != x.dtype() ||
-        biases.dtype() != x.dtype()) {
+    if (weight.dtype() != uint32 || biases.dtype() != scales.dtype() ||
+        (scales.dtype() != x.dtype() && !half_tile(x, scales, variant))) {
       return true;
     }
     if (x.ndim() < 2 || weight.ndim() != 2 || scales.ndim() != 2 ||
@@ -296,14 +300,20 @@ class AffineQmmTPrimitive : public Primitive {
         kname,
         "qwen35_q",
         bits_,
-        group_size_ == 128 ? "_affine_qmm128_t_" : "_affine_qmm_t_",
-        metal_type_name(x.dtype()),
-        "_bm_",
-        cfg.bm,
-        "_bk_",
-        cfg.bk,
-        "_bn_",
-        cfg.bn);
+        group_size_ == 128 ? "_affine_qmm128_t_" : "_affine_qmm_t_");
+    if (half_tile(x, scales, variant_)) {
+      kname += "half_tile";
+    } else {
+      concatenate(
+          kname,
+          metal_type_name(x.dtype()),
+          "_bm_",
+          cfg.bm,
+          "_bk_",
+          cfg.bk,
+          "_bn_",
+          cfg.bn);
+    }
 
     auto lib = d.get_library("omlx_quant_matmul_kernels", binary_dir());
     auto kernel = d.get_kernel(kname, lib);
@@ -406,8 +416,8 @@ array affine_qmm_t(
         << x.dtype() << ".";
     throw std::invalid_argument(msg.str());
   }
-  if (weight.dtype() != uint32 || scales.dtype() != x.dtype() ||
-      biases.dtype() != x.dtype()) {
+  if (weight.dtype() != uint32 || biases.dtype() != scales.dtype() ||
+      (scales.dtype() != x.dtype() && !half_tile(x, scales, variant))) {
     std::ostringstream msg;
     msg << "[quant_matmul.affine_q" << bits
         << "_qmm_t] expected uint32 weight and scale/bias dtype "
@@ -439,7 +449,7 @@ array affine_qmm_t(
   std::vector<array> inputs = {x, weight, scales, biases};
   return array(
       std::move(out_shape),
-      x.dtype(),
+      scales.dtype(),
       std::make_shared<AffineQmmTPrimitive>(
           stream, bits, variant, nax, nax_variant, group_size),
       std::move(inputs));

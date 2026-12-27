@@ -12,8 +12,9 @@ import logging
 
 import mlx.core as mx
 
-from ... import mx_linear
+from ... import mx_linear, oqh, trellis
 from ...tensors import unpack
+from ..qwen4_exp import kernels as expert_kernels
 from . import kernels, ops, quant
 from .config import Config, expert_bits
 
@@ -35,6 +36,9 @@ class Projection:
     An MXFP8 weight with FP8 input stays packed on GPUs with the block-scaled
     mma: its codes multiply the input's FP8 codes, which are the same products.
     Block.check_kernels unpacks it when the kernel does not reproduce them.
+
+    A trellis-coded weight (oQh version 2) stays coded and multiplies bf16
+    inputs, wide ones too, as the host's trellis linear does.
     """
 
     def __init__(
@@ -44,12 +48,16 @@ class Projection:
         config: Config,
         wide_input: bool = False,
     ):
-        weight = weights[f"{name}.weight"]
-        spec = config.quantized.get(name)
         self.quantize_input = False
         # (codes, scales) of a weight that runs on mx_linear.matmul.
         self.mx: tuple[mx.array, mx.array] | None = None
         self.weight_t = None
+        self.trellis = None
+        if trellis.is_trellis(weights, name):
+            self.trellis = trellis.Matrix(weights, name)
+            return
+        weight = weights[f"{name}.weight"]
+        spec = config.quantized.get(name)
         if spec is not None:
             self.quantize_input = bool(spec.get("quantize_input", True))
             self._packed = (
@@ -93,6 +101,8 @@ class Projection:
             rows = x.reshape(-1, x.shape[-1])
             y = mx_linear.matmul(*(codes or kernels.fp8_codes(rows)), *self.mx)
             return y.reshape(*x.shape[:-1], y.shape[-1])
+        if self.trellis is not None:
+            return self.trellis(x).astype(x.dtype)
         if self.quantize_input:
             x = _quantize(x) if quantized is None else quantized
         return ops.matmul(x, self.weight_t)
@@ -115,6 +125,8 @@ def _arrays(value):
         yield value
     elif isinstance(value, (Projection, ExpertBank, Block)):
         yield from _arrays(list(vars(value).values()))
+    elif isinstance(value, (trellis.Routed, trellis.Matrix)):
+        yield from value.parameters()
     elif isinstance(value, dict):
         yield from _arrays(list(value.values()))
     elif isinstance(value, (list, tuple)):
@@ -150,19 +162,27 @@ def _widen(weight: mx.array, bits: int, wide: int) -> mx.array:
 class ExpertBank:
     """One projection of every routed expert: dense [E, out, in] or packed.
 
-    A packed bank multiplies in the activation type with the expert kernel of MLX.
+    A packed bank multiplies in the activation type.
     """
 
     def __init__(self, weights: dict[str, mx.array], name: str, config: Config):
         self.weight = weights[f"{name}.weight"]
         self.spec = config.quantized.get(name)
         self.quantize_input = False
+        # oQh: rotated codes; the rows it reads are rotated, never FP8.
+        self.rotation = None
+        found = oqh.load_bank(weights, name)
+        if found is not None:
+            self.weight, self.scales, self.biases, self.quant, self.rotation = found
+            self.bits = self.quant["bits"]
+            return
         if self.spec is None:
             return
         self.quantize_input = bool(self.spec.get("quantize_input", True))
         self.scales = weights[f"{name}.scales"]
         self.biases = weights.get(f"{name}.biases")
         self.bits = expert_bits(self.spec)
+        self.quant = {"group_size": 32, **self.spec, "bits": self.bits}
         if self.bits != self.spec["bits"]:
             self.weight = _widen(self.weight, self.spec["bits"], self.bits)
         experts, rows = self.weight.shape[:2]
@@ -172,9 +192,8 @@ class ExpertBank:
     def _check_last_expert(self, name: str) -> None:
         """Raise unless the kernel reads the last expert from its own weights."""
         last = self.weight.shape[0] - 1
-        quant = {"group_size": 32, **self.spec, "bits": self.bits}
         biases = None if self.biases is None else self.biases[last]
-        dense = unpack(self.weight[last], self.scales[last], biases, quant)
+        dense = unpack(self.weight[last], self.scales[last], biases, self.quant)
         x = mx.random.normal((8, 1, dense.shape[-1]), key=mx.random.key(0))
         x = x.astype(dense.dtype)
         got = self(x, mx.full((8,), last, mx.uint32))
@@ -187,23 +206,17 @@ class ExpertBank:
                 "needs 64-bit expert offsets"
             )
 
+    def bank(self) -> tuple:
+        """(weight, scales, biases, quantization) as the expert kernel reads it."""
+        return self.weight, self.scales, self.biases, self.quant
+
     def __call__(self, x: mx.array, experts: mx.array) -> mx.array:
         """x [R, 1, in] through the expert of each row; ``experts`` ascends."""
+        if self.rotation is not None:
+            return oqh.bank_gather(x, self.bank(), experts)
         if self.spec is None:
             return x @ self.weight[experts].swapaxes(-1, -2)
-        out = mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.spec.get("group_size", 32),
-            bits=self.bits,
-            mode=self.spec["mode"],
-            sorted_indices=True,
-        )
-        return out.astype(x.dtype)
+        return expert_kernels.gather_experts(x, self.bank(), experts).astype(x.dtype)
 
 
 def _codes(x: mx.array) -> tuple[mx.array, mx.array]:
@@ -331,9 +344,37 @@ class Block:
                 self.i_k_norm = tensor("attn.indexer.k_norm.weight")
         self.gate_t = mx.contiguous(tensor("ffn.gate.weight").astype(mx.float32).T)
         self.gate_bias = tensor("ffn.gate.bias")
-        self.experts = [
-            ExpertBank(weights, f"{base}ffn.experts.{n}", c) for n in ("w1", "w3", "w2")
-        ]
+        # oQh: w1 | w3 as one bank for the expert kernel; w1 and w3 view it.
+        self.oqh_pair = None
+        self.oqh_kernel = False
+        self.trellis = None
+        self.experts = []
+        if trellis.is_trellis(weights, f"{base}ffn.experts.gate_up_proj"):
+            self.trellis = trellis.Routed(
+                *(
+                    trellis.load_experts(weights, f"{base}ffn.experts.{name}")
+                    for name in ("gate_up_proj", "down_proj")
+                ),
+                limit=c.swiglu_limit or None,
+            )
+        else:
+            self.experts = [
+                ExpertBank(weights, f"{base}ffn.experts.{n}", c)
+                for n in ("w1", "w3", "w2")
+            ]
+        if self.experts and self.experts[0].rotation is not None:
+            w1, w3, _ = self.experts
+            oqh.check_shared(w1, w3)
+            weight = mx.concatenate([w1.weight, w3.weight], axis=1)
+            scales = mx.concatenate([w1.scales, w3.scales], axis=1)
+            biases = None
+            if w1.biases is not None:
+                biases = mx.concatenate([w1.biases, w3.biases], axis=1)
+            self.oqh_pair = (weight, scales, biases, w1.quant)
+            inner = w1.weight.shape[1]
+            for bank, part in ((w1, slice(0, inner)), (w3, slice(inner, None))):
+                bank.weight, bank.scales = weight[:, part], scales[:, part]
+                bank.biases = None if biases is None else biases[:, part]
         # Set by check_kernels once the expert tile kernels reproduce gather_qmm;
         # "mx" for the block-scaled tiles.
         self.tiles: bool | str = False
@@ -512,6 +553,10 @@ class Block:
         order = mx.argsort(experts)
         experts, token = experts[order], order // k
         route_weights = weights.reshape(-1)[order]
+        if w1.rotation is not None:
+            return self._oqh_routed(flat, experts, token, route_weights), mx.argsort(
+                order
+            )
         if tiles == "mx":
             codes, scales = kernels.expert_gate_up_mx(
                 *(codes or kernels.fp8_codes(flat)),
@@ -543,11 +588,80 @@ class Block:
             routed = w2(y, experts)
         return routed, mx.argsort(order)
 
+    def _oqh_routed(self, flat, experts, token, route_weights):
+        """Routed rows [R, 1, D] of oQh banks, as the host computes them: rows
+        rotated, the activation times its route weight rounded to the
+        activation dtype, then rotated for w2."""
+        c = self.config
+        w1, w3, w2 = self.experts
+        rows = oqh.rotate(flat.astype(mx.bfloat16), *w1.rotation)
+        if self.oqh_kernel:
+            offsets = expert_kernels.expert_offsets(experts, w2.weight.shape[0])
+            act = expert_kernels.expert_gemm(
+                rows,
+                self.oqh_pair,
+                offsets,
+                token.astype(mx.uint32),
+                act=2 if c.swiglu_limit is None else 3,
+                limit=c.swiglu_limit,
+            )
+            hidden = oqh.scale_rotate(act, route_weights, *w2.rotation, mx.bfloat16)
+            return expert_kernels.expert_gemm(hidden, w2.bank(), offsets)[:, None]
+        routed_rows = rows[token][:, None]
+        y = _swiglu(
+            w1(routed_rows, experts),
+            w3(routed_rows, experts),
+            route_weights,
+            c.swiglu_limit,
+            False,
+        )
+        return w2(oqh.rotate(y.astype(mx.bfloat16), *w2.rotation), experts)
+
+    def _check_oqh(self) -> None:
+        """Take the expert kernel for oQh banks when it reproduces the banks
+        rebuilt dense on a sample of routes."""
+        c = self.config
+        _, _, w2 = self.experts
+        if not (
+            kernels.available()
+            and expert_kernels.expert_gemm_fits(self.oqh_pair, c.dim, True)
+            and expert_kernels.expert_gemm_fits(w2.bank(), c.moe_inter_dim, True)
+        ):
+            return
+        keys = mx.random.split(mx.random.key(5), 3)
+        flat = mx.random.normal((96, c.dim), key=keys[0]).astype(self.attn_norm.dtype)
+        shape = (96, c.n_activated_experts)
+        # The reference rebuilds the experts in use dense: keep them few.
+        count = min(c.n_routed_experts, 2 * c.n_activated_experts)
+        chosen = mx.random.randint(0, count, shape, key=keys[1])
+        weights = mx.random.uniform(0.1, 1.0, shape, key=keys[2])
+        want = self._routed(flat, flat, chosen, weights, False)[0]
+        self.oqh_kernel = True
+        try:
+            error = kernels.relative_error(
+                self._routed(flat, flat, chosen, weights, False)[0], want
+            )
+        except RuntimeError as failure:
+            error, self.oqh_kernel = float("inf"), False
+            logger.warning("DeepSeek V4.1 oQh expert kernel is off: %r", failure)
+        if not error <= _TILE_ERROR:
+            self.oqh_kernel = False
+            logger.warning(
+                "DeepSeek V4.1 oQh expert kernel is off: layer %d differs by %.2e",
+                self.layer,
+                error,
+            )
+
     def check_kernels(self) -> None:
         """Turn the expert tile kernels on when they reproduce gather_qmm on a
         sample of routes through this layer's banks; unpack an MXFP8 weight
         whose block-scaled matmul does not reproduce the unpacked product."""
         self._check_linears()
+        if self.trellis is not None:
+            return
+        if self.oqh_pair is not None:
+            self._check_oqh()
+            return
         w1, w3, _ = self.experts
         if not (
             kernels.available()
@@ -629,17 +743,17 @@ class Block:
         c, dtype = self.config, x.dtype
         flat = x.reshape(-1, x.shape[-1])
         chosen, weights = self.route(flat)
-        w1, w3, w2 = self.experts
         s1, s3, s2 = self.shared
         mx_tiles = self.tiles == "mx"
         quantizes = any(p.quantize_input and p.mx is None for p in (s1, s3)) or (
-            not mx_tiles and (w1.quantize_input or w3.quantize_input)
+            not mx_tiles and any(w.quantize_input for w in self.experts[:2])
         )
         # Quantization is row-local, so one round trip serves every route.
         xq = _quantize(flat) if quantizes else flat
         mx_shared = s1.mx is not None or s3.mx is not None
         codes = kernels.fp8_codes(flat) if mx_tiles or mx_shared else None
-        routed, inverse = self._routed(flat, xq, chosen, weights, self.tiles, codes)
+        if self.trellis is None:
+            routed, inverse = self._routed(flat, xq, chosen, weights, self.tiles, codes)
         y = _swiglu(
             s1(flat, xq, codes),
             s3(flat, xq, codes),
@@ -649,7 +763,11 @@ class Block:
         )
         # y is already quantized when the down projection asks for it.
         shared = s2(y, y)
-        if kernels.use_combine(dtype):
+        if self.trellis is not None:
+            rows, inverse = self.trellis(flat, chosen, weights.astype(mx.bfloat16))
+            routed = trellis.combine(rows, inverse, chosen.shape[-1])
+            out = (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(dtype)
+        elif kernels.use_combine(dtype):
             out = kernels.combine(routed, inverse, shared)
         else:
             out = ops.combine(routed, inverse, shared)

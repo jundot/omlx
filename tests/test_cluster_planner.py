@@ -13,6 +13,7 @@ from omlx.cluster.planner import (
     NodeBudget,
     PipelineAssignment,
     PlanningError,
+    _tensor_parallel_divisors,
     apply_pipeline_assignment,
     inspect_safetensors_layout,
     install_unequal_pipeline_plan,
@@ -58,6 +59,31 @@ def test_inspect_safetensors_layout_reads_headers_without_loading_tensors(tmp_pa
     assert layout.layer_weight_bytes == (500, 400)
     assert layout.total_weight_bytes == 1050
     assert layout.tensor_count == 5
+
+
+def test_inspect_safetensors_layout_reads_an_index_with_an_entry_per_expert_tensor(
+    tmp_path,
+):
+    _write_safetensors(
+        tmp_path / "model.safetensors",
+        [("model.layers.0.mlp.down_proj.weight", 300)],
+    )
+    weight_map = {
+        f"language_model.model.layers.{layer}.block_sparse_moe.experts.{expert}"
+        f".{projection}.{part}": "model.safetensors"
+        for layer in range(1, 93)
+        for expert in range(896)
+        for projection in ("w1", "w2", "w3")
+        for part in ("weight_packed", "weight_scale")
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}, indent=2)
+    )
+
+    layout = inspect_safetensors_layout(tmp_path)
+
+    assert layout.layer_weight_bytes == (300,)
+    assert layout.tensor_count == 1
 
 
 def test_inspect_safetensors_layout_rejects_offset_past_file(tmp_path):
@@ -660,6 +686,19 @@ def test_nemotron_h_quant_group_divisors_cap_tp_degree():
     assert not all(v % 4 == 0 for v in divisors)  # TP=4 rejected (58 % 4 != 0)
 
 
+def test_kimi_k31_tensor_degree_divides_the_kda_heads():
+    config = {
+        "model_type": "kimi_k31",
+        "text_config": {
+            "num_attention_heads": 96,
+            "num_key_value_heads": 96,
+            "linear_attn_config": {"num_heads": 64},
+        },
+    }
+
+    assert set(_tensor_parallel_divisors(config)) == {96, 64}
+
+
 def test_nemotron_h_divisors_omit_quant_groups_when_unquantized():
     """Without a quantization block there are no group-count constraints."""
 
@@ -710,6 +749,135 @@ def test_deepseek_v41_tensor_plan_keeps_the_shared_kv_head_whole():
     assert _supports_tensor_parallel(config)
     # 2304 / 64 = 36 expert groups allow four ranks, not eight.
     assert set(_tensor_parallel_divisors(config)) == {64, 8, 128, 36, 72}
+
+
+def _v41_split_layout():
+    """V4.1-shaped: 8 output groups, 36 expert blocks, 40 layers of 7 GiB."""
+
+    return ModelLayout(
+        source="v41",
+        fixed_weight_bytes=2 * GIB,
+        layer_weight_bytes=(7 * GIB,) * 40,
+        tensor_parallel_heads=64,
+        tensor_parallel_divisors=(64, 8, 36),
+        supports_tensor_parallel=True,
+        tensor_parallel_split_units=(8, 36),
+        tensor_parallel_split_bytes=(10 * GIB, 260 * GIB),
+    )
+
+
+def _studio_and_macbook(*extra):
+    return [
+        NodeBudget("studio", 243 * GIB, reserve_bytes=8 * GIB, rank=0),
+        NodeBudget("macbook", 121 * GIB, reserve_bytes=3 * GIB, rank=1),
+        *extra,
+    ]
+
+
+def test_deepseek_v41_auto_split_is_equal_only_while_equal_fits():
+    model = _v41_split_layout()
+    pair = [NodeBudget(n, 243 * GIB, rank=i) for i, n in enumerate("ab")]
+    auto = plan_hybrid(model, pair, tensor_parallel_size=2)
+    equal = plan_hybrid(model, pair, tensor_parallel_size=2, tensor_split="equal")
+    assert auto.plan_hash == equal.plan_hash
+    assert all("tensor_parallel_split" not in a.to_dict() for a in auto.assignments)
+
+    nodes = _studio_and_macbook()
+    with pytest.raises(PlanningError):
+        plan_hybrid(model, nodes, tensor_parallel_size=2, tensor_split="equal")
+    studio, macbook = plan_hybrid(model, nodes, tensor_parallel_size=2).assignments
+    attention, experts = studio.tensor_parallel_split
+    assert sum(attention) == 8 and sum(experts) == 36 and experts[0] > experts[1]
+    # Each rank holds the replicated part plus its own share of each axis.
+    replicated = sum(model.tensor_parallel_layer_bytes) - 270 * GIB
+    assert studio.layer_weight_bytes == (
+        replicated + 10 * GIB * attention[0] // 8 + 260 * GIB * experts[0] // 36
+    )
+    for item, node in zip((studio, macbook), nodes):
+        assert item.planned_weight_bytes <= node.usable_bytes
+        decoded = _assignment_from_dict(item.to_dict())
+        assert decoded.tensor_parallel_split == studio.tensor_parallel_split
+    assert ModelLayout.from_dict(model.to_dict()) == model
+
+
+@pytest.mark.parametrize(
+    ("split", "error"),
+    [
+        ({"attention": [5, 2], "experts": [25, 11]}, "totalling"),
+        ({"attention": [5, 3], "experts": [36, 0]}, "malformed"),
+        ({"attention": [1, 7], "experts": [6, 30]}, "does not fit"),
+    ],
+)
+def test_deepseek_v41_explicit_split_must_cover_and_fit_every_rank(split, error):
+    with pytest.raises((PlanningError, ValueError), match=error):
+        plan_hybrid(
+            _v41_split_layout(),
+            _studio_and_macbook(),
+            tensor_parallel_size=2,
+            tensor_split=split,
+        )
+
+
+def test_uneven_split_keeps_the_supported_tensor_parallel_degrees():
+    nodes = _studio_and_macbook(NodeBudget("mini", 121 * GIB, rank=2))
+    with pytest.raises(PlanningError, match="not divisible"):
+        plan_hybrid(_v41_split_layout(), nodes, tensor_parallel_size=3)
+
+
+@pytest.mark.parametrize(
+    ("modules", "oqh", "units"),
+    [
+        ({"ffn.shared_experts.w2": {"bits": 8, "mode": "mxfp8"}}, {}, (8, 36)),
+        # The fused decode MoE kernel reads two shared w2 groups per step.
+        ({"ffn.shared_experts.w2": {"bits": 8, "group_size": 64}}, {}, (8, 18)),
+        ({}, {"ffn.experts.w2": {"bits": 4, "block": 128, "group_size": 128}}, (8, 18)),
+        ({}, {"attn.wo_b": {"bits": 4, "block": 256, "group_size": 2048}}, ()),
+    ],
+)
+def test_deepseek_v41_split_blocks_follow_the_checkpoint_format(modules, oqh, units):
+    from omlx.cluster.planner import _tensor_split_units
+
+    def scoped(entries):
+        return {f"language_model.layers.0.{k}": v for k, v in entries.items()}
+
+    config = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "num_attention_heads": 64,
+            "o_groups": 8,
+            "o_lora_rank": 1024,
+            "moe_intermediate_size": 2304,
+        },
+        "omlx_deepseek_v41": {"quantized_modules": scoped(modules)},
+        **({"omlx_oqh": {"version": 1, "tensors": scoped(oqh)}} if oqh else {}),
+    }
+
+    assert _tensor_split_units(config) == units
+
+
+def test_inspection_measures_deepseek_v41_split_bytes(tmp_path):
+    text = {"num_attention_heads": 64, "o_groups": 8, "o_lora_rank": 1024}
+    text |= {"moe_intermediate_size": 2304, "num_hidden_layers": 2}
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "deepseek_v41", "text_config": text})
+    )
+    tensors = [("language_model.embed.weight", 100)]
+    for layer in range(2):
+        prefix = f"language_model.layers.{layer}."
+        tensors += [
+            (prefix + "attn.wq_b.weight", 10),
+            (prefix + "attn.wo_b.scales", 2),
+            (prefix + "attn.attn_sink", 1),
+            (prefix + "attn.wkv.weight", 5),
+            (prefix + "ffn.experts.w1.weight", 40),
+            (prefix + "ffn.shared_experts.w2.weight", 8),
+        ]
+    _write_safetensors(tmp_path / "model.safetensors", tensors)
+
+    layout = inspect_safetensors_layout(tmp_path)
+
+    assert layout.tensor_parallel_split_units == (8, 36)
+    assert layout.tensor_parallel_split_bytes == (2 * 13, 2 * 48)
 
 
 def test_tensor_plan_leaves_ssd_tables_out_of_rank_memory():

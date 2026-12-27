@@ -18,10 +18,14 @@ from mlx_lm.models.pipeline import PipelineMixin
 from mlx_lm.models.switch_layers import SwitchLinear
 
 from omlx.custom_kernels.attention import fast as attention_fast
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
+from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
 
+from ...oqh.trellis import TrellisExperts, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
+from ..m5_gather_qmm import split_gate_up_swiglu_rounded
 from . import decode_fused, growth
 from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
 from .activation import (
@@ -31,7 +35,7 @@ from .activation import (
 )
 from .cache import DeepseekV41Cache
 from .engram import Engram, NgramHash, build_compressed_token_map
-from .head import project_logits
+from .head import head_logits
 from .hyper_connection import (
     PROJECTION_WIDTH_MULTIPLE,
     fused_hc_post,
@@ -40,8 +44,7 @@ from .hyper_connection import (
     sinkhorn,
 )
 from .kernels import (
-    index_select,
-    packed_index_scores,
+    candidate_index_topk,
     packed_index_topk,
     packed_sparse_attention,
 )
@@ -116,12 +119,15 @@ def _rope_freqs_cached(d, base, original_seq_len, factor, beta_fast, beta_slow):
 
 
 def _rope_positions(positions):
-    if isinstance(positions, range):
+    """The _rope_table key of positions: (start, stop, step) of an arithmetic run with a
+    nonzero step, else ("at", *positions) (e.g. batched decode rows, which may repeat)."""
+    if isinstance(positions, range) and positions.step:
         return positions.start, positions.stop, positions.step
-    values = np.asarray(positions, np.int64).reshape(-1)  # host sync; callers pass ranges
-    if len(values) > 1 and np.all(np.diff(values) == values[1] - values[0]):
-        return int(values[0]), int(values[-1]) + int(values[1] - values[0]), int(values[1] - values[0])
-    return tuple(int(v) for v in values)
+    values = np.asarray(positions, np.int64).reshape(-1)  # host sync unless a list or range
+    step = int(values[1] - values[0]) if len(values) > 1 else 0
+    if step and np.all(np.diff(values) == step):
+        return int(values[0]), int(values[-1]) + step, step
+    return ("at", *(int(v) for v in values))
 
 
 @lru_cache(maxsize=32)   # a decode step or verify block needs one range per RoPE variant
@@ -131,7 +137,7 @@ def _rope_table(params, key):
     value lies within ~2^-29 relative of an fp32 midpoint. Computed once per position range
     and shared by every layer of the step."""
     freqs = _rope_freqs(*params)
-    pos = np.arange(*key) if len(key) == 3 else np.array(key)
+    pos = np.array(key[1:]) if key[0] == "at" else np.arange(*key)
     angles = (pos.astype(np.float32)[:, None] * freqs[None, :]).astype(np.float32).astype(np.float64)
     return mx.array(np.cos(angles).astype(np.float32)), mx.array(np.sin(angles).astype(np.float32))
 
@@ -150,9 +156,19 @@ def _rope_apply(x, cos, sin, inverse):
     return mx.concatenate([x[..., :-d], rotated.reshape(*x.shape[:-1], d).astype(x.dtype)], -1)
 
 
-def rope(x, positions, config, compressed, inverse=False, quantize=False, heads_major=False):
+def rope(
+    x,
+    positions,
+    config,
+    compressed,
+    inverse=False,
+    quantize=False,
+    heads_major=False,
+    groups=0,
+):
     """RoPE of x [B, L, ..., D] at positions; quantize: act_quant of the result; heads_major:
-    x is [B, H, L, D] and the result [B, L, H, D]."""
+    x is [B, H, L, D] and the result [B, L, H, D]. When groups > 0, returns grouped
+    [B, groups, L, (H / groups) * D] layout directly."""
     params = (
         config.rope_head_dim,
         config.compress_rope_theta if compressed else config.rope_theta,
@@ -166,16 +182,24 @@ def rope(x, positions, config, compressed, inverse=False, quantize=False, heads_
         mx.default_device() == mx.gpu
         and x.size
         and x.ndim >= 3
-        and (x.ndim == 4 or not heads_major)
+        and (x.ndim == 4 or (not heads_major and not groups))
         and x.shape[-1] % 32 == 0
         and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
         and cos.shape[0] == x.shape[2 if heads_major else 1]
     ):
-        return rope_activation(x, cos, sin, inverse, quantize, heads_major)
+        return rope_activation(
+            x, cos, sin, inverse, quantize, heads_major, groups=groups
+        )
     if heads_major:
         x = x.transpose(0, 2, 1, 3)
     out = _rope_apply(x, cos, sin, inverse)
-    return quantize_activation(out) if quantize else out
+    out = quantize_activation(out) if quantize else out
+    if groups > 0:
+        b, length, heads, dim = out.shape
+        return out.reshape(b, length, groups, (heads // groups) * dim).transpose(
+            0, 2, 1, 3
+        )
+    return out
 
 
 def candidate_block_ids(scores, lengths, count, block):
@@ -256,51 +280,49 @@ class Indexer(nn.Module):
             self.k_norm = RMSNorm(c.index_head_dim, c.norm_eps)
         self._config, self._layer = c, layer
 
-    def __call__(self, x, qr, latent, cache, shared, start, ratio, latent_start=None):
+    def update_keys(self, latent, cache, shared, start, end, ratio, dtype, latent_start=None):
+        """A kv-source layer's index keys of the rows start..end (cache[3], shared["index_k"]);
+        latent: their compressed rows (None when none completes)."""
+        c = self._config
+        if self._layer not in c.kv_source_layers:
+            return
+        # CED keeps the query path on the tail while the key path still
+        # spans the full chunk; latent_start marks that wider key origin.
+        kv_start = start if latent_start is None else int(latent_start)
+        kv_end = (
+            end
+            if latent_start is None
+            else kv_start + (0 if latent is None else latent.shape[1])
+        )
+        previous = cache[3]
+        previous = (
+            previous[:, : kv_start // ratio]
+            if previous is not None
+            else pack_activation(mx.zeros((1, 0, c.index_head_dim), dtype), bits=4)
+        )
+        if latent is not None:
+            pos = range(kv_start // ratio * ratio, kv_end // ratio * ratio, ratio)
+            key = pack_activation(
+                rope(self.k_norm(self.wk(latent)), pos, c, True), bits=4
+            )
+            previous = growth.append(cache, 3, previous, key, kv_start // ratio)
+        shared["index_k"] = cache[3] = previous
+
+    def candidate_rows(self, blocks):
+        """The candidate key ids [1, L, n * block] of candidate blocks [1, L, n] (-1 stays -1)."""
+        c = self._config
+        candidates = blocks[..., None] * c.candidate_block_size + mx.arange(
+            c.candidate_block_size
+        )
+        return mx.where(blocks[..., None] >= 0, candidates, -1).reshape(
+            1, blocks.shape[1], blocks.shape[-1] * c.candidate_block_size
+        )
+
+    def select(self, q, weights, shared, start, ratio):
+        """The selected compressed indices of the query rows q / weights from start."""
         c, layer = self._config, self._layer
-        end = start + x.shape[1]
-        if layer in c.kv_source_layers:
-            # CED keeps the query path on the tail while the key path still
-            # spans the full chunk; latent_start marks that wider key origin.
-            kv_start = start if latent_start is None else int(latent_start)
-            kv_end = (
-                end
-                if latent_start is None
-                else kv_start + (0 if latent is None else latent.shape[1])
-            )
-            previous = cache[3]
-            previous = (
-                previous[:, : kv_start // ratio]
-                if previous is not None
-                else pack_activation(
-                    mx.zeros((1, 0, c.index_head_dim), x.dtype), bits=4
-                )
-            )
-            if latent is not None:
-                pos = range(kv_start // ratio * ratio, kv_end // ratio * ratio, ratio)
-                key = pack_activation(
-                    rope(self.k_norm(self.wk(latent)), pos, c, True), bits=4
-                )
-                previous = growth.append(cache, 3, previous, key, kv_start // ratio)
-            shared["index_k"] = cache[3] = previous
         key = shared["index_k"]
-        q = self.wq_b(qr).reshape(1, x.shape[1], c.index_n_heads, c.index_head_dim)
-        q = quantize_activation(rope(q, range(start, end), c, True), bits=4)
-        # Reference: weights_proj(x) * scale is a tensor of the activation dtype (bf16).
-        weights = (
-            self.weights_proj(x)
-            * mx.array(c.index_head_dim**-0.5 * c.index_n_heads**-0.5, mx.float32)
-        ).astype(x.dtype).astype(mx.float32)
-        candidates = None
-        if 0 <= c.candidate_source_layer < layer:
-            blocks = shared["candidates"]
-            candidates = blocks[..., None] * c.candidate_block_size + mx.arange(
-                c.candidate_block_size
-            )
-            candidates = mx.where(blocks[..., None] >= 0, candidates, -1).reshape(
-                1, x.shape[1], blocks.shape[-1] * c.candidate_block_size
-            )
-        if candidates is None:
+        if not 0 <= c.candidate_source_layer < layer:
             idx, blocks = packed_index_topk(
                 q,
                 key,
@@ -316,15 +338,22 @@ class Indexer(nn.Module):
             if layer == c.candidate_source_layer:
                 shared["candidates"] = blocks
             return idx
-        scores = packed_index_scores(q, key, weights, start, ratio, candidates)
-        count = min(c.index_topk, scores.shape[-1])
-        if x.shape[1] <= 8:
-            return index_select(scores, count, candidates)
-        order = mx.argsort(-scores, axis=-1)[..., :count].astype(mx.int32)
-        valid = mx.take_along_axis(scores, order, axis=-1) > -float("inf")
-        idx = mx.take_along_axis(candidates, order, -1)
-        # Keep chronological order; invalid slots are masked by attention.
-        return mx.sort(mx.where(valid, idx, -1), axis=-1)
+        candidates = self.candidate_rows(shared["candidates"])
+        count = min(c.index_topk, candidates.shape[-1])
+        return candidate_index_topk(q, key, weights, start, ratio, candidates, count)
+
+    def __call__(self, x, qr, latent, cache, shared, start, ratio, latent_start=None):
+        c = self._config
+        end = start + x.shape[1]
+        self.update_keys(latent, cache, shared, start, end, ratio, x.dtype, latent_start)
+        q = self.wq_b(qr).reshape(1, x.shape[1], c.index_n_heads, c.index_head_dim)
+        q = quantize_activation(rope(q, range(start, end), c, True), bits=4)
+        # Reference: weights_proj(x) * scale is a tensor of the activation dtype (bf16).
+        weights = (
+            self.weights_proj(x)
+            * mx.array(c.index_head_dim**-0.5 * c.index_n_heads**-0.5, mx.float32)
+        ).astype(x.dtype).astype(mx.float32)
+        return self.select(q, weights, shared, start, ratio)
 
 
 class Attention(nn.Module):
@@ -361,19 +390,13 @@ class Attention(nn.Module):
             )
         return self.wq_a(x), self.wkv(x)
 
-    def __call__(self, x, cache, shared, start, ced_kv=None, ced_kv_start=None):
+    def __call__(
+        self, x, cache, shared, start, ced_kv=None, ced_kv_start=None, window_rows=0
+    ):
         c, layer = self._config, self._layer
-        ratio, length = c.compress_ratios[layer], x.shape[1]
-        positions = mx.arange(start, start + length)
-        rope_positions = range(start, start + length)
+        ratio = c.compress_ratios[layer]
         query, kv_input = self._input_projections(x)
-        qr = self.q_norm(query)
-        q = rope(
-            self.wq_b(qr).reshape(1, length, c.n_heads, c.head_dim),
-            rope_positions,
-            c,
-            bool(ratio),
-        )
+        rope_positions = range(start, start + x.shape[1])
         new = pack_activation(rope(self.kv_norm(kv_input), rope_positions, c, bool(ratio)))
         old = cache[1]
         # CED clears the stale window whenever bounded replay skips tokens.
@@ -383,14 +406,23 @@ class Attention(nn.Module):
         if verify_state is not None:
             verify_state["window"] = kv
         cache[1] = kv[:, -c.window_size :]
+        x, query, start = x[:, window_rows:], query[:, window_rows:], start + window_rows
+        length = x.shape[1]
+        if not length:
+            return None
+        positions = mx.arange(start, start + length)
+        rope_positions = range(start, start + length)
+        qr = self.q_norm(query)
+        unturned = self.wq_b(qr).reshape(1, length, c.n_heads, c.head_dim)
+        first = start + length - kv.shape[1]
         # List only the causal local window, including the current token.
         if start == 0:
             local = mx.maximum(positions[:, None] - c.window_size + 1, 0)
             local = local + mx.arange(min(length, c.window_size))
         else:
             local = positions[:, None] - c.window_size + 1 + mx.arange(c.window_size)
-        valid = (local >= max(0, start - old_len)) & (local <= positions[:, None])
-        idx = mx.where(valid, local - (start - old_len), -1)[None]
+        valid = (local >= first) & (local <= positions[:, None])
+        idx = mx.where(valid, local - first, -1)[None]
         pooled = mx.zeros((1, 0, c.head_dim // 2 + c.head_dim // 16), mx.uint8)
         ci = mx.zeros((1, length, 0), mx.int32)
         if ratio:
@@ -427,8 +459,9 @@ class Attention(nn.Module):
                     cache, 2, shared["kv"], compressed, kv_start // ratio
                 )
             ci, pooled = shared["idx"], shared["kv"]
+        turned = unturned[..., -c.rope_head_dim :]
         out = nax_packed_sparse_attention(
-            q,
+            unturned,
             kv,
             pooled,
             ci,
@@ -437,7 +470,10 @@ class Attention(nn.Module):
             start,
             ratio,
             c.window_size,
+            q_tail=rope(turned, rope_positions, c, bool(ratio)),
         )
+        if out is None:
+            q = rope(unturned, rope_positions, c, bool(ratio))
         if out is not None:
             heads_major = True
         elif (
@@ -468,10 +504,47 @@ class Attention(nn.Module):
         # "quantize/dequantize o before einsum", act_quant(o, 32, ue8m0, inplace=True) over
         # each group's values. At df42c109 it fed bf16 o to wo_a directly, as upstream oMLX did.
         # The 32-groups of a head's o equal those of o.reshape(1, length, o_groups, -1).
+        if (
+            "scales" in self.wo_a
+            and mx.default_device() == mx.gpu
+            and is_nax_available()
+        ):
+            grouped = rope(
+                out,
+                rope_positions,
+                c,
+                bool(ratio),
+                inverse=True,
+                quantize=True,
+                heads_major=heads_major,
+                groups=c.o_groups,
+            )
+            projected = mx.quantized_matmul(
+                grouped,
+                self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1),
+                self.wo_a.scales.reshape(c.o_groups, c.o_lora_rank, -1),
+                None,
+                transpose=True,
+                group_size=self.wo_a.group_size,
+                bits=self.wo_a.bits,
+                mode=self.wo_a.mode,
+            )
+            return self.wo_b(projected.transpose(0, 2, 1, 3).reshape(1, length, -1))
         grouped = rope(
             out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
         ).reshape(1, length, c.o_groups, -1)
-        weight = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
+        weight = self.wo_a.weight
+        if "scales" in self.wo_a:
+            weight = mx.dequantize(
+                weight,
+                self.wo_a.scales,
+                None,
+                group_size=self.wo_a.group_size,
+                bits=self.wo_a.bits,
+                mode=self.wo_a.mode,
+                dtype=mx.bfloat16,
+            )
+        weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
 
@@ -499,6 +572,19 @@ class Expert(nn.Module):
             isinstance(p, QuantizedProjection) and p.quantize_input
             for p in (self.w1, self.w3)
         )
+
+    def sorted_rows(self, x, row_map, indices, weights):
+        if mx.default_device() != mx.gpu or not all(
+            isinstance(p, QuantizedProjection) and p.quantize_input and "bias" not in p
+            for p in (self.w1, self.w3, self.w2)
+        ):
+            return None
+        hidden = split_gate_up_swiglu_rounded(
+            self.w1, self.w3, x, row_map, indices, weights, self._limit
+        )
+        if hidden is None:
+            return None
+        return self.w2.project_quantized(hidden, indices, True)
 
     def __call__(
         self,
@@ -690,16 +776,53 @@ class Expert(nn.Module):
         return project(self.w2, y.astype(dtype))
 
 
+BOS_SINK_EXPERTS = {
+    15: (355,),
+    16: (3,),
+    18: (147,),
+    20: (180,),
+    21: (320,),
+    22: (121,),
+    23: (268,),
+    24: (339,),
+    25: (244,),
+    26: (170,),
+    27: (223,),
+    28: (7,),
+    29: (18, 243),
+    30: (50,),
+    31: (370,),
+    33: (332,),
+    34: (344,),
+    35: (282, 316, 364),
+    37: (290,),
+}
+
+
 class Gate(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, layer):
         super().__init__()
         self.weight = mx.zeros((c.n_routed_experts, c.dim))
         self.bias = mx.zeros((c.n_routed_experts,))
         if c.vision_enabled:
             self.bias_vl = mx.zeros((c.n_routed_experts,))
         self._config = c
+        sinks = BOS_SINK_EXPERTS.get(layer) if c.bos_sink_guard else None
+        if sinks:
+            self._sink_penalty = (
+                mx.zeros((c.n_routed_experts,)).at[mx.array(sinks)].add(-1e4)
+            )
 
-    def __call__(self, x, image_mask):
+    def routing_bias(self):
+        if "_sink_penalty" not in self:
+            return self.bias
+        bias = getattr(self, "_routing_bias", None)
+        if bias is None:
+            bias = self.bias + self._sink_penalty
+            object.__setattr__(self, "_routing_bias", bias)
+        return bias
+
+    def __call__(self, x, image_mask, sequence_start=False):
         c = self._config
         raw = (x.astype(mx.float32) @ self.weight.astype(mx.float32).T) / c.gate_temp
         scores = (
@@ -714,6 +837,11 @@ class Gate(nn.Module):
         bias = self.bias
         if image_mask is not None and "bias_vl" in self:
             bias = mx.where(image_mask[..., None], self.bias_vl, bias)
+        if "_sink_penalty" in self:
+            penalty = self._sink_penalty
+            if sequence_start:
+                penalty = mx.where(mx.arange(x.shape[-2])[:, None] > 0, penalty, 0.0)
+            bias = bias + penalty
         idx = mx.argsort(-(scores + bias), axis=-1)[..., : c.n_activated_experts]
         weights = mx.take_along_axis(scores, idx, -1)
         if c.norm_topk_prob and c.n_activated_experts > 1:
@@ -722,17 +850,44 @@ class Gate(nn.Module):
 
 
 class MoE(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, layer=None):
         super().__init__()
         self.gate, self.experts, self.shared_experts = (
-            Gate(c),
+            Gate(c, layer),
             Expert(c, True),
             Expert(c),
         )
         self._a8_min_tokens = c.a8_prefill_min_tokens if c.a8_prefill else None
 
-    def __call__(self, x, image_mask):
-        idx, weights = self.gate(x, image_mask)
+    def trellis_block(self):
+        """The trellis experts with the shared expert folded into their launches, or None."""
+        block = getattr(self, "_trellis_block", None)
+        if block is None:
+            shared = self.shared_experts
+            block = (
+                isinstance(self.experts, TrellisExperts)
+                and fold_shared(
+                    self.experts,
+                    (shared.w1, shared.w3, shared.w2),
+                    self.gate._config.n_activated_experts,
+                )
+            ) or False
+            object.__setattr__(self, "_trellis_block", block)
+        return block or None
+
+    def __call__(self, x, image_mask, sequence_start=False, *, routing=None):
+        idx, weights = (
+            self.gate(x, image_mask, sequence_start) if routing is None else routing
+        )
+        if isinstance(self.experts, TrellisExperts):
+            block = self.trellis_block()
+            if block is not None:
+                return block(x, idx, weights)
+            routed = self.experts(x, idx, scores=weights, weighted_sum=True)
+            shared = self.shared_experts(x)
+            return (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(
+                x.dtype
+            )
         routed_quantized = self.experts.quantizes_input
         shared_quantized = self.shared_experts.quantizes_input
         # Quantization is row-local; reuse it before routing duplicates token rows.
@@ -754,16 +909,19 @@ class MoE(nn.Module):
                 else None
             )
             if routed is None:
-                selected = routed_input.reshape(-1, x.shape[-1])[order // shape[-1]][
-                    :, None, :
-                ]
-                routed = self.experts(
-                    selected,
-                    flat[order],
-                    weights.reshape(-1)[order],
-                    sorted_indices=True,
-                    input_quantized=routed_quantized,
-                )
+                rows = routed_input.reshape(-1, 1, x.shape[-1])
+                row_map, ids = order // shape[-1], flat[order]
+                sorted_weights = weights.reshape(-1)[order]
+                if routed_quantized and isinstance(self.experts, Expert):
+                    routed = self.experts.sorted_rows(rows, row_map, ids, sorted_weights)
+                if routed is None:
+                    routed = self.experts(
+                        rows[row_map],
+                        ids,
+                        sorted_weights,
+                        sorted_indices=True,
+                        input_quantized=routed_quantized,
+                    )
             shared = shared_expert_a8(self.shared_experts, x) if a8 else None
             if shared is None:
                 shared = self.shared_experts(
@@ -836,12 +994,15 @@ _prefill_cache_scope_saved = None
 
 
 @contextmanager
-def _prefill_cache_scope():
+def _prefill_cache_scope(tokens=256):
     """Bound the allocator pool for one wide-prefill layer loop."""
     global _prefill_cache_scope_depth, _prefill_cache_scope_saved
     with _prefill_cache_scope_lock:
         if _prefill_cache_scope_depth == 0:
-            _prefill_cache_scope_saved = mx.set_cache_limit(_prefill_cache_limit())
+            limit = _prefill_cache_limit()
+            if tokens < 256:
+                limit = max(limit // 2, min(limit, int(mx.get_cache_memory())))
+            _prefill_cache_scope_saved = mx.set_cache_limit(limit)
         _prefill_cache_scope_depth += 1
     try:
         yield
@@ -946,7 +1107,7 @@ class Block(nn.Module):
     def __init__(self, c, layer):
         super().__init__()
         self._config = c
-        self.attn, self.ffn = Attention(c, layer), MoE(c)
+        self.attn, self.ffn = Attention(c, layer), MoE(c, layer)
         self.attn_norm, self.ffn_norm = (
             RMSNorm(c.dim, c.norm_eps),
             RMSNorm(c.dim, c.norm_eps),
@@ -963,6 +1124,27 @@ class Block(nn.Module):
         group = self._tensor_group
         return x if group is None else mx.distributed.all_sum(x, group=group)
 
+    def attend(self, x, cache, shared, start, tail=None):
+        rows = x.shape[1]
+        if tail is None or tail >= rows:
+            return self.sum_ranks(self.attn(x, cache, shared, start))
+        span = min(self._config.ced_span(tail), rows)
+        if span < rows:
+            cache[1] = None
+        _keep_ids(shared, tail)
+        full = {}
+        if hasattr(self.attn, "compressor"):
+            full = dict(ced_kv=x, ced_kv_start=start)
+        out = self.attn(
+            x[:, -span:],
+            cache,
+            shared,
+            start + rows - span,
+            window_rows=span - tail,
+            **full,
+        )
+        return out if out is None else self.sum_ranks(out)
+
     def __call__(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
         if (
             ced_tail is None
@@ -970,6 +1152,7 @@ class Block(nn.Module):
             and h.shape[0] == 1
             and h.shape[1] == 1
             and getattr(cache, "_mtp_verify_state", None) is None
+            and ("_sink_penalty" not in self.ffn.gate or start > 0)
             and decode_fused.supported(self, self._config)
         ):
             return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
@@ -980,60 +1163,19 @@ class Block(nn.Module):
             and getattr(cache, "_mtp_verify_state", None) is not None
         ):
             return decode_fused.decode_block_verify(self, h, pre, cache, shared, start, self._config)
-        ced_kv = ced_kv_start = None
-        if ced_tail is not None:
-            # CED bounded replay: queries, SWA KV and MoE run on the tail
-            # only. The midpoint CSA2 layer still projects global KV from the
-            # full encoder-final hidden states it receives as ced_kv.
-            tail = min(int(ced_tail), h.shape[1])
-            full_len = h.shape[1]
-            if hasattr(self.attn, "compressor"):
-                ap, ao, ac = hc_mixes(
-                    h,
-                    self.hc_attn_fn,
-                    self.hc_attn_scale,
-                    self.hc_attn_base,
-                    self._config,
-                )
-                x = hc_pre_norm(
-                    h, pre, self.attn_norm.weight, self.attn_norm.eps
-                )
-                ced_kv, ced_kv_start = x, start
-                ap, ao, ac = ap[:, -tail:], ao[:, -tail:], ac[:, -tail:]
-            else:
-                h, pre = h[:, -tail:], pre[:, -tail:]
-                ap, ao, ac = hc_mixes(
-                    h,
-                    self.hc_attn_fn,
-                    self.hc_attn_scale,
-                    self.hc_attn_base,
-                    self._config,
-                )
-                x = hc_pre_norm(
-                    h, pre, self.attn_norm.weight, self.attn_norm.eps
-                )
-            # Bounded replay skipped every position before the tail, so the
-            # stored window is non-contiguous with these queries: drop it.
-            cache[1] = None
-            h, pre, x = h[:, -tail:], pre[:, -tail:], x[:, -tail:]
-            if image_mask is not None:
-                image_mask = image_mask[:, -tail:]
-            start = start + full_len - tail
-        else:
-            ap, ao, ac = hc_mixes(
-                h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
-            )
-            x = hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
-        h = hc_post(
-            self.sum_ranks(
-                self.attn(
-                    x, cache, shared, start, ced_kv=ced_kv, ced_kv_start=ced_kv_start
-                )
-            ),
-            h,
-            ao,
-            ac,
+        x = hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
+        attended = self.attend(x, cache, shared, start, ced_tail)
+        if attended is None:
+            return h, pre
+        rows = attended.shape[1]
+        start += h.shape[1] - rows
+        h = h[:, -rows:]
+        if image_mask is not None:
+            image_mask = image_mask[:, -rows:]
+        ap, ao, ac = hc_mixes(
+            h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
+        h = hc_post(attended, h, ao, ac)
         fp, fo, fc = hc_mixes(
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
@@ -1042,6 +1184,7 @@ class Block(nn.Module):
                 self.ffn(
                     hc_pre_norm(h, ap, self.ffn_norm.weight, self.ffn_norm.eps),
                     image_mask,
+                    start == 0,
                 )
             ),
             h,
@@ -1051,7 +1194,46 @@ class Block(nn.Module):
         return h, fp
 
 
+def _keep_ids(shared, rows):
+    for name in ("idx", "candidates"):
+        if name in shared:
+            shared[name] = shared[name][:, -rows:]
+
+
+def _join_ids(held, rows):
+    width = rows.shape[-1] - held.shape[-1]
+    if width:
+        held = mx.pad(held, [(0, 0), (0, 0), (0, width)], constant_values=-1)
+    return mx.concatenate([held, rows], 1)
+
+
+def _ced_decoder_input(h, pre, cache, mid, shared, length, tail, skip):
+    held = cache[mid].pending()
+    if held is not None:
+        length += held[0].shape[1]
+        keep = tail - h.shape[1]
+        if keep:
+            h = mx.concatenate([held[0][:, -keep:], h], 1)
+            pre = mx.concatenate([held[1][:, -keep:], pre], 1)
+            shared["idx"] = _join_ids(held[2][:, -keep:], shared["idx"])
+            if "candidates" in shared:
+                shared["candidates"] = _join_ids(
+                    held[3][:, -keep:], shared["candidates"]
+                )
+    if length > tail:
+        for layer in cache[mid + 1 :]:
+            layer[1] = None
+    if skip:
+        candidates = shared.get("candidates", mx.zeros((1, 0, 0), mx.int32))
+        cache[mid].set_pending((h, pre, shared["idx"], candidates))
+    elif held is not None:
+        cache[mid].set_pending(None)
+    return h, pre
+
+
 class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
+    bounds_prefill_pool = True
+
     def __init__(self, config):
         super().__init__()
         self._config = config
@@ -1090,6 +1272,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if self._config.engram_layer_ids:
             self._hasher = NgramHash(self._config, token_map)
 
+    @property
+    def repacked_bytes(self):
+        return sum(getattr(layer.attn, "_woa_saved_bytes", 0) for layer in self.layers)
+
     def make_cache(self):
         return [
             DeepseekV41Cache(
@@ -1109,6 +1295,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         return next(
             (i for i, layer in stage if i > layer_id and "engram" in layer), None
         )
+
+    def _start_engram(self, stage, hashes, tables=None):
+        ids = list(self._config.engram_layer_ids)
+        embeds = [(layer.engram.embed, ids.index(i)) for i, layer in stage if "engram" in layer]
+        return all(hasattr(embed, "start") and embed.start(hashes[:, :, ix]) for embed, ix in embeds[:tables])
 
     def prefetch_engram(self, next_ids, current_ids, cache=None):
         """Start the next prefill chunk's first Engram table while this chunk runs.
@@ -1179,38 +1370,99 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if current_ids_are_empty:
             current.submit(embed, ids)
         else:
-            following.submit_carry(embed, ids)
+            following.submit_carry(
+                embed, ids, defer=self._next_engram(stage, first) is not None
+            )
 
-    def _stage_output(self, h, pre, skip_logits):
+    def _streams(self, ids):
+        h = mx.repeat(self.embed(ids)[..., None, :], self._config.hc_mult, -2)
+        return h, mx.broadcast_to((mx.arange(self._config.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+
+    def _stage_output(self, h, pre, skip_logits, shared):
         """Hand the stage to the next rank, then logits from rank 0's hidden."""
         if self.pipeline_rank != 0:
             _send_stage(h, pre, self.pipeline_rank - 1)
-        x = self.norm(hc_pre(h, pre))
+        x = decode_fused.output_norm(self.norm, h, pre, shared, self._config)
+        if x is None:
+            x = self.norm(hc_pre(h, pre))
         if self.pipeline_size > 1:
             x = _gather_stage(x)
-        return x if skip_logits else project_logits(x, self.head.weight)
+        return x if skip_logits else head_logits(self.head, x)
 
-    def _batched_decode_ok(self, input_ids, cache, masks, inputs_embeds, capture, kwargs):
+    def _batched_decode_ok(self, shape, cache, masks, inputs_embeds, capture, kwargs):
         """One token per request at a valid position, through supported fused layers.
 
         Batches wider than the fused kernels are split into MAX_BATCH-row chunks.
         """
-        b_n = input_ids.shape[0]
+        b_n, width = shape
         if not (
-            input_ids.shape[1] == 1
+            width == 1
             and b_n >= 2
             and inputs_embeds is None
-            and not capture
             and kwargs.get("mtp_verify_states") is None
             and not kwargs.get("_ced_prefill", False)
         ):
             return False
+        if capture:
+            targets = set(self._config.dspark_target_layer_ids)
+            if (
+                not targets
+                or self.pipeline_size > 1
+                or not targets <= {i for i, _ in self._stage()}
+            ):
+                return False
         if masks is not None and not bool(np.all(np.asarray(masks))):
             return False
         # A pending decoder replay runs on its row in the per-row path.
         if any(item.has_pending() for item in cache):
             return False
+        if self._config.bos_sink_guard and any(
+            cache[0].extract(row).empty() for row in range(b_n)
+        ):
+            return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
+
+    def _decoder_rows(self, layer, ced_tail, trims, skip_logits):
+        c = self._config
+        if ced_tail is None or layer < c.n_layers // 2:
+            return None
+        if skip_logits and layer == c.n_layers - 1:
+            return 0
+        return c.ced_tail(layer) if trims else ced_tail
+
+    def _restore_pending(self, rc, mid, length, ced_tail):
+        current = rc[mid]
+        replay = current.deferred
+        if replay is None:
+            return
+        if ced_tail is not None and length >= ced_tail:
+            for layer in rc[mid + 1 :]:
+                layer[1] = None
+            current.deferred = None
+            return
+        tokens, step = replay.tokens, replay.step
+        offset = current.size() - len(tokens)
+        temporary = self.make_cache()
+        if replay.previous:
+            for item, state, live in zip(temporary, replay.previous, rc, strict=True):
+                item.cache = list(state)
+                ratio = item.compress_ratio
+                rows = offset // ratio if ratio else 0
+                for slot in (2, 3):
+                    item[slot] = live[slot][:, :rows]
+        for start in range(0, len(tokens), step):
+            if replay.guard is not None:
+                replay.guard(step, offset + start)
+            self._forward(
+                mx.array([tokens[start : start + step]]),
+                cache=temporary,
+                skip_logits=True,
+                _ced_prefill=True,
+                next_prefill_tokens=step,
+            )
+            mx.eval([layer.state for layer in temporary])
+        current.set_pending(temporary[mid].pending())
+        current.deferred = None
 
     def _replay_decoder(self, rc, stage, mid, capture=False):
         """Run the decoder layers on the window a CED chunk skipped, so their
@@ -1224,15 +1476,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             "idx": idx,
             "candidates": candidates,
         }
-        captured = {}
-        for j in range(mid + 1, len(stage)):
-            i, layer = stage[j]
-            if capture and i in self._config.dspark_target_layer_ids:
-                captured[i] = mx.mean(h, axis=2)
-            h, pre = layer(h, pre, rc[j], shared, start, None, ced_tail=h.shape[1])
-            mx.async_eval(h, pre)
+        captured, end = {}, start + h.shape[1]
+        trims = h.shape[1] == self._config.ced_tail()
+        with _prefill_cache_scope(0):
+            lagged = (h, pre)
+            for j in range(mid + 1, len(stage)):
+                i, layer = stage[j]
+                if capture and i in self._config.dspark_target_layer_ids:
+                    captured[i] = mx.mean(h, axis=2)
+                tail = self._config.ced_tail(i) if trims else h.shape[1]
+                if j == len(stage) - 1:
+                    tail = 0
+                h, pre = layer(
+                    h, pre, rc[j], shared, end - h.shape[1], None, ced_tail=tail
+                )
+                mx.async_eval(h, pre)
+                mx.eval(*lagged)
+                lagged = (h, pre)
         rc[mid].set_pending(None)
-        return captured
+        return {i: rows[:, -h.shape[1] :] for i, rows in captured.items()}
 
     def _stages_decode_fused(self):
         """Whether the fused decode supports the layers of every stage.
@@ -1255,7 +1517,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             self._fused_stages = agreed
         return agreed
 
-    def _forward_decode_batched(self, input_ids, cache, skip_logits=False):
+    def _forward_decode_batched(self, input_ids, cache, skip_logits=False, capture=False):
         """_forward for B single-token requests with weights shared within each chunk.
 
         Same per-request semantics as the row loop below (positions, caches, Engram history,
@@ -1267,20 +1529,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         c = self._config
         b_n = input_ids.shape[0]
         if b_n > decode_fused.MAX_BATCH:
-            results, rows = [], [[] for _ in cache]
+            results, hiddens, rows = [], [], [[] for _ in cache]
             for start in range(0, b_n, decode_fused.MAX_BATCH):
                 end = min(start + decode_fused.MAX_BATCH, b_n)
                 chunk = [
                     DeepseekV41Cache.merge([item.extract(r) for r in range(start, end)])
                     for item in cache
                 ]
-                results.append(self._forward_decode_batched(input_ids[start:end], chunk, skip_logits))
+                out = self._forward_decode_batched(input_ids[start:end], chunk, skip_logits, capture)
+                if capture:
+                    out, hidden = out
+                    hiddens.append(hidden)
+                results.append(out)
                 for i, item in enumerate(chunk):
                     rows[i].extend(item.extract(r) for r in range(end - start))
             for item, updated in zip(cache, rows):
                 item.adopt_rows(updated)
                 item.advance(1)
-            return mx.concatenate(results, axis=0)
+            logits = mx.concatenate(results, axis=0)
+            return (logits, mx.concatenate(hiddens, axis=0)) if capture else logits
         rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
         starts = []
         for rc in rcs:
@@ -1290,15 +1557,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             starts.append(start)
         hashes, histories = None, None
         if self._hasher is not None:
-            per_row = [self._hasher(input_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
+            host_ids = np.asarray(input_ids)
+            per_row = [self._hasher(host_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
             hashes = np.concatenate([p[0] for p in per_row], 0)
             histories = [p[1] for p in per_row]
-        h = self.embed(input_ids)
-        h = mx.repeat(h[..., None, :], c.hc_mult, -2)
-        pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+        h, pre = self._streams(input_ids)
         if self.pipeline_rank < self.pipeline_size - 1:
             h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
         shareds = [{} for _ in range(b_n)]
+        captured = {}
         engram_ids = list(c.engram_layer_ids)
         stage = self._stage()
         shared_rows = getattr(self, "mtp_shared_verify_rows", None)
@@ -1322,11 +1589,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             self.layers[following].engram.embed,
                             hashes[:, :, engram_ids.index(following)],
                         )
+                if capture and i in c.dspark_target_layer_ids:
+                    captured[i] = mx.mean(h, axis=2)
                 h, pre = decode_fused.decode_block_nb(
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c, together
                 )
                 # Submit each layer: the GPU runs it while the next one is built.
-                mx.async_eval(h, pre)
+                decode_fused.submit(h, pre, shareds[0])
                 for r in range(b_n):
                     rc = rcs[r]
                     rc[j][0] = mx.array([starts[r] + 1], mx.int32)
@@ -1343,10 +1612,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             elif slot == 3:
                                 empty = pack_activation(empty, 4)
                             rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
-        logits = self._stage_output(h, pre, skip_logits)
+        logits = self._stage_output(h, pre, skip_logits, shareds[0])
         for i, item in enumerate(cache):
             item.adopt_rows([rcs[r][i] for r in range(b_n)])
             item.advance(1)
+        if capture:
+            return logits, mx.concatenate([captured[i] for i in c.dspark_target_layer_ids], axis=-1)
         return logits
 
     def _batched_verify_ok(self, input_ids, cache, masks, inputs_embeds, kwargs):
@@ -1385,12 +1656,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 item._mtp_verify_state = state
         hashes, histories = None, None
         if self._hasher is not None:
-            per_row = [self._hasher(input_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
+            host_ids = np.asarray(input_ids)
+            per_row = [self._hasher(host_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
             hashes = np.concatenate([p[0] for p in per_row], 0)
             histories = [p[1] for p in per_row]
-        h = self.embed(input_ids)
-        h = mx.repeat(h[..., None, :], c.hc_mult, -2)
-        pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+        h, pre = self._streams(input_ids)
         if self.pipeline_rank < self.pipeline_size - 1:
             h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
         shareds = [{} for _ in range(b_n)]
@@ -1421,7 +1691,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 h, pre = decode_fused.decode_block_verify_nb(
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c
                 )
-                mx.async_eval(h, pre)
+                decode_fused.submit(h, pre, shareds[0])
                 for r in range(b_n):
                     rc = rcs[r]
                     rc[j][0] = mx.array([starts[r] + r_n], mx.int32)
@@ -1438,7 +1708,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             elif slot == 3:
                                 empty = pack_activation(empty, 4)
                             rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
-        logits = self._stage_output(h, pre, skip_logits)
+        logits = self._stage_output(h, pre, skip_logits, shareds[0])
         for rc in rcs:
             for item in rc:
                 del item._mtp_verify_state
@@ -1451,6 +1721,339 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return logits, mx.concatenate([captured[i] for i in c.dspark_target_layer_ids], axis=-1)
         return logits
 
+    def _finalize_cache_layer(self, item, new_end, dtype, history=None):
+        c = self._config
+        item[0] = mx.array([new_end], mx.int32)
+        if history is not None:
+            item[6] = mx.array(history, mx.int64)
+        for slot in range(1, 7):
+            if item[slot] is None:
+                width = c.index_head_dim if slot == 3 else c.head_dim
+                empty = mx.zeros((1, 0, width), dtype)
+                if slot == 1:
+                    empty = pack_activation(empty)
+                elif slot == 2:
+                    empty = pack_activation(empty, 4, 16, True)
+                elif slot == 3:
+                    empty = pack_activation(empty, 4)
+                item[slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
+
+    def _packed_block(self, layer, j, i, h, pre, active, rc, shared_rows, ced_mid):
+        c = self._config
+        exact_min = max(32, -(-4 * c.n_routed_experts // c.n_activated_experts))
+
+        if i >= ced_mid and any(tail is not None for *_, tail in active):
+            x = hc_pre_norm(h, pre, layer.attn_norm.weight, layer.attn_norm.eps)
+            attn_parts, h_parts, new_active = [], [], []
+            cursor = 0
+            for r, b, e, st, tail in active:
+                rows = c.ced_tail(i) if tail == c.ced_tail() else tail
+                attn_parts.append(
+                    layer.attend(x[:, b:e], rc[r][j], shared_rows[r], st, rows)
+                )
+                keep = attn_parts[-1].shape[1]
+                h_parts.append(h[:, e - keep : e])
+                new_active.append((r, cursor, cursor + keep, st + e - b - keep, tail))
+                cursor += keep
+            h = mx.concatenate(h_parts, axis=1)
+            attn_out = mx.concatenate(attn_parts, axis=1)
+            active = new_active
+            ap, ao, ac = hc_mixes(
+                h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
+            )
+        else:
+            ap, ao, ac = hc_mixes(
+                h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
+            )
+            x = hc_pre_norm(h, pre, layer.attn_norm.weight, layer.attn_norm.eps)
+            attn_out = mx.concatenate(
+                [
+                    layer.attn(x[:, b:e], rc[r][j], shared_rows[r], st)
+                    for r, b, e, st, _ in active
+                ],
+                axis=1,
+            )
+
+        h = hc_post(attn_out, h, ao, ac)
+        fp, fo, fc = hc_mixes(
+            h, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, c
+        )
+        fx = hc_pre_norm(h, ap, layer.ffn_norm.weight, layer.ffn_norm.eps)
+        if len(active) == 1:
+            ffn_out = layer.ffn(fx, None, active[0][3] == 0)
+        elif all(e - b >= exact_min for _, b, e, _, _ in active):
+            gates = [
+                layer.ffn.gate(fx[:, b:e], None, st == 0) for _, b, e, st, _ in active
+            ]
+            idx = mx.concatenate([g[0] for g in gates], axis=1)
+            weights = mx.concatenate([g[1] for g in gates], axis=1)
+            ffn_out = layer.ffn(fx, None, routing=(idx, weights))
+        else:
+            ffn_out = mx.concatenate(
+                [layer.ffn(fx[:, b:e], None, st == 0) for _, b, e, st, _ in active],
+                axis=1,
+            )
+        h = hc_post(ffn_out, h, fo, fc)
+        return h, fp, active
+
+    def _forward_packed(
+        self,
+        input_ids,
+        cache,
+        batch,
+        *,
+        skip_logits,
+        capture,
+        ced_prefill,
+        prime_decoder,
+    ):
+        c = self._config
+        stage = self._stage()
+        if not skip_logits:
+            raise ValueError("Packed prefill requires skip_logits=True")
+        if self.pipeline_size != 1 or stage[0][1]._tensor_group is not None:
+            raise ValueError("Packed prefill requires a single unsharded rank")
+        if c.engram_layer_ids and self._hasher is None:
+            raise ValueError(
+                "DeepSeek V4.1 requires its tokenizer-derived Engram token map"
+            )
+        num_rows = len(batch.rows)
+        rc = [[cache[j].caches[r] for j in range(len(stage))] for r in range(num_rows)]
+        for r in range(num_rows):
+            for i, item in enumerate(rc[r], self.start_idx):
+                ratio = c.compress_ratios[i] if i in c.kv_source_layers else 0
+                if item.compress_ratio is None:
+                    item.compress_ratio = ratio
+                elif item.compress_ratio != ratio:
+                    raise ValueError("DeepSeek V4.1 cache compression layout mismatch")
+
+        ced_mid = c.n_layers // 2
+        mid = ced_mid - self.start_idx
+        targets = c.dspark_target_layer_ids
+        prime_dec = bool(prime_decoder and targets and min(targets) > ced_mid)
+        orig_starts, orig_lens = [], []
+        skip_decoder_rows, out_lens = [], []
+        replayed_rows = [None] * num_rows
+        captured_rows = [{} for _ in range(num_rows)]
+        active = []
+        for r, (row, (begin, end)) in enumerate(zip(batch.rows, batch.spans)):
+            length = end - begin
+            ced_chunk = bool(c.ced_prefill and ced_prefill and length > c.window_size)
+            ced_tail = c.ced_tail() if ced_chunk else None
+            skip_dec = bool(
+                ced_tail is not None
+                and (not capture or prime_dec)
+                and (row.next_prefill_tokens or 0) > c.window_size
+            )
+            self._restore_pending(rc[r], mid, length, ced_tail)
+            if rc[r][mid].has_pending() and not ced_chunk:
+                replayed_rows[r] = self._replay_decoder(rc[r], stage, mid, prime_dec)
+            start = rc[r][0].size()
+            if any(item.size() != start for item in rc[r]):
+                raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
+            orig_starts.append(start)
+            orig_lens.append(length)
+            skip_decoder_rows.append(skip_dec)
+            last_rows = length if ced_tail is None else c.ced_tail(c.n_layers - 1)
+            out_lens.append(min(last_rows, length))
+            active.append((r, begin, end, start, ced_tail))
+
+        h = mx.repeat(self.embed(input_ids)[..., None, :], c.hc_mult, -2)
+        pre = mx.broadcast_to(
+            (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
+        )
+        engram_ids = list(c.engram_layer_ids)
+        row_hashes, row_histories = [None] * num_rows, [None] * num_rows
+        if self._hasher is not None:
+            for r, (begin, end) in enumerate(batch.spans):
+                hashes_r, history_r = self._hasher(
+                    input_ids[:, begin:end], rc[r][0][6], None
+                )
+                row_hashes[r] = hashes_r
+                row_histories[r] = history_r
+        shared_rows = [{} for _ in range(num_rows)]
+
+        prefetch = getattr(self, "_engram_prefetch", None)
+        following_prefetch = getattr(self, "_engram_next_prefetch", None)
+        if following_prefetch is not None:
+            following_prefetch.drain()
+        prefill_backpressure = input_ids.shape[1] >= 256 or any(
+            tail is not None and rc[r][mid].has_pending() for r, *_, tail in active
+        )
+        lagged = None
+        h_dtype = h.dtype
+        with (
+            _prefill_cache_scope(input_ids.shape[1])
+            if prefill_backpressure
+            else nullcontext(),
+            prefetch.forward() if prefetch is not None else nullcontext(),
+        ):
+            first = self._next_engram(stage, -1)
+            if (
+                prefetch is not None
+                and first is not None
+                and active
+                and all(e - b >= 64 for _, b, e, _, _ in active)
+            ):
+                ix0 = engram_ids.index(first)
+                prefetch.submit(
+                    self.layers[first].engram.embed,
+                    np.concatenate([row_hashes[r][:, :, ix0] for r, *_ in active], axis=1),
+                )
+            for j, (i, layer) in enumerate(stage):
+                if "engram" in layer and active:
+                    ix = engram_ids.index(i)
+                    if all(e - b >= 64 for _, b, e, _, _ in active):
+                        if prefetch is not None:
+                            mx.async_eval(h, pre)
+                        packed_ids = np.concatenate(
+                            [row_hashes[r][:, :, ix] for r, *_ in active], axis=1
+                        )
+                        h = layer.engram(h, packed_ids, None)
+                        following = self._next_engram(stage, i)
+                        if prefetch is not None and following is not None:
+                            ix_next = engram_ids.index(following)
+                            prefetch.submit(
+                                self.layers[following].engram.embed,
+                                np.concatenate(
+                                    [row_hashes[r][:, :, ix_next] for r, *_ in active],
+                                    axis=1,
+                                ),
+                            )
+                    else:
+                        h = mx.concatenate(
+                            [
+                                layer.engram(h[:, b:e], row_hashes[r][:, :, ix], None)
+                                for r, b, e, _, _ in active
+                            ],
+                            axis=1,
+                        )
+                if capture and i in c.dspark_target_layer_ids:
+                    for r, b, e, *_ in active:
+                        captured_rows[r][i] = mx.mean(h[:, b:e], axis=2)
+                if active:
+                    h, pre, active = self._packed_block(
+                        layer, j, i, h, pre, active, rc, shared_rows, ced_mid
+                    )
+                    if i == ced_mid:
+                        keep_h, keep_pre, next_active = [], [], []
+                        cursor = 0
+                        for r, b, e, st, tail in active:
+                            hr, pr = h[:, b:e], pre[:, b:e]
+                            if tail is not None:
+                                hr, pr = _ced_decoder_input(
+                                    hr,
+                                    pr,
+                                    rc[r],
+                                    j,
+                                    shared_rows[r],
+                                    orig_lens[r],
+                                    tail,
+                                    skip_decoder_rows[r],
+                                )
+                            if skip_decoder_rows[r]:
+                                continue
+                            keep_h.append(hr)
+                            keep_pre.append(pr)
+                            size = hr.shape[1]
+                            st -= size - (e - b)
+                            tail = tail and min(tail, size)
+                            next_active.append((r, cursor, cursor + size, st, tail))
+                            cursor += size
+                        if next_active:
+                            if next_active != active:
+                                h = mx.concatenate(keep_h, axis=1)
+                                pre = mx.concatenate(keep_pre, axis=1)
+                            active = next_active
+                            exact_min = max(
+                                32, -(-4 * c.n_routed_experts // c.n_activated_experts)
+                            )
+                            if (
+                                len(active) > 1
+                                and any(tail is not None for *_, tail in active)
+                                and not all(e - b >= exact_min for _, b, e, _, _ in active)
+                            ):
+                                tail_rows = [
+                                    (r, h[:, b:e], pre[:, b:e], st, tail)
+                                    for r, b, e, st, tail in active
+                                ]
+                                for r, hr, pr, st, tail in tail_rows:
+                                    for dj, (di, dlayer) in enumerate(
+                                        stage[j + 1 :], start=j + 1
+                                    ):
+                                        size = hr.shape[1]
+                                        if capture and di in c.dspark_target_layer_ids:
+                                            captured_rows[r][di] = mx.mean(hr, axis=2)
+                                        hr, pr = dlayer(
+                                            hr,
+                                            pr,
+                                            rc[r][dj],
+                                            shared_rows[r],
+                                            st,
+                                            None,
+                                            ced_tail=(
+                                                c.ced_tail(di)
+                                                if tail == c.ced_tail()
+                                                else tail
+                                            ),
+                                        )
+                                        st += size - hr.shape[1]
+                                        mx.async_eval(hr, pr)
+                                for dj in range(j + 1, len(stage)):
+                                    for r in range(num_rows):
+                                        self._finalize_cache_layer(
+                                            rc[r][dj],
+                                            orig_starts[r] + orig_lens[r],
+                                            h_dtype,
+                                        )
+                                for r in range(num_rows):
+                                    self._finalize_cache_layer(
+                                        rc[r][j],
+                                        orig_starts[r] + orig_lens[r],
+                                        h_dtype,
+                                        row_histories[r] if j == 0 else None,
+                                    )
+                                break
+                        else:
+                            active = []
+                    if active:
+                        if prefill_backpressure:
+                            mx.async_eval(h, pre)
+                            if lagged is not None:
+                                mx.eval(*lagged)
+                            lagged = (h, pre)
+                        else:
+                            mx.async_eval(h, pre)
+                for r in range(num_rows):
+                    self._finalize_cache_layer(
+                        rc[r][j],
+                        orig_starts[r] + orig_lens[r],
+                        h_dtype,
+                        row_histories[r] if j == 0 else None,
+                    )
+        for r in range(num_rows):
+            for item in rc[r]:
+                item.advance(orig_lens[r])
+        logits = mx.zeros((1, input_ids.shape[1], c.dim), h_dtype)
+        if capture:
+            row_hiddens = []
+            for r in range(num_rows):
+                if skip_decoder_rows[r]:
+                    row_hiddens.append(None)
+                    continue
+                if not targets or set(captured_rows[r]) != set(targets):
+                    raise ValueError("Incomplete DSpark target hidden capture")
+                hidden = mx.concatenate(
+                    [captured_rows[r][i][:, -out_lens[r] :] for i in targets],
+                    axis=-1,
+                )
+                if replayed_rows[r]:
+                    before = [replayed_rows[r][i] for i in targets]
+                    hidden = mx.concatenate([mx.concatenate(before, -1), hidden], 1)
+                row_hiddens.append(hidden)
+            return logits, row_hiddens
+        return logits
+
     def _forward(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
     ):
@@ -1460,6 +2063,17 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         skip_logits = bool(kwargs.get("skip_logits", False))
         if len(cache) != len(stage):
             raise ValueError("DeepSeek V4.1 cache layer count mismatch")
+        packed_batch = packed_batch_of(cache)
+        if packed_batch is not None:
+            return self._forward_packed(
+                input_ids,
+                cache,
+                packed_batch,
+                skip_logits=skip_logits,
+                capture=bool(kwargs.get("return_dspark_hidden", False)),
+                ced_prefill=bool(kwargs.get("_ced_prefill", False)),
+                prime_decoder=bool(kwargs.get("_dspark_prime", False)),
+            )
         for i, item in enumerate(cache, self.start_idx):
             ratio = c.compress_ratios[i] if i in c.kv_source_layers else 0
             if item.compress_ratio is None:
@@ -1472,8 +2086,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
         masks = cache[0].make_mask(input_ids.shape[1])
         capture = bool(kwargs.get("return_dspark_hidden", False))
-        if self._batched_decode_ok(input_ids, cache, masks, inputs_embeds, capture, kwargs):
-            return self._forward_decode_batched(input_ids, cache, skip_logits)
+        if self._batched_decode_ok(input_ids.shape, cache, masks, inputs_embeds, capture, kwargs):
+            return self._forward_decode_batched(input_ids, cache, skip_logits, capture)
         verify_rows = kwargs.get("mtp_verify_states")
         if verify_rows is not None and input_ids.shape[0] > 1:
             if not self._batched_verify_ok(input_ids, cache, masks, inputs_embeds, kwargs):
@@ -1506,6 +2120,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 raise ValueError("Prefill padding must be contiguous")
             rc = [item.extract(row) for item in cache]
             verify_states = kwargs.get("mtp_verify_states")
+            verify = verify_states is not None
             ced_chunk = (
                 c.ced_prefill
                 and kwargs.get("_ced_prefill", False)
@@ -1519,11 +2134,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             targets = c.dspark_target_layer_ids
             prime_decoder = bool(kwargs.get("_dspark_prime")) and bool(targets)
             prime_decoder = prime_decoder and min(targets) > c.n_layers // 2
-            if 0 <= mid < len(rc) and rc[mid].has_pending():
-                if ced_chunk:
-                    # This chunk replaces every decoder window.
-                    rc[mid].set_pending(None)
-                else:
+            ced_tail = c.ced_tail() if ced_chunk else None
+            runs_held = False
+            if 0 <= mid < len(rc):
+                self._restore_pending(rc, mid, end - begin, ced_tail)
+                runs_held = ced_chunk and rc[mid].has_pending()
+                if rc[mid].has_pending() and not ced_chunk:
                     replayed = self._replay_decoder(rc, stage, mid, prime_decoder)
             if verify_states is not None:
                 for item, state in zip(rc, verify_states):
@@ -1540,7 +2156,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
             hashes, history = (None, None)
             if self._hasher is not None:
-                hashes, history = self._hasher(ids, rc[0][6], image_mask)
+                host_ids = np.asarray(input_ids)[row : row + 1, begin:end]
+                hashes, history = self._hasher(host_ids, rc[0][6], image_mask)
             h = mx.repeat(h[..., None, :], c.hc_mult, -2)
             pre = mx.broadcast_to(
                 (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
@@ -1565,11 +2182,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # Only cache-only scheduler calls may omit decoder logits. A short
             # contiguous suffix retains its existing window rather than
             # pretending that a full replay window was present in this chunk.
-            ced_tail = c.window_size if ced_chunk else None
             ced_mid = c.n_layers // 2
-            # The next CED chunk replays the decoder layers from its own tail, so a
-            # cache-only chunk followed by one stops at the midpoint. It keeps the
-            # midpoint output of its window for a forward that needs the windows.
             skip_decoder = (
                 ced_tail is not None
                 and (not capture or prime_decoder)
@@ -1579,32 +2192,62 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and int(kwargs.get("next_prefill_tokens") or 0) > c.window_size
             )
             prefetch = getattr(self, "_engram_prefetch", None)
+            started = verify and prefetch is not None and self._start_engram(stage, hashes)
+            if started:
+                prefetch = None
+            following_prefetch = getattr(self, "_engram_next_prefetch", None)
+            release_carry = (
+                following_prefetch.start_deferred
+                if following_prefetch is not None
+                else None
+            )
             # A fully lazy prefill loop pins every intermediate until the logits
-            # eval (+14.5GB per 2048-token chunk). Prefill evals each layer so
-            # intermediates retire as the GPU runs, under a bounded pool.
-            # Decode/verify widths are only submitted (async_eval).
-            prefill_backpressure = end - begin >= 256
+            # eval (+14.5GB per 2048-token chunk). Prefill bounds that under a
+            # bounded pool: each layer is submitted, then the previous layer is
+            # waited on, so the CPU builds layer k+1 while the GPU runs layer k
+            # and at most two layers' intermediates are alive. Decode/verify
+            # widths are only submitted (async_eval).
+            prefill_backpressure = runs_held or end - begin >= 256
+            lagged, trims = None, False
             with (
-                _prefill_cache_scope() if prefill_backpressure else nullcontext(),
-                prefetch.forward() if prefetch is not None else nullcontext(),
+                _prefill_cache_scope(end - begin)
+                if prefill_backpressure
+                else nullcontext(),
+                prefetch.forward(release_carry)
+                if prefetch is not None
+                else nullcontext(),
             ):
                 first = self._next_engram(stage, -1)
                 if prefetch is not None and first is not None:
                     prefetch.submit(
                         self.layers[first].engram.embed,
                         hashes[:, :, engram_ids.index(first)],
+                        verify=verify,
+                        on_done=(
+                            release_carry
+                            if self._next_engram(stage, first) is None
+                            else None
+                        ),
                     )
                 for j, (i, layer) in enumerate(stage):
                     if "engram" in layer:
                         ix = engram_ids.index(i)
                         if prefetch is not None:
                             mx.async_eval(h, pre)
-                        h = layer.engram(h, hashes[:, :, ix], image_mask)
+                        h = layer.engram(h, hashes[:, :, ix], image_mask, verify=verify)
+                        if verify:
+                            mx.async_eval(h)
                         following = self._next_engram(stage, i)
                         if prefetch is not None and following is not None:
                             prefetch.submit(
                                 self.layers[following].engram.embed,
                                 hashes[:, :, engram_ids.index(following)],
+                                verify=verify,
+                                on_done=(
+                                    release_carry
+                                    if self._next_engram(stage, following) is None
+                                    else None
+                                ),
                             )
                     if (
                         capture
@@ -1614,11 +2257,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         captured[i] = mx.mean(h, axis=2)
                     query_start = start
                     if ced_tail is not None and i > ced_mid:
-                        # The midpoint layer already advanced h to the tail.
-                        query_start = start + end - begin - ced_tail
-                    if skip_decoder and i > ced_mid:
-                        rc[j][1] = None
-                    else:
+                        query_start = start + end - begin - h.shape[1]
+                    if i <= ced_mid or not skip_decoder:
                         h, pre = layer(
                             h,
                             pre,
@@ -1626,22 +2266,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             shared,
                             query_start,
                             image_mask,
-                            ced_tail=ced_tail if i >= ced_mid else None,
+                            ced_tail=self._decoder_rows(i, ced_tail, trims, skip_logits),
                         )
-                    if skip_decoder and i == ced_mid:
-                        rc[j].set_pending(
-                            (
-                                h,
-                                pre,
-                                shared["idx"],
-                                shared.get("candidates", mx.zeros((1, 0, 0), mx.int32)),
+                    if i == ced_mid and ced_tail is not None:
+                        h, pre = _ced_decoder_input(
+                            h, pre, rc, j, shared, end - begin, ced_tail, skip_decoder
+                        )
+                        trims = h.shape[1] == ced_tail
+                        if image_mask is not None and h.shape[1] > end - begin:
+                            image_mask = mx.pad(
+                                image_mask, [(0, 0), (h.shape[1] - (end - begin), 0)]
                             )
-                        )
                     if prefill_backpressure:
-                        mx.eval(h, pre)
+                        mx.async_eval(h, pre)
+                        if lagged is not None:
+                            mx.eval(*lagged)
+                        lagged = (h, pre)
                     else:
                         # The GPU runs this layer while the next one is built.
-                        mx.async_eval(h, pre)
+                        decode_fused.submit(h, pre, shared)
                     rc[j][0] = mx.array([start + end - begin], mx.int32)
                     if history is not None and j == 0:
                         rc[j][6] = mx.array(history, mx.int64)
@@ -1659,15 +2302,19 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                 mx.zeros((1, 0), mx.int64) if slot == 6 else empty
                             )
                     rows[j].append(rc[j])
+            if started:
+                # mlx: a CPU task's exception stays on its stream until someone synchronizes.
+                mx.synchronize(mx.default_stream(mx.cpu))
             stage_capture = kwargs.get("_stage_capture")
             if stage_capture is not None:
                 stage_capture.update(h=h, pre=pre, shared=shared)
+            if h.shape[1] > end - begin:
+                h, pre = h[:, begin - end :], pre[:, begin - end :]
             if skip_decoder:
-                # Cache-only: a skipped chunk has no decoder output to project.
                 width = c.dim if skip_logits else c.vocab_size
                 logits = mx.zeros((1, h.shape[1], width), h.dtype)
             else:
-                logits = self._stage_output(h, pre, skip_logits)
+                logits = self._stage_output(h, pre, skip_logits, shared)
             # The scheduler discards this tail-only result. Ordinary forward
             # calls still return real logits for every input token.
             results.append(
@@ -1685,6 +2332,18 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # rows rather than re-concatenating every slot of every layer each step.
             item.adopt_rows(rows[i])
             item.advance(input_ids.shape[1])
+        if skip_decoder and len(results) == 1 and end - begin >= ced_tail:
+            first, last, step = cache[mid].replay_span
+            if last != start or step != end - begin:
+                first = start
+            cache[mid].replay_span = first, start + end - begin, end - begin
+        width = max(row.shape[1] for row in results)
+        results = [
+            row
+            if row.shape[1] == width
+            else mx.pad(row, [(0, 0), (width - row.shape[1], 0), (0, 0)])
+            for row in results
+        ]
         logits = mx.concatenate(results, 0)
         if capture:
             if skip_decoder:

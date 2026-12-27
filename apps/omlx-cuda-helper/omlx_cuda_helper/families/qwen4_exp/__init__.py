@@ -58,6 +58,11 @@ def check_first_stage(text: dict[str, Any]) -> None:
         )
 
 
+def _coded_with_routed_experts(index: dict[str, checkpoint.Tensor], name: str) -> bool:
+    block, found, _ = name.partition(".shared_expert.")
+    return bool(found) and f"{block}.switch_mlp.gate_up_proj.tq_words" in index
+
+
 def plan(model_dir: str | Path) -> tuple[int, list[int]]:
     """(bytes outside the layers, bytes per layer) a helper holds."""
     config = checkpoint.load_config(model_dir)
@@ -69,6 +74,15 @@ def plan(model_dir: str | Path) -> tuple[int, list[int]]:
     for name, weight in index.items():
         base = name.removesuffix(".weight")
         layer = checkpoint.layer_of(name)
+        growth = checkpoint.trellis_growth(index, name)
+        if growth is not None:
+            if (
+                layer is not None
+                and resident(name)
+                and not _coded_with_routed_experts(index, name)
+            ):
+                layers[layer] += growth
+            continue
         packed = [index.get(f"{base}.{part}") for part in ("scales", "biases")]
         if (
             base == name

@@ -287,6 +287,34 @@ final class IntegrationsScreenVMTests: XCTestCase {
         XCTAssertEqual(vm.webSearchTestOK, false)
         XCTAssertEqual(vm.webSearchTestMessage, "Provider rate limited")
     }
+
+    /// Local mode shows the API key masked and copies the real one.
+    func testClaudeEnvRecipeMasksTheApiKey() async throws {
+        let (client, session) = try makeClient()
+        defer { session.invalidateAndCancel() }
+        let noKey = IntegrationsScreenVM()
+        await noKey.load(client: client)
+        noKey.claudeMode = "local"
+        XCTAssertFalse(noKey.claudeEnvRecipeDisplay.contains("ANTHROPIC_AUTH_TOKEN="))
+        let noKeyCopy = try await noKey.claudeEnvRecipeForCopy(client: client)
+        XCTAssertEqual(noKeyCopy, noKey.claudeEnvRecipeDisplay)
+
+        server.setApiKey("sk-live-secret")
+        let vm = IntegrationsScreenVM()
+        await vm.load(client: client)
+        vm.claudeMode = "local"
+        XCTAssertFalse(vm.claudeEnvRecipeDisplay.contains("sk-live-secret"))
+        let copied = try await vm.claudeEnvRecipeForCopy(client: client)
+        XCTAssertTrue(copied.contains("sk-live-secret"))
+        XCTAssertEqual(
+            vm.claudeEnvRecipeDisplay.replacingOccurrences(of: "••••••••", with: "sk-live-secret"),
+            copied
+        )
+
+        vm.claudeMode = "cloud"
+        let cloudCopy = try await vm.claudeEnvRecipeForCopy(client: client)
+        XCTAssertEqual(cloudCopy, vm.claudeEnvRecipeDisplay)
+    }
 }
 
 private final class IntegrationsSettingsServer: @unchecked Sendable {
@@ -300,6 +328,7 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
     private var heldPost: (@Sendable () -> Void)?
     private var recordedSearchRequests: [[String: Any]] = []
     private var searchResponse: [String: Any] = [:]
+    private var stats: [String: Any] = [:]
 
     var searchRequests: [[String: Any]] { lock.withLock { recordedSearchRequests } }
     var patches: [[String: Any]] { lock.withLock { recordedPatches } }
@@ -319,6 +348,28 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
             heldPost = nil
             recordedSearchRequests = []
             searchResponse = ["ok": true, "results": [["title": "Example", "url": "https://example.com", "snippet": "Example result"]]]
+            stats = Self.statsBody(apiKeySet: false)
+            revealedApiKey = ""
+        }
+    }
+
+    /// Required stats aggregates plus the fields the command builders read.
+    private static func statsBody(apiKeySet: Bool) -> [String: Any] {
+        [
+            "total_tokens_served": 0, "total_cached_tokens": 0, "cache_efficiency": 0.0,
+            "total_prompt_tokens": 0, "total_completion_tokens": 0, "total_requests": 0,
+            "avg_prefill_tps": 0.0, "avg_generation_tps": 0.0, "uptime_seconds": 0.0,
+            "host": "127.0.0.1", "port": 8000, "api_key_set": apiKeySet, "cli_prefix": "omlx",
+            "active_models": ["models": [Any]()],
+        ]
+    }
+
+    private var revealedApiKey: String = ""
+
+    func setApiKey(_ apiKey: String) {
+        lock.withLock {
+            stats = Self.statsBody(apiKeySet: !apiKey.isEmpty)
+            revealedApiKey = apiKey
         }
     }
 
@@ -353,6 +404,10 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
         switch (request.httpMethod, request.url?.path) {
         case ("GET", "/admin/api/global-settings"):
             body = settings
+        case ("GET", "/admin/api/stats"):
+            body = stats
+        case ("POST", "/admin/api/auth/api-key"):
+            body = ["api_key": revealedApiKey]
         case ("GET", "/admin/api/models"):
             modelReadCount += 1
             if modelReadsRejected {

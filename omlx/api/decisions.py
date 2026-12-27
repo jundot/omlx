@@ -55,7 +55,7 @@ PREDICATE_OPTIONS = [
 ]
 SCORE_SUFFIX = " Rate along the ordered levels below (lowest first)."
 ANSWER_PREFIX = "Answer:"
-READOUT_TEMPLATE_KWARGS = {"enable_thinking": False}
+READOUT_TEMPLATE_KWARGS = {"enable_thinking": False, "reasoning_effort": "none"}
 # Minimum next-token probability the option letters must hold together for
 # the readout to count as an answer.
 MIN_LETTER_MASS = 0.5

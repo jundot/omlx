@@ -41,9 +41,11 @@ def sparse_mla_attention(
     topk_length: mx.array | None = None,
     causal_prefix_rows: int = 0,
     *,
+    sinks: mx.array | None = None,
     stream=None,
 ) -> mx.array:
     if _ext is not None:
+        extra = {} if sinks is None else {"sinks": sinks}
         return _ext.sparse_mla_attention(
             q_latent,
             q_pe,
@@ -56,6 +58,7 @@ def sparse_mla_attention(
             causal_prefix_indices=causal_prefix_indices,
             topk_length=topk_length,
             causal_prefix_rows=causal_prefix_rows,
+            **extra,
             **_native_stream_kwargs(stream),
         )
     raise RuntimeError("sparse_mla_attention native kernel is unavailable")
@@ -70,9 +73,11 @@ def block_mask_attention(
     scale: float,
     causal: bool = True,
     *,
+    sinks: mx.array | None = None,
     stream=None,
 ) -> mx.array:
     if _ext is not None and hasattr(_ext, "block_mask_attention"):
+        extra = {} if sinks is None else {"sinks": sinks}
         return _ext.block_mask_attention(
             q,
             k,
@@ -81,6 +86,7 @@ def block_mask_attention(
             block_token_mask,
             scale,
             causal=causal,
+            **extra,
             **_native_stream_kwargs(stream),
         )
     raise RuntimeError("block_mask_attention native kernel is unavailable")
@@ -161,8 +167,8 @@ def sparse_gqa_attention(
     The narrow native ABI consumes 512 chronological uint32 block IDs directly,
     expands each to four tokens, appends the causal tail in-kernel, and
     keeps QK scores, online softmax state, and the weighted output in fp32.
-    It supports only Qwen3.8-Flash-Next's batch-one ``24q/2kv/D256`` geometry;
-    callers own the portable gathered fallback for every other shape.
+    It supports the batch-one ``16q/2kv/D256`` and ``24q/2kv/D256`` Qwen4
+    geometries; callers own the portable gathered fallback for every other shape.
     """
 
     if _ext is None or not hasattr(_ext, "sparse_gqa_attention"):
