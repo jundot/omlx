@@ -1296,15 +1296,10 @@ def _decode_memory_error_detail(exc: DecodeMemoryExceededError) -> str:
 
 
 def _decode_memory_openai_error_body(
-    exc: DecodeMemoryExceededError,
-    *,
-    status_code: int = 503,
-    anthropic: bool = False,
+    exc: DecodeMemoryExceededError, *, anthropic: bool = False
 ) -> dict:
     content = _openai_error_body(
-        _decode_memory_error_detail(exc),
-        status_code,
-        code="decode_memory_exceeded",
+        _decode_memory_error_detail(exc), 503, code="decode_memory_exceeded"
     )
     content["type"] = "error"
     content["error"]["omlx_code"] = "decode_memory_exceeded"
@@ -1317,24 +1312,11 @@ def _decode_memory_openai_error_body(
 async def decode_memory_exceeded_handler(
     request: FastAPIRequest, exc: DecodeMemoryExceededError
 ):
-    """Map a Metal allocation refusal during decode to HTTP 503.
-
-    The refusal happens after admission, so 503 tells clients to retry once
-    memory held by other in-flight requests frees.
-    """
-    detail = _decode_memory_error_detail(exc)
-    logger.warning(
-        "%s %s → 503: %s",
-        request.method,
-        request.url.path,
-        detail,
+    """Map a Metal allocation refusal during decode to HTTP 503."""
+    logger.warning("%s %s -> 503: %s", request.method, request.url.path, exc)
+    content = _decode_memory_openai_error_body(
+        exc, anthropic=_is_anthropic_route(request)
     )
-    if _is_api_route(request):
-        content = _decode_memory_openai_error_body(
-            exc, anthropic=_is_anthropic_route(request)
-        )
-    else:
-        content = {"detail": detail, "omlx_code": "decode_memory_exceeded"}
     return JSONResponse(status_code=503, content=content)
 
 
@@ -3418,17 +3400,7 @@ async def _with_sse_keepalive(
                 try:
                     result = task.result()
                 except Exception as e:
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                        error_data = _prefill_memory_openai_error_body(e)
-                    elif isinstance(e, DecodeMemoryExceededError):
-                        logger.warning(f"SSE generator decode memory exceeded: {e}")
-                        error_data = _decode_memory_openai_error_body(e)
-                    else:
-                        logger.error(f"SSE generator error: {e}")
-                        error_data = {
-                            "error": {"message": str(e), "type": "server_error"}
-                        }
+                    error_data = _streaming_error_payload(e, "SSE generator")
                     yield f"data: {json.dumps(error_data)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
@@ -3541,17 +3513,6 @@ async def _with_json_keepalive(
         except PrefillMemoryExceededError as e:
             logger.warning(f"JSON keepalive prefill rejected: {e}")
             yield json.dumps(_prefill_memory_openai_error_body(e))
-            return
-        except DecodeMemoryExceededError as e:
-            logger.warning(f"JSON keepalive decode memory exceeded: {e}")
-            yield json.dumps(
-                _decode_memory_openai_error_body(
-                    e,
-                    anthropic=(
-                        http_request is not None and _is_anthropic_route(http_request)
-                    ),
-                )
-            )
             return
         except RequestAbortedError as e:
             logger.warning("JSON keepalive request aborted: %s", e)

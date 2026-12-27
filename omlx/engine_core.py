@@ -203,10 +203,7 @@ def _raise_request_output_error(output: RequestOutput) -> None:
             limit_bytes=int(limit_bytes) if limit_bytes is not None else None,
         )
     if output.error_code == "decode_memory_exceeded":
-        raise DecodeMemoryExceededError(
-            output.error or "Metal allocation refused during decode",
-            request_id=output.request_id,
-        )
+        raise DecodeMemoryExceededError(output.error)
     if output.error_code in ("model_unloading", "admin_abort"):
         raise RequestAbortedError(output.error, request_id=output.request_id)
     raise RuntimeError(output.error)
