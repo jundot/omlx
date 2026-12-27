@@ -4,12 +4,12 @@ These rules cover the web UI in `apps/omlx-web/omlx_web`. Colors and type steps 
 
 ## Colors
 
-The palette and the light semantic colors are defined in `apps/omlx-web/omlx_web/static/css/theme.css`, which `base.html` loads before `tailwind.css`. `dashboard.css` adds the component classes and the dark values of the neutral utility channels; only `dashboard.html` loads it, so until those values move into `theme.css` (#4400), the chat page uses the semantic utilities below and login keeps a hand-copied dark block.
+The palette and the light semantic colors are defined in `apps/omlx-web/omlx_web/static/css/theme.css`, which `base.html` loads before `tailwind.css`. `dashboard.css` adds the component classes and the dark values of the neutral utility channels; only `dashboard.html` loads it, so the chat page uses the semantic utilities below and login keeps its own dark block.
 
 - Palette entries are named `--palette-<family>-<step>` and hold `R G B` channels, so both `rgb(var(--palette-blue-500))` and `rgb(var(--palette-blue-500) / 0.2)` work.
 - Semantic tokens name a role and point at the palette: `--bg-primary`, `--bg-secondary`, `--bg-tertiary`, `--text-primary` ... `--text-muted`, `--border-faint`, `--border-normal`, `--code-bg`, `--link-color`, `--btn-primary*`, `--switch-on`, `--text-danger`, `--bg-danger-hover`, `--timeline-accent`, `--focus-ring-color`, and `--text-success` (an alias of `--success-text`). `--bg-danger-hover` is a role token but is not editable in Theme Settings yet.
 - The status roles are `--success`, `--warning`, `--danger` and `--info`, each with `-soft`, `-line` and `-text` values. `status.css` maps the green, amber, red and blue utilities to a per-step channel (`--<role>-bg-<step>`, `--<role>-fg-<step>`, `--<role>-bd-<step>`); a step without a channel keeps the palette value. When a role is overridden, `custom_theme.js` recomputes the ladder and derives the badge shades and the memory-meter stops.
-- `[data-theme="dark"]` in the same file gives the dark values of the semantic tokens and switches `color-scheme`. The neutral channels' dark values live in `dashboard.css` and therefore apply to the dashboard only; moving them into `theme.css` is tracked in #4400. The chat page uses the semantic utilities `bg-surface`, `bg-surface-alt`, `bg-surface-muted`, `text-fg`, `text-fg-secondary`, `text-fg-tertiary`, `text-fg-muted`, `border-line`, `border-line-strong`, `bg-accent`, `text-accent-fg` and `hover:bg-danger-bg`; `bg-code` is used in the dashboard settings.
+- `[data-theme="dark"]` in `theme.css` gives the dark values of the semantic tokens and switches `color-scheme`. The neutral channels' dark values live in `dashboard.css` and therefore apply to the dashboard only. The chat page uses the semantic utilities `bg-surface`, `bg-surface-alt`, `bg-surface-muted`, `text-fg`, `text-fg-secondary`, `text-fg-tertiary`, `text-fg-muted`, `border-line`, `border-line-strong`, `bg-accent`, `text-accent-fg` and `hover:bg-danger-bg`; `bg-code` is used in the dashboard settings.
 - Only these neutral utilities resolve through the `*-scale-*` channels: `bg-white`, `bg-neutral-50/100/200`, `border-neutral-100/200/300` (and the matching `divide-*`), the `from-`, `via-` and `to-neutral-50/100` gradient stops, and `text-neutral-300` through `text-neutral-900`. `bg-neutral-300` and above are fixed palette values. `tailwind.config.js` maps the 16 Tailwind hue families plus `white` and `black`; `slate`, `zinc`, `stone`, `yellow`, `lime` and `fuchsia` are not mapped and keep Tailwind's defaults.
 - Families outside Tailwind's palette: `night-*` (dark mode surfaces and text), `signal-red-*` (the readability red), `mid-gray` (empty cells in the usage strip), and the non-standard `zinc-450` step used by the dark channels.
 
@@ -42,7 +42,7 @@ These steps are the danger role: `status.css` resolves `text-red-500/600/700` th
 
 `CONTRAST_RULES` uses 4.5:1 for `text-primary`, `text-secondary`, `link-color`, `btn-primary-text` and the four `<role>-text` values; 3:1 for `text-tertiary`, `text-danger`, `focus-ring-color`, `switch-on` and `timeline-accent`; muted text and borders have no floor, because the stock theme draws them below 3:1. The editor disables Apply while a rule fails, names the failing pairs and outlines the fields to change.
 
-The editor shows one column per mode. Column controls read the inline `--theme-cell-*` values (background, text, border, placeholder, surface, line, icon, icon-hover, hover, ring, danger) and the headers use the stock palette, so editing a surface token does not flip the column. Invalid hex gets a red border. Loaded JSON is merged into the draft token by token; restoring the defaults asks for confirmation. Clicking a part of the Preview focuses its input, so every part must be registered in `theme_preview.js` `hit()`.
+Column chrome never reads the draft, so editing a surface token does not flip a column. Clicking a part of the Preview focuses its input, so every part must be registered in `theme_preview.js` `hit()`.
 
 The server checks only the shape: `#rrggbb` (six digits), a token name matching `[a-z][a-z0-9-]{0,47}`, and at most 64 entries per mode. Contrast is the editor's job.
 
@@ -76,7 +76,7 @@ The Preview header's Save as image button writes both modes, every editable toke
 | Large | `text-base`, `text-lg` | 16px, 18px | Emphasis, card titles |
 | Heading | `text-xl`, `text-2xl` | 20px, 24px | Page headings, stat figures |
 
-Do not use pixel sizes such as `text-[11px]`, including inside a `<style>` block. The serving stat figures (`lg:text-[32px]`) and the 16px iOS input are the only exceptions. Enhanced Readability raises `text-caption` and badge text to 12px. The off-ramp sizes still on the chat page (11px inline; 13px and 14.4px, written as `0.8125rem` and `0.9rem`) and the two display sizes (30px in the bench context, 36px on login) are tracked in #4400.
+Do not use pixel sizes such as `text-[11px]`, including inside a `<style>` block. The serving stat figures (`lg:text-[32px]`) and the 16px iOS input are the only exceptions. Enhanced Readability raises `text-caption` and badge text to 12px. Do not copy the off-ramp sizes that remain: 11px, 13px and 14.4px on the chat page, 30px in the bench context and 36px on login.
 
 ## Buttons
 
@@ -84,14 +84,14 @@ Do not use pixel sizes such as `text-[11px]`, including inside a `<style>` block
 - Use `hover:bg-neutral-800`, not `hover:bg-neutral-700`: only `bg-neutral-900` and `hover:bg-neutral-800` map to `--btn-primary*`, so 700 falls back to the palette and gives dark text on a dark hover.
 - Icon-only buttons are `rounded-lg`.
 - Small buttons that repeat in every row of a table or list are `rounded-lg`, so a row of actions reads as one unit.
-- Focus rings are `focus:ring-2 focus:ring-offset-2` with `ring-neutral-900` or `ring-black`; those are the two ring utilities remapped to `--focus-ring-color` on the dashboard. The chat and login pages do not load that remap yet; the move is tracked in #4400.
+- Focus rings are `focus:ring-2 focus:ring-offset-2` with `ring-neutral-900` or `ring-black`; those are the two ring utilities remapped to `--focus-ring-color`, on the dashboard only.
 
 Segmented items, menu rows, option cards and plain text links are not buttons for these rules.
 
 ## Choice controls
 
-- Pick one of a few values: the `.segmented` control in `dashboard.css`. `ui.segmented` in `templates/components/ui.html` renders it for plain text items. The macro has no class parameter, so `segmented--sm` is added only in hand-written markup (`class="segmented segmented--sm"`). Items that need icons, `x-for` or extra attributes use the classes directly: `segmented__item` on each button and `segmented__item--active` on the selected one.
-- On and off: the switch below. The track is 44x24, black when on and `bg-neutral-200` when off. Dark mode colors come from the `--switch-on` token. A switch that turns a dangerous capability on keeps `bg-red-600`, as in Settings → Auth & Info and Model settings → Trust remote code. The chat page's `.svg-allow-switch` is its own smaller control; moving it onto `--switch-on` is tracked in #4400.
+- Pick one of a few values: the `.segmented` control in `dashboard.css`. `ui.segmented` in `templates/components/ui.html` renders it for plain text items. Inside a card or a table row, use the small size in hand-written markup, `class="segmented segmented--sm"`; the macro has no class parameter. Items that need icons, `x-for` or extra attributes use the classes directly: `segmented__item` on each button and `segmented__item--active` on the selected one.
+- On and off: the switch below. The track is 44x24, black when on and `bg-neutral-200` when off. Dark mode colors come from the `--switch-on` token. A switch that turns a dangerous capability on keeps `bg-red-600`, as in Settings → Auth & Info and Model settings → Trust remote code. The chat page's `.svg-allow-switch` is its own smaller control.
 
 ```html
 <button type="button" role="switch"
