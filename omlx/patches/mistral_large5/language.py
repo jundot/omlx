@@ -19,6 +19,7 @@ from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
 from .moe import (
     ClampedReLU2FeedForward,
+    ExpertReads,
     MistralLatentMoE,
     WideResidualConnection,
     WideResidualReadout,
@@ -84,6 +85,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         cache: Any | None = None,
         shared_topk_idx: mx.array | None = None,
         gdn_sink: list[Any] | None = None,
+        expert_reads: ExpertReads | None = None,
     ) -> tuple[mx.array, mx.array | None]:
         if (
             self.is_linear_attention
@@ -103,7 +105,9 @@ class MistralLarge5DecoderLayer(nn.Module):
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)
             return output, shared_topk_idx
-        return self._forward(streams, mask, cache, shared_topk_idx, gdn_sink)
+        return self._forward(
+            streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads
+        )
 
     def _verify_gdp(
         self, streams: mx.array, cache: ArraysCache, sink: list | None
@@ -139,8 +143,11 @@ class MistralLarge5DecoderLayer(nn.Module):
             cache.advance(streams.shape[1])
         return y
 
-    def _forward(self, streams, mask, cache, shared_topk_idx, gdn_sink):
+    def _forward(
+        self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
+    ):
         shortcut_in = None
+        routes = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
@@ -152,6 +159,17 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.mlp.shortcut_norm.weight,
                 self.input_layernorm.eps,
             )
+            switch = self.mlp.switch_mlp
+            if (
+                expert_reads is not None
+                and switch.offloaded
+                and switch.can_overlap(streams.shape, self.mlp.top_k)
+            ):
+                routes = switch.prepare_routes(
+                    *self.mlp._route(shortcut_in), expert_reads
+                )
+            elif expert_reads is not None:
+                expert_reads.settle()
         else:
             mixer_in = self.attention_wide_residual.read_normed(
                 streams, self.input_layernorm
@@ -177,7 +195,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
-                ffn_out = self.mlp(ffn_in, shortcut_in)
+                ffn_out = self.mlp(ffn_in, shortcut_in, routes)
             else:
                 ffn_out = self.mlp(ffn_in)
             streams = self.ffn_wide_residual.write(streams, ffn_out)
@@ -250,23 +268,26 @@ class MistralLarge5Model(nn.Module):
 
         prefill = h.shape[1] > _HAND_OFF_MIN_TOKENS and cache is not None
         shared_topk: mx.array | None = None
-        for layer, layer_cache in zip(self.layers, layer_caches):
-            mask = ssm_mask if layer.is_linear_attention else fa_mask
-            streams, shared_topk = layer(
-                streams,
-                mask=mask,
-                cache=layer_cache,
-                shared_topk_idx=shared_topk,
-                gdn_sink=gdn_sink,
-            )
-            if prefill and layer is not self.layers[-1]:
-                mx.async_eval(streams, layer_cache.state)
-            elif (
-                cache is not None
-                and not prefill
-                and (layer.layer_idx + 1) % _DECODE_HAND_OFF_LAYERS == 0
-            ):
-                mx.async_eval(streams)
+        with ExpertReads() as expert_reads:
+            for layer, layer_cache in zip(self.layers, layer_caches):
+                mask = ssm_mask if layer.is_linear_attention else fa_mask
+                streams, shared_topk = layer(
+                    streams,
+                    mask=mask,
+                    cache=layer_cache,
+                    shared_topk_idx=shared_topk,
+                    gdn_sink=gdn_sink,
+                    expert_reads=expert_reads,
+                )
+                if prefill and layer is not self.layers[-1]:
+                    mx.async_eval(streams, layer_cache.state)
+                elif (
+                    cache is not None
+                    and not prefill
+                    and expert_reads.slots is None
+                    and (layer.layer_idx + 1) % _DECODE_HAND_OFF_LAYERS == 0
+                ):
+                    mx.async_eval(streams)
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 

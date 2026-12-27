@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense Clamped-ReLU2 FFN and Latent Shortcut MoE for Mistral Large 5."""
 
+from contextlib import ExitStack
 from functools import partial
 
 import mlx.core as mx
@@ -209,6 +210,16 @@ class WideResidualConnection(WideResidualReadout):
         )
 
 
+class ExpertReads(ExitStack):
+    slots: mx.array | None = None
+
+    def settle(self) -> None:
+        # Metal: a command buffer that waits about 5 s for an event is killed.
+        if self.slots is not None:
+            mx.eval(self.slots)
+            self.slots = None
+
+
 class MistralLatentMoE(nn.Module):
     """Shortcut latent MoE with clamped squared-ReLU routed and shared experts."""
 
@@ -304,14 +315,26 @@ class MistralLatentMoE(nn.Module):
         )
         return inds, weights
 
-    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
-        inds, weights = self._route(shortcut_input)
+    def __call__(
+        self,
+        ffn_input: mx.array,
+        shortcut_input: mx.array,
+        routes: tuple[mx.array, mx.array, mx.array | None] | None = None,
+    ) -> mx.array:
+        if routes is None:
+            inds, weights = self._route(shortcut_input)
         routed_in = project(self.routed_expert_down_proj, shortcut_input)
-        routed_out = self.switch_mlp(
-            routed_in, inds, scores=weights, weighted_sum=True
-        )
+        if routes is None:
+            routed_out = self.switch_mlp(
+                routed_in, inds, scores=weights, weighted_sum=True
+            )
+        else:
+            routed_out, shared_out = self.switch_mlp.decode(
+                self.shared_experts, ffn_input, routed_in, *routes
+            )
         routed_out = project(
             self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
         )
-        shared_out = self.shared_experts(ffn_input)
+        if routes is None:
+            shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out
