@@ -24,6 +24,7 @@ from tokenizers.decoders import DecodeStream
 from .nano_mtp import NanoMTP
 
 if TYPE_CHECKING:
+    from ...cluster.performance import ExecutionSettings
     from .pipeline import Model
 
 
@@ -147,7 +148,7 @@ class NanoSession:
     """Own one caller's prefix state on one stage.
 
     Use an exclusive pair of workers with the same checkpoint and request order.
-    Retained state belongs to the session, so never share it between clients.
+    Keep retained state private unless the deployment pins a public prefix.
     Supervise both processes together if a transfer or runtime check fails.
     """
 
@@ -158,6 +159,7 @@ class NanoSession:
         check: Callable[[], int],
         max_context: int,
         mtp_path: Path | None,
+        execution: ExecutionSettings | None = None,
     ):
         stage = model.model
         output = group.rank() == 0
@@ -186,11 +188,35 @@ class NanoSession:
         self.predict = mtp_path is not None
         # The prediction head can move one layer to the input rank. Both
         # workers must agree on the boundary before any activation transfer.
-        self._agree([max_context, int(self.predict), boundary], [])
+        options = [max_context, int(self.predict), boundary]
+        draft_4bit = execution is not None and execution.nano_draft_4bit
+        if draft_4bit:
+            options.append(4)
+        if execution is not None and execution.nano_prefix_tokens:
+            options.extend(
+                [
+                    execution.nano_prefix_tokens,
+                    execution.nano_cache_mib,
+                    execution.nano_cache_ttl_s,
+                    execution.nano_reserve_mib,
+                    *bytes.fromhex(execution.nano_prefix_sha256),
+                ]
+            )
+        self._agree(options, [])
+        if draft_4bit and (not self.predict or boundary != 21):
+            raise ValueError("The Nano 4-bit prediction table requires 21/19 MTP")
+        if execution is not None and execution.nano_prefix_tokens >= max_context:
+            raise ValueError("Nano public prefix must leave room in the context")
         if self.predict:
             with self._admission():
                 if self.output:
-                    self.head = NanoMTP(model, mtp_path, check, max_context=max_context)
+                    self.head = NanoMTP(
+                        model,
+                        mtp_path,
+                        check,
+                        max_context=max_context,
+                        draft_4bit=draft_4bit,
+                    )
 
     @contextmanager
     def _admission(self):

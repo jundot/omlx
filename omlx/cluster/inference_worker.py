@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from .control_plane import RankControlPlane
@@ -41,7 +41,7 @@ from .memory_guard import (
 )
 from .mtp_sync import ClusterMtpSync
 from .nano_worker import NanoWorker, configure_nano_tokenizer
-from .performance import ExecutionSettings
+from .performance import NANO_DEFAULTS, ExecutionSettings, nano_values
 from .pipeline_compat import (
     install_pipeline_compatibility,
     pipeline_assignment_is_honored,
@@ -54,6 +54,9 @@ from .runtime_optimizations import (
     wait_for_pipeline_peers_on_host,
 )
 from .telemetry import install_server_telemetry
+
+if TYPE_CHECKING:
+    from ..patches.mistral_large5.pipeline import Model as NanoModel
 
 _EVENT_PREFIX = "OMLX_CLUSTER_EVENT:"
 # Bound for the Metal release in the SIGTERM/SIGINT handler before hard exit.
@@ -681,9 +684,7 @@ def _execution_settings(args: argparse.Namespace) -> ExecutionSettings:
         mtp=getattr(args, "mtp", False),
         mtp_depth=getattr(args, "mtp_depth", 0),
         mtp_fixed_depth=getattr(args, "mtp_fixed_depth", False),
-        nano_streaming=getattr(args, "nano_streaming", False),
-        nano_priority=getattr(args, "nano_priority", False),
-        nano_prediction=getattr(args, "nano_prediction", False),
+        **nano_values(args),
         ced_prefill=getattr(args, "ced_prefill", False),
         a8_prefill=getattr(args, "a8_prefill", False),
         a8_prefill_min_tokens=getattr(args, "a8_prefill_min_tokens", 128),
@@ -1183,6 +1184,39 @@ _MEASURED_WEIGHT_RELATIVE_TOLERANCE_PERCENT = 5
 _MEASURED_WEIGHT_ABSOLUTE_TOLERANCE_BYTES = 64 * 1024**2
 
 
+def _account_nano_draft_table(
+    model: NanoModel,
+    nano: NanoWorker,
+    assignment: PipelineAssignment,
+    before: int | None,
+    marker: RuntimeMarker,
+) -> int:
+    """Measure the packed replacement while retaining the original load budget."""
+    draft = nano.service._session.head
+    target_bytes = _measured_weight_bytes(model)
+    if (
+        draft is None
+        or before is None
+        or target_bytes is None
+        or draft.draft_source_bytes != 855_638_016
+        or draft.draft_table_bytes != 452_984_832
+        or target_bytes + draft.draft_source_bytes != before
+        or model.model.embed_tokens is not None
+        or before + nano.service.prediction_bytes
+        != assignment.fixed_weight_bytes + assignment.layer_weight_bytes
+    ):
+        raise RuntimeError("Unexpected Nano draft-only resident weights")
+    marker.update(
+        "loading",
+        nano_draft_embedding_bits=4,
+        nano_draft_embedding_bytes=draft.draft_table_bytes,
+        nano_draft_source_bytes=draft.draft_source_bytes,
+        nano_draft_bytes_saved=draft.draft_source_bytes - draft.draft_table_bytes,
+    )
+    # The caller adds the prediction head exactly once after the replacement.
+    return target_bytes + draft.draft_table_bytes
+
+
 def _validate_measured_weight_bytes(
     measured_weight_bytes: int | None,
     assignment: PipelineAssignment,
@@ -1426,6 +1460,11 @@ def run_worker(args: argparse.Namespace) -> int:
         decode_worker_contract(args.plan)
     )
     execution = _execution_settings(args)
+    if execution.nano_draft_4bit and (
+        tensor_parallel_size != 1
+        or [(a.start_layer, a.end_layer) for a in assignments] != [(21, 40), (0, 21)]
+    ):
+        raise RuntimeError("The 4-bit draft table requires a 21/19 Nano pipeline")
     init_backend = "jaccl" if args.backend.startswith("jaccl") else "ring"
     jaccl_lease = (
         acquire_jaccl_communicator_lease(
@@ -1656,6 +1695,10 @@ def run_worker(args: argparse.Namespace) -> int:
                         marker,
                     )
                 head = nano.service.prediction_bytes
+                if execution.nano_draft_4bit and rank == 0:
+                    measured_weight_bytes = _account_nano_draft_table(
+                        provider.model, nano, assignment, measured_weight_bytes, marker
+                    )
                 if head and measured_weight_bytes is not None:
                     measured_weight_bytes += head
                     _validate_measured_weight_bytes(measured_weight_bytes, assignment)
@@ -1917,9 +1960,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mtp", action="store_true")
     parser.add_argument("--mtp-depth", type=int, default=0)
     parser.add_argument("--mtp-fixed-depth", action="store_true")
-    parser.add_argument("--nano-streaming", action="store_true")
-    parser.add_argument("--nano-priority", action="store_true")
-    parser.add_argument("--nano-prediction", action="store_true")
+    for key, default in NANO_DEFAULTS.items():
+        flag = "--" + key.replace("_", "-")
+        if isinstance(default, bool):
+            parser.add_argument(flag, action="store_true")
+        else:
+            parser.add_argument(flag, type=type(default), default=default)
     parser.add_argument("--ced-prefill", action="store_true")
     parser.add_argument("--a8-prefill", action="store_true")
     parser.add_argument("--a8-prefill-min-tokens", type=int, default=128)

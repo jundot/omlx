@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import mlx_lm.models
@@ -18,6 +19,9 @@ from .language import MistralLarge5DecoderLayer, MistralLarge5Model
 from .loading import _MTP_PREFIX, _VISION_WEIGHT_PREFIXES, load_weights
 from .model import Model as MultimodalModel
 from .nano_session import NanoSession
+
+if TYPE_CHECKING:
+    from ...cluster.performance import ExecutionSettings
 
 CLUSTER_UNLOADED_WEIGHT_PREFIXES = (*_VISION_WEIGHT_PREFIXES, _MTP_PREFIX)
 CLUSTER_NANO_HEAD_PREFIX = _MTP_PREFIX
@@ -84,9 +88,10 @@ class Model(MultimodalModel):
         check: Callable[[], int],
         max_context: int,
         mtp_path: Path | None = None,
+        execution: ExecutionSettings | None = None,
     ) -> NanoSession:
         """Create a private two-rank decoder. The memory check returns available bytes."""
-        return NanoSession(self, group, check, max_context, mtp_path)
+        return NanoSession(self, group, check, max_context, mtp_path, execution)
 
     def _omlx_stage_cache_bytes(self, dtype_size: float) -> tuple[int, int]:
         """Per-token attention storage and fixed recurrent state for this stage."""

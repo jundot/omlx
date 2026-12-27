@@ -34,6 +34,7 @@ _MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
 _MAX_SAFETENSORS_INDEX_BYTES = 64 * 1024 * 1024
 _MAX_METADATA_FILE_BYTES = 256 * 1024 * 1024
 _MAX_PIPELINE_LAYERS = 2048
+_NANO_DRAFT_HEAD_BYTES = 1_814_867_968
 _LAYER_PATTERNS = (re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|$)"),)
 
 # Context length a plan reserves KV cache for. Planning for 0 is how a model
@@ -2663,6 +2664,14 @@ def with_nano_session(model: ModelLayout, options: tuple[str, ...]) -> ModelLayo
     ):
         raise PlanningError("Nano sessions require a NemoChonk Nano pipeline checkpoint")
     boundaries = (20,)
+    if "nano_draft_4bit" in options:
+        if "nano_prediction" not in options:
+            raise PlanningError("The 4-bit draft table requires Nano prediction")
+        if model.nano_head_bytes != _NANO_DRAFT_HEAD_BYTES:
+            raise PlanningError(
+                "The 4-bit draft table does not support this Nano prediction head. "
+                "Disable the 4-bit table to use standard prediction."
+            )
     if "nano_prediction" in options:
         if not model.nano_head_bytes:
             raise PlanningError(
@@ -2670,7 +2679,7 @@ def with_nano_session(model: ModelLayout, options: tuple[str, ...]) -> ModelLayo
             )
         model = _with_head_on_last_layer(model, model.nano_head_bytes)
         # The early stage may take layer 20 to offset rank zero's extra head.
-        boundaries = (20, 21)
+        boundaries = (21,) if "nano_draft_4bit" in options else (20, 21)
     return replace(model, pipeline_stage_starts=boundaries, nano_options=options)
 
 

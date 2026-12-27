@@ -276,32 +276,67 @@ SSH options. The registry is written atomically with mode `0600`.
 ### NemoChonk Nano sessions
 
 On a paired two-Mac deployment of the 40-layer Nano oQ4e text model, open
-**Cluster → NemoChonk Nano** on the coordinator. The three switches start
+**Cluster → NemoChonk Nano** on the coordinator. The session controls start
 off. On memory-constrained Macs choose **Unload weights** and confirm
 before changing settings. This keeps the pairing and saved deployment.
 
-![Saved deployment with all three switches off](../images/nano-session-off.png)
+![Initial deployment before enabling session options](../images/nano-session-off.png)
 
 1. Choose the switches below, then **Preview changes**. Check the proposed
    layer split. The first number counts input layers on the peer. The
    second counts output layers on the coordinator.
 2. Choose **Apply signed re-plan**. Both workers reload. Wait for **Ready**
    and check the current layer split. To restore ordinary distributed
-   generation, repeat with all three switches off.
+   generation, disable prefix reuse and repeat with all switches off.
 
-![Active deployment with all three switches on](../images/nano-session-on.png)
+![Active 21/19 deployment with a public prefix](../images/nano-public-prefix.png)
 
 | Setting | Admin request field | Client behavior |
 | --- | --- | --- |
 | Stream generated text | `nano_streaming` | Send `"stream": true` to receive committed output as it is generated. When disabled, the session buffers the answer. |
 | Bounded priority | `nano_priority` | Set `"nano_priority": "interactive"` on an inference request to pass waiting work. Ordinary requests can be passed twice at most. Omit this field for default service. |
 | Fixed two-token prediction | `nano_prediction` | The output worker drafts up to two tokens and checks them against the model. This requires the bundled prediction head and can move one layer to the peer. |
+| 4-bit prediction table | `nano_draft_4bit` | Requires fixed prediction on the supported oQ4e 21/19 pair. Only the output rank’s copy of the draft input embedding changes. The target still verifies every token. |
 
-Admin fields are booleans. To automate the UI flow, send the deployment ID,
+The switches are booleans. To automate the UI flow, send the deployment ID,
 its execution profile and desired settings to `POST /admin/api/cluster/replan`.
 Inspect the assignments, then repeat the same request with
 `approved_placement` set to the returned `plan.placement_signature`.
 Use the admin credentials only for cluster management.
+
+#### Reuse one public opening
+
+Choose **Set up public prefix** and enter the beginning of a public
+document. All clients of the deployment can reuse it. Never put private
+code, credentials or personal data here. Match the role and reasoning
+effort used by the client. The coordinator needs a local copy of the
+registered tokenizer. **Use public prefix** prepares the change. Check
+the aligned token count, then preview and apply the signed plan.
+
+Send the document again with each question. The first matching request
+can fill one RAM checkpoint per worker. Both workers must hold the same
+opening for a hit. A changed opening, a concurrent batch, a reload,
+expiry or memory pressure can discard it. The suffix stays request-local.
+The generic SSD prompt cache is independent of this feature.
+
+For automation, `POST /admin/api/cluster/nano/prefix` takes a local
+`model_path`, public `text`, `role` (user or system), `reasoning_effort`
+(low, medium or high) and `max_tokens` (128–65,535). Include the two
+returned fields and optional limits below in both replan requests.
+
+| Admin field | Meaning |
+| --- | --- |
+| `nano_prefix_tokens` | Length rounded down to a multiple of 128, at most 65,408. Each matching prompt must continue beyond this point. |
+| `nano_prefix_sha256` | Lowercase SHA-256 of consecutive unsigned big-endian 32-bit template token IDs. Custom tool templates can supply their own digest and count. |
+| `nano_cache_mib` | Per-worker cap, 1–768 MiB. The default is 384 MiB. Use 512 MiB for an opening near 64K with prediction. |
+| `nano_cache_ttl_s` | Retention after use, 1–3,600 seconds. Default 300. |
+| `nano_reserve_mib` | Minimum available memory, 2,048–8,192 MiB. Default 2,048. |
+
+Set the count to zero and the digest to an empty string to disable reuse.
+The saved count is a policy. Check worker `cached_tokens` to confirm an
+actual hit. This shortens prefill only.
+
+#### Coding clients
 
 For an OpenAI-compatible coding client, use the coordinator's ordinary
 `/v1` base URL and inference credentials. Select the exact model ID
@@ -319,8 +354,8 @@ returned by `GET /v1/models`. Example chat request with all switches on:
 ```
 
 Any switch enables a greedy text session. Omit temperature or set it to
-zero. Keep penalties neutral and omit thinking budgets. Each request gets
-private cache state. Resend the conversation and tool results on each
+zero. Keep penalties neutral and omit thinking budgets. Only an explicitly
+approved public prefix can be shared. Resend the conversation and tool results on each
 turn. The client handles tool execution. A formatted prompt and its reply
 together must fit the smaller of the deployment limit and 65,664 tokens.
 At 65,536 input tokens this leaves at most 128 for reasoning and output.

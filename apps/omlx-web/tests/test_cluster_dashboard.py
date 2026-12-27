@@ -20,7 +20,7 @@ JAVASCRIPT = ROOT / "omlx_web/static/js/cluster.js"
 
 
 def test_dashboard_renders_only_the_cluster_flow():
-    rendered = webui.templates.get_template("dashboard.html").render()
+    rendered = webui.templates.get_template("dashboard.html").render(version="test")
     source = DASHBOARD.read_text(encoding="utf-8")
 
     assert "data-cluster-wizard" in rendered
@@ -32,7 +32,11 @@ def test_nano_controls_stage_changes_for_the_current_deployment_only():
     assert 'data-testid="cluster-nano-split-value"' in rendered
     assert 'data-testid="cluster-nano-memory"' in rendered
     assert "21/19" in rendered
-    for control in ("streaming", "prediction", "priority"):
+    for control in (
+        "streaming", "prediction", "priority", "draft_4bit", "prefix-edit",
+        "prefix-source", "prefix-text", "prefix-status", "prefix-save",
+        "prefix-clear", "cache_mib", "cache_ttl_s", "reserve_mib",
+    ):
         for suffix in ("", "-active"):
             assert f'data-testid="cluster-nano-{control}{suffix}"' in rendered
     node = shutil.which("node")
@@ -60,17 +64,110 @@ def test_nano_controls_stage_changes_for_the_current_deployment_only():
     }
     wizard.setNanoOption("nano_priority", false, true);
     assert.equal(wizard.executionReplanBody("balanced").nano_priority, undefined);
+    wizard.setNanoOption("nano_draft_4bit", true, true);
+    assert.equal(wizard.executionReplanBody("balanced").nano_draft_4bit, true);
     saved.deployment_id = "b";
     assert.deepEqual(wizard.nanoChanges(), {});
+    wizard.setNanoOption("nano_draft_4bit", true, true);
+    assert.deepEqual(wizard.nanoChanges(), {});
     saved.execution.nano_prediction = true;
+    saved.execution.nano_draft_4bit = true;
     wizard.setNanoOption("nano_prediction", false, true);
     assert.equal(wizard.executionReplanBody("balanced").nano_prediction, false);
+    assert.equal(wizard.executionReplanBody("balanced").nano_draft_4bit, false);
     """
     panel = re.search(r'x-show="([^"]+)"\s+data-cluster-serving-panel', rendered)
     assert panel
     subprocess.run(
         [node, "-e", script, str(JAVASCRIPT), html.unescape(panel.group(1))], check=True
     )
+
+
+def test_nano_public_prefix_approval_and_stale_preview():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to test cluster.js")
+    script = """
+    global.window = { t: key => key };
+    global.FormData = class { constructor(form) { this.get = k => form[k]; } };
+    const assert = require("node:assert/strict");
+    eval(require("fs").readFileSync(process.argv[1], "utf8"));
+    const wizard = clusterWizard();
+    const saved = { deployment_id: "a", model: "NemoChonk", execution: {},
+                    path_map: { coordinator: "/models/NemoChonk" },
+                    target_context_tokens: 65536 };
+    wizard.configuredDeployment = () => saved;
+    wizard.deploymentExecution = () => saved.execution;
+    const digest = "f".repeat(64);
+    const form = { text: "Public first message", role: "user", effort: "low",
+                   max_tokens: "512", cache_mib: "256", cache_ttl_s: "60",
+                   reserve_mib: "3072" };
+    const cache = { nano_prefix_tokens: 384, nano_prefix_sha256: digest,
+                    nano_cache_mib: 256, nano_cache_ttl_s: 60, nano_reserve_mib: 3072 };
+    const body = () => wizard.executionReplanBody("balanced");
+    (async () => {
+        assert.equal(wizard.nanoPrefixLimit(true), 65408);
+        wizard.editNanoPrefix(true);
+        let posted;
+        wizard.apiFetch = async (url, options) => {
+            posted = [url, options.method, JSON.parse(options.body)];
+            return { ...cache, text: form.text, nano_prediction: true };
+        };
+        await wizard.saveNanoPrefix(form, true);
+        assert.deepEqual(posted, ["/admin/api/cluster/nano/prefix", "POST", {
+            text: form.text, max_tokens: 512, role: "user",
+            reasoning_effort: "low", model_path: "/models/NemoChonk",
+        }]);
+        assert.deepEqual(wizard.nanoChanges(), cache);
+        assert.ok(!JSON.stringify(body()).includes(form.text));
+        assert.equal(wizard.nanoEditor, null);
+        saved.execution = cache;
+        wizard.nanoPending = null;
+        wizard.apiFetch = async () => { throw Error(form.text); };
+        wizard.editNanoPrefix(true);
+        assert.equal(wizard.nanoEditor.source, "saved");
+        await wizard.saveNanoPrefix({ ...form, cache_mib: "384" }, true);
+        assert.equal(body().nano_cache_mib, 384);
+        assert.equal(body().nano_prefix_sha256, digest);
+        wizard.clearNanoPrefix(true);
+        assert.equal(body().nano_prefix_tokens, 0);
+        assert.equal(body().nano_prefix_sha256, "");
+        assert.equal(body().nano_reserve_mib, 2048);
+        wizard.editNanoPrefix(true);
+        await wizard.saveNanoPrefix(form, true);
+        assert.equal(wizard.nanoEditor.error, true);
+        assert.ok(!JSON.stringify(wizard.nanoEditor).includes(form.text));
+        for (const bad of [{ nano_prefix_tokens: 129 }, { nano_prefix_tokens: 640 },
+                           { nano_prefix_sha256: digest.toUpperCase() }]) {
+            wizard.apiFetch = async () => ({ ...cache, ...bad });
+            await wizard.saveNanoPrefix(form, true);
+            assert.equal(wizard.nanoEditor.error, true);
+            assert.equal(body().nano_prefix_tokens, 0);
+        }
+        wizard.apiFetch = async () => cache;
+        const pending = wizard.saveNanoPrefix(form, true);
+        saved.model = "Other";
+        await pending;
+        assert.deepEqual(wizard.nanoChanges(), {});
+        assert.equal(wizard.nanoEditing(true), false);
+        wizard.runPlan = () => {};
+        wizard.selectedModelPath = "NemoChonk";
+        wizard.editNanoPrefix(false);
+        wizard.nanoEditor.source = "digest";
+        await wizard.saveNanoPrefix({ ...form, tokens: "384", sha256: digest, reserve_mib: "0" }, false);
+        assert.deepEqual(wizard.nanoOptions, {});
+        await wizard.saveNanoPrefix({ ...form, tokens: "384", sha256: digest }, false);
+        assert.deepEqual(wizard.nanoOptions, cache);
+        wizard.notify = () => {};
+        wizard.setTargetContextTokens(384);
+        assert.equal(wizard.nanoOptions.nano_prefix_tokens, 0);
+        assert.equal(wizard.nanoOptions.nano_prefix_sha256, "");
+        wizard.nanoOptions = cache;
+        await wizard.selectModel({ model_path: "Other" });
+        assert.deepEqual(wizard.nanoOptions, {});
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+    """
+    subprocess.run([node, "-e", script, str(JAVASCRIPT)], check=True)
 
 
 def test_cluster_navigation_exists_for_desktop_and_mobile():
@@ -109,7 +206,7 @@ def test_wizard_uses_authenticated_cluster_admin_apis():
 
 
 def test_dashboard_does_not_reference_an_unbundled_alpine_plugin():
-    rendered = webui.templates.get_template("dashboard.html").render()
+    rendered = webui.templates.get_template("dashboard.html").render(version="test")
     assert "@alpinejs/" not in rendered
     assert "alpine-collapse" not in rendered
 

@@ -67,6 +67,7 @@ class NanoWorker:
             max_context=limit,
             mtp_path=Path(path) if execution.nano_prediction else None,
             bounded_priority=execution.nano_priority,
+            execution=execution,
             admit=guard.check_collective,
             on_start=self._start,
             on_token=self._token,
@@ -82,9 +83,12 @@ class NanoWorker:
             uid = self.telemetry.begin_request(transport)
             self.active[number] = uid
             if context is not None:
+                context.prompt_cache_count = row["cached_tokens"]
                 self.telemetry.register_context(uid, context)
             self.telemetry.observe_context(
-                uid, prompt_tokens=row["prompt_tokens"], cached_tokens=0
+                uid,
+                prompt_tokens=row["prompt_tokens"],
+                cached_tokens=row["cached_tokens"],
             )
 
     def _token(self, number):

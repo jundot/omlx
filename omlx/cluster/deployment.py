@@ -443,6 +443,10 @@ class ClusterDeployment:
         assignments = sorted(self.assignments, key=lambda item: item.rank)
         if self.execution.nano_session:
             boundaries = (20, 21) if self.execution.nano_prediction else (20,)
+            if self.execution.nano_draft_4bit:
+                boundaries = (21,)
+            if self.execution.nano_prefix_tokens >= self.target_context_tokens:
+                raise ValueError("Nano prefix must be shorter than the target context")
             ranges = [(a.start_layer, a.end_layer) for a in assignments]
             if self.tensor_parallel_size != 1 or not any(
                 ranges == [(cut, 40), (0, cut)] for cut in boundaries

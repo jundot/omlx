@@ -79,6 +79,102 @@ def _load_head(
     return carrier.language_model.mtp
 
 
+def _draft_embedding_bytes(table: nn.QuantizedEmbedding, bits: int) -> int:
+    rows, width = 262144, 3072
+    if not (
+        type(table) is nn.QuantizedEmbedding
+        and (table.mode, table.bits, table.group_size) == ("affine", bits, 64)
+        and table.weight.shape == (rows, width * bits // 32)
+        and table.weight.dtype == mx.uint32
+        and table.scales.shape == table.biases.shape == (rows, width // 64)
+        and table.scales.dtype == table.biases.dtype == mx.bfloat16
+    ):
+        raise ValueError("Expected an affine Nano draft embedding with BF16 metadata")
+    actual = sum(x.nbytes for x in (table.weight, table.scales, table.biases))
+    if actual != rows * (width * bits // 8 + 4 * (width // 64)):
+        raise ValueError("Unexpected Nano embedding byte count")
+    return actual
+
+
+def _pack_draft_only(
+    model: Model, admit: Callable[[int], None]
+) -> tuple[nn.QuantizedEmbedding, int, int]:
+    trunk = model.model
+    text = model.config.text_config
+    lm = model.language_model
+    if (
+        mx.default_device() != mx.gpu
+        or (trunk.pipeline_size, trunk.pipeline_rank, trunk.start_idx, trunk.end_idx)
+        != (2, 0, 21, 40)
+        or text.tie_word_embeddings
+        or (text.vocab_size, text.hidden_size) != (262144, 3072)
+        or lm.model is not trunk
+        or type(lm.lm_head) is not nn.QuantizedLinear
+        or lm.lm_head.bits != 8
+    ):
+        raise ValueError("Draft embedding requires a local, untied 21/19 Nano GPU pair")
+    src = trunk.embed_tokens
+    old_bytes = _draft_embedding_bytes(src, 8)
+    if any(
+        getattr(lm.lm_head, key) is getattr(src, key)
+        for key in ("weight", "scales", "biases")
+    ):
+        raise ValueError("The target projection must be independent of draft inputs")
+    # MLX concatenation holds the chunks and the final table at the same time.
+    packed_bytes = 432 << 20
+    scratch = 128 * 1024**2
+    block = 4096
+    chunks = []
+    materialized = 0
+    for start in range(0, text.vocab_size, block):
+        admit(2 * packed_bytes + scratch - materialized)
+        stop = start + block
+        dense = mx.dequantize(
+            src.weight[start:stop],
+            src.scales[start:stop],
+            src.biases[start:stop],
+            group_size=64,
+            bits=8,
+            mode="affine",
+        )
+        if dense.shape != (block, text.hidden_size) or dense.dtype != mx.bfloat16:
+            raise ValueError("Unexpected Nano draft conversion dtype or dimensions")
+        part = mx.quantize(dense, group_size=64, bits=4, mode="affine")
+        mx.eval(*part)
+        size = sum(x.nbytes for x in part)
+        if len(part) != 3 or size != packed_bytes // (text.vocab_size // block):
+            raise ValueError("Unexpected Nano draft chunk size")
+        chunks.append(part)
+        materialized += size
+        del dense, part
+    admit(packed_bytes + scratch)
+    draft = nn.QuantizedEmbedding(
+        1, text.hidden_size, group_size=64, bits=4, mode="affine"
+    )
+    draft.weight, draft.scales, draft.biases = (
+        mx.concatenate(list(parts), axis=0) for parts in zip(*chunks, strict=True)
+    )
+    draft.num_embeddings = text.vocab_size
+    mx.eval(draft.weight, draft.scales, draft.biases)
+    chunks.clear()
+    draft.eval()
+    new_bytes = _draft_embedding_bytes(draft, 4)
+    if new_bytes != packed_bytes or old_bytes - new_bytes != (384 << 20):
+        raise ValueError("Unexpected draft size reduction")
+    if not all(mx.all(mx.isfinite(a)).item() for a in (draft.scales, draft.biases)):
+        raise ValueError("Invalid Nano draft quantization metadata")
+    probe = draft(mx.array([[0, text.vocab_size - 1]], dtype=mx.int32))
+    if (
+        probe.shape != (1, 2, text.hidden_size)
+        or probe.dtype != mx.bfloat16
+        or not mx.all(mx.isfinite(probe)).item()
+    ):
+        raise ValueError("Invalid Nano draft embedding lookup")
+    # The target uses the input rank's original embedding for all verified tokens.
+    trunk.embed_tokens = None
+    return draft, old_bytes, new_bytes
+
+
 class NanoMTP:
     """One reversible draft chain sharing the output stage's resident projection."""
 
@@ -89,6 +185,7 @@ class NanoMTP:
         check: Callable[[], int],
         *,
         max_context: int,
+        draft_4bit: bool = False,
     ) -> None:
         text = model.config.text_config
         config = text.mtp_config
@@ -131,6 +228,16 @@ class NanoMTP:
                 )
 
         admit(self.weight_bytes)
+        if draft_4bit:
+            if self.weight_bytes != 1_814_867_968:
+                raise ValueError("Unexpected Nano prediction head size")
+            self._draft_table, self.draft_source_bytes, self.draft_table_bytes = (
+                _pack_draft_only(model, admit)
+            )
+            mx.clear_cache()
+            admit(self.weight_bytes)
+        else:
+            self._draft_table = model.model.embed_tokens
         self._head = _load_head(model, shards, check)
         admit(0)
         self._target = model.language_model
@@ -170,7 +277,7 @@ class NanoMTP:
         self.position, self._pending = position, hidden
 
     def _fold(self, ids: list[int], hidden: mx.array) -> mx.array:
-        inputs = self._target.model.embed_tokens(mx.array([ids], dtype=mx.int32))
+        inputs = self._draft_table(mx.array([ids], dtype=mx.int32))
         out = self._head(inputs, hidden, cache=self._cache)
         mx.eval(out, [c.state for c in self._cache])
         return out

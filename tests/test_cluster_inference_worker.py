@@ -676,6 +676,28 @@ def test_measured_weight_bytes_sums_resident_parameters():
     assert inference_worker._measured_weight_bytes(model) == 175
 
 
+def test_nano_draft_table_accounts_for_resident_bytes(monkeypatch):
+    source = 855_638_016
+    packed = 452_984_832
+    head = SimpleNamespace(draft_source_bytes=source, draft_table_bytes=packed)
+    service = SimpleNamespace(_session=SimpleNamespace(head=head), prediction_bytes=64)
+    nano = SimpleNamespace(service=service)
+    model = SimpleNamespace(model=SimpleNamespace(embed_tokens=None))
+    monkeypatch.setattr(inference_worker, "_measured_weight_bytes", lambda model: 800)
+    before = 800 + source
+    stage = replace(_assignment(), fixed_weight_bytes=before, layer_weight_bytes=64)
+    record = {}
+    marker = SimpleNamespace(update=lambda status, **fields: record.update(fields))
+    account = inference_worker._account_nano_draft_table
+    assert account(model, nano, stage, before, marker) == 800 + packed
+    assert record["nano_draft_bytes_saved"] == 384 * 1024**2
+    with pytest.raises(RuntimeError, match="draft-only"):
+        account(model, nano, stage, before + 1, marker)
+    model.model.embed_tokens = object()
+    with pytest.raises(RuntimeError, match="draft-only"):
+        account(model, nano, stage, before, marker)
+
+
 def test_measured_weight_bytes_degrades_to_none():
     def explode():
         raise RuntimeError("no parameters")
