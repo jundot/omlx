@@ -609,26 +609,21 @@ class TestEmbeddingCompileFallback:
         assert len(result.embeddings) == 1
         assert result.embeddings[0] == pytest.approx([0.1, 0.2, 0.3], abs=1e-5)
 
-    def test_compiled_graphs_are_released_past_the_shape_limit(self, monkeypatch):
-        """A shape seen before the limit was passed is traced again."""
-        import mlx.core as mx
-
-        from omlx.models.embedding import MLXEmbeddingModel
-
-        traced = []
+    def test_only_one_short_row_runs_compiled(self, monkeypatch):
+        forwards = []
 
         def forward(input_ids, attention_mask):
-            traced.append(input_ids.shape)
+            forwards.append(input_ids.shape)
             return SimpleNamespace(text_embeds=input_ids.astype(mx.float32))
 
         def prepare(processor, images, texts, *args):
-            shape = (1, len(texts[0]))
+            shape = (len(texts), len(texts[0]))
             return {
                 "input_ids": mx.zeros(shape, dtype=mx.int32),
                 "attention_mask": mx.ones(shape, dtype=mx.int32),
             }
 
-        monkeypatch.setattr("omlx.models.base_model.MAX_COMPILED_SHAPES", 2)
+        monkeypatch.setattr("omlx.models.base_model.MAX_COMPILED_TOKENS", 2)
         model = MLXEmbeddingModel("test-model")
         model._loaded = True
         model.model = forward
@@ -636,11 +631,12 @@ class TestEmbeddingCompileFallback:
         model._is_compiled = model._try_compile()
 
         with patch("mlx_embeddings.utils.prepare_inputs", side_effect=prepare):
-            for text in ("a", "aa", "aaa", "a", "aaa"):
-                model.embed([text])
+            for texts in (["aa"], ["aaa"], ["a", "a"]) * 2:
+                model.embed(texts)
 
-        assert traced.count((1, 1)) == 2
-        assert traced.count((1, 3)) == 1
+        assert forwards.count((1, 2)) == 1
+        assert forwards.count((1, 3)) == 2
+        assert forwards.count((2, 1)) == 2
 
     def test_is_compiled_false_uses_eager_path(self):
         """Test that embed() uses eager path when _is_compiled is False."""

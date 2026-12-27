@@ -36,8 +36,8 @@ from .base_model import (
     last_token_pool,
     mean_pooling,
     normalize_embeddings,
-    record_compiled_shape,
     token_budget_batches,
+    uses_compiled_forward,
 )
 from .jina_omni_embedding import JinaOmniInputs, JinaOmniModel
 from .mlx_embeddings_compat import (
@@ -255,7 +255,6 @@ class MLXEmbeddingModel:
         self._using_native = False
         self._is_compiled = False
         self._compiled_embed = None
-        self._compiled_shapes: set[tuple] = set()
         self._remap_input_ids_to_inputs = False
         self._pooling_mode: Optional[str] = None
         self._pooling_source: str = "not resolved"
@@ -975,6 +974,10 @@ class MLXEmbeddingModel:
             adapted_inputs["inputs"] = adapted_inputs.pop("input_ids")
         return adapted_inputs
 
+    def _embed_forward(self, inputs: dict[str, Any]) -> mx.array:
+        outputs = self.model(**self._adapt_model_inputs_for_call(inputs))
+        return self._extract_embeddings_array(outputs, inputs.get("attention_mask"))
+
     def _try_compile(self) -> bool:
         """
         Compile a primitive-output embedding forward function.
@@ -984,17 +987,8 @@ class MLXEmbeddingModel:
           for some embedding/reranker models, causing eval() runtime errors.
         - We compile a narrower function that returns only the final embedding array.
         """
-        base_model = self.model
-
         try:
-            def _compiled_embed(inputs):
-                outputs = base_model(**self._adapt_model_inputs_for_call(inputs))
-                # The mask travels with the request; mask-aware pooling needs it.
-                return self._extract_embeddings_array(
-                    outputs, inputs.get("attention_mask")
-                )
-
-            self._compiled_embed = mx.compile(_compiled_embed)
+            self._compiled_embed = mx.compile(self._embed_forward)
 
             # Real requests arrive with a traced attention_mask (the tokenizer
             # path always emits one). A mask-less probe lets a model whose
@@ -1035,7 +1029,6 @@ class MLXEmbeddingModel:
         )
 
         self._compiled_embed = None
-        self._compiled_shapes.clear()
         self._is_compiled = False
 
         self.model = None
@@ -1304,9 +1297,12 @@ class MLXEmbeddingModel:
                     if not isinstance(inputs, dict):
                         inputs = dict(inputs)
                     total_tokens = self._count_prepared_tokens(inputs)
-                    if record_compiled_shape(self._compiled_shapes, inputs):
-                        self._try_compile()
-                    embeddings_array = self._compiled_embed(inputs)
+                    forward = (
+                        self._compiled_embed
+                        if uses_compiled_forward(inputs["input_ids"])
+                        else self._embed_forward
+                    )
+                    embeddings_array = forward(inputs)
                 except Exception as e:
                     logger.warning(
                         f"compiled embedding path failed for {self.model_name}: {e}; "

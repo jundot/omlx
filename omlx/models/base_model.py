@@ -15,20 +15,14 @@ import mlx.core as mx
 # softmax rows (heads x tokens) far below the Metal 2^32-thread grid limit.
 ENCODER_BATCH_TOKEN_BUDGET = 32768
 
-# mx.compile keeps one traced graph per input shape until the compiled function is freed.
-MAX_COMPILED_SHAPES = 64
+# mlx: mx.compile keeps one traced graph per input shape and never evicts it.
+MAX_COMPILED_TOKENS = 64
 
 
-def record_compiled_shape(seen: set[tuple], inputs: dict[str, object]) -> bool:
-    """Record the input shapes; True means the compiled function must be rebuilt."""
-    shapes = tuple(v.shape for v in inputs.values() if isinstance(v, mx.array))
-    if shapes in seen:
-        return False
-    full = len(seen) >= MAX_COMPILED_SHAPES
-    if full:
-        seen.clear()
-    seen.add(shapes)
-    return full
+def uses_compiled_forward(input_ids: mx.array) -> bool:
+    """Return whether a batch is one short row, which bounds the compiled shapes."""
+    rows, tokens = input_ids.shape
+    return rows == 1 and tokens <= MAX_COMPILED_TOKENS
 
 
 @dataclass
