@@ -3098,15 +3098,17 @@ async def load_cluster_deployment(deployment_id: str):
         entry = pool.get_entry(model_id)
         resident = getattr(entry, "engine", None) if entry is not None else None
         if (
-            resident is None
+            getattr(entry, "load_failed", False)
             or getattr(resident, "runtime_failed_reason", None)
             or getattr(entry, "pending_unload_reason", None)
         ):
             await pool.prepare_cluster_reload(model_id)
         engine = await pool.get_engine(model_id)
         loaded_deployment = getattr(engine, "deployment", None)
-        if loaded_deployment is None or (
-            replace(loaded_deployment, execution=deployment.execution) != deployment
+        if (
+            loaded_deployment is None
+            or loaded_deployment.deployment_id != deployment.deployment_id
+            or loaded_deployment.plan_hash != deployment.plan_hash
         ):
             raise DistributedLaunchError(
                 "engine pool did not load the configured distributed plan"

@@ -4747,7 +4747,7 @@ class EnginePool:
                         f"{version}; turning off Use latest transformers in Settings "
                         "> Integrations and restarting the server may fix this"
                     ) from start_error
-                if hy4_engram_on_ssd or transformers:
+                if hy4_engram_on_ssd or transformers or deployment is not None:
                     raise
                 if force_lm and entry.engine_type == "vlm":
                     # force_lm created a BatchedEngine but mlx-lm can't
