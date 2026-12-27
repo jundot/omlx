@@ -1193,7 +1193,16 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     first = random((1, 2, 3, 128), seed=1), random((1, 2, 3, 128), seed=2)
     cache.update_and_fetch(*first)
     ref.update_and_fetch(*first)
+    previous = cache.state
+    assert cache.state is previous
     assert Scheduler._reserve_prefill_capacity(scheduler, [cache], 16384) == 1
+    assert cache.state is not previous
+    for got, want in zip(cache.state, previous):
+        for a, b in zip(got, want):
+            assert mx.array_equal(a, b)
+    retained = cache.state
+    assert not cache.reserve_prefill_capacity(16384)
+    assert cache.state is retained
     keys = cache.keys
     for i, start in enumerate([*range(3, 16384, 2048), 16384]):
         n = 1 if start == 16384 else min(2048, 16384 - start)
