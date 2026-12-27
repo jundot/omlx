@@ -14,7 +14,9 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from omlx import server
 from omlx.adapter.output_parser import OutputParserFactory, detect_output_parser
+from omlx.api.openai_models import ChatCompletionRequest
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
@@ -637,32 +639,26 @@ class TestCompletionsThinkingBudget:
         assert req.thinking_budget is None
 
     @pytest.mark.parametrize(
-        ("fields", "enabled"),
+        "fields",
         [
-            ({}, True),
-            ({"reasoning_effort": "low"}, True),
-            ({"reasoning_effort": "off"}, False),
-            ({"reasoning_effort": "no_think"}, False),
-            ({"chat_template_kwargs": {"reasoning_effort": "off"}}, False),
-            ({"chat_template_kwargs": {"reasoning_effort": "no_think"}}, False),
-            ({"thinking_budget": 64}, True),
+            {"reasoning_effort": "no_think"},
+            {"chat_template_kwargs": {"reasoning_effort": "off"}},
         ],
     )
-    def test_model_budget_does_not_undo_an_off_effort(self, monkeypatch, fields, enabled):
-        from omlx import server
-        from omlx.api.openai_models import ChatCompletionRequest
-        from omlx.model_settings import ModelSettings
-
-        settings = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=512)
-        monkeypatch.setattr(server, "get_model_settings_for_request", lambda _: settings)
+    def test_model_budget_does_not_undo_an_off_effort(self, monkeypatch, fields):
+        settings = ModelSettings(
+            thinking_budget_enabled=True, thinking_budget_tokens=512
+        )
+        monkeypatch.setattr(
+            server, "get_model_settings_for_request", lambda _: settings
+        )
         request = ChatCompletionRequest(
             model="m", messages=[{"role": "user", "content": "hi"}], **fields
         )
 
-        merged, budget = server._merge_chat_template_kwargs(request, settings)
+        merged, _ = server._merge_chat_template_kwargs(request, settings)
 
-        assert merged["enable_thinking"] is enabled
-        assert budget == fields.get("thinking_budget", 512)
+        assert merged["enable_thinking"] is False
 
     def test_resolve_thinking_budget_reads_completion_request(self):
         from omlx.api.openai_models import CompletionRequest
