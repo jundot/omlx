@@ -130,3 +130,30 @@ def test_toggle_controls_expose_their_state():
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
+
+
+class _ColorStepParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.offenders = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = " ".join(v or "" for name, v in attrs if name in ("class", ":class"))
+        steps = set(re.findall(r"[\w:-]+", classes))
+        if (
+            ("text-red-500" in steps and tag not in ("i", "button"))
+            or {"bg-neutral-900", "hover:bg-neutral-700"} <= steps
+            or "hover:bg-neutral-150" in steps
+        ):
+            self.offenders.append(f"line {self.getpos()[0]}: <{tag}> {classes}")
+
+
+def test_error_text_and_hovers_use_a_readable_color_step():
+    offenders = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _ColorStepParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        offenders += [f"{page.relative_to(ROOT)} {item}" for item in parser.offenders]
+    assert not offenders, "\n".join(offenders)
