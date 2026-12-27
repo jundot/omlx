@@ -1106,11 +1106,12 @@ def test_windows_past_the_budget_match_single_rows(monkeypatch, key_len):
     assert mx.array_equal(partial[:, :live], alone[:, :live]).item()
 
 
-def test_selected_blocks_match_a_stable_sort():
-    past, rows, blocks = 8190, 4, 2048
+@pytest.mark.parametrize("blocks", [2048, 50001])
+def test_selected_blocks_match_a_stable_sort(blocks):
+    past, rows = blocks * RATIO - 2, 4
     queries = mx.random.normal((1, 4, rows, HEAD_DIM)).astype(mx.bfloat16)
     pooled = mx.random.normal((1, blocks, HEAD_DIM)).astype(mx.bfloat16)
-    pooled = pooled * (mx.arange(blocks)[:, None] % 7 == 0)
+    pooled = pooled * (mx.arange(blocks)[:, None] % (blocks // 292) == 0)
     selected = np.array(qsa_rows.select_blocks(queries, pooled, past, TOPK))
     scores = queries.astype(mx.float32) @ pooled[:, None].astype(mx.float32).mT
     scores = np.array(mx.maximum(scores, 0).sum(axis=1)[0])
