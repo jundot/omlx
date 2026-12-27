@@ -13,6 +13,7 @@ from mlx_lm.models.cache import KVCache, QuantizedKVCache
 
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.patches.mlx_lm_mtp import packed_rows
+from omlx.speculative.dflash.drafter import DFlashDrafter
 from omlx.speculative.dflash.freelong import (
     FreeLongController,
     Q4ContextStore,
@@ -477,23 +478,27 @@ def test_uid_keyed_capture_isolates_boundary_emits_and_copy_all_batches():
     with ctrl.capture_queries(uids=[20, 21]):
         layers[2].self_attn(x_batch)
 
-    # Boundary 1-token forward for uid=20 must NOT overwrite uid=21's pending query.
+    # Boundary 1-token forward for uid=20 queues behind its verify query (FIFO) and
+    # must NOT overwrite uid=21's pending query.
     with ctrl.capture_queries(uids=[20]):
         layers[2].self_attn(mx.full((1, 1, 128), 3.0, dtype=mx.bfloat16))
 
     # Calling record_committed without row_idx (copy-all / finished row 0) uses uid's slot.
-    ctrl.record_committed(20, count=1)
-    ctrl.record_committed(21, count=2)
-    # Second record_committed without a new capture must not re-record stale queries.
+    ctrl.record_committed(20, count=2)  # consumes verify (+1.0)
+    ctrl.record_committed(21, count=2)  # consumes verify (-1.0)
+    ctrl.record_committed(20, count=1)  # consumes boundary (+3.0)
+    # Extra record_committed without a new capture must not re-record stale queries.
     ctrl.record_committed(20, count=1)
 
     q20 = _resolve_queries(ctrl._by_uid[20].recent_q)
     q21 = _resolve_queries(ctrl._by_uid[21].recent_q)
-    assert len(q20) == 1 and q20[0].shape == (1, 4, 1, 32)
+    assert len(q20) == 2
+    assert q20[0].shape == (1, 4, 2, 32) and q20[1].shape == (1, 4, 1, 32)
     assert len(q21) == 1 and q21[0].shape == (1, 4, 2, 32)
-    mx.eval(q20[0], q21[0])
-    # uid=20 saw +3.0 while uid=21 saw -1.0, so q20 == -3 * q21[:, :, :1].
-    assert mx.allclose(q20[0], -3.0 * q21[0][:, :, :1, :], atol=1e-2, rtol=1e-2).item()
+    mx.eval(q20[0], q20[1], q21[0])
+    # uid=20 verify was +1.0, boundary +3.0; uid=21 verify was -1.0.
+    assert mx.allclose(q20[0], -q21[0], atol=1e-2, rtol=1e-2).item()
+    assert mx.allclose(q20[1], -3.0 * q21[0][:, :, :1, :], atol=1e-2, rtol=1e-2).item()
 
     # _resolve_cache_row keeps _omlx_cache_row=1 on shared B=2 cache, maps extracted B=1 to 0.
     shared_kv = SimpleNamespace(keys=mx.zeros((2, 2, 64, 32), dtype=mx.bfloat16))
@@ -501,3 +506,50 @@ def test_uid_keyed_capture_isolates_boundary_emits_and_copy_all_batches():
     row_proxy = SimpleNamespace(uids=[21], _omlx_cache_row=1)
     assert ctrl._resolve_cache_row(21, row_proxy, shared_kv) == 1
     assert ctrl._resolve_cache_row(21, row_proxy, single_kv) == 0
+
+
+def test_seed_request_abort_inside_final_window_preserves_tail_seeds():
+    class _TinyDraftModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                target_layer_ids=[0],
+                sliding_window=2048,
+                is_causal=False,
+                mask_token_id=0,
+            )
+            self.layers = [
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(causal=False, is_causal=False)
+                )
+            ]
+            self.fc = nn.Linear(128, 128, bias=False)
+            self.hidden_norm = nn.RMSNorm(128)
+
+    layers = [SimpleNamespace(self_attn=_StubAttn(128, 4, 32)) for _ in range(4)]
+    target = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    draft_model = _TinyDraftModel()
+    drafter = DFlashDrafter(draft_model, block_size=4, source_path="stub")
+    # Cap store bytes so chunk 0 (1024 rows -> ~72 KB) fits, chunk 1 (at pos 2048) aborts.
+    ctrl = FreeLongController(
+        target, layer_idx=2, heads=(0, 1, 2, 3), window=2048, max_store_bytes=100_000
+    )
+    drafter.freelong = ctrl
+    prompt_len = 3072
+    ctrl.start_request("req_cap", prompt_len, start=0)
+
+    c0 = mx.ones((1, 1024, 128), dtype=mx.bfloat16)
+    c1 = mx.full((1, 1024, 128), 2.0, dtype=mx.bfloat16)
+    c2 = mx.full((1, 1024, 128), 3.0, dtype=mx.bfloat16)
+    drafter.seed_request("req_cap", [c0], position=0)
+    assert ctrl.is_capturing("req_cap")
+    # Chunk 1 exceeds max_store_bytes inside [prompt_len - 2048 = 1024, 3072): tail must stay.
+    drafter.seed_request("req_cap", [c1], position=1024)
+    assert not ctrl.is_capturing("req_cap")
+    assert drafter._request_starts["req_cap"] == 1024
+    assert sum(int(s.shape[1]) for s in drafter._request_seeds["req_cap"]) == 1024
+    drafter.seed_request("req_cap", [c2], position=2048)
+    drafter.bind_uid("req_cap", uid=99)
+    row = drafter._rows[99]
+    assert row.pending_len == 2047
+    assert row.end == 3072

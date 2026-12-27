@@ -436,11 +436,19 @@ class DFlashDrafter:
         joined = _concat_captured(captured)
         if self.freelong is not None and self.freelong.is_capturing(request_id):
             projected = variants.project_context(self.model, joined)
-            self.freelong.append_request(request_id, projected, position)
-            if not self.freelong.is_capturing(request_id):
-                # Capture aborted mid-prefill (cap or gap); restart raw tail cleanly.
+            aborted_len = self.freelong.append_request(request_id, projected, position)
+            if aborted_len is not None:
                 self._request_seeds.pop(request_id, None)
                 self._request_starts.pop(request_id, None)
+                if position is not None:
+                    tail_start = max(0, aborted_len - self.window)
+                    end = int(position) + int(joined.shape[1])
+                    if end > tail_start:
+                        keep = max(0, tail_start - int(position))
+                        self._request_seeds[request_id] = [
+                            mx.contiguous(joined[:, keep:])
+                        ]
+                        self._request_starts[request_id] = int(position) + keep
                 return
             seeds = self._request_seeds.setdefault(request_id, [])
             seeds.append(joined)

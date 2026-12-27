@@ -308,7 +308,7 @@ def score_cached_keys(
         head_probs = []
         for kv_h, pos_list in by_kv.items():
             q_g = q_sel[mx.array(pos_list, dtype=mx.int32)]
-            q_2d = q_g.reshape(len(pos_list) * nq, head_dim)
+            q_2d = q_g.reshape(len(pos_list) * nq, head_dim).astype(sc.dtype)
             logits = (
                 mx.quantized_matmul(
                     q_2d,
@@ -523,7 +523,7 @@ class FreeLongController:
         self._by_request: dict[str, _RequestState] = {}
         self._by_uid: dict[object, _RequestState] = {}
         self._pending_q: dict[
-            object, tuple[mx.array, packed_rows.RowLayout | None, int]
+            object, list[tuple[mx.array, packed_rows.RowLayout | None, int]]
         ] = {}
         self._last_verify_q: _CapturedVerify | None = None
 
@@ -565,7 +565,10 @@ class FreeLongController:
                 if uids is not None:
                     for pos, uid in enumerate(uids):
                         if uid in self._by_uid:
-                            self._pending_q[uid] = (q_sel, layout, pos)
+                            q_list = self._pending_q.setdefault(uid, [])
+                            q_list.append((q_sel, layout, pos))
+                            if len(q_list) > MAX_QUERY_TOKENS:
+                                q_list.pop(0)
                 else:
                     self._last_verify_q = (q_sel, layout)
 
@@ -585,19 +588,22 @@ class FreeLongController:
 
     def append_request(
         self, request_id: str, projected: mx.array, position: int | None
-    ) -> None:
+    ) -> int | None:
+        """Append a prefill chunk; return ``prompt_len`` if capture aborts."""
         req = self._by_request.get(request_id)
         if req is None:
-            return
+            return None
         expected = req.base_pos + req.store.total_len
         if position is not None and int(position) != expected:
             self._by_request.pop(request_id, None)
-            return
+            return req.prompt_len
         if not req.store.append(projected):
             self._by_request.pop(request_id, None)
-            return
+            return req.prompt_len
         if self._total_store_bytes() > self.max_store_bytes:
             self._by_request.pop(request_id, None)
+            return req.prompt_len
+        return None
 
     def bind_uid(self, request_id: str, uid) -> None:
         req = self._by_request.pop(request_id, None)
@@ -636,9 +642,11 @@ class FreeLongController:
             return
         req.gen_count += int(count)
         req.consecutive_low_acc = (req.consecutive_low_acc + 1) if count <= 2 else 0
-        pending = self._pending_q.pop(uid, None)
-        if pending is not None:
-            q_batch, layout, pos = pending
+        queue = self._pending_q.get(uid)
+        if queue:
+            q_batch, layout, pos = queue.pop(0)
+            if not queue:
+                self._pending_q.pop(uid, None)
         elif self._last_verify_q is not None:
             q_batch, layout = self._last_verify_q
             pos = int(row_idx)
