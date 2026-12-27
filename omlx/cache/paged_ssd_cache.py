@@ -462,19 +462,6 @@ def numerics_revision_for_model(model: Any) -> str | None:
     return ",".join(sorted(revisions)) or None
 
 
-def _signature_numerics(cache_signature: str) -> str | None:
-    """Extract ``numerics`` from a stored signature, or None."""
-    if not cache_signature:
-        return None
-    try:
-        payload = json.loads(cache_signature)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return payload.get("numerics")
-
-
 def cache_signature_for(
     *,
     model_name: str,
@@ -3062,8 +3049,8 @@ class PagedSSDCacheManager(CacheManager):
             # split block and therefore must not enter the split index.
             return (
                 self._payload_layout == "embedded"
-                and self._signature_bits_match("")
-                and self._signature_numerics_match("")
+                and self._signature_bits_match({})
+                and self._signature_numerics_match({})
             )
 
         try:
@@ -3124,21 +3111,21 @@ class PagedSSDCacheManager(CacheManager):
         ):
             return False
 
-        if not self._signature_bits_match(metadata.cache_signature):
+        if not self._signature_bits_match(payload):
             return False
 
-        if not self._signature_numerics_match(metadata.cache_signature):
+        if not self._signature_numerics_match(payload):
             return False
 
         return True
 
-    def _signature_numerics_match(self, cache_signature: str) -> bool:
+    def _signature_numerics_match(self, signature_payload: dict) -> bool:
         """True when a block was computed with the live model's numerics."""
         if not self._expected_numerics_known:
             return True
-        return _signature_numerics(cache_signature) == self._expected_numerics
+        return signature_payload.get("numerics") == self._expected_numerics
 
-    def _signature_bits_match(self, cache_signature: str) -> bool:
+    def _signature_bits_match(self, signature_payload: dict) -> bool:
         """True when a block's recorded TurboQuant depth satisfies expectations.
 
         With no expected depth every block passes. With one, the block must
@@ -3150,10 +3137,13 @@ class PagedSSDCacheManager(CacheManager):
         """
         if self._expected_turboquant_kv_bits is None:
             return True
-        return (
-            _signature_turboquant_bits(cache_signature)
-            == self._expected_turboquant_kv_bits
-        )
+        bits = signature_payload.get("turboquant_kv_bits")
+        if bits is None:
+            return False
+        try:
+            return float(bits) == self._expected_turboquant_kv_bits
+        except (TypeError, ValueError):
+            return False
 
     def is_signature_compatible(self, cache_signature: str) -> bool:
         """Per-block signature gate for restore paths that bypass the
@@ -3200,17 +3190,17 @@ class PagedSSDCacheManager(CacheManager):
                 f"payload layout: expected {self._payload_layout}, "
                 f"got {actual_layout}"
             )
-        if not self._signature_bits_match(cache_signature):
+        if not self._signature_bits_match(signature_payload):
             actual_bits = _signature_turboquant_bits(cache_signature)
             actual = "missing" if actual_bits is None else str(actual_bits)
             return (
                 "TurboQuant depth: expected "
                 f"{self._expected_turboquant_kv_bits}, got {actual}"
             )
-        if not self._signature_numerics_match(cache_signature):
+        if not self._signature_numerics_match(signature_payload):
             return (
                 f"numerics: expected {self._expected_numerics}, "
-                f"got {_signature_numerics(cache_signature)}"
+                f"got {signature_payload.get('numerics')}"
             )
 
         expected_subtypes = self._expected_cachelist_subtypes
@@ -5228,14 +5218,15 @@ class PagedSSDCacheManager(CacheManager):
                 ):
                     stale.append(h)
                     continue
-                if not self._signature_bits_match(meta.cache_signature):
+                if not self._signature_bits_match(signature_payload):
                     stale.append(h)
                     continue
-                if not self._signature_numerics_match(meta.cache_signature):
+                if not self._signature_numerics_match(signature_payload):
                     stale.append(h)
                     continue
+                subtypes = signature_payload.get("cachelist_subtypes")
                 if self._expected_cachelist_subtypes is not None and (
-                    _signature_cachelist_subtypes(meta.cache_signature)
+                    (subtypes if isinstance(subtypes, dict) else None)
                     != self._expected_cachelist_subtypes
                 ):
                     stale.append(h)
