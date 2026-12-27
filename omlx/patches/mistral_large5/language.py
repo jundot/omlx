@@ -265,6 +265,7 @@ class LanguageModel(nn.Module):
 
     _omlx_mtp_max_verify_rows = 256
     _omlx_mtp_wide_copy_rows = 256
+    _omlx_mtp_wide_after_one_window = True
 
     def __init__(self, config: TextConfig) -> None:
         super().__init__()

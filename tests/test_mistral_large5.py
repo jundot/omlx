@@ -69,6 +69,7 @@ from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 from omlx.utils.model_loading import cast_bf16_params_to_fp16
+from omlx.utils.sampling import make_sampler
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -1433,6 +1434,26 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(
     ref_next = lm(next_tok, cache=ref_cache).logits
 
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
+
+
+def test_context_copies_widen_in_steps() -> None:
+    source = list(range(1000, 2000))
+    batch = SimpleNamespace(
+        model=Model(_tiny_config()).language_model,
+        tokens=[source + source[:12]],
+        max_tokens=[4096],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.7)],
+        fallback_sampler=None,
+    )
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
+    widths = []
+    for _ in range(4):
+        copied = mtp_bg._context_copy_drafts(batch, state, [])
+        state.context_copy.observe(len(copied), len(copied))
+        batch.tokens = [batch.tokens[0] + copied]
+        widths.append(len(copied))
+    assert widths == [7, 15, 63, 255]
 
 
 @pytest.mark.parametrize("offload", [False, True])
