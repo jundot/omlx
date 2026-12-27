@@ -9,6 +9,7 @@ gate even when ``_prefill_memory_guard`` was flipped on by the enforcer.
 These tests pin the wiring so a future refactor cannot silently revert it.
 """
 
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -662,8 +663,36 @@ def test_prefill_memory_rejection_defers_while_requests_are_admitted():
     assert req.prefill_memory_wait_not_before > 0
 
 
+def test_prefill_memory_wait_covers_cache_store_and_deferred_clear():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    scheduler._PREFILL_MEMORY_WAIT_RETRY_SECONDS = 0
+    req = _make_request(65536)
+    store = Future()
+    scheduler._pending_async_removes.append((None, "finished", store))
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        assert scheduler._schedule_waiting() == ([], [])
+        assert list(scheduler.waiting) == [req]
+        deadline = req.prefill_memory_wait_deadline
+
+        store.set_result(None)
+        scheduler._drain_pending_async_removes()
+        assert scheduler._schedule_waiting() == ([], [])
+        assert req.prefill_memory_wait_deadline == deadline
+
+        scheduler._deferred_clear_at = None
+        _, rejected = scheduler._schedule_waiting()
+
+    assert [output.request_id for output in rejected] == [req.request_id]
+
+
 def test_prefill_memory_rejection_fails_when_idle():
-    """With nothing admitted, no future memory relief exists: reject as before."""
+    """Reject immediately when neither active work nor cleanup can free memory."""
     scheduler = _make_scheduler()
     scheduler._prefill_memory_guard = True
     scheduler._memory_hard_limit_bytes = 1

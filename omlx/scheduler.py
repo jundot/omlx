@@ -16787,16 +16787,13 @@ class Scheduler:
         ) and time.monotonic() < request.prefill_memory_wait_not_before
 
     def _defer_for_prefill_memory(self, request: "Request") -> bool:
-        """Requeue a memory-guard rejection while admitted work may free memory.
+        """Wait for admitted requests or finished-request cleanup to free memory.
 
-        Mirrors _pause_for_prefill_eviction: prefix-cache state (prompt_cache,
-        block_table, cached_tokens, remaining_tokens) stays attached so the
-        retry resumes the cached prefix instead of prefilling cold. Returns
-        False — the caller emits the usual rejection — when nothing is
-        admitted (no future memory relief) or the wait deadline has passed.
+        Keep the cached prefix attached across retries until the wait deadline.
         """
         admitted = self._num_admitted_requests()
-        if admitted == 0:
+        cleanup_pending = self.has_pending_route_preflight_cleanup()
+        if admitted == 0 and not cleanup_pending:
             return False
         now = time.monotonic()
         deadline = request.prefill_memory_wait_deadline
@@ -16813,9 +16810,10 @@ class Scheduler:
         self.waiting.appendleft(request)
         logger.info(
             "Request %s deferred by prefill memory guard; "
-            "retrying while %d request(s) are admitted",
+            "admitted=%d, cleanup_pending=%s",
             request.request_id,
             admitted,
+            cleanup_pending,
         )
         return True
 
