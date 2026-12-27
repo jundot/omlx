@@ -150,6 +150,21 @@ def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only():
     assert kwargs["kv_bytes_per_token"] == 8 * (2 * 256 + 128) * 2
 
 
+def test_mistral_large5_affine8_rows_shrink_cached_kv():
+    from omlx.memory_monitor import estimate_mistral_large5_kv_bytes_per_token
+
+    text_config = TextConfig(
+        hidden_size=5632,
+        num_key_value_heads=1,
+        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+    )
+    assert estimate_mistral_large5_kv_bytes_per_token(text_config, 2) == 15_360
+
+    text_config.kv_affine8 = True
+    # 12 sparse layers of two 272-byte rows and 128 two-byte index keys.
+    assert estimate_mistral_large5_kv_bytes_per_token(text_config, 2) == 9_600
+
+
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 

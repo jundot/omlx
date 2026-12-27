@@ -460,6 +460,9 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("a8-prefill-1")
+    # Set by Mistral Large 5's configure_kv_affine8: K/V blocks hold 8-bit rows.
+    if any(getattr(module, "kv_affine8", False) for module in modules):
+        revisions.add("kv-affine8-1")
     return ",".join(sorted(revisions)) or None
 
 

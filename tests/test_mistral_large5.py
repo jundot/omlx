@@ -40,6 +40,7 @@ from omlx.patches import m5_gather_qmm_nax as nax
 from omlx.patches.mistral_large5 import a8 as mistral5_a8
 from omlx.patches.mistral_large5 import compact as mistral5_compact
 from omlx.patches.mistral_large5 import compact_estimate as mistral5_estimate
+from omlx.patches.mistral_large5 import kv_affine8
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
@@ -107,14 +108,18 @@ needs_nax = pytest.mark.skipif(
 
 
 def _tiny_config(
-    *, with_vision: bool = False, index_topk: int = 8, pattern: str = "M-M*E"
+    *,
+    with_vision: bool = False,
+    index_topk: int = 8,
+    pattern: str = "M-M*E",
+    head_dim: int = 32,
 ) -> ModelConfig:
     text = TextConfig(
         vocab_size=128,
         hidden_size=64,
         num_attention_heads=4,
         num_key_value_heads=1,
-        head_dim=32,
+        head_dim=head_dim,
         intermediate_size=128,
         rms_norm_eps=1e-5,
         hybrid_layer_pattern=pattern,
@@ -729,6 +734,20 @@ def test_short_row_batched_with_long_row_matches_alone(pattern: str) -> None:
     (alone,) = _greedy_logprobs(model, [short_prompt])
     _, batched = _greedy_logprobs(model, [long_prompt, short_prompt])
     assert mx.max(mx.abs(batched - alone)).item() < 1e-4
+
+
+@needs_metal
+def test_affine8_short_row_batched_with_long_row_matches_alone() -> None:
+    mx.random.seed(7)
+    model = Model(_tiny_config(pattern="*-*-", head_dim=64))
+    model.language_model.configure_kv_affine8(True)
+    mx.eval(model.parameters())
+    long_prompt = mx.random.randint(3, 128, (40,), key=mx.random.key(1)).tolist()
+    short_prompt = mx.random.randint(3, 128, (5,), key=mx.random.key(2)).tolist()
+    (alone,) = _greedy_logprobs(model, [short_prompt])
+    _, batched = _greedy_logprobs(model, [long_prompt, short_prompt])
+    # The two paths differ in the last float bits, which can move a code by one.
+    assert mx.max(mx.abs(batched - alone)).item() < 0.03
 
 
 def test_nano_residency_preserves_admitted_bytes():
@@ -2353,6 +2372,140 @@ def test_gdp_single_token_decode_compile_matches_eager(
     assert compiled == 4
 
 
+@needs_metal
+def test_kv_affine8_rows_decode_within_one_code_step() -> None:
+    mx.random.seed(5)
+    x = (mx.random.normal((1, 1, 37, 128)) * 3).astype(mx.bfloat16)
+    x[0, 0, 3, :64] = 0.25
+    rows = kv_affine8.pack(x)
+    assert rows.dtype == mx.uint8
+    assert rows.shape == (1, 1, 37, kv_affine8.row_width(128)) == (1, 1, 37, 136)
+
+    back = kv_affine8.unpack(rows, mx.float32).reshape(37, 2, 64)
+    groups = x.astype(mx.float32).reshape(37, 2, 64)
+    step = (mx.max(groups, axis=-1) - mx.min(groups, axis=-1)) / 255
+    assert mx.all(mx.abs(back - groups) <= step[..., None]).item()
+    assert mx.all(back[3, 0] == 0.25).item()
+
+    full = kv_affine8.unpack(rows, mx.bfloat16)
+    for batch in (1, 2):
+        idx = mx.random.randint(0, 37, (batch, 5, 9)).astype(mx.int32)
+        table = mx.repeat(rows[0], batch, axis=0)
+        picked = kv_affine8.gather(table, idx, mx.bfloat16)
+        assert mx.array_equal(picked, mx.take(full[0, 0], idx, axis=0)).item()
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    ("head_dim", "q_len", "kv_len", "topk"),
+    [(64, 1, 40, 16), (64, 20, 40, 16), (256, 64, 96, 64)],
+)
+def test_sparse_mqa_reads_8bit_rows_like_their_unpacked_values(
+    head_dim: int, q_len: int, kv_len: int, topk: int
+) -> None:
+    mx.random.seed(41)
+    cfg = TextConfig(
+        hidden_size=128,
+        num_attention_heads=16,
+        num_key_value_heads=1,
+        head_dim=head_dim,
+        intermediate_size=256,
+        hybrid_layer_pattern="*",
+        index_topk=topk,
+    )
+    attn = mistral5_sparse_mqa.MistralSparseMQAAttention(cfg, has_indexer=False)
+
+    for batch in (1, 2):
+        q = mx.random.normal((batch, 16, q_len, head_dim)).astype(mx.bfloat16)
+        k, v = (
+            kv_affine8.pack(
+                mx.random.normal((batch, 1, kv_len, head_dim)).astype(mx.bfloat16)
+            )
+            for _ in range(2)
+        )
+        q_pos = mx.arange(kv_len - q_len, kv_len, dtype=mx.int32)[None, :, None]
+        scores = mx.random.normal((batch, q_len, kv_len))
+        scores = mx.where(mx.arange(kv_len)[None, None, :] <= q_pos, scores, -1e9)
+        idx = mx.argpartition(-scores, kth=topk - 1, axis=-1)[..., :topk].astype(
+            mx.int32
+        )
+
+        got = attn._sparse_mqa(q, k, v, idx, None)
+        want = attn._sparse_mqa(
+            q,
+            kv_affine8.unpack(k, mx.bfloat16),
+            kv_affine8.unpack(v, mx.bfloat16),
+            idx,
+            None,
+        )
+        assert mx.array_equal(got, want).item()
+
+
+def _affine8_pair(pattern: str = "*E*E"):
+    models = []
+    for packed in (False, True):
+        mx.random.seed(123)
+        model = Model(_tiny_config(index_topk=4, head_dim=64, pattern=pattern))
+        lm = model.language_model
+        lm.attach_mtp()
+        lm.configure_mtp(True)
+        lm.configure_kv_affine8(packed)
+        mx.eval(lm.parameters())
+        models.append(model)
+    return models
+
+
+@needs_metal
+def test_affine8_cache_packs_trunk_kv_and_stays_close_to_exact() -> None:
+    exact, packed = _affine8_pair()
+    tokens = mx.array(
+        [[1, 5, 12, 33, 7, 19, 42, 3, 9, 77, 21, 60, 13, 14, 15, 90]], dtype=mx.int32
+    )
+    lm = packed.language_model
+    cache = lm.make_cache()
+    got = lm(tokens, cache=cache).logits
+    want = exact.language_model(tokens, cache=exact.language_model.make_cache()).logits
+
+    sparse = [c for c in cache if hasattr(c, "caches")]
+    assert len(sparse) == 2
+    for layer in sparse:
+        kv, index_keys = layer.caches
+        assert kv.keys.dtype == kv.values.dtype == mx.uint8
+        assert kv.keys.shape[-1] == kv.values.shape[-1] == kv_affine8.row_width(64)
+        assert index_keys.keys.dtype == mx.float32
+    assert not lm.mtp.layers[0].self_attn.kv_affine8
+    # Logits here reach about 2; a wrong read moves them by more than 0.1.
+    assert mx.max(mx.abs(got - want)).item() < 0.03
+
+    assert numerics_revision_for_model(exact) is None
+    assert numerics_revision_for_model(packed) == "kv-affine8-1"
+
+
+@needs_metal
+@pytest.mark.parametrize("accepted", [0, 1, 3])
+def test_affine8_cache_rolls_back_rejected_draft_rows(accepted: int) -> None:
+    lm = _affine8_pair()[1].language_model
+    prefix = mx.array([[3, 7, 11, 19, 23, 5]], dtype=mx.int32)
+    block = mx.array([[15, 22, 29, 36]], dtype=mx.int32)
+    next_tok = mx.array([[42]], dtype=mx.int32)
+
+    spec_cache = lm.make_cache()
+    lm(prefix, cache=spec_cache)
+    out = lm(block, cache=spec_cache, return_hidden=True)
+    lm.rollback_speculative_cache(spec_cache, out.gdn_states, accepted, 4)
+    spec_next = lm(next_tok, cache=spec_cache).logits
+
+    ref_cache = lm.make_cache()
+    lm(prefix, cache=ref_cache)
+    lm(block[:, : accepted + 1], cache=ref_cache)
+    ref_next = lm(next_tok, cache=ref_cache).logits
+
+    kv = next(c for c in spec_cache if hasattr(c, "caches")).caches[0]
+    assert kv.offset == prefix.shape[1] + accepted + 2
+    # The two paths differ in the last float bits, which can move a code by one.
+    assert mx.max(mx.abs(spec_next - ref_next)).item() < 0.03
+
+
 @pytest.mark.parametrize(
     ("head_dim", "q_len", "kv_len", "topk"), [(64, 20, 40, 16), (256, 64, 96, 64)]
 )
@@ -2508,9 +2661,11 @@ def test_load_tokenizer_replaces_the_first_shipped_template_in_memory(tmp_path) 
     assert load_tokenizer(tmp_path).chat_template == first + "custom"
 
 
-def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:
-    cfg = _tiny_config(with_vision=False, index_topk=8)
+@pytest.mark.parametrize("affine8", [False, True])
+def test_scheduler_hot_cache_only_prefix_hit_mistral_large5(affine8: bool) -> None:
+    cfg = _tiny_config(with_vision=False, index_topk=8, head_dim=64)
     model = Model(cfg)
+    model.language_model.configure_kv_affine8(affine8)
     adapter = VLMModelAdapter(model)
 
     class _FakeTok:

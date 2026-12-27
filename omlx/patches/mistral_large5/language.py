@@ -15,6 +15,7 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from ..moe_verify_gather import ExpertReads
+from . import kv_affine8
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import (
@@ -388,6 +389,17 @@ class LanguageModel(nn.Module):
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)
+
+    def configure_kv_affine8(self, enabled: bool) -> None:
+        """Cache the trunk's sparse-attention K/V as 8-bit rows (``kv_affine8``)."""
+        if self.config.head_dim % kv_affine8.GROUP or (
+            self.config.v_head_dim % kv_affine8.GROUP
+        ):
+            raise ValueError("8-bit K/V rows need head dims that are multiples of 64")
+        self.config.kv_affine8 = enabled
+        for layer in self.model.layers:
+            if not layer.is_linear_attention:
+                layer.self_attn.kv_affine8 = enabled
 
     def get_mtp_module(self) -> MistralLarge5MTP | None:
         if self._omlx_mtp_decode_enabled and "mtp" in self:

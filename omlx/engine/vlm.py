@@ -2868,6 +2868,23 @@ class VLMBatchedEngine(BaseEngine):
                     "composite latent/indexer cache; using the native cache layout"
                 )
                 tq_enabled = False
+            if tq_enabled and self.model_type == "mistral_large5":
+                scheme = getattr(
+                    self._model_settings, "turboquant_kv_scheme", "turboquant"
+                )
+                if scheme == "affine8":
+                    self._vlm_model.language_model.configure_kv_affine8(True)
+                    scheduler._set_model_info_for_monitor()
+                    logger.info(
+                        "KV cache compression enabled for Mistral Large 5: "
+                        "sparse-attention K/V cached as 8-bit rows"
+                    )
+                else:
+                    logger.warning(
+                        "Mistral Large 5 supports KV cache compression only as "
+                        "Affine8; using the native cache layout"
+                    )
+                tq_enabled = False
             if tq_enabled:
                 from ..patches.turboquant_attention import (
                     apply_turboquant_attention_patch,
