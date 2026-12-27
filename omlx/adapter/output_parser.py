@@ -862,7 +862,6 @@ def _is_muse_glimmer_model(
 ) -> bool:
     # Muse Spark speaks the same channel protocol as Muse Glimmer.
     model_type = model_config.get("model_type") if model_config else None
-    # mlx-lm merges text_config into its args, so a text-only load reports _text.
     if model_type in ("muse_glimmer", "muse_glimmer_text", "muse_spark"):
         return True
     lowered = model_name.lower()
