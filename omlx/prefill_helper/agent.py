@@ -371,6 +371,17 @@ def _oqh_versions(info: dict) -> dict[str, list[int]]:
     return {t: [int(v) for v in vs] for t, vs in versions.items()}
 
 
+def negotiated_contract(info: dict, adapter: StageAdapter | None) -> int | None:
+    """Contract version both this Mac and the helper agree on, or None."""
+    if adapter is None:
+        return None
+    contracts = info.get("contracts") or {}
+    theirs = next((contracts[t] for t in adapter.model_types if t in contracts), None)
+    if theirs is None:
+        return None
+    return int(theirs) if theirs in adapter.supported_contracts else None
+
+
 def incompatible(
     info: dict, adapter: StageAdapter | None, name: str, oqh: int | None = None
 ) -> str | None:
@@ -389,8 +400,9 @@ def incompatible(
     theirs = next((contracts[t] for t in adapter.model_types if t in contracts), None)
     if theirs is None:
         return f"{name} does not support this model family yet."
-    if theirs != adapter.contract:
-        older = "the helper" if theirs < adapter.contract else "oMLX on this Mac"
+    supported = adapter.supported_contracts
+    if theirs not in supported:
+        older = "the helper" if theirs < min(supported) else "oMLX on this Mac"
         return f"{name} and this Mac disagree on this model family; update {older}."
     if oqh is not None:
         reads = info.get("oqh_versions") or {}
@@ -650,6 +662,7 @@ def launch(
     a8_min_tokens: int | None = None,
     activation_fp16: bool = False,
     resident: int | None = None,
+    contract: int | None = None,
 ) -> AgentProcess:
     """Start a session and wait until the helper loaded and warmed its layers.
 
@@ -672,7 +685,11 @@ def launch(
                 "warm_tokens": warm_tokens,
                 "host_name": host_name,
                 "session": session.hex(),
-                "contract": adapter.contract if adapter is not None else None,
+                "contract": (
+                    contract
+                    if contract is not None
+                    else (adapter.contract if adapter is not None else None)
+                ),
                 "stream": resident is not None,
             },
         )

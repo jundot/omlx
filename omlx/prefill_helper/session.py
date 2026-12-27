@@ -303,6 +303,8 @@ class PrefillHelperSession:
             # Every split is slower than this Mac alone (a slow link).
             self._note(grid)
             return None
+        if cache and not self.adapter.can_send_prefix(cache, layers):
+            return None
         wanted = None
         if capture is not None:
             below = [i for i in capture[0] if i < layers]

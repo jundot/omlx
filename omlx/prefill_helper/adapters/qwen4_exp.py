@@ -224,14 +224,25 @@ def _no_ple_fuse(module: Any):
         module.fuse_resident_ple_embeddings = fuse
 
 
+def _pack_raw_tail(
+    out: Arrays, i: int, item: Any, rel_start: int, rel_end: int
+) -> None:
+    positions = item.index_position_ids[..., rel_start:rel_end]
+    out[f"{i}.ik"] = mx.contiguous(item.index_keys[:, rel_start:rel_end])
+    # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
+    out[f"{i}.ip"] = mx.contiguous(
+        positions[0] if positions.ndim == 3 else positions
+    )
+
+
 def _cache_state(
     i: int,
     item: Any,
     since: int | None,
     *,
     ratio: int | None = None,
+    contract: int = 2,
 ) -> Arrays:
-    """A layer's state after a chunk: QSA K/V from ``since``, pooled blocks, and unpooled tail."""
     if not _is_qsa(item):
         return {f"{i}.{s}": v for s, v in enumerate(item.cache) if v is not None}
     start = since or 0
@@ -251,6 +262,22 @@ def _cache_state(
         f"{i}.k": keys,
         f"{i}.v": values,
     }
+    if contract == 1:
+        rel_start = start - item._raw_tail_start
+        rel_end = item.offset - item._raw_tail_start
+        if rel_end > rel_start:
+            if (
+                rel_start < 0
+                or item.index_keys is None
+                or item.index_position_ids is None
+                or rel_end > int(item.index_keys.shape[1])
+            ):
+                raise ValueError(
+                    f"QSA layer {i} lacks raw indexer keys from {start} for contract 1"
+                )
+            _pack_raw_tail(out, i, item, rel_start, rel_end)
+        return out
+    item.materialize_pooled_indexer()
     pooled = item.pooled_index_keys
     eff_ratio = ratio or item._pooled_index_ratio or 4
     out[f"{i}.r"] = mx.array([eff_ratio], dtype=mx.int32)
@@ -267,18 +294,14 @@ def _cache_state(
         rel_start = tail_start - item._raw_tail_start
         rel_end = item.offset - item._raw_tail_start
         if rel_start >= 0 and rel_end > rel_start:
-            positions = item.index_position_ids[..., rel_start:rel_end]
-            out[f"{i}.ik"] = mx.contiguous(item.index_keys[:, rel_start:rel_end])
-            # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
-            out[f"{i}.ip"] = mx.contiguous(
-                positions[0] if positions.ndim == 3 else positions
-            )
+            _pack_raw_tail(out, i, item, rel_start, rel_end)
     return out
 
 
 class Qwen4ExpAdapter(StageAdapter):
     model_types = ("qwen4_exp", "qwen4_moe")
     contract = 2
+    compat_contracts = (1,)
     streams_layers = True
 
     def layer_count(self, lm: Any) -> int:
@@ -406,7 +429,7 @@ class Qwen4ExpAdapter(StageAdapter):
             before = c.offset if _is_qsa(c) else None
             ratio = None
             h = next(run)
-            if _is_qsa(c):
+            if _is_qsa(c) and self.contract == 2:
                 indexer = layer.self_attn.indexer
                 ratio = indexer.compress_ratio
                 if (c.offset // ratio) > c._pooled_index_offset:
@@ -416,7 +439,9 @@ class Qwen4ExpAdapter(StageAdapter):
                         indexer._apply_rope,
                         cache_tag=indexer,
                     )
-            yield {"h": h}, _cache_state(i, c, before, ratio=ratio)
+            yield {"h": h}, _cache_state(
+                i, c, before, ratio=ratio, contract=self.contract
+            )
 
     def run_rest(
         self,
@@ -446,15 +471,22 @@ class Qwen4ExpAdapter(StageAdapter):
                 keys = state[f"{i}.k"]
                 if keys.shape[2]:
                     item.update_and_fetch(keys, state[f"{i}.v"])
+                    tail_keys = state.get(f"{i}.ik")
+                    tail_pos = state.get(f"{i}.ip")
+                    if self.contract == 1 or (
+                        f"{i}.r" not in state and f"{i}.pk" not in state
+                    ):
+                        if tail_keys is not None and tail_pos is not None:
+                            item.update_indexer(tail_keys, tail_pos)
+                        continue
                     ratio = (
                         int(state[f"{i}.r"].item())
                         if f"{i}.r" in state
                         else (item._pooled_index_ratio or 4)
                     )
                     new_pooled = state.get(f"{i}.pk")
-                    tail_keys = state.get(f"{i}.ik")
-                    tail_pos = state.get(f"{i}.ip")
                     if new_pooled is not None and new_pooled.shape[1] > 0:
+                        item.materialize_pooled_indexer()
                         existing = item.pooled_index_keys
                         pooled = (
                             mx.contiguous(new_pooled)
@@ -490,7 +522,41 @@ class Qwen4ExpAdapter(StageAdapter):
                     if value is not None:
                         item[slot] = value
 
+    def can_send_prefix(self, cache: list, k: int) -> bool:
+        if self.contract != 1:
+            return True
+        for i in range(min(k, len(cache))):
+            item = cache[i]
+            if not _is_qsa(item) or item.offset <= 0:
+                continue
+            if (
+                item._raw_tail_start > 0
+                or item.index_keys is None
+                or item.index_position_ids is None
+                or int(item.index_keys.shape[1]) < item.offset
+            ):
+                return False
+        return True
+
     def finish_chunk(self, lm: Any, tokens: mx.array, output: Any, cache: list) -> None:
+        for layer, item in zip(_layers(lm), cache):
+            if not _is_qsa(item):
+                continue
+            indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+            if indexer is None:
+                continue
+            item._bind_indexer(indexer)
+            ratio = indexer.compress_ratio
+            if (
+                item.offset // ratio > indexer.block_topk
+                and (item.offset // ratio) > item._pooled_index_offset
+            ):
+                item.pooled_indexer_keys(
+                    ratio,
+                    indexer.k_layernorm,
+                    indexer._apply_rope,
+                    cache_tag=indexer,
+                )
         if output is not None:
             host, h = output
             prompt_priming.maybe_capture(host, tokens, h, cache)
@@ -498,7 +564,7 @@ class Qwen4ExpAdapter(StageAdapter):
     def prefix_state(self, cache: list, k: int) -> Arrays:
         state: Arrays = {}
         for i in range(k):
-            state.update(_cache_state(i, cache[i], 0))
+            state.update(_cache_state(i, cache[i], 0, contract=self.contract))
         mx.eval(list(state.values()))
         return state
 

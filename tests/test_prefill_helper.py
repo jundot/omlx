@@ -3277,3 +3277,109 @@ def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
     record.write_text(json.dumps({"node_id": "studio-node", "name": "Studio"}))
     launcher.release_host(target, "studio-node", runner=run_there)
     assert not record.exists()
+
+
+def test_qwen4_dual_contract_negotiation_and_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        agent, "get_node_identity", lambda: SimpleNamespace(node_id="studio")
+    )
+    base_info = {
+        "version": "0.1.0",
+        "data_protocol": wire.PROTOCOL,
+        "contracts": {"qwen4_exp": 1},
+    }
+    assert agent.incompatible(base_info, QWEN4, "cuda1") is None
+    assert agent.negotiated_contract(base_info, QWEN4) == 1
+
+    v2_info = {**base_info, "contracts": {"qwen4_exp": 2}}
+    assert agent.incompatible(v2_info, QWEN4, "cuda1") is None
+    assert agent.negotiated_contract(v2_info, QWEN4) == 2
+
+    older = {**base_info, "contracts": {"qwen4_exp": 0}}
+    assert "update the helper" in agent.incompatible(older, QWEN4, "cuda1")
+    newer = {**base_info, "contracts": {"qwen4_exp": 3}}
+    assert "update oMLX on this Mac" in agent.incompatible(newer, QWEN4, "cuda1")
+
+    v1_adapter = QWEN4.for_contract(1)
+    assert v1_adapter.contract == 1 and QWEN4.contract == 2
+
+    events = []
+    listener = _fake_daemon(tmp_path / "helper", events)
+    try:
+        port = listener.getsockname()[1]
+        target = agent.AgentTarget(
+            "helper", "cuda1", "127.0.0.1", "ethernet", port, _KEY
+        )
+        proc = agent.launch(
+            target,
+            "/x/Qwen4",
+            "qwen4_exp",
+            3,
+            host_name="Studio",
+            warm_tokens=8,
+            contract=1,
+        )
+        proc.stop()
+    finally:
+        listener.close()
+    start = next(meta for op, meta in events if op == "start")
+    assert start["contract"] == 1
+
+
+def test_qwen4_contract_1_compat_split_and_host_eviction():
+    v1 = QWEN4.for_contract(1)
+    host = _qwen4(4)
+    helper = _qwen4(4)
+    helper.load_weights(list(tree_flatten(host.parameters())))
+    QWEN4.keep_first(helper, 3)
+
+    host.model.layers[2].self_attn.indexer.block_topk = 1
+    helper.model.layers[2].self_attn.indexer.block_topk = 1
+
+    ids = mx.array([[5, 9, 11, 3, 7, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]])
+    ref_cache = host.make_cache()
+    ref_out = host(ids, cache=ref_cache)
+    mx.eval(ref_out)
+
+    host_cache = host.make_cache()
+    host_cache[2]._raw_tail_tokens = 4
+    host_cache[2]._raw_evict_hysteresis = 4
+    host(ids[:, :5], cache=host_cache)
+    mx.eval([c.state for c in host_cache])
+    assert v1.can_send_prefix(host_cache, 3)
+    prefix = v1.prefix_state(host_cache, 3)
+    assert "2.ik" in prefix and "2.ip" in prefix
+    assert "2.pk" not in prefix and "2.r" not in prefix
+
+    helper_cache = helper.make_cache()
+    v1.load_prefix(helper_cache, prefix)
+    rest = [ids[:, 5:11], ids[:, 11:16]]
+    tokens = np.concatenate([np.asarray(c[0]) for c in rest])
+    feed = v1.job_feed(host, host_cache, tokens, [c.shape[1] for c in rest], 3)
+    for idx, chunk in enumerate(rest):
+        inputs = feed(idx) if feed else {}
+        boundary, state = v1.run_first(helper, helper_cache, chunk, 0, inputs)
+        assert "2.ik" in state and "2.pk" not in state
+        out = v1.run_rest(None, host, host_cache, chunk, 3, boundary, state)
+        v1.apply_state(host_cache, 3, state)
+        v1.finish_chunk(host, chunk, out, host_cache)
+        mx.eval([c.state for c in host_cache])
+        if idx == 0:
+            assert host_cache[2]._raw_tail_start > 0
+
+    np.testing.assert_allclose(
+        np.asarray(host_cache[2].pooled_index_keys),
+        np.asarray(ref_cache[2].pooled_index_keys),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    assert not v1.can_send_prefix(host_cache, 3)
+    assert QWEN4.can_send_prefix(host_cache, 3)
+
+    dummy_client = SimpleNamespace(
+        info={}, alive=True, submit=lambda *a, **kw: pytest.fail("should not submit")
+    )
+    session = PrefillHelperSession(dummy_client, v1, host, 3, "cuda1", [1.0] * 4)
+    assert session.start("req-1", np.array([1, 2, 3, 4]), [4], host_cache) is None
+    assert session.last_error is None

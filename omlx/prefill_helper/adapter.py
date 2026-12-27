@@ -9,6 +9,7 @@ back and then :meth:`StageAdapter.apply_state`. Arrays cross the link as flat
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import struct
@@ -107,9 +108,28 @@ class StageAdapter:
     # built from other code connects only when its version is equal. Raise it
     # with any change to those arrays and record the contract fixture again.
     contract = 1
+    compat_contracts: tuple[int, ...] = ()
     # Whether run_first/run_rest fill a Capture (block drafters need it).
     captures_layers = False
     streams_layers = False
+
+    @property
+    def supported_contracts(self) -> tuple[int, ...]:
+        return (self.contract, *self.compat_contracts)
+
+    def for_contract(self, contract: int | None) -> StageAdapter:
+        if contract is None or contract == self.contract:
+            return self
+        if contract not in self.supported_contracts:
+            raise ValueError(
+                f"{type(self).__name__} does not support contract {contract}"
+            )
+        view = copy.copy(self)
+        view.contract = contract
+        return view
+
+    def can_send_prefix(self, cache: list, k: int) -> bool:
+        return True
 
     def language_model(self, model: Any) -> Any:
         """The module that owns ``layers`` (the scheduler holds an adapter)."""

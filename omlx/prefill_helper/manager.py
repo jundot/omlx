@@ -321,6 +321,7 @@ def _launch_fitting(
     auto: bool,
     report: Callable[..., None],
     cancelled: Callable[[], bool],
+    adapter: StageAdapter | None = None,
     **launch: Any,
 ) -> tuple:
     """The started helper and the layers it holds.
@@ -328,6 +329,11 @@ def _launch_fitting(
     The file sizes leave out what loaded layers allocate besides weights.
     On Auto, a helper out of GPU memory at start tries one layer fewer.
     """
+    negotiated = (
+        agent.negotiated_contract(info, adapter) if adapter is not None else None
+    )
+    if negotiated is not None and negotiated != adapter.contract:
+        launch = {**launch, "contract": negotiated}
     while True:
         streamed, *placements = placements
         held = len(streamed)
@@ -693,6 +699,7 @@ class FilePrep:
                 auto=self.layers is None,
                 report=self._set,
                 cancelled=self._cancel.is_set,
+                adapter=self.adapter,
                 host_name=computer_name(),
                 warm_tokens=launch["warm_tokens"],
                 a8_min_tokens=launch["a8_min_tokens"],
@@ -1041,6 +1048,7 @@ class PrefillHelperManager:
                 auto=self.fixed_layers is None,
                 report=self._report,
                 cancelled=lambda: not self._commands.empty(),
+                adapter=self.adapter,
                 host_name=computer_name(),
                 warm_tokens=self.chunk_tokens,
                 a8_min_tokens=self.a8_min_tokens,
@@ -1063,13 +1071,16 @@ class PrefillHelperManager:
         bps, lanes = client.info.get("read_bps"), process.hello.get("lanes") or []
         if bps:
             lanes = [{"bps": bps, "bytes": streamed}]
+        session_adapter = self.adapter.for_contract(
+            agent.negotiated_contract(info, self.adapter)
+        )
         self._session = PrefillHelperSession(
             client,
-            self.adapter,
+            session_adapter,
             self.lm,
             held,
             target.name,
-            self.adapter.layer_work(self.lm),
+            session_adapter.layer_work(self.lm),
             fixed_layers=self.fixed_layers,
             unit_helper=saved.get("helper"),
             unit_host=saved.get("host"),
