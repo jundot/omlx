@@ -2044,6 +2044,34 @@ def test_metal3_indexer_matches_reference() -> None:
         assert error <= 2e-2 * scale
 
 
+@pytest.mark.parametrize(
+    ("token_ids", "expected_values"),
+    [
+        ([[9, 1, 9]], [[1 / 512, 1, 2]]),
+        ([[1, 1, 1]], [[1, 1, 1]]),
+        ([[9, 1, 9], [1, 9, 1]], [[1 / 512, 1, 2], [1, 3, 1]]),
+        ([[1, 1, 1], [1, 9, 9]], [[1, 1, 1], [1, 1 / 512, 2]]),
+    ],
+    ids=["single-images", "single-empty", "two-rows", "empty-first"],
+)
+def test_merge_image_features_preserves_bf16_values(
+    token_ids: list[list[int]], expected_values: list[list[float]]
+) -> None:
+    image_token = 9
+    input_ids = mx.array(token_ids)
+    inputs_embeds = mx.ones((*input_ids.shape, 1), dtype=mx.bfloat16)
+    n_img = sum(row.count(image_token) for row in token_ids)
+    image_features = mx.array([[1 / 512], [2], [3]], dtype=mx.bfloat16)[:n_img]
+
+    merged = Model._merge_image_features(
+        image_token, image_features, inputs_embeds, input_ids
+    )
+
+    assert merged.dtype == mx.bfloat16
+    assert merged.squeeze(-1).tolist() == expected_values
+    assert mx.all(inputs_embeds == 1).item()
+
+
 def test_stacked_images_are_encoded_one_at_a_time() -> None:
     model = Model(_tiny_config(with_vision=True))
     img = model.config.image_token_index
