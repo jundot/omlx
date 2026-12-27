@@ -1661,7 +1661,7 @@
   "modal.model_settings.model_type_embedding": "Embedding",
   "modal.model_settings.model_type_reranker": "Reranker",
   "modal.model_settings.profiles.no_presets": "Nejsou k dispozici žádné předvolby",
-  "modal.model_settings.reasoning_parser_none": "Žádný",
+  "modal.model_settings.reasoning_parser_auto": "Auto",
   "modal.model_settings.specprefill_draft_model_hint": "Malý model s tokenizérem sdíleným s cílovým modelem (např. Qwen3.5-0.8B pro 35B)",
   "modal.model_settings.specprefill_hint": "Pozorností řízený řídký prefill pro modely MoE/hybridní.",
   "modal.model_settings.specprefill_keep_rate": "Míra zachování",

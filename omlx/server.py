@@ -5454,7 +5454,9 @@ async def create_chat_completion(
                 engine,
                 structured_outputs=structured_outputs,
                 response_format=response_format,
-                chat_template_kwargs=merged_ct_kwargs or None,
+                chat_template_kwargs=(
+                    {"enable_thinking": False} if is_partial else merged_ct_kwargs
+                ),
                 reasoning_parser=reasoning_parser,
                 tools=tools_for_template,
             )
@@ -6182,6 +6184,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+        return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
     return reasoning_parser
@@ -6242,6 +6246,8 @@ def _compile_with_structural_tag(
     tag = xgr.get_builtin_structural_tag(reasoning_parser, reasoning=reasoning)
     tag_dict = tag.model_dump()
     _allow_reasoning_opener(tag_dict)
+    if fmt["type"] == "json_schema":
+        fmt = {**fmt, "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT}
     if reasoning_parser == "harmony":
         _end_harmony_final_on_stop(tag_dict)
     # Compiling the tag without the user grammar would leave the answer

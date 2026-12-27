@@ -61,6 +61,7 @@ _DISPATCH_BUDGET: int | None = None
 # kernel without checking the pipeline limit. On M1/M2 its FP16 head-dim-256
 # 2-pass build allows 896 threads, which is 28 simdgroups.
 _VECTOR_MAX_Q_LEN = 8
+_MLX_FULL_HEAD_DIMS = frozenset({64, 72, 80, 96, 128})
 _VECTOR_MAX_SIMDGROUPS = 32
 _VECTOR_SIMDGROUP_LIMIT = 28
 
@@ -356,6 +357,53 @@ def _split_query_rows(original, queries, keys, values, cache, scale, mask, sinks
     return mx.concatenate(outs, axis=-2)
 
 
+def _mlx_composes(queries, keys, values, cache, mask, sinks) -> bool:
+    rows, head_dim = queries.shape[-2:]
+    if rows <= _VECTOR_MAX_Q_LEN or head_dim in _MLX_FULL_HEAD_DIMS:
+        return False
+    if (
+        hasattr(cache, "bits")
+        or sinks is not None
+        or not mx.metal.is_available()
+        or queries.ndim != 4
+        or queries.dtype not in (mx.float16, mx.bfloat16)
+        or not keys.dtype == values.dtype == queries.dtype
+        or values.shape[-1] != head_dim
+        or rows > keys.shape[-2]
+        or (isinstance(mask, mx.array) and mask.ndim not in (2, 4))
+    ):
+        return False
+    heads = queries.shape[0] * queries.shape[1]
+    if is_nax_available():
+        return mask is None or not (
+            (head_dim == 256 and (rows >= 1024 or (rows >= 512 and heads >= 8)))
+            or (head_dim == 512 and rows >= 1024 and heads * -(-rows // 32) >= 1024)
+        )
+    return not isinstance(mask, str) or not (
+        (head_dim == 256 and rows >= 2048 and rows == keys.shape[-2])
+        or (head_dim == 512 and rows >= 1024)
+    )
+
+
+def _composed_sdpa(queries, keys, values, scale, mask):
+    # mlx: its own composed path keeps two more score buffers to clear NaN rows.
+    batch, heads, rows, head_dim = queries.shape
+    kv_heads, kv_len = keys.shape[1:3]
+    group = heads // kv_heads
+    queries = (queries * scale).reshape(batch, kv_heads, group, rows, head_dim)
+    scores = queries @ keys[:, :, None].swapaxes(-1, -2)
+    if isinstance(mask, str):
+        mask = mx.arange(kv_len - rows, kv_len)[:, None] >= mx.arange(kv_len)
+    elif mask is not None:
+        mask = _broadcast_mask_5d(mask, batch, kv_heads, group, rows, kv_len)
+    if mask is not None and mask.dtype == mx.bool_:
+        scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
+    elif mask is not None:
+        scores = scores + mask.astype(scores.dtype)
+    weights = mx.softmax(scores, axis=-1, precise=True)
+    return (weights @ values[:, :, None]).flatten(1, 2)
+
+
 def _should_route(queries, keys, cache, mask, sinks) -> bool:
     # Never raise: any unexpected input must fall through to the original SDPA,
     # never break a request. Worst case we decline to engage.
@@ -441,6 +489,8 @@ def apply_sdpa256_attention_patch(min_kv_len: int = _SDPA256_MIN_KV_LEN) -> bool
             )
         if _should_route(queries, keys, cache, mask, sinks):
             return _flash_sdpa256(queries, keys, values, scale, mask, sinks)
+        if _mlx_composes(queries, keys, values, cache, mask, sinks):
+            return _composed_sdpa(queries, keys, values, scale, mask)
         return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
 
     mlx_base.scaled_dot_product_attention = patched_sdpa
@@ -497,6 +547,8 @@ def apply_sdpa256_attention_patch(min_kv_len: int = _SDPA256_MIN_KV_LEN) -> bool
                     )
                 if _should_route(queries, keys, cache, mask, sinks):
                     return _flash_sdpa256(queries, keys, values, scale, mask, sinks)
+                if _mlx_composes(queries, keys, values, cache, mask, sinks):
+                    return _composed_sdpa(queries, keys, values, scale, mask)
                 return original_vlm_sdpa(
                     queries, keys, values, cache, scale, mask, sinks
                 )
