@@ -15,8 +15,10 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
+from . import prefill_m3
 from .config import TextConfig
 from .kernels import (
+    A8_CALL,
     a8_or_none,
     clamped_relu2_fast,
     decode_exact_linear,
@@ -68,6 +70,17 @@ def _can_sum_routes(y, indices):
     )
 
 
+def _expert_output(y, inv_order, indices, scores, weighted_sum):
+    if inv_order is not None:
+        if weighted_sum and _can_sum_routes(y, indices):
+            return quant_fast.moe_weighted_sum(y, inv_order, scores)
+        y = _scatter_unsort(y, inv_order, indices.shape)
+    y = y.squeeze(-2)
+    if weighted_sum:
+        return _combine_experts(y, scores)
+    return y
+
+
 class ClampedReLU2FeedForward(nn.Module):
     """Non-gated feed-forward network with tanh-clamped squared ReLU."""
 
@@ -80,6 +93,14 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        if (
+            prefill_m3.eligible(x)
+            and not hasattr(self.w1, A8_CALL)
+            and not hasattr(self.w2, A8_CALL)
+        ):
+            y = prefill_m3.feed_forward(self, x)
+            if y is not None:
+                return y
         h = clamped_relu2(project(self.w1, x), self.clamp_scale)
         return project(self.w2, h)
 
@@ -124,6 +145,7 @@ class SwitchClampedReLU2MLP(nn.Module):
         scores: mx.array | None = None,
         weighted_sum: bool = False,
     ) -> mx.array:
+        inputs = x
         x = mx.expand_dims(x, (-2, -3))
         w = self.w1
         fused = (
@@ -142,6 +164,9 @@ class SwitchClampedReLU2MLP(nn.Module):
             x_tok, row_map, idx, inv_order = sort_routes(x, indices)
             if type(w) is QuantizedSwitchLinear:
                 h = a8_or_none(w, x_tok, row_map, idx)
+                if h is None and prefill_m3.can_pair_experts(self, inputs, indices):
+                    y = prefill_m3.experts(self, x_tok, row_map, idx)
+                    return _expert_output(y, inv_order, indices, scores, weighted_sum)
                 if h is None:
                     h = sorted_gather_qmm_rows(
                         x_tok,
@@ -173,14 +198,7 @@ class SwitchClampedReLU2MLP(nn.Module):
                 h = w(x, idx, sorted_indices=do_sort)
             h = clamped_relu2(h, self.clamp_scale)
         y = self.w2(h, idx, sorted_indices=do_sort)
-        if do_sort:
-            if weighted_sum and _can_sum_routes(y, indices):
-                return quant_fast.moe_weighted_sum(y, inv_order, scores)
-            y = _scatter_unsort(y, inv_order, indices.shape)
-        y = y.squeeze(-2)
-        if weighted_sum:
-            return _combine_experts(y, scores)
-        return y
+        return _expert_output(y, inv_order, indices, scores, weighted_sum)
 
 
 class WideResidualReadout(nn.Module):

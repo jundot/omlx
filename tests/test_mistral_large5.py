@@ -44,6 +44,7 @@ from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
 from omlx.patches.mistral_large5 import oq as mistral5_oq
+from omlx.patches.mistral_large5 import prefill_m3 as mistral5_prefill
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5 import sparse_mqa_metal3
 from omlx.patches.mistral_large5.compact_decode import decode as compact_decode
@@ -98,6 +99,11 @@ NEMOCHONK_PATTERN = (
 needs_metal = pytest.mark.skipif(
     not mx.metal.is_available() or mx.default_device() != mx.gpu,
     reason="requires Metal",
+)
+
+needs_m3_ultra = pytest.mark.skipif(
+    not mistral5_prefill._M3_ULTRA or mx.default_device() != mx.gpu,
+    reason="requires M3 Ultra",
 )
 
 needs_nax = pytest.mark.skipif(
@@ -542,6 +548,72 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert stock_calls == []
         assert actual.shape == weighted.shape
         assert mx.allclose(actual, weighted, rtol=2e-2, atol=5e-2).item()
+
+
+@needs_metal
+def test_nano_paired_prefill_eligibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mistral5_prefill, "_M3_ULTRA", True)
+    x = mx.zeros((1, 2049, 768), dtype=mx.bfloat16)
+    assert mistral5_prefill.eligible(x[:, :1536])
+    assert mistral5_prefill.eligible(x[:, :2048])
+    assert not mistral5_prefill.eligible(x[:, :1535])
+    assert not mistral5_prefill.eligible(x)
+    assert not mistral5_prefill.eligible(mx.broadcast_to(x[:, :2048], (2, 2048, 768)))
+    assert not mistral5_prefill.eligible(x[:, :2048].astype(mx.float16))
+    monkeypatch.setattr(mistral5_prefill, "_M3_ULTRA", False)
+    assert not mistral5_prefill.eligible(x[:, :2048])
+
+
+@needs_m3_ultra
+def test_nano_paired_projection_preserves_bf16_and_declines_other_formats() -> None:
+    layer = nn.Linear(768, 3072, bias=False)
+    layer.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 2048, 768), key=mx.random.key(73)).astype(mx.bfloat16)
+    w = nn.QuantizedLinear.from_linear(layer, group_size=64, bits=8)
+    w.eval()
+    expected = w(x)
+    actual = mistral5_prefill.linear(w, x)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+    q4 = nn.QuantizedLinear.from_linear(layer, group_size=64, bits=4)
+    q4.eval()
+    assert mistral5_prefill.linear(q4, x) is None
+    assert mx.array_equal(mistral5_moe.project(q4, x), q4(x)).item()
+
+
+@needs_m3_ultra
+def test_nano_paired_q8_preserves_odd_tail_and_a8_dispatch() -> None:
+    mx.random.seed(253)
+    ffn = mistral5_moe.ClampedReLU2FeedForward(3072, 4096, 16.0)
+    ffn.set_dtype(mx.bfloat16)
+    nn.quantize(ffn, group_size=64, bits=8)
+    ffn.eval()
+    x = mx.random.normal((1, 1537, 6144)).astype(mx.bfloat16)[:, :, 1::2]
+    h = clamped_relu2(ffn.w1(x), ffn.clamp_scale)
+    expected = ffn.w2(h)
+    mx.eval(expected)
+    actual = mistral5_prefill.feed_forward(ffn, x)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+    assert mx.array_equal(ffn(x), expected).item()
+    object.__setattr__(ffn.w2, mistral5_moe.A8_CALL, lambda w, h: h[..., :3072])
+    assert mx.array_equal(ffn(x), h[..., :3072]).item()
+
+
+@needs_m3_ultra
+def test_nano_paired_experts_keep_partial_blocks_separate() -> None:
+    mx.random.seed(129)
+    switch = SwitchClampedReLU2MLP(768, 4096, 32, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    switch.eval()
+    x = mx.random.normal((267, 1, 768)).astype(mx.bfloat16)
+    ids = mx.array([e for e in range(32) for _ in range(65 + e)], dtype=mx.uint32)
+    rows = mx.arange(ids.size, dtype=mx.uint32) * 19 % x.shape[0]
+    h = switch.w1(x[rows], ids, sorted_indices=True)
+    expected = switch.w2(clamped_relu2(h, switch.clamp_scale), ids, sorted_indices=True)
+    mx.eval(expected)
+    actual = mistral5_prefill.experts(switch, x, rows, ids)
+    assert actual.shape == expected.shape
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
 @needs_nax
