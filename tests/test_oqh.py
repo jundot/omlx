@@ -2254,7 +2254,12 @@ def test_trellis_search_keeps_its_states(code):
 
 
 @pytest.mark.parametrize(
-    "code,digest", [("t2p5", "f987617154e22027"), ("t3", "dfe8dd18e666789c")]
+    "code,digest",
+    [
+        ("t2", "51fb1e73f2af97c1"),
+        ("t2p5", "f987617154e22027"),
+        ("t3", "dfe8dd18e666789c"),
+    ],
 )
 def test_syav_search_at_rounding_boundaries(code, digest):
     levels = (np.arange(256, dtype=np.float32) - codes.CENTRE[code]) * encode.UNIT[code]
