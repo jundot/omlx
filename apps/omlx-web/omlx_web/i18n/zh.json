@@ -909,7 +909,7 @@
   "cluster.checks.ssh_ok": "每台 Mac 都接受集群密钥。",
   "cluster.checks.title": "自动检查",
   "cluster.checks.unlock_hint": "SSH 和版本一致通过后即可拆分。RDMA 和基准测试只影响结果的速度。",
-  "cluster.checks.version_fix": "将较旧的 Mac 更新到相同的 oMLX 构建。App：自动更新。Brew：brew upgrade omlx。源码：在两台 Mac 上拉取同一提交。",
+  "cluster.checks.version_fix": "将较旧的 Mac 更新到相同的 oMLX 构建。App：自动更新。Brew：brew upgrade jundot/omlx/omlx。源码：在两台 Mac 上拉取同一提交。",
   "cluster.checks.version_label": "oMLX 版本一致",
   "cluster.checks.version_mismatch": "{name} 运行 v{peer}，这台 Mac 运行 v{self}。",
   "cluster.checks.version_ok": "每台 Mac 运行相同的构建。",

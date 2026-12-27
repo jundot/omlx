@@ -62,7 +62,6 @@ brew install jundot/omlx/omlx --with-custom-kernel   # With native custom kernel
 
 # Upgrade to the latest version
 brew update && brew upgrade jundot/omlx/omlx
-# Always use the tap-qualified name: homebrew-cask now ships an `omlx` cask too, so a bare `omlx` can resolve to the cask instead of this formula
 
 # Run as a background service (auto-restarts on crash)
 omlx start
@@ -135,10 +134,10 @@ omlx start                    # Start via brew services
 omlx stop                     # Stop
 omlx restart                  # Restart
 
-brew services start jundot/omlx/omlx # Start (auto-restarts on crash)
-brew services stop jundot/omlx/omlx # Stop
-brew services restart jundot/omlx/omlx # Restart
-brew services info jundot/omlx/omlx # Check status
+brew services start omlx    # Start (auto-restarts on crash)
+brew services stop omlx     # Stop
+brew services restart omlx  # Restart
+brew services info omlx     # Check status
 ```
 
 The service runs `omlx serve` with zero-config defaults (`~/.omlx/models`, port 8000). `omlx start`, `omlx stop`, and `omlx restart` are the portable lifecycle commands; Homebrew installs delegate them to `brew services`. To customize, run `omlx serve --model-dir /your/path` once to persist settings to `~/.omlx/settings.json`.
