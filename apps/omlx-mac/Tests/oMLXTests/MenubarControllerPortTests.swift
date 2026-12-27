@@ -656,50 +656,46 @@ final class MenubarControllerPortTests: XCTestCase {
     // login form. The action method itself needs a live NSStatusBar, so we
     // test the pure URL builder it delegates to.
 
-    func testWebAdminURLUsesAutoLoginWithRedirect() throws {
+    func testWebAdminURLUsesOneTimeTokenWithRedirect() throws {
         let url = try XCTUnwrap(
-            MenubarController.webAdminURL(host: "127.0.0.1", port: 8000, apiKey: "secret")
+            MenubarController.webAdminURL(
+                host: "127.0.0.1", port: 8000, token: "disposable-token"
+            )
         )
         let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         XCTAssertEqual(comps.scheme, "http")
         XCTAssertEqual(comps.host, "127.0.0.1")
         XCTAssertEqual(comps.port, 8000)
         XCTAssertEqual(comps.path, "/admin/auto-login")
-        let items = comps.queryItems ?? []
+        XCTAssertNil(comps.query)
+        let fragment = try XCTUnwrap(comps.fragment)
+        let items = try XCTUnwrap(URLComponents(string: "?\(fragment)")?.queryItems)
         XCTAssertEqual(items.first { $0.name == "redirect" }?.value, "/admin/dashboard")
-        XCTAssertEqual(items.first { $0.name == "key" }?.value, "secret")
+        XCTAssertEqual(items.first { $0.name == "token" }?.value, "disposable-token")
+        XCTAssertNil(items.first { $0.name == "key" })
     }
 
     func testWebAdminURLBuildsIPv6Host() throws {
         let url = try XCTUnwrap(
-            MenubarController.webAdminURL(host: "[::1]", port: 8000, apiKey: nil)
+            MenubarController.webAdminURL(host: "[::1]", port: 8000, token: nil)
         )
         XCTAssertTrue(url.absoluteString.hasPrefix("http://[::1]:8000/admin/auto-login"))
     }
 
-    func testWebAdminURLPercentEncodesKey() throws {
-        // A key with URL-reserved characters must survive intact — raw
-        // string interpolation would corrupt it; URLComponents encodes it.
-        let url = try XCTUnwrap(
-            MenubarController.webAdminURL(host: "127.0.0.1", port: 8000, apiKey: "a+b/c&d")
-        )
-        // The decoded query item value round-trips to the original key.
-        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        XCTAssertEqual(comps.queryItems?.first { $0.name == "key" }?.value, "a+b/c&d")
-        // And the raw URL string carries the encoded form, not the literal.
-        XCTAssertTrue(url.absoluteString.contains("key=a%2Bb/c%26d"),
-                      "key should be percent-encoded in the URL string, got \(url.absoluteString)")
-    }
-
-    func testWebAdminURLOmitsKeyWhenMissing() throws {
-        for key in [nil, ""] as [String?] {
+    func testWebAdminURLOmitsTokenWhenMissing() throws {
+        for token in [nil, ""] as [String?] {
             let url = try XCTUnwrap(
-                MenubarController.webAdminURL(host: "127.0.0.1", port: 8000, apiKey: key)
+                MenubarController.webAdminURL(
+                    host: "127.0.0.1", port: 8000, token: token
+                )
             )
             let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
-            XCTAssertNil(comps.queryItems?.first { $0.name == "key" },
-                         "empty/nil key must not emit a key= param (server redirects to login instead)")
-            XCTAssertEqual(comps.queryItems?.first { $0.name == "redirect" }?.value,
+            XCTAssertNil(comps.query)
+            let fragment = try XCTUnwrap(comps.fragment)
+            let items = try XCTUnwrap(URLComponents(string: "?\(fragment)")?.queryItems)
+            XCTAssertNil(items.first { $0.name == "token" })
+            XCTAssertNil(items.first { $0.name == "key" })
+            XCTAssertEqual(items.first { $0.name == "redirect" }?.value,
                            "/admin/dashboard")
         }
     }

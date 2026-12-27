@@ -130,6 +130,7 @@ final class WelcomeViewModel: ObservableObject {
     @Published var apiKey: String = ""
     @Published var lastError: String?
     @Published var isStarting: Bool = false
+    @Published var isOpeningDashboard: Bool = false
     @Published var startCompleted: Bool = false
 
     var onFinish: ((AppConfig, ServerProcess?) -> Void)?
@@ -381,18 +382,23 @@ final class WelcomeViewModel: ObservableObject {
     }
 
     /// Opens the admin dashboard after the setup step has started the server.
-    /// Signs in with the key set in the setup step, like the menubar item.
+    /// Exchanges the local client credential for a short-lived browser token;
+    /// the long-lived main API key never enters the browser URL.
     @discardableResult
-    func openWebDashboard() -> Bool {
-        guard let services else { return false }
+    func openWebDashboard() async -> Bool {
+        guard !isOpeningDashboard, let services else { return false }
+        isOpeningDashboard = true
+        defer { isOpeningDashboard = false }
+
+        let host = services.config.host
+        let port = services.config.port
+        let token = try? await services.client.createAutoLoginToken()
         guard let url = MenubarController.webAdminURL(
-            host: services.config.host,
-            port: services.config.port,
-            apiKey: services.config.apiKey
-        ) else {
-            return false
-        }
-        NSWorkspace.shared.open(url)
+            host: host,
+            port: port,
+            token: token
+        ) else { return false }
+        guard NSWorkspace.shared.open(url) else { return false }
         onOpenDashboard?()
         return true
     }
@@ -790,11 +796,13 @@ private struct WelcomeFooter: View {
                 title: String(localized: "welcome.button.open_dashboard",
                               defaultValue: "Open Web Dashboard",
                               comment: "Footer button that opens the local web dashboard"),
-                systemImage: "arrow.up.right",
+                systemImage: vm.isOpeningDashboard ? nil : "arrow.up.right",
+                isBusy: vm.isOpeningDashboard,
                 width: 210
             ) {
-                _ = vm.openWebDashboard()
+                Task { _ = await vm.openWebDashboard() }
             }
+            .disabled(vm.isOpeningDashboard)
         }
     }
 }

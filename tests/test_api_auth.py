@@ -816,10 +816,10 @@ class TestApiKeyLockout:
 
         login = client.post("/admin/api/login", json={"api_key": "wrong-key"})
         assert login.status_code == 401
-        auto_login = client.get(
-            "/admin/auto-login?key=wrong-key", follow_redirects=False
+        auto_login = client.post(
+            "/admin/api/auto-login-token", headers=wrong
         )
-        assert auto_login.status_code == 302
+        assert auto_login.status_code == 401
         admin = client.get("/admin/api/grammar/parsers", headers=wrong)
         assert admin.status_code == 401
         cli = client.post("/admin/api/models/m/load", headers=wrong)

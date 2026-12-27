@@ -824,7 +824,25 @@ class TestAuthSettings:
             "skip_api_key_verification": False,
             "allow_unauthenticated_inference": False,
             "sub_keys": [],
+            "session_cookie_secure": "auto",
         }
+
+    def test_session_cookie_secure_round_trip(self):
+        """session_cookie_secure survives save/load and defaults to "auto"."""
+        settings = AuthSettings(api_key="my-key", session_cookie_secure="always")
+        assert AuthSettings.from_dict(settings.to_dict()).session_cookie_secure == "always"
+        assert AuthSettings.from_dict({"api_key": "my-key"}).session_cookie_secure == "auto"
+        assert AuthSettings.from_dict(
+            {"session_cookie_secure": " ALWAYS "}
+        ).session_cookie_secure == "always"
+
+    @pytest.mark.parametrize("value", ["maybe", "", 1, None, ["always"]])
+    def test_session_cookie_secure_rejects_invalid_persisted_values(self, value):
+        data = {"session_cookie_secure": value}
+        if value is None:
+            data["session_cookie_secure"] = None
+        with pytest.raises(ValueError, match="session_cookie_secure"):
+            AuthSettings.from_dict(data)
 
     def test_to_dict_with_sub_keys(self):
         """Test conversion to dictionary with sub keys."""
