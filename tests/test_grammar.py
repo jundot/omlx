@@ -457,6 +457,33 @@ class TestCompileWithStructuralTag:
         assert matcher.accept_token(ret)
         assert matcher.is_terminated()
 
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "parser,before_json",
+        [
+            ("qwen_3_5", "a" + " " * 40 + "b</think>\n\n"),
+            (
+                "harmony",
+                "<|channel|>analysis<|message|>a" + " " * 40 + "b<|end|>"
+                "<|start|>assistant<|channel|>final<|message|>",
+            ),
+        ],
+        ids=["qwen_3_5", "harmony"],
+    )
+    def test_json_whitespace_is_bounded_after_reasoning(
+        self, tool_compiler, parser, before_json
+    ):
+        fmt = {"type": "json_schema", "json_schema": _TOOL_SCHEMA}
+        compiled = self._call(tool_compiler, fmt, parser)
+
+        accepted = [
+            xgr.GrammarMatcher(compiled).accept_string(
+                before_json + "{" + " " * count + '"answer"'
+            )
+            for count in (32, 33)
+        ]
+        assert accepted == [True, False]
+
 
 class TestInkling2StructuralTag:
     _VOCAB = [
