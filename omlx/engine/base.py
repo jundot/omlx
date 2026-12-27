@@ -104,7 +104,8 @@ async def _run_scheduler_preflight_with_cleanup_retry(
     request state, synchronizes a stream, or clears the Metal pool, so active
     batched work is not interrupted.
     """
-    deadline = time.monotonic() + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S
+    started = time.monotonic()
+    deadline = started + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S
     waited_for_cleanup = False
 
     while True:
@@ -126,6 +127,18 @@ async def _run_scheduler_preflight_with_cleanup_retry(
             cleanup_pending_fn() is True if callable(cleanup_pending_fn) else False
         )
         now = time.monotonic()
+        if cleanup_pending:
+            # A finished request may still own a large KV cache while its
+            # asynchronous store runs. Keep the normal settling window from
+            # the last pending store, bounded by one admission stall timeout.
+            # Deferred Metal clears alone retain the original deadline.
+            timeout = getattr(scheduler, "route_preflight_store_timeout_s", None)
+            budget = timeout() if callable(timeout) else None
+            if isinstance(budget, (int, float)) and budget > 0:
+                deadline = max(
+                    deadline,
+                    min(started + budget, now + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S),
+                )
         if cleanup_pending and now < deadline:
             if not waited_for_cleanup:
                 waited_for_cleanup = True
@@ -170,7 +183,7 @@ async def _run_scheduler_preflight_with_cleanup_retry(
             _preflight_logger.warning(
                 "Post-request cache cleanup did not settle within %.1fs before "
                 "preflight for request %s; using the current memory snapshot",
-                _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S,
+                deadline - started,
                 request_id or "preflight",
             )
 

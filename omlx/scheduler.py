@@ -13770,6 +13770,14 @@ class Scheduler:
             self._pending_async_removes or self._deferred_clear_at is not None
         )
 
+    def route_preflight_store_timeout_s(self) -> float:
+        """Use the scheduler's store admission budget only during an async store."""
+        return (
+            self._STORE_CACHE_ADMISSION_STALL_TIMEOUT_S
+            if self._pending_async_removes
+            else 0.0
+        )
+
     def route_preflight_usage_is_stale(self) -> bool:
         """Return whether the cached MLX sample predates this preflight.
 

@@ -273,6 +273,54 @@ async def test_batched_engine_retries_transient_rejection_after_cleanup(monkeypa
     evict.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "store, fits_at, expected_time",
+    [(True, 20, 20), (True, None, 60), (False, None, 4), (True, 0, 0)],
+)
+async def test_preflight_cache_store_deadline(
+    monkeypatch, store, fits_at, expected_time
+):
+    """A long store may finish, a stuck store cannot extend the wait forever."""
+    from omlx.engine import base
+
+    scheduler = _make_scheduler()
+    scheduler._STORE_CACHE_ADMISSION_STALL_TIMEOUT_S = 60.0
+    if store:
+        scheduler._pending_async_removes.append(
+            (1, "finished", concurrent.futures.Future())
+        )
+    else:
+        scheduler._deferred_clear_at = scheduler._step_counter + 1
+    now = 0
+
+    async def tick(_delay):
+        nonlocal now
+        now += 1
+        assert now <= 60
+        if now == fits_at:
+            scheduler._pending_async_removes.clear()
+
+    def estimate(**kwargs):
+        return None if now == fits_at else SimpleNamespace(request_id="next")
+
+    monkeypatch.setattr(base, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(base, "asyncio", SimpleNamespace(sleep=tick))
+    monkeypatch.setattr(scheduler, "preflight_eviction_request", estimate)
+    final = MagicMock()
+    monkeypatch.setattr(scheduler, "preflight_or_raise", final)
+    evict = AsyncMock()
+    await _run_scheduler_preflight_with_cleanup_retry(
+        scheduler,
+        num_prompt_tokens=260572,
+        request_id="next",
+        eviction_callback=evict,
+    )
+    assert now == expected_time
+    assert evict.await_count == int(fits_at is None)
+    final.assert_called_once_with(num_prompt_tokens=260572, request_id="next")
+
+
 def test_scheduler_route_preflight_cleanup_signal():
     scheduler = _make_scheduler()
     assert scheduler.has_pending_route_preflight_cleanup() is False
