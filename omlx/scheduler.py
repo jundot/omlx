@@ -95,6 +95,8 @@ from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
+    dropping_freed_rows,
+    freed_rows_must_go,
     take_early_kv_growth,
 )
 from .prefill.packed import (
@@ -1363,16 +1365,18 @@ PromptProcessingBatch.split = _patched_ppb_split
 
 class _EvalEachLayer(list):
     # mlx-lm: GenerationBatch.filter filters every layer before anything evaluates.
-    def __init__(self, layers, finished):
+    def __init__(self, layers, finished, one_by_one: bool = False):
         super().__init__(layers)
         self.finished = finished
+        self.one_by_one = one_by_one
 
     def __iter__(self):
-        pending = _SmallLayers()
+        pending = None if self.one_by_one else _SmallLayers()
         for i, layer in enumerate(list.__iter__(self)):
             yield layer
             _detach_finished_row([row[i] for row in self.finished], layer, pending)
-        pending.settle()
+        if pending is not None:
+            pending.settle()
 
 
 class _ExtractedRow(list):
@@ -1415,9 +1419,11 @@ def _patched_generation_batch_filter(self, keep):
     if not keep or len(keep) == len(self.uids):
         return _original_generation_batch_filter(self, keep)
     layers = self.prompt_cache
-    self.prompt_cache = _EvalEachLayer(layers, finished)
+    drop = freed_rows_must_go(layers, len(keep))
+    self.prompt_cache = _EvalEachLayer(layers, finished, one_by_one=drop)
     try:
-        _original_generation_batch_filter(self, keep)
+        with dropping_freed_rows(drop):
+            _original_generation_batch_filter(self, keep)
     finally:
         self.prompt_cache = layers
     if len(keep) == 1:
