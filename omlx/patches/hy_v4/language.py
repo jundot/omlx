@@ -48,14 +48,10 @@ class DecoderLayer(nn.Module):
         )
         self.hc_attn_layer = HyperConnection(args)
         self.hc_mlp_layer = HyperConnection(args)
-        self.reset_projection_state()
-        if args.engram_layer_ids and layer + 1 in args.engram_layer_ids:
-            self.engram_layer = Engram(args, layer + 1)
-
-    def reset_projection_state(self) -> None:
-        """Drop the compiled verify graphs; they hold the old projections."""
         self._verify_moe_graph = None
         self._verify_tail_graph = None
+        if args.engram_layer_ids and layer + 1 in args.engram_layer_ids:
+            self.engram_layer = Engram(args, layer + 1)
 
     def _can_compile_moe(self, x):
         mlp = self.mlp

@@ -2773,7 +2773,7 @@ class EnginePool:
                 f"Model '{model_id}' loaded without a usable tokenizer.",
             )
 
-    def _check_shared_adapters(
+    def _sync_shared_adapters(
         self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
     ) -> None:
         base = self._settings_manager.get_settings(model_id)
@@ -3048,7 +3048,7 @@ class EnginePool:
             return None
         self._validate_llm_engine_ready(model_id, entry.engine)
         if lora_adapters:
-            self._check_shared_adapters(model_id, entry.engine, runtime_settings)
+            self._sync_shared_adapters(model_id, entry.engine, runtime_settings)
         if entry.runtime_settings_signature is None:
             entry.runtime_settings_signature = expected
         entry.last_access = time.time()
@@ -3193,7 +3193,7 @@ class EnginePool:
                 elif entry.engine is not None:
                     self._validate_llm_engine_ready(model_id, entry.engine)
                     if lora_adapters:
-                        self._check_shared_adapters(
+                        self._sync_shared_adapters(
                             model_id, entry.engine, runtime_settings
                         )
                     if draft and not attached:
@@ -3450,7 +3450,7 @@ class EnginePool:
                 loaded.runtime_settings_signature = expected_signature
             self._validate_llm_engine_ready(model_id, loaded.engine)
             if lora_adapters:
-                self._check_shared_adapters(
+                self._sync_shared_adapters(
                     model_id, loaded.engine, runtime_settings
                 )
             if _lease:
@@ -4681,10 +4681,6 @@ class EnginePool:
                     eviction_request=eviction_request,
                 )
 
-            lora_kwargs = {}
-            if lora_adapters:
-                lora_kwargs = {"lora_adapters": lora_adapters}
-
             # Create engine based on engine type
             if engine is None:
                 if deployment is not None:
@@ -4749,7 +4745,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
-                        **lora_kwargs,
+                        lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
                     engine = STTEngine(model_name=entry.model_path)
@@ -4767,7 +4763,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
-                        **lora_kwargs,
+                        lora_adapters=lora_adapters,
                     )
 
             if isinstance(engine, SplashEngine):
@@ -4822,7 +4818,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
-                        **lora_kwargs,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
@@ -4861,7 +4857,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
-                        **lora_kwargs,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
