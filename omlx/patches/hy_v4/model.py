@@ -3,7 +3,7 @@
 
 Registered as ``mlx_vlm.models.hy_v4_vl`` and ``mlx_vlm.models.hy_v4_flash``.
 Image features replace the image placeholder slots of the prompt embeddings;
-the prompt's rotary positions come from ``rope_index``. The DFly2 drafter is
+the prompt's rotary positions come from ``rope_index``. The DFly drafter is
 attached as ``language_model.dfly`` when the checkpoint ships it.
 """
 
@@ -35,6 +35,7 @@ _SKIPPED_PREFIXES = (
     "visual.",
     "model.mtp_layers.",
     "model.dfly_layers.confidence_head.",
+    "language_model.dfly.confidence_head.",
 )
 _VISION_PREFIX = "vit."
 _DFLY_PREFIX = "model.dfly_layers."
@@ -215,8 +216,6 @@ class Model(nn.Module):
         return self.language_model(input_ids, cache=cache, **kwargs)
 
     def sanitize(self, weights: dict) -> dict:
-        if any(k.startswith("language_model.") for k in weights):
-            return weights
         args = self.config.text_config
         weights = {
             k: v for k, v in weights.items() if not k.startswith(_SKIPPED_PREFIXES)
@@ -224,7 +223,7 @@ class Model(nn.Module):
         self._sanitize_vision(weights)
         # mlx-vlm's FP8 transform already turned 2D block-FP8 linears into
         # MXFP8 when it ran; keep the routed experts in the same format then.
-        experts_mxfp8 = any(k.endswith(".scales") for k in weights)
+        experts_mxfp8 = any(k.endswith(".scales") and ".dfly" not in k for k in weights)
         for key in [k for k in weights if _fp8_scale_base(k)]:
             base = _fp8_scale_base(key)
             if base in weights and weights[base].dtype == mx.uint8:
@@ -268,14 +267,13 @@ class Model(nn.Module):
         oQ runs sanitize on a proxy without modules, so the layout comes from
         the config.
         """
-        names = [k for k in weights if k.startswith(_DFLY_PREFIX)]
         lm = self.language_model
-        if not names:
+        if not any(".dfly" in k for k in weights):
             if isinstance(lm, nn.Module) and "dfly" in lm:
-                del lm["dfly"]
                 lm.configure_mtp(False)
+                del lm["dfly"]
             return
-        for key in names:
+        for key in [k for k in weights if k.startswith(_DFLY_PREFIX)]:
             rest = key[len(_DFLY_PREFIX) :]
             if rest[0].isdigit():
                 rest = "layers." + rest

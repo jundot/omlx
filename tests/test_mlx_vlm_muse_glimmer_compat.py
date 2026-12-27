@@ -14,17 +14,28 @@ import importlib
 from pathlib import Path
 
 import pytest
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from tokenizers.processors import TemplateProcessing
+from transformers import PreTrainedTokenizerFast
 
 try:
     import mlx.core as mx
     from mlx_vlm.models import cache as vlm_cache
+    from mlx_vlm.utils import prepare_inputs
 
+    from omlx import affine4
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
     from omlx.custom_kernels import launch
-    from omlx.patches.mlx_lm_mtp import cache_rollback, packed_rows
+    from omlx.patches import qwen35_verify_qmm
+    from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
     from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
     )
+    from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
     HAS_MLX = True
 except ImportError:
@@ -61,7 +72,7 @@ def _tiny_config():
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=4,
+        head_dim=8,
         max_position_embeddings=128,
         sliding_window=8,
         layer_types=["sliding_attention", "full_attention"],
@@ -244,6 +255,40 @@ def test_tiny_text_forward_and_logit_tail(applied):
     expected = expected * lm.final_logit_softcapping
     assert bool(mx.allclose(output.logits, expected))
     assert float(mx.abs(output.logits).max()) <= lm.final_logit_softcapping
+    last = model.language_model(ids, logits_to_keep=1).logits
+    assert mx.allclose(last, output.logits[:, -1:], atol=1e-5)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("seen", [3, 24])
+def test_a_lone_verify_takes_the_packed_step(applied, monkeypatch, seen):
+    muse_glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    cache_rollback.apply()
+    mx.random.seed(0)
+    model = muse_glimmer.Model(_tiny_config()).language_model
+    tokens = mx.array([[(7 * i) % 60 for i in range(seen + 9)]])
+
+    def run(armed, takes=True):
+        monkeypatch.setattr(type(model.model), "takes_spans", lambda self: takes)
+        cache = model.make_cache()
+        model(tokens[:, :seen], cache=cache)
+        qwen35_verify_qmm.set_verify_qmm_armed(armed)
+        cache_rollback.set_undo_armed(True)
+        try:
+            verified = model(tokens[:, seen : seen + 5], cache=cache).logits
+            banked = "_omlx_bank" in cache[0].__dict__
+            assert all(layer.trim(3) == 3 for layer in cache)
+            again = model(tokens[:, seen + 2 : seen + 6], cache=cache).logits
+        finally:
+            qwen35_verify_qmm.set_verify_qmm_armed(False)
+            cache_rollback.set_undo_armed(False)
+        step = model(tokens[:, seen + 6 : seen + 7], cache=cache).logits
+        assert cache[0].offset == cache[1].offset == seen + 7
+        return banked, mx.concatenate([verified, again, step], axis=1)
+
+    (banked, packed), (plain, separate) = run(True), run(False)
+    assert banked and not plain and not run(True, takes=False)[0]
+    assert mx.allclose(packed, separate, atol=1e-4)
 
 
 def test_sliding_window_decode_past_window(applied):
@@ -287,6 +332,19 @@ def test_multimodal_forward_and_masked_scatter(applied):
     assert output.tolist() == [[[0, 1, 2, 3], [20, 21, 22, 23], [8, 9, 10, 11]]]
 
 
+def test_masked_scatter_past_int32_elements(applied):
+    glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer.muse_glimmer")
+    length, hidden = 322_639, 6_656
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    last_token = (mx.arange(length) == length - 1)[None, :, None]
+    merged = glimmer.masked_scatter(
+        embeds,
+        mx.broadcast_to(last_token, embeds.shape),
+        mx.ones((1, hidden), dtype=mx.bfloat16),
+    )
+    assert merged.shape == embeds.shape
+
+
 def test_encode_image_matches_get_input_embeddings(applied):
     from mlx_vlm.models.muse_glimmer import Model
 
@@ -304,6 +362,25 @@ def test_encode_image_matches_get_input_embeddings(applied):
         ids, pixels, image_grid_thw=grid, cached_image_features=features
     )
     assert bool(mx.allclose(direct.inputs_embeds, replayed.inputs_embeds))
+
+
+def test_fp16_recast_keeps_image_features(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    mx.random.seed(0)
+    model = Model(_tiny_config())
+    block = model.vision_tower.layers[-1]
+    block.attn.proj.bias = block.mlp.fc2.bias = mx.array([6e4, -6e4] * 4)
+    model.set_dtype(mx.bfloat16)
+    pixels = mx.random.normal((4, 2 * 3 * 2 * 2))
+    grid = mx.array([[1, 2, 2]])
+    before = model.encode_image(pixels, image_grid_thw=grid)
+
+    cast_bf16_params_to_fp16(model)
+    after = model.encode_image(pixels, image_grid_thw=grid)
+
+    assert bool(mx.array_equal(after, before))
+    assert "fp16-recast-lm" in numerics_revision_for_model(model).split(",")
 
 
 def test_centered_rms_norm_preserves_transformers_fp32_order(applied):
@@ -1114,11 +1191,20 @@ def test_fused_norms_match_the_separate_norms(applied):
 
 
 @pytest.mark.parametrize(
-    "staged,width", [(False, 128), (True, 64), (True, 96), (True, 128), (True, 160)]
+    "staged,width,heads",
+    [
+        (False, 128, 32),
+        (False, 256, 16),
+        (True, 64, 32),
+        (True, 96, 32),
+        (True, 128, 32),
+        (True, 160, 32),
+        (True, 256, 16),
+    ],
 )
 @pytest.mark.parametrize("window", [None, 512])
 def test_span_attention_reads_each_rows_own_keys(
-    applied, monkeypatch, window, staged, width
+    applied, monkeypatch, window, staged, width, heads
 ):
     if mx.default_device() != mx.gpu:
         pytest.skip("needs Metal")
@@ -1126,7 +1212,7 @@ def test_span_attention_reads_each_rows_own_keys(
         pytest.skip("needs a tensor-unit GPU")
     monkeypatch.setattr(span_attention, "is_nax_available", lambda: not staged)
     mx.random.seed(5)
-    q = (3 * mx.random.normal((2, 32, 9, width))).astype(mx.bfloat16)
+    q = (3 * mx.random.normal((2, heads, 9, width))).astype(mx.bfloat16)
     k, v = (mx.random.normal((2, 2, 600, width)).astype(mx.bfloat16) for _ in range(2))
     spans = span_attention.query_spans(((0, 600), (77, 594)), 9, window)
     columns = mx.arange(600)
@@ -1138,8 +1224,11 @@ def test_span_attention_reads_each_rows_own_keys(
     assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
 
 
+@pytest.mark.parametrize("heads,width", [(32, 128), (16, 256)])
 @pytest.mark.parametrize("window", [None, 512])
-def test_span_attention_reads_the_keys_of_each_packed_rows_request(applied, window):
+def test_span_attention_reads_the_keys_of_each_packed_rows_request(
+    applied, window, heads, width
+):
     counts, ends = [3, 8, 2, 4], (560, 300, 77, 591)
     layout = packed_rows.RowLayout(
         mx.array([row for row, n in enumerate(counts) for _ in range(n)]),
@@ -1148,8 +1237,8 @@ def test_span_attention_reads_the_keys_of_each_packed_rows_request(applied, wind
         cap=8,
     )
     mx.random.seed(5)
-    q = (3 * mx.random.normal((1, 32, 17, 128))).astype(mx.bfloat16)
-    k, v = (mx.random.normal((4, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    q = (3 * mx.random.normal((1, heads, 17, width))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((4, 2, 600, width)).astype(mx.bfloat16) for _ in range(2))
     spans = layout.spans((0, 9, 0, 40), ends, window)
     columns = mx.arange(600)
     mask = (columns >= spans[:, :1]) & (columns < spans[:, 1:2])
@@ -1160,6 +1249,76 @@ def test_span_attention_reads_the_keys_of_each_packed_rows_request(applied, wind
         scale=128**-0.5,
         mask=mask[:, None, None],
     ).transpose(2, 1, 0, 3)
+    got = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads)
+    assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
+    gate = mx.random.normal((1, 17, heads * width)).astype(mx.bfloat16)
+    gated = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads, gate)
+    want = got.transpose(0, 2, 1, 3).reshape(gate.shape) * mx.sigmoid(gate)
+    assert mx.allclose(gated, want, rtol=2**-5, atol=0)
+
+
+@pytest.mark.parametrize("theta", [500000.0, 0])
+def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(6)
+    positions = mx.array([4, 5, 6, 3000, 90001])
+    norm = muse_lang.RMSNormNoScale(1e-5)
+    rows = [
+        mx.random.normal((5, heads, 1, 128)).astype(mx.bfloat16) for heads in (32, 2)
+    ]
+    want = [muse_lang._rescale(norm(rows[0]), 3.87), norm(rows[1])]
+    if theta:
+        want = [
+            mx.fast.rope(
+                x, 128, traditional=False, base=theta, scale=1.0, offset=positions
+            )
+            for x in want
+        ]
+    queries, keys = norm_kernels.queries_keys(
+        *(x.reshape(5, -1) for x in rows), (32, 2), 1e-5, 3.87, positions, theta or None
+    )
+    assert mx.allclose(queries, want[0].transpose(2, 1, 0, 3), rtol=2**-6, atol=1e-3)
+    assert mx.allclose(keys, want[1].squeeze(2), rtol=2**-6, atol=1e-3)
+
+
+def test_affine_kv_takes_packed_rows_only_where_its_kernels_run(applied, monkeypatch):
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {})
+    single = affine4.Affine8KVCache()
+    batch = affine4.BatchAffine8KVCache([0, 0])
+    assert LanguageModel.packs_rows([single]) and LanguageModel.packs_rows([batch])
+    affine4._NATIVE_LAUNCHABLE["a failed launch"] = False
+    assert not LanguageModel.packs_rows([single])
+    assert not LanguageModel.packs_rows([batch])
+
+
+@pytest.mark.parametrize("window, end", [(None, 560), (512, 573)])
+def test_span_attention_hides_the_rows_beside_a_draft_trees_path(applied, window, end):
+    if not span_attention.takes(32, 2, 128, mx.bfloat16):
+        pytest.skip("needs a GPU that runs the kernels")
+    paths = [[0]]
+    for node, parent in enumerate([0, 1, 0, 3, 3, 5, 5], start=1):
+        paths.append([*paths[parent], node])
+    bits = [sum(1 << node for node in path) for path in paths]
+    layout = draft_tree.TreeLayout(
+        mx.array([len(path) - 1 for path in paths]), mx.array(bits, dtype=mx.uint32)
+    )
+    mask = mx.zeros((8, 600), dtype=mx.bool_)
+    for row, path in enumerate(paths):
+        first = max(0, end + len(path) - window) if window else 0
+        mask[row, first:end] = True
+        mask[row, end + mx.array(path)] = True
+    mx.random.seed(5)
+    q = (3 * mx.random.normal((1, 32, 8, 128))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((1, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    v[:, :, 63] *= 100
+    exact = mx.fast.scaled_dot_product_attention(
+        *(x.astype(mx.float32) for x in (q, k, v)), scale=128**-0.5, mask=mask
+    )
+    spans = layout.spans((0,), (end,), window)
     got = span_attention.span_attention(q, k, v, 128**-0.5, spans, layout.leads)
     assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
 
@@ -1184,7 +1343,7 @@ def test_batch_spans_hold_the_keys_the_mask_shows(applied, cache_cls):
         if rows is not None:
             spans = span_attention.query_spans(tuple(rows), length, window).tolist()
             for held, shown, row in zip(keys, mask, spans):
-                for query, (start, end, _) in zip(shown, row):
+                for query, (start, end, *_) in zip(shown, row):
                     visible = sorted(key for key, on in zip(held, query) if on)
                     assert sorted(held[start:end]) == visible
         if length in drops:
@@ -1295,3 +1454,41 @@ def test_left_padded_batch_decode_matches_solo(applied):
 
     for i, expected in enumerate(solo):
         assert mx.allclose(batched[i], expected, atol=1e-4).item()
+
+
+@pytest.mark.parametrize(
+    "model_type, class_name",
+    [("muse_glimmer", "MuseGlimmerProcessor"), ("muse_spark", "MuseSparkProcessor")],
+)
+def test_image_prompt_keeps_the_text_prompt_tokens(
+    spark_applied, model_type, class_name
+):
+    specials = ["<bos>", "<|image_start|>", "<|patch|>", "<|image_end|>"]
+    vocab = {token: i for i, token in enumerate([*specials, "hello"])}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<bos>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", 0)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        additional_special_tokens=specials,
+        pad_token="<bos>",
+    )
+    package = f"mlx_vlm.models.{model_type}.processing_{model_type}"
+    glimmer = importlib.import_module(
+        "mlx_vlm.models.muse_glimmer.processing_muse_glimmer"
+    )
+    processor = getattr(importlib.import_module(package), class_name)(
+        image_processor=glimmer.MuseGlimmerImageProcessor(), tokenizer=tokenizer
+    )
+
+    text = prepare_inputs(processor, prompts=["<bos>hello"])
+    image = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (28, 28))],
+        prompts=["<bos>hello<|patch|>"],
+    )
+
+    assert text["input_ids"].tolist() == [[0, 4]]
+    assert image["input_ids"].tolist() == [[0, 4, 1, 2, 3]]

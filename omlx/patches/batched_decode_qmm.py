@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 # On M3 Ultra sg8 is slower than stock qmv_wide at four decode rows.
 MIN_ROWS = 6
 # vk takes the 6-row layers sg8 cannot read (8-bit), which mma starts above.
-_ROUTES = ("sg8", "mma", "m1_mma", "vk")
+_ROUTES = ("sg8", "matrix_rows", "mma", "m1_mma", "vk")
 
 _PATCHED = False
 _ENABLED = False
@@ -93,14 +93,16 @@ def apply_batched_decode_qmm_patch() -> bool:
             # Kernel build and launch errors surface at eval time.
             try:
                 mx.eval(y)
-            except Exception:
-                logger.warning(
-                    "Batched decode %s kernel failed for %s; using stock qmm",
-                    route,
-                    key[1:],
-                    exc_info=True,
-                )
-                _CHECKED[key] = False
+            except Exception as exc:
+                # mlx: the arrays of a function being compiled cannot be evaluated.
+                if "function transformations" not in str(exc):
+                    logger.warning(
+                        "Batched decode %s kernel failed for %s; using stock qmm",
+                        route,
+                        key[1:],
+                        exc_info=True,
+                    )
+                    _CHECKED[key] = False
                 return orig_call(self, x)
             _CHECKED[key] = True
         if hasattr(self, "bias"):

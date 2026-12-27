@@ -113,10 +113,12 @@ class MistralLarge5MTP(nn.Module):
 
     def __call__(
         self,
-        inputs_embeds: mx.array,
         hidden_states: mx.array,
+        input_ids: mx.array,
+        embed_tokens: nn.Module,
         cache: list[Any] | None = None,
     ) -> mx.array:
+        inputs_embeds = embed_tokens(input_ids)
         if self.norm_e is not None and self.norm_h is not None:
             inputs_embeds = self.norm_e(inputs_embeds)
             hidden_states = self.norm_h(hidden_states)

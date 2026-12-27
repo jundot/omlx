@@ -37,6 +37,9 @@ _PASS2 = r"""
     sum_exp_score = simd_sum(sum_exp_score);
     for (int b = 0; b < blocks / BN; ++b) {
       float factor = fast::exp(mp[simd_gid] - max_score);
+      if constexpr (metal::is_same_v<T, half>) {
+        factor *= sp[simd_gid];
+      }
       for (int i = 0; i < EPT; i++) {
         o[i] += factor * static_cast<float>(pp[i]);
       }

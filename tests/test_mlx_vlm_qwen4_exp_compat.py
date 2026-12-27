@@ -22,7 +22,7 @@ from mlx_vlm.tools.parsers import qwen3_coder
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from omlx import memory_monitor
+from omlx import memory_monitor, oq_sensitivity
 from omlx.engine.vlm import (
     _apply_template_thinking_mode,
     _force_qwen4_exp_sanitize_on_load,
@@ -1903,6 +1903,33 @@ def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
     assert mx.array_equal(hidden[0], inputs[-1]).item()
 
 
+def test_qwen4_batched_expert_reads_finish_per_decode_and_mtp_forward(monkeypatch):
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    finished = []
+
+    def forward(self, inputs, *args, **kwargs):
+        reads = qwen4_language.moe_verify_gather.pending_reads.get()
+        if reads is not None:
+            reads.callback(finished.append, inputs.shape)
+        return SimpleNamespace(hidden_states=[])
+
+    monkeypatch.setattr(qwen4_language.Qwen3_5LanguageModel, "__call__", forward)
+    cache = model.make_cache()
+    tokens = mx.array([[2, 3, 4], [5, 6, 7]])
+    model(tokens, cache=cache)
+    assert finished == []
+    model(tokens[:, :1], cache=cache)
+    assert finished == [(2, 1)]
+    activation = model(tokens[:, :1], cache=cache, return_hidden=True)
+    assert activation.gdn_states.active
+    activation.gdn_states.abort()
+    verified = model(tokens, cache=cache, return_hidden=True, n_confirmed=1)
+    assert finished == [(2, 1), (2, 1), (2, 3)]
+    assert verified.gdn_states.active
+    verified.gdn_states.abort()
+
+
 def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
     """A Lightning MTP window of one row (activation, depth-0 cycle) has no draft
     to roll back: it must be the serial decode step, cache and all, and leave
@@ -2021,6 +2048,17 @@ def test_qwen4_ple_partial_rollback_and_accept_match_sequential_replay():
     )
 
     _assert_ple_state_matches(partial_cache[0], replay_cache[0])
+
+
+def test_qwen4_ngram_gate_matches_the_operations_used_for_gradients():
+    mx.random.seed(3)
+    layer = qwen4_language.Qwen4ExpPLELayer(_tiny_config().text_config, 1, 0)
+    for norm in (layer.norm_key, layer.norm_query, layer.norm_conv):
+        norm.weight = 0.3 * mx.random.normal(norm.weight.shape)
+    hidden, keys = mx.random.normal((2, 1, 5, 64))
+    args = layer, hidden, keys, mx.random.normal((1, 5, 32))
+    for got, want in zip(qwen4_language._ngram_gate(*args), oq_sensitivity._ngram_gate(*args)):
+        assert mx.allclose(got, want, rtol=1e-4, atol=1e-6)
 
 
 def test_qwen4_ple_ordinary_forward_disarms_stale_snapshot():
@@ -2843,6 +2881,25 @@ def _make_bound_qwen4_language_model(config):
     owner.mtp = Qwen4ExpMTPModule(config.text_config)
     model.bind_mtp_owner(owner)
     return model, owner
+
+
+@pytest.mark.parametrize(
+    "rows,int8_from,routed",
+    [(5, None, True), (5, 4, False), (1024, None, False)],
+)
+def test_short_prefill_tries_the_sorted_expert_route(
+    monkeypatch, rows, int8_from, routed
+):
+    model, _owner = _make_bound_qwen4_language_model(_tiny_config())
+    language = importlib.import_module(type(model).__module__)
+    for layer in model.layers:
+        setattr(layer.mlp.switch_mlp, language.INT8_ROUTE_TAG, int8_from)
+    seen = []
+    monkeypatch.setattr(
+        language, "routed_nax_moe", lambda block, x: seen.append(x.shape[1])
+    )
+    model(mx.zeros((1, rows), dtype=mx.uint32), cache=model.make_cache())
+    assert (rows in seen) == routed
 
 
 def _assert_qwen4_lightning_mtp_hidden_width(model, text_config):

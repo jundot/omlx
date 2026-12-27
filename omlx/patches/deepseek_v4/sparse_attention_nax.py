@@ -131,6 +131,8 @@ _SOURCE = """
                                   : ulong(head0 + fm) * L + qi) * D + fn;
     const device T* qr1 = q + (QT ? ulong(qi) * H + head0 + fm + 8
                                   : ulong(head0 + fm + 8) * L + qi) * D + fn;
+    const device T* qt0 = qtail + (ulong(qi) * H + head0 + fm) * QTAIL + fn - (D - QTAIL);
+    const device T* qt1 = qt0 + 8 * QTAIL;
 
     // Slot s of the query: window row s for s < W, then top-k entry s - W.
     auto stage = [&](int t, int b) {
@@ -188,9 +190,11 @@ _SOURCE = """
             }
             _Pragma("clang loop unroll_count(4)")
             for (short kk = 0; kk < D; kk += 16) {
+                const device T* q0 = kk < D - QTAIL ? qr0 : qt0;
+                const device T* q1 = kk < D - QTAIL ? qr1 : qt1;
                 for (short j = 0; j < 4; ++j) {
-                    qa[j] = qr0[kk + j];
-                    qa[4 + j] = qr1[kk + j];
+                    qa[j] = q0[kk + j];
+                    qa[4 + j] = q1[kk + j];
                 }
                 for (short tn = 0; tn < 2; ++tn) {
                     for (short i = 0; i < 2; ++i) {
@@ -367,7 +371,16 @@ def _kernel():
     if _KERNEL is None:
         _KERNEL = mx.fast.metal_kernel(
             name="omlx_dsv4_sparse_attention_nax",
-            input_names=["q", "kv", "pooled", "topk", "sinks", "params", "scalep"],
+            input_names=[
+                "q",
+                "kv",
+                "pooled",
+                "topk",
+                "sinks",
+                "params",
+                "scalep",
+                "qtail",
+            ],
             output_names=["out"],
             header=_HEADER,
             source=_SOURCE,
@@ -387,7 +400,7 @@ def nax_sparse_attention_available() -> bool:
 
 def nax_sparse_attention_ready(q_token_major: bool = False, p_lo: bool = True) -> bool:
     """True once that kernel instantiation has run in this process."""
-    return (q_token_major, p_lo) in _READY
+    return any(key[:2] == (q_token_major, p_lo) for key in _READY)
 
 
 def sparse_topk_attention_nax(
@@ -403,6 +416,7 @@ def sparse_topk_attention_nax(
     *,
     q_token_major: bool = False,
     p_lo: bool = True,
+    q_tail: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
     """``wsdpa_topk_prefill`` on the tensor units, or None.
 
@@ -410,9 +424,11 @@ def sparse_topk_attention_nax(
     ``q_token_major``); kv: [1, 1, S, 512] bf16 local rows (row 0 is absolute
     position ``offset + L - S``); pooled: [1, P, 512] bf16; topk: [1, L, K]
     uint32, temporally sorted; sinks: [H]. ``p_lo=False`` feeds P V a single
-    fp16 piece of P. Returns [1, H, L, 512] bf16.
+    fp16 piece of P. ``q_tail`` [1, L, H, R] replaces the last R channels of
+    ``q``. Returns [1, H, L, 512] bf16.
     """
-    key = (bool(q_token_major), bool(p_lo))
+    tail = 0 if q_tail is None else q_tail.shape[-1]
+    key = (bool(q_token_major), bool(p_lo), tail)
     if key in _BROKEN or not nax_sparse_attention_available() or q.ndim != 4:
         return None
     heads, length = (q.shape[2], q.shape[1]) if q_token_major else q.shape[1:3]
@@ -458,17 +474,24 @@ def sparse_topk_attention_nax(
             ],
             dtype=mx.int32,
         )
+        q = mx.contiguous(q.squeeze(0))
         out = _kernel()(
             inputs=[
-                mx.contiguous(q[0]),
-                mx.contiguous(kv[0, 0]),
-                mx.contiguous(pooled[0]),
-                mx.contiguous(topk[0]),
+                q,
+                mx.contiguous(kv.squeeze((0, 1))),
+                mx.contiguous(pooled.squeeze(0)),
+                mx.contiguous(topk.squeeze(0)),
                 sinks.astype(mx.float32),
                 params,
                 mx.array([scale], dtype=mx.float32),
+                q if q_tail is None else q_tail,
             ],
-            template=[("T", mx.bfloat16), ("QT", key[0]), ("PLO", key[1])],
+            template=[
+                ("T", mx.bfloat16),
+                ("QT", key[0]),
+                ("PLO", key[1]),
+                ("QTAIL", tail),
+            ],
             grid=(length * 256, heads // _HEADS_PER_GROUP, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(heads, length, _D)],
