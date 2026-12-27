@@ -67,6 +67,7 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    rebuilt_prefix: int = 0
 
 
 @dataclass
@@ -420,17 +421,6 @@ class DFlashDrafter:
         for index, uid in enumerate(uids):
             self.seed(uid, [layer[index : index + 1] for layer in captured])
 
-    def start_prefill(self, request_id: str, prompt_len: int, start: int) -> bool:
-        """Start long-context capture when the uncached prefill exceeds ``window``."""
-        if self.freelong is None or prompt_len - start <= self.window:
-            return False
-        self.freelong.start_request(request_id, prompt_len, start=start)
-        return True
-
-    def captures_full_prefill(self, request_id: str) -> bool:
-        """Whether ``request_id`` streams every prefill chunk into FreeLong."""
-        return self.freelong is not None and request_id in self.freelong._by_request
-
     def seed_request(
         self,
         request_id: str,
@@ -444,19 +434,16 @@ class DFlashDrafter:
         if not captured:
             return
         joined = _concat_captured(captured)
-        if self.freelong is not None and request_id in self.freelong._by_request:
+        if self.freelong is not None and self.freelong.is_capturing(request_id):
             projected = variants.project_context(self.model, joined)
-            mx.eval(projected)
             self.freelong.append_request(request_id, projected, position)
-            # Keep only the newest ring_slots raw captures so long prefills stay bounded.
             seeds = self._request_seeds.setdefault(request_id, [])
             seeds.append(joined)
-            total = sum(int(s.shape[1]) for s in seeds)
-            drop = total - self.ring_slots
+            drop = sum(int(s.shape[1]) for s in seeds) - self.ring_slots
             if drop > 0:
-                if position is not None:
+                if request_id in self._request_starts or position is not None:
                     self._request_starts[request_id] = (
-                        self._request_starts.get(request_id, int(position)) + drop
+                        self._request_starts.get(request_id, int(position or 0)) + drop
                     )
                 while drop > 0 and seeds:
                     head = seeds[0]
@@ -464,7 +451,7 @@ class DFlashDrafter:
                         drop -= int(head.shape[1])
                         seeds.pop(0)
                     else:
-                        seeds[0] = head[:, drop:]
+                        seeds[0] = mx.contiguous(head[:, drop:])
                         drop = 0
             elif position is not None:
                 self._request_starts.setdefault(request_id, int(position))
@@ -559,12 +546,12 @@ class DFlashDrafter:
         cache_keys: tuple[Any, ...] = (),
     ) -> None:
         """Forget a request; with its ``tokens``, keep its context for hits."""
-        if self.freelong is not None:
-            self.freelong.release_request(request_id)
         self._request_seeds.pop(request_id, None)
         self._request_starts.pop(request_id, None)
         self._request_restored.pop(request_id, None)
         uid = self._request_uids.pop(request_id, None)
+        if self.freelong is not None:
+            self.freelong.release_request(request_id, uid)
         if uid is None:
             return
         self._uid_requests.pop(uid, None)
@@ -723,23 +710,14 @@ class DFlashDrafter:
             )
             if self.freelong is not None:
                 if n_new > 0:
-                    cache_row = getattr(gen_batch, "_omlx_cache_row", None)
-                    if cache_row is not None:
-                        row_idx = int(cache_row)
-                    else:
-                        batch_uids = getattr(gen_batch, "uids", None)
-                        row_idx = (
-                            list(batch_uids).index(state.uid)
-                            if batch_uids is not None and state.uid in batch_uids
-                            else job_idx
-                        )
-                    self.freelong.record_committed(state.uid, n_new, row_idx=row_idx)
+                    self.freelong.record_committed(state.uid, n_new, row_idx=job_idx)
                 rebuilt = self.freelong.maybe_rebuild(
                     state.uid,
                     gen_batch,
                     row.history,
                     self.ring_slots,
                     int(context.shape[1]),
+                    history_end=row.history_end,
                 )
                 if rebuilt is not None:
                     self._detach_cohort()
@@ -748,6 +726,7 @@ class DFlashDrafter:
                     row.pos = None
                     row.fed = 0
                     row.restored = rebuilt
+                    row.rebuilt_prefix = int(rebuilt.shape[1])
             anchor = committed.reshape(-1)[-1:].astype(mx.int32)
             # Stochastic rows draw proposals from a per-row sampler; the
             # normalized draft distribution feeds Leviathan acceptance.
@@ -790,6 +769,8 @@ class DFlashDrafter:
     def extend_context(self, state, captured) -> None:
         """Queue committed rows as context without drafting a block."""
         self.seed(state.uid, captured)
+        if self.freelong is not None and captured:
+            self.freelong.record_committed(state.uid, int(captured[0].shape[1]))
 
     def adopt_predraft(self, state, count: int) -> None:
         """Commit the queued block: ``count`` verify rows entered the context."""
@@ -1234,7 +1215,11 @@ class DFlashDrafter:
                 zip(rows, bases, lengths)
             ):
                 row.fed = b + n
-                self._remember(row, h_ctx[index : index + 1, :n])
+                # Do not persist a non-contiguous FreeLong working set into row.history.
+                skip_prefix = row.rebuilt_prefix
+                row.rebuilt_prefix = 0
+                if skip_prefix < n:
+                    self._remember(row, h_ctx[index : index + 1, skip_prefix:n])
         elif width <= self.capacity - slots:
             # Invariant: these rows went to slots whose old positions are never attended.
             cohort.keys, cohort.values = new_keys, new_values

@@ -6609,10 +6609,10 @@ class Scheduler:
         if first_chunk:
             Scheduler._dflash_prepare_request(self, request, start)
             if freelong is not None:
-                drafter.start_prefill(
-                    request.request_id, len(request.prompt_token_ids), start
+                freelong.start_request(
+                    request.request_id, len(request.prompt_token_ids), start=start
                 )
-        if freelong is not None and drafter.captures_full_prefill(request.request_id):
+        if freelong is not None and freelong.is_capturing(request.request_id):
             keep_from = 0
         end = start + n_tokens
         if end <= keep_from:

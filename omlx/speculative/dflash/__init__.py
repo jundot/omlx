@@ -488,6 +488,9 @@ def detach_drafter(language_model: Any) -> DFlashDrafter | None:
     drafter = getattr(language_model, "_omlx_drafter", None)
     if drafter is None:
         return None
+    if drafter.freelong is not None:
+        drafter.freelong.detach()
+        drafter.freelong = None
     drafter.clear()
     language_model._omlx_drafter = None
     language_model._omlx_mtp_decode_enabled = False

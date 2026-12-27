@@ -2576,8 +2576,13 @@ def _call_backbone_impl(
     _set_dspark_target_verify(model, exact_verify)
     drafter = _drafter_for(model)
     freelong = getattr(drafter, "freelong", None)
+    capture_q = (
+        freelong is not None
+        and freelong.has_active_rows()
+        and (n_confirmed > 0 or int(inputs.shape[1]) > 1)
+    )
     try:
-        if freelong is not None and freelong.has_active_rows():
+        if capture_q:
             with freelong.capture_queries():
                 result = model(inputs, **kwargs)
         else:
@@ -6040,6 +6045,8 @@ def _run_verify_cycle_chain(
         t0 = time.perf_counter()
         if commit_cache is not None:
             gen_batch.prompt_cache = commit_cache(m)
+            if hasattr(gen_batch, "_omlx_cache_row"):
+                gen_batch._omlx_cache_row = 0
         elif m == k and gdn_states is None:
             _clear_rollback(gen_batch.prompt_cache)
         elif not _chain_rollback(
