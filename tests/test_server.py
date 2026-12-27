@@ -2183,11 +2183,12 @@ def responses_prompt(monkeypatch):
         stream=False,
         text="Done.",
         mcp_manager=None,
+        model_type="qwen3_5",
         **body,
     ):
         engine = BatchedEngine(model_name="test-model")
         engine._loaded = True
-        engine._model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"))
+        engine._model = SimpleNamespace(config=SimpleNamespace(model_type=model_type))
         engine._tokenizer = _ToolListTokenizer(rejects_mid_system)
         engine.start = AsyncMock()
         engine.preflight_chat = AsyncMock()
@@ -2242,6 +2243,18 @@ def test_leading_additional_tools_render_like_top_level_tools(responses_prompt):
     )
 
     assert leading[:2] == top_level[:2]
+
+
+def test_gemma4_history_drops_whitespace_beside_tool_calls(responses_prompt):
+    user, call, output = _ADDITIONAL_TOOLS_TURN
+    newline = {"role": "assistant", "content": "\n"}
+
+    replayed, _, _ = responses_prompt(
+        [user, newline, call, output], model_type="gemma4"
+    )
+    clean, _, _ = responses_prompt([user, call, output], model_type="gemma4")
+
+    assert replayed == clean
 
 
 @pytest.mark.parametrize("rejects_mid_system", [False, True])
