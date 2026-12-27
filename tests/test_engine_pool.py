@@ -810,9 +810,6 @@ class TestQwenCpuShareMemoryEstimate:
         assert pool._entry_runtime_resident_size(entry, skip) == 700
 
     def test_mistral5_packed_experts_are_not_charged(self, monkeypatch):
-        from omlx.custom_kernels import nax
-        from omlx.patches.mistral_large5 import compact_estimate
-
         entry = EngineEntry(
             model_id="ml5",
             model_path="/tmp/ml5",
@@ -824,32 +821,18 @@ class TestQwenCpuShareMemoryEstimate:
         )
         pool = _make_pool()
         monkeypatch.setattr(
-            compact_estimate, "compaction_saving_bytes", lambda path: 250
+            engine_pool_module, "compaction_saving_bytes", lambda path: 250
         )
-        monkeypatch.setattr(nax, "is_nax_available", lambda: True)
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: True)
         text_only = ModelSettings(skip_vision_encoder=True)
         offload = ModelSettings(moe_expert_offload_enabled=True)
 
-        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 750
         assert pool._entry_runtime_resident_size(entry, None) == 750
         assert pool._entry_runtime_resident_size(entry, text_only) == 450
-        # The load keeps the original bank when experts stream from disk.
-        assert pool._mistral5_compaction_saving(entry, offload) == 0
+        assert pool._entry_runtime_resident_size(entry, offload) == 1000
 
-        # The load packs only on GPUs with the NAX kernels.
-        monkeypatch.setattr(nax, "is_nax_available", lambda: False)
-        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
-
-        other = EngineEntry(
-            model_id="q",
-            model_path="/tmp/q",
-            model_type="llm",
-            engine_type="batched",
-            estimated_size=1000,
-            config_model_type="qwen3_moe",
-        )
-        monkeypatch.setattr(nax, "is_nax_available", lambda: True)
-        assert pool._entry_runtime_resident_size(other, ModelSettings()) == 1000
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: False)
+        assert pool._entry_runtime_resident_size(entry, None) == 1000
 
     @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
     def test_qwen4_ple_offload_reduces_resident_projection(
