@@ -22,6 +22,9 @@ than oMLX's mlx-vlm pin (`78b96eb`).
 3. `muse_glimmer.py` — `Model.bf16_only_prefixes` keeps the vision weights
    in bfloat16 under Float16 Activations
    (`utils/model_loading.py::cast_bf16_params_to_fp16`).
+4. `muse_glimmer.py` - image features merge through
+   `omlx/patches/mlx_vlm_masked_scatter.py`, since a flat view of a long
+   embedding overflows MLX's int32 shape dimensions.
 
 Upstream #1848 replaced the PR #1839 NormedEmbedding quantization
 workaround with the cleaner design we now carry: `embed_tokens` is a
@@ -47,6 +50,8 @@ deleting this vendor package, verify upstream carries:
       cache silently no-ops for muse_glimmer
 - [ ] `bf16_only_prefixes` on `Model`; if absent, Float16 Activations
       garbles image input
+- [ ] an image merge that never flattens the whole embedding; if absent,
+      image requests past 322,638 tokens fail
 - [ ] `initialize_rope` importable at the new pin (upstream imports it
       from `..rope_utils`, which needs a newer mlx-vlm than `78b96eb`)
 - [ ] `prompt_utils.MODEL_CONFIG["muse_glimmer"]` registered upstream

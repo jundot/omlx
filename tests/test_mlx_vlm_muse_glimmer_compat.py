@@ -332,6 +332,19 @@ def test_multimodal_forward_and_masked_scatter(applied):
     assert output.tolist() == [[[0, 1, 2, 3], [20, 21, 22, 23], [8, 9, 10, 11]]]
 
 
+def test_masked_scatter_past_int32_elements(applied):
+    glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer.muse_glimmer")
+    length, hidden = 322_639, 6_656
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    last_token = (mx.arange(length) == length - 1)[None, :, None]
+    merged = glimmer.masked_scatter(
+        embeds,
+        mx.broadcast_to(last_token, embeds.shape),
+        mx.ones((1, hidden), dtype=mx.bfloat16),
+    )
+    assert merged.shape == embeds.shape
+
+
 def test_encode_image_matches_get_input_embeddings(applied):
     from mlx_vlm.models.muse_glimmer import Model
 
