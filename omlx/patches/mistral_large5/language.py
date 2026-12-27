@@ -3,7 +3,6 @@
 
 import logging
 import weakref
-from contextlib import ExitStack
 from typing import Any
 
 import mlx.core as mx
@@ -20,6 +19,7 @@ from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
 from .moe import (
     ClampedReLU2FeedForward,
+    ExpertReads,
     MistralLatentMoE,
     WideResidualConnection,
     WideResidualReadout,
@@ -85,7 +85,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         cache: Any | None = None,
         shared_topk_idx: mx.array | None = None,
         gdn_sink: list[Any] | None = None,
-        expert_reads: ExitStack | None = None,
+        expert_reads: ExpertReads | None = None,
     ) -> tuple[mx.array, mx.array | None]:
         if (
             self.is_linear_attention
@@ -167,10 +167,11 @@ class MistralLarge5DecoderLayer(nn.Module):
                 and switch.offloaded
                 and switch.can_overlap(streams.shape, self.mlp.top_k)
             ):
-                # The shortcut router does not depend on this layer's attention.
                 routes = switch.prepare_routes(
                     *self.mlp._route(shortcut_in), expert_reads
                 )
+            elif expert_reads is not None:
+                expert_reads.settle()
         else:
             mixer_in = self.attention_wide_residual.read_normed(
                 streams, self.input_layernorm
@@ -264,9 +265,7 @@ class MistralLarge5Model(nn.Module):
         )
 
         shared_topk: mx.array | None = None
-        # Each layer owns separate slots. Check every read before exposing the
-        # forward result, including when a later layer raises.
-        with ExitStack() as expert_reads:
+        with ExpertReads() as expert_reads:
             for layer, layer_cache in zip(self.layers, layer_caches):
                 mask = ssm_mask if layer.is_linear_attention else fa_mask
                 streams, shared_topk = layer(

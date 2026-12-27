@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense Clamped-ReLU2 FFN and Latent Shortcut MoE for Mistral Large 5."""
 
+from contextlib import ExitStack
 from functools import partial
 
 import mlx.core as mx
@@ -202,6 +203,16 @@ class WideResidualConnection(WideResidualReadout):
         return wide_write(
             streams, update, self.write_logit, self.retention_logit, self.max_forget
         )
+
+
+class ExpertReads(ExitStack):
+    slots: mx.array | None = None
+
+    def settle(self) -> None:
+        # Metal: a command buffer that waits about 5 s for an event is killed.
+        if self.slots is not None:
+            mx.eval(self.slots)
+            self.slots = None
 
 
 class MistralLatentMoE(nn.Module):

@@ -57,7 +57,11 @@ from omlx.patches.mistral_large5.kernels import (
     wide_write,
 )
 from omlx.patches.mistral_large5.model import Model
-from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
+from omlx.patches.mistral_large5.moe import (
+    ExpertReads,
+    SwitchClampedReLU2MLP,
+    clamped_relu2,
+)
 from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE, load_tokenizer
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.moe_expert_offload import (
@@ -738,6 +742,20 @@ def test_attention_failure_still_finishes_expert_reads(native_experts, monkeypat
     x = mx.random.normal((1, 1, 32), key=mx.random.key(93))
     assert mx.array_equal(switch(x, ids), stock(x, ids)).item()
     assert cache.fetched_bytes == 10 * cache.expert_bytes
+
+
+def test_next_layer_waits_for_pending_reads(native_experts, monkeypatch):
+    _, switch, _ = native_experts
+    busy = mx.ones((2048, 2048))
+    for _ in range(40):
+        busy = busy @ busy * 0
+    ids = mx.array([[[8, 9]]], dtype=mx.uint32) + busy[0, 0].astype(mx.uint32)
+    slots, result = switch._start_reads(ids)
+    starts = iter([lambda: (slots, result), lambda: result() and None])
+    monkeypatch.setattr(type(switch), "_start_reads", lambda *_: next(starts)())
+    with ExpertReads() as reads:
+        switch.prepare_routes(ids, ids, reads)
+        switch.prepare_routes(ids, ids, reads)
 
 
 def test_forward_reports_overlapped_read_failure_before_return(
