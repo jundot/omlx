@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,10 +24,17 @@ from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
+from omlx.lora_adapters import (
+    AdapterError,
+    adapter_info,
+    apply_adapter,
+    compatibility_problem,
+)
 from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
 from omlx.patches.mistral_large5 import compact as mistral5_compact
+from omlx.patches.mistral_large5 import compact_estimate as mistral5_estimate
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
@@ -483,6 +491,32 @@ def test_compact_switch_preserves_score_precision(
         assert mx.all(out == expected).item()
 
 
+@needs_nax
+def test_only_chunks_past_the_row_limit_restore_the_bank() -> None:
+    assert mistral5_compact.RESTORE_MIN_TOKENS == 29960
+    empty = mx.zeros((1,))
+    ranks = mx.zeros((512, 1), dtype=mx.int32)
+    plans = frozenset(
+        nax._plan(tokens * 10, 512, 1536, 7168) for tokens in (205, 29959)
+    )
+    switch = mistral5_compact.CompactSwitch(nn.Module(), empty, empty, ranks, 8, plans)
+    switch.eval()
+    with (
+        patch.object(
+            mistral5_compact.CompactSwitch, "_prefill", return_value=mx.array(1)
+        ),
+        patch.object(
+            mistral5_compact.CompactSwitch,
+            "_expanded",
+            return_value=lambda *args: mx.array(2),
+        ),
+    ):
+        for tokens, path in ((205, 1), (29959, 1), (29960, 2)):
+            x = mx.zeros((1, tokens, 1536), dtype=mx.bfloat16)
+            idx = mx.zeros((1, tokens, 10), dtype=mx.uint32)
+            assert switch(x, idx).item() == path, tokens
+
+
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
 def test_short_row_batched_with_long_row_matches_alone(pattern: str) -> None:
     mx.random.seed(7)
@@ -881,6 +915,48 @@ def test_pack_experts_counts_metadata_in_the_saving() -> None:
     w2[:, :, :45] = 0x88888888
     assert pack_experts(w1, s1, mx.array(w2), s2) is None
     assert pack_experts(w1, s1, mx.array(w2), s2, min_saving=0.04) is not None
+
+
+@needs_metal
+@pytest.mark.parametrize("bank_kind", ["sparse", "dense", "empty", "nan_scale"])
+def test_compaction_estimate_matches_the_packer(tmp_path, monkeypatch, bank_kind):
+    w1, s1, w2, s2 = _bank()[0]
+    if bank_kind == "dense":
+        w2[:] = 0x11111111
+    elif bank_kind == "empty":
+        w2[1] = 0x88888888
+    elif bank_kind == "nan_scale":
+        s1[-1, -1, -1] = 255
+    bank = [mx.array(a) for a in (w1, s1, w2, s2)]
+    packed = pack_experts(*bank, min_saving=mistral5_estimate.MIN_SAVING)
+    expected = 0
+    if packed is not None:
+        expected = sum(a.nbytes for a in bank) - sum(a.nbytes for a in packed[:7])
+    names = ("w1.weight", "w1.scales", "w2.weight", "w2.scales")
+    shard = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(shard), {f"bank.{n}": a for n, a in zip(names, bank)})
+    (tmp_path / "config.json").write_text(json.dumps(_tiny_config().to_dict()))
+    monkeypatch.setattr(
+        mistral5_estimate, "_compact_candidates", lambda cfg: {"bank.": 2}
+    )
+    monkeypatch.setattr(
+        mistral5_estimate, "get_settings", lambda: SimpleNamespace(base_path=tmp_path)
+    )
+
+    assert (expected > 0) == (bank_kind == "sparse")
+    assert mistral5_estimate.compaction_saving_bytes(tmp_path) == expected
+
+    mistral5_estimate._saving.cache_clear()
+    with patch.object(mistral5_estimate, "_layer_saving", return_value=7) as scan:
+        assert mistral5_estimate.compaction_saving_bytes(tmp_path) == expected
+        scan.assert_not_called()
+        os.utime(shard, ns=(1, 1))
+        assert mistral5_estimate.compaction_saving_bytes(tmp_path) == 7
+        scan.side_effect = OSError("read failed")
+        os.utime(shard, ns=(2, 2))
+        for _ in range(2):
+            assert mistral5_estimate.compaction_saving_bytes(tmp_path) == 0
+        assert scan.call_count == 2
 
 
 @needs_metal
@@ -1284,6 +1360,90 @@ def _write_release(path):
     return tensors
 
 
+def _write_release_adapter(path, targets, *, b_rows=0):
+    shapes = _release_shapes()
+    path.mkdir()
+    tensors, deltas = {}, {}
+    for seed, name in enumerate(targets):
+        rows, cols = shapes.get(f"{name}.weight", (64, 64))
+        keys = mx.random.split(mx.random.key(seed))
+        a = 0.1 * mx.random.normal((4, cols), key=keys[0])
+        b = 0.1 * mx.random.normal((rows + b_rows, 4), key=keys[1])
+        tensors[f"base_model.model.{name}.lora_A.weight"] = a
+        tensors[f"base_model.model.{name}.lora_B.weight"] = b
+        deltas[f"{name}.weight"] = 2.0 * (b @ a)
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (path / "adapter_config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(path / "adapter_model.safetensors"), tensors)
+    return deltas
+
+
+def _release_model(tmp_path):
+    (tmp_path / "params.json").write_text(json.dumps(_release_params()))
+    config = mistral5_oq.release_config(tmp_path)
+    model = Model(ModelConfig.from_dict(config))
+    released = {
+        name: mx.random.normal(shape, key=mx.random.key(seed))
+        for seed, (name, shape) in enumerate(_release_shapes().items())
+    }
+    sanitize = mistral5_oq.sanitizer(config, text_only=True)
+    model.load_weights(list(sanitize(dict(released)).items()), strict=False)
+    return config, model, released, sanitize
+
+
+def test_release_adapter_matches_the_merged_release(tmp_path) -> None:
+    config, model, released, sanitize = _release_model(tmp_path)
+    deltas = _write_release_adapter(
+        tmp_path / "adapter",
+        [
+            *(f"layers.0.attention.{name}" for name in ("wq", "wk", "wv", "wo")),
+            "layers.0.attention.wo_gate",
+            "layers.0.attention.w_beta",
+            "layers.1.ffn.ffn.w1",
+            *(f"layers.2.attention.{name}" for name in ("wq", "wv", "wo")),
+            "layers.2.attention.indexer.wq_b",
+            "layers.3.shared_experts.w1",
+        ],
+    )
+    base = sanitize(dict(released))
+    merged = sanitize(
+        {name: value + deltas.get(name, 0) for name, value in released.items()}
+    )
+    changed = [
+        name for name in merged if not mx.array_equal(merged[name], base[name]).item()
+    ]
+
+    info = adapter_info(tmp_path / "adapter")
+    assert compatibility_problem(info, config) is None
+    assert apply_adapter(model, tmp_path / "adapter") == len(changed) == 8
+    modules = dict(model.named_modules())
+    for name in changed:
+        x = mx.random.normal((3, merged[name].shape[1]))
+        got = modules[name.removesuffix(".weight")](x)
+        assert mx.allclose(got, x @ merged[name].T, rtol=1e-4, atol=1e-4).item(), name
+
+
+@pytest.mark.parametrize(
+    "target, b_rows, problem",
+    [
+        ("layers.0.attention.wk", 1, "attention.wk of block 0 is 64 -> 192"),
+        ("layers.3.experts.0.w1", 0, "Unmapped"),
+        ("layers.4.attention.wq", 0, "sublayer 4; the model has 4"),
+    ],
+)
+def test_refused_release_adapter_leaves_the_model_unchanged(
+    tmp_path, target, b_rows, problem
+) -> None:
+    _, model, _, _ = _release_model(tmp_path)
+    before = {name: type(module) for name, module in model.named_modules()}
+    _write_release_adapter(
+        tmp_path / "adapter", ["layers.0.attention.wo", target], b_rows=b_rows
+    )
+    with pytest.raises(AdapterError, match=problem):
+        apply_adapter(model, tmp_path / "adapter")
+    assert {name: type(module) for name, module in model.named_modules()} == before
+
+
 def test_oq_builds_load_from_the_release_directory(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1373,6 +1533,58 @@ def test_oq_replay_snaps_qscaled_weights_like_eager_sanitize(tmp_path) -> None:
     assert changed
 
 
+def test_oq_calibration_skips_lm_head_and_releases_embed_tokens(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (2, 16), key=mx.random.key(3))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    popped, embed_sizes = [], []
+    pop, forward = oq._DiscoveredPlan.pop, mistral5_oq._forward
+
+    def record_pop(plan, key):
+        popped.append(key)
+        return pop(plan, key)
+
+    def record_forward(language, *args):
+        embed_sizes.append(language.model.embed_tokens.weight.size)
+        return forward(language, *args)
+
+    monkeypatch.setattr(oq._DiscoveredPlan, "pop", record_pop)
+    monkeypatch.setattr(mistral5_oq, "_forward", record_forward)
+    entries, _ = mistral5_oq.collect_checkpoint_imatrix(
+        source,
+        mistral5_oq.release_config(source),
+        calib_dataset="unused",
+        num_samples=len(tokens),
+        seq_length=tokens.shape[1],
+        progress_callback=None,
+        progress_start=0.0,
+        progress_end=1.0,
+    )
+    assert "language_model.model.embed_tokens.weight" in popped
+    assert "language_model.lm_head.weight" not in popped
+    assert embed_sizes == [0, 0]
+    assert entries["language_model.lm_head"].counts[0] == tokens.size
+
+
+@pytest.mark.parametrize(("block", "resident"), [(200, 1010), (3000, 3010)])
+def test_oq_calibration_bytes_count_embedding_or_largest_block(block, resident) -> None:
+    sizes = {
+        "tok_embeddings.weight": 1000,
+        "output.weight": 5000,
+        "norm.weight": 10,
+        "layers.0.attention.wq.weight": block,
+        "layers.2.attention.wq.weight": 100,
+    }
+    index = SimpleNamespace(
+        _index={key: (None, None, 0, size, None, None) for key, size in sizes.items()}
+    )
+    config = {"text_config": {"hybrid_layer_pattern": "M-*E"}}
+    assert mistral5_oq.calibration_bytes(index, config) == resident
+
+
 def test_patch_merger_matches_unfold_order() -> None:
     merger = MistralLarge5PatchMerger(_tiny_config(with_vision=True))
     x = mx.arange(16 * 32, dtype=mx.float32).reshape(16, 32)
@@ -1414,7 +1626,7 @@ def test_output_parser_normalizes_mistral5_think_tokens() -> None:
     assert factory is not None
     assert factory.kind == "mistral_large5"
     session = factory.create_session(tok)
-    assert session.process_token(34).stream_text == "<think>\n"
+    assert session.process_token(34).stream_text == "<think>"
     assert session.process_token(100).stream_text == "hi"
     assert session.process_token(35).stream_text == "</think>"
 
@@ -1689,6 +1901,66 @@ def test_chat_template_keeps_mid_system_and_history_prefix() -> None:
         {"role": "user", "content": "next"},
     ]
     assert tok.apply_chat_template(t2).startswith(tok.apply_chat_template(t1))
+
+
+def test_preserve_thinking_false_drops_history_and_stays_append_only() -> None:
+    tok = _TemplateTok()
+    t1 = [{"role": "user", "content": "hi"}]
+    t2 = t1 + [
+        {
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": [
+                {"type": "thinking", "thinking": "more"},
+                {"type": "text", "text": "answer"},
+            ],
+        },
+        {"role": "tool", "content": "ok"},
+    ]
+    t3 = t2 + [{"role": "user", "content": "automated notice"}]
+    kept = tok.apply_chat_template(t2)
+    assert "[THINK]plan[/THINK][THINK]more[/THINK]answer" in kept
+    assert tok.apply_chat_template(t2, preserve_thinking=True) == kept
+
+    p1, p2, p3 = (
+        tok.apply_chat_template(t, preserve_thinking=False) for t in (t1, t2, t3)
+    )
+    assert p2 == p1 + "answer</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]"
+    assert p3 == p2 + "[INST]automated notice[/INST]"
+
+
+def test_load_tokenizer_replaces_the_first_shipped_template_in_memory(tmp_path) -> None:
+    Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    first = "".join(
+        line
+        for line in CHAT_TEMPLATE.splitlines(keepends=True)
+        if "set keep_thinking" not in line
+    ).replace("keep_thinking and ", "")
+    path = tmp_path / "chat_template.jinja"
+    path.write_text(first, encoding="utf-8")
+    tokenizer = load_tokenizer(tmp_path)
+    assert tokenizer.chat_template == CHAT_TEMPLATE
+    assert path.read_text(encoding="utf-8") == first
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "reasoning_content": "old", "content": "answer"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "reasoning_content": "now", "content": "partial"},
+        ],
+        tokenize=False,
+        continue_final_message=True,
+        preserve_thinking=False,
+    )
+    assert prompt.endswith(
+        "[INST]hi[/INST]answer[INST]next[/INST][THINK]now[/THINK]partial"
+    )
+
+    path.write_text(first + "custom", encoding="utf-8")
+    assert load_tokenizer(tmp_path).chat_template == first + "custom"
 
 
 def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:

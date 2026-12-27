@@ -2,9 +2,9 @@
 # ruff: noqa: N806, UP006, UP035, UP045
 """Optimized Metal Gated DeltaNet prefill kernels for Qwen3.5/3.6.
 
-The default production path is ``gated_delta_pipelined``: the exact
-sequential recurrence used by mlx-lm with 8 lanes per value row, 16-row
-threadgroups and a software-pipelined, unrolled 12-token block. Layouts it
+``gated_delta_pipelined`` serves the layouts ``gated_delta_blocks`` does not
+take: the exact sequential recurrence used by mlx-lm with 8 lanes per value row,
+16-row threadgroups and a software-pipelined, unrolled 12-token block. Layouts it
 does not cover fall back to ``gated_delta_blocked_seq`` (the same recurrence
 with threadgroup-staged q/k/v blocks and register-resident state).
 

@@ -34,8 +34,10 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.custom_kernels import matrix_rows_qmm
 from omlx.patches import live_rows
 from omlx.patches.module_cache import cached_per_module, stacked_weights
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 
 from . import hc_prefill_nax
 from .hc_projection import _HEADER
@@ -43,6 +45,7 @@ from .hc_projection import _HEADER
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 16
+_MATRIX_ROWS_8_BIT = 6
 # Each projection's group size is a template parameter (GS_D, GS_I, GS_U): the
 # traversal is the same for every group size, only the scale/bias index moves.
 _GROUP_SIZES = (32, 64)
@@ -584,6 +587,40 @@ _TI_SOURCE = r"""
     }
 """
 
+_ROW_TAIL_MAX_HIDDEN = 3072
+_ROW_TAIL_SOURCE = r"""
+    const uint row = threadgroup_position_in_grid.y;
+    const uint h = 4 * thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float part[HC][H / 128];
+    float4 mix = 0.0f;
+    float dots[HC] = {0.0f};
+    for (int s = 0; s < HC; ++s) {
+        const uint n = s * H + h;
+        const float4 x = float4(((const device vec<T, 4>*)(xn + row * HC * H + n))[0]);
+        const float4 u = float4(((const device vec<T, 4>*)(up + row * HC * H + n))[0]);
+        mix += x / (1.0f + metal::exp(-u));
+        for (int r = 0; r < HC; ++r) {
+            const uint g = (r * HC * H + n) / GS_I;
+            const float4 q = float4(((const device uchar4*)((const device uchar*)inject_w + r * HC * H + n))[0]);
+            dots[r] += metal::dot(x, float(inject_s[g]) * q + float(inject_b[g]));
+        }
+    }
+    vec<T, 4> mean = vec<T, 4>(mix / float(HC));
+    ((device vec<T, 4>*)(mixed + row * H + h))[0] = mean;
+    for (int r = 0; r < HC; ++r) {
+        const float v = simd_sum(dots[r]);
+        if (lane == 0) part[r][simdgroup_index_in_threadgroup] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = thread_index_in_threadgroup;
+    if (r < HC) {
+        float v = 0.0f;
+        for (int i = 0; i < H / 128; ++i) v += part[r][i];
+        inj[row * HC + r] = T(2.0f / (1.0f + metal::exp(-v / float(HC))));
+    }
+"""
+
 # hc_load_vector for a threadgroup-staged vector; same arithmetic as the device form.
 _TG_HEADER = r"""
 template <typename T, int N, int bits>
@@ -717,17 +754,32 @@ def compatible(module, hyper_input) -> bool:
     return (
         len(shape) == 3
         and 1 <= shape[0] * shape[1] <= MAX_ROWS
+        and not _shares_matrix_rows(module, shape[0] * shape[1])
         and _layout_compatible(module, hyper_input)
     )
 
 
+def _fewest_matrix_rows(projection) -> int:
+    eight_bit = getattr(projection, "bits", None) == 8
+    return _MATRIX_ROWS_8_BIT if eight_bit else matrix_rows_qmm.MIN_ROWS
+
+
+def _shares_matrix_rows(module, rows: int) -> bool:
+    """Whether a verify's projections read each weight once for all ``rows``."""
+    return (
+        rows >= _fewest_matrix_rows(module.input_mix_weight_up)
+        and is_verify_armed()
+        and matrix_rows_qmm.runs_here()
+    )
+
+
 def prefill_compatible(module, hyper_input) -> bool:
-    """Whether rows above MAX_ROWS can use the compiled prefill mean."""
+    """Whether the rows can use the compiled prefill mean."""
     rows = _rows_of(hyper_input)
     return (
         enabled()
         and rows is not None
-        and rows > MAX_ROWS
+        and (rows > MAX_ROWS or _shares_matrix_rows(module, rows))
         and _layout_compatible(module, hyper_input)
     )
 
@@ -1089,6 +1141,38 @@ def _act(hc: int):
     return fn
 
 
+def _matrix_product(projection, x, rows: int, silu: int = 0):
+    width, outputs = x.shape[-1], projection.weight.shape[0]
+    if not (
+        is_verify_armed()
+        and matrix_rows_qmm.eligible(
+            rows,
+            width,
+            outputs,
+            projection.bits,
+            projection.group_size,
+            x.dtype,
+            _fewest_matrix_rows(projection),
+        )
+    ):
+        return None
+    out = matrix_rows_qmm.multiply(
+        x.reshape(rows, width),
+        projection.weight,
+        projection.scales,
+        projection.biases,
+        bits=projection.bits,
+        group_size=projection.group_size,
+        silu=silu,
+    )
+    return out.reshape(*x.shape[:-1], outputs)
+
+
+def _down_silu(down, normed, rows: int, hc: int):
+    mix = _matrix_product(down, normed, rows, silu=hc)
+    return _act(hc)(down(normed)) if mix is None else mix
+
+
 def _inj_act(hc: int):
     """Compiled 2 * sigmoid(inj / hc): one launch that rounds like the eager ops."""
     fn = _INJ_ACTS.get(hc)
@@ -1204,6 +1288,8 @@ def _nax_prefill(
                 # MLX splits K for this few row tiles: keep its kernel.
                 act = nn.silu(down(normed) / hc)
             else:
+                act = hc_prefill_nax.few_rows_down_silu(normed, down, rows, hc)
+            if act is None:
                 down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
                     rows, module.hc_lowrank
                 )
@@ -1328,18 +1414,28 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             )
             hyper_input = written.reshape(hyper_input.shape)
         normed = normed.reshape(hyper_input.shape)
-        mix = _act(hc)(module.input_mix_weight_down(normed))
-        up = module.input_mix_weight_up(mix)
+        mix = _down_silu(module.input_mix_weight_down, normed, rows, hc)
+        up = _matrix_product(module.input_mix_weight_up, mix, rows)
+        if up is None:
+            up = module.input_mix_weight_up(mix)
         if inject is None or width % (256 * _pack_factor(inject.bits)):
             # Each of the 256 threads dots whole packs of the inject row.
             mixed = _tail(hc, hidden)(up, normed)
             injection = None if inject is None else 2 * mx.sigmoid(inject(normed) / hc)
         else:
+            per_row = (
+                _shares_matrix_rows(module, rows)
+                and inject.bits == 8
+                and hidden % 128 == 0
+                and hidden <= _ROW_TAIL_MAX_HIDDEN
+            )
             mixed, injection = _kernel(
-                "omlx_qwen4_hc_prefill_tail_inject",
+                "omlx_qwen4_hc_row_tail"
+                if per_row
+                else "omlx_qwen4_hc_prefill_tail_inject",
                 ["up", "xn", "inject_w", "inject_s", "inject_b"],
                 ["mixed", "inj"],
-                _TI_SOURCE,
+                _ROW_TAIL_SOURCE if per_row else _TI_SOURCE,
                 header=_HEADER + _TG_HEADER,
             )(
                 inputs=[
@@ -1357,8 +1453,8 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
                     ("H", hidden),
                     ("HC", hc),
                 ],
-                grid=(256, 1, rows),
-                threadgroup=(256, 1, 1),
+                grid=(hidden // 4, rows, 1) if per_row else (256, 1, rows),
+                threadgroup=(hidden // 4 if per_row else 256, 1, 1),
                 output_shapes=[(rows, hidden), (rows, hc)],
                 output_dtypes=[dtype, dtype],
             )
