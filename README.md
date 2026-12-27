@@ -176,7 +176,7 @@ A paired Mac can also speed up prefill without splitting the model: the
 [Prefill Accelerator](docs/experimental/prefill-accelerator.md) runs the first
 layers of long prompts on the other Mac while the model, its cache and
 decoding stay on this one (DeepSeek V4.1, GLM-5.3, Qwen3.8 Flash-Next,
-Qwen3.8 27B, MiniMax M3 and Inkling 2). The helper can also be a Linux machine with
+Qwen3.8 27B, MiniMax M3, Inkling 2 and Muse Glimmer 1.5). The helper can also be a Linux machine with
 NVIDIA GPUs running [omlx-cuda-helper](apps/omlx-cuda-helper/README.md).
 
 ### Vision-Language Models
@@ -441,7 +441,7 @@ The default SSD cache limit, `auto`, uses 50% of the sum of free disk space and 
 Most settings can also be configured from the web admin panel at `/admin`. Settings are persisted to `~/.omlx/settings.json`, and CLI flags take precedence.
 Set the main API key before changing the server host to a LAN address or `0.0.0.0`, or save both settings together. oMLX refuses to start on any non-loopback address without a main API key. "Disable all authentication" (`skip_api_key_verification`) turns off both inference and admin authentication, so it stays restricted to loopback-only binds.
 
-For keyless inference on a network bind, turn on "Allow inference without API key" in the web admin settings or the Security screen of the macOS app. It sets `auth.allow_unauthenticated_inference`, defaults to `false`, and applies without a restart. This allows anyone who can reach the server to use inference (including stored Responses and audio), MCP tools, and web search. Management endpoints still require the main API key or an admin login.
+For keyless inference on a network bind, turn on "Allow inference without API key" in the web admin settings or the Security screen of the macOS app. It sets `auth.allow_unauthenticated_inference`, defaults to `false`, and applies without a restart. This allows anyone who can reach the server to use inference (including stored Responses and audio), MCP tools, and web search. Web pages from other sites still need an API key for MCP tools, web search, and realtime audio. Management endpoints still require the main API key or an admin login.
 
 <details>
 <summary>Architecture</summary>

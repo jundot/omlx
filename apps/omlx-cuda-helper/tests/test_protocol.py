@@ -201,7 +201,10 @@ def test_the_helper_reports_its_wired_links(monkeypatch):
 
 def test_an_integrated_gpu_holds_its_layers_in_system_ram(monkeypatch):
     # nvidia-smi on a DGX Spark reports no memory for its GPU.
-    rows = "0, NVIDIA GB10, [N/A], [N/A]\n1, NVIDIA RTX A6000, 49140, 48600\n"
+    rows = (
+        "0, NVIDIA GB10, [N/A], [N/A], 1, 1\n"
+        "1, NVIDIA RTX A6000, 49140, 48600, 4, 16\n"
+    )
     monkeypatch.setattr(gpus, "_run", lambda *command: rows)
     monkeypatch.setattr(gpus, "memory", lambda: (128 << 30, 100 << 30))
     spark, card = gpus.gpus()
@@ -212,8 +215,11 @@ def test_an_integrated_gpu_holds_its_layers_in_system_ram(monkeypatch):
         True,
     )
     assert (card["free"], card["integrated"]) == (48600 << 20, False)
+    assert card["link_bps"] == pytest.approx(25.6e9)
     # A prompt goes back to the host before the OS loses its share.
     assert gpus.memory_limit(spark) == spark["free"]
+    small = {"total": 10 << 30, "free": 9 << 30}
+    assert gpus.memory_limit(small) == 7 << 30
 
 
 def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):

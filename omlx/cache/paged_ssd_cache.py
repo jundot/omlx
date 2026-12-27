@@ -46,6 +46,7 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
+from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +206,7 @@ _ROTATING_CACHE_TYPES = (
     "RotatingKVCache",
     "BatchRotatingKVCache",
     "BufferedRotatingKVCache",
+    "PrefillReadyRotatingKVCache",
 )
 
 _STORAGE_CLASS_NAME_ALIASES = {
@@ -450,6 +452,7 @@ def numerics_revision_for_model(model: Any) -> str | None:
         getattr(module, "_omlx_oq_a8_config", None) is not None
         or hasattr(module, "_omlx_a8_plan")
         or hasattr(module, "_omlx_minimax_a8_min_tokens")
+        or hasattr(module, "_omlx_ml5_a8")
         or (
             type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
             and getattr(getattr(module, "_config", None), "a8_prefill", False)
@@ -458,19 +461,6 @@ def numerics_revision_for_model(model: Any) -> str | None:
     ):
         revisions.add("a8-prefill-1")
     return ",".join(sorted(revisions)) or None
-
-
-def _signature_numerics(cache_signature: str) -> str | None:
-    """Extract ``numerics`` from a stored signature, or None."""
-    if not cache_signature:
-        return None
-    try:
-        payload = json.loads(cache_signature)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return payload.get("numerics")
 
 
 def cache_signature_for(
@@ -1291,6 +1281,7 @@ class PagedSSDCacheIndex:
         """
         self._index: dict[bytes, PagedSSDBlockMetadata] = {}
         self._lru: OrderedDict[bytes, float] = OrderedDict()
+        self._children: Counter[bytes | None] = Counter()
         self._total_size: int = 0
         self._max_size: int = max_size_bytes
         self._directory = directory
@@ -1313,13 +1304,20 @@ class PagedSSDCacheIndex:
                 old_meta = self._index[metadata.block_hash]
                 self._total_size -= old_meta.file_size
                 del self._lru[metadata.block_hash]
+                self._drop_child(old_meta.parent_hash)
 
             self._index[metadata.block_hash] = metadata
             self._lru[metadata.block_hash] = metadata.last_access
+            self._children[metadata.parent_hash] += 1
             self._total_size += metadata.file_size
             if self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
                 self._directory.add(replace(metadata))
+
+    def _drop_child(self, parent_hash: bytes | None) -> None:
+        self._children[parent_hash] -= 1
+        if not self._children[parent_hash]:
+            del self._children[parent_hash]
 
     def sort_lru_by_last_access(self) -> None:
         """Restore LRU ordering from each entry's last access timestamp."""
@@ -1364,6 +1362,7 @@ class PagedSSDCacheIndex:
 
             metadata = self._index.pop(block_hash)
             del self._lru[block_hash]
+            self._drop_child(metadata.parent_hash)
             self._total_size -= metadata.file_size
             if self._directory is not None:
                 self._directory.remove(block_hash)
@@ -1402,6 +1401,18 @@ class PagedSSDCacheIndex:
                 if block_hash in self._index:
                     result.append(self._index[block_hash])
             return result
+
+    def lru_leaf(self, keep: tuple[bytes, ...] = ()) -> PagedSSDBlockMetadata | None:
+        """Least recently used block that no indexed block continues.
+
+        A prefix match starts at the root and stops at the first miss, so a
+        chain is evicted from its tail. A block in ``keep`` is never returned.
+        """
+        with self._lock:
+            for block_hash in self._lru:
+                if block_hash not in keep and block_hash not in self._children:
+                    return self._index[block_hash]
+            return None
 
     def evict_until_size(
         self,
@@ -1606,6 +1617,14 @@ class GDNCheckpointIndex:
                 if metadata is not None:
                     result.append(metadata)
             return result
+
+    def lru_entry(self, keep: tuple[bytes, ...] = ()) -> GDNCheckpointMetadata | None:
+        """Least recently used sidecar of a block outside ``keep``."""
+        with self._lock:
+            for key in self._lru:
+                if key[1] not in keep:
+                    return self._index[key]
+            return None
 
     def sort_lru_by_last_access(self) -> None:
         with self._lock:
@@ -2014,6 +2033,10 @@ class PagedSSDCacheManager(CacheManager):
         self._disk_usage_cache_time: float = 0.0
         self._disk_cache_size_at_check: int = 0
         self._last_disk_pressure_warn: float = 0.0
+        self._last_chain_full_warn: float = 0.0
+        self._last_broken_chain_warn: float = 0.0
+        self._last_eviction_log: float = 0.0
+        self._unreported_evictions = 0
         self._last_promotion_failure_warn: float = 0.0
 
         # Statistics
@@ -2065,6 +2088,7 @@ class PagedSSDCacheManager(CacheManager):
         # A write commits only while its entry is the pending one. Held from that
         # check to the end of the commit, and while a pending write is cancelled.
         self._write_commit_lock = threading.Lock()
+        self._ram_hit_hashes: set[bytes] = set()
 
         # Initialize directory structure and scan existing files
         # Skip in hot_cache_only mode: no SSD I/O, so no directories needed.
@@ -2248,6 +2272,14 @@ class PagedSSDCacheManager(CacheManager):
         if not entry.get("tensors_raw"):
             return False
 
+        if not (
+            self._index.contains(block_hash)
+            or self._make_room_for_block(
+                block_hash, blk_meta.file_size, blk_meta.parent_hash
+            )
+        ):
+            return False
+
         # 1. Buffer first — instant read-back for concurrent loads (CPD K1).
         #    Must precede _index.add so load_block never sees an index hit
         #    for a block that has no file and no buffer entry yet.
@@ -2264,7 +2296,6 @@ class PagedSSDCacheManager(CacheManager):
 
         # 2. Index second — makes the block discoverable in has_block/contains.
         if not self._index.contains(block_hash):
-            self._enforce_size_limit_for_new_block(blk_meta.file_size)
             self._index.add(blk_meta)
 
         # 3. Queue third — enqueue for background writer.
@@ -2290,17 +2321,34 @@ class PagedSSDCacheManager(CacheManager):
             self._finish_write(block_hash, entry, ok)
             return ok
 
-    def _hot_cache_get(self, block_hash: bytes) -> dict | None:
+    def _hot_cache_get(
+        self, block_hash: bytes, skip_rotating: bool = False
+    ) -> dict | None:
         """Get entry from hot cache, updating LRU order. Returns None on miss."""
         with self._hot_cache_lock:
-            if block_hash in self._hot_cache:
-                self._hot_cache.move_to_end(block_hash)
-                entry = self._hot_cache[block_hash]
-            else:
+            entry = self._hot_cache.get(block_hash)
+            if entry is None or (entry.get("rotating_on_ssd") and not skip_rotating):
                 return None
+            self._hot_cache.move_to_end(block_hash)
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.touch(self, block_hash)
         return entry
+
+    def _touch_ram_hit(self, block_hash: bytes, entry: dict) -> None:
+        entry["block_metadata"].touch()
+        self._index.touch(block_hash)
+        if self._index.contains(block_hash):
+            self._ram_hit_hashes.add(block_hash)
+
+    def _stamp_ram_hit_files(self) -> None:
+        for _ in range(len(self._ram_hit_hashes)):
+            metadata = self._index.get(self._ram_hit_hashes.pop())
+            if metadata is not None:
+                times = (metadata.last_access, metadata.last_access)
+                with contextlib.suppress(OSError):
+                    os.utime(metadata.file_path, times)
+            if not (self._writer_shutdown.is_set() or self._write_queue.empty()):
+                break
 
     def _pending_write_buffer_get(self, block_hash: bytes) -> dict | None:
         """Get entry from pending-write buffer. Returns None on miss."""
@@ -2333,7 +2381,9 @@ class PagedSSDCacheManager(CacheManager):
         try:
             promoted_raw = {}
             for name, arr in arrays.items():
-                promoted_raw[name] = _extract_tensor_bytes(arr)
+                promoted_raw[name] = (
+                    (b"", "", []) if arr is None else _extract_tensor_bytes(arr)
+                )
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -2343,6 +2393,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_cache_types": metadata.layer_cache_types,
                 "block_metadata": metadata,
                 "dirty": False,
+                "rotating_on_ssd": any(arr is None for arr in arrays.values()),
             }
             self._hot_cache_put(block_hash, entry)
             self._stats["hot_cache_promotions"] += 1
@@ -2785,7 +2836,15 @@ class PagedSSDCacheManager(CacheManager):
                     # replaced. Account for the full incoming file while the old
                     # entry is protected; on promotion failure the old metadata
                     # is restored below and its file remains intact.
-                    self._enforce_size_limit_for_new_block(staged_stat.st_size)
+                    block = self._directory_index.get(source_block_hash)
+                    parent_hash = block.parent_hash if block is not None else None
+                    if not self._enforce_size_limit_for_new_block(
+                        staged_stat.st_size,
+                        keep=(source_block_hash, parent_hash)
+                        if parent_hash is not None
+                        else (source_block_hash,),
+                    ):
+                        raise OSError(errno.ENOSPC, "no room beside its own chain")
                     os.replace(staged_path, final_path)
                     _fsync_parent_dir(final_path)
                     committed_at = time.time()
@@ -2991,8 +3050,8 @@ class PagedSSDCacheManager(CacheManager):
             # split block and therefore must not enter the split index.
             return (
                 self._payload_layout == "embedded"
-                and self._signature_bits_match("")
-                and self._signature_numerics_match("")
+                and self._signature_bits_match({})
+                and self._signature_numerics_match({})
             )
 
         try:
@@ -3053,21 +3112,21 @@ class PagedSSDCacheManager(CacheManager):
         ):
             return False
 
-        if not self._signature_bits_match(metadata.cache_signature):
+        if not self._signature_bits_match(payload):
             return False
 
-        if not self._signature_numerics_match(metadata.cache_signature):
+        if not self._signature_numerics_match(payload):
             return False
 
         return True
 
-    def _signature_numerics_match(self, cache_signature: str) -> bool:
+    def _signature_numerics_match(self, signature_payload: dict) -> bool:
         """True when a block was computed with the live model's numerics."""
         if not self._expected_numerics_known:
             return True
-        return _signature_numerics(cache_signature) == self._expected_numerics
+        return signature_payload.get("numerics") == self._expected_numerics
 
-    def _signature_bits_match(self, cache_signature: str) -> bool:
+    def _signature_bits_match(self, signature_payload: dict) -> bool:
         """True when a block's recorded TurboQuant depth satisfies expectations.
 
         With no expected depth every block passes. With one, the block must
@@ -3079,10 +3138,13 @@ class PagedSSDCacheManager(CacheManager):
         """
         if self._expected_turboquant_kv_bits is None:
             return True
-        return (
-            _signature_turboquant_bits(cache_signature)
-            == self._expected_turboquant_kv_bits
-        )
+        bits = signature_payload.get("turboquant_kv_bits")
+        if bits is None:
+            return False
+        try:
+            return float(bits) == self._expected_turboquant_kv_bits
+        except (TypeError, ValueError):
+            return False
 
     def is_signature_compatible(self, cache_signature: str) -> bool:
         """Per-block signature gate for restore paths that bypass the
@@ -3129,17 +3191,17 @@ class PagedSSDCacheManager(CacheManager):
                 f"payload layout: expected {self._payload_layout}, "
                 f"got {actual_layout}"
             )
-        if not self._signature_bits_match(cache_signature):
+        if not self._signature_bits_match(signature_payload):
             actual_bits = _signature_turboquant_bits(cache_signature)
             actual = "missing" if actual_bits is None else str(actual_bits)
             return (
                 "TurboQuant depth: expected "
                 f"{self._expected_turboquant_kv_bits}, got {actual}"
             )
-        if not self._signature_numerics_match(cache_signature):
+        if not self._signature_numerics_match(signature_payload):
             return (
                 f"numerics: expected {self._expected_numerics}, "
-                f"got {_signature_numerics(cache_signature)}"
+                f"got {signature_payload.get('numerics')}"
             )
 
         expected_subtypes = self._expected_cachelist_subtypes
@@ -3431,6 +3493,9 @@ class PagedSSDCacheManager(CacheManager):
                         temp_path.unlink(missing_ok=True)
                         return True
                     os.rename(str(temp_path), str(file_path))
+                    accessed = entry["block_metadata"].last_access
+                    with contextlib.suppress(OSError):
+                        os.utime(file_path, (accessed, accessed))
                     self._index.update_file_size(block_hash, actual_size)
                     # Check if block was evicted while write was pending.
                     if not self._index.contains(block_hash):
@@ -3557,6 +3622,7 @@ class PagedSSDCacheManager(CacheManager):
         standard file I/O operations.
         """
         while True:
+            self._stamp_ram_hit_files()
             if self._writer_shutdown.is_set() and self._write_queue.empty():
                 break
             item = None
@@ -3579,6 +3645,7 @@ class PagedSSDCacheManager(CacheManager):
                 # Avoid pinning the last raw tensor-byte batch while the
                 # writer thread blocks waiting for more work.
                 item = block_hash = entry = None
+        self._stamp_ram_hit_files()
 
     def save_block(
         self,
@@ -3718,6 +3785,8 @@ class PagedSSDCacheManager(CacheManager):
         with self._hot_cache_lock:
             if block_hash in self._hot_cache:
                 hot_entry = self._hot_cache[block_hash]
+                if hot_entry.get("rotating_on_ssd"):
+                    hot_entry = None
 
         if hot_entry is not None:
             hot_metadata = hot_entry.get("block_metadata")
@@ -4049,7 +4118,8 @@ class PagedSSDCacheManager(CacheManager):
             # Evict LRU blocks to make room for the new block. Done here
             # (post-tensor-build) so the actual block size is known and the
             # cache doesn't oscillate around the configured limit.
-            self._enforce_size_limit_for_new_block(estimated_size)
+            if not self._make_room_for_block(block_hash, estimated_size, parent_hash):
+                return False
 
             # SSD path: add to index for SSD file tracking
             self._index.add(block_metadata)
@@ -4313,9 +4383,18 @@ class PagedSSDCacheManager(CacheManager):
         return cache_data
 
     @staticmethod
+    def _rotating_prefixes(layer_cache_types: list[str] | None) -> tuple[str, ...]:
+        return tuple(
+            f"layer_{i}_"
+            for i, kind in enumerate(layer_cache_types or ())
+            if kind in _ROTATING_CACHE_TYPES
+        )
+
+    @staticmethod
     def _arrays_from_tensors_raw(
         tensors_raw: dict[str, tuple[bytes, str, list[int]]],
-    ) -> dict[str, mx.array]:
+        skip_rotating_types: list[str] | None = None,
+    ) -> dict[str, mx.array | None]:
         """Convert raw bytes dict back to mx.array dict for _reconstruct_cache_data.
 
         Args:
@@ -4324,8 +4403,12 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Dict of {name: mx.array} with correct dtypes and shapes.
         """
-        arrays = {}
+        prefixes = PagedSSDCacheManager._rotating_prefixes(skip_rotating_types)
+        arrays: dict[str, mx.array | None] = {}
         for name, (raw, dtype_str, shape) in tensors_raw.items():
+            if name.startswith(prefixes) and shape != [1]:
+                arrays[name] = None
+                continue
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
         return arrays
 
@@ -4365,7 +4448,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_ram_hit(block_hash, entry)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4385,7 +4468,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_ram_hit(block_hash, entry)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4493,6 +4576,7 @@ class PagedSSDCacheManager(CacheManager):
         self,
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
+        skip_rotating: bool = False,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4504,6 +4588,9 @@ class PagedSSDCacheManager(CacheManager):
             block_hash: Content hash for the block.
             promote_to_hot_cache: When False, do not retain SSD-loaded data in
                 the hot cache after reconstructing it for the active request.
+            skip_rotating: When True, rotating layers come back as
+                ``(None, None)`` and their windows are neither read nor
+                promoted. Stored placeholders are returned as they are.
 
         Returns:
             Tuple of (cache_data, metadata_dict) where:
@@ -4523,11 +4610,12 @@ class PagedSSDCacheManager(CacheManager):
             return None, None
 
         # Check hot cache first (in-memory, no I/O)
-        entry = self._hot_cache_get(block_hash)
+        entry = self._hot_cache_get(block_hash, skip_rotating)
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                entry["layer_cache_types"] if skip_rotating else None,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4549,7 +4637,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_ram_hit(block_hash, entry)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4564,7 +4652,8 @@ class PagedSSDCacheManager(CacheManager):
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                entry["layer_cache_types"] if skip_rotating else None,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4586,7 +4675,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_ram_hit(block_hash, entry)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4638,6 +4727,12 @@ class PagedSSDCacheManager(CacheManager):
                     layer_cache_types = json.loads(file_metadata["layer_cache_types"])
                 except (json.JSONDecodeError, TypeError):
                     layer_cache_types = None
+
+            if skip_rotating:
+                prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
+                for name, arr in arrays.items():
+                    if name.startswith(prefixes) and arr.shape != (1,):
+                        arrays[name] = None
 
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4727,18 +4822,22 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
-    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+    def _superseded_snapshots(
+        f, size: int, include_recurrent: bool
+    ) -> list[tuple[int, int]]:
         length = int.from_bytes(f.read(8), "little")
         if not 0 < length <= min(size - 8, 8 * 1024**2):
             return []
         try:
             header = json.loads(f.read(length))
             types = json.loads(header["__metadata__"]["layer_cache_types"])
-            prefixes = tuple(
-                f"layer_{i}_state_"
-                for i, kind in enumerate(types)
-                if kind in _ROTATING_CACHE_TYPES
-            )
+            prefixes = PagedSSDCacheManager._rotating_prefixes(types)
+            if include_recurrent:
+                prefixes += tuple(
+                    f"layer_{i}_state_"
+                    for i, kind in enumerate(types)
+                    if CacheTypeRegistry.is_arrays_family(kind)
+                )
             if not prefixes:
                 return []
             base = 8 + length
@@ -4759,11 +4858,12 @@ class PagedSSDCacheManager(CacheManager):
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
-        skip_superseded_rotating: bool = False,
+        skip_superseded_recurrent: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
         """Warm the pages consumed by a prefix restore.
 
+        Rotating snapshots are read from the last file only, as the restore does.
         Plain file I/O without MLX, so it can run beside inference. Returns
         the number of files and bytes read. Stops early once ``stop`` is set.
         """
@@ -4775,8 +4875,10 @@ class PagedSSDCacheManager(CacheManager):
                 with open(path, "rb", buffering=0) as f:
                     size = os.fstat(f.fileno()).st_size
                     skips = []
-                    if skip_superseded_rotating and i + 1 < len(files):
-                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                    if i + 1 < len(files):
+                        skips = PagedSSDCacheManager._superseded_snapshots(
+                            f, size, skip_superseded_recurrent
+                        )
                         n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
@@ -5117,14 +5219,15 @@ class PagedSSDCacheManager(CacheManager):
                 ):
                     stale.append(h)
                     continue
-                if not self._signature_bits_match(meta.cache_signature):
+                if not self._signature_bits_match(signature_payload):
                     stale.append(h)
                     continue
-                if not self._signature_numerics_match(meta.cache_signature):
+                if not self._signature_numerics_match(signature_payload):
                     stale.append(h)
                     continue
+                subtypes = signature_payload.get("cachelist_subtypes")
                 if self._expected_cachelist_subtypes is not None and (
-                    _signature_cachelist_subtypes(meta.cache_signature)
+                    (subtypes if isinstance(subtypes, dict) else None)
                     != self._expected_cachelist_subtypes
                 ):
                     stale.append(h)
@@ -5269,6 +5372,7 @@ class PagedSSDCacheManager(CacheManager):
         self,
         target_size: int,
         max_count: int | None = None,
+        keep: tuple[bytes, ...] = (),
     ) -> list[tuple[Any, Any]]:
         """Remove globally oldest tracked main or sidecar files.
 
@@ -5284,21 +5388,21 @@ class PagedSSDCacheManager(CacheManager):
             if max_count is not None and len(evicted) >= max_count:
                 break
 
-            blocks = self._directory_index.get_lru_entries(1)
-            sidecars = self._gdn_sidecar_index.get_lru_entries(1)
-            if not blocks and not sidecars:
+            block = self._directory_index.lru_leaf(keep)
+            sidecar = self._gdn_sidecar_index.lru_entry(keep)
+            if block is None and sidecar is None:
                 break
 
-            if sidecars and (
-                not blocks or sidecars[0].last_access < blocks[0].last_access
+            if sidecar is not None and (
+                block is None or sidecar.last_access < block.last_access
             ):
                 source_index = self._gdn_sidecar_index
-                metadata = source_index.remove_key(sidecars[0].key)
+                metadata = source_index.remove_key(sidecar.key)
             else:
                 # Only the owner's view can serve the block again if its
                 # unlink fails, so restore through that view.
-                source_index = self._directory_index.view_of(blocks[0].block_hash)
-                metadata = source_index.remove(blocks[0].block_hash)
+                source_index = self._directory_index.view_of(block.block_hash)
+                metadata = source_index.remove(block.block_hash)
             if metadata is not None:
                 evicted.append((source_index, metadata))
 
@@ -5308,9 +5412,10 @@ class PagedSSDCacheManager(CacheManager):
         self,
         estimated_new_size: int = 1 * 1024 * 1024,
         *,
+        keep: tuple[bytes, ...] = (),
         max_unlinks: int | None = None,
         unbounded: bool = False,
-    ) -> None:
+    ) -> bool:
         """Enforce size limit before adding a new block.
 
         ``estimated_new_size`` should be the actual byte size of the block
@@ -5344,6 +5449,7 @@ class PagedSSDCacheManager(CacheManager):
             evicted = self._evict_tracked_until_size(
                 target_size,
                 max_count=max_count,
+                keep=keep,
             )
             # Inline unlinks on the calling thread. Eviction typically returns
             # a single entry per save because the tracked LRU walk stops as
@@ -5359,14 +5465,74 @@ class PagedSSDCacheManager(CacheManager):
             # entries in their indexes so subsequent saves drain the rest.
             # Bounds per-call latency at the cost of taking multiple saves
             # to fully reconverge.
+            out_of_room = self._tracked_ssd_size() > target_size
             for source_index, metadata in evicted:
                 self._unlink_evicted(metadata, source_index)
+            self._unreported_evictions += len(evicted)
+            now = time.monotonic()
+            if self._unreported_evictions and now - self._last_eviction_log > 60.0:
+                self._last_eviction_log = now
+                logger.info(
+                    "SSD cache evicted %d files to stay within %s",
+                    self._unreported_evictions,
+                    format_bytes(effective_max),
+                )
+                self._unreported_evictions = 0
             if max_count is not None and len(evicted) >= max_count:
                 logger.debug(
                     f"Inline eviction capped at {max_count} entries; "
                     f"{self._tracked_ssd_size() - target_size} bytes remain "
                     f"above target for subsequent saves to drain"
                 )
+            elif out_of_room:
+                if now - self._last_chain_full_warn > 60.0:
+                    self._last_chain_full_warn = now
+                    logger.warning(
+                        "SSD cache is full of the chain being stored (%s used, "
+                        "limit %s of %s configured): not storing the rest of it",
+                        format_bytes(self._tracked_ssd_size()),
+                        format_bytes(effective_max),
+                        format_bytes(self._max_size),
+                    )
+                return False
+        return True
+
+    def _make_room_for_block(
+        self, block_hash: bytes, size: int, parent_hash: bytes | None
+    ) -> bool:
+        replaced = self._directory_index.get(block_hash)
+        growth = size - (replaced.file_size if replaced is not None else 0)
+        if growth <= 0:
+            return True
+        if parent_hash is None:
+            return self._enforce_size_limit_for_new_block(growth)
+        if self._tracked_ssd_size() + growth > self._get_effective_max_size():
+            missing = self._missing_chain_block(parent_hash)
+            if missing is not None:
+                now = time.monotonic()
+                if now - self._last_broken_chain_warn > 60.0:
+                    self._last_broken_chain_warn = now
+                    logger.warning(
+                        "SSD cache did not store a block: block %s of its chain "
+                        "is not cached",
+                        missing.hex()[:16],
+                    )
+                return False
+        return self._enforce_size_limit_for_new_block(growth, keep=(parent_hash,))
+
+    def _missing_chain_block(self, block_hash: bytes | None) -> bytes | None:
+        while block_hash is not None:
+            metadata = self._index.get(block_hash)
+            if metadata is None:
+                with self._hot_cache_lock:
+                    entry = self._hot_cache.get(block_hash)
+                if entry is None:
+                    return block_hash
+                metadata = entry.get("block_metadata")
+                if metadata is None:
+                    return None
+            block_hash = metadata.parent_hash
+        return None
 
     def enforce_size_limit(self) -> int:
         """

@@ -9,7 +9,7 @@ import mlx.nn as nn
 
 from ...custom_kernels.nax_skinny_qmm import gpu_cores
 from .config import TextConfig
-from .kernels import rms_norm_gated_64
+from .kernels import project, rms_norm_gated_64
 
 _GDP_METAL_SOURCE = """
     // 8 lanes per value row -> 4 rows in parallel per simdgroup (32 threads/tg).
@@ -671,7 +671,7 @@ class MistralGDPAttention(nn.Module):
     ) -> mx.array:
         batch, seq_len, _ = x.shape
 
-        qkv_gate = self.wqkv_gate(x)
+        qkv_gate = project(self.wqkv_gate, x)
         mixed_qkv = qkv_gate[..., : self.conv_dim]
         gate = qkv_gate[..., self.conv_dim :]
 
@@ -745,7 +745,7 @@ class MistralGDPAttention(nn.Module):
 
         out = out.reshape(batch, seq_len, self.output_dim)
         out = self.o_norm(out, gate)
-        out = self.o_proj(out)
+        out = project(self.o_proj, out)
         if self.offloaded_prefill and cache is not None and seq_len > 8:
             mx.async_eval(out, cache[0])
         return out

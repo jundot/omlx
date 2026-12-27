@@ -77,9 +77,6 @@ JS_DEPS = {
 # CSS dependencies
 # =========================================================================
 CSS_DEPS = {
-    # Highlight.js themes (BSD-3-Clause)
-    "css/hljs-github.min.css": "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css",
-    "css/hljs-github-dark.min.css": "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css",
     # KaTeX CSS (MIT) - references fonts/ relative path
     "css/katex.min.css": "https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css",
     # GridStack CSS (MIT) - v12+ derives column widths from CSS variables

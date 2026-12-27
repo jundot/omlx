@@ -38993,6 +38993,42 @@
         }
       }
     },
+    "settings.acceleration.prefill_helper.update_required" : {
+      "comment" : "Red warning when the chosen helper is older than this oMLX needs; it keeps working",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update des Helfers erforderlich. Dieser Helfer läuft mit %@; dieses oMLX braucht %@ für volle Geschwindigkeit. Führe docker pull jundot/omlx-cuda-helper aus, entferne den Container omlx-helper und starte ihn mit demselben docker-run-Befehl neu."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Helper update required. This helper runs %@; this oMLX needs %@ for full speed. Run docker pull jundot/omlx-cuda-helper, remove the omlx-helper container, and start it again with the same docker run command."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiornamento dell'helper richiesto. Questo helper usa la versione %@; questo oMLX richiede la %@ per la massima velocità. Esegui docker pull jundot/omlx-cuda-helper, rimuovi il container omlx-helper e riavvialo con lo stesso comando docker run."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Требуется обновить помощника. На этом помощнике версия %@; для полной скорости этой версии oMLX нужна %@. Выполните docker pull jundot/omlx-cuda-helper, удалите контейнер omlx-helper и запустите его снова той же командой docker run."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要更新辅助设备。此辅助设备运行 %@；此 oMLX 需要 %@ 才能达到全速。请运行 docker pull jundot/omlx-cuda-helper，删除 omlx-helper 容器，然后用相同的 docker run 命令重新启动。"
+          }
+        }
+      }
+    },
     "settings.acceleration.prefill_helper.waits_for_search" : {
       "comment" : "Warning when the chosen helper runs an oQh search for another Mac and helps once it ends",
       "extractionState" : "manual",

@@ -439,12 +439,10 @@ def top_k_indices_wide(values: mx.array, k: int) -> mx.array:
 
 def apply_top_k(logprobs: mx.array, top_k: int) -> mx.array:
     """Top-k filtering — keep only the ``top_k`` highest-probability tokens."""
-    vocab_size = logprobs.shape[-1]
-    if not isinstance(top_k, int) or not (0 < top_k < vocab_size):
-        raise ValueError(
-            f"`top_k` has to be an integer in the (0, {vocab_size}] interval,"
-            f" but is {top_k}."
-        )
+    if not isinstance(top_k, int) or top_k <= 0:
+        raise ValueError(f"`top_k` has to be a positive integer, but is {top_k}.")
+    if top_k >= logprobs.shape[-1]:
+        return logprobs
     keep = top_k_indices(logprobs, top_k)
     out = mx.full(logprobs.shape, -float("inf"), dtype=logprobs.dtype)
     return mx.put_along_axis(

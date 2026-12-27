@@ -1,5 +1,6 @@
 """Prefill Accelerator: a split prefill must match the whole-model prefill."""
 
+import importlib
 import itertools
 import json
 import os
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -39,15 +41,18 @@ from omlx.engine.vlm import VLMBatchedEngine
 from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
-from omlx.patches.mlx_lm_mtp import prompt_priming
+from omlx.patches.mlx_lm_mtp import drafter_target, prompt_priming
 from omlx.patches.mlx_vlm_minimax_m3_compat import (
     apply_mlx_vlm_minimax_m3_compat_patch,
 )
-from omlx.prefill_helper import agent, launcher, lending, wire
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+    apply_mlx_vlm_muse_glimmer_compat_patch,
+)
+from omlx.prefill_helper import agent, launcher, lending, streaming, wire
 from omlx.prefill_helper import manager as manager_module
 from omlx.prefill_helper import routes as helper_routes
 from omlx.prefill_helper import worker as worker_module
-from omlx.prefill_helper.adapter import Capture
+from omlx.prefill_helper.adapter import Capture, StageAdapter
 from omlx.prefill_helper.adapters import adapter_for, adapter_for_model
 from omlx.prefill_helper.client import HelperClient, HelperError
 from omlx.prefill_helper.launcher import HelperTarget
@@ -62,6 +67,7 @@ GLM = adapter_for("glm5_next")
 QWEN4 = adapter_for("qwen4_exp")
 MINIMAX = adapter_for("minimax_m3_vl")
 INKLING2 = adapter_for("inkling2")
+MUSE = adapter_for("muse_glimmer")
 QWEN35 = adapter_for("qwen3_5")
 _TABLES = tempfile.TemporaryDirectory(prefix="omlx-prefill-helper-")
 _TABLE_IDS = itertools.count()
@@ -217,7 +223,7 @@ def _dsv41_contract():
 TOKEN = b"session-token"
 
 
-def _serve(lm, k, *, once=True, adapter=DSV41, memory_limit=0):
+def _serve(lm, k, *, once=True, adapter=DSV41, memory_limit=0, **hello):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -226,7 +232,7 @@ def _serve(lm, k, *, once=True, adapter=DSV41, memory_limit=0):
         adapter,
         k,
         TOKEN,
-        {"protocol": wire.PROTOCOL, "layers": k},
+        {"protocol": wire.PROTOCOL, "layers": k, **hello},
         memory_limit=memory_limit,
     )
     thread = threading.Thread(
@@ -316,10 +322,20 @@ def test_client_notices_a_helper_that_stops_sending():
     client.submit(np.arange(3, 9, dtype=np.int32), [6])
     time.sleep(0.2)
     assert client.stalled(0.1)
+    client.submit(np.arange(3, 9, dtype=np.int32), [8192] * 100, group=100)
+    assert not client.stalled(0.1)
     noticed.set()
     client.close()
     thread.join(5)
     listener.close()
+
+
+def test_a_stop_goes_ahead_of_chunks_that_wait_for_the_link():
+    server = HelperServer(None, None, 1, TOKEN, {})
+    server._session = worker_module._Session(None)
+    server._session.outbox.put(({"op": "chunk"}, {}))
+    server.notify_stopped(timeout=0)
+    assert server._session.outbox.get()[0]["op"] == "stopped"
 
 
 def test_a_retried_request_cancels_its_old_job():
@@ -366,6 +382,50 @@ def test_helper_stays_a_window_ahead_and_runs_jobs_in_order():
     third.take(timeout=30)
     third.cancel()
     assert client.submit(tokens[:3], [3]).take(timeout=30).size == 3
+    client.close()
+    thread.join(10)
+    listener.close()
+
+
+def test_groups_wider_than_the_window_finish_and_stop_between_layers(monkeypatch):
+    ran, started = [], threading.Event()
+
+    def first_layers(lm, cache, tokens, following, inputs, capture=None):
+        number = int(inputs["n"][0][0])
+        ran.append(number)
+        yield {"h": tokens}, {}
+        while number < 0:
+            started.set()
+            time.sleep(0.01)
+            yield {"h": tokens}, {}
+
+    monkeypatch.setattr(DSV41, "first_layers", first_layers, raising=False)
+    monkeypatch.setattr(DSV41, "streams_layers", True)
+    lm = SimpleNamespace(make_cache=list, end_idx=2)
+    listener, thread = _serve(lm, 2)
+    client = HelperClient("127.0.0.1", listener.getsockname()[1], TOKEN)
+    group, count = 4 * WINDOW, 9 * WINDOW + 1
+    tokens = np.arange(3 * count, dtype=np.int32)
+
+    def submit(sign):
+        return client.submit(
+            tokens,
+            [3] * count,
+            feed=lambda index: {"n": (np.array([sign * (index + 1)]), "int64")},
+            group=group,
+        )
+
+    endless = submit(-1)
+    assert started.wait(30)
+    endless.cancel()
+    ran.clear()
+    job = submit(1)
+    _wait_until(lambda: len(ran) == 2 * group, "the helper did not work ahead")
+    for index in range(count):
+        chunk = job.take(timeout=30)
+        assert (chunk.index, chunk.start) == (index, 3 * index)
+        assert chunk.boundary["h"].tolist() == [[3 * index + i for i in range(3)]]
+    assert job.finished and ran == list(range(1, count + 1))
     client.close()
     thread.join(10)
     listener.close()
@@ -446,9 +506,7 @@ def _drive(sched, request, tokens):
     return finished["state"]
 
 
-@pytest.mark.parametrize(
-    "config", [tiny_ced(), tiny(**_ENGRAM)], ids=["ced", "engram"]
-)
+@pytest.mark.parametrize("config", [tiny_ced(), tiny(**_ENGRAM)], ids=["ced", "engram"])
 def test_scheduler_helper_prefill_matches_local(config):
     k, tokens = 2, [int(t) for t in np.random.default_rng(3).integers(3, 60, 23)]
     host = _model(config)
@@ -595,6 +653,83 @@ def test_auto_split_balances_measured_speed():
     assert quick.pick_layers() == 4
     assert quick.pick_layers([100] * 10) == 4
     assert quick.pick_layers([100]) == 0
+
+
+def test_auto_split_chooses_layers_and_group_by_what_the_helper_reads(monkeypatch):
+    client = MagicMock(info={}, link_bps=None, job_count=lambda: 0)
+    disk, link, idle = {"bytes": [0, 1000] * 4}, {"bps": 1, "bytes": [0, 1] * 4}, []
+    session = PrefillHelperSession(
+        client, DSV41, None, 8, "helper-mac", [1.0] * 10, lanes=[link, disk]
+    )
+    session.unit_helper, session.unit_host, session.alone_ratio = 1.0, 4.0, 1.0
+    monkeypatch.setattr(
+        DSV41, "job_feed", lambda *_: idle.append(session.idle_after_prompt)
+    )
+
+    def choice(chunks, seconds_per_layer, size=2048, token_bytes=4096.0):
+        disk["bps"] = 1000 / seconds_per_layer
+        client.token_bytes = {-1: token_bytes} if token_bytes else {}
+        session.start("r", np.arange(chunks * size), [size] * chunks, None)
+        sent = client.submit.call_args.kwargs
+        return sent["layers"], sent["group"]
+
+    assert choice(32, 1) == (8, 1)
+    assert choice(32, 4500) == (8, 2)
+    assert choice(2, 4500) == (8, 1)
+    assert choice(32, 30000) == (8, 8)
+    assert choice(32, 30000, size=8192) == (8, 2)
+    assert choice(32, 30000, token_bytes=100e3)[1] == 4
+    assert choice(32, 30000, token_bytes=None)[1] == 1
+    assert session.idle_after_prompt and not any(idle)
+
+    client.info = {"warm_seconds": 8.0, "warm_tokens": 1}
+    client.token_bytes = {}
+    last = [{"bps": 1 / 5120, "bytes": [0] * 4 + [1] * 4, "resident": 6}]
+    last[0]["runs_before"] = [0, 4]
+    new = PrefillHelperSession(client, DSV41, None, 8, "helper", [1.0] * 20, lanes=last)
+    assert new.pick_layers([2048]) == 1
+    new = PrefillHelperSession(client, DSV41, None, 8, "helper", [1.0] * 10, lanes=last)
+    new.unit_host = 0.5
+    assert (new.pick_layers(), new.pick_layers([2048])) == (3, 1)
+    new.unit_host = 3.0
+    assert (new.pick_layers(), new.pick_layers([2048])) == (8, 6)
+    assert new._fastest_group(6, [2048], 1.0, last) == ((6 + 4 * 3) * 2048, 1)
+    two_gpus = [{**last[0], "bps": 1e12, "runs_before": [2, 4]}]
+    seconds, group = new._fastest_group(8, [1024, 8192, 1024], 1.0, two_gpus)
+    first_gpu, last_gpu, this_mac = (1 + 8) * 2, 8 * 6, (8 + 1) * 2 * 3
+    assert (round(seconds / 1024, 3), group) == (first_gpu + last_gpu + this_mac, 1)
+    client.info["first_layer"] = 2
+    held, moved = (
+        PrefillHelperSession(client, DSV41, None, 8, "h", [1.0] * 10, lanes=lanes)
+        for lanes in ([], two_gpus)
+    )
+    warm_seconds, last_gpu_layers = 8.0, 6
+    assert held.unit_helper == moved.unit_helper == warm_seconds / last_gpu_layers
+
+
+def test_auto_restarts_when_the_time_saved_pays_for_the_start():
+    client = MagicMock(info={"start_seconds": 800e3}, link_bps=None)
+    client.token_bytes = {-1: 4096.0}
+    streamed, resident = 8, 6
+    plans = {streamed: [{"bps": 1 / 30, "bytes": [0, 1000] * 4}], resident: []}
+
+    def better(held, *prompts):
+        session = PrefillHelperSession(
+            client, DSV41, None, held, "helper-mac", [1.0] * 10, lanes=plans[held]
+        )
+        session.unit_helper, session.unit_host = 1.0, 4.0
+        for chunks in prompts:
+            session.prompts.append([2048] * chunks)
+            assert session.better_plan([]) is None
+            best = session.better_plan(plans)
+        return best
+
+    assert better(resident, 32) is None
+    assert better(resident, 32, 32) == streamed
+    assert better(resident, 32, 2, 32) is None
+    assert better(streamed, *[2] * 12) is None
+    assert better(streamed, *[2] * 13) == resident
+    assert better(resident, *[8] * 100) is None
 
 
 def test_auto_split_keeps_the_cost_of_a_split_out_of_this_mac_alone():
@@ -825,6 +960,7 @@ class _PlanAdapter(type(DSV41)):
 
 class _FakeLauncher:
     LaunchError = launcher.LaunchError
+    hello: dict = {}
     incompatible = staticmethod(launcher.incompatible)
 
     def __init__(
@@ -839,12 +975,14 @@ class _FakeLauncher:
         copies=(),
         hold=None,
         fits=None,
+        error=None,
     ):
         self.lm, self.k, self.fits, self.launched = lm, k, fits, []
         self.version = version or launcher_version()
         self.budget, self.missing = budget, list(missing)
         self.free, self.copies, self.hold = free, list(copies), hold
         self.copied, self.deleted, self.servers, self.paired = [], [], [], True
+        self.resident, self.error = [], error
         self.unreachable = False
 
     def resolve_target(self, node_id):
@@ -870,7 +1008,7 @@ class _FakeLauncher:
         return {
             "found": None,
             "copy": "/helper/copy",
-            "missing": self.missing,
+            "missing": [name for name in self.missing if name in files],
             "copies": self.copies,
             "free": self.free,
         }
@@ -884,7 +1022,8 @@ class _FakeLauncher:
                 self.hold.wait(10)
             self.copied.append(name)
             progress(name)
-        self.missing = []
+        self.missing = [name for name in self.missing if name not in names]
+        self.free -= len(names) << 31
 
     def launch(
         self,
@@ -897,15 +1036,22 @@ class _FakeLauncher:
         warm_tokens,
         a8_min_tokens=None,
         activation_fp16=False,
+        resident=None,
     ):
         self.launched.append(layers)
-        if self.fits is not None and layers > self.fits:
+        self.resident.append(resident)
+        if self.error is not None:
+            error, self.error = self.error, None
+            raise launcher.LaunchError(error)
+        in_memory = layers if resident is None else resident + 4
+        if self.fits is not None and in_memory > self.fits:
             raise launcher.LaunchError(
                 "The helper on M5max did not start: RuntimeError: [METAL] Command "
                 "buffer execution failed: Insufficient Memory "
                 "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
             )
-        listener, thread = _serve(_helper_model(tiny(), layers), layers)
+        lm = self.lm or _helper_model(tiny(), layers)
+        listener, thread = _serve(lm, layers, **self.hello)
         server = SimpleNamespace(
             listener=listener,
             thread=thread,
@@ -1307,6 +1453,199 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
     a8.close()
 
 
+class _StreamAdapter(StageAdapter):
+    streams_layers = True
+    model_types = ("deepseek_v41",)
+
+    def memory_plan(self, model_path):
+        return 0, [2 << 30] * 10
+
+    def layer_count(self, lm):
+        return 10
+
+
+class _StreamLauncher(_FakeLauncher):
+    hello = {"read_bps": 1}
+
+    def required_files(self, model_path, layers, adapter):
+        return {f"layer-{i}": 2 << 30 for i in range(layers)}
+
+
+@pytest.fixture
+def stream_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager_module, "_WATCH_S", 0.02)
+    monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.02,))
+    monkeypatch.setattr(manager_module, "in_mlx_format", bool)
+    speeds, managers = tmp_path / "speeds.json", []
+
+    def start(
+        saved=None, layers=None, kind=_StreamLauncher, budget=22 << 30, **options
+    ):
+        speeds.write_text(json.dumps({"node-1:x": {"layers": saved}}))
+        fake = kind(SimpleNamespace(), budget=budget, **options)
+        managers.append(_manager(fake, [], speeds))
+        managers[-1].adapter = _StreamAdapter()
+        managers[-1].configure("node-1", layers)
+        return fake, managers[-1]
+
+    yield start, lambda: json.loads(speeds.read_text())["node-1:x"]
+    for manager in managers:
+        manager.close()
+
+
+def _long_or_short_prompts(manager, chunks, seconds_per_layer):
+    session = manager._session
+    bps = (2 << 30) / seconds_per_layer
+    if "read_bps" in session.client.info:
+        session.client.info["read_bps"] = bps
+    session.lanes = [{**lane, "bps": bps} for lane in session.lanes]
+    session.observe(7, 2048, helper_s=7 * 2048, host_s=3 * 4 * 2048)
+    session.prompts.extend([[2048] * chunks] * 8)
+    session.new_prompt = True
+
+
+def test_auto_moves_layers_to_the_helpers_disk_and_back(stream_start):
+    start, saved = stream_start
+    hold = threading.Event()
+    fake, manager = start(missing=["layer-7", "layer-8"], hold=hold)
+    _wait_state(manager, "ready")
+    _wait_until(lambda: "bytes" in manager.status(), "the copy is not reported")
+    for a8 in (256, None):
+        manager.configure("node-1", None, a8)
+    _wait_until(lambda: len(fake.launched) == 3, "the copy blocked the manager", 5)
+    hold.set()
+    _wait_until(lambda: manager._copy and manager._copy.layers, "nothing was copied")
+    assert "bytes" not in _wait_state(manager, "ready")
+
+    manager.keep_layers = True
+    _long_or_short_prompts(manager, 8, 1)
+    time.sleep(0.1)
+    assert fake.launched == [7] * 3
+    manager.keep_layers = False
+    _wait_until(lambda: len(fake.launched) == 4, "the helper did not restart")
+    assert _wait_state(manager, "ready")["streamed"] == 4
+    assert saved()["layers"] == 8
+    _long_or_short_prompts(manager, 1, 20000)
+    _wait_until(lambda: len(fake.launched) == 5, "the helper did not go back")
+    assert (fake.launched[3:], fake.resident[3:]) == ([8, 7], [4, None])
+    assert saved()["layers"] is None
+
+
+@pytest.mark.parametrize(
+    "case, launched",
+    [
+        ({"saved": 9, "error": "ssh: timed out"}, [(9, 4), (9, 4)]),
+        ({"saved": 9, "missing": ["layer-7"], "free": 1 << 30}, [(7, None)]),
+        (
+            {"saved": 9, "fits": 5},
+            [(9, 4), (7, None), (6, None), (5, None), (8, 2), (5, None)],
+        ),
+        ({"saved": 9, "layers": 8}, [(8, 4)]),
+    ],
+    ids=["start-failed", "files-gone", "out-of-memory", "fixed"],
+)
+def test_manager_starts_layers_that_read_from_disk(stream_start, case, launched):
+    start, saved = stream_start
+    fake, manager = start(**case)
+    for _ in range(2):
+        _wait_state(manager, "ready")
+        _long_or_short_prompts(manager, 8, 1)
+        time.sleep(0.2)
+    assert list(zip(fake.launched, fake.resident)) == launched
+    assert saved()["layers"] == (None if "fits" in case else 9)
+
+
+class _StreamDaemon(_StreamLauncher):
+    incompatible = staticmethod(lambda *_: None)
+
+    def remote_info(self, target, host=None):
+        return {"budgets": [self.budget], "streams": ["deepseek_v41"]}
+
+    def plans(self, target, model_path, adapter, layers):
+        disk = {"bps": (2 << 30) / 20000, "bytes": [0] * 4 + [2 << 30] * 5}
+        fed = {**disk, "bytes": disk["bytes"][:8], "resident": 4}
+        fed["runs_before"] = [0, 4]
+        return {**{n: [] for n in range(1, 8)}, 8: [fed], 9: [disk]}
+
+    def launch(self, *args, **options):
+        layers = min(args[3], 8 if "resident" in options else 7)
+        self.hello = {"model_type": "deepseek_v41", "layers": layers}
+        process = super().launch(*args, **options)
+        process.hello = {**self.hello, "lanes": self.plans(*args)[layers]}
+        return process
+
+
+@pytest.mark.parametrize(
+    "case, launched",
+    [
+        ({}, [(8, 0)]),
+        ({"missing": ["layer-8"]}, [(8, None), (8, 0)]),
+        (
+            {"missing": ["layer-7", "layer-8"], "free": 53 << 30, "budget": 22 << 30},
+            [(7, None), (8, 0)],
+        ),
+        ({"error": "[Errno 22] Invalid argument"}, [(8, 0), (8, None)]),
+        ({"budget": 9 << 30}, [(8, 0)]),
+    ],
+    ids=["all-files", "files-missing", "room-for-one-file", "start-failed", "small"],
+)
+def test_auto_starts_a_helper_daemon_with_all_it_can_feed(stream_start, case, launched):
+    start, saved = stream_start
+    fake, manager = start(**{"kind": _StreamDaemon, "budget": 24 << 30, **case})
+    _wait_until(lambda: len(fake.launched) == len(launched), "no second start")
+    streamed = _wait_state(manager, "ready")["streamed"]
+    if "error" not in case:
+        assert streamed == 4 and manager._session.unit_host is None
+        _wait_until(lambda: manager._copy.layers, "the files were not checked")
+        _long_or_short_prompts(manager, 1, 20000)
+        launched = [*launched, (7, 0)]
+        _wait_until(lambda: len(fake.launched) == len(launched), "it did not go back")
+        assert _wait_state(manager, "ready")["streamed"] == 0 and saved()["layers"] == 7
+    time.sleep(0.1)
+    assert list(zip(fake.launched, fake.resident)) == launched
+    fake.missing = []
+    manager.configure("node-1", 9)
+    _wait_state(manager, "error", reason="at most 8 do")
+
+
+@pytest.mark.parametrize("as_is, state", [(True, "files_ready"), (False, "error")])
+def test_files_for_layers_that_do_not_fit_are_copied_before_the_load(
+    stream_start, as_is, state
+):
+    fake, adapter = _StreamLauncher(None, budget=22 << 30), _StreamAdapter()
+    manager_module.prepare(
+        "/models/s", adapter, "node-1", 8, launcher=fake, as_is=as_is
+    )
+    _wait_state(manager_module.file_prep("/models/s"), state)
+    manager_module.prepare("/models/s", adapter, None, None)
+
+
+def test_layers_stream_only_from_files_that_hold_what_they_use(tmp_path):
+    layer, name = nn.Linear(256, 256, bias=False), "model.layers.0.weight"
+    index = {name: "model-1.safetensors", "lm_head.weight": "not-copied.safetensors"}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": index})
+    )
+
+    def attach(weight, tag):
+        path = str(tmp_path / "model-1.safetensors")
+        mx.save_safetensors(path, {name: weight}, metadata={"format": tag})
+        adapter = SimpleNamespace(resident=lambda tensor: True)
+        assert streaming.LayerStream(adapter, tmp_path, 0).attach([layer]) == []
+        with patch("safetensors.safe_open", side_effect=OSError):
+            return manager_module.can_stream(QWEN35, str(tmp_path), {}, True)
+
+    assert attach(layer.weight, "mlx") and not attach(layer.weight, "pt")
+    with pytest.raises(ValueError, match="cannot be read from disk"):
+        attach(layer.weight.astype(mx.float16), "mlx")
+
+
+def test_a_plan_leaves_room_for_the_cache_of_a_long_prompt():
+    plan, info = (0, [2 << 30] * 10), {"budget": 22 << 30}
+    reads = [manager_module.streamed_bytes(plan, info, 9, {0: n}) for n in (0, 8192)]
+    assert [read.count(0) for read in reads] == [4, 2]
+
+
 def test_helper_follows_the_hosts_float16_activations_choice(tmp_path):
     attached = []
     fake = _FakeLauncher(None)
@@ -1564,6 +1903,7 @@ def _fake_daemon(root, events):
                 "contracts": {"deepseek_v41": DSV41.contract},
                 "oqh": {"deepseek_v41": 1},
                 "gpus": [{**_GPU, "free": 40 << 30}, {**_GPU, "free": 44 << 30}],
+                "streams": ["deepseek_v41"],
                 "disk_free": 1 << 40,
                 "link_mbps": 1000,
                 "session": {"host": "Studio", "model": "Other", "gpu_bytes": [4 << 30]},
@@ -1598,6 +1938,8 @@ def _fake_daemon(root, events):
                 part.rename(folder / meta["file"])
             return {"op": "ok"}
         events.append((op, meta))
+        if op == "plan":
+            return {"op": "ok", "plans": [[], None, [{"bps": 1, "bytes": [0, 2, 0]}]]}
         if op == "start":
             return {"op": "ready", "port": 4242, "hello": {"layers": meta["layers"]}}
         if op == "trellis_search_open":
@@ -1701,11 +2043,17 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     assert copied.read_bytes() == (model / "w.safetensors").read_bytes()
     assert agent.delete_copies(target, ["Old"]) == 7
 
+    plans = agent.plans(target, "/x/Model", DSV41, 3)
+    assert plans == {1: [], 3: [{"bps": 1, "bytes": [0, 2, 0]}]}
+    asked = next(meta for op, meta in events if op == "plan")
+    assert (asked["model"], asked["layers"]) == ("Model", 3)
+
     # The data token never crosses: both ends derive it from the session id.
-    process = agent.launch(
-        target, "/x/Model", "deepseek_v41", 5, host_name="Studio", warm_tokens=8
-    )
-    start = next(meta for op, meta in events if op == "start")
+    options = {"host_name": "Studio", "warm_tokens": 8}
+    agent.launch(target, "/x/Model", "deepseek_v41", 5, **options).stop()
+    process = agent.launch(target, "/x/Model", "deepseek_v41", 5, resident=3, **options)
+    whole, start = (meta for op, meta in events if op == "start")
+    assert (whole["stream"], start["stream"]) == (False, True)
     assert (start["model"], start["contract"]) == ("Model", DSV41.contract)
     assert process.token == agent._data_token(_KEY, bytes.fromhex(start["session"]))
     assert (process.port, process.hello) == (4242, {"layers": 5})
@@ -2074,6 +2422,15 @@ def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch, caplog):
     assert rows[2]["families"] == ["qwen4_exp"] and "expected" not in rows[2]
     assert "docker pull jundot/omlx-cuda-helper" in rows[2]["fix"]
     assert (rows[3]["bytes"], rows[3]["gpus"]) == (84 * gib, 2)
+    monkeypatch.setattr(QWEN4, "memory_plan", lambda path: (gib, [gib] * 20))
+    info["lending"] = {"host": manager_module.computer_name(), "model": "/m"}
+
+    def candidate():
+        device = {"node_id": "n", "friendly_name": "nvidia1"}
+        row = helper_routes._candidate(device, "/m", QWEN4)
+        return row["version_ok"], row["layers_fit"], row["update_to"]
+
+    assert candidate() == (True, 19, agent.MIN_HELPER_VERSION)
     # Starting a model on it logs the same steps.
     monkeypatch.setattr(manager_module, "forget_host", lambda node: None)
     with caplog.at_level("WARNING", logger=manager_module.logger.name):
@@ -2086,6 +2443,7 @@ def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch, caplog):
     info["version"] = agent.MIN_HELPER_VERSION
     version = helper_routes._check("n")["rows"][2]
     assert (version["status"], version["fix"]) == ("pass", "")
+    assert candidate() == (True, 19, None)
     info.update(budgets=[], gpu_error="NVML failed")
     memory = helper_routes._check("n")["rows"][3]
     assert (memory["status"], memory["bytes"]) == ("fail", 0)
@@ -2236,6 +2594,13 @@ def _qwen4(layers=2):
         mx.random.seed(7)
         lm = type(lm)(text, replace(config, text_config=text))
     mx.eval(lm.parameters())
+    return lm
+
+
+def _qwen4_compiled():
+    lm = _qwen4(4)
+    module = importlib.import_module(type(lm).__module__)
+    assert module.compile_hyper_connections(lm)
     return lm
 
 
@@ -2486,6 +2851,48 @@ def test_inkling2_split_matches_whole_model(k, prefix):
     _split_matches(INKLING2, _inkling2, ids, [20, 10], k, prefix, _inkling2_state)
 
 
+def _muse():
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    muse = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    sliding = [True, True, True, False, True, True]
+    args = muse.TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=len(sliding),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        sliding_window=5,
+        layer_types=["sliding_attention" if s else "full_attention" for s in sliding],
+        layer_rope_theta=[10000.0 if s else 0 for s in sliding],
+    )
+    mx.random.seed(7)
+    lm = muse.LanguageModel(args)
+    lm.apply(lambda p: p + mx.random.uniform(-0.3, 0.3, p.shape) if p.ndim == 1 else p)
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _muse_drafter_target():
+    lm = _muse()
+    drafter_target.apply(lm)
+    return lm
+
+
+def _muse_state(cache):
+    state = MUSE.prefix_state(cache, len(cache))
+    return [np.asarray(state[name]) for name in sorted(state)]
+
+
+@pytest.mark.parametrize("k", [2, 4])
+@pytest.mark.parametrize("sizes", [[3, 9, 1, 6], [9, 2, 1, 1]])
+@pytest.mark.parametrize("prefix", [0, 1])
+def test_muse_split_matches_whole_model(k, sizes, prefix):
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 20)))
+    _split_matches(MUSE, _muse, ids, sizes, k, prefix, _muse_state)
+
+
 @pytest.mark.parametrize(
     "factory,make,adapter,k,state_of",
     [
@@ -2499,8 +2906,15 @@ def test_inkling2_split_matches_whole_model(k, prefix):
             5,
             _inkling2_state,
         ),
+        (
+            lambda: (_muse(), SimpleNamespace(model_type="muse_glimmer")),
+            _muse,
+            MUSE,
+            4,
+            _muse_state,
+        ),
     ],
-    ids=["glm", "qwen4", "qwen35", "inkling2"],
+    ids=["glm", "qwen4", "qwen35", "inkling2", "muse"],
 )
 def test_scheduler_family_helper_prefill_matches_local(
     factory, make, adapter, k, state_of
@@ -2593,6 +3007,58 @@ def test_minimax_split_matches_whole_model(k, prefix):
     _split_matches(MINIMAX, _minimax, ids, [96, 94, 9], k, prefix, _minimax_state)
 
 
+@pytest.mark.parametrize(
+    "adapter,make,sizes",
+    [
+        (GLM, _glm, [12, 10, 5, 1, 5, 1]),
+        (QWEN4, _qwen4_compiled, [12, 10, 5, 1, 5, 1]),
+        (QWEN35, _qwen35, [12, 10, 5, 1, 5, 1]),
+        (MINIMAX, _minimax, [96, 94, 9, 1, 5, 1]),
+        (MUSE, _muse, [12, 10, 5, 1, 5, 1]),
+    ],
+    ids=["glm", "qwen4", "qwen35", "minimax", "muse"],
+)
+def test_layers_read_from_disk_match_loaded_ones(
+    adapter, make, sizes, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(streaming, "_MIN_TENSOR_BYTES", 1)
+    host, loaded, streaming_lm = make(), make(), make()
+    weights = {f"language_model.{n}": v for n, v in tree_flatten(host.parameters())}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    count = len(host.model.layers) - 1
+    for lm in (loaded, streaming_lm):
+        adapter.keep_first(lm, count)
+    stream = streaming.LayerStream(adapter, tmp_path, 0)
+    stream.attach(streaming_lm.model.layers)
+
+    ids = np.random.default_rng(5).integers(3, 58, sum(sizes))
+
+    def run(lm, k, group):
+        feed = adapter.job_feed(host, None, ids, sizes, k)
+        chunks, captures = [], []
+        for index, tokens in enumerate(_chunks(mx.array(ids)[None], sizes)):
+            capture = Capture([0], 2) if adapter.captures_layers else None
+            chunks.append((tokens, 0, feed(index) if feed else {}, capture))
+            captures.append(capture.out if capture else {})
+        with adapter.use_first(lm, k):
+            cache, results = lm.make_cache(), []
+            for first in range(0, len(chunks), group):
+                results += adapter.run_group(lm, cache, chunks[first : first + group])
+        return [
+            {**boundary, **state, **out}
+            for (boundary, state), out in zip(results, captures)
+        ]
+
+    for k, group in ((count, 1), (1, 3), (count, 4), (count, 3)):
+        stream.begin(k)
+        expected, actual = run(loaded, k, 1), run(streaming_lm, k, group)
+        assert len(expected) == len(actual) == len(sizes)
+        for a, b in zip(expected, actual):
+            assert a.keys() == b.keys()
+            for name in a:
+                assert mx.array_equal(a[name], b[name]), (group, name)
+
+
 class _Drafter:
     """Records what prefill seeds a block drafter with."""
 
@@ -2615,8 +3081,9 @@ class _Drafter:
     [
         (_minimax, "minimax_m3_vl", MINIMAX, 2, [0, 3]),
         (_inkling2, "inkling2", INKLING2, 5, [3, 6, 8]),
+        (_muse_drafter_target, "muse_glimmer", MUSE, 4, [1, 3, 5]),
     ],
-    ids=["minimax", "inkling2"],
+    ids=["minimax", "inkling2", "muse"],
 )
 def test_scheduler_seeds_a_block_drafter_from_both_macs(
     make, model_type, adapter, k, layers
@@ -2670,6 +3137,7 @@ _CONTRACT_CASES = {
     "glm5_next": (GLM, _glm_contract, 3, "language_model."),
     "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model."),
     "inkling2": (INKLING2, _inkling2_contract, 7, ""),
+    "muse_glimmer": (MUSE, _muse, 5, "language_model."),
 }
 
 

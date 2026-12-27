@@ -108,6 +108,10 @@ CONFIGS = {
         },
     },
     "deepseek_v41": _deepseek_v41_config,
+    "muse_glimmer": lambda lm: {
+        "model_type": "muse_glimmer",
+        "text_config": asdict(lm.args),
+    },
     # The runtime layout (oQ's), with each layer's expert carrier.
     "inkling2": lambda lm: {
         "model_type": "inkling2",

@@ -569,6 +569,7 @@ async def _wait_for_prefill_helper(run: Any, engine: Any) -> dict | None:
     manager = getattr(engine, "prefill_helper", None)
     if not isinstance(manager, PrefillHelperManager):
         return None
+    manager.keep_layers = True
     deadline = time.monotonic() + _PREFILL_HELPER_WAIT_S
     announced = False
     while time.monotonic() < deadline:

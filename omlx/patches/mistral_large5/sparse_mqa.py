@@ -11,7 +11,7 @@ from ...custom_kernels.sparse_index import fast as index_fast
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from . import sparse_mqa_metal3, sparse_mqa_nax
 from .config import TextConfig
-from .kernels import indexer_scores_d128
+from .kernels import indexer_scores_d128, project
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -343,7 +343,7 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> tuple[mx.array, mx.array | None]:
         batch, q_len, _ = x.shape
 
-        qkv = self.qkv_proj(x)
+        qkv = project(self.qkv_proj, x)
         queries, keys, values = mx.split(
             qkv, [self.q_size, self.q_size + self.k_size], axis=-1
         )
@@ -377,4 +377,4 @@ class MistralSparseMQAAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(
             batch, q_len, self.num_heads * self.v_head_dim
         )
-        return self.o_proj(output), topk_idx
+        return project(self.o_proj, output), topk_idx
