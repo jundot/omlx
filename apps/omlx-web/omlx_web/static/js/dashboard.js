@@ -970,9 +970,7 @@
                     if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
                         loads.push(this.validateUploadToken());
                     }
-                    if (this.msAvailable !== false) {
-                        loads.push(this.loadMSTasks());
-                    }
+                    loads.push(this.msAvailable ? this.loadMSTasks() : this.initMsDownloader());
                     await Promise.all(loads);
                     const hasActive = this.hfTasks.some(t =>
                         t.status === 'pending' || t.status === 'downloading');
@@ -1016,10 +1014,7 @@
                 this.modelsTab = DASHBOARD_MODELS_TABS.has(modelsTab) ? modelsTab : 'manager';
                 this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
                 const source = params.get('source');
-                if (DASHBOARD_DOWNLOADER_SOURCES.has(source)) {
-                    this.downloaderSource = source;
-                    if (source === 'ms') this.initMsDownloader();
-                }
+                if (DASHBOARD_DOWNLOADER_SOURCES.has(source)) this.downloaderSource = source;
 
                 // A section anchor opens global settings unless the URL names another tab.
                 const section = window.location.hash.slice(1);
