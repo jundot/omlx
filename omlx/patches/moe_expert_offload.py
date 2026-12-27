@@ -1075,6 +1075,23 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
                 return self._gather_slots(x, batch[0])
         return super()._forward(x, indices)
 
+    def prefill(self, routes):
+        """Group sorted chunks into one expert sweep, preserving short-tail arithmetic."""
+        count = 0
+        for _, indices, _ in routes:
+            if not _sorted_qmm(indices.size, self.cache.n_experts):
+                break
+            count += 1
+        if count < 2:
+            return [self(*args, weighted_sum=True) for args in routes]
+
+        step = routes[0][0].shape[1]
+        inputs = [mx.concatenate(rows, axis=1) for rows in zip(*routes[:count])]
+        out = self(*inputs, weighted_sum=True)
+        chunks = mx.split(out, list(range(step, out.shape[1], step)), axis=1)
+        chunks.extend(self(*args, weighted_sum=True) for args in routes[count:])
+        return chunks
+
     def _glu(self, x, slots, do_sort=False):
         w, scales, _ = self.cache.resident["w1"]
         if not do_sort and _can_fuse_relu2(
