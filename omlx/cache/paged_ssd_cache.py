@@ -2098,7 +2098,6 @@ class PagedSSDCacheManager(CacheManager):
         # A write commits only while its entry is the pending one. Held from that
         # check to the end of the commit, and while a pending write is cancelled.
         self._write_commit_lock = threading.Lock()
-        # Blocks read from RAM whose file mtime the writer has yet to update.
         self._ram_hit_hashes: set[bytes] = set()
 
         # Initialize directory structure and scan existing files
