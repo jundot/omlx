@@ -5279,7 +5279,10 @@ def _restore(cache, total, request_id):
     return restored, table.num_tokens
 
 
-def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(tmp_path):
+@pytest.mark.parametrize("busy_request", [None, "released", "repeated"])
+def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(
+    tmp_path, monkeypatch, busy_request
+):
     """Staged boundary snapshots do not hold their disk space until the store ends."""
     from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
     from omlx.scheduler import _BoundarySnapshotProvider
@@ -5288,6 +5291,18 @@ def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(tmp_path):
     staged = BoundarySnapshotSSDStore(tmp_path / "ssd")
     total = NUM_BLOCKS * BLOCK_SIZE
     boundaries = [BLOCK_SIZE * i for i in range(1, NUM_BLOCKS + 1)]
+    if busy_request:
+        import errno
+
+        busy_file = staged._file_path(busy_request, boundaries[0])
+        unlink = Path.unlink
+
+        def unlink_except_busy(path, *args, **kwargs):
+            if path == busy_file:
+                raise OSError(errno.EBUSY, "staged file busy")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink_except_busy)
 
     def staged_after_store(request_id, first_token, keep):
         for boundary in boundaries:
@@ -5312,6 +5327,14 @@ def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(tmp_path):
             boundary_snapshots=provider,
         )
         assert len(table.block_ids) == NUM_BLOCKS
+        if request_id == busy_request:
+            # The first block is committed. Only its scratch file should remain.
+            assert [path.exists() for path in files] == [True] + [False] * (
+                NUM_BLOCKS - 1
+            )
+            assert staged.has(request_id, boundaries[0])
+            staged.cleanup_request(request_id)
+            assert not staged.has(request_id, boundaries[0])
         return [path.exists() for path in files]
 
     try:

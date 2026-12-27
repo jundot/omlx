@@ -595,8 +595,19 @@ class BoundarySnapshotSSDStore:
                 return
         if not self._is_safe_snapshot_path(file_path):
             return
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError as exc:
+            # The prefix block is already stored. Continue the chain and
+            # let cleanup_request remove this file after the store finishes.
+            logger.debug(
+                "Deferring boundary snapshot cleanup for %s/%d: %s",
+                request_id,
+                token_count,
+                exc,
+            )
+            return
         self._drop_registry_entry(request_id, token_count)
-        file_path.unlink(missing_ok=True)
 
     @property
     def pending_bytes(self) -> int:
