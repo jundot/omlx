@@ -452,6 +452,7 @@ def numerics_revision_for_model(model: Any) -> str | None:
         getattr(module, "_omlx_oq_a8_config", None) is not None
         or hasattr(module, "_omlx_a8_plan")
         or hasattr(module, "_omlx_minimax_a8_min_tokens")
+        or hasattr(module, "_omlx_ml5_a8")
         or (
             type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
             and getattr(getattr(module, "_config", None), "a8_prefill", False)
