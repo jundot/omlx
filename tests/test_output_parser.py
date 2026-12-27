@@ -12,7 +12,11 @@ import pytest
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
 from mlx_lm.tool_parsers import json_tools, qwen3_coder
 
-from omlx.adapter.gemma4 import Gemma4OutputParserSession
+from omlx.adapter.gemma4 import (
+    _THINK_CLOSE,
+    _THINK_OPEN,
+    Gemma4OutputParserSession,
+)
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.tool_calling import parse_tool_calls
@@ -653,7 +657,7 @@ class TestGemma4OutputParserSession:
         results = [session.process_token(token_id) for token_id in token_map]
         results.append(session.finalize())
 
-        expected = "<think>\nplan</think>\nWrite <think> literally. Late."
+        expected = f"{_THINK_OPEN}plan{_THINK_CLOSE}Write <think> literally. Late."
         assert "".join(r.stream_text for r in results) == expected
         assert "".join(r.visible_text for r in results) == expected
 

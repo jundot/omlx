@@ -316,8 +316,6 @@ class Gemma4OutputParserSession:
         self._tokenizer = tokenizer
         self._buffer = ""
         self._in_thought = False
-        # The API layer splits only a reply's leading block; tags on a later
-        # one would reach the client as text.
         self._tag_thought = True
         self._text_mode = False
 
