@@ -2383,12 +2383,21 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_settings, "moe_expert_offload_enabled", False
                     ):
                         load_kwargs["lazy"] = True
-                    if model_type == "muse_glimmer" and getattr(
-                        self._model_settings, "skip_vision_encoder", False
-                    ):
-                        from ..patches.muse_glimmer_loading import load_text_only
+                    if model_type == "muse_glimmer":
+                        skip = getattr(
+                            self._model_settings, "skip_vision_encoder", False
+                        )
+                        on_demand = getattr(
+                            self._model_settings, "vision_encoder_on_demand", False
+                        )
+                        if skip or on_demand:
+                            from ..patches.muse_glimmer_loading import load_text_only
 
-                        return load_text_only(self._model_name, **load_kwargs)
+                            return load_text_only(
+                                self._model_name,
+                                vision_on_demand=on_demand and not skip,
+                                **load_kwargs,
+                            )
                     loaded = vlm_load(
                         self._model_name,
                         **load_kwargs,
@@ -4606,6 +4615,13 @@ class VLMBatchedEngine(BaseEngine):
             )
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
+            and not (
+                model_type == "muse_glimmer"
+                and isinstance(
+                    getattr(self._vlm_model, "_omlx_deferred_vision_module", None),
+                    str,
+                )
+            )
         ):
             raise InvalidRequestError(
                 "This model is loaded without a vision encoder and does not "

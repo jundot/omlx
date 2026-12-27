@@ -3932,6 +3932,44 @@ def test_text_only_model_rejects_media_input(media, model_type):
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+@pytest.mark.parametrize("video", [False, True])
+def test_glimmer_vision_on_demand_media_route(video):
+    from PIL import Image
+
+    engine = _make_loaded_engine(model_type="muse_glimmer")
+    engine._vlm_model._omlx_deferred_vision_module = "muse_glimmer.vision"
+    engine._vlm_model.config.image_token_id = 2
+    engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
+        inputs_embeds=mx.zeros((1, 2, 4))
+    )
+    engine._vision_cache_enabled = False
+    engine._render_vlm_prompt = MagicMock(return_value=("prompt", [], [], None))
+    engine._try_build_cached_vision_inputs = MagicMock(return_value=None)
+    engine._processor.video_processor = MagicMock()
+    engine._processor.video_processor.prepare.return_value = (
+        "video",
+        [[0.0]],
+        [[1, 2, 2]],
+    )
+    images = [] if video else [Image.new("RGB", (4, 4), "red")]
+    with patch("mlx_vlm.utils.prepare_inputs") as prepare:
+        prepare.return_value = {"input_ids": mx.array([[1, 2]])}
+        if not video:
+            prepare.return_value["pixel_values"] = mx.zeros((1, 4))
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "Describe"}],
+            images=images,
+            videos=["clip.mp4"] if video else None,
+        )
+    prepare.assert_called_once()
+    engine._vlm_model.get_input_embeddings.assert_called_once()
+    if video:
+        engine._processor.video_processor.prepare.assert_called_once()
+    else:
+        assert prepare.call_args.kwargs["images"] == images
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
 @pytest.mark.parametrize("video", [False, True])
 def test_without_vision_encoder_rejects_media(family, video):

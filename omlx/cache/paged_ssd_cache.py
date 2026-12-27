@@ -419,6 +419,14 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
         if (name := type(module).__module__) in _NUMERICS_REVISIONS
     }
+    revisions.update(
+        _NUMERICS_REVISIONS[vision]
+        for module in modules
+        if isinstance(
+            vision := getattr(module, "_omlx_deferred_vision_module", None), str
+        )
+        and vision in _NUMERICS_REVISIONS
+    )
     if yarn := _yarn_revision(modules):
         revisions.add(yarn)
     # Set by cast_bf16_params_to_fp16: KV computed before the recast is bf16.

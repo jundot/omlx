@@ -127,6 +127,73 @@ def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch,
     assert mx.array_equal(full(ids).logits, text(ids).logits).item()
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+def test_glimmer_vision_on_demand(applied, tmp_path, monkeypatch, quantized):
+    import json
+    from dataclasses import asdict
+
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+    from omlx.patches import muse_glimmer_loading as loading
+
+    config = _tiny_config()
+    metadata = asdict(config)
+    full = Model(config)
+    if quantized:
+        metadata["quantization"] = {"group_size": 32, "bits": 4}
+        full.vision_adapter.fc1 = nn.QuantizedLinear.from_linear(
+            full.vision_adapter.fc1, group_size=32, bits=4
+        )
+    full.eval()
+    (tmp_path / "config.json").write_text(json.dumps(metadata))
+    text = {}
+    vision = {}
+    for key, value in tree_flatten(full.parameters()):
+        if key.startswith("language_model."):
+            text[key] = value
+        else:
+            vision[("model." if quantized else "") + key] = value
+    tower = tmp_path / "vision.safetensors"
+    mx.save_safetensors(str(tmp_path / "text.safetensors"), text)
+    mx.save_safetensors(str(tower), vision)
+    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
+    model, _ = loading.load_text_only(
+        str(tmp_path), lazy=quantized, vision_on_demand=True
+    )
+    revision = numerics_revision_for_model(full)
+    assert revision and numerics_revision_for_model(model) == revision
+    assert set(dict(tree_flatten(model.parameters()))) == set(text)
+    ids = mx.array([[1, 7, 2]])
+    pixels = mx.random.normal((4, 2 * 3 * 2 * 2))
+    grid = mx.array([[1, 2, 2]])
+    expected = full.get_input_embeddings(ids, pixels, image_grid_thw=grid)
+    actual = model.get_input_embeddings(ids, pixels, image_grid_thw=grid)
+    assert mx.array_equal(expected.inputs_embeds, actual.inputs_embeds).item()
+    assert set(dict(tree_flatten(model.parameters()))) == set(text)
+
+    features = model.encode_image(pixels, image_grid_thw=grid)
+    # The shard can go away after encoding. A text request or a hit in the
+    # image feature cache must not try to open it again.
+    saved = tower.rename(tmp_path / "saved")
+    cached = model.get_input_embeddings(
+        ids, pixels, image_grid_thw=grid, cached_image_features=features
+    )
+    assert mx.array_equal(expected.inputs_embeds, cached.inputs_embeds).item()
+    assert mx.array_equal(full(ids).logits, model(ids).logits).item()
+    partial = {key: v for key, v in vision.items() if "vision_projection" not in key}
+    mx.save_safetensors(str(tower), partial)
+    with pytest.raises(ValueError, match="vision_projection"):
+        model.encode_image(pixels, image_grid_thw=grid)
+    saved.replace(tower)
+    retry = model.encode_image(pixels, image_grid_thw=grid)
+    assert mx.array_equal(features, retry).item()
+    assert set(dict(tree_flatten(model.parameters()))) == set(text)
+    assert numerics_revision_for_model(model) == revision
+
+
 def test_vendor_module_resolves(applied):
     import importlib
 

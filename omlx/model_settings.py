@@ -723,6 +723,9 @@ class ModelSettings:
     trust_remote_code: bool = False
 
     skip_vision_encoder: bool = False
+    # Muse Glimmer can load its tower just for an uncached image. Explicit
+    # text-only mode takes precedence and never opens the vision weights.
+    vision_encoder_on_demand: bool = False
 
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is
