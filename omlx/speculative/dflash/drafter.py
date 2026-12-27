@@ -736,6 +736,7 @@ class DFlashDrafter:
                     self.ring_slots,
                     int(context.shape[1]),
                     history_end=row.history_end,
+                    depth_sizer=getattr(state, "depth_sizer", None),
                 )
                 if rebuilt is not None:
                     self._detach_cohort()

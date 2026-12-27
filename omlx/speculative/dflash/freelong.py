@@ -749,6 +749,7 @@ class FreeLongController:
         ring_slots: int,
         pending_len: int,
         history_end: int | None = None,
+        depth_sizer=None,
     ) -> mx.array | None:
         """Score cached keys if due and return a rebuilt context prefix, or None."""
         req = self._by_uid.get(uid)
@@ -767,6 +768,10 @@ class FreeLongController:
             return None
         req.recent_q = list(resolved_q[-MAX_QUERY_TOKENS:])
         req.last_score_at = req.gen_count
+        # The live timer spans two draft reads. Keep the retrieval scan and
+        # any rebuild out of the previous verify depth's cost sample.
+        if depth_sizer is not None:
+            depth_sizer.interrupt()
 
         scores = score_cached_keys(
             resolved_q,

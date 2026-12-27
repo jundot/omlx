@@ -723,3 +723,70 @@ def test_secondary_span_and_scrolled_near_peak_eviction():
         assert float(mx.max(rebuilt_sec).item()) > 4.5
     finally:
         ctrl.detach()
+
+
+@pytest.mark.parametrize("mode", ["idle", "no_cache", "gated", "rebuild"])
+def test_retrieval_does_not_time_verify_depth(monkeypatch, mode):
+    from omlx.speculative.dflash import depth, freelong
+
+    now = [0.0]
+    scores = np.full(4096, 0.002, dtype=np.float32)
+    if mode == "rebuild":
+        scores[900] = 0.09
+    calls = []
+
+    def score(*args, **kwargs):
+        calls.append(1)
+        now[0] += 0.4
+        return scores
+
+    monkeypatch.setattr(depth, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(freelong, "score_cached_keys", score)
+    sizer = depth.ConfidenceSizer(
+        depth.SizerStats(), 15, 7, greedy=True, context=32684, reads=True
+    )
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=_StubAttn())])
+    ctrl = FreeLongController(model, layer_idx=0, heads=(0, 1, 2, 3), window=1024)
+    try:
+        ctrl.start_request("r", 4096)
+        ctrl.append_request("r", mx.zeros((1, 4096, 128), dtype=mx.bfloat16), 0)
+        ctrl.bind_uid("r", 3)
+        state = SimpleNamespace(uid=3, depth_sizer=sizer, draft_untimed=False)
+        row = SimpleNamespace(
+            history=[], history_end=4096, pending=[mx.zeros((1, 1, 128))]
+        )
+        drafter = SimpleNamespace(
+            _row=lambda uid: row,
+            _take_pending=lambda r: r.pending,
+            _detach_cohort=lambda: None,
+            _head_rows_for=lambda pairs: None,
+            _grows_tree=lambda jobs: False,
+            _draft_batched=lambda *args, **kw: [],
+            freelong=ctrl,
+            ring_slots=1023,
+        )
+        cache = SimpleNamespace(keys=mx.zeros((1, 1, 1, 1)))
+        batch = SimpleNamespace(prompt_cache=[] if mode == "no_cache" else [cache])
+        monkeypatch.setattr(
+            "omlx.speculative.dflash.drafter.bg._is_greedy", lambda _: True
+        )
+        for cycle in range(4):
+            sizer.begin(None, 7)
+            if cycle == 1 and mode != "idle":
+                req = ctrl._by_uid[3]
+                req.gen_count = 4
+                req.recent_q = [mx.zeros((1, 4, 1, 32))]
+            now[0] += 0.1
+            DFlashDrafter.draft(drafter, [(batch, state, [], mx.array([1]), None)])
+            sizer.note(2, 2)
+        sizer.begin(None, 7)
+        scored = mode in ("gated", "rebuild")
+        assert len(calls) == int(scored)
+        assert state.draft_untimed == (mode == "rebuild")
+        # The first depth observation is a warmup. Keep both ordinary cycles
+        # after a score, even when scoring did not lead to a rebuild.
+        ms, count = sizer.stats.table(sizer.context)[0][2]
+        assert ms == pytest.approx(100.0)
+        assert count == 3 - int(scored)
+    finally:
+        ctrl.detach()
