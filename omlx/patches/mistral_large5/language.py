@@ -274,6 +274,10 @@ class MistralLarge5Model(nn.Module):
 class LanguageModel(nn.Module):
     """Mistral Large 5 CausalLM with bundled sequential MTP speculative decoding."""
 
+    _omlx_mtp_max_verify_rows = 256
+    _omlx_mtp_wide_copy_rows = 256
+    _omlx_mtp_wide_after_one_window = True
+
     def __init__(self, config: TextConfig) -> None:
         super().__init__()
         self.args = config

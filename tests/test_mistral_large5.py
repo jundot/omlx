@@ -77,6 +77,7 @@ from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 from omlx.utils.model_loading import cast_bf16_params_to_fp16
+from omlx.utils.sampling import make_sampler
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -1631,18 +1632,25 @@ def test_output_parser_normalizes_mistral5_think_tokens() -> None:
     assert session.process_token(35).stream_text == "</think>"
 
 
-@pytest.mark.parametrize("accepted", [0, 1, 3])
-def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None:
+@pytest.mark.parametrize(
+    ("rows", "accepted"), [(4, 0), (4, 1), (4, 3), (16, 9), (256, 0), (256, 200)]
+)
+def test_mtp_verify_and_gdp_rollback_matches_clean_decode(
+    rows: int, accepted: int
+) -> None:
     mx.random.seed(123)
     lm = Model(_tiny_config()).language_model
+    assert rows <= lm._omlx_mtp_wide_copy_rows
     prefix = mx.array([[3, 7, 11]], dtype=mx.int32)
-    draft_block = mx.array([[15, 21, 29, 37]], dtype=mx.int32)
+    draft_block = (mx.arange(rows, dtype=mx.int32)[None] * 7 + 15) % (
+        lm.config.vocab_size
+    )
     next_tok = mx.array([[42]], dtype=mx.int32)
 
     spec_cache = lm.make_cache()
     lm(prefix, cache=spec_cache)
     verify_out = lm(draft_block, cache=spec_cache, return_hidden=True)
-    lm.rollback_speculative_cache(spec_cache, verify_out.gdn_states, accepted, 4)
+    lm.rollback_speculative_cache(spec_cache, verify_out.gdn_states, accepted, rows)
     spec_next = lm(next_tok, cache=spec_cache).logits
 
     ref_cache = lm.make_cache()
@@ -1651,6 +1659,26 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None
     ref_next = lm(next_tok, cache=ref_cache).logits
 
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
+
+
+def test_context_copies_widen_in_steps() -> None:
+    source = list(range(1000, 2000))
+    batch = SimpleNamespace(
+        model=Model(_tiny_config()).language_model,
+        tokens=[source + source[:12]],
+        max_tokens=[4096],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.7)],
+        fallback_sampler=None,
+    )
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
+    widths = []
+    for _ in range(4):
+        copied = mtp_bg._context_copy_drafts(batch, state, [])
+        state.context_copy.observe(len(copied), len(copied))
+        batch.tokens = [batch.tokens[0] + copied]
+        widths.append(len(copied))
+    assert widths == [7, 15, 63, 255]
 
 
 @pytest.mark.parametrize("offload", [False, True])
