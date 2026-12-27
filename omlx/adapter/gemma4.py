@@ -73,8 +73,6 @@ def _strip_thinking(text: Any) -> Any:
 
 def blank_tool_call_whitespace(message: dict) -> None:
     """Empty the whitespace-only content of a message that calls a tool."""
-    # Older Gemma 4 templates drop the model turn header after a tool
-    # turn whose content is only whitespace.
     content = message.get("content")
     if message.get("tool_calls") and isinstance(content, str) and not content.strip():
         message["content"] = ""
@@ -205,6 +203,7 @@ def extract_gemma4_messages(
             content = _strip_protocol_markers(content)
 
             out_msg: dict = {"role": "assistant", "content": content or ""}
+
             # Preserve tool_calls for template rendering
             if tool_calls_raw:
                 out_calls = []
