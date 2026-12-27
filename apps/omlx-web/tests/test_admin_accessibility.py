@@ -2,6 +2,8 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
 THEME = (ROOT / "omlx_web/static/css/theme.css").read_text(encoding="utf-8")
@@ -66,6 +68,15 @@ def test_focus_ring_contrasts_with_login_backgrounds():
     assert _contrast_ratio(light_ring, "#ffffff") >= 3
     assert _contrast_ratio(dark_ring, dark_page) >= 3
     assert _contrast_ratio(dark_ring, dark_control) >= 3
+
+
+@pytest.mark.parametrize("mode", [r":root", r'\[data-theme="dark"\]'])
+def test_syntax_colours_contrast_with_the_code_background(mode):
+    hljs = (ROOT / "omlx_web/static/css/hljs-theme.css").read_text(encoding="utf-8")
+    code_bg = _css_color(THEME, mode, "--code-bg")
+    for token in set(re.findall(r"(?<![-\w])color:\s*var\(--([a-z-]+)\)", hljs)):
+        colour = _css_color(THEME, mode, f"--{token}")
+        assert _contrast_ratio(colour, code_bg) >= 4.3, token
 
 
 # docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg
