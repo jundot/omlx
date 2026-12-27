@@ -23,6 +23,7 @@ import functools
 
 import mlx.core as mx
 
+from ...utils.hardware import get_apple_gpu_generation
 from ..nax import is_nax_available
 from ..nax_tiles import NAX_TILE_HEADER
 from . import codes
@@ -585,6 +586,7 @@ def _gemm_kernel(code: str, nax: bool):
 
 EXPAND_ROWS = 4096
 EXPAND_ROWS_SIMD = 1536
+_M3_GENERATION = 15
 
 
 @functools.cache
@@ -617,7 +619,11 @@ class DensePrefill:
 
     def expands(self, m: int) -> bool:
         """Whether ``m`` rows run as one bf16 matmul on the decoded matrix."""
-        return m >= (EXPAND_ROWS if self.nax else EXPAND_ROWS_SIMD)
+        if self.nax:
+            return m >= EXPAND_ROWS
+        # Metal: M3 GPUs run GEMM_SIMD as fast as the matmul, so a tall matrix does not repay its decode.
+        tall = get_apple_gpu_generation() == _M3_GENERATION and self.n > 2 * m
+        return m >= EXPAND_ROWS_SIMD and not tall
 
     def weight(self) -> mx.array:
         """The matrix in the input basis, ``[N, K]`` bf16, decoded for one call."""
