@@ -109,7 +109,7 @@ from ..model_settings import (
     validate_kv_compression_settings,
 )
 from ..oqh import remote_search
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -1112,7 +1112,10 @@ def _parse_hot_cache_max_size(value: str) -> int:
 _PAROQUANT_REASON = "Not supported on paroquant models yet (compatibility not verified)"
 
 
-_OQH_PREFILL_REASON = "A8 and ANE prefill do not read oQh weights."
+_OQH_PREFILL_REASON = (
+    "ANE prefill does not read oQh weights, and A8 prefill reads only dense "
+    "oQh version 2 builds."
+)
 
 
 def _paroquant_compat_for_model(model_info: dict) -> tuple[bool, str]:
@@ -2594,7 +2597,7 @@ def _model_options(model_info: dict, settings) -> dict:
         or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
-            not oqh
+            reads_a8(model_info.get("model_path") or "", model_type)
             and _oq_a8_model_supported(model_type)
             and _oq_a8_kernels_available()
         ),
@@ -4158,9 +4161,13 @@ def _validate_model_settings(entry, settings):
             raise HTTPException(
                 status_code=400, detail="A8 prefill min tokens must be at least 1."
             )
+    model_path = getattr(entry, "model_path", "") or ""
     if (
-        settings.get("a8_prefill_enabled") or settings.get("qwen35_ane_prefill_enabled")
-    ) and is_oqh_checkpoint(getattr(entry, "model_path", "") or ""):
+        settings.get("a8_prefill_enabled")
+        and not reads_a8(model_path, entry.config_model_type)
+    ) or (
+        settings.get("qwen35_ane_prefill_enabled") and is_oqh_checkpoint(model_path)
+    ):
         raise HTTPException(status_code=400, detail=_OQH_PREFILL_REASON)
     if settings.get("a8_prefill_enabled"):
         if not _oq_a8_model_supported(getattr(entry, "config_model_type", "")):
@@ -4526,7 +4533,10 @@ def _feature_problem(
     if name in ("turboquant", "index_cache"):
         is_paro, reason = _paroquant_compat_for_model(info)
         return reason if is_paro else None
-    if name in ("ane_prefill", "a8_prefill") and is_oqh_checkpoint(entry.model_path):
+    if (name == "ane_prefill" and is_oqh_checkpoint(entry.model_path)) or (
+        name == "a8_prefill"
+        and not reads_a8(entry.model_path, entry.config_model_type)
+    ):
         return _OQH_PREFILL_REASON
     if name == "ane_prefill":
         try:
