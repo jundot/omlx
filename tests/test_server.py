@@ -47,6 +47,7 @@ from omlx.server import (
     get_sampling_params,
 )
 from omlx.settings import GlobalSettings
+from tests.test_engine_preflight import _post_eviction_scheduler
 
 
 def _mock_pool() -> MagicMock:
@@ -2238,6 +2239,49 @@ def served_vlm_engine(monkeypatch):
         generated=generated,
         scheduler=scheduler,
     )
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_streaming_chat_preflight_waits_only_for_admitted_work(
+    monkeypatch, served_vlm_engine, running
+):
+    scheduler = _post_eviction_scheduler(monkeypatch)
+    scheduler._PREFILL_MEMORY_WAIT_RETRY_SECONDS = 0
+    monkeypatch.setattr("omlx.scheduler.get_phys_footprint", lambda: 0)
+    engine = served_vlm_engine.engine
+    engine._engine.engine.scheduler = scheduler
+
+    def finish_request():
+        scheduler.running.pop("active")
+        scheduler._last_mlx_active_memory_bytes = 80 * 1024**3
+
+    async def evict(request):
+        if running:
+            asyncio.get_running_loop().call_soon(finish_request)
+        return False
+
+    if running:
+        scheduler.running["active"] = MagicMock()
+    engine._prefill_eviction_callback = AsyncMock(side_effect=evict)
+    response = TestClient(srv.app).post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": True,
+        },
+    )
+
+    engine._prefill_eviction_callback.assert_awaited_once()
+    if running:
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert "Done." in response.text
+        assert response.text.rstrip().endswith("data: [DONE]")
+    else:
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "prefill_memory_exceeded"
+        assert served_vlm_engine.generated == []
 
 
 @pytest.mark.parametrize("stream", [False, True])
