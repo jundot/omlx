@@ -40,6 +40,7 @@ from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear, qwen35_verify_qmm
 from ...patches.mlx_lm_mtp.drafter_target import decoder_passes
 from .drafter import DFlashDrafter
+from .freelong import FreeLongController, retrieval_spec
 from .variants import apply_partial_rope, load_mask_embedding
 from .vocabulary import DraftVocabulary
 
@@ -451,6 +452,11 @@ def load_dflash_drafter(
         valid_vocab_size=valid_vocab_size,
         vocabulary=vocabulary,
     )
+    spec = retrieval_spec(target_model)
+    if spec is not None:
+        drafter.freelong = FreeLongController(
+            target_model, spec[0], spec[1], window=drafter.window
+        )
     if getattr(language_model, "model_type", None) in _CONTEXT_COPY_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True

@@ -2572,8 +2572,14 @@ def _call_backbone_impl(
         and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache),
     )
     _set_dspark_target_verify(model, exact_verify)
+    drafter = _drafter_for(model)
+    freelong = getattr(drafter, "freelong", None)
     try:
-        result = model(inputs, **kwargs)
+        if freelong is not None and freelong.has_active_rows():
+            with freelong.capture_queries():
+                result = model(inputs, **kwargs)
+        else:
+            result = model(inputs, **kwargs)
     finally:
         if exact_verify:
             _set_dspark_target_verify(model, False)

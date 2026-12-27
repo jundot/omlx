@@ -6607,6 +6607,11 @@ class Scheduler:
         keep_from = len(request.prompt_token_ids) - drafter.window
         if first_chunk:
             Scheduler._dflash_prepare_request(self, request, start)
+            drafter.start_prefill(
+                request.request_id, len(request.prompt_token_ids), start
+            )
+        if drafter.captures_full_prefill(request.request_id):
+            keep_from = 0
         end = start + n_tokens
         if end <= keep_from:
             return None
