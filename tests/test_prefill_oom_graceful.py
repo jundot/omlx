@@ -1391,6 +1391,41 @@ def test_prefill_reserve_keeps_room_for_a_floor_chunk():
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
 
 
+@pytest.mark.parametrize(
+    ("compressed", "cpu"),
+    [(0, _GB), (6 * _GB, _GB), (6 * _GB, 2 * _GB), (18 * _GB, _GB)],
+)
+def test_chunk_compressed_graphics(monkeypatch, compressed, cpu):
+    from omlx.utils import proc_memory
+
+    active = 18 * _GB
+    pool = _GB // 4
+    info = SimpleNamespace(
+        phys_footprint=active + pool + cpu,
+        ledger_tag_graphics_footprint=active + pool - compressed,
+        ledger_tag_graphics_footprint_compressed=compressed,
+    )
+    sample = MagicMock(return_value=info)
+    monkeypatch.setattr(proc_memory, "_read_task_vm_info", sample)
+    monkeypatch.setattr(sched_mod, "get_phys_footprint", lambda: info.phys_footprint)
+    monkeypatch.setattr(
+        sched_mod, "get_graphics_footprint", proc_memory.get_graphics_footprint
+    )
+    monkeypatch.setattr(sched_mod.mx, "get_active_memory", lambda: active)
+    monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: pool)
+    assert Scheduler._chunk_memory_sample() == (active, active + pool, cpu)
+    sample.assert_called_once_with()
+
+
+def test_chunk_compressed_graphics_without_task_info(monkeypatch):
+    from omlx.utils import proc_memory
+
+    monkeypatch.setattr(proc_memory, "_read_task_vm_info", lambda: None)
+    monkeypatch.setattr(proc_memory, "get_phys_footprint", lambda: _GB)
+    monkeypatch.setattr(sched_mod, "get_phys_footprint", lambda: _GB)
+    assert Scheduler._chunk_memory_sample()[2] == _GB
+
+
 def test_prefill_reserve_releases_a_pool_that_blocks_it():
     _, kv, _, _, pool, caches = _filled_caches()
     usage = [10 * _GB]
@@ -1486,6 +1521,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         # only the MLX counters show this chunk's growth.
         patch.object(sched_mod, "get_phys_footprint", return_value=41 * _GB),
         patch.object(sched_mod, "get_graphics_footprint", return_value=40 * _GB),
+        patch.object(sched_mod, "get_non_graphics_footprint", return_value=_GB),
         patch.object(
             Scheduler,
             "_reserve_prefill_capacity",
@@ -1887,6 +1923,7 @@ def test_generic_prefill_loop_submits_chunks_with_fixed_reclaim_charge(
     current = cap - 1000 * 1024**2
     ns._prefill_transient_tracker.record_reclaim(960 * 1024**2)
     monkeypatch.setattr(sched_mod, "get_phys_footprint", lambda: current)
+    monkeypatch.setattr(sched_mod, "get_non_graphics_footprint", lambda: current)
     # Chunk growth is read from MLX counters; hold them flat as well.
     monkeypatch.setattr(sched_mod.mx, "get_active_memory", lambda: 0)
     monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: 0)
@@ -1962,6 +1999,7 @@ def test_prefill_loop_records_pool_release_before_next_chunk(chunked, monkeypatc
 
     ns.model = forward
     monkeypatch.setattr(sched_mod, "get_phys_footprint", lambda: footprint[0])
+    monkeypatch.setattr(sched_mod, "get_non_graphics_footprint", lambda: footprint[0])
     monkeypatch.setattr(
         sched_mod,
         "_sync_and_clear_cache",
@@ -2037,6 +2075,7 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
     monkeypatch.setattr(sched_mod.mx, "get_active_memory", lambda: 0)
     monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: pool[0])
     monkeypatch.setattr(sched_mod, "get_phys_footprint", lambda: 0)
+    monkeypatch.setattr(sched_mod, "get_non_graphics_footprint", lambda: 0)
     monkeypatch.setattr(sched_mod, "get_graphics_footprint", lambda: 0)
     original_model = ns.model
 
