@@ -7240,7 +7240,6 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
     last = before
     for _ in range(_OQE_REFINE_SWEEPS):
         blocks = []
-        # r lags by the open panel's deltas; each group adds them for its own columns.
         p0, deltas = 0, []
         for g in range(n_in // group_size):
             c0, c1 = g * group_size, (g + 1) * group_size
