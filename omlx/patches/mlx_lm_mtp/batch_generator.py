@@ -427,11 +427,14 @@ def apply() -> bool:
 
 
 def interrupt_batch_timing(generator: Any) -> None:
-    """Exclude a prefill-interrupted interval from batch cost learning."""
+    """Exclude a prefill-interrupted interval from decode cost learning."""
     batch = getattr(generator, "_generation_batch", None)
     policy = getattr(batch, "_omlx_mtp_batch_policy", None)
     if policy is not None:
         policy.interrupt_timing()
+    state = getattr(batch, "_omlx_mtp_state", None)
+    if state is not None and state.depth_sizer is not None:
+        state.depth_sizer.interrupt()
 
 
 def _model_has_mtp_module(model: Any) -> bool:
