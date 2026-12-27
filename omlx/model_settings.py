@@ -2171,6 +2171,9 @@ class ModelSettingsManager:
             raise
 
 
+_THINKING_OFF_EFFORTS = frozenset({"none", "off", "no_think"})
+
+
 def forced_ct_keys(settings: "ModelSettings | None") -> set[str]:
     """Chat-template keys a request is not allowed to override."""
     if settings is None:
@@ -2188,6 +2191,10 @@ def merge_chat_template_request_kwargs(
       1. ``settings.chat_template_kwargs``
       2. the dedicated ``enable_thinking`` / ``preserve_thinking`` toggles
       3. per-request kwargs, except keys listed in ``forced_ct_kwargs``
+
+    A request effort of ``none``, ``off`` or ``no_think`` also sets
+    ``enable_thinking=False`` unless the request sets ``enable_thinking``. The
+    effort stays for templates that ignore ``enable_thinking``.
     """
     merged: dict[str, Any] = {}
     forced_keys = forced_ct_keys(settings)
@@ -2209,7 +2216,15 @@ def merge_chat_template_request_kwargs(
                 "template is always used.",
                 field="chat_template_kwargs",
             )
-        for key, value in request_ct_kwargs.items():
+        request_kwargs = dict(request_ct_kwargs)
+        effort = request_kwargs.get("reasoning_effort")
+        if (
+            "reasoning_effort" not in forced_keys
+            and isinstance(effort, str)
+            and effort.strip().lower() in _THINKING_OFF_EFFORTS
+        ):
+            request_kwargs.setdefault("enable_thinking", False)
+        for key, value in request_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value
 

@@ -4093,6 +4093,7 @@ class TestXetHTTPFallback:
         monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
         hub_chunk = hub_constants.DOWNLOAD_CHUNK_SIZE
         monkeypatch.setattr(hub_constants, "DOWNLOAD_CHUNK_SIZE", hub_chunk)
+        monkeypatch.setattr(hub_constants, "MAX_HTTP_DOWNLOAD_SIZE", 1)
         payload = b"x" * hub_chunk
         response = httpx.Response(
             200, content=payload, request=httpx.Request("GET", "https://hub.test/f")

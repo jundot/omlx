@@ -32,6 +32,7 @@ from omlx.engine_core import (
     _raise_request_output_error,
 )
 from omlx.exceptions import (
+    DecodeMemoryExceededError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
@@ -2388,6 +2389,27 @@ class TestStepBurst:
             assert collectors["b"].get_nowait().error == "QSA boom"
             assert engine._output_collectors["c"].get_nowait() is None
             assert failed_step_refs[0]() is None
+        finally:
+            await engine.stop()
+            engine.close()
+
+    @pytest.mark.asyncio
+    async def test_metal_allocation_refusal_raises_typed_error(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=1)
+        engine._output_collectors["a"] = RequestOutputCollector()
+        message = "[metal::malloc] Resource limit (499000) exceeded."
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=RuntimeError(message))
+            engine.scheduler.has_requests = lambda: engine.scheduler.step.call_count < 1
+            engine.scheduler.fail_all_requests = MagicMock(return_value=["a"])
+            await engine.start()
+            with pytest.raises(DecodeMemoryExceededError) as exc:
+                async for _ in engine.stream_outputs("a", timeout=3.0):
+                    pass
+            assert str(exc.value) == message
         finally:
             await engine.stop()
             engine.close()

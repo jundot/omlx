@@ -23,6 +23,12 @@ from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
+from omlx.lora_adapters import (
+    AdapterError,
+    adapter_info,
+    apply_adapter,
+    compatibility_problem,
+)
 from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
@@ -1271,6 +1277,90 @@ def _write_release(path):
     return tensors
 
 
+def _write_release_adapter(path, targets, *, b_rows=0):
+    shapes = _release_shapes()
+    path.mkdir()
+    tensors, deltas = {}, {}
+    for seed, name in enumerate(targets):
+        rows, cols = shapes.get(f"{name}.weight", (64, 64))
+        keys = mx.random.split(mx.random.key(seed))
+        a = 0.1 * mx.random.normal((4, cols), key=keys[0])
+        b = 0.1 * mx.random.normal((rows + b_rows, 4), key=keys[1])
+        tensors[f"base_model.model.{name}.lora_A.weight"] = a
+        tensors[f"base_model.model.{name}.lora_B.weight"] = b
+        deltas[f"{name}.weight"] = 2.0 * (b @ a)
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (path / "adapter_config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(path / "adapter_model.safetensors"), tensors)
+    return deltas
+
+
+def _release_model(tmp_path):
+    (tmp_path / "params.json").write_text(json.dumps(_release_params()))
+    config = mistral5_oq.release_config(tmp_path)
+    model = Model(ModelConfig.from_dict(config))
+    released = {
+        name: mx.random.normal(shape, key=mx.random.key(seed))
+        for seed, (name, shape) in enumerate(_release_shapes().items())
+    }
+    sanitize = mistral5_oq.sanitizer(config, text_only=True)
+    model.load_weights(list(sanitize(dict(released)).items()), strict=False)
+    return config, model, released, sanitize
+
+
+def test_release_adapter_matches_the_merged_release(tmp_path) -> None:
+    config, model, released, sanitize = _release_model(tmp_path)
+    deltas = _write_release_adapter(
+        tmp_path / "adapter",
+        [
+            *(f"layers.0.attention.{name}" for name in ("wq", "wk", "wv", "wo")),
+            "layers.0.attention.wo_gate",
+            "layers.0.attention.w_beta",
+            "layers.1.ffn.ffn.w1",
+            *(f"layers.2.attention.{name}" for name in ("wq", "wv", "wo")),
+            "layers.2.attention.indexer.wq_b",
+            "layers.3.shared_experts.w1",
+        ],
+    )
+    base = sanitize(dict(released))
+    merged = sanitize(
+        {name: value + deltas.get(name, 0) for name, value in released.items()}
+    )
+    changed = [
+        name for name in merged if not mx.array_equal(merged[name], base[name]).item()
+    ]
+
+    info = adapter_info(tmp_path / "adapter")
+    assert compatibility_problem(info, config) is None
+    assert apply_adapter(model, tmp_path / "adapter") == len(changed) == 8
+    modules = dict(model.named_modules())
+    for name in changed:
+        x = mx.random.normal((3, merged[name].shape[1]))
+        got = modules[name.removesuffix(".weight")](x)
+        assert mx.allclose(got, x @ merged[name].T, rtol=1e-4, atol=1e-4).item(), name
+
+
+@pytest.mark.parametrize(
+    "target, b_rows, problem",
+    [
+        ("layers.0.attention.wk", 1, "attention.wk of block 0 is 64 -> 192"),
+        ("layers.3.experts.0.w1", 0, "Unmapped"),
+        ("layers.4.attention.wq", 0, "sublayer 4; the model has 4"),
+    ],
+)
+def test_refused_release_adapter_leaves_the_model_unchanged(
+    tmp_path, target, b_rows, problem
+) -> None:
+    _, model, _, _ = _release_model(tmp_path)
+    before = {name: type(module) for name, module in model.named_modules()}
+    _write_release_adapter(
+        tmp_path / "adapter", ["layers.0.attention.wo", target], b_rows=b_rows
+    )
+    with pytest.raises(AdapterError, match=problem):
+        apply_adapter(model, tmp_path / "adapter")
+    assert {name: type(module) for name, module in model.named_modules()} == before
+
+
 def test_oq_builds_load_from_the_release_directory(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1358,6 +1448,58 @@ def test_oq_replay_snaps_qscaled_weights_like_eager_sanitize(tmp_path) -> None:
         assert mx.array_equal(plan.pop(key), value).item(), key
         changed += not mx.array_equal(value, unsnapped[key]).item()
     assert changed
+
+
+def test_oq_calibration_skips_lm_head_and_releases_embed_tokens(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (2, 16), key=mx.random.key(3))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    popped, embed_sizes = [], []
+    pop, forward = oq._DiscoveredPlan.pop, mistral5_oq._forward
+
+    def record_pop(plan, key):
+        popped.append(key)
+        return pop(plan, key)
+
+    def record_forward(language, *args):
+        embed_sizes.append(language.model.embed_tokens.weight.size)
+        return forward(language, *args)
+
+    monkeypatch.setattr(oq._DiscoveredPlan, "pop", record_pop)
+    monkeypatch.setattr(mistral5_oq, "_forward", record_forward)
+    entries, _ = mistral5_oq.collect_checkpoint_imatrix(
+        source,
+        mistral5_oq.release_config(source),
+        calib_dataset="unused",
+        num_samples=len(tokens),
+        seq_length=tokens.shape[1],
+        progress_callback=None,
+        progress_start=0.0,
+        progress_end=1.0,
+    )
+    assert "language_model.model.embed_tokens.weight" in popped
+    assert "language_model.lm_head.weight" not in popped
+    assert embed_sizes == [0, 0]
+    assert entries["language_model.lm_head"].counts[0] == tokens.size
+
+
+@pytest.mark.parametrize(("block", "resident"), [(200, 1010), (3000, 3010)])
+def test_oq_calibration_bytes_count_embedding_or_largest_block(block, resident) -> None:
+    sizes = {
+        "tok_embeddings.weight": 1000,
+        "output.weight": 5000,
+        "norm.weight": 10,
+        "layers.0.attention.wq.weight": block,
+        "layers.2.attention.wq.weight": 100,
+    }
+    index = SimpleNamespace(
+        _index={key: (None, None, 0, size, None, None) for key, size in sizes.items()}
+    )
+    config = {"text_config": {"hybrid_layer_pattern": "M-*E"}}
+    assert mistral5_oq.calibration_bytes(index, config) == resident
 
 
 def test_patch_merger_matches_unfold_order() -> None:
@@ -1676,6 +1818,66 @@ def test_chat_template_keeps_mid_system_and_history_prefix() -> None:
         {"role": "user", "content": "next"},
     ]
     assert tok.apply_chat_template(t2).startswith(tok.apply_chat_template(t1))
+
+
+def test_preserve_thinking_false_drops_history_and_stays_append_only() -> None:
+    tok = _TemplateTok()
+    t1 = [{"role": "user", "content": "hi"}]
+    t2 = t1 + [
+        {
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": [
+                {"type": "thinking", "thinking": "more"},
+                {"type": "text", "text": "answer"},
+            ],
+        },
+        {"role": "tool", "content": "ok"},
+    ]
+    t3 = t2 + [{"role": "user", "content": "automated notice"}]
+    kept = tok.apply_chat_template(t2)
+    assert "[THINK]plan[/THINK][THINK]more[/THINK]answer" in kept
+    assert tok.apply_chat_template(t2, preserve_thinking=True) == kept
+
+    p1, p2, p3 = (
+        tok.apply_chat_template(t, preserve_thinking=False) for t in (t1, t2, t3)
+    )
+    assert p2 == p1 + "answer</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]"
+    assert p3 == p2 + "[INST]automated notice[/INST]"
+
+
+def test_load_tokenizer_replaces_the_first_shipped_template_in_memory(tmp_path) -> None:
+    Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    first = "".join(
+        line
+        for line in CHAT_TEMPLATE.splitlines(keepends=True)
+        if "set keep_thinking" not in line
+    ).replace("keep_thinking and ", "")
+    path = tmp_path / "chat_template.jinja"
+    path.write_text(first, encoding="utf-8")
+    tokenizer = load_tokenizer(tmp_path)
+    assert tokenizer.chat_template == CHAT_TEMPLATE
+    assert path.read_text(encoding="utf-8") == first
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "reasoning_content": "old", "content": "answer"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "reasoning_content": "now", "content": "partial"},
+        ],
+        tokenize=False,
+        continue_final_message=True,
+        preserve_thinking=False,
+    )
+    assert prompt.endswith(
+        "[INST]hi[/INST]answer[INST]next[/INST][THINK]now[/THINK]partial"
+    )
+
+    path.write_text(first + "custom", encoding="utf-8")
+    assert load_tokenizer(tmp_path).chat_template == first + "custom"
 
 
 def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:

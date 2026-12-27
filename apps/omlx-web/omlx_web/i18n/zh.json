@@ -1661,7 +1661,7 @@
   "modal.model_settings.model_type_embedding": "嵌入",
   "modal.model_settings.model_type_reranker": "重排序",
   "modal.model_settings.profiles.no_presets": "暂无预设",
-  "modal.model_settings.reasoning_parser_none": "无",
+  "modal.model_settings.reasoning_parser_auto": "自动",
   "modal.model_settings.specprefill_draft_model_hint": "与目标模型共享分词器的小模型（例如 35B 使用 Qwen3.5-0.8B）",
   "modal.model_settings.specprefill_hint": "基于注意力的 MoE/混合模型稀疏预填充。",
   "modal.model_settings.specprefill_keep_rate": "保留率",

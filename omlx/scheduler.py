@@ -97,6 +97,7 @@ from .patches.vlm_batch_kv_capacity import (
 )
 from .prefill.packed import (
     PackedRow,
+    _is_vlm_adapter,
     install_packed_prefill,
     packed_contended_finish_only,
     packed_min_row_tokens,
@@ -240,6 +241,13 @@ def _make_suppress_logits_processor(
     _suppress_logits._omlx_suppress_processor = True  # type: ignore[attr-defined]
 
     return _suppress_logits
+
+
+def _masks_suppress_tokens(model: Any) -> bool:
+    if not _is_vlm_adapter(model):
+        return False
+    verifies_without_adapter = hasattr(model._language_model, "mtp_verify_rows")
+    return not verifies_without_adapter
 
 
 def _make_suppressing_sampler(
@@ -729,10 +737,6 @@ class _CacheKeys(NamedTuple):
     extra_keys: tuple[Any, ...] | None
     extra_key_token_start: int | None
     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None
-
-
-def _can_reuse_drafter_context(request: Request) -> bool:
-    return not request.bypass_prefix_cache and not request.vlm_extra_keys_for_cache
 
 
 def _cache_keys(request: Request) -> _CacheKeys:
@@ -2792,6 +2796,8 @@ class Scheduler:
         # Load generation_config.suppress_tokens once and apply them on every
         # sampling path. Gemma 4 uses this to suppress multimodal close markers.
         self._model_suppress_tokens: set[int] = self._load_model_suppress_tokens()
+        if _masks_suppress_tokens(self.model):
+            self.model.suppress_token_ids = tuple(sorted(self._model_suppress_tokens))
 
         # Compute model-specific prefill geometry before aligning paged-cache
         # boundaries. ArraysCache snapshots materialize recurrent GDN state at
@@ -4277,7 +4283,7 @@ class Scheduler:
         suppress_processor = _make_suppress_logits_processor(
             self._model_suppress_tokens
         )
-        if suppress_processor is not None:
+        if suppress_processor is not None and not _masks_suppress_tokens(self.model):
             logits_processors.append(suppress_processor)
 
         # Convert stop tokens from Set[int] to Sequence[Sequence[int]]
@@ -6533,18 +6539,15 @@ class Scheduler:
         return max(0, keep_from - start)
 
     def _dflash_prepare_request(self, request: "Request", cached: int) -> None:
-        """Let the drafter restore context for the cached prompt tokens.
-
-        Cached tokens skip prefill; a finished request may have kept the
-        drafter context for them. Tokens alone cannot tell media apart, so
-        media requests keep no context.
-        """
         drafter = _block_drafter_for(self.model)
-        if drafter is None or not _can_reuse_drafter_context(request):
+        if drafter is None or request.bypass_prefix_cache:
             return
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
             drafter.prepare_request(
-                request.request_id, request.prompt_token_ids, cached
+                request.request_id,
+                request.prompt_token_ids,
+                cached,
+                _cache_keys(request),
             )
 
     def _dflash_seed_prefill(
@@ -9396,7 +9399,7 @@ class Scheduler:
         suppress_processor = _make_suppress_logits_processor(
             self._model_suppress_tokens
         )
-        if suppress_processor is not None:
+        if suppress_processor is not None and not _masks_suppress_tokens(self.model):
             logits_processors.append(suppress_processor)
 
         # Bare grammars constrain the answer from its first token. Forcing a
@@ -15758,15 +15761,14 @@ class Scheduler:
             request = self.running.get(request_id)
             finished_drafter = _block_drafter_for(self.model)
             if finished_drafter is not None:
-                keep = request is not None and _can_reuse_drafter_context(request)
-                finished_drafter.release_request(
-                    request_id,
-                    (
-                        list(request.prompt_token_ids) + list(request.output_token_ids)
-                        if keep
-                        else None
-                    ),
-                )
+                if request is None or request.bypass_prefix_cache:
+                    finished_drafter.release_request(request_id)
+                else:
+                    finished_drafter.release_request(
+                        request_id,
+                        list(request.prompt_token_ids) + list(request.output_token_ids),
+                        _cache_keys(request),
+                    )
 
             # Store cache for future reuse (G2-async): submit to background
             # executor so the post-finish 28GB+ memcpy doesn't block response

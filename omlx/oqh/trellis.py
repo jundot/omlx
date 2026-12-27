@@ -33,6 +33,7 @@ from ..patches.qwen35_moe_router import (
     softmax_topk_eligible,
     softmax_topk_rows,
 )
+from ..patches.qwen35_oq_a8 import _config_for, _shape_eligible
 from ..patches.qwen35_verify_qmm import is_row_exact_armed
 from .modules import _EXACT, QMV_MAX_ROWS, _recall, remember
 from .runtime import _KEYS, _exact_forward, _rebase
@@ -130,10 +131,13 @@ class TrellisLinear(_Tensors):
             ):
                 return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
-        if prefill.expands(rows):
+        config = _config_for(self)
+        if config is not None and prefill.takes_a8(rows) and _shape_eligible(x, config):
+            y = prefill.a8(rows, self._rotated(x, flat, prefill.quantize, True))
+        elif prefill.expands(rows):
             y = flat @ prefill.weight().T
         else:
-            y = prefill(flat, self._rotated(x, flat, prefill))
+            y = prefill(flat, self._rotated(x, flat, prefill.rotate))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
     def nax_rows(self, x: mx.array) -> mx.array:
@@ -157,16 +161,15 @@ class TrellisLinear(_Tensors):
         group, index = self._group
         return group.output(x, index, xb)
 
-    def _rotated(self, x, flat, prefill) -> tuple[mx.array, mx.array]:
-        key = self._input_key
-        if key is None:
-            return prefill.rotate(flat)
-        xr, xs = _recall(x, key), _recall(x, ~key)
-        if xr is None or xs is None:
-            xr, xs = prefill.rotate(flat)
-            remember(x, xr, key)
-            remember(x, xs, ~key)
-        return xr, xs
+    def _rotated(self, x, flat, rotate, int8=False) -> tuple[mx.array, ...]:
+        if self._input_key is None:
+            return rotate(flat)
+        key = ~self._input_key if int8 else self._input_key
+        rotated = _recall(x, key)
+        if rotated is None:
+            rotated = rotate(flat)
+            remember(x, rotated, key)
+        return rotated
 
 
 class _Group:

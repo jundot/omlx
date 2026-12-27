@@ -1208,8 +1208,16 @@ def test_decode_steps_match_the_ops_path_bit_for_bit(monkeypatch, key_len):
         65537,  # 's': first 1024-partition length
     ],
 )
-@pytest.mark.parametrize("kind", ["qsa", "sparse_head", "all"])
-def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
+@pytest.mark.parametrize(
+    "kind,dtype",
+    [
+        ("qsa", mx.bfloat16),
+        ("sparse_head", mx.bfloat16),
+        ("all", mx.bfloat16),
+        ("qsa", mx.float16),
+    ],
+)
+def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind, dtype):
     if qsa_fast._two_pass_blocks(12, key_len) is None:
         assert qsa_fast._gpu_class() != "d" and not (
             qsa_fast._gpu_class() == "s" and key_len > 8192
@@ -1218,10 +1226,10 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     rng = np.random.default_rng(key_len)
     capacity = key_len + 777
     # Cache-shaped views: a prefix of a larger buffer, as update_and_fetch returns.
-    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(mx.bfloat16)
-    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(dtype)
+    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(dtype)
     keys, values = keys[:, :, :key_len], values[:, :, :key_len]
-    queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(mx.bfloat16)
+    queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(dtype)
     selected = np.zeros(key_len, dtype=bool)
     if kind == "qsa":
         blocks = key_len // RATIO
@@ -1242,6 +1250,17 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     assert actual is not None
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
     assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_indexer_products_do_not_depend_on_the_row_count():
+    bank = mx.random.normal((1, 2048, HEAD_DIM), key=mx.random.key(1))
+    queries = mx.random.normal((1, 4, 4, HEAD_DIM), key=mx.random.key(2))
+    together = qsa_fast._portable_indexer_head_scores(queries, bank, HEAD_DIM)
+    alone = [
+        qsa_fast._portable_indexer_head_scores(queries[:, r : r + 1], bank, HEAD_DIM)
+        for r in range(4)
+    ]
+    assert mx.array_equal(together, mx.concatenate(alone, axis=1)).item()
 
 
 def _official_gathered_tokens(head_scores: mx.array, key_len: int) -> mx.array:
@@ -2053,7 +2072,8 @@ def _make_stub_metal_kernel():
     return _stub
 
 
-def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch, dtype):
     real_gpu_class = qsa_fast._gpu_class()
     monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "s")
     assert qsa_fast._two_pass_blocks_rows(8, 1023) is None
@@ -2071,13 +2091,13 @@ def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
     def call_at(past_len):
         n_last = past_len + rows
         mx.random.seed(past_len)
-        q = mx.random.normal((1, query_heads, rows, head_dim)).astype(mx.bfloat16)
-        k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
-        v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
+        q = mx.random.normal((1, query_heads, rows, head_dim)).astype(dtype)
+        k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(dtype)
+        v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(dtype)
         masks = mx.ones((rows, n_last), dtype=mx.bool_)
         gate = mx.sigmoid(
             mx.random.normal((1, rows, query_heads * head_dim))
-        ).astype(mx.bfloat16)
+        ).astype(dtype)
         out = qsa_fast.masked_decode_sdpa_rows(q, k, v, masks, gate, scale, past_len)
         return out, q, k, v, masks, gate
 

@@ -43,15 +43,32 @@ def fast_gpu():
         yield
 
 
-@pytest.mark.parametrize("bits", [3, 4])
+@pytest.mark.parametrize(
+    ("bits", "down_bits", "group_size"),
+    [
+        (3, 4, 64),
+        (4, 4, 64),
+        (5, 5, 64),
+        (6, 6, 64),
+        (6, 6, 32),
+        (6, 8, 64),
+        (8, 8, 64),
+    ],
+)
 @pytest.mark.parametrize("experts", [16, 24])
-def test_fused_routed_experts_match_stock_slot_order(fast_gpu, bits, experts):
+def test_fused_routed_experts_match_stock_slot_order(
+    fast_gpu, bits, down_bits, group_size, experts
+):
     mx.random.seed(315)
     switch = SwitchGLU(1536, 1536, experts, activation=ClampedSwiGLU(7.0))
-    for name, precision in (("gate_proj", bits), ("up_proj", bits), ("down_proj", 4)):
+    for name, precision in (
+        ("gate_proj", bits),
+        ("up_proj", bits),
+        ("down_proj", down_bits),
+    ):
         projection = switch[name]
         projection.weight = projection.weight.astype(mx.bfloat16)
-        switch[name] = projection.to_quantized(group_size=64, bits=precision)
+        switch[name] = projection.to_quantized(group_size=group_size, bits=precision)
     switch.eval()
     mx.eval(switch.parameters())
     routed = (mx.random.normal((4, 1536)) * 0.2).astype(mx.bfloat16)
