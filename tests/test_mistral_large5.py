@@ -1343,7 +1343,7 @@ def test_release_adapter_matches_the_merged_release(tmp_path) -> None:
 @pytest.mark.parametrize(
     "target, b_rows, problem",
     [
-        ("layers.0.attention.wk", 1, "attention.wk of block 0 has 192 outputs"),
+        ("layers.0.attention.wk", 1, "attention.wk of block 0 is 64 -> 192"),
         ("layers.3.experts.0.w1", 0, "Unmapped"),
         ("layers.4.attention.wq", 0, "sublayer 4; the model has 4"),
     ],

@@ -417,9 +417,8 @@ def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
     hidden = text.get("hidden_size")
     if not isinstance(layers, int) or not isinstance(hidden, int):
         return "the model config does not describe decoder layers"
-    if pattern := text.get("hybrid_layer_pattern"):
-        # Mistral release adapters number the sublayers, one per pattern symbol.
-        layers = len(pattern)
+    if sublayers := text.get("hybrid_layer_pattern"):
+        layers = len(sublayers)
     if info.num_layers > layers:
         return (
             f"the adapter targets {info.num_layers} decoder layers; "
@@ -526,7 +525,6 @@ def fingerprint(path: str | Path) -> str:
 def _updates(
     spec: _Spec, weights: dict[str, mx.array], pairs: dict[str, dict[str, Any]]
 ) -> dict[str, tuple[mx.array, mx.array]]:
-    # A as [rank, in] and B as [rank, out], whatever the file stores.
     updates = {}
     for module_path, pair in pairs.items():
         a, b = weights[pair["a"][0]], weights[pair["b"][0]]
@@ -579,18 +577,18 @@ def _from_mistral_release(
     for block, parts in fused.items():
         attn = language_model.layers[block].self_attn
         widths = _mistral_part_widths(attn)
-        for name, update in parts.items():
-            if update[1].shape[1] != widths.get(name):
+        for name, (a, b) in parts.items():
+            dims = attn.hidden_size, widths.get(name)
+            if dims != (a.shape[1], b.shape[1]):
                 raise AdapterError(
-                    f"attention.{name} of block {block} has {widths.get(name)} "
-                    f"outputs; the adapter expects {update[1].shape[1]}"
+                    f"attention.{name} of block {block} is {dims[0]} -> {dims[1]}; "
+                    f"the adapter expects {a.shape[1]} -> {b.shape[1]}"
                 )
         gdp = isinstance(attn, MistralGDPAttention)
         for projection, names in GDP_FUSIONS if gdp else MQA_FUSIONS:
             present = [name for name in names if name in parts]
             if not present:
                 continue
-            # The runtime stacks these outputs in one projection: B is block diagonal.
             a = mx.concatenate([parts[name][0] for name in present])
             b = mx.zeros((a.shape[0], sum(widths[name] for name in names)), a.dtype)
             row = column = 0

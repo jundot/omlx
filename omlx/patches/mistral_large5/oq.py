@@ -24,12 +24,13 @@ from ... import oq
 from .config import ModelConfig, TextConfig, blocks_of_sublayers
 from .language import LanguageModel
 from .processing import tekken_tokenizer, write_processor_configs, write_tokenizer_files
-from .release import FUSED_PART, GDP_FUSIONS, MQA_FUSIONS, SUBLAYER, rename
+from .release import FUSED_PART, GDP_FUSIONS, MQA_FUSIONS, rename
 
 MODEL_TYPE = "mistral_large5"
 _PREFIX = "language_model."
 _DRAFT_PREFIX = _PREFIX + "mtp."
 _BLOCKS = _PREFIX + "model.layers."
+_SUBLAYER = re.compile(r"layers\.(\d+)\.(.+)")
 _MTP_LAYER = re.compile(r"mtp_layers\.(\d+)\.(.+)")
 _EXPERT = re.compile(r"experts\.(\d+)\.(w[12])\.weight")
 _ROUTED_UP = re.compile(re.escape(_BLOCKS) + r"\d+\.mlp\.switch_mlp\.w1")
@@ -201,7 +202,7 @@ def sanitizer(config, *, text_only):
                     )
                     out[name] = value
                 continue
-            if match := SUBLAYER.fullmatch(key):
+            if match := _SUBLAYER.fullmatch(key):
                 stem = f"{_PREFIX}model.layers.{blocks[int(match[1])]}"
             elif match := _MTP_LAYER.fullmatch(key):
                 stem = f"{_DRAFT_PREFIX}layers.{match[1]}"
@@ -250,7 +251,7 @@ def calibration_bytes(index, config):
     blocks = blocks_of_sublayers(config["text_config"]["hybrid_layer_pattern"])
     per_block, trunk = Counter(), 0
     for key, (_, _, start, end, _, _) in index._index.items():
-        if match := SUBLAYER.fullmatch(key):
+        if match := _SUBLAYER.fullmatch(key):
             per_block[blocks[int(match[1])]] += end - start
         elif key in _TOP and not _TOP[key].startswith("mtp."):
             trunk += end - start

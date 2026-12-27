@@ -3,7 +3,6 @@
 
 import re
 
-SUBLAYER = re.compile(r"layers\.(\d+)\.(.+)")
 FUSED_PART = re.compile(
     r"attention\.(wq|wk|wv|wo_gate|w_decay|w_beta|[qkv]_conv1d)\.weight"
 )
