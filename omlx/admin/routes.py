@@ -10254,6 +10254,7 @@ async def get_active_benchmark(is_admin: bool = Depends(require_admin)):
         "model_id": run.request.model_id,
         "context_profile": run.request.context_profile.value,
         "force_lm_engine": run.request.force_lm_engine,
+        "hold_other_requests": run.request.hold_other_requests,
         # Reconnecting tabs need this to restore the disabled-dropdown UI
         # state. Never expose base_url/api_key here — model_id already
         # carries the external model name.

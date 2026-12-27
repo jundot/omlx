@@ -1796,6 +1796,8 @@
   "bench.config.advanced_options": "Opções avançadas",
   "bench.config.force_lm_engine": "Forçar motor mlx-lm",
   "bench.config.force_lm_engine_hint": "Usar mlx-lm para este benchmark. Os rascunhadores VLM MTP são ignorados, então os resultados medem apenas a linha de base LM.",
+  "bench.config.hold_requests": "Reter outras solicitações",
+  "bench.config.hold_requests_hint": "Solicitações de API de outros clientes aguardam até o fim do benchmark. Clientes com tempo limite curto podem desistir.",
   "bench.config.external": "Use external OpenAI API endpoint",
   "bench.config.external_hint": "Benchmark a remote OpenAI-compatible /chat/completions endpoint instead of a local model. The endpoint must support streaming usage (stream_options.include_usage).",
   "bench.config.external_base_url": "Base URL",

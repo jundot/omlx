@@ -1796,6 +1796,8 @@
   "bench.config.advanced_options": "Erweiterte Optionen",
   "bench.config.force_lm_engine": "mlx-lm-Engine erzwingen",
   "bench.config.force_lm_engine_hint": "mlx-lm für diesen Benchmark verwenden. VLM-MTP-Draft-Modelle werden ignoriert, sodass die Ergebnisse die reine LM-Referenzleistung messen.",
+  "bench.config.hold_requests": "Andere Anfragen zurückhalten",
+  "bench.config.hold_requests_hint": "API-Anfragen anderer Clients warten, bis der Benchmark beendet ist. Clients mit kurzem Timeout brechen möglicherweise ab.",
   "bench.config.external": "Externen OpenAI-API-Endpunkt verwenden",
   "bench.config.external_hint": "Einen entfernten OpenAI-kompatiblen /chat/completions-Endpunkt statt eines lokalen Modells messen. Der Endpunkt muss Nutzungsdaten beim Streaming unterstützen (stream_options.include_usage).",
   "bench.config.external_base_url": "Basis-URL",

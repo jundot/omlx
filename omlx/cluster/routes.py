@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..exceptions import (
     InsufficientMemoryError,
     ModelBusyError,
+    ModelLoadingError,
     ModelNotFoundError,
     ModelTooLargeError,
     ModelUnavailableError,
@@ -3147,6 +3148,8 @@ async def load_cluster_deployment(deployment_id: str):
             status_code=409,
             detail="The model is already changing state; wait and try again.",
         ) from exc
+    except ModelLoadingError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (DistributedLaunchError, ModelUnavailableError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (ModelTooLargeError, InsufficientMemoryError) as exc:

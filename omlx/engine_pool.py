@@ -21,7 +21,9 @@ import logging
 import time
 import traceback
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -65,6 +67,7 @@ from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
+    EnginePoolError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -155,6 +158,14 @@ def _touch_gpu() -> None:
 # Stop keep-warm ticks after this long without requests, so an idle laptop
 # with a resident model still lets the GPU reach its idle power state.
 _GPU_KEEP_WARM_IDLE_WINDOW_S = 300.0
+
+_HOLD_UNLOAD_REASON = "held for a benchmark"
+
+# Set per HTTP request: its task, and a wait that returns once the client leaves.
+# Tasks spawned by a request inherit the value but outlive the response.
+client_disconnect_waiter: ContextVar[
+    tuple[asyncio.Task | None, Callable[[], Awaitable[None]]] | None
+] = ContextVar("client_disconnect_waiter", default=None)
 
 # Claude Desktop tier alias slots. When ``ClaudeCodeSettings.desktop_enabled``
 # is set, oMLX exposes these slot IDs as derived (non-persisted) model IDs
@@ -522,6 +533,8 @@ class EnginePool:
         self._failed_load_reclaim_tasks: set[asyncio.Task[None]] = set()
         self._failed_load_reclaim_task: asyncio.Task[None] | None = None
         self._shutting_down = False
+        # Holding task and the event it sets on release, see hold_requests().
+        self._request_hold: tuple[asyncio.Task | None, asyncio.Event] | None = None
         # Last logged forced-offload state per (model_id, kind).
         self._offload_warn_state: dict[tuple[str, str], bool] = {}
         # Idle GPU keep-warm ticker (see _touch_gpu). Configured by the server
@@ -3044,6 +3057,81 @@ class EnginePool:
             return True
         return bool(await reachable())
 
+    async def hold_requests(self) -> None:
+        """Make other tasks wait in get_engine() and unload every model.
+
+        Requests already running finish first. Call release_held_requests()
+        afterwards, also when this call fails or is cancelled.
+
+        Raises:
+            EnginePoolError: If the pool shuts down while waiting
+        """
+        self._request_hold = (asyncio.current_task(), asyncio.Event())
+        while True:
+            # A load that started before the hold owns or queues for the lock.
+            async with self._lock:
+                busy = [
+                    model_id
+                    for model_id, entry in self._entries.items()
+                    if entry.engine is not None or entry.is_loading
+                ]
+            if self._shutting_down:
+                raise EnginePoolError("The server is shutting down")
+            if not busy:
+                return
+            for model_id in busy:
+                entry = self._entries.get(model_id)
+                if entry and not (entry.is_loading or entry.pending_unload_reason):
+                    await self.request_unload(
+                        model_id, reason=_HOLD_UNLOAD_REASON, abort_active=False
+                    )
+            await asyncio.sleep(0.1)
+
+    def release_held_requests(self) -> None:
+        """Let the requests stopped by hold_requests() continue."""
+        if self._request_hold is None:
+            return
+        _, released = self._request_hold
+        self._request_hold = None
+        # A cancelled hold leaves markers that would reject the held requests.
+        for entry in self._entries.values():
+            if entry.pending_unload_reason == _HOLD_UNLOAD_REASON:
+                entry.pending_unload_reason = None
+                entry.pending_unload_allow_pinned = False
+        released.set()
+
+    async def _wait_while_held(self, model_id: str) -> None:
+        while self._request_hold is not None:
+            owner, released = self._request_hold
+            if owner is asyncio.current_task():
+                return
+            request_task, wait_for_disconnect = client_disconnect_waiter.get() or (
+                None,
+                None,
+            )
+            if request_task is not asyncio.current_task():
+                await released.wait()
+            else:
+                release = asyncio.create_task(released.wait())
+                disconnect = asyncio.create_task(wait_for_disconnect())
+                try:
+                    done, _ = await asyncio.wait(
+                        (release, disconnect), return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    release.cancel()
+                    disconnect.cancel()
+                if disconnect in done:
+                    raise ModelLoadingError(
+                        model_id,
+                        f"Model '{model_id}' was not loaded: the client disconnected",
+                    )
+            if self._shutting_down:
+                raise ModelLoadingError(
+                    model_id,
+                    f"Model '{model_id}' was not loaded: the server is shutting down",
+                )
+
     def _acquire_loaded_engine(
         self, model_id, force_lm, lease, runtime_settings, reload_failed=False
     ):
@@ -3136,6 +3224,7 @@ class EnginePool:
             force_lm = False
         reload_failed = await self._reloadable_failed_engine(model_id)
         await self._check_splash_launcher(model_id, runtime_settings)
+        await self._wait_while_held(model_id)
         ready = self._acquire_loaded_engine(
             model_id, force_lm, _lease, runtime_settings, reload_failed
         )
@@ -5302,6 +5391,7 @@ class EnginePool:
     async def shutdown(self) -> None:
         """Shutdown all engines gracefully."""
         self._shutting_down = True
+        self.release_held_requests()
         await self._stop_gpu_keep_warm()
         reclaim_tasks = tuple(self._failed_load_reclaim_tasks)
         for task in reclaim_tasks:

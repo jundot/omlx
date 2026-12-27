@@ -1796,6 +1796,8 @@
   "bench.config.advanced_options": "高级选项",
   "bench.config.force_lm_engine": "强制使用 mlx-lm 引擎",
   "bench.config.force_lm_engine_hint": "此基准测试使用 mlx-lm。VLM MTP 草稿模型将被忽略，结果仅衡量 LM 基线。",
+  "bench.config.hold_requests": "暂缓其他请求",
+  "bench.config.hold_requests_hint": "来自其他客户端的 API 请求会等到基准测试结束后再处理。超时时间较短的客户端可能会放弃。",
   "bench.config.external": "使用外部 OpenAI API 端点",
   "bench.config.external_hint": "对远程 OpenAI 兼容的 /chat/completions 端点进行基准测试，而非本地模型。端点必须支持流式使用（stream_options.include_usage）。",
   "bench.config.external_base_url": "基础 URL",
