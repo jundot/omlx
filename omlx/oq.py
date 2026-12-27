@@ -38,6 +38,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
+    from mlx_vlm.models import kolibri1
 
     from omlx import oq_sensitivity
     from omlx.oqh import format as oqh_format
@@ -1543,6 +1544,10 @@ def _build_quant_plan(
 
     layer_scores = config.get("_oq_sensitivity_map") or {}
     max_layer_score = max(layer_scores.values(), default=0.0)
+    by_sensitivity = sorted(
+        named_shapes.items(),
+        key=lambda item: -layer_scores.get(str(_extract_layer_index(item[0])), 0.0),
+    )
 
     total_params = 0
     expert_params = 0
@@ -1613,7 +1618,7 @@ def _build_quant_plan(
     # keeps q/k/v at one width for the fused projection kernels.
     if not is_moe and base_bits >= 3:
         global_layers = _global_attention_layers(config)
-        for path, shape in named_shapes.items():
+        for path, shape in by_sensitivity:
             if path in boost_map or path in fixed_overrides:
                 continue
             match = _GLOBAL_ATTENTION_RE.search(path)
@@ -1713,7 +1718,7 @@ def _build_quant_plan(
     # adequate precision even at aggressive base bits (e.g. oQ2 base=2).
     # Each floor boost is checked against hard_cap to avoid overshooting.
     floor_config = {**config, "_oq_use_budget_plan": False, "_oq_boost_map": {}}
-    for path, shape in named_shapes.items():
+    for path, shape in by_sensitivity:
         if path in boost_map or path in fixed_overrides:
             continue
         if _is_routed_expert(path):
@@ -5036,6 +5041,8 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "kolibri1":
+        return kolibri1.Model(kolibri1.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":
         return ernie5_5_oq.sanitizer(config)
     if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
@@ -7168,6 +7175,7 @@ _OQE_REFINE_SHRINK = 3.0
 _OQE_REFINE_SWEEPS = 4
 _OQE_REFINE_PASSES = 2
 _OQE_REFINE_CHUNK_ELEMS = 1 << 26
+_OQE_REFINE_PANEL_COLS = 1024
 
 # One thread per (row, group); r is the group's slice of (W_hat - W) @ H.
 _CODE_REFINE_SOURCE = """
@@ -7242,13 +7250,18 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
     last = before
     for _ in range(_OQE_REFINE_SWEEPS):
         blocks = []
+        p0, deltas = 0, []
         for g in range(n_in // group_size):
             c0, c1 = g * group_size, (g + 1) * group_size
+            r_group = r[..., c0:c1]
+            if deltas:
+                panel = mx.concatenate(deltas, axis=-1)
+                r_group = r_group + panel @ h[:, p0:c0, c0:c1]
             new_codes, delta = kernel(
                 inputs=[
                     codes[..., c0:c1].reshape(n_exp * n_rows, group_size),
                     scales[..., g].reshape(n_exp * n_rows),
-                    r[..., c0:c1].reshape(n_exp * n_rows, group_size),
+                    r_group.reshape(n_exp * n_rows, group_size),
                     h[:, c0:c1, c0:c1],
                 ],
                 template=[
@@ -7263,10 +7276,12 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
                 output_shapes=[(n_exp * n_rows, group_size)] * 2,
                 output_dtypes=[mx.float32, mx.float32],
             )
-            r = r + delta.reshape(n_exp, n_rows, group_size) @ h[:, c0:c1, :]
+            deltas.append(delta.reshape(n_exp, n_rows, group_size))
             blocks.append(new_codes.reshape(n_exp, n_rows, group_size))
-            if g % 8 == 7:
+            if c1 % _OQE_REFINE_PANEL_COLS == 0 or c1 == n_in:
+                r = r + mx.concatenate(deltas, axis=-1) @ h[:, p0:c1, :]
                 mx.eval(r, blocks)
+                p0, deltas = c1, []
         codes = mx.concatenate(blocks, axis=-1)
         objective = mx.sum((s_full * codes + b_full - w) * r).item()
         done = last - objective <= 1e-4 * abs(before)
@@ -10289,7 +10304,13 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type not in ("glm5_next", "flint", "muse_glimmer", *_HY_V4_MODEL_TYPES):
+    if model_type not in (
+        "glm5_next",
+        "flint",
+        "kolibri1",
+        "muse_glimmer",
+        *_HY_V4_MODEL_TYPES,
+    ):
         return False
     language_model = getattr(model, "language_model", None)
     core = getattr(language_model, "model", None)

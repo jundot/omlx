@@ -629,12 +629,18 @@ def _indexer_head_reduce(scores, weights, scale):
 
 
 @partial(mx.compile, shapeless=True)
-def _split_softmax(log_normalizer, logits_a, logits_b, sinks=None):
+def _softmax_weights(log_normalizer, logits, sinks=None):
     if sinks is not None:
         log_normalizer = mx.logaddexp(log_normalizer, sinks)
-    weights_a = mx.exp(logits_a - log_normalizer)
-    weights_b = mx.exp(logits_b - log_normalizer)
-    return weights_a, weights_b
+    return mx.exp(logits - log_normalizer)
+
+
+def _split_softmax(log_normalizer, logits_a, logits_b, sinks=None):
+    # mlx: a shapeless compile binds two outputs traced at one shape to one shape.
+    return (
+        _softmax_weights(log_normalizer, logits_a, sinks),
+        _softmax_weights(log_normalizer, logits_b, sinks),
+    )
 
 
 @mx.compile
