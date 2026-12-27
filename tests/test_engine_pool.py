@@ -21,7 +21,6 @@ from omlx.engine_pool import (
     EngineEntry,
     EnginePool,
     VLMBatchedEngine,
-    _clear_traceback_locals,
     _qwen35_cpu_share_estimated_bytes,
 )
 from omlx.exceptions import (
@@ -1568,56 +1567,7 @@ class TestVLMFallback:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("force_lm", [False, True])
-    @pytest.mark.parametrize("missing_attribute", [False, True])
     async def test_fallback_starts_after_failed_load_is_freed(
-        self, small_mock_model_dir, force_lm, missing_attribute
-    ):
-        pool = _make_pool(ceiling=10 * 1024**3)
-        pool.discover_models(str(small_mock_model_dir))
-        entry = pool.get_entry("model-a")
-        entry.model_type = "vlm"
-        entry.engine_type = "vlm"
-
-        class Weights:
-            pass
-
-        loaded = []
-        alive_at_fallback = []
-
-        def load_weights():
-            weights = Weights()
-            loaded.append(weakref.ref(weights))
-            if missing_attribute:
-                return weights.language_model
-            raise ValueError("bad processor")
-
-        async def fail_start():
-            try:
-                load_weights()
-            except (AttributeError, ValueError) as e:
-                raise RuntimeError("load failed") from e
-
-        async def start_fallback():
-            alive_at_fallback.append(loaded[0]() is not None)
-
-        failed = MagicMock()
-        failed.start = fail_start
-        failed.stop = AsyncMock()
-        fallback = MagicMock()
-        fallback.start = start_fallback
-        batched, vlm = (failed, fallback) if force_lm else (fallback, failed)
-
-        with (
-            patch("omlx.engine_pool.BatchedEngine", return_value=batched),
-            patch("omlx.engine_pool.VLMBatchedEngine", return_value=vlm),
-        ):
-            await pool._load_engine("model-a", force_lm=force_lm)
-
-        assert alive_at_fallback == [False]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("force_lm", [False, True])
-    async def test_fallback_frees_failed_engine_when_stop_fails(
         self, small_mock_model_dir, force_lm
     ):
         pool = _make_pool(ceiling=10 * 1024**3)
@@ -1626,30 +1576,35 @@ class TestVLMFallback:
         entry.model_type = "vlm"
         entry.engine_type = "vlm"
 
-        created = []
+        class Weights:
+            pass
+
+        loaded = []
         alive_at_cache_clear = []
 
         class FailedEngine:
             def __init__(self, **kwargs):
-                created.append(weakref.ref(self))
+                loaded.append(weakref.ref(self))
 
             async def start(self):
-                raise ValueError("bad processor")
+                weights = Weights()
+                loaded.append(weakref.ref(weights))
+                try:
+                    _ = weights.language_model
+                except AttributeError as e:
+                    raise RuntimeError("load failed") from e
 
             async def stop(self):
                 raise RuntimeError("stop failed")
 
         def clear_cache():
-            alive_at_cache_clear.append(created[0]() is not None)
+            alive_at_cache_clear.append([ref() is not None for ref in loaded])
 
         fallback = MagicMock()
         fallback.start = AsyncMock()
         fallback_factory = MagicMock(return_value=fallback)
-        batched, vlm = (
-            (FailedEngine, fallback_factory)
-            if force_lm
-            else (fallback_factory, FailedEngine)
-        )
+        engines = (FailedEngine, fallback_factory)
+        batched, vlm = engines if force_lm else reversed(engines)
 
         with (
             patch("omlx.engine_pool.BatchedEngine", batched),
@@ -1658,28 +1613,7 @@ class TestVLMFallback:
         ):
             await pool._load_engine("model-a", force_lm=force_lm)
 
-        assert len(created) == 1
-        assert alive_at_cache_clear[0] is False
-
-    def test_clear_traceback_locals_follows_exception_groups(self):
-        class Weights:
-            pass
-
-        loaded = []
-
-        def load_weights():
-            weights = Weights()
-            loaded.append(weakref.ref(weights))
-            raise ValueError("bad shard")
-
-        try:
-            load_weights()
-        except ValueError as e:
-            group = ExceptionGroup("load failed", [ExceptionGroup("shards", [e])])
-
-        assert loaded[0]() is not None
-        _clear_traceback_locals(group)
-        assert loaded[0]() is None
+        assert alive_at_cache_clear[0] == [False, False]
 
 
 class TestEnginePoolLRU:

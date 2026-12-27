@@ -363,8 +363,6 @@ def _clear_traceback_locals(exc: BaseException) -> None:
             traceback.clear_frames(current.__traceback__)
             if isinstance(current, AttributeError):
                 current.obj = None
-            if isinstance(current, BaseExceptionGroup):
-                pending += current.exceptions
             pending += (current.__cause__, current.__context__)
 
 
