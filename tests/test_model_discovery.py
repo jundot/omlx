@@ -1004,6 +1004,35 @@ class TestEstimateModelSize:
         # 3000 bytes + 5% overhead
         assert size == int(3000 * 1.05)
 
+    @pytest.mark.parametrize(
+        "files,expected_bytes",
+        [
+            (
+                {
+                    "consolidated.safetensors": 10_000,
+                    "model-00001-of-00002.safetensors": 1_000,
+                    "model-00002-of-00002.safetensors": 2_000,
+                },
+                3_000,
+            ),
+            ({"consolidated.safetensors": 5_000}, 5_000),
+            (
+                {
+                    "consolidated-00001-of-00002.safetensors": 1_000,
+                    "consolidated-00002-of-00002.safetensors": 2_000,
+                },
+                3_000,
+            ),
+        ],
+    )
+    def test_estimate_ignores_only_duplicate_consolidated_safetensors(
+        self, tmp_path, files, expected_bytes
+    ):
+        for name, size in files.items():
+            (tmp_path / name).write_bytes(b"0" * size)
+
+        assert estimate_model_size(tmp_path) == int(expected_bytes * 1.05)
+
     def test_estimate_from_single_safetensors(self, tmp_path):
         """Test size estimation from single safetensors file."""
         (tmp_path / "model.safetensors").write_bytes(b"0" * 5000)
@@ -2595,6 +2624,16 @@ class TestTextOnlySizeEstimation:
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         assert _vision_weight_bytes(tmp_path) == 51200 + 5120
 
+    def test_vision_weight_bytes_default_includes_consolidated(self, tmp_path):
+        _write_safetensors(
+            tmp_path / "model.safetensors",
+            {"language_model.layers.0.w": ("F16", [1000, 256])},
+        )
+        _write_safetensors(tmp_path / "consolidated.safetensors", self._TENSORS)
+
+        # DecisionBackbone uses the default call to choose its loader.
+        assert _vision_weight_bytes(tmp_path) == 51200 + 5120
+
     @pytest.mark.parametrize(
         "family,expected",
         [("muse_glimmer", 120), ("muse_spark", 28), ("mistral_large5", 28)],
@@ -2619,10 +2658,28 @@ class TestTextOnlySizeEstimation:
         assert entry.estimated_size - entry.text_only_size == int(expected * 1.05)
         assert _vision_weight_bytes(model) == 28
 
-    def test_text_only_estimate_subtracts_vision(self, tmp_path):
-        _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "model.safetensors",
+            "consolidated.safetensors",
+            "consolidated-00001-of-00001.safetensors",
+        ],
+    )
+    def test_text_only_estimate_subtracts_vision(self, tmp_path, filename):
+        _write_safetensors(tmp_path / filename, self._TENSORS)
         full = estimate_model_size(tmp_path)
         text_only = estimate_text_only_model_size(tmp_path)
+        assert text_only == full - int((51200 + 5120) * 1.05)
+        assert 0 < text_only < full
+
+    def test_text_only_estimate_ignores_consolidated_duplicate(self, tmp_path):
+        _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
+        _write_safetensors(tmp_path / "consolidated.safetensors", self._TENSORS)
+
+        full = estimate_model_size(tmp_path)
+        text_only = estimate_text_only_model_size(tmp_path)
+
         assert text_only == full - int((51200 + 5120) * 1.05)
         assert 0 < text_only < full
 
