@@ -12446,6 +12446,13 @@ def _refine_slots(
         collector.begin_forward()
         held[id(block)] = (collector, complete)
         return
+    # mlx: release unrefined Engram table before writer.process() allocates trellis buffers.
+    engram = getattr(block, "engram_layer", None)
+    engram_emb = getattr(engram, "multi_head_embedding", None)
+    if engram_emb is not None:
+        _release_weights(engram_emb)
+        mx.synchronize()
+        mx.clear_cache()
     if complete:
         writer.process(collector, modules, stats)
     else:

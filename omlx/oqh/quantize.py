@@ -117,6 +117,16 @@ class Job:
         self.e, self.n, self.k = wr.shape
         self.scale = _row_scales(wr)
         mx.eval(wr, self.scale)
+        zero_slices = mx.all(self.scale == 0, axis=-1)
+        if bool(mx.any(zero_slices).item()):
+            live_input = mx.max(mx.abs(w), axis=(1, 2)) > 1e-4
+            corrupted = zero_slices & live_input
+            if bool(mx.any(corrupted).item()):
+                n_bad = int(mx.sum(corrupted).item())
+                raise RuntimeError(
+                    f"oQh trellis {code}: {n_bad}/{self.e} non-zero slices collapsed "
+                    "to all-zero scales after basis rotation (likely Metal memory pressure)"
+                )
         self._inv = mx.where(self.scale > 0, 1.0 / self.scale, 0.0)[:, :, None]
         self.states, self.fines = [], []
         self._steps = self._blocks(wr, u, ub)

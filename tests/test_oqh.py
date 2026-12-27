@@ -2764,3 +2764,16 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+
+def test_job_rejects_zeroed_scales_for_nonzero_weights(monkeypatch):
+    w = mx.ones((2, 128, 128), dtype=mx.float32) * 0.02
+    ineg = quantize.negative_signs("test.in", 128)
+    oneg = np.stack([quantize.negative_signs(f"test.out.{e}", 128) for e in range(2)])
+    grams = mx.broadcast_to(mx.eye(128, dtype=mx.float32)[None], (2, 128, 128))
+    factors = quantize.factor(grams, ineg)
+    monkeypatch.setattr(
+        quantize, "stored_basis", lambda w, *a, **kw: mx.zeros_like(w)
+    )
+    with pytest.raises(RuntimeError, match="collapsed to all-zero scales"):
+        quantize.Job("t4", w, ineg, oneg, factors, lambda _: None)
