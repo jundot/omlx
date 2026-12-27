@@ -386,7 +386,7 @@ def tune_execution_settings(
         ring_connections_per_ip=connections,
         tuning_reason=(
             f"{settings.profile} profile auto-tuned for {tier}; "
-            f"minimum stage headroom {minimum_headroom / _GIB:.2f} GB; "
+            f"minimum stage headroom {minimum_headroom / _GIB:.2f} GiB; "
             "prompt cache byte budget disabled"
         ),
     )

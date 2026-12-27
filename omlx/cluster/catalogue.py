@@ -254,7 +254,7 @@ def _closest_failure(
     amount = shortfall / 1024**3
     topology = "one Mac" if used == 1 else f"a {used}-Mac {strategy} plan"
     reason = (
-        f"Needs at least {amount:.1f} GB more usable model memory for "
+        f"Needs at least {amount:.1f} GiB more usable model memory for "
         f"{topology} at the minimum {_MIN_CONTEXT_TOKENS:,}-token context."
     )
     return reason, shortfall, strategy, used

@@ -174,7 +174,7 @@ WORKSTATION = NodeRole(
     summary="You work on this Mac while it serves",
     detail=(
         "Hold half this Mac back so your browser, editor and everything else "
-        "stay responsive while a rank runs — at least 32 GB, and more on a "
+        "stay responsive while a rank runs — at least 32 GiB, and more on a "
         "large machine because getting a stage in costs more than holding it. "
         "A model that fills a laptop wins every contention against the person "
         "using it, and macOS starts swapping under you. This costs the cluster "
@@ -295,12 +295,12 @@ class NodeBudgetSuggestion:
             "metal_cap": "what the GPU can address",
         }.get(self.capacity_source, "installed RAM (GPU cap unreadable)")
         line = (
-            f"{self.usable_bytes / GiB:.0f} GB for the cluster "
-            f"of {self.capacity_bytes / GiB:.0f} GB {where}"
+            f"{self.usable_bytes / GiB:.0f} GiB for the cluster "
+            f"of {self.capacity_bytes / GiB:.0f} GiB {where}"
         )
         if self.role == WORKSTATION.key:
             line += (
-                f", leaving {self.reserve_bytes / GiB:.0f} GB for your work "
+                f", leaving {self.reserve_bytes / GiB:.0f} GiB for your work "
                 "and for the load's peak"
             )
         return line

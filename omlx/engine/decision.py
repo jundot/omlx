@@ -27,6 +27,7 @@ from ..models.decision import PrefixCache
 from ..models.hindsight import HindsightModel
 from ..models.openjev import OpenJevModel
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
+from ..otel import genai_engine_span
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
 
@@ -131,6 +132,7 @@ class DecisionEngine(BaseNonStreamingEngine):
         model = self._require_model()
         return await asyncio.to_thread(model.encode, request, truncate)
 
+    @genai_engine_span("systemone")
     async def systemone(self, plan: Any) -> dict:
         """Run an encoded request and return ``answers`` and ``input_tokens``."""
         model = self._require_model()
