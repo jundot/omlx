@@ -76,6 +76,36 @@ def test_incomplete_or_invalid_envelope_does_not_stop(text):
         assert not final.tool_calls
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        CALL.replace(
+            '<｜DSML｜ invoke name="get">',
+            '<｜DSML｜ invoke>\n<｜DSML｜ invoke name="get">',
+        ),
+        CALL.replace(
+            Tokenizer.tool_call_start,
+            Tokenizer.tool_call_start + "\n" + Tokenizer.tool_call_start,
+        ),
+    ],
+)
+def test_repeated_opener_lines_before_call_are_recovered(text):
+    for split in range(len(text) + 1):
+        visible, stops, final = replay(text, split)
+        assert visible == "", split
+        assert any(stops), split
+        assert final.finish_reason == "tool_calls"
+        assert [json.loads(call["arguments"]) for call in final.tool_calls] == [
+            {"city": "서울"}
+        ]
+    tools = [{"type": "function", "function": {"name": "get"}}]
+    result = extract_tool_calls_with_thinking("", text, Tokenizer({}), tools)
+    assert result.parse_errors == ()
+    assert [json.loads(call.function.arguments) for call in result.tool_calls] == [
+        {"city": "서울"}
+    ]
+
+
 def test_http_extraction_does_not_promote_reasoning_calls():
     tools = [{"type": "function", "function": {"name": "get"}}]
     result = extract_tool_calls_with_thinking(CALL, "Answer", Tokenizer({}), tools)

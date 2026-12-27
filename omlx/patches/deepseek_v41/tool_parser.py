@@ -7,6 +7,24 @@ from .encoding import parse_message_from_completion_text
 
 tool_call_start = "<｜DSML｜ calls>"
 tool_call_end = "</｜DSML｜ calls>"
+_INVOKE_OPEN = "<｜DSML｜ invoke"
+_BARE_INVOKE = _INVOKE_OPEN + ">"
+
+
+def _strip_repeated_openers(text):
+    # The model sometimes repeats an opener line before the first call; the
+    # official parser rejects the whole block on that line.
+    while True:
+        text = text.lstrip()
+        rest = text[len(tool_call_start) :]
+        if text.startswith(tool_call_start):
+            text = rest
+            continue
+        rest = text[len(_BARE_INVOKE) :]
+        if text.startswith(_BARE_INVOKE) and rest.lstrip().startswith(_INVOKE_OPEN):
+            text = rest
+            continue
+        return text.rstrip()
 
 
 def parse_tool_call(text, tools=None):
@@ -14,7 +32,7 @@ def parse_tool_call(text, tools=None):
         "\n\n"
         + tool_call_start
         + "\n"
-        + text.strip()
+        + _strip_repeated_openers(text)
         + "\n"
         + tool_call_end
         + "<｜end▁of▁sentence｜>",
