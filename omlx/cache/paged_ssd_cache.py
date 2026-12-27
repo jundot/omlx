@@ -2334,11 +2334,7 @@ class PagedSSDCacheManager(CacheManager):
     def _hot_cache_get(
         self, block_hash: bytes, skip_rotating: bool = False
     ) -> dict | None:
-        """Get entry from hot cache, updating LRU order. Returns None on miss.
-
-        An entry promoted without its rotating windows is a miss unless
-        ``skip_rotating`` is set: only its SSD file holds them.
-        """
+        """Get entry from hot cache, updating LRU order. Returns None on miss."""
         with self._hot_cache_lock:
             entry = self._hot_cache.get(block_hash)
             if entry is None or (entry.get("rotating_on_ssd") and not skip_rotating):
@@ -2373,8 +2369,6 @@ class PagedSSDCacheManager(CacheManager):
         metadata: PagedSSDBlockMetadata,
     ) -> bool:
         """Promote a block loaded from SSD into the hot cache.
-
-        Tensors that the load skipped are None and keep an empty stub.
 
         Returns True when the entry was retained, False on failure.
         """
@@ -3778,7 +3772,7 @@ class PagedSSDCacheManager(CacheManager):
             if block_hash in self._hot_cache:
                 hot_entry = self._hot_cache[block_hash]
                 if hot_entry.get("rotating_on_ssd"):
-                    hot_entry = None  # The index no longer has its SSD file.
+                    hot_entry = None
 
         if hot_entry is not None:
             hot_metadata = hot_entry.get("block_metadata")
@@ -4391,8 +4385,6 @@ class PagedSSDCacheManager(CacheManager):
 
         Args:
             tensors_raw: Dict of {name: (raw_bytes, dtype_str, shape)}.
-            skip_rotating_types: Layer cache types of a block whose rotating
-                windows come back as None. ``(1,)`` placeholders are kept.
 
         Returns:
             Dict of {name: mx.array} with correct dtypes and shapes.

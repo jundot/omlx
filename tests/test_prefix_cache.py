@@ -5515,8 +5515,10 @@ def test_branch_restores_the_window_of_a_block_promoted_without_it(
 
     restored, _ = _restore(cache, total, "promote")
     _assert_restored_windows(restored, total)
-    # Two float32 tensors of 2 heads x 8 dims: every KV slice, one window.
-    assert ssd.get_stats().hot_cache_size_bytes == 2 * (total + ROTATING_MAX) * 64
+    bytes_per_token = _position_kv(1)[0].nbytes * 2
+    assert (
+        ssd.get_stats().hot_cache_size_bytes == (total + ROTATING_MAX) * bytes_per_token
+    )
 
     table, _ = cache.fetch_cache("hashes", list(range(total)) + [99])
     for number in lost_blocks:
@@ -5529,9 +5531,12 @@ def test_branch_restores_the_window_of_a_block_promoted_without_it(
     _assert_restored_windows(restored, tokens)
 
     _store_windows(cache, "store again")
-    restored, restored_tokens = _restore(cache, 3 * BLOCK_SIZE, "branch again")
-    assert restored_tokens == 3 * BLOCK_SIZE
-    _assert_restored_windows(restored, 3 * BLOCK_SIZE)
+    for blocks in (3, 2):
+        restored, restored_tokens = _restore(
+            cache, blocks * BLOCK_SIZE, f"branch again at {blocks}"
+        )
+        assert restored_tokens == blocks * BLOCK_SIZE
+        _assert_restored_windows(restored, blocks * BLOCK_SIZE)
     ssd.close()
 
 

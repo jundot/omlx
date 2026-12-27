@@ -3211,11 +3211,6 @@ class BlockAwarePrefixCache(CacheManager):
         layer_cache_types: list[str],
         promote_to_hot_cache: bool,
     ) -> None:
-        """Load the rotating windows of the block a restore ends on.
-
-        Blocks before the last requested one were loaded without them. A shorter
-        chain, or a last block with placeholders, ends on one of those.
-        """
         stateful = [
             i
             for i, kind in enumerate(layer_cache_types)
@@ -3228,8 +3223,6 @@ class BlockAwarePrefixCache(CacheManager):
             for i in stateful
             if CacheTypeRegistry.is_rotating_family(layer_cache_types[i])
         ]
-        if not rotating:
-            return
         for idx in range(len(all_block_data) - 1, -1, -1):
             block_data = all_block_data[idx]
             if any(self._is_placeholder_state(block_data[i]) for i in stateful):
@@ -3243,6 +3236,10 @@ class BlockAwarePrefixCache(CacheManager):
             if loaded is not None:
                 all_block_data[idx] = list(loaded)
                 return
+            self.paged_cache.cached_block_hash_to_block.pop(
+                block.block_hash, block.block_id
+            )
+            self.paged_cache._notify_hash_dropped(block.block_hash)
             for i in rotating:
                 block_data[i] = (mx.zeros((1,)), mx.zeros((1,)))
 
