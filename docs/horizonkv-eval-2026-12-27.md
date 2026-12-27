@@ -67,6 +67,44 @@ sustained battery above is the authoritative decode measurement.
 | 1M on 48 GB | Memory-feasible by extrapolation (~47 min prefill, 10.7 GiB NVMe); stock 1M needs 57.6 GiB and does not fit. Not yet run end-to-end |
 | Speedup everywhere | No — prefill is 0.5x-0.85x of stock; the win region is 256K+ and multi-session |
 
+## Porting considerations
+
+Asked explicitly afterwards: would a port lose vision or PLE support? No.
+
+- HKV only rewires the KV path of the 10 full-attention layers. The vision tower sits
+  outside the KV path (image tokens are plain embeddings by the time they are cached),
+  and PLE acts in the residual stream — both are orthogonal to it. The vision strip in
+  this evaluation was purely a standalone mlx-lm strict-loading workaround; omlx has its
+  own loader and would use the multimodal checkpoint as is.
+- PLE composes with `qwen4_ple_ssd_offload`: PLE uses per-step row gathers, HKV uses
+  block direct I/O — functionally independent, sharing NVMe bandwidth only.
+- The real porting boundary is elsewhere: the DFlash/MTP verify path must be adapted to
+  HKV's S>1 scoring (good news: HKV's S>1 prefill scoring is exact per query; the
+  approximation only enters the S==1 decode refresh), and Muse Glimmer (QAD/GDN) is
+  unsupported upstream — Qwen4 first.
+
+## Full cost accounting if ported
+
+| Category | Cost |
+| --- | --- |
+| Quality | int8 + refresh approximation noise is real (cosine 0.974; upstream KL 0.03-0.045, ~90% top-1 agreement). Needle tests pass, but outputs are not lossless |
+| Latency | Prefill slower (see below); decode only usable with refresh_interval 16/32 + async prefetch; a new interference source — NVMe refresh bursts during one session's decode contend with other requests' prefill/verify on the shared SSD (the class of problem PR #7021 just fixed) |
+| Resources | Cold tier is strictly O(T) on disk (~10.9 KiB/token; a 256K session writes 2.7 GiB) — it eats into the 50 GB SSD cache budget and consumes SSD write endurance continuously on a multi-session server |
+| Engineering | A new subsystem (own Metal kernels, NVMe archive, session persistence) to align with omlx prefix cache, scheduler, memory guard and DFlash verify; upstream is fast-moving single-author (v0.2.1 -> v0.3.0 shipped a silent token-loss bug for default GQA modes). Needs an issue/discussion first per CONTRIBUTING.md |
+
+## Context below 147K gets slower
+
+- Prefill: every request pays — TTFT roughly +18% at 128K (0.85x) and +90% at 64K
+  (0.52x). Whole-prompt coding requests hurt most; short prefix-cache-hit increments
+  least.
+- Decode: there is a crossover around 100-150K. Upstream's own 64K receipt has stock
+  faster (65.9 vs 56.8 tok/s); from ~128K up, HKV wins on this machine (55-57 tok/s vs
+  ~32, cold working set only ~51 MiB instead of a full-KV scan per step).
+- Production memory accounting: omlx serves this checkpoint with PLE SSD-offloaded, so
+  production stock peaks are ~11.19 GiB lower than this benchmark's stock numbers —
+  stock at 256K is ~27.8 GiB on this 48 GB machine. Below 147K, HKV's memory advantage
+  over stock is effectively zero, while all costs above are immediate.
+
 ## Why not integrating now
 
 - omlx serving profiles live at 64K-147K context, where stock prefill is faster and the
