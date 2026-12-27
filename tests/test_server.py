@@ -201,7 +201,7 @@ class _PrefillingChatEngine:
             self.closed = True
 
 
-async def _chat_stream_payloads(engine, return_progress):
+async def _chat_stream_payloads(engine, return_progress, stream_options=None):
     from omlx.api.openai_models import ChatCompletionRequest, Message
     from omlx.server import stream_chat_completion
 
@@ -210,6 +210,7 @@ async def _chat_stream_payloads(engine, return_progress):
         messages=[Message(role="user", content="hello")],
         stream=True,
         return_progress=return_progress,
+        stream_options=stream_options,
     )
     payloads = []
     async for chunk in stream_chat_completion(
@@ -275,6 +276,84 @@ async def test_chat_stream_without_return_progress_is_unchanged(monkeypatch):
 
     assert not any("prompt_progress" in p for p in payloads)
     assert "_request_id" not in engine.kwargs
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_generation_progress_before_buffered_text():
+    async def stream_chat(**kwargs):
+        for count, start, end in [
+            (0, 9.0, 9.0),
+            (1, 10.0, 10.0),
+            (4, 10.25, 10.25),
+            (8, 10.375, 10.5),
+            (8, 11.0, 11.0),
+        ]:
+            yield GenerationOutput(
+                text="",
+                prompt_tokens=12,
+                completion_tokens=count,
+                generated_at=start,
+                generated_until=end,
+                finished=False,
+            )
+        yield GenerationOutput(
+            text="hi",
+            new_text="hi",
+            prompt_tokens=12,
+            completion_tokens=9,
+            generated_at=11.25,
+        )
+
+    engine = SimpleNamespace(tokenizer=None, stream_chat=stream_chat)
+    options = {"include_usage": True}
+    plain = await _chat_stream_payloads(engine, True, options)
+    assert all("generation_progress" not in p for p in plain)
+
+    options["include_generation_progress"] = True
+    payloads = await _chat_stream_payloads(engine, True, options)
+    frames = [p for p in payloads if "generation_progress" in p]
+    assert [p["generation_progress"] for p in frames] == [
+        {"processed": 1, "time_ms": 0},
+        {"processed": 8, "time_ms": 500},
+    ]
+    for p in frames:
+        assert p["id"] == "cc-1"
+        assert p["model"] == "model"
+        assert p["object"] == "chat.completion.chunk"
+        assert p["choices"] == [{"index": 0, "delta": {}}]
+    assert payloads[2]["prompt_progress"]["processed"] == 12
+    assert payloads[3:5] == frames
+    assert payloads[5]["choices"][0]["delta"] == {"content": "hi"}
+    assert payloads[-2]["choices"][0]["finish_reason"] == "stop"
+    assert [p["usage"]["completion_tokens"] for p in payloads if "usage" in p] == [9]
+
+
+@pytest.mark.asyncio
+async def test_completion_stream_generation_progress_without_usage_or_prefill():
+    async def stream_generate(**kwargs):
+        yield GenerationOutput(
+            text="a", new_text="a", completion_tokens=1, finished=False
+        )
+        yield GenerationOutput(text="ab", new_text="b", completion_tokens=2)
+
+    engine = SimpleNamespace(tokenizer=None, stream_generate=stream_generate)
+    request = srv.CompletionRequest(
+        model="model",
+        prompt="hello",
+        stream=True,
+        stream_options={"include_generation_progress": True},
+    )
+    chunks = [
+        json.loads(chunk.removeprefix("data: "))
+        async for chunk in srv.stream_completion(
+            engine, "hello", request, prompt_token_ids=[], response_id="cmpl-1"
+        )
+        if chunk.strip() != "data: [DONE]"
+    ]
+    assert chunks[0]["id"] == "cmpl-1"
+    assert chunks[0]["object"] == "text_completion"
+    assert chunks[0]["generation_progress"] == {"processed": 1, "time_ms": 0}
+    assert [p["choices"][0]["text"] for p in chunks] == ["", "a", "b"]
 
 
 @pytest.mark.asyncio

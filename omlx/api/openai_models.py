@@ -325,6 +325,10 @@ class StreamOptions(BaseModel):
     """Options for streaming responses."""
 
     include_usage: bool = False
+    include_generation_progress: bool = Field(
+        default=False,
+        description="Stream cumulative completion token counts during generation.",
+    )
 
 
 def _check_ngram_window(size: int | None, window: int | None) -> None:

@@ -3162,6 +3162,34 @@ class _PromptProgress:
     time_ms: int
 
 
+@dataclass
+class _GenerationProgress:
+    started_at: float | None = None
+    processed: int = 0
+    next_ms: int = 0
+
+    def sample(self, output: GenerationOutput) -> dict[str, int] | None:
+        if output.finished or output.completion_tokens <= self.processed:
+            return None
+
+        # A coalesced output spans the first and last token it contains.
+        start = output.generated_at
+        if start is None:
+            start = time.perf_counter()
+        if self.started_at is None:
+            self.started_at = (
+                output.first_token_at if output.first_token_at is not None else start
+            )
+        end = output.generated_until if output.generated_until is not None else start
+        elapsed_ms = int((end - self.started_at) * 1000)
+        if elapsed_ms < self.next_ms:
+            return None
+
+        self.processed = output.completion_tokens
+        self.next_ms = elapsed_ms + 500
+        return {"processed": self.processed, "time_ms": elapsed_ms}
+
+
 async def _with_prompt_progress(
     outputs: AsyncIterator[GenerationOutput],
     request_id: str,
@@ -6549,6 +6577,9 @@ async def stream_completion(
         gen_kwargs["thinking_budget"] = thinking_budget
     if inference_request_id is not None:
         gen_kwargs["_request_id"] = inference_request_id
+    generation = None
+    if request.stream_options and request.stream_options.include_generation_progress:
+        generation = _GenerationProgress()
     progress_request_id = None
     if request.return_progress:
         # The engine keys the prefill tracker by this id.
@@ -6604,6 +6635,17 @@ async def stream_completion(
             if first_token_time is None and output.new_text:
                 first_token_time = time.perf_counter()
             last_output = output
+
+            if generation and (progress := generation.sample(output)):
+                data = {
+                    "id": response_id,
+                    "object": "text_completion",
+                    "created": int(time.time()),
+                    "model": request.model,
+                    "choices": [{"index": 0, "text": "", "finish_reason": None}],
+                    "generation_progress": progress,
+                }
+                yield f"data: {json.dumps(data)}\n\n"
 
             chunk_text = output.new_text
             if pending_think_prefix_strip and chunk_text:
@@ -7154,6 +7196,9 @@ async def stream_chat_completion(
             thinking_filter = _thinking_filter
         else:
             stream_content = False
+    generation = None
+    if request.stream_options and request.stream_options.include_generation_progress:
+        generation = _GenerationProgress()
     progress_request_id = None
     if request.return_progress:
         # The engine keys the prefill tracker by this id.
@@ -7189,6 +7234,16 @@ async def stream_chat_completion(
                     # exact API-observation time. Never substitute end-of-turn.
                     first_token_time = time.perf_counter()
             last_output = output
+            if generation and (progress := generation.sample(output)):
+                progress_chunk = ChatCompletionChunk(
+                    id=response_id,
+                    model=request.model,
+                    choices=[
+                        ChatCompletionChunkChoice(delta=ChatCompletionChunkDelta())
+                    ],
+                ).model_dump(exclude_none=True)
+                progress_chunk["generation_progress"] = progress
+                yield f"data: {json.dumps(progress_chunk)}\n\n"
             if request.logprobs and output.logprobs:
                 pending_logprobs.extend(output.logprobs)
             if output.tool_calls:
