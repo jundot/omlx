@@ -453,3 +453,51 @@ def test_packed_layout_and_tree_layout_query_capture():
     mx.eval(q_tree)
     assert q_tree.shape == (1, 4, 1, 32)
     assert mx.allclose(q_tree, q0[:, :, :1, :], atol=1e-3, rtol=1e-3).item()
+
+
+def test_uid_keyed_capture_isolates_boundary_emits_and_copy_all_batches():
+    layers = [SimpleNamespace(self_attn=_StubAttn(128, 4, 32)) for _ in range(4)]
+    target = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    ctrl = FreeLongController(target, layer_idx=2, heads=(0, 1, 2, 3), window=2048)
+
+    for rid, uid in (("r0", 20), ("r1", 21)):
+        ctrl.start_request(rid, 3072)
+        for s in range(0, 3072, 1024):
+            ctrl.append_request(rid, mx.zeros((1, 1024, 128), dtype=mx.bfloat16), s)
+        ctrl.bind_uid(rid, uid)
+
+    # Batched verify for [20, 21]: row 0 has x=+1, row 1 has x=-1.
+    x_batch = mx.stack(
+        [
+            mx.ones((3, 128), dtype=mx.bfloat16),
+            -mx.ones((3, 128), dtype=mx.bfloat16),
+        ],
+        axis=0,
+    )
+    with ctrl.capture_queries(uids=[20, 21]):
+        layers[2].self_attn(x_batch)
+
+    # Boundary 1-token forward for uid=20 must NOT overwrite uid=21's pending query.
+    with ctrl.capture_queries(uids=[20]):
+        layers[2].self_attn(mx.full((1, 1, 128), 3.0, dtype=mx.bfloat16))
+
+    # Calling record_committed without row_idx (copy-all / finished row 0) uses uid's slot.
+    ctrl.record_committed(20, count=1)
+    ctrl.record_committed(21, count=2)
+    # Second record_committed without a new capture must not re-record stale queries.
+    ctrl.record_committed(20, count=1)
+
+    q20 = _resolve_queries(ctrl._by_uid[20].recent_q)
+    q21 = _resolve_queries(ctrl._by_uid[21].recent_q)
+    assert len(q20) == 1 and q20[0].shape == (1, 4, 1, 32)
+    assert len(q21) == 1 and q21[0].shape == (1, 4, 2, 32)
+    mx.eval(q20[0], q21[0])
+    # uid=20 saw +3.0 while uid=21 saw -1.0, so q20 == -3 * q21[:, :, :1].
+    assert mx.allclose(q20[0], -3.0 * q21[0][:, :, :1, :], atol=1e-2, rtol=1e-2).item()
+
+    # _resolve_cache_row keeps _omlx_cache_row=1 on shared B=2 cache, maps extracted B=1 to 0.
+    shared_kv = SimpleNamespace(keys=mx.zeros((2, 2, 64, 32), dtype=mx.bfloat16))
+    single_kv = SimpleNamespace(keys=mx.zeros((1, 2, 64, 32), dtype=mx.bfloat16))
+    row_proxy = SimpleNamespace(uids=[21], _omlx_cache_row=1)
+    assert ctrl._resolve_cache_row(21, row_proxy, shared_kv) == 1
+    assert ctrl._resolve_cache_row(21, row_proxy, single_kv) == 0

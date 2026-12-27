@@ -159,6 +159,7 @@ class DraftTree(bg.SparseDraftQ):
                 cache,
                 n_confirmed=1,
                 capture_layer_ids=bg._drafter_capture_ids(gen_batch.model),
+                uids=[state.uid],
             )
         step.settle(logits, bg._resolve_sampler(gen_batch))
         mx.async_eval(step.packet)

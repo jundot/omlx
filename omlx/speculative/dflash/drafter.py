@@ -437,6 +437,11 @@ class DFlashDrafter:
         if self.freelong is not None and self.freelong.is_capturing(request_id):
             projected = variants.project_context(self.model, joined)
             self.freelong.append_request(request_id, projected, position)
+            if not self.freelong.is_capturing(request_id):
+                # Capture aborted mid-prefill (cap or gap); restart raw tail cleanly.
+                self._request_seeds.pop(request_id, None)
+                self._request_starts.pop(request_id, None)
+                return
             seeds = self._request_seeds.setdefault(request_id, [])
             seeds.append(joined)
             drop = sum(int(s.shape[1]) for s in seeds) - self.ring_slots
@@ -727,6 +732,7 @@ class DFlashDrafter:
                     row.fed = 0
                     row.restored = rebuilt
                     row.rebuilt_prefix = int(rebuilt.shape[1])
+                    state.draft_untimed = True
             anchor = committed.reshape(-1)[-1:].astype(mx.int32)
             # Stochastic rows draw proposals from a per-row sampler; the
             # normalized draft distribution feeds Leviathan acceptance.

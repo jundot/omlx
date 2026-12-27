@@ -522,6 +522,9 @@ class FreeLongController:
         self.max_store_bytes = int(max_store_bytes)
         self._by_request: dict[str, _RequestState] = {}
         self._by_uid: dict[object, _RequestState] = {}
+        self._pending_q: dict[
+            object, tuple[mx.array, packed_rows.RowLayout | None, int]
+        ] = {}
         self._last_verify_q: _CapturedVerify | None = None
 
     def detach(self) -> None:
@@ -542,9 +545,12 @@ class FreeLongController:
         )
 
     @contextmanager
-    def capture_queries(self):
+    def capture_queries(self, uids: Sequence[object] | None = None):
         """Capture post-norm queries on the retrieval layer during a verify call."""
         if not self._by_uid:
+            yield
+            return
+        if uids is not None and not any(uid in self._by_uid for uid in uids):
             yield
             return
         box: list[_CapturedVerify] = []
@@ -555,7 +561,13 @@ class FreeLongController:
         finally:
             _CAPTURE_LOCAL.box = prev
             if box:
-                self._last_verify_q = box[-1]
+                q_sel, layout = box[-1]
+                if uids is not None:
+                    for pos, uid in enumerate(uids):
+                        if uid in self._by_uid:
+                            self._pending_q[uid] = (q_sel, layout, pos)
+                else:
+                    self._last_verify_q = (q_sel, layout)
 
     def start_request(
         self, request_id: str, prompt_len: int, *, start: int = 0
@@ -599,18 +611,22 @@ class FreeLongController:
         self._by_request.pop(request_id, None)
         if uid is not None:
             self._by_uid.pop(uid, None)
+            self._pending_q.pop(uid, None)
 
     def release(self, uids: Sequence[object]) -> None:
         for uid in uids:
             self._by_uid.pop(uid, None)
+            self._pending_q.pop(uid, None)
 
     def reset_rows(self) -> None:
         self._by_uid.clear()
+        self._pending_q.clear()
         self._last_verify_q = None
 
     def clear(self) -> None:
         self._by_request.clear()
         self._by_uid.clear()
+        self._pending_q.clear()
         self._last_verify_q = None
 
     def record_committed(self, uid, count: int, row_idx: int = 0) -> None:
@@ -620,10 +636,14 @@ class FreeLongController:
             return
         req.gen_count += int(count)
         req.consecutive_low_acc = (req.consecutive_low_acc + 1) if count <= 2 else 0
-        captured = self._last_verify_q
-        if captured is None:
+        pending = self._pending_q.pop(uid, None)
+        if pending is not None:
+            q_batch, layout, pos = pending
+        elif self._last_verify_q is not None:
+            q_batch, layout = self._last_verify_q
+            pos = int(row_idx)
+        else:
             return
-        q_batch, layout = captured
         entry: mx.array | _DeferredQuery | None = None
         if layout is not None:
             if hasattr(layout, "parents"):
@@ -633,13 +653,13 @@ class FreeLongController:
                 take = min(int(count), int(layout.total))
                 if take > 0:
                     entry = mx.contiguous(q_batch[0:1, :, :take, :])
-            elif row_idx < int(layout.requests):
+            elif pos < int(layout.requests):
                 # Defer reading lazy layout.first/counts until scoring runs.
-                entry = (q_batch, layout, int(row_idx), int(count))
-        elif row_idx < int(q_batch.shape[0]):
+                entry = (q_batch, layout, pos, int(count))
+        elif pos < int(q_batch.shape[0]):
             take = min(int(count), int(q_batch.shape[2]))
             if take > 0:
-                entry = mx.contiguous(q_batch[row_idx : row_idx + 1, :, :take, :])
+                entry = mx.contiguous(q_batch[pos : pos + 1, :, :take, :])
         if entry is None:
             return
         req.recent_q.append(entry)

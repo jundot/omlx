@@ -1507,6 +1507,7 @@ def _initial_batch_forward(gen_batch):
         gen_batch._next_tokens[:, None],
         gen_batch.prompt_cache,
         capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+        uids=list(gen_batch.uids),
     )
     _clear_rollback(gen_batch.prompt_cache)
     return logits, hidden, [offset + 1 for offset in offsets], captured
@@ -2506,6 +2507,7 @@ def _call_backbone_captured(
     n_confirmed: int = 0,
     capture_layer_ids: Optional[List[int]] = None,
     sampled: bool = False,
+    uids: Optional[List[Any]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """``_call_backbone`` plus the drafter's layer captures as a 4th entry.
 
@@ -2519,7 +2521,7 @@ def _call_backbone_captured(
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
     return _call_backbone_impl(
-        model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+        model, inputs, cache, n_confirmed, capture_layer_ids, sampled, uids
     )
 
 
@@ -2530,6 +2532,7 @@ def _call_backbone_impl(
     n_confirmed: int,
     capture_layer_ids: Optional[List[int]],
     sampled: bool = False,
+    uids: Optional[List[Any]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """Run the backbone with ``return_hidden=True`` and normalise the result.
 
@@ -2576,14 +2579,9 @@ def _call_backbone_impl(
     _set_dspark_target_verify(model, exact_verify)
     drafter = _drafter_for(model)
     freelong = getattr(drafter, "freelong", None)
-    capture_q = (
-        freelong is not None
-        and freelong.has_active_rows()
-        and (n_confirmed > 0 or int(inputs.shape[1]) > 1)
-    )
     try:
-        if capture_q:
-            with freelong.capture_queries():
+        if freelong is not None and freelong.has_active_rows():
+            with freelong.capture_queries(uids=uids):
                 result = model(inputs, **kwargs)
         else:
             result = model(inputs, **kwargs)
@@ -3949,6 +3947,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             main_tok[:, None],
             gen_batch.prompt_cache,
             capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+            uids=list(gen_batch.uids),
         )
     logits, hidden, rollback_state = verify_result[:3]
     captured = verify_result[3] if len(verify_result) > 3 else None
@@ -4473,6 +4472,7 @@ def _feed_next_main_to_standard(
             state.next_main[:, None],
             gen_batch.prompt_cache,
             capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+            uids=[state.uid],
         )
         if drafter is not None:
             drafter.observe(gen_batch.uids, captured)
@@ -5600,6 +5600,7 @@ def _run_verify_cycle_chain(
                     n_confirmed=1,
                     capture_layer_ids=_drafter_capture_ids(gen_batch.model),
                     sampled=not is_greedy,
+                    uids=[state.uid],
                 )
         finally:
             if resume is not None:
@@ -6045,8 +6046,6 @@ def _run_verify_cycle_chain(
         t0 = time.perf_counter()
         if commit_cache is not None:
             gen_batch.prompt_cache = commit_cache(m)
-            if hasattr(gen_batch, "_omlx_cache_row"):
-                gen_batch._omlx_cache_row = 0
         elif m == k and gdn_states is None:
             _clear_rollback(gen_batch.prompt_cache)
         elif not _chain_rollback(
@@ -6129,6 +6128,7 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
         boundary_tok[:, None],
         gen_batch.prompt_cache,
         capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+        uids=[state.uid],
     )
     _clear_rollback(gen_batch.prompt_cache)
     next_logits = _apply_processors(procs, prev_buf, logits[:, -1, :])
