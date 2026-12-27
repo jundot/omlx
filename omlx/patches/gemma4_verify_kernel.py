@@ -36,7 +36,6 @@ import mlx.core as mx
 
 from ..custom_kernels.nax import is_nax_available
 from ..custom_kernels.nax_tiles import NAX_TILE_HEADER
-from . import sdpa_vector
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +52,7 @@ constant constexpr float NEG_MAX = -3.402823466e38f;
 # instead of one per row. Odd row counts are front-padded by the host: the
 # leading dummy rows get the *shortest* causal horizons, so they never
 # touch keys beyond the valid range. q is pre-scaled on the host.
-# Singleton heads may have zero stride, independent of the batch stride.
+# params = [N, cap_k, cap_v] (int32).
 _PASS1_SRC = """
     constexpr int BLOCKS = {blocks};
     constexpr int BD = 32;
@@ -61,6 +60,8 @@ _PASS1_SRC = """
     constexpr int v_per_thread = {head_dim} / BD;
 
     const int N = params[0];
+    const int cap_k = params[1];
+    const int cap_v = params[2];
 
     const uint simd_lid = thread_index_in_simdgroup;
     const int kv_head_idx = threadgroup_position_in_grid.x;
@@ -87,11 +88,13 @@ _PASS1_SRC = """
         + ((size_t)q_bh * total_rows + row_base) * {head_dim}
         + simd_lid * qk_per_thread;
     const device T* kp = k
-        + (size_t)batch_idx * k_strides[0] + (size_t)kv_head_idx * k_strides[1]
-        + block_idx * k_strides[2] + simd_lid * qk_per_thread;
+        + ((size_t)(batch_idx * num_kv_heads + kv_head_idx) * cap_k + block_idx)
+            * {head_dim}
+        + simd_lid * qk_per_thread;
     const device T* vp = v
-        + (size_t)batch_idx * v_strides[0] + (size_t)kv_head_idx * v_strides[1]
-        + block_idx * v_strides[2] + simd_lid * v_per_thread;
+        + ((size_t)(batch_idx * num_kv_heads + kv_head_idx) * cap_v + block_idx)
+            * {head_dim}
+        + simd_lid * v_per_thread;
 
     for (int r = 0; r < R; r++) {{
         for (int i = 0; i < qk_per_thread; i++) {{
@@ -129,8 +132,8 @@ _PASS1_SRC = """
                 }}
             }}
         }}
-        kp += BLOCKS * k_strides[2];
-        vp += BLOCKS * v_strides[2];
+        kp += BLOCKS * {head_dim};
+        vp += BLOCKS * {head_dim};
     }}
 
     for (int r = 0; r < R; r++) {{
@@ -139,11 +142,14 @@ _PASS1_SRC = """
             sums[o_off * BLOCKS + block_idx] = sum_exp_score[r];
             maxs[o_off * BLOCKS + block_idx] = max_score[r];
         }}
-        device P* pp = partials
+        // fp32 partials: a T-typed intermediate would round every block's
+        // accumulator to bf16 (8-bit mantissa), adding per-layer verify
+        // noise that measurably rejects near-tie draft tokens.
+        device float* pp = partials
             + (o_off * BLOCKS + block_idx) * {head_dim}
             + simd_lid * v_per_thread;
         for (int i = 0; i < v_per_thread; i++) {{
-            pp[i] = P(o[r][i]);
+            pp[i] = o[r][i];
         }}
     }}
 """
@@ -202,6 +208,7 @@ _PASS2_SRC = """
 # traffic in the key loop.
 _RPS = 2
 
+_kernels: dict = {}
 _availability: bool | None = None
 # Per-dtype threadgroup thread budget of the pass-1 pipeline. Metal caps
 # maxTotalThreadsPerThreadgroup per compiled pipeline by register usage,
@@ -210,62 +217,51 @@ _availability: bool | None = None
 _tg_thread_cap: dict = {}
 
 
-@cache
-def _scan_kernel(head_dim: int, blocks: int, draft: bool):
-    name = (
-        f"omlx_g4_draft_p1_b{blocks}"
-        if draft
-        else f"omlx_g4_verify_sdpa_p1_d{head_dim}"
-    )
-    return mx.fast.metal_kernel(
-        name=name,
-        input_names=["q", "k", "v", "params"],
-        output_names=["partials", "sums", "maxs"],
-        header=_HEADER,
-        source=_PASS1_SRC.format(head_dim=head_dim, blocks=blocks),
-        ensure_row_contiguous=not draft,
-    )
-
-
-@cache
-def _verify_reduce(head_dim: int):
-    return mx.fast.metal_kernel(
-        name=f"omlx_g4_verify_sdpa_p2_d{head_dim}",
-        input_names=["partials", "sums", "maxs"],
-        output_names=["out"],
-        header=_HEADER,
-        source=_PASS2_SRC.format(head_dim=head_dim, blocks=_BLOCKS),
-    )
+def _get_kernels(head_dim: int):
+    key = head_dim
+    got = _kernels.get(key)
+    if got is None:
+        p1 = mx.fast.metal_kernel(
+            name=f"omlx_g4_verify_sdpa_p1_d{head_dim}",
+            input_names=["q", "k", "v", "params"],
+            output_names=["partials", "sums", "maxs"],
+            header=_HEADER,
+            source=_PASS1_SRC.format(head_dim=head_dim, blocks=_BLOCKS),
+        )
+        p2 = mx.fast.metal_kernel(
+            name=f"omlx_g4_verify_sdpa_p2_d{head_dim}",
+            input_names=["partials", "sums", "maxs"],
+            output_names=["out"],
+            header=_HEADER,
+            source=_PASS2_SRC.format(head_dim=head_dim, blocks=_BLOCKS),
+        )
+        got = (p1, p2)
+        _kernels[key] = got
+    return got
 
 
 def _dispatch(q_rows, k_buf, v_buf, n_keys: int):
     B, hq, rows, head_dim = q_rows.shape
-    hkv = k_buf.shape[1]
+    hkv, cap_k = k_buf.shape[1], k_buf.shape[2]
+    cap_v = v_buf.shape[2]
     gqa = hq // hkv
-    draft = rows == 1
-    rows_per_group = 1 if draft else _RPS
-    row_groups = rows // rows_per_group
-    blocks = sdpa_vector.block_count(n_keys, gqa) if draft else _BLOCKS
-    if draft:
-        q_rows = mx.contiguous(q_rows)
-    scan = _scan_kernel(head_dim, blocks, draft)
-    params = mx.array([n_keys], dtype=mx.int32)
-    partial_dtype = q_rows.dtype if draft else mx.float32
-    partials, sums, maxs = scan(
+    row_groups = rows // _RPS
+    p1, p2 = _get_kernels(head_dim)
+
+    params = mx.array([n_keys, cap_k, cap_v], dtype=mx.int32)
+    partials, sums, maxs = p1(
         inputs=[q_rows, k_buf, v_buf, params],
-        template=[("T", q_rows.dtype), ("P", partial_dtype), ("R", rows_per_group)],
-        grid=(32 * hkv, gqa * B, row_groups * blocks),
+        template=[("T", q_rows.dtype), ("R", _RPS)],
+        grid=(32 * hkv, gqa * B, row_groups * _BLOCKS),
         threadgroup=(32, gqa, row_groups),
         output_shapes=[
-            (B, hq, rows, blocks, head_dim),
-            (B, hq, rows, blocks),
-            (B, hq, rows, blocks),
+            (B, hq, rows, _BLOCKS, head_dim),
+            (B, hq, rows, _BLOCKS),
+            (B, hq, rows, _BLOCKS),
         ],
-        output_dtypes=[partial_dtype, mx.float32, mx.float32],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    if draft:
-        return sdpa_vector.reduce_partials(partials, sums, maxs, q_rows.shape, blocks)
-    (out,) = _verify_reduce(head_dim)(
+    (out,) = p2(
         inputs=[partials, sums, maxs],
         template=[("T", q_rows.dtype)],
         grid=(32 * _BLOCKS * B * hq, rows, 1),
@@ -367,7 +363,7 @@ def is_available() -> bool:
     return _availability
 
 
-# MLX 0.32.5 reduces four BF16 rows with 32 lanes in gemv_wide.
+# MLX reduces four BF16 rows with 32 lanes in gemv_wide.
 # Folding the heads into the query product changes that summation order.
 _CAUSAL_SCORES = """
     const uint first = threadgroup_position_in_grid.y * 4;
@@ -465,19 +461,17 @@ def _product_kernel():
 
 
 def supports_external_sdpa() -> bool:
-    """Check for the MLX vector partition schedule used by this kernel."""
+    """Check whether the external verifier supports the current GPU."""
     return (
         mx.default_device() == mx.gpu
         and is_nax_available()
-        and sdpa_vector.architecture_suffix() == "s"
+        and mx.device_info()["architecture"].endswith("s")
     )
 
 
 def external_sdpa(q, k, v):
-    """Attend to the 31B shared prefix for one draft or four verify rows."""
+    """Compute causal attention for four Gemma 4 31B verification rows."""
     n = k.shape[2]
-    if q.shape[2] == 1:
-        return _dispatch(q, k, v, n)
     (scores,) = _score_kernel()(
         inputs=[mx.contiguous(q), k],
         template=[("T", q.dtype)],

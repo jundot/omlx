@@ -44,8 +44,8 @@ Embedded MTP scope gates (everything else passes through unchanged):
   plain 4-D KV buffer of the activations dtype (quantized caches fall
   back to per-token).
 
-External MTP uses the shared KV view for the draft and four causal
-rows for verification, with the reduction order of the pinned MLX.
+External MTP optimizes four causal verification rows using the reduction
+order of the pinned MLX.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ from contextvars import ContextVar
 
 import mlx.core as mx
 
-from . import gemma4_verify_kernel, sdpa_vector
+from . import gemma4_verify_kernel
 
 try:
     from mlx_vlm.models.gemma4 import language as g4_lang
@@ -224,23 +224,17 @@ def apply_external() -> bool:
         return True
 
     def sdpa(queries, keys, values, cache, scale, mask, sinks=None):
-        draft = cache is None and mask is None and queries.shape == (1, 32, 1, 512)
-        verify = (
-            type(cache) is g4_lang.KVCache
+        if (
+            queries.shape == (1, 32, 4, 512)
+            and external_mtp.get()
+            and type(cache) is g4_lang.KVCache
             and isinstance(mask, str)
             and mask == "causal"
-            and queries.shape == (1, 32, 4, 512)
-        )
-        if (
-            (draft or verify)
-            and external_mtp.get()
             and scale == 1.0
             and sinks is None
             and isinstance(keys, mx.array)
             and keys.shape == values.shape == (1, 4, keys.shape[2], 512)
-            and sdpa_vector.uses_two_pass(
-                keys.shape[2], queries.shape[1] // keys.shape[1]
-            )
+            and keys.shape[2] >= 1024
             and queries.dtype == keys.dtype == values.dtype == mx.bfloat16
         ):
             return gemma4_verify_kernel.external_sdpa(queries, keys, values)

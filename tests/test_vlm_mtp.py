@@ -22,7 +22,7 @@ from mlx_vlm.models.gemma4 import language as gemma4
 from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
 from mlx_vlm.utils import load_model
 
-from omlx.patches import gemma4_verify_attention, gemma4_verify_kernel, sdpa_vector
+from omlx.patches import gemma4_verify_attention, gemma4_verify_kernel
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
 from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
@@ -181,6 +181,10 @@ def test_gemma_long_attention_is_scoped_to_rounds(monkeypatch, device, expected)
         return int(result[0, 0, 0, 0].item())
 
     def rounds(*args, **kwargs):
+        draft = gemma4.scaled_dot_product_attention(
+            q[:, :, :1], kv, kv, cache=None, scale=1.0, mask=None
+        )
+        assert mx.array_equal(draft, mx.full_like(draft, 2)).item()
         yield attend(1023), None
         yield attend(1024), None
 
@@ -189,7 +193,7 @@ def test_gemma_long_attention_is_scoped_to_rounds(monkeypatch, device, expected)
 
     monkeypatch.setattr(mx, "default_device", lambda: device)
     monkeypatch.setattr(gemma4_verify_kernel, "is_nax_available", lambda: True)
-    monkeypatch.setattr(sdpa_vector, "architecture_suffix", lambda: "s")
+    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": "applegpu_g17s"})
     monkeypatch.setattr(gemma4, "scaled_dot_product_attention", replacement)
     gemma4_verify_attention.apply_external()
     gemma4.scaled_dot_product_attention = replacement
