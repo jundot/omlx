@@ -1471,8 +1471,6 @@ _QWEN_VISION_MODELS = {
     "mimo_v2_flash",
 } | QWEN4_EXP_MODEL_TYPES
 
-# Grid-based VLMs whose tower attends within each image, so some images of a
-# request can be encoded without the others.
 _PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
