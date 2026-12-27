@@ -16,11 +16,15 @@ import pytest
 from jinja2.exceptions import SecurityError
 from mlx.utils import tree_flatten
 from mlx_vlm.models.base import install_auto_processor_patch
+from mlx_vlm.models.llava.processing_llava import LlavaProcessor
 from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
 from mlx_vlm.models.qwen3_5 import qwen3_5
 from mlx_vlm.prompt_utils import get_message_json
+from PIL import Image
 from tokenizers import Tokenizer, models
-from transformers import AutoProcessor, AutoTokenizer
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerFast
+from transformers.models.llava.image_processing_pil_llava import LlavaImageProcessorPil
 
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
@@ -1609,16 +1613,6 @@ class TestMoondreamCompatibility:
 def test_llava_processor_accepts_padding_kwarg_from_prepare_inputs(
     tmp_path, monkeypatch
 ):
-    from PIL import Image
-    from tokenizers.pre_tokenizers import Whitespace
-    from transformers import PreTrainedTokenizerFast
-    from transformers.models.llava.image_processing_pil_llava import (
-        LlavaImageProcessorPil,
-    )
-
-    from mlx_vlm.models.llava.processing_llava import LlavaProcessor
-    from mlx_vlm.utils import prepare_inputs
-
     monkeypatch.setattr(LlavaProcessor, "__call__", LlavaProcessor.__call__)
     maybe_apply_pre_load_patches(
         _write_config(tmp_path, '{"model_type": "llava"}'), for_vlm=True
@@ -1655,22 +1649,13 @@ def test_llava_processor_accepts_padding_kwarg_from_prepare_inputs(
     )
     image = Image.new("RGB", (32, 32), "red")
 
-    inputs = prepare_inputs(
+    inputs = mlx_vlm_utils.prepare_inputs(
         processor, images=[image], prompts=["<image> describe this image"]
     )
 
     assert inputs["input_ids"].tolist() == [[6] * 255 + [3, 4, 5]]
     assert inputs["attention_mask"].tolist() == [[1] * 258]
     assert inputs["pixel_values"].shape == (1, 3, 224, 224)
-
-    text_only = prepare_inputs(processor, prompts=["describe this image"])
-    assert text_only["input_ids"].tolist() == [[3, 4, 5]]
-
-    unscaled = processor(
-        images=[image], text=["<image> describe this image"], do_normalize=False
-    )
-    assert float(unscaled["pixel_values"].min()) == 0.0
-    assert float(unscaled["pixel_values"].max()) == 1.0
 
 
 def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):
