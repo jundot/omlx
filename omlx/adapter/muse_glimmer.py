@@ -208,46 +208,15 @@ class _MuseChannelSplitter:
         return stream, visible
 
 
-def _registered_tool_names(tools: list[dict] | None) -> set[str]:
-    names: set[str] = set()
-    for tool in tools or []:
-        if not isinstance(tool, dict):
-            continue
-        if tool.get("type") == "namespace":
-            ns = tool.get("name")
-            members = tool.get("tools")
-            if isinstance(ns, str) and ns and isinstance(members, list):
-                for member in members:
-                    if not isinstance(member, dict):
-                        continue
-                    mfn = (
-                        member.get("function")
-                        if isinstance(member.get("function"), dict)
-                        else member
-                    )
-                    mname = mfn.get("name")
-                    if isinstance(mname, str) and mname:
-                        names.add(f"{ns}.{mname}")
-            continue
-        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-        name = fn.get("name")
-        if isinstance(name, str) and name:
-            names.add(name)
-    return names
-
-
-def _normalize_tool_name(name: str, registered: set[str]) -> str:
-    if not registered or name in registered:
+def _normalize_tool_name(name: str, registered: dict[str, dict[str, Any]]) -> str:
+    if name in registered:
         return name
-    head, sep, tail = name.partition(".")
-    if not sep or head not in registered:
-        return name
-    if head == tail:
+    head, _, tail = name.partition(".")
+    if head == "functions" and tail in registered:
+        return tail
+    if head in registered and tail in ("", head):
         return head
-    prefix = f"{head}."
-    if any(tool_name.startswith(prefix) for tool_name in registered):
-        return name
-    return head
+    return name
 
 
 def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, Any]]:
@@ -258,12 +227,13 @@ def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, Any]]:
             continue
         fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
         name = fn.get("name")
-        parameters = fn.get("parameters")
-        if not isinstance(name, str) or not isinstance(parameters, dict):
+        if not isinstance(name, str):
             continue
-        properties = parameters.get("properties")
-        if isinstance(properties, dict):
-            schemas[name] = properties
+        parameters = fn.get("parameters")
+        properties = (
+            parameters.get("properties") if isinstance(parameters, dict) else None
+        )
+        schemas[name] = properties if isinstance(properties, dict) else {}
     return schemas
 
 
@@ -314,7 +284,6 @@ def _extract_tool_calls(
     right after a tool-error result) arrives as ``to=bash...``, and the
     prepend then yields ``assistantto=bash...``.
     """
-    registered = _registered_tool_names(tools)
     schemas = _tool_param_schemas(tools)
     tool_calls: list[dict[str, str]] = []
 
@@ -339,7 +308,7 @@ def _extract_tool_calls(
         if recipient in ("self", "user"):
             continue
         for invoke in _INVOKE_RE.finditer(body):
-            name = _normalize_tool_name(invoke.group(1), registered)
+            name = _normalize_tool_name(invoke.group(1), schemas)
             arguments: dict[str, Any] = {}
             for param in _PARAM_RE.finditer(invoke.group(2)):
                 arguments[param.group(1)] = _coerce_param_value(
