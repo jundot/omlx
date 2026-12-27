@@ -312,19 +312,17 @@ def test_tiny_model_prefill_decode_equivalence_and_sparse_topk() -> None:
     assert mx.max(mx.abs(mx.concatenate(steps, axis=1) - full)).item() < 1e-3
 
 
-def test_prefill_chunk_hands_layers_to_the_gpu_as_built(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    lm = Model(_tiny_config(index_topk=4)).language_model
+def test_cached_forward_hands_layers_to_the_gpu_as_built() -> None:
+    lm = Model(_tiny_config(index_topk=4, pattern="M-M*E" * 3)).language_model
     rows = mistral5_language._HAND_OFF_MIN_TOKENS + 1
     tokens = (mx.arange(rows, dtype=mx.int32)[None] * 7 + 3) % lm.config.vocab_size
-    with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
-        chunk = lm(tokens, cache=lm.make_cache()).logits
-        assert handed.call_count == len(lm.model.layers) - 1
-        monkeypatch.setattr(mistral5_language, "_HAND_OFF_MIN_TOKENS", rows)
-        whole = lm(tokens, cache=lm.make_cache()).logits
-        assert handed.call_count == len(lm.model.layers) - 1
-    assert mx.array_equal(chunk, whole).item()
+    for inputs, calls in ((tokens, 8), (tokens[:, :4], 1)):
+        with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
+            cached = lm(inputs, cache=lm.make_cache()).logits
+        assert handed.call_count == calls
+        with patch.object(mx, "async_eval"):
+            whole = lm(inputs, cache=lm.make_cache()).logits
+        assert mx.array_equal(cached, whole).item()
 
 
 def test_fp16_recast_keeps_image_features_finite() -> None:

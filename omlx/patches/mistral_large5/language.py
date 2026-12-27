@@ -137,8 +137,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                 y, conv, state = block(streams, cache[0], cache[1])
             cache[0], cache[1] = conv, state
             cache.advance(streams.shape[1])
-        if armed and self.layer_idx == 8:
-            mx.async_eval(y)
         return y
 
     def _forward(self, streams, mask, cache, shared_topk_idx, gdn_sink):
@@ -188,6 +186,7 @@ class MistralLarge5DecoderLayer(nn.Module):
 
 
 _HAND_OFF_MIN_TOKENS = 256
+_DECODE_HAND_OFF_LAYERS = 8
 
 
 class MistralLarge5Model(nn.Module):
@@ -249,7 +248,7 @@ class MistralLarge5Model(nn.Module):
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
 
-        hand_off = h.shape[1] > _HAND_OFF_MIN_TOKENS and cache is not None
+        prefill = h.shape[1] > _HAND_OFF_MIN_TOKENS and cache is not None
         shared_topk: mx.array | None = None
         for layer, layer_cache in zip(self.layers, layer_caches):
             mask = ssm_mask if layer.is_linear_attention else fa_mask
@@ -260,8 +259,14 @@ class MistralLarge5Model(nn.Module):
                 shared_topk_idx=shared_topk,
                 gdn_sink=gdn_sink,
             )
-            if hand_off and layer is not self.layers[-1]:
+            if prefill and layer is not self.layers[-1]:
                 mx.async_eval(streams, layer_cache.state)
+            elif (
+                cache is not None
+                and not prefill
+                and (layer.layer_idx + 1) % _DECODE_HAND_OFF_LAYERS == 0
+            ):
+                mx.async_eval(streams)
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 
