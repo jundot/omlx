@@ -5728,7 +5728,6 @@ def _metal_max_buffer_bytes() -> int:
 _METAL_MAX_BUFFER = _metal_max_buffer_bytes()
 _QUANTIZE_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 4)
 _LOAD_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 2)
-# The weighted search holds about 60 bytes per element.
 _WEIGHTED_QUANTIZE_CHUNK_ELEMS = 1 << 23
 
 
@@ -6562,7 +6561,6 @@ def _source_imatrix_signature(
     elif model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE):
         signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
     elif str(config.get("model_type", "")).lower() == "muse_glimmer":
-        # Older caches have no entry for the untied output head.
         signature["layer_walk"] = "muse_glimmer_lm_head_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
@@ -13396,12 +13394,9 @@ class _StreamedHead(nn.Module):
 
 
 def _stream_final_norm_eps(config: dict) -> float:
-    if _stream_source_model_type(config) == "muse_glimmer":
-        from mlx_vlm.models.muse_glimmer.config import ModelConfig
-
-        return float(ModelConfig.from_dict(config).text_config.rms_norm_eps)
     text = config.get("text_config") or config
-    return float(text.get("rms_norm_eps") or 1e-6)
+    default = 1e-5 if _stream_source_model_type(config) == "muse_glimmer" else 1e-6
+    return float(text.get("rms_norm_eps") or default)
 
 
 def _streamed_output_head(source, config: dict) -> nn.Module:
