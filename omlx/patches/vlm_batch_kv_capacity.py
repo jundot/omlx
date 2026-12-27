@@ -207,6 +207,8 @@ class _CapacityMethods:
                 base = width
             self._grow(keys, values, base, base + n_steps * self.step)
 
+        # mlx: an offset that no layer reads keeps one buffer per step until it is evaluated.
+        keys = mx.depends(keys, self.offset)
         self.offset += keys.shape[2]
         self._idx += keys.shape[2]
         # Index the whole bank: a slice assignment into a live-row view copies it.

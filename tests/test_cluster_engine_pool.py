@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
+from omlx.cluster import routes
 from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+from omlx.cluster.launch import DistributedLaunchError
 from omlx.cluster.planner import PipelineAssignment
 from omlx.engine_pool import EngineEntry, EnginePool
 
@@ -349,3 +354,92 @@ async def test_distributed_engine_reports_unreachable_peer_with_a_cached_probe()
         assert len(seen) == 1
         engine._peer_reach = (engine._peer_reach[0] - 3600, False)
         assert await engine.peers_reachable() is True
+
+
+@pytest.fixture
+def load_route(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text("{}")
+    deployment = _deployment(str(tmp_path))
+    pool = EnginePool()
+    pool._entries["nemotron"] = _entry(str(tmp_path))
+    pool._cluster_registry = SimpleNamespace(
+        get=lambda _: deployment, get_for_model=lambda _: deployment
+    )
+    engine = MagicMock(
+        deployment=deployment,
+        runtime_failed_reason=None,
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        generate=AsyncMock(return_value=SimpleNamespace(completion_tokens=1)),
+    )
+    engine.has_active_requests.return_value = False
+    engine.cluster_status.return_value = {"ranks": []}
+    monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(routes, "get_cluster_registry", lambda: pool._cluster_registry)
+    with patch(
+        "omlx.engine.distributed.DistributedBatchedEngine", return_value=engine
+    ):
+        yield engine
+
+
+@pytest.mark.asyncio
+async def test_load_route_retries_after_a_failed_load(load_route):
+    load_route.start.side_effect = [DistributedLaunchError("SSH timed out"), None]
+
+    with pytest.raises(HTTPException, match="SSH timed out") as failed:
+        await routes.load_cluster_deployment("pool-test")
+    assert failed.value.status_code == 503
+
+    assert (await routes.load_cluster_deployment("pool-test"))["loaded"] is True
+
+
+@pytest.mark.asyncio
+async def test_failed_cluster_load_does_not_load_a_vlm_locally(load_route):
+    routes._get_engine_pool()._entries["nemotron"].engine_type = "vlm"
+    load_route.start.side_effect = DistributedLaunchError("SSH timed out")
+
+    with (
+        patch("omlx.engine_pool.BatchedEngine") as local,
+        pytest.raises(HTTPException, match="SSH timed out"),
+    ):
+        await routes.load_cluster_deployment("pool-test")
+    local.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_load_route_joins_a_load_in_progress(load_route):
+    pool = routes._get_engine_pool()
+    started, joined, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def start():
+        started.set()
+        await finish.wait()
+
+    load_route.start.side_effect = start
+    first = asyncio.create_task(routes.load_cluster_deployment("pool-test"))
+    await started.wait()
+    with patch.object(
+        pool, "get_entry", lambda name: joined.set() or pool._entries[name]
+    ):
+        second = asyncio.create_task(routes.load_cluster_deployment("pool-test"))
+        await joined.wait()
+        finish.set()
+        await asyncio.gather(first, second)
+
+    assert load_route.start.await_count == 1
+    load_route.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_load_route_ignores_model_settings_but_not_the_plan(load_route):
+    saved = load_route.deployment
+    load_route.deployment = replace(
+        saved,
+        trust_remote_code=True,
+        execution=replace(saved.execution, mtp_depth=5),
+    )
+    assert (await routes.load_cluster_deployment("pool-test"))["loaded"] is True
+
+    load_route.deployment = replace(saved, plan_hash="0" * 64)
+    with pytest.raises(HTTPException, match="configured distributed plan"):
+        await routes.load_cluster_deployment("pool-test")

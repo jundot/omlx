@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 _native = getattr(_quant_ext, "moe_staging", None)
 NATIVE_AVAILABLE = _native is not None
+load_routes = getattr(_native, "load_routes", None)
 
 # Match the qualified 40-expert pool, independent of IO batch size. Refuse
 # oversized layouts rather than silently increasing model memory admission.

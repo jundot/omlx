@@ -56,7 +56,8 @@ def test_chunked_causal_matches_per_row(q_len, kv_len):
     v = mx.random.normal((1, HKV, kv_len, HD)).astype(mx.bfloat16)
     scale = HD**-0.5
     ref = _per_row_reference(q, k, v, scale)
-    got = _chunked_causal_sdpa(q, k, v, scale, limit=32 // (HQ // HKV))
+    limit = max(1, vs.vector_row_budget() // (HQ // HKV))
+    got = _chunked_causal_sdpa(q, k, v, scale, limit=limit)
     diff = mx.abs(
         ref.astype(mx.float32) - got.astype(mx.float32)
     ).max().item()
@@ -557,3 +558,11 @@ def test_core_sized_long_kv_split_matches_per_row(monkeypatch):
     got = _gqa_causal_sdpa(q, k, v, scale).astype(mx.float32)
     assert got.shape == ref.shape
     assert mx.abs(ref - got).max().item() <= 2e-2
+
+
+@pytest.mark.parametrize("generation,limit", [(0, 1), (13, 1), (15, 2)])
+def test_eligible_chunks_at_the_gpu_row_budget(monkeypatch, generation, limit):
+    q = mx.random.normal((1, 24, 4, HD)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, 256, HD)).astype(mx.bfloat16)
+    monkeypatch.setattr(vs, "get_apple_gpu_generation", lambda: generation)
+    assert _eligible(q, k, None) == limit

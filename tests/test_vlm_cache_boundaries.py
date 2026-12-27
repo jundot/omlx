@@ -388,3 +388,37 @@ def test_mixed_length_sound_clips_key_each_run():
     # The padded short row hashes as the same clip sent alone.
     solo = prepare_sound_clips_case([1] * 4 + [AUDIO] * 2 + [3] * 4, [short])
     assert a[5][0] == solo[5][0]
+
+
+def prepare_audio_features_case(ids, features, feature_lens):
+    engine = VLMBatchedEngine(model_name="audio-features-boundary-test")
+    engine._processor = MagicMock()
+    engine._processor.apply_chat_template.return_value = "prompt"
+    engine._processor.tokenizer.audio_start_id = AUDIO
+    engine._vlm_model = MagicMock()
+    engine._vlm_model.config = SimpleNamespace(model_type="minicpmo")
+    engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
+        inputs_embeds=mx.zeros((1, len(ids), 1))
+    )
+    engine._vision_cache = None
+    messages = [{"role": "user", "content": "text"}]
+    engine._format_messages_for_vlm_template = MagicMock(return_value=(messages, []))
+    inputs = {
+        "input_ids": mx.array([ids]),
+        "audio_features": features,
+        "audio_feature_lens": [feature_lens],
+    }
+    clips = [(mx.zeros((16000,)), 16000)]
+    with patch("mlx_vlm.utils.prepare_inputs", return_value=inputs):
+        return engine._prepare_vision_inputs(messages, [], audio=clips)
+
+
+@pytest.mark.parametrize(
+    ("fill", "length"), [(1.0, 6), (0.0, 4)], ids=["content", "length"]
+)
+def test_audio_features_share_only_the_blocks_before_the_clip(fill, length):
+    ids = [1] * 4 + [AUDIO] + [2] * 7
+    a = prepare_audio_features_case(ids, mx.zeros((1, 80, 6)), [6])
+    b = prepare_audio_features_case(ids, mx.full((1, 80, 6), fill), [length])
+    assert reused_tokens(ids, a[5], b[5], a[3], b[3]) == 4
+    assert reused_tokens(ids, a[5], a[5], a[3], a[3]) == 12

@@ -18,8 +18,8 @@ _CLOSE_MARKER = "<channel|>"
 _TURN_END_MARKER = "<turn|>"
 _TOOL_RESPONSE_OPEN = "<|tool_response>"
 _TOOL_RESPONSE_CLOSE = "<tool_response|>"
-_THINK_OPEN = "<think>\n"
-_THINK_CLOSE = "</think>\n"
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
 
 _LEADING_THOUGHT_RE = re.compile(
     r"\A\s*(?:(?:<think>.*?</think>|<\|channel>.*?<channel\|>)\s*)+",
@@ -69,6 +69,13 @@ def _strip_thinking(text: Any) -> Any:
     if not isinstance(text, str) or not text:
         return text
     return _LEADING_THOUGHT_RE.sub("", text, count=1)
+
+
+def blank_tool_call_whitespace(message: dict) -> None:
+    """Empty the whitespace-only content of a message that calls a tool."""
+    content = message.get("content")
+    if message.get("tool_calls") and isinstance(content, str) and not content.strip():
+        message["content"] = ""
 
 
 def extract_gemma4_messages(
@@ -229,6 +236,7 @@ def extract_gemma4_messages(
                 out_msg["tool_calls"] = out_calls
                 out_msg[_PRESERVE_BOUNDARY_KEY] = True
 
+            blank_tool_call_whitespace(out_msg)
             processed.append(out_msg)
             i += 1
 
@@ -310,12 +318,13 @@ def _matching_prefix_len(text: str, marker: str) -> int:
 
 
 class Gemma4OutputParserSession:
-    """Suppress Gemma 4 protocol markers and re-emit thought blocks as ``<think>`` tags."""
+    """Suppress Gemma 4 protocol markers and tag the leading thought block with ``<think>``."""
 
     def __init__(self, tokenizer: Any, model_path: str | None = None):
         self._tokenizer = tokenizer
         self._buffer = ""
         self._in_thought = False
+        self._tag_thought = True
         self._text_mode = False
 
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
@@ -340,6 +349,8 @@ class Gemma4OutputParserSession:
     ) -> None:
         if not text:
             return
+        if not self._in_thought and not text.isspace():
+            self._tag_thought = False
         stream_parts.append(text)
         visible_parts.append(text)
 
@@ -433,8 +444,9 @@ class Gemma4OutputParserSession:
                 # marker without re-emitting ``<think>`` to keep the structure
                 # well-formed.
                 if not self._in_thought:
-                    stream_parts.append(_THINK_OPEN)
-                    visible_parts.append(_THINK_OPEN)
+                    if self._tag_thought:
+                        stream_parts.append(_THINK_OPEN)
+                        visible_parts.append(_THINK_OPEN)
                     self._in_thought = True
             elif marker == _OPEN_MARKER_BARE:
                 # Defensive fallback for malformed opens: ``<|channel>thought``
@@ -443,8 +455,9 @@ class Gemma4OutputParserSession:
                 # absorb the optional ``thought`` keyword and newline so they
                 # don't leak as visible text.
                 if not self._in_thought:
-                    stream_parts.append(_THINK_OPEN)
-                    visible_parts.append(_THINK_OPEN)
+                    if self._tag_thought:
+                        stream_parts.append(_THINK_OPEN)
+                        visible_parts.append(_THINK_OPEN)
                     self._in_thought = True
                 after = idx + advance
                 if source.startswith("thought\n", after):
@@ -455,9 +468,11 @@ class Gemma4OutputParserSession:
                 # Stray close outside a thought block: drop silently to keep
                 # the marker out of visible content.
                 if self._in_thought:
-                    stream_parts.append(_THINK_CLOSE)
-                    visible_parts.append(_THINK_CLOSE)
+                    if self._tag_thought:
+                        stream_parts.append(_THINK_CLOSE)
+                        visible_parts.append(_THINK_CLOSE)
                     self._in_thought = False
+                    self._tag_thought = False
             # _TURN_END_MARKER, _TOOL_RESPONSE_OPEN / _CLOSE: silent drop.
 
             pos = idx + advance
@@ -506,10 +521,10 @@ class Gemma4OutputParserSession:
             visible_text += self._buffer
             self._buffer = ""
 
-        if self._in_thought:
+        if self._in_thought and self._tag_thought:
             stream_text += _THINK_CLOSE
             visible_text += _THINK_CLOSE
-            self._in_thought = False
+        self._in_thought = False
 
         return OutputParserFinalizeResult(
             stream_text=stream_text,
