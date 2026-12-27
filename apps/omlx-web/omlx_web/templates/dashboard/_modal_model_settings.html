@@ -1251,7 +1251,7 @@
                                 <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.reasoning_parser_hint') }}</p>
                             </div>
                             <select x-model="modelSettings.reasoning_parser" class="{{ ms_field }}">
-                                <option value="">{{ t('modal.model_settings.reasoning_parser_none') }}</option>
+                                <option value="">{{ t('modal.model_settings.reasoning_parser_auto') }}</option>
                                 <template x-for="p in reasoningParsers" :key="p.value">
                                     <option :value="p.value" x-text="p.label + ' (' + p.models.join(', ') + ')'"></option>
                                 </template>

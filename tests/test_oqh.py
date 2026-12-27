@@ -977,6 +977,10 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
     for rows in (1, 3, 8, 40, gemm.EXPAND_ROWS):
         x = mx.random.normal((rows, k)).astype(mx.bfloat16)
         assert _rel(linear(x), x.astype(mx.float32) @ weight.T) < 0.02
+    prefill = linear.kernels()[1]
+    assert prefill.expands(gemm.EXPAND_ROWS_SIMD) == (not prefill.nax)
+    assert not prefill.expands(gemm.EXPAND_ROWS_SIMD - 1)
+    assert prefill.expands(gemm.EXPAND_ROWS)
     x = mx.random.normal((12, k)).astype(mx.bfloat16)
     rows = mx.concatenate([linear(r[None]) for r in x])
     with exact_rows():
@@ -1857,6 +1861,23 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     assert mx.array_equal(first, second).item()
 
 
+def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
+    rng = np.random.default_rng(29)
+    moe, _, hidden = _routed_trellis_moe(rng)
+    block = moe.kernels()
+    monkeypatch.setattr(block, "nax", False)
+    assert block._bm(767) == 16
+    assert block._bm(768) == 32
+    x = mx.array(rng.normal(0, 0.2, (780, hidden)), mx.bfloat16)
+    res = mx.array(rng.normal(0, 0.2, (780, hidden)), mx.bfloat16)
+    inds, scores = moe._route(moe._logits(x))
+    mx.eval(x, res, inds, scores)
+    got32 = block.prefill(x, inds, scores, res)
+    monkeypatch.setattr(block, "_bm", lambda _m: 16)
+    want16 = block.prefill(x, inds, scores, res)
+    assert mx.array_equal(got32, want16).item()
+
+
 def test_trellis_modules_take_empty_inputs():
     rng = np.random.default_rng(13)
     weights = {}
@@ -2499,7 +2520,12 @@ def _check_flint_offload(out, model, tokens, tolerance):
 _FAMILIES = {
     "qwen4_exp": dict(
         build=lambda p: _tiny_qwen4_exp(
-            p, head_dim=128, hc_lowrank=128, indexer_head_dim=128, ple_embed_dim=256
+            p,
+            head_dim=128,
+            hc_lowrank=128,
+            indexer_head_dim=128,
+            ple_embed_dim=256,
+            num_experts_per_tok=4,
         ),
         layers=2,
         module="TrellisMoE",

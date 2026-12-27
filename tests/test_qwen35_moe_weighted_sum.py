@@ -7,12 +7,16 @@ import concurrent.futures
 import types
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
+from omlx import oq_sensitivity
+from omlx.custom_kernels import fragments
 from omlx.custom_kernels.nax import is_nax_available
-from omlx.patches import m5_gather_qmm
+from omlx.patches import half_products, m5_gather_qmm, prompt_tiles
 from omlx.patches import qwen35_moe_weighted_sum as weighted_sum
+from omlx.patches.moe_routes import sort_routes
 from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
@@ -205,17 +209,13 @@ def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):
     assert calls["count"] == 0
 
 
-@pytest.mark.skipif(not is_nax_available(), reason="requires tensor units")
-@pytest.mark.parametrize("bits", [4, 6, 8])
-def test_sorted_verify_block_matches_the_composed_block(bits):
-    m5_gather_qmm.apply_m5_gather_qmm_workaround()
-    mx.random.seed(41)
+def _fused_block(bits, experts):
     block = Qwen3_5MoeSparseMoeBlock(
         types.SimpleNamespace(
             hidden_size=256,
             moe_intermediate_size=128,
             shared_expert_intermediate_size=128,
-            num_experts=128,
+            num_experts=experts,
             num_experts_per_tok=8,
             norm_topk_prob=True,
         )
@@ -225,14 +225,81 @@ def test_sorted_verify_block_matches_the_composed_block(bits):
         layer = getattr(block.switch_mlp, name).to_quantized(64, bits)
         setattr(block.switch_mlp, name, layer)
     block.eval()
-    x = (mx.random.normal((6, 4, 256)) * 0.2).astype(mx.bfloat16)
-    ref = Qwen3_5MoeSparseMoeBlock.__call__(block, x)
-    mx.eval(ref)
+    return block
 
+
+def _fuse(block):
     model_type = type("Model", (), {"__module__": "mlx_vlm.models.qwen4_exp"})
     model = model_type()
     model.named_modules = lambda: [("mlp.switch_mlp", block.switch_mlp)]
     assert apply_qwen35_moe_gate_up_fusion(model) == 1
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_expert_tiles_match_the_float32_experts(monkeypatch, bits):
+    monkeypatch.setattr(prompt_tiles.matrix_rows_qmm, "runs_here", lambda: True)
+    mx.random.seed(7)
+    block = _fused_block(bits, experts=12)
+    _fuse(block)
+    switch = block.switch_mlp
+    x = (mx.random.normal((1, 93, 256)) * 0.2).astype(mx.bfloat16)
+    routes = mx.argsort(mx.random.uniform(shape=(1, 93, 12)), axis=-1)[..., :8]
+    rows, row_map, order, _ = sort_routes(mx.expand_dims(x, (-2, -3)), routes)
+    got = prompt_tiles.sorted_switch(switch, rows, row_map, order)
+    assert got.shape == (93 * 8, 1, 256)
+
+    def expert_rows(linear, inputs):
+        parts = (linear["weight"], linear["scales"], linear["biases"])
+        weights = mx.dequantize(*parts, linear.group_size, bits, dtype=mx.float32)
+        return inputs @ weights[order].swapaxes(-1, -2)
+
+    both = expert_rows(switch.gate_up_proj, rows[row_map].astype(mx.float32))
+    gate, up = mx.split(both, 2, axis=-1)
+    want = expert_rows(switch.down_proj, gate * mx.sigmoid(gate) * up)
+    assert mx.abs(got - want).max().item() < 0.02 * mx.abs(want).max().item()
+
+
+@pytest.mark.parametrize("inputs, outputs", [(256, 1024), (1024, 256)])
+def test_narrow_tiles_match_the_float32_product(monkeypatch, inputs, outputs):
+    monkeypatch.setattr(prompt_tiles.matrix_rows_qmm, "runs_here", lambda: True)
+    monkeypatch.setattr(fragments, "get_apple_gpu_generation", lambda: 14)
+    mx.random.seed(3)
+    weights = mx.random.normal((outputs, inputs)) * 0.1
+    codes, scales, biases = mx.quantize(weights, group_size=64, bits=8)
+    x = (mx.random.normal((1, 77, inputs)) * 4e4).astype(mx.bfloat16)
+    halves = [part.astype(mx.bfloat16) for part in (scales, biases)]
+    got = prompt_tiles.narrow_product(x, codes, *halves, bits=8, group_size=64)
+    dense = mx.dequantize(codes, *halves, 64, 8, dtype=mx.float32)
+    want = x.astype(mx.float32) @ dense.T
+    assert mx.abs(got - want).max().item() < 0.02 * mx.abs(want).max().item()
+
+
+def test_the_sensitivity_pass_goes_through_narrow_products(monkeypatch):
+    for module in (fragments, half_products, prompt_tiles.matrix_rows_qmm):
+        monkeypatch.setattr(module, "get_apple_gpu_generation", lambda: 14)
+    linear = nn.QuantizedLinear(1024, 256, bias=False, group_size=64, bits=4)
+    linear.set_dtype(mx.bfloat16)
+
+    def loss(x):
+        with half_products.scope(256):
+            return linear(x).astype(mx.float32).sum()
+
+    x = mx.random.normal((1, 256, 1024)).astype(mx.bfloat16)
+    with oq_sensitivity._differentiable(linear):
+        assert mx.grad(loss)(x).shape == x.shape
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="requires tensor units")
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_sorted_verify_block_matches_the_composed_block(bits):
+    m5_gather_qmm.apply_m5_gather_qmm_workaround()
+    mx.random.seed(41)
+    block = _fused_block(bits, experts=128)
+    x = (mx.random.normal((6, 4, 256)) * 0.2).astype(mx.bfloat16)
+    ref = Qwen3_5MoeSparseMoeBlock.__call__(block, x)
+    mx.eval(ref)
+
+    _fuse(block)
 
     assert weighted_sum.routed_nax_moe(block, x[:3]) is None
     got = weighted_sum.routed_nax_moe(block, x)

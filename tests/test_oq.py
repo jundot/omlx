@@ -30,6 +30,7 @@ try:
     from mlx.utils import tree_flatten
     from mlx_lm import kernels as mlx_lm_kernels
     from mlx_lm.models.kimi_k3 import ResidualBlocks
+    from mlx_vlm.models import kolibri1
     from mlx_vlm.models.embedding_gemma2 import Model as EmbeddingGemma2
     from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
 
@@ -128,6 +129,7 @@ from omlx.oq import (
     _OQRefineWriter,
     _refine_affine_codes,
     _shrunk_gram,
+    _unpack_affine_codes,
     _weighted_lsq_refit,
     _weighted_lsq_refit_metal,
     estimate_bpw_and_size,
@@ -1485,6 +1487,25 @@ class TestStreamingHelpers:
 
         assert not _oqe_cache_matches(cache, signature)
 
+    def test_muse_cache_without_the_head_is_recollected(self, tmp_path):
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {
+                "model_type": "muse_glimmer",
+                "text_config": {"model_type": "muse_glimmer_text"},
+            },
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = oq.OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "native_inputs_v1"},
+            path="unused.npz",
+        )
+
+        assert not oq._oqe_cache_matches(cache, signature)
+
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
 
@@ -1946,6 +1967,31 @@ class TestLevelBudgetPlan:
             self._dense_shapes(), config, 2.5, target_bpw=3.1, hard_cap_bpw=3.3
         )
         assert all(b.get("group_size") != 128 for b in plan.boost_map.values())
+
+    @pytest.mark.parametrize(
+        "projection,target,cap,expected",
+        [
+            ("self_attn.q_proj", 4.5, 4.53, {7: 5}),
+            ("mlp.down_proj", 4.6, 4.7, {7: 6, 6: 6}),
+        ],
+    )
+    def test_capped_dense_boosts_go_to_the_most_sensitive_layers(
+        self, projection, target, cap, expected
+    ):
+        config = {
+            "num_hidden_layers": 8,
+            "layer_types": (["sliding_attention"] * 3 + ["full_attention"]) * 2,
+            "_oq_use_budget_plan": True,
+            "_oq_sensitivity_map": {str(i): float(i + 1) for i in range(8)},
+        }
+        plan = _build_quant_plan(
+            self._dense_shapes(), config, 4, target_bpw=target, hard_cap_bpw=cap
+        )
+        assert {
+            path: boost["bits"]
+            for path, boost in plan.boost_map.items()
+            if path.endswith(projection)
+        } == {f"model.layers.{i}.{projection}": bits for i, bits in expected.items()}
 
     def test_moe_always_on_tensors_climb_together(self):
         shapes = {"lm_head": (2000, 2048)}
@@ -3287,6 +3333,26 @@ class TestQuantizeChunked:
         assert qw.shape[0] == 16
         assert scales.shape[0] == 16
 
+    def test_large_weighted_tensors_are_rounded_in_slices(self, monkeypatch):
+        w = mx.random.normal((64, 256, 64)).astype(mx.float16)
+        importance = mx.random.uniform(0.1, 1.0, (64, 64))
+        mx.eval(w, importance)
+
+        def quantize():
+            mx.reset_peak_memory()
+            start = mx.get_active_memory()
+            arrays = _quantize_chunked(w, 64, 4, "affine", importance)
+            mx.eval(arrays)
+            return arrays, mx.get_peak_memory() - start
+
+        whole, whole_peak = quantize()
+        monkeypatch.setattr("omlx.oq._WEIGHTED_QUANTIZE_CHUNK_ELEMS", w.size // 16)
+        sliced, sliced_peak = quantize()
+
+        for expected, actual in zip(whole, sliced, strict=True):
+            assert mx.array_equal(actual, expected).item()
+        assert sliced_peak < whole_peak / 4
+
     def test_uniform_importance_matches_mx_quantize(self):
         w = mx.random.normal((8, 64)).astype(mx.float16)
         mx.eval(w)
@@ -3438,6 +3504,28 @@ class TestQuantizeChunked:
         new_packed, before, after = out
         assert after < before
         assert hessian_error(new_packed) < hessian_error(packed)
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_code_refinement_panels_match_group_by_group_updates(self, monkeypatch):
+        mx.random.seed(3)
+        w = mx.random.normal((2, 32, 640)).astype(mx.bfloat16)
+        x = mx.random.normal((2, 512, 160)) @ mx.random.normal((2, 160, 640))
+        hessian = _shrunk_gram(x.swapaxes(-1, -2) @ x)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
+
+        def refine(columns):
+            monkeypatch.setattr(oq, "_OQE_REFINE_PANEL_COLS", columns)
+            refined, _, after = _refine_affine_codes(
+                w, packed, scales, biases, hessian, 4, 64
+            )
+            return _unpack_affine_codes(refined, 4, 64, 640), after
+
+        codes, after = refine(256)
+        reference, reference_after = refine(64)
+        assert mx.mean((codes == reference).astype(mx.float32)).item() > 0.999
+        assert after == pytest.approx(reference_after, rel=1e-4)
 
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
@@ -7690,6 +7778,61 @@ class TestCollectImatrixTextLoad:
             )
 
 
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+def test_kolibri1_strict_oqe_conversion_reloads(tmp_path, monkeypatch):
+    config = {
+        "model_type": "kolibri1",
+        "hidden_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "vocab_size": 256,
+        "max_position_embeddings": 512,
+        "rms_norm_eps": 1e-6,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "shared_expert_intermediate_size": 128,
+        "sliding_window": 16,
+        "layer_types": ["sliding_attention", "full_attention"],
+    }
+    mx.random.seed(17)
+    model = kolibri1.Model(kolibri1.ModelConfig.from_dict(config))
+    model.set_dtype(mx.bfloat16)
+    weights = {}
+    for key, value in tree_flatten(model.language_model.parameters()):
+        if ".switch_mlp." in key:
+            stem, projection = key.split(".switch_mlp.")
+            for expert in range(value.shape[0]):
+                weights[f"{stem}.experts.{expert}.{projection}"] = value[expert]
+        else:
+            weights[key] = value
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    tokens = mx.arange(64).reshape(2, 32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+
+    output = tmp_path / "oq4e"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(output),
+        4,
+        enhanced=True,
+        imatrix_strict=True,
+        imatrix_num_samples=2,
+        imatrix_seq_length=32,
+    )
+
+    report = json.loads((output / "oq_imatrix_report.json").read_text())
+    assert "language_model.model.layers.0.mlp.switch_mlp.up_proj" in report["applied"]
+    reloaded = mlx_vlm_utils.load_model(output, strict=True)
+    assert mx.isfinite(reloaded(tokens).logits).all().item()
+
+
 class TestMeasureSensitivityQuantizedVlm:
     def test_quantized_vlm_proxy_uses_vlm_loader(self, monkeypatch):
         from omlx import oq as oq_mod
@@ -10444,6 +10587,7 @@ class TestStreamedCalibration:
         )
         assert "language_model.model.layers.0.self_attn.gate_proj" in resident
         assert "language_model.model.layers.1.mlp.gate_proj" in resident
+        assert "language_model.lm_head" in resident
         assert streamed.keys() == resident.keys()
         for key, entry in resident.items():
             np.testing.assert_array_equal(streamed[key].counts, entry.counts, key)

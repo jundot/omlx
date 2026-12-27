@@ -201,6 +201,7 @@ VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
 _TEXT_ONLY_MODEL_NAMES = {
     "flint": "Flint",
+    "kolibri1": "Kolibri-1",
     "ernie5_5_moe": "ERNIE 5.5",
     "minicpm5_moe": "MiniCPM5 MoE",
 }
@@ -1471,8 +1472,10 @@ _QWEN_VISION_MODELS = {
     "mimo_v2_flash",
 } | QWEN4_EXP_MODEL_TYPES
 
+_PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
+
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
+_GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -2314,6 +2317,7 @@ class VLMBatchedEngine(BaseEngine):
                         a8_prefill_min_tokens=int(
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
+                        pack_head=True,
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
@@ -4051,8 +4055,7 @@ class VLMBatchedEngine(BaseEngine):
         model_type = self.model_type or ""
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
-            model_type not in _QWEN_VISION_MODELS
-            or hasattr(model, "encode_image")
+            model_type not in _PER_IMAGE_VISION_MODELS
             or grid_thw is None
             or pixel_values is None
             or not hasattr(pixel_values, "shape")
@@ -5638,7 +5641,6 @@ class VLMBatchedEngine(BaseEngine):
                 cached_tokens=0,
             )
 
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5649,13 +5651,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5905,11 +5901,6 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # Run vision encoding on the MLX executor thread to avoid blocking
-        # the event loop.  Blocking here (synchronous mx.eval) prevents
-        # uvicorn from managing HTTP keep-alive connections, causing
-        # TransferEncodingError on the next request (issue #80).
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5920,13 +5911,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region from token dropping.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -6080,6 +6065,18 @@ class VLMBatchedEngine(BaseEngine):
             self._tokenizer,
             image_token,
             f"{request_text}\n{self._tokenizer.chat_template or ''}",
+        )
+
+    async def _chat_inputs(self, messages, tools, kwargs):
+        if isinstance(kwargs.get("_prepared_prompt"), _VLMPreparedPrompt):
+            return self._process_chat_messages(messages, tools, kwargs)
+        # uvicorn: a blocked event loop breaks keep-alive connections (issue #80).
+        return await asyncio.get_running_loop().run_in_executor(
+            self._engine._mlx_executor,
+            self._process_chat_messages,
+            messages,
+            tools,
+            kwargs,
         )
 
     def _process_chat_messages(

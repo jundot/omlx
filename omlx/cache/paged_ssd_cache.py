@@ -46,6 +46,7 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
+from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +206,7 @@ _ROTATING_CACHE_TYPES = (
     "RotatingKVCache",
     "BatchRotatingKVCache",
     "BufferedRotatingKVCache",
+    "PrefillReadyRotatingKVCache",
 )
 
 _STORAGE_CLASS_NAME_ALIASES = {
@@ -2330,14 +2332,15 @@ class PagedSSDCacheManager(CacheManager):
             self._finish_write(block_hash, entry, ok)
             return ok
 
-    def _hot_cache_get(self, block_hash: bytes) -> dict | None:
+    def _hot_cache_get(
+        self, block_hash: bytes, skip_rotating: bool = False
+    ) -> dict | None:
         """Get entry from hot cache, updating LRU order. Returns None on miss."""
         with self._hot_cache_lock:
-            if block_hash in self._hot_cache:
-                self._hot_cache.move_to_end(block_hash)
-                entry = self._hot_cache[block_hash]
-            else:
+            entry = self._hot_cache.get(block_hash)
+            if entry is None or (entry.get("rotating_on_ssd") and not skip_rotating):
                 return None
+            self._hot_cache.move_to_end(block_hash)
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.touch(self, block_hash)
         return entry
@@ -2373,7 +2376,9 @@ class PagedSSDCacheManager(CacheManager):
         try:
             promoted_raw = {}
             for name, arr in arrays.items():
-                promoted_raw[name] = _extract_tensor_bytes(arr)
+                promoted_raw[name] = (
+                    (b"", "", []) if arr is None else _extract_tensor_bytes(arr)
+                )
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -2383,6 +2388,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_cache_types": metadata.layer_cache_types,
                 "block_metadata": metadata,
                 "dirty": False,
+                "rotating_on_ssd": any(arr is None for arr in arrays.values()),
             }
             self._hot_cache_put(block_hash, entry)
             self._stats["hot_cache_promotions"] += 1
@@ -3766,6 +3772,8 @@ class PagedSSDCacheManager(CacheManager):
         with self._hot_cache_lock:
             if block_hash in self._hot_cache:
                 hot_entry = self._hot_cache[block_hash]
+                if hot_entry.get("rotating_on_ssd"):
+                    hot_entry = None
 
         if hot_entry is not None:
             hot_metadata = hot_entry.get("block_metadata")
@@ -4362,9 +4370,18 @@ class PagedSSDCacheManager(CacheManager):
         return cache_data
 
     @staticmethod
+    def _rotating_prefixes(layer_cache_types: list[str] | None) -> tuple[str, ...]:
+        return tuple(
+            f"layer_{i}_"
+            for i, kind in enumerate(layer_cache_types or ())
+            if kind in _ROTATING_CACHE_TYPES
+        )
+
+    @staticmethod
     def _arrays_from_tensors_raw(
         tensors_raw: dict[str, tuple[bytes, str, list[int]]],
-    ) -> dict[str, mx.array]:
+        skip_rotating_types: list[str] | None = None,
+    ) -> dict[str, mx.array | None]:
         """Convert raw bytes dict back to mx.array dict for _reconstruct_cache_data.
 
         Args:
@@ -4373,8 +4390,12 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Dict of {name: mx.array} with correct dtypes and shapes.
         """
-        arrays = {}
+        prefixes = PagedSSDCacheManager._rotating_prefixes(skip_rotating_types)
+        arrays: dict[str, mx.array | None] = {}
         for name, (raw, dtype_str, shape) in tensors_raw.items():
+            if name.startswith(prefixes) and shape != [1]:
+                arrays[name] = None
+                continue
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
         return arrays
 
@@ -4542,6 +4563,7 @@ class PagedSSDCacheManager(CacheManager):
         self,
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
+        skip_rotating: bool = False,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4553,6 +4575,9 @@ class PagedSSDCacheManager(CacheManager):
             block_hash: Content hash for the block.
             promote_to_hot_cache: When False, do not retain SSD-loaded data in
                 the hot cache after reconstructing it for the active request.
+            skip_rotating: When True, rotating layers come back as
+                ``(None, None)`` and their windows are neither read nor
+                promoted. Stored placeholders are returned as they are.
 
         Returns:
             Tuple of (cache_data, metadata_dict) where:
@@ -4572,11 +4597,12 @@ class PagedSSDCacheManager(CacheManager):
             return None, None
 
         # Check hot cache first (in-memory, no I/O)
-        entry = self._hot_cache_get(block_hash)
+        entry = self._hot_cache_get(block_hash, skip_rotating)
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                entry["layer_cache_types"] if skip_rotating else None,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4613,7 +4639,8 @@ class PagedSSDCacheManager(CacheManager):
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                entry["layer_cache_types"] if skip_rotating else None,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4687,6 +4714,12 @@ class PagedSSDCacheManager(CacheManager):
                     layer_cache_types = json.loads(file_metadata["layer_cache_types"])
                 except (json.JSONDecodeError, TypeError):
                     layer_cache_types = None
+
+            if skip_rotating:
+                prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
+                for name, arr in arrays.items():
+                    if name.startswith(prefixes) and arr.shape != (1,):
+                        arrays[name] = None
 
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4776,18 +4809,22 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
-    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+    def _superseded_snapshots(
+        f, size: int, include_recurrent: bool
+    ) -> list[tuple[int, int]]:
         length = int.from_bytes(f.read(8), "little")
         if not 0 < length <= min(size - 8, 8 * 1024**2):
             return []
         try:
             header = json.loads(f.read(length))
             types = json.loads(header["__metadata__"]["layer_cache_types"])
-            prefixes = tuple(
-                f"layer_{i}_state_"
-                for i, kind in enumerate(types)
-                if kind in _ROTATING_CACHE_TYPES
-            )
+            prefixes = PagedSSDCacheManager._rotating_prefixes(types)
+            if include_recurrent:
+                prefixes += tuple(
+                    f"layer_{i}_state_"
+                    for i, kind in enumerate(types)
+                    if CacheTypeRegistry.is_arrays_family(kind)
+                )
             if not prefixes:
                 return []
             base = 8 + length
@@ -4808,11 +4845,12 @@ class PagedSSDCacheManager(CacheManager):
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
-        skip_superseded_rotating: bool = False,
+        skip_superseded_recurrent: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
         """Warm the pages consumed by a prefix restore.
 
+        Rotating snapshots are read from the last file only, as the restore does.
         Plain file I/O without MLX, so it can run beside inference. Returns
         the number of files and bytes read. Stops early once ``stop`` is set.
         """
@@ -4824,8 +4862,10 @@ class PagedSSDCacheManager(CacheManager):
                 with open(path, "rb", buffering=0) as f:
                     size = os.fstat(f.fileno()).st_size
                     skips = []
-                    if skip_superseded_rotating and i + 1 < len(files):
-                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                    if i + 1 < len(files):
+                        skips = PagedSSDCacheManager._superseded_snapshots(
+                            f, size, skip_superseded_recurrent
+                        )
                         n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
