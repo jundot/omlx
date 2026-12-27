@@ -99,7 +99,6 @@ VLM_MODEL_TYPES = {
 # models and adapts their language model to oMLX's scheduler.
 VLM_NATIVE_TEXT_MODEL_TYPES = {
     "cohere2_moe",
-    # Kolibri-1 lives only in mlx-vlm; mlx-lm has no kolibri1 module.
     "kolibri1",
     "minicpm5_moe",
     "flint",

@@ -38,6 +38,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
+    from mlx_vlm.models import kolibri1
 
     from omlx import oq_sensitivity
     from omlx.oqh import format as oqh_format
@@ -5036,6 +5037,8 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "kolibri1":
+        return kolibri1.Model(kolibri1.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":
         return ernie5_5_oq.sanitizer(config)
     if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
@@ -10285,7 +10288,7 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type not in ("glm5_next", "flint", *_HY_V4_MODEL_TYPES):
+    if model_type not in ("glm5_next", "flint", "kolibri1", *_HY_V4_MODEL_TYPES):
         return False
     language_model = getattr(model, "language_model", None)
     core = getattr(language_model, "model", None)
