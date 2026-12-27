@@ -1360,6 +1360,58 @@ def test_oq_replay_snaps_qscaled_weights_like_eager_sanitize(tmp_path) -> None:
     assert changed
 
 
+def test_oq_calibration_skips_lm_head_and_releases_embed_tokens(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (2, 16), key=mx.random.key(3))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    popped, embed_sizes = [], []
+    pop, forward = oq._DiscoveredPlan.pop, mistral5_oq._forward
+
+    def record_pop(plan, key):
+        popped.append(key)
+        return pop(plan, key)
+
+    def record_forward(language, *args):
+        embed_sizes.append(language.model.embed_tokens.weight.size)
+        return forward(language, *args)
+
+    monkeypatch.setattr(oq._DiscoveredPlan, "pop", record_pop)
+    monkeypatch.setattr(mistral5_oq, "_forward", record_forward)
+    entries, _ = mistral5_oq.collect_checkpoint_imatrix(
+        source,
+        mistral5_oq.release_config(source),
+        calib_dataset="unused",
+        num_samples=len(tokens),
+        seq_length=tokens.shape[1],
+        progress_callback=None,
+        progress_start=0.0,
+        progress_end=1.0,
+    )
+    assert "language_model.model.embed_tokens.weight" in popped
+    assert "language_model.lm_head.weight" not in popped
+    assert embed_sizes == [0, 0]
+    assert entries["language_model.lm_head"].counts[0] == tokens.size
+
+
+@pytest.mark.parametrize(("block", "resident"), [(200, 1010), (3000, 3010)])
+def test_oq_calibration_bytes_count_embedding_or_largest_block(block, resident) -> None:
+    sizes = {
+        "tok_embeddings.weight": 1000,
+        "output.weight": 5000,
+        "norm.weight": 10,
+        "layers.0.attention.wq.weight": block,
+        "layers.2.attention.wq.weight": 100,
+    }
+    index = SimpleNamespace(
+        _index={key: (None, None, 0, size, None, None) for key, size in sizes.items()}
+    )
+    config = {"text_config": {"hybrid_layer_pattern": "M-*E"}}
+    assert mistral5_oq.calibration_bytes(index, config) == resident
+
+
 def test_patch_merger_matches_unfold_order() -> None:
     merger = MistralLarge5PatchMerger(_tiny_config(with_vision=True))
     x = mx.arange(16 * 32, dtype=mx.float32).reshape(16, 32)
