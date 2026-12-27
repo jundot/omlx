@@ -508,11 +508,6 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         drafter is None
         and cache is not None
         and batched_head.eligible(batch, rows)
-        # The verify rows advance a processor before the head drafts.
-        and all(
-            bg._live_processors(bg._proc_list(row), depth + 1 + state.depth) is None
-            for _, row, state in rows
-        )
         and not all(bg._context_copy_drafts(row, state, []) for _, row, state in rows)
     )
     if not use_head_batch:
@@ -568,7 +563,6 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     )
     if raw_logits and all(bg._is_greedy(row) for _, row, _ in rows):
         # Resolve all acceptance counts and token IDs in one host transfer.
-        # Live processors and stochastic samplers retain their row path.
         targets = bg._greedy_targets(bg._logprobs(logits))
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)

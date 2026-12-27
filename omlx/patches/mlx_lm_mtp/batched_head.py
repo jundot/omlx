@@ -49,6 +49,10 @@ def eligible(batch, rows):
             and not 0 < bg._tokens_to_commit_boundary(row) <= state.drafts.shape[0] + 1
             and state.controller is None
             and state.head_clone == states[0].head_clone
+            and bg._live_processors(
+                bg._proc_list(row), state.drafts.shape[0] + 1 + state.depth
+            )
+            is None
             and (
                 same
                 or (

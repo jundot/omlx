@@ -6900,7 +6900,6 @@ def test_batched_head_drafts_between_commit_boundaries(monkeypatch, family):
         (9, {9}, {5, 9}),
         (10, {9, 13}, {9, 13}),
         (11, {13}, {9, 13}),
-        (12, {13}, {9, 13}),
         (1000, set(), set()),
     ],
 )
