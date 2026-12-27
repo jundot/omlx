@@ -756,6 +756,33 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         )
 
 
+def test_flash_compressed_indexer_query_projection_gram_below_topk():
+    cfg = _flash_config()
+    text = ModelConfig.from_dict(cfg).text_config
+    indexer = CompressedIndexer(text)
+    mx.eval(indexer.parameters())
+    mx.random.seed(0)
+    length = text.index_topk // 2
+    x = mx.random.normal((1, length, text.hidden_size))
+    qr = mx.random.normal((1, length, text.q_lora_rank))
+    collector = oq._OQGramCollector()
+    collector.install(indexer, name_prefix="compressed_indexer.")
+    try:
+        collector.begin_forward()
+        out = indexer(x, qr, None, None)
+    finally:
+        collector.restore(indexer)
+    assert out is None
+    rows = qr.reshape(-1, text.q_lora_rank).astype(mx.float32)
+    expected = rows.T @ rows
+    np.testing.assert_allclose(
+        np.asarray(collector.grams["compressed_indexer.query_projection"]),
+        np.asarray(expected),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_streamed_sensitivity_matches_resident(tmp_path, monkeypatch, kind):
     apply_patch()
