@@ -9441,10 +9441,6 @@ class Scheduler:
             grammar_allows_thinking
             and sampling_params.thinking_budget is not None
             and request is not None
-            and (
-                getattr(request, "needs_think_prefix", False)
-                or self._get_output_parser_thinking_end_text() is not None
-            )
         ):
             request_think_end_id = getattr(request, "think_end_token_id", None)
             if request_think_end_id is not None:
@@ -9495,7 +9491,11 @@ class Scheduler:
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
                     token_to_piece=BudgetTokenPieces(self.tokenizer),
-                    start_in_thinking=not optional_thinking,
+                    start_in_thinking=not optional_thinking
+                    and (
+                        getattr(request, "needs_think_prefix", False)
+                        or self._get_output_parser_thinking_end_text() is not None
+                    ),
                 )
                 logits_processors.append(processor)
 

@@ -558,6 +558,27 @@ class TestParserBackedThinkingBudgetWiring:
             closes.append(mx.argmax(budget(tokens, zeros)).item() == 200007)
         assert closes == forced
 
+    def test_native_reasoning_budget_attaches_without_prompt_opener(self):
+        scheduler = self._make_scheduler(None, {})
+        scheduler.tokenizer.think_start_id = 41
+        scheduler.tokenizer.think_end_id = 42
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 3
+
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        tokens = list(request.prompt_token_ids)
+        zeros = mx.zeros((1, 256))
+        assert mx.argmax(budget(tokens, zeros)).item() == 0
+        tokens.append(41)
+        assert mx.argmax(budget(tokens, zeros)).item() == 0
+        tokens.append(7)
+        assert mx.argmax(budget(tokens, zeros)).item() == 0
+        tokens.append(8)
+        assert mx.argmax(budget(tokens, zeros)).item() == 42
+
     def test_harmony_uses_parser_thinking_close_and_final_header(self):
         final_header = "<|start|>assistant<|channel|>final<|message|>"
         factory = OutputParserFactory(
