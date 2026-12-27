@@ -189,6 +189,44 @@ def test_mistral_large5_small_chunk_does_not_price_a_large_one():
     assert 6 * gib < predicted < 14 * gib
 
 
+def test_mistral_large5_chunk_price_leaves_out_the_cached_kv():
+    """A chunk writes into capacity reserved before it, so the cached K/V
+    (4.3 GiB at 300K tokens) adds nothing to what the chunk needs."""
+    from omlx.memory_monitor import MemoryMonitor
+
+    text_config = TextConfig(
+        hidden_size=5632,
+        num_key_value_heads=1,
+        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+    )
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = MagicMock()
+    sched.model.config = ModelConfig(text_config=text_config)
+    sched.memory_monitor = MemoryMonitor(
+        max_kv_cache_memory=1024**3, eviction_enabled=False
+    )
+    sched._model_uses_attention_sinks = lambda: False
+    sched._model_uses_mla = lambda: False
+    sched._turboquant_eligible = lambda cache_list: False
+    sched._turboquant_kv_bits = 0
+    sched._turboquant_skip_last = False
+    sched._fixed_state_measure_armed = False
+    sched._set_model_info_for_monitor()
+    monitor = sched.memory_monitor
+
+    gib = 1024**3
+    short = monitor.estimate_chunk_transient_bytes(8192, 4_096 + 8192)
+    long = monitor.estimate_chunk_transient_bytes(8192, 300_000 + 8192)
+
+    assert monitor.prefill_chunks_write_kv_in_place()
+    assert long == short
+    # Measured peak of an 8192-token chunk: 5.36 GiB.
+    assert 5.36 * gib < long < 6.5 * gib
+    assert not MemoryMonitor(
+        max_kv_cache_memory=gib, eviction_enabled=False
+    ).prefill_chunks_write_kv_in_place()
+
+
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 

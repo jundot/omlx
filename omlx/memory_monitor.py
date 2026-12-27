@@ -914,6 +914,16 @@ class MemoryMonitor:
             ),
         )
 
+    def prefill_chunks_write_kv_in_place(self) -> bool:
+        """Whether the chunk price leaves out a copy of the cached K/V.
+
+        True for profiles measured with the caches already sized for the
+        chunk. The scheduler then keeps that true for every chunk.
+        """
+        return isinstance(
+            self._prefill_memory_profile, _MistralLarge5PrefillMemoryProfile
+        )
+
     def qwen4_gathered_prefill_route(
         self, query_tokens: int, cache_tokens: int
     ) -> bool:
@@ -1948,11 +1958,17 @@ class _Ernie55PrefillMemoryProfile:
 class _MistralLarge5PrefillMemoryProfile:
     """Price a chunk as fixed work plus per-token work, not per token alone.
 
-    Chunk peaks on NemoChonk Flash 422B (M5 Ultra, 256 to 8192 tokens at 4K
-    to 300K context) stay under 1.1 GiB, plus 56 hidden-wide activations per
-    chunk token, plus one copy of the cached K/V. A 256-token chunk peaks at
-    1.11 GiB and an 8192-token one at 5.4 to 9.5 GiB, so a per-token rate
-    measured on the first cannot be scaled to the second.
+    Chunk peaks on NemoChonk Flash 422B (M5 Ultra, 256 to 8192 tokens) stay
+    under 1.1 GiB plus 56 hidden-wide activations per chunk token. A
+    256-token chunk peaks at 1.11 GiB and an 8192-token one at 5.4 GiB, so a
+    per-token rate measured on the first cannot be scaled to the second.
+
+    The cached K/V is not part of the price. A chunk writes into capacity the
+    scheduler reserved before it (``Scheduler._reserve_prefill_capacity``),
+    and a reserved KVCache takes 8192 tokens at 300K context without
+    allocating. Only a cache left to grow inside the chunk copies itself, so
+    the scheduler sizes these caches before every chunk even when the whole
+    prompt cannot be reserved (``Scheduler._reserve_chunk_ahead``).
     """
 
     hidden_size: int
@@ -1971,11 +1987,7 @@ class _MistralLarge5PrefillMemoryProfile:
         if query_tokens <= 0:
             return 0
         per_token = self._WIDTHS_PER_TOKEN * self.hidden_size * self.dtype_size
-        return int(
-            self._FIXED_BYTES
-            + query_tokens * per_token
-            + max(0, kv_len) * self.kv_bytes_per_token
-        )
+        return int(self._FIXED_BYTES + query_tokens * per_token)
 
 
 def make_prefill_memory_profile(

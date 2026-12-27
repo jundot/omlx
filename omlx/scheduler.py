@@ -5128,6 +5128,9 @@ class Scheduler:
                 Scheduler._reserve_prefill_capacity(
                     self, prompt_cache, reserve_tokens, request
                 )
+                Scheduler._reserve_chunk_ahead(
+                    self, prompt_cache, reserve_tokens, prefill_step_size
+                )
             n_to_process = min(prefill_step_size, remaining)
 
             if processed_tokens == 0 and self._should_clear_prompt_pool(n_tokens):
@@ -6459,6 +6462,46 @@ class Scheduler:
             total / 1024**3,
         )
         return len(plans)
+
+    def _reserve_chunk_ahead(
+        self, cache_list: Any, tokens: int, chunk_tokens: int
+    ) -> int:
+        """Grow plain KV caches for the next chunk alone, one cache at a time.
+
+        Does nothing after ``_reserve_prefill_capacity`` sized the caches for
+        the whole prompt. When that reserve was skipped, a plain KVCache
+        grows inside the chunk by copying itself, and each replaced buffer
+        stays in the MLX pool until the chunk ends: by then a second copy of
+        the whole cached K/V. Growing here returns each buffer before the
+        next cache grows, so the chunk writes in place. Only for models
+        whose chunk price leaves that copy out; the added capacity is the
+        chunk's own K/V, which the chunk guard prices.
+        Returns the number of caches grown.
+        """
+        monitor = getattr(self, "memory_monitor", None)
+        if (
+            chunk_tokens <= 0
+            or MemoryMonitor is None
+            or not isinstance(monitor, MemoryMonitor)
+            or not monitor.prefill_chunks_write_kv_in_place()
+        ):
+            return 0
+        grown = 0
+        with mx.stream(self._stream):
+            for c in _iter_leaf_caches(cache_list):
+                if type(c) not in _STEP_GROWN_KV_CACHE_TYPES or c.keys is None:
+                    continue
+                capacity, added = _kv_capacity_plan(
+                    c, min(int(tokens), int(c.offset) + int(chunk_tokens))
+                )
+                if added <= 0:
+                    continue
+                mx.eval(_grow_kv_capacity(c, capacity))
+                _sync_and_clear_cache(self._stream)
+                grown += 1
+        if grown:
+            self._prefill_chunk_pool = None
+        return grown
 
     def _current_usage_bytes(self, *, refresh_mlx_active: bool = True) -> int:
         """Current memory usage for scheduler-side guard checks.
@@ -7951,6 +7994,12 @@ class Scheduler:
             state.cache,
             _cache_base_sizes(state.cache) + remaining + len(state.last_token),
             state.request,
+        )
+        Scheduler._reserve_chunk_ahead(
+            self,
+            state.cache,
+            _cache_base_sizes(state.cache) + remaining + len(state.last_token),
+            n,
         )
         if state.helper is not None:
             plan = Scheduler._plan_helper_chunk(self, state, started, guarded)

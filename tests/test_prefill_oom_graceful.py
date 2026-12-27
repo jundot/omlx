@@ -1391,6 +1391,65 @@ def test_prefill_reserve_keeps_room_for_a_floor_chunk():
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
 
 
+def test_prefill_reserve_grows_one_chunk_ahead_when_the_prompt_does_not_fit():
+    """Mistral 5's chunk price leaves out a copy of the cached K/V, so its
+    caches are sized for the next chunk even when the whole prompt cannot be
+    reserved. Other models keep growing inside the chunk."""
+    from omlx.memory_monitor import (
+        MemoryMonitor,
+        _MistralLarge5PrefillMemoryProfile,
+    )
+
+    mx = sched_mod.mx
+
+    def tight():
+        # The floor chunk of another request leaves no room for the reserve.
+        return _reserve_ctx(
+            current=10 * _GB - 1024**2,
+            cap=10 * _GB,
+            floor_transient=1024**2,
+            busy=True,
+        )
+
+    keys, kv, inner, rotating, pool, caches = _filled_caches()
+    ns = tight()
+    ns.memory_monitor = MemoryMonitor(max_kv_cache_memory=_GB, eviction_enabled=False)
+    ns.memory_monitor._prefill_memory_profile = _MistralLarge5PrefillMemoryProfile(
+        5632, 15360.0, 2.0
+    )
+    with patch.object(sched_mod, "_sync_and_clear_cache") as clear:
+        assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 0
+        assert Scheduler._reserve_chunk_ahead(ns, caches, 600, 300) == 2
+    # One release per grown cache: replaced buffers never pile up in the pool.
+    assert clear.call_count == 2
+    for c in (kv, inner):
+        assert c.keys.shape[2] == c.values.shape[2] == 512
+        assert c.offset == 3
+        assert bool(mx.array_equal(c.keys[..., :3, :], keys))
+    assert pool._pool_buf.shape[1] == 1
+    assert rotating.keys.shape[2] == 3
+
+    buffer = kv.keys
+    chunk = mx.zeros((1, 2, 300, 4), dtype=mx.float16)
+    kv.update_and_fetch(chunk, chunk)
+    assert kv.keys is buffer
+    assert kv.offset == 303
+    with patch.object(sched_mod, "_sync_and_clear_cache"):
+        # The last chunk never reserves past the prompt.
+        assert Scheduler._reserve_chunk_ahead(ns, caches, 600, 8192) == 2
+        assert Scheduler._reserve_chunk_ahead(ns, caches, 600, 8192) == 0
+    assert kv.keys.shape[2] == 768
+
+    _, kv, _, _, _, caches = _filled_caches()
+    ns = tight()
+    ns.memory_monitor = MemoryMonitor(max_kv_cache_memory=_GB, eviction_enabled=False)
+    with patch.object(sched_mod, "_sync_and_clear_cache") as clear:
+        assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 0
+        assert Scheduler._reserve_chunk_ahead(ns, caches, 600, 300) == 0
+    clear.assert_not_called()
+    assert kv.keys.shape[2] == 256
+
+
 def test_prefill_reserve_releases_a_pool_that_blocks_it():
     _, kv, _, _, pool, caches = _filled_caches()
     usage = [10 * _GB]
