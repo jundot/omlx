@@ -40,7 +40,8 @@ from .memory_guard import (
     watch_rank_load,
 )
 from .mtp_sync import ClusterMtpSync
-from .nano_worker import NanoWorker, configure_nano_tokenizer
+from .nano_residency import apply_input_residency
+from .nano_worker import NanoWorker, _available_bytes, configure_nano_tokenizer
 from .performance import NANO_DEFAULTS, ExecutionSettings, nano_values
 from .pipeline_compat import (
     install_pipeline_compatibility,
@@ -1460,11 +1461,13 @@ def run_worker(args: argparse.Namespace) -> int:
         decode_worker_contract(args.plan)
     )
     execution = _execution_settings(args)
-    if execution.nano_draft_4bit and (
+    if (execution.nano_draft_4bit or execution.nano_input_residency) and (
         tensor_parallel_size != 1
         or [(a.start_layer, a.end_layer) for a in assignments] != [(21, 40), (0, 21)]
     ):
-        raise RuntimeError("The 4-bit draft table requires a 21/19 Nano pipeline")
+        raise RuntimeError(
+            "The 4-bit table and input residency require a 21/19 Nano pipeline"
+        )
     init_backend = "jaccl" if args.backend.startswith("jaccl") else "ring"
     jaccl_lease = (
         acquire_jaccl_communicator_lease(
@@ -1527,6 +1530,7 @@ def run_worker(args: argparse.Namespace) -> int:
     )
 
     preserve_failure_marker = False
+    input_residency = 0
     try:
         # Register oMLX's model classes before MLX-LM resolves the
         # architecture. Several types oMLX serves — glm_moe_dsa, deepseek_v4,
@@ -1569,6 +1573,15 @@ def run_worker(args: argparse.Namespace) -> int:
         # after something has decided this rank may have the memory at all —
         # and it asks for the budget, not for everything Apple would allow.
         wired_limit = _apply_rank_wired_limit(load_budget)
+        input_residency = apply_input_residency(
+            mx,
+            assignment,
+            execution=execution,
+            world_size=world_size,
+            existing_limit=wired_limit,
+            load_budget=load_budget,
+            available=_available_bytes,
+        )
         marker.update(
             "loading",
             load_stage="loading_weights",
@@ -1576,7 +1589,8 @@ def run_worker(args: argparse.Namespace) -> int:
             memory_guard_tier=guard_tier,
             admission_ceiling_bytes=admission_ceiling,
             admission_budget_bytes=load_budget,
-            wired_limit_bytes=wired_limit,
+            wired_limit_bytes=wired_limit or input_residency,
+            nano_input_wired_limit_bytes=input_residency,
             planned_weight_bytes=assignment.planned_weight_bytes,
             capacity_bytes=assignment.capacity_bytes,
             reserve_bytes=assignment.reserve_bytes,
@@ -1876,6 +1890,8 @@ def run_worker(args: argparse.Namespace) -> int:
             )
         raise
     finally:
+        if input_residency:
+            _release_metal_memory("Nano input worker exit")
         marker.stop_heartbeat()
         if not preserve_failure_marker:
             marker.remove()

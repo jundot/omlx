@@ -34,6 +34,7 @@ def test_nano_controls_stage_changes_for_the_current_deployment_only():
     assert "21/19" in rendered
     for control in (
         "streaming", "prediction", "priority", "draft_4bit", "prefix-edit",
+        "input_residency", "cache_only", "reuse_first",
         "prefix-source", "prefix-text", "prefix-status", "prefix-save",
         "prefix-clear", "cache_mib", "cache_ttl_s", "reserve_mib",
     ):
@@ -81,6 +82,79 @@ def test_nano_controls_stage_changes_for_the_current_deployment_only():
     subprocess.run(
         [node, "-e", script, str(JAVASCRIPT), html.unescape(panel.group(1))], check=True
     )
+
+
+def test_nano_prediction_controls_are_explicit_and_signed_together():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to test cluster.js")
+    script = """
+    global.window = { t: key => key };
+    const assert = require("node:assert/strict");
+    eval(require("fs").readFileSync(process.argv[1], "utf8"));
+    const keys = ["nano_draft_4bit", "nano_input_residency", "nano_cache_only", "nano_reuse_first"];
+    const signature = "f".repeat(64);
+    const saved = { deployment_id: "a", model: "NemoChonk", execution: {} };
+    const w = clusterWizard();
+    w.selectedModelPath = saved.model;
+    w.configuredDeployment = () => saved;
+    w.deploymentExecution = () => saved.execution;
+    w.deploymentHosts = w.planNodes = w.measurePlanNodes = () => [];
+    w.refreshDeployments = w.refreshRuntime = w.notify = () => {};
+    const sent = [];
+    w.apiFetch = async (url, options) => {
+        sent.push({url, body: JSON.parse(options.body)});
+        return { plan: {placement_signature: signature},
+                 activation: {approved_placement: signature} };
+    };
+    (async () => {
+        for (const active of [false, true]) {
+            for (const key of keys) {
+                assert.equal(w.nanoEnabled(key, active), false);
+                assert.equal(w.nanoOptionDisabled(key, active), true);
+                await w.setNanoOption(key, true, active);
+                assert.equal(w.nanoEnabled(key, active), false);
+            }
+        }
+        assert.equal(sent.length, 0);
+        await w.setNanoOption("nano_prediction", true, false);
+        for (const key of keys) {
+            assert.equal(w.nanoOptionDisabled(key, false), false);
+            await w.setNanoOption(key, true, false);
+            assert.equal(sent.at(-1).body[key], true);
+        }
+        await w.setNanoOption("nano_prediction", false, false);
+        for (const key of keys) assert.equal(sent.at(-1).body[key], false);
+
+        saved.execution.nano_prediction = true;
+        for (const key of keys) {
+            w.setNanoOption(key, "true", true);
+            assert.deepEqual(w.nanoChanges(), {});
+            w.setNanoOption(key, true, true);
+            assert.deepEqual(w.nanoChanges(), {[key]: true});
+            assert.equal(w.executionReplanBody("balanced").nano_prediction, true);
+            w.setNanoOption(key, false, true);
+        }
+        for (const key of keys) w.setNanoOption(key, true, true);
+        await w.previewExecutionProfile("balanced");
+        assert.ok(w.executionReplan);
+        w.setNanoOption("nano_cache_only", false, true);
+        assert.equal(w.executionReplan, null);
+        w.setNanoOption("nano_cache_only", true, true);
+        await w.previewExecutionProfile("balanced");
+        const preview = sent.at(-1);
+        assert.equal(preview.url, "/admin/api/cluster/replan");
+        for (const key of keys) assert.equal(preview.body[key], true);
+        await w.applyExecutionProfileReplan();
+        assert.deepEqual(sent.at(-1).body, {...preview.body, approved_placement: signature});
+        assert.deepEqual(w.nanoChanges(), {});
+        for (const key of keys) saved.execution[key] = true;
+        w.setNanoOption("nano_prediction", false, true);
+        const disabled = w.executionReplanBody("balanced");
+        for (const key of keys) assert.equal(disabled[key], false);
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+    """
+    subprocess.run([node, "-e", script, str(JAVASCRIPT)], check=True)
 
 
 def test_nano_public_prefix_approval_and_stale_preview():

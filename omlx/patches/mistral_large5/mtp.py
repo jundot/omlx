@@ -111,17 +111,22 @@ class MistralLarge5MTP(nn.Module):
                 caches.append(KVCache())
         return caches
 
+    def _project_inputs(
+        self, inputs_embeds: mx.array, hidden_states: mx.array
+    ) -> mx.array:
+        if self.norm_e is not None and self.norm_h is not None:
+            inputs_embeds = self.norm_e(inputs_embeds)
+            hidden_states = self.norm_h(hidden_states)
+        inputs = mx.concatenate([inputs_embeds, hidden_states], axis=-1)
+        return self.eagle_linear(inputs)
+
     def __call__(
         self,
         inputs_embeds: mx.array,
         hidden_states: mx.array,
         cache: list[Any] | None = None,
     ) -> mx.array:
-        if self.norm_e is not None and self.norm_h is not None:
-            inputs_embeds = self.norm_e(inputs_embeds)
-            hidden_states = self.norm_h(hidden_states)
-
-        x = self.eagle_linear(mx.concatenate([inputs_embeds, hidden_states], axis=-1))
+        x = self._project_inputs(inputs_embeds, hidden_states)
         first_kv = None
         if cache:
             first_kv = cache[0][0] if isinstance(cache[0], CacheList) else cache[0]

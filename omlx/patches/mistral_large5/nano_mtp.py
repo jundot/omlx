@@ -248,6 +248,7 @@ class NanoMTP:
         """Discard all draft state, including the reusable prefix."""
         self._cache = self._head.make_cache()
         self._pending = None
+        self._retained_token: int | None = None
         self._prefix = None
         self.position = 0
 
@@ -274,6 +275,7 @@ class NanoMTP:
             raise ValueError("No MTP prefix saved")
         position, hidden = self._prefix
         self._rewind(position - 1)
+        self._retained_token = None
         self.position, self._pending = position, hidden
 
     def _fold(self, ids: list[int], hidden: mx.array) -> mx.array:
@@ -319,8 +321,68 @@ class NanoMTP:
             if not committed:
                 self._rewind(base)
 
-    def propose(self, last_token: int, depth: int) -> list[int]:
-        """Draft up to two greedy tokens without advancing confirmed state."""
+    def _append_cache(self, token: int) -> None:
+        # Only the keys and values of this single NoPE layer survive priming.
+        # The next hidden row always comes from the target.
+        layer = self._head.layers[0]
+        attention = layer.self_attn
+        inputs = self._draft_table(mx.array([[token]], dtype=mx.int32))
+        x = layer.input_layernorm(self._head._project_inputs(inputs, self._pending))
+        _, k, v = mx.split(
+            attention.qkv_proj(x),
+            [attention.q_size, attention.q_size + attention.k_size],
+            axis=-1,
+        )
+        self._cache[0].update_and_fetch(
+            k.reshape(1, attention.num_kv_heads, 1, attention.head_dim),
+            v.reshape(1, attention.num_kv_heads, 1, attention.v_head_dim),
+        )
+        indexer = attention.indexer
+        if indexer is not None:
+            key = indexer.k_norm(indexer.wk(x)).reshape(1, 1, 1, indexer.head_dim)
+            self._cache[1].update_and_fetch(
+                key, mx.zeros((1, 1, 1, 0), dtype=key.dtype)
+            )
+
+    def advance(self, token: int, streams: mx.array, *, cache_only: bool) -> bool:
+        """Commit a confirmed decode row and report whether its cache was retained."""
+        retained = self._retained_token
+        if retained is None and not cache_only:
+            self.prime([token], streams)
+            return False
+        base = max(0, self.position - 1)
+        text = self._target.config
+        committed = False
+        try:
+            if (
+                self._pending is None
+                or self.position >= self._max_context
+                or type(token) is not int
+                or not 0 <= token < text.vocab_size
+                or streams.shape != (1, 1, 3, text.hidden_size)
+                or (retained is not None and token != retained)
+            ):
+                raise ValueError("Invalid confirmed Nano draft row")
+            self._check(base + int(retained is not None))
+            trunk = self._target.model
+            pending = trunk.wide_residual_readout.read_normed(streams, trunk.norm)
+            if retained is None:
+                self._append_cache(token)
+            mx.eval(pending, [c.state for c in self._cache])
+            self._check(base + 1)
+            self._pending = pending[:, -1:]
+            self.position += 1
+            committed = True
+            return retained is not None
+        finally:
+            self._retained_token = None
+            if not committed:
+                self._rewind(base)
+
+    def propose(
+        self, last_token: int, depth: int, *, retain_first: bool = False
+    ) -> list[int]:
+        """Draft up to two greedy tokens, optionally keeping the confirmed input row."""
         text = self._target.config
         if (
             self._pending is None
@@ -334,6 +396,7 @@ class NanoMTP:
         base = self.position - 1
         self._check(base)
         hidden = self._pending
+        first = last_token
         draft = []
         try:
             for step in range(depth):
@@ -349,6 +412,9 @@ class NanoMTP:
                 draft.append(last_token)
                 if last_token == text.eos_token_id:
                     break
+            # Only the first row pairs a known token with target hidden state.
+            if retain_first:
+                self._retained_token = first
             return draft
         finally:
-            self._rewind(base)
+            self._rewind(base + int(self._retained_token is not None))

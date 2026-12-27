@@ -167,6 +167,13 @@ class NanoService:
                     accepted=result.accepted,
                     discarded=result.discarded,
                 )
+                if self._session.output and (
+                    self._session.cache_only or self._session.reuse_first
+                ):
+                    row.update(
+                        cache_only_rows=result.cache_only_rows,
+                        reused_first_rows=result.reused_first_rows,
+                    )
         finally:
             if self._prefix:
                 self._prefix.finish(completed, rows)

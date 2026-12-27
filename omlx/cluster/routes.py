@@ -329,6 +329,9 @@ class NanoOptions(BaseModel):
     nano_priority: StrictBool = False
     nano_prediction: StrictBool = False
     nano_draft_4bit: StrictBool = False
+    nano_input_residency: StrictBool = False
+    nano_cache_only: StrictBool = False
+    nano_reuse_first: StrictBool = False
     nano_prefix_tokens: StrictInt = Field(default=0, ge=0, le=65_408, multiple_of=128)
     nano_prefix_sha256: StrictStr = Field(default="", max_length=64)
     nano_cache_mib: StrictInt = Field(default=384, ge=1, le=768)

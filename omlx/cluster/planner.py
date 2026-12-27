@@ -23,7 +23,11 @@ from typing import Any
 from ..model_discovery import _VISION_WEIGHT_PREFIXES
 from ..oqh import format as oqh_format
 from .node_role import ROLES
-from .performance import ExecutionProfileName, NodePerformanceProfile
+from .performance import (
+    NANO_PREDICTION_OPTIONS,
+    ExecutionProfileName,
+    NodePerformanceProfile,
+)
 from .staging import DEFAULT_REMOTE_PYTHON, is_local_host, run_remote_python
 from .tensor_strategies import (
     native_shard_is_layer_local,
@@ -2664,6 +2668,10 @@ def with_nano_session(model: ModelLayout, options: tuple[str, ...]) -> ModelLayo
     ):
         raise PlanningError("Nano sessions require a NemoChonk Nano pipeline checkpoint")
     boundaries = (20,)
+    if "nano_prediction" not in options and any(
+        key in options for key in NANO_PREDICTION_OPTIONS
+    ):
+        raise PlanningError("Nano prediction options require Nano prediction")
     if "nano_draft_4bit" in options:
         if "nano_prediction" not in options:
             raise PlanningError("The 4-bit draft table requires Nano prediction")
@@ -2679,7 +2687,10 @@ def with_nano_session(model: ModelLayout, options: tuple[str, ...]) -> ModelLayo
             )
         model = _with_head_on_last_layer(model, model.nano_head_bytes)
         # The early stage may take layer 20 to offset rank zero's extra head.
-        boundaries = (21,) if "nano_draft_4bit" in options else (20, 21)
+        if "nano_draft_4bit" in options or "nano_input_residency" in options:
+            boundaries = (21,)
+        else:
+            boundaries = (20, 21)
     return replace(model, pipeline_stage_starts=boundaries, nano_options=options)
 
 

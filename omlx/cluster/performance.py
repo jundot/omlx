@@ -14,6 +14,7 @@ from ..model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 
 ExecutionProfileName = Literal["interactive", "balanced", "throughput"]
 NANO_OPTIONS = ("nano_streaming", "nano_priority", "nano_prediction")
+NANO_PREDICTION_OPTIONS = ("nano_input_residency", "nano_cache_only", "nano_reuse_first")
 NANO_MAX_CONTEXT = 65_664
 
 _MAX_RATE = 1e18
@@ -195,6 +196,9 @@ class ExecutionSettings:
     nano_cache_mib: int = 384
     nano_cache_ttl_s: int = 300
     nano_reserve_mib: int = 2048
+    nano_input_residency: bool = False
+    nano_cache_only: bool = False
+    nano_reuse_first: bool = False
 
     @property
     def nano_session(self) -> bool:
@@ -208,6 +212,7 @@ class ExecutionSettings:
         options = [key for key in NANO_OPTIONS if getattr(self, key)]
         if self.nano_draft_4bit:
             options.append("nano_draft_4bit")
+        options.extend(key for key in NANO_PREDICTION_OPTIONS if getattr(self, key))
         if self.nano_prefix_tokens:
             options.extend(
                 f"{key}={getattr(self, key)}"
@@ -217,11 +222,14 @@ class ExecutionSettings:
         return tuple(options)
 
     def __post_init__(self) -> None:
-        for key in (*NANO_OPTIONS, "nano_draft_4bit"):
+        for key in (*NANO_OPTIONS, "nano_draft_4bit", *NANO_PREDICTION_OPTIONS):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"{key} must be a boolean")
         if self.nano_draft_4bit and not self.nano_prediction:
             raise ValueError("The 4-bit draft table requires Nano prediction")
+        for key in NANO_PREDICTION_OPTIONS:
+            if getattr(self, key) and not self.nano_prediction:
+                raise ValueError(f"{key} requires Nano prediction")
         for key, minimum, maximum in (
             ("nano_prefix_tokens", 0, 65_408),
             ("nano_cache_mib", 1, 768),

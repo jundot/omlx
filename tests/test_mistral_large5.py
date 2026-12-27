@@ -2578,6 +2578,97 @@ def test_nano_mtp_chunked_drafts_match_native_head(nano_mtp_stage, tmp_path):
     assert [c.offset for c in draft._cache] == [3, 3]
 
 
+@pytest.mark.parametrize(
+    "cache_only,retain", [(True, False), (False, True), (True, True)]
+)
+def test_nano_mtp_confirmed_rows_match_full_head(
+    nano_mtp_stage, tmp_path, cache_only, retain
+):
+    stage, _ = nano_mtp_stage
+    draft = NanoMTP(stage, tmp_path, lambda: 8 << 30, max_context=256)
+    rows = mx.random.normal((1, 130, 3, 64))
+    draft.prime([3] * 128, rows[:, :128])
+    draft.mark_prefix()
+    draft.prime([4], rows[:, 128:129])
+    draft.prime([5], rows[:, 129:])
+    expected = draft.propose(6, 2)
+    keys = [mx.array(c.keys[:, :, :129]) for c in draft._cache]
+    values = mx.array(draft._cache[0].values[:, :, :129])
+    mx.eval(keys, values)
+
+    draft.restore_prefix()
+    draft.propose(4, 2, retain_first=retain)
+    assert draft.advance(4, rows[:, 128:129], cache_only=cache_only) is retain
+    assert not draft.advance(5, rows[:, 129:], cache_only=cache_only)
+    assert draft.propose(6, 2) == expected
+    for entry, key in zip(draft._cache, keys, strict=True):
+        assert entry.offset == 129
+        assert mx.array_equal(entry.keys[:, :, :129], key).item()
+    assert mx.array_equal(draft._cache[0].values[:, :, :129], values).item()
+
+
+def test_nano_mtp_abandons_retained_or_partially_appended_row(nano_mtp_stage, tmp_path):
+    stage, _ = nano_mtp_stage
+    draft = NanoMTP(stage, tmp_path, lambda: 8 << 30, max_context=256)
+    rows = mx.random.normal((1, 1, 3, 64))
+    draft.prime([4], rows)
+    expected = draft.propose(6, 2, retain_first=True)
+    with pytest.raises(ValueError, match="Invalid confirmed"):
+        draft.advance(7, rows, cache_only=False)
+    with (
+        patch.object(draft._cache[1], "update_and_fetch", side_effect=MemoryError),
+        pytest.raises(MemoryError),
+    ):
+        draft.advance(6, rows, cache_only=True)
+    assert draft.position == 1
+    assert [entry.offset for entry in draft._cache] == [0, 0]
+    assert draft.propose(6, 2) == expected
+
+
+def test_nano_service_draft_options_after_cancellation(
+    nano_mtp_stage, tmp_path, monkeypatch
+):
+    stage, _ = nano_mtp_stage
+    stage.set_dtype(mx.bfloat16)
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    monkeypatch.setattr(
+        mx.distributed, "all_gather", lambda x, group: mx.concatenate([x, x])
+    )
+    reports = []
+
+    def report(rows):
+        reports.extend(rows)
+        if len(reports) == 2:
+            service.close()
+
+    service = NanoService(
+        stage,
+        group,
+        check=lambda: 8 << 30,
+        max_context=256,
+        mtp_path=tmp_path,
+        bounded_priority=False,
+        execution=ExecutionSettings(
+            nano_prediction=True, nano_cache_only=True, nano_reuse_first=True
+        ),
+        on_token=lambda i: cancelled.cancel() if i == 0 else None,
+        on_batch=report,
+    )
+    cancelled = service.submit([4], max_tokens=3)
+    following = service.submit([5], max_tokens=3)
+    with (
+        patch.object(service._session, "_receive", side_effect=mx.zeros),
+        patch.object(service._session, "_select", side_effect=[6, 7, 2, 8, 9, 2]),
+        patch.object(service._session, "_send"),
+    ):
+        service.run(lambda _: None)
+    with pytest.raises(RuntimeError, match="aborted"):
+        list(cancelled.tokens())
+    assert list(following.tokens()) == [8, 9, 2]
+    assert [row["cache_only_rows"] for row in reports] == [1, 1]
+    assert [row["reused_first_rows"] for row in reports] == [1, 1]
+
+
 def test_nano_mtp_rewinds_prefix_and_failed_proposal(nano_mtp_stage, tmp_path):
     stage, _ = nano_mtp_stage
     draft = NanoMTP(stage, tmp_path, lambda: 8 << 30, max_context=264)

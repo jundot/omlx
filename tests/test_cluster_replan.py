@@ -396,6 +396,45 @@ def test_nano_options_replan_signed_and_persisted(active_deployment, monkeypatch
     assert profile.json()["plan"]["placement_signature"] == plan["placement_signature"]
 
 
+def test_nano_prediction_controls_require_signed_approval(active_deployment, monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: replace(
+            _layout(path), layer_weight_bytes=(1,) * 40, nano_head_bytes=5,
+        ),
+    )
+    client = _client()
+    path = "/admin/api/cluster/replan"
+    current = {"deployment_id": active_deployment.deployment["deployment_id"]}
+    options = {
+        "nano_input_residency": True,
+        "nano_cache_only": True,
+        "nano_reuse_first": True,
+    }
+    body = {**current, **options, "nano_prediction": True}
+    for key in options:
+        assert client.post(path, json={**body, key: 1}).status_code == 422
+        assert client.post(path, json={**current, key: True}).status_code == 400
+    preview = client.post(path, json=body)
+    assert preview.status_code == 200, preview.json()
+    plan = preview.json()["plan"]
+    assert [a["start_layer"] for a in plan["assignments"]] == [21, 0]
+    assert plan["model"]["nano_options"] == ["nano_prediction", *options]
+    body["approved_placement"] = plan["placement_signature"]
+    for key in options:
+        assert client.post(path, json={**body, key: False}).status_code == 409
+    assert active_deployment.pool.reloads == 1
+    applied = client.post(path, json=body)
+    assert applied.status_code == 200, applied.json()
+    inherited = client.post(path, json=current).json()["plan"]
+    assert inherited["placement_signature"] == plan["placement_signature"]
+    disabled = {**current, **dict.fromkeys(options, False)}
+    plain = client.post(path, json=disabled).json()["plan"]
+    assert plain["model"]["nano_options"] == ["nano_prediction"]
+    assert [a["start_layer"] for a in plain["assignments"]] == [20, 0]
+
+
 def test_nano_prefix_and_draft_replan_approval(active_deployment, monkeypatch):
     layout = ModelLayout(
         source=str(active_deployment.model_path),

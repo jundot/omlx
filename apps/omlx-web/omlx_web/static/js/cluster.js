@@ -81,6 +81,9 @@ function clusterWizard() {
         nano_prefix_tokens: 0, nano_prefix_sha256: '',
         nano_cache_mib: 384, nano_cache_ttl_s: 300, nano_reserve_mib: 2048,
     };
+    const NANO_PREDICTION_OPTIONS = [
+        'nano_draft_4bit', 'nano_input_residency', 'nano_cache_only', 'nano_reuse_first',
+    ];
 
     // exo-style data layer: one snapshot endpoint polled once per second
     // while the tab is visible; the UI is a pure function of the snapshot.
@@ -3366,10 +3369,16 @@ function clusterWizard() {
             return this.nanoValue(key, active) === true;
         },
 
+        nanoOptionDisabled(key, active) {
+            return NANO_PREDICTION_OPTIONS.includes(key) && !this.nanoEnabled('nano_prediction', active);
+        },
+
         setNanoOption(key, value, active) {
-            if (key === 'nano_draft_4bit' && !this.nanoEnabled('nano_prediction', active)) return;
+            if (this.nanoOptionDisabled(key, active) || typeof value !== 'boolean') return;
             const patch = { [key]: value };
-            if (key === 'nano_prediction' && !value) patch.nano_draft_4bit = false;
+            if (key === 'nano_prediction' && !value) {
+                for (const option of NANO_PREDICTION_OPTIONS) patch[option] = false;
+            }
             return this.stageNanoOptions(patch, active);
         },
 
@@ -3512,7 +3521,9 @@ function clusterWizard() {
             if (Number(execution.max_kv_size) > 0) {
                 body.max_kv_size = Number(execution.max_kv_size);
             }
-            if ('nano_draft_4bit' in body) body.nano_prediction = this.nanoEnabled('nano_prediction', true);
+            if (NANO_PREDICTION_OPTIONS.some(key => key in body)) {
+                body.nano_prediction = this.nanoEnabled('nano_prediction', true);
+            }
             if (Object.keys(NANO_CACHE_DEFAULTS).some(key => key in body)) {
                 for (const key of Object.keys(NANO_CACHE_DEFAULTS)) body[key] = this.nanoValue(key, true);
             }

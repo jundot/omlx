@@ -18,7 +18,12 @@
         <p class="mt-2 text-caption text-neutral-600" data-testid="cluster-nano-memory"
            x-text="deploymentRuntimeState() === 'ready' ? window.t('cluster.nano.unload') : window.t('cluster.nano.saved')"></p>
         {% endif %}
-        {% for key in ('streaming', 'priority', 'prediction', 'draft_4bit') %}
+        {% for key in ('streaming', 'priority', 'prediction', 'draft_4bit', 'input_residency', 'cache_only', 'reuse_first') %}
+        {% if key == 'draft_4bit' %}
+        <p class="mt-3 border-t border-neutral-100 pt-3 text-xs font-semibold text-neutral-900">
+            {{ t('cluster.nano.advanced') }}
+        </p>
+        {% endif %}
         <label class="mt-2 flex items-start justify-between gap-4">
             <span class="min-w-0">
                 <span class="block text-xs font-semibold text-neutral-900">{{ t('cluster.nano.' ~ key) }}</span>
@@ -28,8 +33,8 @@
                    data-key="nano_{{ key }}"
                    :checked="nanoEnabled($el.dataset.key, nanoActive)"
                    @change="setNanoOption($el.dataset.key, $event.target.checked, nanoActive)"
-                   :disabled="$el.dataset.key === 'nano_draft_4bit' && !nanoEnabled('nano_prediction', nanoActive)"
-                   class="h-4 w-4 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-500 disabled:opacity-40">
+                   :disabled="nanoOptionDisabled($el.dataset.key, nanoActive)"
+                   class="h-4 w-4 shrink-0 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-500 disabled:opacity-40">
         </label>
         {% endfor %}
         <div class="mt-3 border-t border-neutral-100 pt-3">

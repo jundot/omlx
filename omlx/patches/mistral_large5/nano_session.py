@@ -71,6 +71,8 @@ class NanoResult:
     proposed: int = 0
     accepted: int = 0
     discarded: int = 0
+    cache_only_rows: int = 0
+    reused_first_rows: int = 0
     offsets: tuple[int, ...] = ()
 
 
@@ -190,8 +192,12 @@ class NanoSession:
         # workers must agree on the boundary before any activation transfer.
         options = [max_context, int(self.predict), boundary]
         draft_4bit = execution is not None and execution.nano_draft_4bit
+        self.cache_only = execution is not None and execution.nano_cache_only
+        self.reuse_first = execution is not None and execution.nano_reuse_first
         if draft_4bit:
             options.append(4)
+        if self.cache_only or self.reuse_first:
+            options.extend([int(self.cache_only), int(self.reuse_first)])
         if execution is not None and execution.nano_prefix_tokens:
             options.extend(
                 [
@@ -203,6 +209,8 @@ class NanoSession:
                 ]
             )
         self._agree(options, [])
+        if (self.cache_only or self.reuse_first) and not self.predict:
+            raise ValueError("Nano draft cache options require fixed prediction")
         if draft_4bit and (not self.predict or boundary != 21):
             raise ValueError("The Nano 4-bit prediction table requires 21/19 MTP")
         if execution is not None and execution.nano_prefix_tokens >= max_context:
@@ -372,7 +380,7 @@ class NanoSession:
             guesses = []
             if n:
                 if self.output:
-                    guesses = self.head.propose(last, n)
+                    guesses = self.head.propose(last, n, retain_first=self.reuse_first)
                     self._send(
                         mx.array(
                             [len(guesses), *guesses, *([0] * (2 - len(guesses)))],
@@ -389,7 +397,10 @@ class NanoSession:
                 if self.output:
                     x = self._stage(job.cache, [last])
                     token = self._select(x)
-                    self.head.prime([last], x)
+                    if self.head.advance(last, x, cache_only=self.cache_only):
+                        r.reused_first_rows += 1
+                    elif self.cache_only:
+                        r.cache_only_rows += 1
                 else:
                     self._send(frame)
                     if guess is not None and guess != self.eos:
@@ -528,6 +539,7 @@ class NanoSession:
             or type(prediction_depth) is not int
             or prediction_depth not in (0, 1, 2)
             or bool(prediction_depth) != self.predict
+            or ((self.cache_only or self.reuse_first) and prediction_depth != 2)
             or (self.predict and len(prompts) != 1)
         ):
             raise ValueError("Invalid Nano session settings")
@@ -599,6 +611,8 @@ class NanoSession:
             return [job.result for job in jobs]
         except BaseException:
             self.prefixes.clear()
+            if self.head:
+                self.head.reset()
             self.cancel_pending()
             raise
 

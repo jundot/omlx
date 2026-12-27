@@ -1455,10 +1455,16 @@ def test_nano_memory_options_reach_worker_and_keep_old_launches_unchanged(tmp_pa
     original = _deployment()
     assert not any(arg.startswith("--nano-") for arg in _worker_argv(original, tmp_path))
     assert "nano_cache_mib" not in original.execution.to_dict()
+    assert not {
+        "nano_input_residency", "nano_cache_only", "nano_reuse_first",
+    }.intersection(original.execution.to_dict())
     settings = replace(
         original.execution,
         nano_prediction=True,
         nano_draft_4bit=True,
+        nano_input_residency=True,
+        nano_cache_only=True,
+        nano_reuse_first=True,
         nano_prefix_tokens=65_408,
         nano_prefix_sha256="ab" * 32,
         nano_cache_mib=512,
@@ -1487,6 +1493,15 @@ def test_nano_memory_options_reach_worker_and_keep_old_launches_unchanged(tmp_pa
         )
     with pytest.raises(ValueError, match="prefix"):
         replace(saved, target_context_tokens=65_408)
+    with pytest.raises(ValueError, match="Nano pipeline"):
+        replace(
+            saved,
+            execution=replace(settings, nano_draft_4bit=False),
+            assignments=(
+                replace(saved.assignments[0], start_layer=20),
+                replace(saved.assignments[1], end_layer=20),
+            ),
+        )
 
 
 @pytest.mark.parametrize(
@@ -1494,6 +1509,12 @@ def test_nano_memory_options_reach_worker_and_keep_old_launches_unchanged(tmp_pa
     [
         {"nano_draft_4bit": True},
         {"nano_prediction": True, "nano_draft_4bit": 1},
+        {"nano_input_residency": True},
+        {"nano_cache_only": True},
+        {"nano_reuse_first": True},
+        {"nano_prediction": True, "nano_input_residency": 0},
+        {"nano_prediction": True, "nano_cache_only": "false"},
+        {"nano_prediction": True, "nano_reuse_first": 1},
         {"nano_prefix_tokens": True},
         {"nano_prefix_tokens": 127},
         {"nano_prefix_tokens": 65_536},
