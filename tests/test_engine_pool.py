@@ -6279,6 +6279,36 @@ async def test_profiles_share_an_engine_that_differs_only_by_adapter(
 
 
 @pytest.mark.asyncio
+async def test_base_requests_follow_an_adapter_change_that_needs_no_reload(
+    small_mock_model_dir, tmp_path
+):
+    profiles = {name: {"lora_adapter": name} for name in ("x", "y")}
+    base = {"lora_adapter": "x"}
+    pool, manager = _profile_pool(small_mock_model_dir, tmp_path, base, **profiles)
+    created, make = _fake_engines({})
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        engine = await pool.get_engine("model-a")
+        assert engine.lora_default == "x"
+        manager.set_settings("model-a", ModelSettings(lora_adapter="y"))
+        assert await pool.get_engine("model-a") is engine
+    assert engine.lora_default == "y"
+    assert created == [engine]
+
+
+@pytest.mark.parametrize("model_type", ["diffusion_gemma", "qwen3_omni_moe"])
+def test_models_that_generate_outside_the_scheduler_do_not_share_adapters(
+    small_mock_model_dir, tmp_path, model_type
+):
+    profile = {"lora_adapter": "y"}
+    pool, _ = _profile_pool(small_mock_model_dir, tmp_path, {}, p=profile)
+    entry = pool.get_entry("model-a")
+    entry.engine_type = "vlm"
+    assert pool._lora_adapter_set("model-a", None) == [None, "y"]
+    entry.config_model_type = model_type
+    assert pool._lora_adapter_set("model-a", None) is None
+
+
+@pytest.mark.asyncio
 async def test_broken_profile_adapter_fails_only_its_own_requests(
     small_mock_model_dir, tmp_path
 ):

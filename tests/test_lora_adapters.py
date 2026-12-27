@@ -24,6 +24,7 @@ from tests import (  # noqa: E402
     test_inkling_vlm_mtp,
     test_mistral_large5,
     test_mlx_vlm_glm5_next_compat,
+    test_mlx_vlm_qwen4_exp_compat,
 )
 
 DIMS, HIDDEN, RANK = 64, 128, 4
@@ -264,7 +265,6 @@ def test_lm_head_adapters_apply_only_to_qwen4(tmp_path):
     assert numerics_revision_for_model(model) is None
 
 
-
 _INKLING_ARGS = TextArgs(
     hidden_size=32,
     num_attention_heads=2,
@@ -435,7 +435,24 @@ def _inkling():
 
 
 def _inkling_segment():
-    return _inkling()[0], "self_attn.q_proj.linear", (128, 128)
+    # Two adapters that change different projections of one compiled graph.
+    names = ("self_attn.k_proj.linear", "self_attn.v_proj.linear")
+    return _inkling()[0], names, (128, 64)
+
+
+def _qwen4_hyper_connection():
+    config = test_mlx_vlm_qwen4_exp_compat._tiny_config()
+    text = config.text_config
+    text.linear_key_head_dim = text.linear_value_head_dim = 32
+    from mlx_vlm.models.qwen4_exp import Model
+    from mlx_vlm.models.qwen4_exp.language import compile_hyper_connections
+
+    model = Model(config)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    compile_hyper_connections(model)
+    name = "attn_hyper_connection.input_mix_weight_down"
+    return model.language_model, name, (64, 8)
 
 
 def _kimi():
@@ -474,15 +491,27 @@ def _kimi():
     return model, "self_attn.o_proj", (64, 64)
 
 
-@pytest.mark.parametrize("build", [_mistral, _glm, _inkling, _inkling_segment, _kimi])
+@pytest.mark.parametrize(
+    "build",
+    [
+        _mistral,
+        _glm,
+        _inkling,
+        _inkling_segment,
+        _kimi,
+        _qwen4_hyper_connection,
+    ],
+)
 def test_switching_adapters_reaches_compiled_layers(tmp_path, build):
     def load():
         mx.random.seed(3)
         return build()
 
-    model, name, (in_dims, out_dims) = load()
+    model, names, (in_dims, out_dims) = load()
+    if isinstance(names, str):
+        names = (names, names)
     paths = []
-    for seed, folder in enumerate(("one", "two")):
+    for seed, (folder, name) in enumerate(zip(("one", "two"), names, strict=True)):
         keys = mx.random.split(mx.random.key(seed))
         factors = {
             f"layers.0.{name}": (
@@ -515,3 +544,19 @@ def test_switching_adapters_reaches_compiled_layers(tmp_path, build):
         last[adapter] = got[-1]
     assert not mx.array_equal(last[one], last[two]).item()
     assert not mx.array_equal(last[one], last[None]).item()
+
+
+def test_base_requests_run_the_plain_hyper_connection_projections(tmp_path):
+    model, name, (in_dims, out_dims) = _qwen4_hyper_connection()
+    factors = {
+        f"layers.0.{name}": (mx.ones((RANK, in_dims)), mx.ones((out_dims, RANK)))
+    }
+    adapter = str(_write(tmp_path / "one", "peft", factors))
+    connection = model.layers[0].attn_hyper_connection
+    base = connection.input_mix_weight_down
+    wrappers, _ = apply_adapter_set(model, [None, adapter])
+    set_adapter(wrappers, adapter)
+    assert connection.input_mix_weight_down.base is base
+    set_adapter(wrappers, None)
+    assert connection.input_mix_weight_down is base
+    assert numerics_revision_for_model(model) is not None

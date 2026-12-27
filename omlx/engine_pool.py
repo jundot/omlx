@@ -75,6 +75,7 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_info
 from .model_discovery import (
+    REALTIME_VOICE_MODEL_TYPES,
     SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
@@ -1606,6 +1607,9 @@ class EnginePool:
             entry is None
             or manager is None
             or entry.engine_type not in ("batched", "vlm")
+            # These generate outside the scheduler, which selects the adapter.
+            or self._entry_is_diffusion_model(entry)
+            or entry.config_model_type in REALTIME_VOICE_MODEL_TYPES
             or entry.model_format == "gguf"
             or self._distributed_deployment_for_entry(entry) is not None
         ):
@@ -2769,10 +2773,13 @@ class EnginePool:
                 f"Model '{model_id}' loaded without a usable tokenizer.",
             )
 
-    def _raise_if_lora_adapter_failed(
+    def _check_shared_adapters(
         self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
     ) -> None:
-        settings = runtime_settings or self._settings_manager.get_settings(model_id)
+        base = self._settings_manager.get_settings(model_id)
+        # The base can move to another loaded adapter without a reload.
+        engine.lora_default = base.lora_adapter or None
+        settings = runtime_settings or base
         reason = engine.lora_errors.get(settings.lora_adapter)
         if reason:
             raise ModelUnavailableError(
@@ -3041,7 +3048,7 @@ class EnginePool:
             return None
         self._validate_llm_engine_ready(model_id, entry.engine)
         if lora_adapters:
-            self._raise_if_lora_adapter_failed(model_id, entry.engine, runtime_settings)
+            self._check_shared_adapters(model_id, entry.engine, runtime_settings)
         if entry.runtime_settings_signature is None:
             entry.runtime_settings_signature = expected
         entry.last_access = time.time()
@@ -3186,7 +3193,7 @@ class EnginePool:
                 elif entry.engine is not None:
                     self._validate_llm_engine_ready(model_id, entry.engine)
                     if lora_adapters:
-                        self._raise_if_lora_adapter_failed(
+                        self._check_shared_adapters(
                             model_id, entry.engine, runtime_settings
                         )
                     if draft and not attached:
@@ -3443,7 +3450,7 @@ class EnginePool:
                 loaded.runtime_settings_signature = expected_signature
             self._validate_llm_engine_ready(model_id, loaded.engine)
             if lora_adapters:
-                self._raise_if_lora_adapter_failed(
+                self._check_shared_adapters(
                     model_id, loaded.engine, runtime_settings
                 )
             if _lease:
@@ -4676,11 +4683,7 @@ class EnginePool:
 
             lora_kwargs = {}
             if lora_adapters:
-                base_settings = self._settings_manager.get_settings(model_id)
-                lora_kwargs = {
-                    "lora_adapters": lora_adapters,
-                    "lora_default": base_settings.lora_adapter or None,
-                }
+                lora_kwargs = {"lora_adapters": lora_adapters}
 
             # Create engine based on engine type
             if engine is None:

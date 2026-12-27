@@ -4303,6 +4303,12 @@ class Qwen4ExpGatedResidual(nn.Module):
                 hc_hidden_size, self.hc_count, bias=False
             )
 
+    def set_projection(self, name: str, module: nn.Module) -> None:
+        """Replace a projection and drop the trace that captured the old one."""
+        self[name] = module
+        if hasattr(self, "_compiled_forward"):
+            self._compiled_forward = mx.compile(self._forward)
+
     def __call__(
         self, hyper_input: mx.array, target_verify: bool = False, write=None
     ):

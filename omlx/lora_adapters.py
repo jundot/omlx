@@ -28,7 +28,6 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
-from mlx_vlm.models.kimi_k3.language import KimiK3DeltaAttention
 
 from .model_settings import is_qwen4_exp_model_type
 from .oqh import runtime as oqh_runtime
@@ -130,10 +129,34 @@ class InklingLoRASegment(nn.Module):
         return out if out.dtype == base.dtype else out.astype(base.dtype)
 
 
-class MultiInklingLoRASegment(nn.Module):
+class _AdapterChoice(nn.Module):
+    """Holds several adapters' (lora_a, lora_b) and exposes the selected pair.
+
+    ``adapters`` maps each adapter path to its pair, or to None when that adapter
+    leaves this projection alone. Only the selected pair is module state, so a
+    graph compiled with this module as an input follows a switch. mx.compile
+    matches a trace by the flat list of input shapes: the empty ``idle`` array
+    keeps two adapters that change different projections from sharing one.
+    """
+
     def __init__(self, adapters: dict[str, tuple[mx.array, mx.array] | None]):
         super().__init__()
         object.__setattr__(self, "adapters", adapters)
+        self.select(None)
+
+    def select(self, adapter: str | None) -> None:
+        for name in ("lora_a", "lora_b", "idle"):
+            self.pop(name, None)
+        pair = self.adapters.get(adapter)
+        if pair is None:
+            self.idle = mx.zeros((0,))
+        else:
+            self.lora_a, self.lora_b = pair
+
+
+class MultiInklingLoRASegment(_AdapterChoice):
+    def __init__(self, adapters: dict[str, tuple[mx.array, mx.array] | None]):
+        super().__init__(adapters)
         self.freeze()
 
     def __call__(self, x: mx.array, base: mx.array) -> mx.array:
@@ -166,20 +189,14 @@ class LoRALinear(nn.Module):
         return out if out.dtype == y.dtype else out.astype(y.dtype)
 
 
-class MultiLoRALinear(nn.Module):
-    """``LoRALinear`` for the adapter ``set_adapter`` selects out of several.
-
-    ``adapters`` maps each adapter path to its (lora_a, lora_b), or to None when
-    that adapter leaves this projection alone. Only the selected pair is module
-    state, so a graph compiled with this module as an input follows a switch.
-    """
+class MultiLoRALinear(_AdapterChoice):
+    """``LoRALinear`` for the adapter ``set_adapter`` selects out of several."""
 
     def __init__(
         self, base: nn.Module, adapters: dict[str, tuple[mx.array, mx.array] | None]
     ):
-        super().__init__()
+        super().__init__(adapters)
         self.base = base
-        object.__setattr__(self, "adapters", adapters)
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -190,6 +207,34 @@ class MultiLoRALinear(nn.Module):
             return y
         out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
+
+
+class SwappedLoRA:
+    """Swaps a projection for a ``LoRALinear`` only while an adapter changes it.
+
+    For owners with ``set_projection``: their fused kernels need the plain
+    projection, so an idle wrapper would slow every request of the base model.
+    """
+
+    def __init__(
+        self,
+        owner: nn.Module,
+        name: str,
+        base: nn.Module,
+        adapters: dict[str, tuple[mx.array, mx.array] | None],
+    ):
+        self.owner = owner
+        self.name = name
+        self.base = base
+        self.adapters = adapters
+        self.modules = {
+            path: LoRALinear(base, *pair) for path, pair in adapters.items() if pair
+        }
+
+    def select(self, adapter: str | None) -> None:
+        module = self.modules.get(adapter, self.base)
+        if self.owner[self.name] is not module:
+            self.owner.set_projection(self.name, module)
 
 
 _LINEAR_WRAPPERS = (LoRALinear, MultiLoRALinear)
@@ -713,15 +758,15 @@ def _capture_in_compiled_layer(layer: nn.Module, wrapper: nn.Module) -> None:
     captured = getattr(layer, "_omlx_lora_modules", None)
     if captured is not None:
         captured.append(wrapper)
-    # mlx-vlm: KimiK3DeltaAttention compiles _decode_core without inputs.
+    # Kimi K3 in mlx-vlm and mlx-lm compiles _decode_core without inputs.
     attn = getattr(layer, "self_attn", None)
-    if isinstance(attn, KimiK3DeltaAttention):
+    if hasattr(attn, "_decode_core"):
         attn._step = mx.compile(attn._decode_core, inputs=attn.state)
 
 
 def apply_adapter_set(
     model: nn.Module, paths: list[str | None]
-) -> tuple[list[nn.Module], dict[str, str]]:
+) -> tuple[list[_AdapterChoice | SwappedLoRA], dict[str, str]]:
     """Wrap each targeted projection once for every adapter in ``paths``.
 
     None in ``paths`` is the base model alone. An adapter that cannot be applied
@@ -748,9 +793,16 @@ def apply_adapter_set(
 
     loaded = [path for path, _ in signatures]
     signature = hashlib.blake2b(json.dumps(signatures).encode(), digest_size=8)
-    wrappers: list[nn.Module] = []
+    wrappers: list[_AdapterChoice | SwappedLoRA] = []
     for layer, name, base, pairs in linears.values():
-        wrapper = MultiLoRALinear(base, {path: pairs.get(path) for path in loaded})
+        adapters = {path: pairs.get(path) for path in loaded}
+        owner_name, _, leaf = name.rpartition(".")
+        owner = dict(layer.named_modules())[owner_name]
+        if hasattr(owner, "set_projection"):
+            object.__setattr__(owner, "_omlx_lora_signature", signature.hexdigest())
+            wrappers.append(SwappedLoRA(owner, leaf, base, adapters))
+            continue
+        wrapper = MultiLoRALinear(base, adapters)
         if name != "lm_head":
             object.__setattr__(wrapper, "_omlx_lora_signature", signature.hexdigest())
         layer.update_modules(tree_unflatten([(name, wrapper)]))
@@ -767,14 +819,11 @@ def apply_adapter_set(
     return wrappers, errors
 
 
-def set_adapter(wrappers: list[nn.Module], adapter: str | None) -> None:
+def set_adapter(
+    wrappers: list[_AdapterChoice | SwappedLoRA], adapter: str | None
+) -> None:
     """Point the wrappers from ``apply_adapter_set`` at ``adapter``; None: no adapter."""
     if adapter is not None and (not wrappers or adapter not in wrappers[0].adapters):
         raise AdapterError(f"LoRA adapter {adapter} is not loaded in this model")
     for wrapper in wrappers:
-        pair = wrapper.adapters.get(adapter)
-        if pair is None:
-            wrapper.pop("lora_a", None)
-            wrapper.pop("lora_b", None)
-        else:
-            wrapper.lora_a, wrapper.lora_b = pair
+        wrapper.select(adapter)

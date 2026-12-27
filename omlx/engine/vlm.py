@@ -1938,7 +1938,6 @@ class VLMBatchedEngine(BaseEngine):
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
         lora_adapters: list[str | None] | None = None,
-        lora_default: str | None = None,
     ):
         self._model_name = model_name
         self._trust_remote_code = trust_remote_code
@@ -1948,7 +1947,7 @@ class VLMBatchedEngine(BaseEngine):
         self._model_settings = model_settings
         self._prefill_eviction_callback = prefill_eviction_callback
         self.lora_adapters = lora_adapters
-        self._lora_default = lora_default
+        self.lora_default: str | None = None
         self._lora_wrappers: list = []
         self.lora_errors: dict[str, str] = {}
 
@@ -5464,7 +5463,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             tools=tools,
-            adapter=kwargs.get("adapter", self._lora_default),
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -5590,7 +5589,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
-            adapter=kwargs.get("adapter", self._lora_default),
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),

@@ -85,7 +85,6 @@ class BatchedEngine(BaseEngine):
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
         lora_adapters: list[str | None] | None = None,
-        lora_default: str | None = None,
     ):
         """
         Initialize the batched engine.
@@ -106,7 +105,7 @@ class BatchedEngine(BaseEngine):
         self._model_settings = model_settings
         self._prefill_eviction_callback = prefill_eviction_callback
         self.lora_adapters = lora_adapters
-        self._lora_default = lora_default
+        self.lora_default: str | None = None
         self._lora_wrappers: list = []
         self.lora_errors: dict[str, str] = {}
 
@@ -1260,7 +1259,7 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
-            adapter=kwargs.get("adapter", self._lora_default),
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -1353,7 +1352,7 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
-            adapter=kwargs.get("adapter", self._lora_default),
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
