@@ -634,7 +634,32 @@ for (uint pass = 1; pass <= 2; pass++) {
               const float lbv = elb[r];
               const bool alive = mmin + lbv < Tw;
               float best = Tw;
-              if (alive && one) {
+              if (alive && !SPLIT && (KS == 10 || KS == 12)) {
+                // The bucket and symbol fix the low 32-KS bits through the SYAV map,
+                // so every parent has the same first two errors.
+                const uint tail = gB + symK[r];
+                const uint a0 = gA + tail;
+                const uint w0 = ((a0 & 0x87878787u) * 0x11u) + a0;
+                const float d1 = fma(-(U2F((w0 >> 8) & 0xFFu) - CEN), UNIT, x1);
+                const float e01 = fma(d1, d1, e0s[r]);
+                const float d2 = fma(-(U2F((w0 >> 16) & 0xFFu) - CEN), UNIT, x2);
+                const float d3 = fma(-(U2F(w0 >> 24) - CEN), UNIT, x3);
+                best = min(Tw, mmin + fma(d3, d3, fma(d2, d2, e01)));
+                if (!one) {
+                  // jslot selected the first parent. Costs are nondecreasing within the bucket.
+                  const float bound = max(lbv, e01);
+                  for (uint m = m0 + 1; m < m1; m++) {
+                    const uint jm = mem[m];
+                    const float Mj = bM[jm];
+                    if (!(Mj + bound < best)) break;
+                    const uint a = (bG[jm] << KS) * SYK[ph] + tail;
+                    const uint w = ((a & 0x87878787u) * 0x11u) + a;
+                    const float y2 = fma(-(U2F((w >> 16) & 0xFFu) - CEN), UNIT, x2);
+                    const float y3 = fma(-(U2F(w >> 24) - CEN), UNIT, x3);
+                    best = min(best, Mj + fma(y3, y3, fma(y2, y2, e01)));
+                  }
+                }
+              } else if (alive && one) {
                 float e;
                 if (SPLIT) {
                   const uint2 sk2 = ((threadgroup uint2*)symK)[r];
