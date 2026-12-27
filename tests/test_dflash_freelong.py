@@ -115,6 +115,26 @@ def test_q4_context_store_chunked_gather_and_append_after_gather():
     assert rel3 < 0.15
 
 
+@pytest.mark.parametrize("peak, offset", [(6071, 32), (5758, -32)])
+def test_select_working_set_keeps_peak_margin(peak, offset):
+    # A one-sided shoulder makes pure score mass end the span beside the peak.
+    scores = np.zeros(8192, dtype=np.float32)
+    scores[5755:6075] = 1 / 256
+    if offset > 0:
+        scores[5691:5755] = 1 / 512
+    else:
+        scores[6075:6139] = 1 / 512
+    scores[peak] = 1 / 16
+
+    # At W=1024 with four pending rows only one 384-row span fits.
+    idxs, selected, _ = select_working_set(8192, scores, budget=1019)
+    assert idxs is not None
+    assert selected == peak
+    assert len(idxs) <= 1019
+    assert set(range(5755, 6075)).issubset(idxs)
+    assert peak + offset in idxs
+
+
 def test_select_working_set_near_rule_sink_and_post_rebuild():
     prompt_len = 8192
     budget = 1920

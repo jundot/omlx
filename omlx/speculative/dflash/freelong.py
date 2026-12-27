@@ -40,6 +40,7 @@ SCORE_CHUNK = 16384
 SINK_SKIP = 16
 RECENT_TOKENS = 256
 SPAN_WIDTH = 384
+SPAN_MARGIN = 64
 HOT_REPEATS = 1
 HOT_TOP_K = 1
 SCORE_GATE = 0.015
@@ -393,8 +394,12 @@ def select_working_set(
         if val <= 0.0:
             break
         cs = np.concatenate(([0.0], np.cumsum(np.maximum(work, 0.0))))
-        lo_a = max(sink_skip, pk - eff_w + 1)
-        hi_a = min(pk, recent_start - eff_w)
+        margin = min(SPAN_MARGIN, eff_w // 4)
+        lo_a = max(sink_skip, pk - eff_w + 1 + margin)
+        hi_a = min(pk - margin, recent_start - eff_w)
+        if lo_a > hi_a:
+            lo_a = max(sink_skip, pk - eff_w + 1)
+            hi_a = min(pk, recent_start - eff_w)
         win_sums = cs[lo_a + eff_w : hi_a + eff_w + 1] - cs[lo_a : hi_a + 1]
         center = max(lo_a, min(hi_a, pk - eff_w // 2))
         tied = np.flatnonzero(win_sums >= float(win_sums.max()) - 1e-7)
