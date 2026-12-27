@@ -5,6 +5,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models.base import create_attention_mask
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.sparse_index import fast as index_fast
@@ -12,6 +13,7 @@ from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from . import sparse_mqa_metal3, sparse_mqa_nax
 from .config import TextConfig
 from .kernels import indexer_scores_d128
+from .rows_cache import SparseRows
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -334,6 +336,51 @@ class MistralSparseMQAAttention(nn.Module):
             outs.append(out_c)
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
 
+    def _rows_attention(
+        self,
+        x: mx.array,
+        queries: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        cache: SparseRows,
+    ) -> tuple[mx.array, mx.array | None]:
+        """Attend each request over its own cache; projections stay batched."""
+        assert self.indexer is not None
+        batch, q_len, _ = x.shape
+        lengths = cache.lengths
+        outs: list[mx.array] = []
+        for i, row in enumerate(cache.rows):
+            n = q_len if lengths is None else max(0, min(q_len, lengths[i]))
+            if n == 0:
+                outs.append(
+                    mx.zeros((1, self.num_heads, q_len, self.v_head_dim), queries.dtype)
+                )
+                continue
+            xi = x[i : i + 1, :n]
+            # The mask a lone request gets from the trunk for this step.
+            mask = create_attention_mask(xi, row[0])
+            k_i, v_i = row[0].update_and_fetch(
+                keys[i : i + 1, :, :n], values[i : i + 1, :, :n]
+            )
+            q_i = queries[i : i + 1, :, :n]
+            topk_idx = self.indexer(xi, mask=mask, cache=row[1])
+            if topk_idx is not None:
+                out = self._sparse_mqa(q_i, k_i, v_i, topk_idx, mask)
+            else:
+                out = mx.fast.scaled_dot_product_attention(
+                    q_i, k_i, v_i, scale=self.scale, mask=mask
+                )
+            if n < q_len:
+                out = mx.pad(out, [(0, 0), (0, 0), (0, q_len - n), (0, 0)])
+            outs.append(out)
+        if lengths is not None:
+            cache.lengths = [length - q_len for length in lengths]
+        output = outs[0] if batch == 1 else mx.concatenate(outs, axis=0)
+        output = output.transpose(0, 2, 1, 3).reshape(
+            batch, q_len, self.num_heads * self.v_head_dim
+        )
+        return self.o_proj(output), None
+
     def __call__(
         self,
         x: mx.array,
@@ -356,6 +403,9 @@ class MistralSparseMQAAttention(nn.Module):
         values = values.reshape(
             batch, q_len, self.num_kv_heads, self.v_head_dim
         ).transpose(0, 2, 1, 3)
+
+        if type(cache) is SparseRows:
+            return self._rows_attention(x, queries, keys, values, cache)
 
         kv_cache = cache[0] if (cache is not None and self.indexer is not None) else cache
         idx_cache = cache[1] if (cache is not None and self.indexer is not None) else None
