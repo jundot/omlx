@@ -81,6 +81,8 @@ from ..model_discovery import (
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
     is_dflash_draft_config,
+    model_directory_access_error,
+    model_directory_write_error,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -129,6 +131,7 @@ from ..settings import (
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
+    resolve_model_dir,
 )
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
@@ -1519,12 +1522,6 @@ async def _apply_model_dirs_runtime(
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
     """
-    from pathlib import Path
-
-    from ..model_discovery import (
-        model_directory_access_error,
-        model_directory_write_error,
-    )
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
@@ -1537,10 +1534,10 @@ async def _apply_model_dirs_runtime(
             InitialSettingsResult([], []),
         )
 
-    primary_path = Path(model_dirs[0]).expanduser().resolve()
+    primary_path = resolve_model_dir(model_dirs[0])
     dir_error = (
         model_directory_write_error(primary_path, create=True)
-        if writable or not primary_path.exists()
+        if writable or not os.path.exists(primary_path)
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
@@ -1548,7 +1545,7 @@ async def _apply_model_dirs_runtime(
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
-        model_path = Path(model_dir).expanduser().resolve()
+        model_path = resolve_model_dir(model_dir)
         access_error = model_directory_access_error(model_path)
         if access_error is not None:
             logger.warning(
@@ -9056,7 +9053,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     # (folder, row name, source type) of folders of GGUF models.
     gguf_folders: list[tuple[Path, str, str]] = []
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         for subdir in sorted(model_dir.iterdir()):
             if not subdir.is_dir() or subdir.name.startswith("."):
@@ -9195,7 +9192,7 @@ async def delete_hf_model(
     model_path = None
     parent_model_dir = None
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         candidate = model_dir / model_name
         if candidate.is_dir() and _is_listed_model_folder(candidate):
