@@ -187,7 +187,6 @@ class MistralLarge5DecoderLayer(nn.Module):
         return streams, next_topk
 
 
-# Longer inputs than any draft-verify window: prefill chunks.
 _HAND_OFF_MIN_TOKENS = 256
 
 
@@ -250,9 +249,6 @@ class MistralLarge5Model(nn.Module):
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
 
-        # A prefill chunk is one lazy graph over every layer, and evaluated as
-        # one it holds several layers' intermediates at once. Handing each
-        # layer to the GPU as it is built keeps the peak near one layer's.
         hand_off = h.shape[1] > _HAND_OFF_MIN_TOKENS and cache is not None
         shared_topk: mx.array | None = None
         for layer, layer_cache in zip(self.layers, layer_caches):
@@ -264,12 +260,8 @@ class MistralLarge5Model(nn.Module):
                 shared_topk_idx=shared_topk,
                 gdn_sink=gdn_sink,
             )
-            if hand_off:
-                mx.async_eval(
-                    streams,
-                    layer_cache.state,
-                    [] if shared_topk is None else shared_topk,
-                )
+            if hand_off and layer is not self.layers[-1]:
+                mx.async_eval(streams, layer_cache.state)
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 

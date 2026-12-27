@@ -2512,7 +2512,6 @@ class TestSchedulerStatistics:
     def test_mistral_large5_wide_prefill_needs_tensor_units(
         self, mock_model, mock_tokenizer, nax
     ):
-        """NemoChonk prefills in wide chunks only where they were measured faster."""
         mock_model.config.model_type = "mistral_large5"
         with patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax):
             scheduler = Scheduler(
