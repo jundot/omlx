@@ -2442,7 +2442,7 @@ private struct AccelerationSection: View {
     private var a8PrefillSublabel: String {
         if let reason = vm.a8PrefillConflictReason { return reason }
         let text = String(localized: "settings.experimental.qwen_oq_a8.sub",
-                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1 and MiniMax M3, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
+                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
                       comment: "Sublabel describing the oQ INT8-activation prefill kernels")
         guard vm.model?.a8PrefillSupported != true, !vm.prefillHelperNodeID.isEmpty else {
             return text

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Affine matmul of 9 to 32 rows on GPUs whose stock kernels tile 32 rows.
+"""Affine matmul of up to 32 rows on GPUs whose stock kernels tile 32 rows.
 
 ``y[M, N] = x[M, K] @ dequant(W[N, K])^T``. A threadgroup owns 8 or 16 output columns
 and every row, so a weight is read and dequantized once a call, and only as many
@@ -36,6 +36,7 @@ struct MatrixLane {
         row = ((lane >> 1) & 4) | ((lane & 1) << 1);
         column = ((lane >> 2) & 4) | ((lane >> 1) & 3);
     }
+    int line(int i) const thread { return row + i; }
 };
 
 template <typename T, int BITS>
@@ -151,9 +152,11 @@ def runs_here() -> bool:
     return get_apple_gpu_generation() == _M2_GENERATION
 
 
-def eligible(rows: int, width: int, outputs: int, bits, group_size, dtype) -> bool:
+def eligible(
+    rows: int, width: int, outputs: int, bits, group_size, dtype, fewest: int = MIN_ROWS
+) -> bool:
     return (
-        MIN_ROWS <= rows <= MAX_ROWS.get(dtype, 0)
+        fewest <= rows <= MAX_ROWS.get(dtype, 0)
         and runs_here()
         and width % _INPUT_STEP == 0
         and outputs >= _MIN_OUTPUTS

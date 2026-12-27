@@ -45,6 +45,7 @@ from .hc_projection import _HEADER
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 16
+_MATRIX_ROWS_8_BIT = 6
 # Each projection's group size is a template parameter (GS_D, GS_I, GS_U): the
 # traversal is the same for every group size, only the scale/bias index moves.
 _GROUP_SIZES = (32, 64)
@@ -753,18 +754,22 @@ def compatible(module, hyper_input) -> bool:
     return (
         len(shape) == 3
         and 1 <= shape[0] * shape[1] <= MAX_ROWS
-        and not _shares_matrix_rows(shape[0] * shape[1])
+        and not _shares_matrix_rows(module, shape[0] * shape[1])
         and _layout_compatible(module, hyper_input)
     )
 
 
-def _shares_matrix_rows(rows: int) -> bool:
+def _fewest_matrix_rows(projection) -> int:
+    eight_bit = getattr(projection, "bits", None) == 8
+    return _MATRIX_ROWS_8_BIT if eight_bit else matrix_rows_qmm.MIN_ROWS
+
+
+def _shares_matrix_rows(module, rows: int) -> bool:
     """Whether a verify's projections read each weight once for all ``rows``."""
     return (
-        rows >= matrix_rows_qmm.MIN_ROWS
+        rows >= _fewest_matrix_rows(module.input_mix_weight_up)
         and is_verify_armed()
         and matrix_rows_qmm.runs_here()
-        and not live_rows.active(rows)
     )
 
 
@@ -774,7 +779,7 @@ def prefill_compatible(module, hyper_input) -> bool:
     return (
         enabled()
         and rows is not None
-        and (rows > MAX_ROWS or _shares_matrix_rows(rows))
+        and (rows > MAX_ROWS or _shares_matrix_rows(module, rows))
         and _layout_compatible(module, hyper_input)
     )
 
@@ -1136,25 +1141,36 @@ def _act(hc: int):
     return fn
 
 
-def _down_silu(down, normed, rows: int, hc: int):
-    lowrank, width = down.weight.shape[0], normed.shape[-1]
+def _matrix_product(projection, x, rows: int, silu: int = 0):
+    width, outputs = x.shape[-1], projection.weight.shape[0]
     if not (
-        _shares_matrix_rows(rows)
+        is_verify_armed()
         and matrix_rows_qmm.eligible(
-            rows, width, lowrank, down.bits, down.group_size, normed.dtype
+            rows,
+            width,
+            outputs,
+            projection.bits,
+            projection.group_size,
+            x.dtype,
+            _fewest_matrix_rows(projection),
         )
     ):
-        return _act(hc)(down(normed))
-    mix = matrix_rows_qmm.multiply(
-        normed.reshape(rows, width),
-        down.weight,
-        down.scales,
-        down.biases,
-        bits=down.bits,
-        group_size=down.group_size,
-        silu=hc,
+        return None
+    out = matrix_rows_qmm.multiply(
+        x.reshape(rows, width),
+        projection.weight,
+        projection.scales,
+        projection.biases,
+        bits=projection.bits,
+        group_size=projection.group_size,
+        silu=silu,
     )
-    return mix.reshape(*normed.shape[:-1], lowrank)
+    return out.reshape(*x.shape[:-1], outputs)
+
+
+def _down_silu(down, normed, rows: int, hc: int):
+    mix = _matrix_product(down, normed, rows, silu=hc)
+    return _act(hc)(down(normed)) if mix is None else mix
 
 
 def _inj_act(hc: int):
@@ -1399,14 +1415,16 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             hyper_input = written.reshape(hyper_input.shape)
         normed = normed.reshape(hyper_input.shape)
         mix = _down_silu(module.input_mix_weight_down, normed, rows, hc)
-        up = module.input_mix_weight_up(mix)
+        up = _matrix_product(module.input_mix_weight_up, mix, rows)
+        if up is None:
+            up = module.input_mix_weight_up(mix)
         if inject is None or width % (256 * _pack_factor(inject.bits)):
             # Each of the 256 threads dots whole packs of the inject row.
             mixed = _tail(hc, hidden)(up, normed)
             injection = None if inject is None else 2 * mx.sigmoid(inject(normed) / hc)
         else:
             per_row = (
-                _shares_matrix_rows(rows)
+                _shares_matrix_rows(module, rows)
                 and inject.bits == 8
                 and hidden % 128 == 0
                 and hidden <= _ROW_TAIL_MAX_HIDDEN

@@ -24,6 +24,7 @@ from ... import oq
 from .config import ModelConfig, TextConfig, blocks_of_sublayers
 from .language import LanguageModel
 from .processing import tekken_tokenizer, write_processor_configs, write_tokenizer_files
+from .release import FUSED_PART, GDP_FUSIONS, MQA_FUSIONS, rename
 
 MODEL_TYPE = "mistral_large5"
 _PREFIX = "language_model."
@@ -34,41 +35,9 @@ _MTP_LAYER = re.compile(r"mtp_layers\.(\d+)\.(.+)")
 _EXPERT = re.compile(r"experts\.(\d+)\.(w[12])\.weight")
 _ROUTED_UP = re.compile(re.escape(_BLOCKS) + r"\d+\.mlp\.switch_mlp\.w1")
 _RELEASE_EXPERTS = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
-_FUSED_PART = re.compile(
-    r"attention\.(wq|wk|wv|wo_gate|w_decay|w_beta|[qkv]_conv1d)\.weight"
-)
-_CONNECTION = re.compile(
-    r"(attention|ffn|shortcut_moe)"
-    r"(?:_connection\.(?:reader|writer|writer\.discount)|_reader)\."
-    r"(read|write|retention)_logit"
-)
 _AFFINE_EXPERT = re.compile(
     r"(language_model\.model\.layers\.\d+\.mlp\.switch_mlp\.w[12])\.biases"
 )
-_WIDE_RESIDUALS = {
-    "attention": "attention_wide_residual",
-    "ffn": "ffn_wide_residual",
-    "shortcut_moe": "mlp.shortcut_wide_residual",
-}
-_RENAMES = (
-    ("attention_norm.", "input_layernorm."),
-    ("ffn_norm.", "post_attention_layernorm."),
-    ("shortcut_moe_pre_norm.", "mlp.shortcut_norm."),
-    ("attention.decay.", "self_attn."),
-    ("attention.wo.", "self_attn.o_proj."),
-    ("attention.", "self_attn."),
-    ("ffn.ffn.", "mlp."),
-    ("gate.", "mlp.gate."),
-    ("routed_expert_", "mlp.routed_expert_"),
-    ("shared_experts.", "mlp.shared_experts."),
-    ("router_biases", "mlp.router_biases"),
-)
-_GDP_FUSIONS = (
-    ("wqkv_gate", ("wq", "wk", "wv", "wo_gate")),
-    ("w_decay_beta", ("w_decay", "w_beta")),
-    ("conv1d", ("q_conv1d", "k_conv1d", "v_conv1d")),
-)
-_MQA_FUSIONS = (("qkv_proj", ("wq", "wk", "wv")),)
 _TOP = {
     "tok_embeddings.weight": "model.embed_tokens.weight",
     "norm.weight": "model.norm.weight",
@@ -165,16 +134,6 @@ def quant_override(path, config):
     return None
 
 
-def _rename(rest):
-    match = _CONNECTION.fullmatch(rest)
-    if match:
-        return f"{_WIDE_RESIDUALS[match[1]]}.{match[2]}_logit"
-    for old, new in _RENAMES:
-        if rest.startswith(old):
-            return new + rest[len(old) :]
-    raise ValueError(f"Unmapped Mistral Large 5 tensor: {rest}")
-
-
 def _vision(key, value, heads, head_dim):
     if key == "vision_encoder.patch_conv.weight":
         return "vision_tower.patch_conv.weight", value.transpose(0, 2, 3, 1)
@@ -253,12 +212,12 @@ def sanitizer(config, *, text_only):
             rest = match[2]
             if expert := _EXPERT.fullmatch(rest):
                 experts.setdefault((stem, expert[2]), {})[int(expert[1])] = value
-            elif part := _FUSED_PART.fullmatch(rest):
+            elif part := FUSED_PART.fullmatch(rest):
                 parts.setdefault(stem, {})[part[1]] = value
             else:
-                out[f"{stem}.{_rename(rest)}"] = value
+                out[f"{stem}.{rename(rest)}"] = value
         for stem, found in parts.items():
-            for fused, names in _GDP_FUSIONS if stem in linear else _MQA_FUSIONS:
+            for fused, names in GDP_FUSIONS if stem in linear else MQA_FUSIONS:
                 tensors = [found.pop(name) for name in names]
                 if fused == "conv1d":
                     tensors = [mx.expand_dims(tensor, -1) for tensor in tensors]
@@ -288,15 +247,17 @@ def write_sidecars(source, output, config):
 
 
 def calibration_bytes(index, config):
-    """Release bytes resident while calibration runs the largest decoder block."""
+    """Release bytes resident while calibration embeds or runs the largest block."""
     blocks = blocks_of_sublayers(config["text_config"]["hybrid_layer_pattern"])
-    per_block, trunk = Counter(), 0
+    per_block, trunk, embed = Counter(), 0, 0
     for key, (_, _, start, end, _, _) in index._index.items():
         if match := _SUBLAYER.fullmatch(key):
             per_block[blocks[int(match[1])]] += end - start
-        elif key in _TOP and not _TOP[key].startswith("mtp."):
+        elif key == "tok_embeddings.weight":
+            embed = end - start
+        elif key in _TOP and not _TOP[key].startswith(("mtp.", "lm_head.")):
             trunk += end - start
-    return trunk + max(per_block.values())
+    return trunk + max(embed, *per_block.values())
 
 
 def _load(module, plan, prefix, keys):
@@ -330,8 +291,11 @@ def _load_language(source, config):
         oq._discover_sanitize_plan(sanitizer(config, text_only=True), index), index
     )
     blocks, language.model.layers = language.model.layers, []
-    trunk = [k for k in plan if not k.startswith((_DRAFT_PREFIX, _BLOCKS))]
-    _load(language, plan, _PREFIX, trunk)
+    trunk_prefix = f"{_PREFIX}model."
+    trunk = [
+        k for k in plan if k.startswith(trunk_prefix) and not k.startswith(_BLOCKS)
+    ]
+    _load(language.model, plan, trunk_prefix, trunk)
     language.model.layers = blocks
     return language, _blocks(language, plan)
 
@@ -360,6 +324,9 @@ def _embedded(language, tokens):
         states.append(
             (mx.broadcast_to(h[:, :, None], (*h.shape[:2], width, h.shape[-1])), None)
         )
+    mx.eval(*(streams for streams, _ in states))
+    oq._release_weights(language.model.embed_tokens)
+    mx.clear_cache()
     return states
 
 

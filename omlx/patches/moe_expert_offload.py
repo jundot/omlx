@@ -2,7 +2,7 @@
 """MoE expert offloading: stream non-resident experts from the checkpoint.
 
 For Mixture-of-Experts models whose expert tables do not fit in memory, keep
-only ``resident_fraction`` of each layer's experts in a contiguous slot tensor
+only ``resident_fraction`` of routed experts in per-layer slot tensors
 and fetch the rest on demand from the model's own safetensors shards
 (positional slab reads — no converted copy of the checkpoint, no write
 path). Routing is computed exactly as shipped; a cache miss changes *when*
@@ -57,10 +57,10 @@ from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
-from . import moe_verify_gather
-from .mistral_large5.config import TextConfig
+from . import moe_verify_gather, qwen35_verify_qmm
+from .mistral_large5.config import MAX_VERIFY_ROWS, TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
-from .mistral_large5.kernels import mxfp4_down, mxfp4_relu2
+from .mistral_large5.kernels import mxfp4_down, mxfp4_offload_relu2
 from .mistral_large5.moe import (
     SwitchClampedReLU2MLP,
     _can_fuse_relu2,
@@ -443,7 +443,21 @@ class ExpertCache:
         self._calls = 0
         self.hits = self.misses = 0
         self.fetched_bytes = 0
-        self._allocate(self.full_capacity)
+        if self.full_capacity == self.n_experts and isinstance(
+            glu, SwitchClampedReLU2MLP
+        ):
+            self.capacity = self.n_experts
+            self.resident = {
+                name: [glu[name].get(f) for f in ("weight", "scales", "biases")]
+                for name in self.projs
+            }
+            self.slot_of = {i: i for i in range(self.capacity)}
+            self.slot_expert = np.arange(self.capacity, dtype=np.int64)
+            self.free = []
+            self.map = mx.arange(self.capacity, dtype=mx.int32)
+            self.warm = True
+        else:
+            self._allocate(self.full_capacity)
         layout = self._plans(0)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in layout)
         self.fields = [(name, field) for name, field, _ in layout]
@@ -999,12 +1013,12 @@ class OffloadSwitchGLU(nn.Module):
         out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
 
-    def _schedule_reads(self, indices, reads):
+    def _start_reads(self, indices):
         if load_routes is None:
             return None
         c = self.cache
         decay = (c._calls + 1) % _SCORE_DECAY_EVERY == 0
-        batch = load_routes(
+        return load_routes(
             mx.contiguous(indices),
             [c.resident[name][field] for name, field in c.fields],
             c.slabs,
@@ -1013,6 +1027,9 @@ class OffloadSwitchGLU(nn.Module):
             c.score.tobytes(),
             _SCORE_DECAY if decay else 1.0,
         )
+
+    def _schedule_reads(self, indices, reads):
+        batch = self._start_reads(indices)
         if batch is None:
             return None
         slots, result = batch
@@ -1084,12 +1101,76 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
 
+    def can_overlap(self, shape, top_k):
+        """Check that the entire decode or verify block fits in resident slots."""
+        return (
+            not self.cache.warm
+            and (shape[1] == 1 or qwen35_verify_qmm.is_row_exact_armed())
+            and shape[0] * shape[1] * top_k <= self.cache.capacity
+        )
+
+    def prepare_routes(self, indices, scores, expert_reads):
+        """Schedule independent expert reads before attention."""
+        expert_reads.settle()
+        slots = self._schedule_reads(indices, expert_reads)
+        if slots is None:
+            mx.async_eval(indices, scores)
+        return indices, scores, slots
+
+    def decode(self, shared_experts, ffn_input, x, indices, scores, slots):
+        """Run shared experts while routed experts are being read."""
+        c = self.cache
+        if slots is None:
+            mx.async_eval(ffn_input)
+            ids = indices.reshape(-1).tolist()
+            ahead = c._read_ahead(ids, _io_batch())
+        try:
+            shared = shared_experts(ffn_input)
+            mx.async_eval(shared, x)
+        except BaseException:
+            if slots is None:
+                _drain(ahead)
+            raise
+        if slots is None:
+            c._ensure_ids(ids, pending=ahead)
+            slots = mx.take(c.map, indices)
+        out = self._gather_slots(x, slots)
+        return self._weighted_sum(x, indices, scores, out), shared
+
+    def _gather_slots(self, x, slots):
+        return self._glu(mx.expand_dims(x, (-2, -3)), slots).squeeze(-2)
+
+    def _forward(self, x, indices):
+        if self.can_overlap(indices.shape, indices.shape[-1]):
+            batch = self._start_reads(indices)
+            if batch is not None:
+                self._finish_reads(*batch)
+                return self._gather_slots(x, batch[0])
+        return super()._forward(x, indices)
+
+    def prefill(self, routes):
+        """Group sorted chunks into one expert sweep, preserving short-tail arithmetic."""
+        count = 0
+        for _, indices, _ in routes:
+            if not _sorted_qmm(indices.size, self.cache.n_experts):
+                break
+            count += 1
+        if count < 2:
+            return [self(*args, weighted_sum=True) for args in routes]
+
+        step = routes[0][0].shape[1]
+        inputs = [mx.concatenate(rows, axis=1) for rows in zip(*routes[:count])]
+        out = self(*inputs, weighted_sum=True)
+        chunks = mx.split(out, list(range(step, out.shape[1], step)), axis=1)
+        chunks.extend(self(*args, weighted_sum=True) for args in routes[count:])
+        return chunks
+
     def _glu(self, x, slots, do_sort=False):
         w, scales, _ = self.cache.resident["w1"]
         if not do_sort and _can_fuse_relu2(
             x, slots, w, scales, self.cache.qparams["w1"]
         ):
-            h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
+            h = mxfp4_offload_relu2(x, w, scales, slots, self.clamp_scale)
             if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
                 down, down_scales, _ = self.cache.resident["w2"]
                 return mxfp4_down(h, down, down_scales, slots)
@@ -1101,7 +1182,14 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         out = super().__call__(x, indices)
         if not weighted_sum:
             return out
-        if _sort_experts(indices) and _can_sum_routes(out, indices):
+        return self._weighted_sum(x, indices, scores, out)
+
+    def _weighted_sum(self, x, indices, scores, out):
+        if (
+            _sort_experts(indices)
+            and not qwen35_verify_qmm.is_row_exact_armed()
+            and _can_sum_routes(out, indices)
+        ):
             w, scales, _ = self.cache.resident["w1"]
             if self.training or not _can_fuse_relu2(
                 mx.expand_dims(x, (-2, -3)),
@@ -1287,6 +1375,22 @@ def _resolve_store_view(
     return view, None
 
 
+def _mistral_capacities(layout, count, capacity, minimum):
+    layers = len(layout)
+    target = count // 4
+    if (
+        count != 512
+        or layers != 28
+        or len(set(layout.values())) != 1
+        or not minimum < target < capacity < count
+    ):
+        return [capacity] * layers
+    full = round(layers * (capacity - target) / (count - target))
+    full = min(full, layers * (capacity - minimum) // (count - minimum))
+    slots, extra = divmod(layers * capacity - full * count, layers - full)
+    return [count] * full + [slots + 1] * extra + [slots] * (layers - full - extra)
+
+
 def _configure_staging(store, counts):
     if not counts:
         return
@@ -1313,11 +1417,8 @@ def apply_moe_expert_offload(
     SwitchGLU or the checkpoint does not cover them). Must run before lazy
     weights are materialized for the memory saving to exist.
 
-    ``mtp_resident`` keeps the embedded MTP draft head's experts resident
-    (glm5_next Lightning MTP + offload; see
-    ``omlx.patches.deepseek_v4.moe_offload``; qwen4_exp's native head under
-    ``mtp.*`` is skipped by the generic traversal below). Other families
-    reject the combination at validation.
+    ``mtp_resident`` keeps the embedded draft head's experts resident for
+    the families supported by ``validate_moe_expert_offload``.
     """
     model_dir = _resolve_model_dir(model_path)
     if model_dir is None:
@@ -1337,18 +1438,25 @@ def apply_moe_expert_offload(
     if kind == "mistral_large5":
         count, layout = mistral_expert_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
+        capacities = _mistral_capacities(layout, count, capacity, minimum)
         modules = dict(model.named_modules())
-        for path in layout:
+        for path, slots in zip(layout, capacities, strict=True):
             mlp = modules[path.rsplit(".", 1)[0]]
             mlp.switch_mlp = OffloadSwitchReLU2(
-                mlp.switch_mlp, capacity, _GLUStoreView(store, path), minimum
+                mlp.switch_mlp, slots, _GLUStoreView(store, path), minimum
             )
-            if STAGING_AVAILABLE and capacity < count:
+            if STAGING_AVAILABLE and slots < count:
                 staging_sizes |= Counter(
                     plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
                 )
         _configure_staging(store, staging_sizes)
-        for layer in model.language_model.model.layers:
+        lm = model.language_model
+        if mtp_resident:
+            lm._omlx_mtp_row_exact_verify = True
+            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
+            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
+            lm._omlx_mtp_greedy_coarse = True
+        for layer in lm.model.layers:
             if isinstance(layer.self_attn, MistralGDPAttention):
                 layer.self_attn.offloaded_prefill = True
         return len(layout)

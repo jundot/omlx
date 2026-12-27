@@ -296,6 +296,23 @@ def test_existing_final_snapshot_eligibility(
     assert emitted == {request.request_id: last_emitted}
 
 
+@pytest.mark.parametrize("base_tokens, capacity", [(0, 256), (17000, 17408)])
+def test_a_short_tail_reserves_decode_room_behind_a_long_restored_prefix(
+    boundary_scheduler, base_tokens, capacity
+):
+    tail = [1, 2, 3, 4]
+    request = Request(
+        request_id="restored", prompt=tail, sampling_params=SamplingParams()
+    )
+    cache = [KVCache()]
+    if base_tokens:
+        restored = mx.zeros((1, 1, base_tokens, 1))
+        cache[0].state = (restored, restored, base_tokens)
+    boundary_scheduler.scheduler._do_external_prefill(request, tail, cache)
+    assert cache[0].offset == base_tokens + 3
+    assert cache[0].keys.shape[2] == capacity
+
+
 @pytest.mark.parametrize("path", ["external", "whole_prompt", "resumable"])
 @pytest.mark.parametrize(
     "base_tokens,prefill_tokens,gen_start,system_end,"

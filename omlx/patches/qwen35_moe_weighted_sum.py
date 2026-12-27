@@ -22,6 +22,7 @@ from omlx.custom_kernels.nax import is_nax_available
 from .m5_gather_qmm import fused_gate_up_activation, nax_sorted_switch
 from .m5_gather_qmm_a8 import try_routed_a8
 from .moe_routes import sort_routes
+from .prompt_tiles import sorted_switch
 from .qwen35_moe_router import softmax_topk_rows
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,8 @@ def _native_switch_weighted_sum(
         routed = try_routed_a8(
             switch_mlp, (x_tok, row_map), idx, seq_len=int(x.shape[-2])
         )
+        if routed is None:
+            routed = sorted_switch(switch_mlp, x_tok, row_map, idx)
         if routed is not None:
             return weighted_sum(
                 mx.contiguous(routed),

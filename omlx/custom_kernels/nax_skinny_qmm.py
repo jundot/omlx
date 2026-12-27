@@ -38,8 +38,6 @@ _SOURCE = """
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
     constexpr int GROUPS = K / 64;
-    constexpr int WORDS = (2 * BITS + 3) / 4;   // uint32 words per lane per group
-    constexpr uint MASK = (1u << BITS) - 1u;
 
     const int M = x_shape[0];
     const int sg = int(simdgroup_index_in_threadgroup);
@@ -48,31 +46,9 @@ _SOURCE = """
     const int fm = coord.y;
     const int fn = coord.x;
     const int q4 = fn >> 2;
-    const int n0 = int(threadgroup_position_in_grid.x) * 32;
+    int tile = int(threadgroup_position_in_grid.x);
     const int m0 = int(threadgroup_position_in_grid.y) * 16 * RF;
 
-    // The lane's weight rows: columns n0 + 16 f + fm + 8 i.
-    const device uchar* wrow[2][2];
-    const device T* srow[2][2];
-    const device T* brow[2][2];
-    OMLX_NAX_UNROLL
-    for (int f = 0; f < 2; ++f) {
-        OMLX_NAX_UNROLL
-        for (int i = 0; i < 2; ++i) {
-            const int n = n0 + 16 * f + fm + 8 * i;
-            if (PACKED) {
-                const ulong tile = ulong(n / TILE_N);
-                const int col = n % TILE_N;
-                wrow[f][i] = (const device uchar*)w + (tile * GROUPS * TILE_N + col) * 32 + 8 * q4;
-                srow[f][i] = sc + tile * GROUPS * TILE_N + col * 4;
-                brow[f][i] = bi + tile * GROUPS * TILE_N + col * 4;
-            } else {
-                wrow[f][i] = (const device uchar*)w + ulong(n) * (K / 8 * BITS) + 2 * BITS * q4;
-                srow[f][i] = sc + ulong(n) * GROUPS;
-                brow[f][i] = bi + ulong(n) * GROUPS;
-            }
-        }
-    }
     const device T* xrow[RF][2];
     OMLX_NAX_UNROLL
     for (int t = 0; t < RF; ++t) {
@@ -89,85 +65,115 @@ _SOURCE = """
         acc[t][1] = Frag::dtype_frag_t<float>(0);
     }
 
-    for (int g = sg; g < GROUPS; g += S) {
-        uint wv[2][2][WORDS];
-        float s[2][2];
-        float b[2][2];
+    auto walk = [&](auto bits, const device uchar* w, const device T* sc, const device T* bi) {
+        constexpr int BITS = decltype(bits)::value;
+        constexpr int WORDS = (2 * BITS + 3) / 4;   // uint32 words per lane per group
+        constexpr uint MASK = (1u << BITS) - 1u;
+        // The lane's weight rows: columns 32 tile + 16 f + fm + 8 i.
+        const device uchar* wrow[2][2];
+        const device T* srow[2][2];
+        const device T* brow[2][2];
         OMLX_NAX_UNROLL
         for (int f = 0; f < 2; ++f) {
             OMLX_NAX_UNROLL
             for (int i = 0; i < 2; ++i) {
-                const device uchar* p = wrow[f][i] + (PACKED ? g * TILE_N * 32 : g * 8 * BITS);
-                if (BITS == 4) {
-                    const uint2 v = *(const device uint2*)p;
-                    wv[f][i][0] = v.x;
-                    wv[f][i][1] = v.y;
-                } else if (BITS == 8) {
-                    const uint4 v = *(const device uint4*)p;
-                    wv[f][i][0] = v.x;
-                    wv[f][i][1] = v.y;
-                    wv[f][i][2] = v.z;
-                    wv[f][i][3] = v.w;
-                } else if (BITS == 6) {
-                    OMLX_NAX_UNROLL
-                    for (int h = 0; h < WORDS; ++h) wv[f][i][h] = ((const device uint*)p)[h];
+                const int n = tile * 32 + 16 * f + fm + 8 * i;
+                if (PACKED) {
+                    const ulong at = ulong(n / TILE_N) * GROUPS * TILE_N;
+                    const int col = n % TILE_N;
+                    wrow[f][i] = w + (at + col) * 32 + 8 * q4;
+                    srow[f][i] = sc + at + col * 4;
+                    brow[f][i] = bi + at + col * 4;
                 } else {
-                    // 5-bit: 10 bytes at an even offset.
-                    const device ushort* hp = (const device ushort*)p;
-                    OMLX_NAX_UNROLL
-                    for (int h = 0; h < WORDS; ++h) {
-                        const uint lo = hp[2 * h];
-                        const uint hi = (2 * h + 1 < BITS) ? uint(hp[2 * h + 1]) : 0u;
-                        wv[f][i][h] = lo | (hi << 16);
-                    }
+                    wrow[f][i] = w + ulong(n) * (K / 8 * BITS) + 2 * BITS * q4;
+                    srow[f][i] = sc + ulong(n) * GROUPS;
+                    brow[f][i] = bi + ulong(n) * GROUPS;
                 }
-                const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g;
-                s[f][i] = float(srow[f][i][at]);
-                b[f][i] = float(brow[f][i][at]);
             }
         }
-        OMLX_NAX_UNROLL
-        for (int j = 0; j < 4; ++j) {
-            Frag::dtype_frag_t<T> A[RF];
-            OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t) {
-                OMLX_NAX_UNROLL
-                for (int i = 0; i < 2; ++i) {
-                    const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + 4 * j);
-                    OMLX_NAX_UNROLL
-                    for (int c = 0; c < 4; ++c) {
-                        A[t][4 * i + c] = xv[c];
-                    }
-                }
-            }
-            Frag::dtype_frag_t<T> B[2];
+        for (int g = sg; g < GROUPS; g += S) {
+            uint wv[2][2][WORDS];
+            float s[2][2];
+            float b[2][2];
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f) {
                 OMLX_NAX_UNROLL
                 for (int i = 0; i < 2; ++i) {
-                    OMLX_NAX_UNROLL
-                    for (int c = 0; c < 4; ++c) {
-                        // Code 4 j + c of the lane's 16 starts at bit BITS * (4 j + c).
-                        const int bit = BITS * (4 * j + c);
-                        const int word = bit >> 5;
-                        const int sh = bit & 31;
-                        uint v = wv[f][i][word] >> sh;
-                        if (sh + BITS > 32) {
-                            v |= wv[f][i][word + 1] << (32 - sh);
+                    const device uchar* p = wrow[f][i] + (PACKED ? g * TILE_N * 32 : g * 8 * BITS);
+                    if (BITS == 4) {
+                        const uint2 v = *(const device uint2*)p;
+                        wv[f][i][0] = v.x;
+                        wv[f][i][1] = v.y;
+                    } else if (BITS == 8) {
+                        const uint4 v = *(const device uint4*)p;
+                        wv[f][i][0] = v.x;
+                        wv[f][i][1] = v.y;
+                        wv[f][i][2] = v.z;
+                        wv[f][i][3] = v.w;
+                    } else if (BITS == 6) {
+                        OMLX_NAX_UNROLL
+                        for (int h = 0; h < WORDS; ++h) wv[f][i][h] = ((const device uint*)p)[h];
+                    } else {
+                        // 5-bit: 10 bytes at an even offset.
+                        const device ushort* hp = (const device ushort*)p;
+                        OMLX_NAX_UNROLL
+                        for (int h = 0; h < WORDS; ++h) {
+                            const uint lo = hp[2 * h];
+                            const uint hi = (2 * h + 1 < BITS) ? uint(hp[2 * h + 1]) : 0u;
+                            wv[f][i][h] = lo | (hi << 16);
                         }
-                        const float q = float(v & MASK);
-                        B[f][4 * i + c] = static_cast<T>(fma(s[f][i], q, b[f][i]));
                     }
+                    const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g;
+                    s[f][i] = float(srow[f][i][at]);
+                    b[f][i] = float(brow[f][i][at]);
                 }
             }
             OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t) {
-                Frag::mma(
-                    acc[t][0], acc[t][1], A[t], metal::false_type{},
-                    B[0], B[1], metal::true_type{});
+            for (int j = 0; j < 4; ++j) {
+                Frag::dtype_frag_t<T> A[RF];
+                OMLX_NAX_UNROLL
+                for (int t = 0; t < RF; ++t) {
+                    OMLX_NAX_UNROLL
+                    for (int i = 0; i < 2; ++i) {
+                        const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + 4 * j);
+                        OMLX_NAX_UNROLL
+                        for (int c = 0; c < 4; ++c) {
+                            A[t][4 * i + c] = xv[c];
+                        }
+                    }
+                }
+                Frag::dtype_frag_t<T> B[2];
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f) {
+                    OMLX_NAX_UNROLL
+                    for (int i = 0; i < 2; ++i) {
+                        OMLX_NAX_UNROLL
+                        for (int c = 0; c < 4; ++c) {
+                            // Code 4 j + c of the lane's 16 starts at bit BITS * (4 j + c).
+                            const int bit = BITS * (4 * j + c);
+                            const int word = bit >> 5;
+                            const int sh = bit & 31;
+                            uint v = wv[f][i][word] >> sh;
+                            if (sh + BITS > 32) {
+                                v |= wv[f][i][word + 1] << (32 - sh);
+                            }
+                            const float q = float(v & MASK);
+                            B[f][4 * i + c] = static_cast<T>(fma(s[f][i], q, b[f][i]));
+                        }
+                    }
+                }
+                OMLX_NAX_UNROLL
+                for (int t = 0; t < RF; ++t) {
+                    Frag::mma(
+                        acc[t][0], acc[t][1], A[t], metal::false_type{},
+                        B[0], B[1], metal::true_type{});
+                }
             }
         }
-    }
+    };
+    device T* y = y0;
+    int N = 0;
+    SELECT
 
     // Sum the S partials one 16-row fragment at a time and store from simdgroup 0.
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
@@ -202,7 +208,7 @@ _SOURCE = """
             for (int i = 0; i < 2; ++i) {
                 const int r = m0 + 16 * t + fm + 8 * i;
                 if (r < M) {
-                    device T* yp = y + ulong(r) * N + n0 + fn;
+                    device T* yp = y + ulong(r) * N + tile * 32 + fn;
                     OMLX_NAX_UNROLL
                     for (int f = 0; f < 2; ++f) {
                         OMLX_NAX_UNROLL
@@ -221,19 +227,30 @@ BITS = (4, 5, 6, 8)
 MIN_ROWS = 9
 MAX_ROWS = 48
 
-# Simdgroups per GPU core the K split aims for (see ``split``).
 _SIMDGROUPS_PER_CORE = 16
 _WIDE_N = 65536
+_PROMPT_FRAGS = 2
 
 
 @functools.cache
-def _kernel(name: str = "omlx_nax_skinny_qmm", finish: str = "v"):
+def _kernel(shapes: tuple, name: str = "omlx_nax_skinny_qmm", finish: str = "v"):
+    select = ""
+    for i, (columns, bits) in enumerate(shapes):
+        tiles = columns // 32
+        select += (
+            f"if (tile < {tiles}) {{ y = y{i}; N = {columns};"
+            f" walk(Int<{bits}>{{}}, (const device uchar*)w{i}, sc{i}, bi{i}); }}"
+            f" else {{ tile -= {tiles}; "
+        )
+    count = range(len(shapes))
     return mx.fast.metal_kernel(
-        name=name,
-        input_names=["x", "w", "sc", "bi"],
-        output_names=["y"],
+        name="_".join([name, *(f"{columns}q{bits}" for columns, bits in shapes)]),
+        input_names=["x"] + [f"{kind}{i}" for i in count for kind in ("w", "sc", "bi")],
+        output_names=[f"y{i}" for i in count],
         header=NAX_TILE_HEADER,
-        source=_SOURCE.replace("FINISH", finish),
+        source=_SOURCE.replace("FINISH", finish).replace(
+            "SELECT", select + "}" * len(shapes)
+        ),
     )
 
 
@@ -255,15 +272,35 @@ def gpu_cores() -> int:
 
 @functools.cache
 def split(N: int) -> int:
-    """Simdgroups splitting K: the largest power of two up to 8 that keeps 32-column
-    threadgroups x split within the per-core budget. At least 2, since one is slower on
-    wide outputs, and at least 4 for vocabulary-size outputs, which exceed the budget.
+    """Simdgroups splitting K. A core holds a fixed number of simdgroups, so a launch runs
+    in waves of whole threadgroups. This is the split that leaves the fewest places empty,
+    the last wave included. Eight pay only where one wave holds the launch, and
+    vocabulary-size outputs take at least 4.
     """
-    budget = _SIMDGROUPS_PER_CORE * gpu_cores()
-    s = 2
-    while s < 8 and (N // 32) * s * 2 <= budget:
-        s *= 2
-    return max(s, 4) if N >= _WIDE_N else s
+    tiles = N // 32
+    places = _SIMDGROUPS_PER_CORE * gpu_cores()
+
+    def idle(s: int) -> float:
+        waves = -(-tiles // (_SIMDGROUPS_PER_CORE // s * gpu_cores()))
+        return waves * places / (tiles * s)
+
+    if N >= _WIDE_N:
+        return 4
+    return min((2, 3, 4, 5) if tiles * 8 > places else (2, 3, 4, 5, 8), key=idle)
+
+
+def reads(linear, dtype) -> bool:
+    """Whether the kernel takes this ``nn.QuantizedLinear`` for rows of ``dtype``."""
+    columns, groups = linear.scales.shape
+    return (
+        linear.mode == "affine"
+        and "bias" not in linear
+        and linear.bits in BITS
+        and linear.group_size == 64
+        and columns % 32 == 0
+        and groups * 2 * linear.bits == linear.weight.shape[1]
+        and linear.scales.dtype == linear.biases.dtype == dtype
+    )
 
 
 def skinny_qmm(
@@ -285,24 +322,43 @@ def skinny_qmm(
 
     ``finish`` names a kernel that stores its Metal expression of the output ``v``.
     """
+    layout = [("PACKED", int(packed)), ("TILE_N", tile_n)]
+    shapes = ((N, bits),)
+    return _launch(
+        x2, [w, scales, biases], K, shapes, layout, parts, row_frags, finish
+    )[0]
+
+
+def underfills_gpu(linears, rows: int) -> bool:
+    """Whether one launch of ``linears`` ends in one wave of at least four K splits.
+
+    Stock MLX leaves cores idle there.
+    """
+    tiles = sum(one.scales.shape[0] for one in linears) // 32
+    return tiles * -(-rows // (16 * _PROMPT_FRAGS)) <= 4 * gpu_cores()
+
+
+def multiply(x2: mx.array, linears) -> list[mx.array]:
+    """``x2`` (M, K) through every group-64 projection of ``linears`` in one launch."""
+    rows, width = x2.shape
+    frags = _PROMPT_FRAGS if rows > MAX_ROWS else -(-rows // 16)
+    weights = [a for one in linears for a in (one.weight, one.scales, one.biases)]
+    shapes = tuple((int(one.scales.shape[0]), int(one.bits)) for one in linears)
+    columns = sum(n for n, _ in shapes) * -(-rows // (16 * frags))
+    layout = [("PACKED", 0), ("TILE_N", 128)]
+    return _launch(x2, weights, width, shapes, layout, max(4, split(columns)), frags)
+
+
+def _launch(x2, weights, K, shapes, layout, parts, row_frags, finish=()):
     M = int(x2.shape[0])
+    N = sum(columns for columns, _ in shapes)
     s = parts or split(N)
     frags = row_frags or -(-M // 16)
-    (y,) = _kernel(*finish)(
-        inputs=[mx.contiguous(x2), w, scales, biases],
-        template=[
-            ("T", x2.dtype),
-            ("K", K),
-            ("N", N),
-            ("BITS", bits),
-            ("PACKED", int(packed)),
-            ("TILE_N", tile_n),
-            ("RF", frags),
-            ("S", s),
-        ],
+    return _kernel(shapes, *finish)(
+        inputs=[mx.contiguous(x2), *weights],
+        template=[("T", x2.dtype), ("K", K), *layout, ("RF", frags), ("S", s)],
         grid=(32 * s * (N // 32), -(-M // (16 * frags)), 1),
         threadgroup=(32 * s, 1, 1),
-        output_shapes=[(M, N)],
-        output_dtypes=[x2.dtype],
+        output_shapes=[(M, columns) for columns, _ in shapes],
+        output_dtypes=[x2.dtype] * len(shapes),
     )
-    return y

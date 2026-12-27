@@ -30,6 +30,9 @@ import logging
 import sys
 import threading
 
+import mlx.core as mx
+from mlx_lm.models.cache import KVCache
+
 try:
     from mlx_vlm.models import cache as vlm_cache
 except ImportError:  # Cluster ranks can run without mlx-vlm.
@@ -40,7 +43,15 @@ from .packed_rows import SlidingBank
 logger = logging.getLogger(__name__)
 
 # Invariant: a banked cache holds none of these, so an outside read restores them.
-_BANKED_FIELDS = ("keys", "values", "left_padding", "_idx", "_offset", "rotated")
+_BANKED_FIELDS = (
+    "keys",
+    "values",
+    "left_padding",
+    "_idx",
+    "offset",
+    "_offset",
+    "rotated",
+)
 
 # Thread-local so concurrent engine steps of other models never see the
 # flag armed by an MTP verify forward running on a different engine thread.
@@ -102,11 +113,13 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
     if getattr(cls, "_omlx_mtp_undo_attached", False):
         return
 
-    import mlx.core as mx
-
     orig_update = cls.update_and_fetch
     orig_is_trimmable = cls.is_trimmable
     orig_trim = cls.trim
+    if per_row:
+        orig_extract, orig_filter, orig_extend = cls.extract, cls.filter, cls.extend
+        orig_nbytes = cls.nbytes.fget
+    banked = _BANKED_FIELDS if per_row else ("keys", "values", "_idx")
 
     def write_block_in_place(self, keys, values):
         self._mtp_undo = None
@@ -172,11 +185,17 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         return orig_update(self, keys, values)
 
     def is_trimmable(self):
-        if orig_is_trimmable(self):
+        if "_omlx_bank" in self.__dict__ or orig_is_trimmable(self):
             return True
         return getattr(self, "_mtp_undo", None) is not None
 
     def trim(self, n):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is not None and n <= bank.fresh:
+            bank.drop(n)
+            if not per_row:
+                self.offset -= n
+            return n
         if orig_is_trimmable(self):
             self._mtp_undo = None
             return orig_trim(self, n)
@@ -227,11 +246,19 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
     def open_rows(self, rows):
         bank = self.__dict__.get("_omlx_bank")
         if bank is None:
-            self._temporal_order()
-            padding = [max(0, pad) for pad in self.left_padding.tolist()]
+            if per_row:
+                self._temporal_order()
+                padding = [max(0, pad) for pad in self.left_padding.tolist()]
+            else:
+                self.keys = self._temporal_order(self.keys)
+                self.values = self._temporal_order(self.values)
+                self._idx, padding = self.keys.shape[2], [0]
             ends = [self._idx] * len(padding)
-            bank = SlidingBank(self.keys, self.values, padding, ends, self.max_size)
-            for field in _BANKED_FIELDS:
+            offsets = self.offset.tolist() if per_row else [self.offset]
+            bank = SlidingBank(
+                self.keys, self.values, padding, ends, offsets, self.max_size
+            )
+            for field in banked:
                 del self.__dict__[field]
             self._omlx_bank = bank
         bank.reserve(rows)
@@ -240,34 +267,101 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
     def append_rows(self, keys, values, layout):
         return self._omlx_bank.append(keys, values, layout)
 
-    def commit_rows(self, kept):
-        self._omlx_bank.commit(kept)
-        self.offset = self.offset + mx.array(kept, dtype=self.offset.dtype)
+    def commit_rows(self, kept, path=None):
+        self._omlx_bank.commit(kept, path)
+        if not per_row:
+            self.offset += kept[0]
+
+    def extract(self, idx):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is None:
+            return orig_extract(self, idx)
+        alone = cls(self.max_size, [0])
+        alone.keys, alone.values = bank.row(idx)
+        alone.offset = mx.array([bank.offsets[idx]])
+        alone._idx = int(alone.keys.shape[2])
+        return orig_extract(alone, 0)
+
+    def filter(self, batch_indices):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is None:
+            return orig_filter(self, batch_indices)
+        bank.keep(mx.array(batch_indices).tolist())
+
+    def extend(self, other):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is None or other.__dict__.get("keys", bank) is None:
+            return orig_extend(self, other)
+        other.open_rows(0)
+        bank.join(other._omlx_bank)
+
+    def live_arrays(self):
+        bank = self.__dict__.get("_omlx_bank")
+        return self.state if bank is None else (bank.keys, bank.values)
+
+    def nbytes(self):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is None:
+            return orig_nbytes(self)
+        return bank.keys.nbytes + bank.values.nbytes
 
     def restore_banked_field(self, name):
         bank = self.__dict__.get("_omlx_bank")
-        if bank is None or name not in _BANKED_FIELDS:
+        if bank is None or name not in banked:
             raise AttributeError(name)
+        if name == "offset":
+            return mx.array(bank.offsets, dtype=mx.int32)
         del self.__dict__["_omlx_bank"]
         self.keys, self.values, padding = bank.aligned()
-        self.left_padding = mx.array(padding)
         self._idx = int(self.keys.shape[2])
-        self._offset = max(self._idx, *self.offset.tolist())
-        self.rotated = False
+        if per_row:
+            self.left_padding = mx.array(padding)
+            self.offset = mx.array(bank.offsets, dtype=mx.int32)
+            self._offset = max(self._idx, *bank.offsets)
+            self.rotated = False
         return self.__dict__[name]
 
     cls.update_and_fetch = update_and_fetch
     cls.is_trimmable = is_trimmable
     cls.trim = trim
+    cls.open_rows = open_rows
+    cls.append_rows = append_rows
+    cls.commit_rows = commit_rows
+    cls.__getattr__ = restore_banked_field
     if per_row:
-        cls.open_rows = open_rows
-        cls.append_rows = append_rows
-        cls.commit_rows = commit_rows
-        cls.__getattr__ = restore_banked_field
+        cls.extract = extract
+        cls.filter = filter
+        cls.extend = extend
+        cls.live_arrays = live_arrays
+        cls.nbytes = property(nbytes)
         cls.trim_rows = trim_rows
         cls._omlx_mtp_batch_rollback_cache = True
     cls._mtp_undo = None
     cls._omlx_mtp_undo_attached = True
+
+
+def _attach_lone_rows(cls) -> None:
+    def open_rows(self, rows):
+        held = self.keys.shape[2]
+        if self.offset + rows > held:
+            room = [(0, 0), (0, 0), (0, -(-rows // self.step) * self.step), (0, 0)]
+            self.keys, self.values = mx.pad(self.keys, room), mx.pad(self.values, room)
+        return (0,), (self.offset,)
+
+    def append_rows(self, keys, values, layout):
+        layout.write(self.keys, keys, (self.offset,))
+        layout.write(self.values, values, (self.offset,))
+        used = self.offset + layout.cap
+        return self.keys[:, :, :used], self.values[:, :, :used]
+
+    def commit_rows(self, kept, path=None):
+        if path is not None:
+            path.close_up(self.offset, self.keys, self.values)
+        self.offset += kept[0]
+
+    cls.open_rows = open_rows
+    cls.append_rows = append_rows
+    cls.commit_rows = commit_rows
 
 
 def _fix_wrapped_mask(cls) -> None:
@@ -305,8 +399,10 @@ def _attach_rotating_undo() -> bool:
         per_row=True,
     )
     _fix_wrapped_mask(BatchRotatingKVCache)
+    _attach_lone_rows(KVCache)
     if vlm_cache is None:
         return True
+    _attach_lone_rows(vlm_cache.KVCache)
     # mlx-vlm's own rotating caches (Gemma 4 sliding layers) share the
     # layout; their stock trim leaves rejected rows in a full window.
     _wrap_rotating(

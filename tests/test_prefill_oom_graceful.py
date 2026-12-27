@@ -1431,6 +1431,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         _stream="stream",
         _memory_limit_bytes=0,
         _glm_dsa_adaptive_prefill=None,
+        _mistral_offload_step=0,
         model=lambda *args, **kwargs: events.append("model"),
         _supports_skip_lm_head=lambda: False,
         _adaptive_chunk_size=lambda n, **kwargs: events.append("adaptive") or n,
@@ -2022,7 +2023,7 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
     )
     ns._prefill_min_chunk_tokens = 32
     # Contended chunked prefill below soft keeps its pool between chunks.
-    ns._should_clear_after_chunk = lambda: False
+    ns._should_clear_after_chunk = lambda *_: False
     mib = 1024**2
     pool = [0]
     cleared = [True]
