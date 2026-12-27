@@ -394,6 +394,10 @@ def is_local_origin(conn: HTTPConnection) -> bool:
     return origin is None or urlsplit(origin).netloc == url.netloc
 
 
+def is_other_site_page(conn: HTTPConnection) -> bool:
+    return "origin" in conn.headers and not is_local_origin(conn)
+
+
 async def require_admin(request: Request) -> bool:
     """FastAPI dependency to require admin authentication.
 

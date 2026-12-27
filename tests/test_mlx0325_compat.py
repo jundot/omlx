@@ -8,8 +8,8 @@ import mlx.core as mx
 import pytest
 
 
-def test_runtime_uses_exact_mlx_0325():
-    assert mx.__version__ == "0.32.5"
+def test_runtime_uses_exact_mlx_pin():
+    assert mx.__version__ == "0.33.0"
 
 
 @pytest.mark.parametrize("static", [False, True])
