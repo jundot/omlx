@@ -1480,7 +1480,7 @@ def _build_quant_plan(
     1. Mandatory pre-allocation: output head and token embeddings, sized by
        _mandatory_head_bits.
     2. Hybrid dense models at 3-bit and above: full-attention q/k/v/o get one
-       bit above the base, most sensitive layers first.
+       bit above the base.
     3. Dense models below 3-bit: every decoder tensor is lifted to 3-bit with
        group 128 first, most sensitive layers first.
     4. MoE models: after the protection floor, the tensors every token runs
