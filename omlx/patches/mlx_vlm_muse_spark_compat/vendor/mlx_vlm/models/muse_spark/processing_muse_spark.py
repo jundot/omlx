@@ -10,23 +10,10 @@ class MuseSparkProcessor(MuseGlimmerProcessor):
     inputs are not supported in oMLX.
     """
 
-    def __call__(
-        self,
-        images=None,
-        text=None,
-        videos=None,
-        audio=None,
-        add_special_tokens: bool = False,
-        **kwargs,
-    ):
+    def __call__(self, images=None, text=None, videos=None, audio=None, **kwargs):
         if videos is not None or audio is not None:
             raise ValueError("Muse Spark video and audio inputs are not supported.")
-        return super().__call__(
-            images=images,
-            text=text,
-            add_special_tokens=add_special_tokens,
-            **kwargs,
-        )
+        return super().__call__(images=images, text=text, **kwargs)
 
 
 __all__ = ["MuseSparkProcessor"]
