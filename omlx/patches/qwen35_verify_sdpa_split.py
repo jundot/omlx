@@ -59,28 +59,10 @@ logger = logging.getLogger(__name__)
 _PATCHED = False
 _ENGAGED_LOGGED: set[int] = set()
 
-# MLX fast::ScaledDotProductAttention routes to the vector kernel only while
-# q_len * gqa_factor <= its row budget: 32 since M3 (architecture gen 15),
-# 8 before M3. Wider blocks take the split kernel or the composed path.
-_VECTOR_ROW_BUDGET = 32
 
-
-@functools.lru_cache(maxsize=None)
-def _gpu_generation() -> int:
-    """MLX's GPU architecture generation, e.g. 15 for M3; 0 when unknown."""
-    try:
-        arch = str(mx.device_info().get("architecture", ""))
-    except Exception:
-        return 0
-    if len(arch) < 3 or not arch[-3].isdigit() or not arch[-2].isdigit():
-        return 0
-    return int(arch[-3]) * 10 + int(arch[-2])
-
-
-def _vector_row_budget() -> int:
-    """Query rows MLX's vector SDPA kernel serves in one call."""
-    gen = _gpu_generation()
-    return 8 if 0 < gen < 15 else _VECTOR_ROW_BUDGET
+def vector_row_budget() -> int:
+    # mlx: the vector SDPA kernel takes 32 query rows x GQA factor since M3 and 8 on older or unknown GPUs.
+    return 32 if get_apple_gpu_generation() >= 15 else 8
 
 
 def _log_engaged(q_len: int) -> None:
@@ -984,7 +966,7 @@ def _eligible(queries, keys, cache) -> int:
     kv_heads = keys.shape[-3]
     if kv_heads <= 0 or q_heads % kv_heads != 0:
         return 0
-    limit = max(1, _vector_row_budget() // (q_heads // kv_heads))
+    limit = max(1, vector_row_budget() // (q_heads // kv_heads))
     q_len = queries.shape[-2]
     if q_len <= 1 or q_len > keys.shape[-2]:
         return 0

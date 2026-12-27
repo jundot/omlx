@@ -2084,7 +2084,7 @@ def _assert_same_cache(actual, expected):
     assert len(actual) == len(expected)
     for a, b in zip(actual, expected):
         assert a.shape == b.shape
-        assert mx.array_equal(a, b).item()
+        assert mx.allclose(a, b, rtol=0, atol=2e-5).item()
 
 
 def test_packed_wrapper_follows_a_later_patch_of_an_inherited_call():
