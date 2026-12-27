@@ -69,7 +69,6 @@ from omlx.patches.mistral_large5.kernels import (
 )
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import (
-    ExpertReads,
     MistralLatentMoE,
     SwitchClampedReLU2MLP,
     clamped_relu2,
@@ -85,6 +84,7 @@ from omlx.patches.moe_expert_offload import (
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import batched_head
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
+from omlx.patches.moe_verify_gather import ExpertReads
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
