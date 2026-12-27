@@ -297,6 +297,31 @@ before changing settings. This keeps the pairing and saved deployment.
 | Bounded priority | `nano_priority` | Set `"nano_priority": "interactive"` on an inference request to pass waiting work. Ordinary requests can be passed twice at most. Omit this field for default service. |
 | Fixed two-token prediction | `nano_prediction` | The output worker drafts up to two tokens and checks them against the model. This requires the bundled prediction head and can move one layer to the peer. |
 | 4-bit prediction table | `nano_draft_4bit` | Requires fixed prediction on the supported oQ4e 21/19 pair. Only the output rank’s copy of the draft input embedding changes. The target still verifies every token. |
+| Keep input weights in memory | `nano_input_residency` | On a 21/19 split, ask Metal to keep more of the input worker’s weights resident. This can leave less memory for other apps. |
+| Update only the prediction cache | `nano_cache_only` | For a confirmed token, save the keys, values and index entries the draft head needs next. Skip the rest of that draft computation. |
+| Reuse the first draft step | `nano_reuse_first` | Keep the first draft cache entry computed from confirmed history. Rebuild later entries from verified tokens. |
+
+#### Tune fixed two-token prediction
+
+Enable **Fixed two-token prediction** to see the advanced controls. Each
+starts off. To compare the two shortcuts, hold the split and residency
+setting fixed. Run the same prompt with neither shortcut, each alone and
+both together. The main model verifies every proposal in all four cases.
+With both enabled, a reused entry needs no cache update. The cache-only
+path handles the remaining confirmed rows. These changes apply within
+one request and work with shared prefix reuse turned off.
+
+![Signed 21/19 dashboard plan with residency and both prediction shortcuts enabled](../images/nano-prediction-options.png)
+
+Residency sets a limit for the input worker process only. It leaves
+existing system and worker overrides alone. At load time the worker
+checks that at least 2 GB would remain available. The limit cannot exceed
+29,466,382,168 bytes, the admitted weights, the worker budget or Metal’s
+recommended working set. An unavailable limit or insufficient headroom
+leaves the default in place. A checked box records the request. Check
+`nano_input_wired_limit_bytes` on the input worker to see the limit applied
+(zero means skipped). The value does not measure physical residency.
+To revert, turn off the option and apply a new plan to reload both workers.
 
 The switches are booleans. To automate the UI flow, send the deployment ID,
 its execution profile and desired settings to `POST /admin/api/cluster/replan`.
