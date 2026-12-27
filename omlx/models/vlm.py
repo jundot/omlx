@@ -345,6 +345,10 @@ class VLMModelAdapter(nn.Module):
                     state = state[:3]
                 target.meta_state = source.meta_state
                 target.state = state
+            elif hasattr(source, "prefix_cache_snapshot") and hasattr(
+                target, "prefix_cache_restore"
+            ):
+                target.prefix_cache_restore(source.prefix_cache_snapshot())
             else:
                 target.meta_state = source.meta_state
                 target.state = source.state

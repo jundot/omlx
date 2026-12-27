@@ -1605,7 +1605,8 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
         return self._validate_serialized_state(tuple(state_tuple), allow_unaligned=True)
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        keys, values, pooled = cache_obj.state
+        cache_obj.materialize_pooled_indexer()
+        keys, values, pooled = cache_obj.state[:3]
         elements = (keys, values, pooled)
         self._validate_serialized_state(elements, allow_unaligned=True)
         return elements
@@ -1874,7 +1875,8 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
         return length
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        keys, values, pooled = cache_obj.state
+        cache_obj.materialize_pooled_indexer()
+        keys, values, pooled = cache_obj.state[:3]
         elements = (
             *(keys or (None,) * 3),
             *(values or (None,) * 3),
@@ -1955,7 +1957,8 @@ class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):
         )
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        kv_state, pooled = cache_obj.state
+        cache_obj.materialize_pooled_indexer()
+        kv_state, pooled = cache_obj.state[:2]
         keys, values, offset, left_padding = kv_state
         return (keys, values, offset, left_padding, pooled)
 
@@ -2052,7 +2055,8 @@ class Qwen4BatchQSAQuantizedKVCacheHandler(Qwen4BatchQSAKVCacheHandler):
         )
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        kv_state, pooled = cache_obj.state
+        cache_obj.materialize_pooled_indexer()
+        kv_state, pooled = cache_obj.state[:2]
         keys, values, offset, left_padding = kv_state
         return (
             *(keys or (None,) * 3),

@@ -40,7 +40,7 @@ def _capacity(cache) -> int:
 def test_reservation_lands_the_first_allocation_on_the_final_size():
     cache = _cache(reserve=200)
     _append(cache, 0, 8)
-    assert _capacity(cache) == cache._raw_tail_step
+    assert _capacity(cache) == min(cache.index_step, cache._raw_tail_step)
 
 
 def test_reserved_indexer_never_doubles_past_the_reservation():
@@ -241,7 +241,7 @@ def test_restored_index_reserves_full_horizon_on_first_growth():
     cache.reserve_index_capacity(2000)
     cache.update_indexer(mx.ones((1, 1, 8)), mx.array([[1088]]))
     mx.eval(cache.index_keys)
-    assert cache._index_keys.shape[1] == cache._raw_tail_step
+    assert cache._index_keys.shape[1] == min(cache.index_step, cache._raw_tail_step)
     assert cache.indexer_length == 1089
 
 

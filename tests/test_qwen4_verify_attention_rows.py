@@ -279,7 +279,7 @@ def test_masked_verify_rows_equal_serial_decode_steps(
 
     assert _bit_equal(verified, serial)
     for got, want in zip(verified_state, serial_state):
-        assert _bit_equal(got, want)
+        assert (got is None and want is None) or _bit_equal(got, want)
     assert len(verified_selections) == len(selections) == rows
     for (scores, keys, mask), (want_scores, want_keys, want_mask) in zip(
         verified_selections, selections
@@ -330,7 +330,7 @@ def test_dense_verify_rows_equal_serial_decode_steps(shared_prefill, context, ro
     serial_state = _state(cache)
     assert _bit_equal(verified, serial)
     for got, want in zip(verified_state, serial_state):
-        assert _bit_equal(got, want)
+        assert (got is None and want is None) or _bit_equal(got, want)
 
 
 # Production fast path (no monkeypatch on aligned_row_mask): exercises fused
@@ -355,7 +355,7 @@ def test_masked_verify_fast_multi_row_matches_serial(shared_prefill, context, ro
 
     assert _bit_equal(verified, serial)
     for got, want in zip(verified_state, serial_state):
-        assert _bit_equal(got, want)
+        assert (got is None and want is None) or _bit_equal(got, want)
 
 
 def test_dense_masked_verify_rejects_unaligned_fused_projections():
@@ -430,7 +430,7 @@ def _copy_quant_cache(cache):
 
 
 def _quant_state(cache):
-    keys, values, pooled = cache.state
+    keys, values, pooled = cache.state[:3]
     arrays = [*keys, *values, pooled, cache.index_keys, cache.index_position_ids]
     copies = [None if a is None else mx.array(a) for a in arrays]
     eval_list = [a for a in copies if a is not None]

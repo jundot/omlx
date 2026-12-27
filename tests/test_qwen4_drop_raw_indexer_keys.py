@@ -13,6 +13,7 @@ from omlx.cache.type_handlers import (
     TransformersQSAKVCacheHandler,
 )
 from omlx.memory_monitor import estimate_qwen4_exp_kv_bytes_per_token
+from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
 from omlx.scheduler import Scheduler, junction_end, system_prefix_end
 
@@ -236,6 +237,20 @@ def test_batch_qsa_filter_without_raw_tail_and_merge_isolation():
     ext_restored = merged.extract(0)
     assert ext_restored.index_keys is None
     assert ext_restored.indexer_aligned_with(128)
+    merged.filter([0])
+    assert merged.index_keys is None
+    assert merged._raw_tail_start == 128
+    assert merged.indexer_aligned_with(128)
+    with pytest.raises(ValueError, match="unaligned"):
+        merged.trim(1)
+
+    qbatch = q4_lang.BatchQSAQuantizedKVCache([0, 0], group_size=64, bits=4)
+    qbatch.update_and_fetch(
+        mx.zeros((2, 2, 16, 64), dtype=mx.bfloat16),
+        mx.zeros((2, 2, 16, 64), dtype=mx.bfloat16),
+    )
+    q_live = qbatch.live_arrays()
+    assert isinstance(q_live[0], tuple) and isinstance(q_live[1], tuple)
 
     solo_restored = q4_lang.BatchQSAKVCache([0])
     solo_restored._adopt_singleton_pooled_indexer(restored, 0)
@@ -384,5 +399,162 @@ def test_sparse_rows_and_batch_takes_rows_with_restored_pooled_state():
     assert batch_cache._raw_tail_start > 0
     assert (
         batch_cache.takes_rows(mx.bfloat16, mx.array([key_len + 1], dtype=mx.int32))
-        is False
+        is True
     )
+
+
+def test_qsa_wide_copy_trim_atomic_failure_and_unaligned_state_roundtrip():
+    q4_lang = _load_qwen4_lang()
+    tag = _Tag()
+    n = 2001
+    kv = mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16)
+    ik = mx.random.normal((1, n, 32)).astype(mx.bfloat16)
+    pos = mx.arange(n, dtype=mx.int32)[None]
+
+    cache = q4_lang.QSAKVCache()
+    cache.update_and_fetch(kv, kv)
+    cache.update_indexer(ik, pos)
+    cache.pooled_indexer_keys(4, _identity_norm, _identity_rope, cache_tag=tag)
+
+    restored = q4_lang.QSAKVCache()
+    restored.state = cache.state
+    assert restored.offset == n
+    assert restored.indexer_aligned_with(n)
+    assert mx.array_equal(restored.pooled_index_keys, cache.pooled_index_keys).item()
+
+    qcache = cache.to_quantized(group_size=64, bits=4)
+    qrestored = q4_lang.QSAQuantizedKVCache(group_size=64, bits=4)
+    qrestored.state = qcache.state
+    assert qrestored.offset == n
+    assert qrestored.indexer_aligned_with(n)
+
+    with pytest.raises(ValueError, match="unaligned"):
+        cache.trim(1500)
+    assert cache.offset == n
+    assert cache._index_offset == n
+    assert cache._pooled_index_offset == n // 4
+
+    with pytest.raises(ValueError, match="unaligned"):
+        qcache.trim(1500)
+    assert qcache.offset == n
+    assert qcache._index_offset == n
+
+    assert cache.trim(511) == 511
+    assert cache.offset == n - 511
+    assert cache.indexer_aligned_with(n - 511)
+
+
+def test_batch_qsa_takes_rows_append_rows_after_eviction_and_restore():
+    q4_lang = _load_qwen4_lang()
+    tag = _Tag()
+    n = 1500
+    kv = mx.random.normal((2, 2, n, 16)).astype(mx.bfloat16)
+    ik = mx.random.normal((2, n, 32)).astype(mx.bfloat16)
+    pos = mx.broadcast_to(mx.arange(n, dtype=mx.int32)[None], (2, n))
+
+    batch = q4_lang.BatchQSAKVCache([0, 0])
+    batch.update_and_fetch(kv, kv)
+    batch.update_indexer(ik, pos)
+    batch.pooled_indexer_rows([0, 0], 4, _identity_norm, _identity_rope, cache_tag=tag)
+    assert batch._raw_tail_start > 0
+
+    with pytest.raises(ValueError, match="unaligned"):
+        batch.trim(1201)
+    assert batch.size() == n
+    assert batch.index_offset == n
+
+    step_pos = mx.array([n, n + 1, n, n + 1], dtype=mx.int32)
+    assert batch.takes_rows(mx.bfloat16, step_pos) is True
+    layout = packed_rows.RowLayout(
+        mx.array([0, 0, 1, 1], dtype=mx.int32),
+        mx.array([0, 1, 0, 1], dtype=mx.int32),
+        requests=2,
+        cap=2,
+    )
+    step_k = mx.random.normal((4, 2, 16)).astype(mx.bfloat16)
+    step_v = mx.random.normal((4, 2, 16)).astype(mx.bfloat16)
+    step_ik = mx.random.normal((4, 32)).astype(mx.bfloat16)
+    batch.append_rows(step_k, step_v, step_ik, step_pos, layout)
+    assert batch.index_offset == n + 2
+    assert batch.indexer_aligned_with(n + 2)
+
+    restored_rows = []
+    for r in range(2):
+        rc = q4_lang.QSAKVCache()
+        rc.state = (
+            kv[r : r + 1],
+            kv[r : r + 1],
+            batch.pooled_index_keys[r : r + 1],
+        )
+        restored_rows.append(rc)
+    restored_batch = q4_lang.BatchQSAKVCache.merge(restored_rows)
+    assert restored_batch._index_keys is None
+    assert restored_batch.takes_rows(mx.bfloat16, step_pos) is True
+    restored_batch.append_rows(step_k, step_v, step_ik, step_pos, layout)
+    assert restored_batch.index_offset == n + 2
+    assert restored_batch.indexer_aligned_with(n + 2)
+    p_live = batch.pooled_indexer_rows(
+        [0, 0], 4, _identity_norm, _identity_rope, cache_tag=tag
+    )
+    p_rest = restored_batch.pooled_indexer_rows(
+        [0, 0], 4, _identity_norm, _identity_rope, cache_tag=tag
+    )
+    mx.eval(p_live, p_rest)
+    assert mx.array_equal(p_live, p_rest).item()
+
+
+def test_dense_indexer_defers_pooling_and_materializes_on_serialize():
+    q4_lang = _load_qwen4_lang()
+    config = q4_lang.TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=16,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=3,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=16,
+        moe_intermediate_size=16,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        num_key_value_heads=2,
+        max_position_embeddings=65536,
+        head_dim=256,
+        layer_types=["full_attention"],
+        ple_layer_ids=[],
+        ple_embed_dim=32,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        eos_token_id=1,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [3, 3, 2],
+            "rope_theta": 10_000_000,
+            "partial_rotary_factor": 0.25,
+        },
+    )
+    mx.random.seed(7)
+    attention = q4_lang.Qwen4ExpAttention(config)
+    attention.set_dtype(mx.bfloat16)
+    mx.eval(attention.parameters())
+
+    cache = q4_lang.QSAKVCache()
+    x = mx.random.normal((1, 128, config.hidden_size)).astype(mx.bfloat16)
+    attention(x, mask="causal", cache=cache)
+    assert cache._pooled_index_keys is None
+    assert cache._raw_tail_start == 0
+
+    handler = Qwen4QSAKVCacheHandler()
+    extracted = handler.extract_state(cache)
+    assert extracted["pooled_index_keys"] is not None
+    assert extracted["pooled_index_keys"].shape == (1, 32, 128)
+    restored = handler.reconstruct_cache(extracted)
+    assert restored.offset == 128
+    assert restored.indexer_aligned_with(128)
