@@ -977,6 +977,10 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
     for rows in (1, 3, 8, 40, gemm.EXPAND_ROWS):
         x = mx.random.normal((rows, k)).astype(mx.bfloat16)
         assert _rel(linear(x), x.astype(mx.float32) @ weight.T) < 0.02
+    prefill = linear.kernels()[1]
+    assert prefill.expands(gemm.EXPAND_ROWS_SIMD) == (not prefill.nax)
+    assert not prefill.expands(gemm.EXPAND_ROWS_SIMD - 1)
+    assert prefill.expands(gemm.EXPAND_ROWS)
     x = mx.random.normal((12, k)).astype(mx.bfloat16)
     rows = mx.concatenate([linear(r[None]) for r in x])
     with exact_rows():
