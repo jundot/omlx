@@ -334,7 +334,6 @@ class ServerState:
     engine_pool: Optional[EnginePool] = None
     default_model: Optional[str] = None
     mcp_manager: Optional[object] = None
-    mcp_executor: Optional[object] = None
     sampling: SamplingDefaults = field(default_factory=SamplingDefaults)
     api_key: Optional[str] = None
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
@@ -10547,13 +10546,11 @@ async def delete_response(
 async def init_mcp(config_path: str):
     """Initialize MCP manager from config file."""
     try:
-        from omlx.mcp import MCPClientManager, ToolExecutor, load_mcp_config
+        from omlx.mcp import MCPClientManager, load_mcp_config
 
         config = load_mcp_config(config_path)
         _server_state.mcp_manager = MCPClientManager(config)
         await _server_state.mcp_manager.start()
-
-        _server_state.mcp_executor = ToolExecutor(_server_state.mcp_manager)
 
         logger.info(
             f"MCP initialized with {len(_server_state.mcp_manager.get_all_tools())} tools"
