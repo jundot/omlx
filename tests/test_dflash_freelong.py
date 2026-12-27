@@ -15,6 +15,7 @@ from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.speculative.dflash.drafter import DFlashDrafter
 from omlx.speculative.dflash.freelong import (
+    RECENT_TOKENS,
     FreeLongController,
     Q4ContextStore,
     _resolve_queries,
@@ -128,8 +129,17 @@ def test_select_working_set_near_rule_sink_and_post_rebuild():
     assert peak == 1200
     assert best == pytest.approx(0.08)
     assert len(idxs) <= budget
-    assert idxs[-512:] == list(range(prompt_len - 512, prompt_len))
+    assert idxs[-RECENT_TOKENS:] == list(range(prompt_len - RECENT_TOKENS, prompt_len))
     assert 1200 in idxs
+
+    # Causal end-of-block peak (body 5755..5950, peak at 5946) shifts span left to keep 5755.
+    causal_scores = np.full((prompt_len,), 1e-4, dtype=np.float32)
+    causal_scores[5755:5950] = 0.005
+    causal_scores[5946] = 0.06
+    c_idxs, c_peak, _ = select_working_set(prompt_len, causal_scores, budget=budget)
+    assert c_idxs is not None
+    assert c_peak == 5946
+    assert 5755 in c_idxs and 5946 in c_idxs
 
     # Peak in [prompt_len - budget, prompt_len - 512) triggers near-rule before rebuild,
     # but still retrieves when check_near=False (after a prior rebuild evicted it).

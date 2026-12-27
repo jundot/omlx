@@ -38,15 +38,14 @@ MAX_STORE_BYTES = 1 << 30
 SCORE_CHUNK = 16384
 
 SINK_SKIP = 16
-RECENT_TOKENS = 512
-SPAN_PRE = 64
-SPAN_POST = 256
+RECENT_TOKENS = 256
+SPAN_WIDTH = 384
 HOT_REPEATS = 1
 HOT_TOP_K = 1
 SCORE_GATE = 0.015
 INITIAL_SCORE_TOKENS = 4
 ROLLING_INTERVAL = 32
-GATED_INTERVAL = 48
+GATED_INTERVAL = 16
 MAX_GATED_INTERVAL = 384
 LOW_ACC_COOLDOWN = 16
 MAX_QUERY_TOKENS = 8
@@ -349,8 +348,7 @@ def select_working_set(
     *,
     budget: int,
     recent: int = RECENT_TOKENS,
-    pre: int = SPAN_PRE,
-    post: int = SPAN_POST,
+    span_width: int = SPAN_WIDTH,
     hot_repeats: int = HOT_REPEATS,
     hot_top_k: int = HOT_TOP_K,
     score_gate: float = SCORE_GATE,
@@ -361,7 +359,9 @@ def select_working_set(
 
     Excludes the BOS sink prefix ``[:sink_skip]`` and the always-kept recent
     suffix ``[prompt_len - recent:]`` from both the near-rule check and peak
-    ranking so echoed question tokens cannot suppress distant retrieval.
+    ranking so echoed question tokens cannot suppress distant retrieval. Each
+    span aligns to the highest score-mass window covering its peak so both
+    causal end-of-block peaks and start-of-block peaks keep the full block.
     Returns ``(indices_or_None, primary_peak_pos, max_body_score)``.
     """
     if prompt_len <= budget:
@@ -384,16 +384,22 @@ def select_working_set(
     work[:sink_skip] = -1.0
     work[recent_start:] = -1.0
 
-    span_w = pre + post
-    max_spans = max(1, (budget - recent - hot_repeats * hot_top_k * span_w) // span_w)
+    eff_w = min(span_width, recent_start - sink_skip)
+    max_spans = max(1, (budget - recent - hot_repeats * hot_top_k * eff_w) // eff_w)
     spans: list[tuple[float, int, int, int]] = []
     for _ in range(max_spans):
         pk = int(np.argmax(work))
         val = float(work[pk])
         if val <= 0.0:
             break
-        a = max(sink_skip, pk - pre)
-        b = min(recent_start, pk + post)
+        cs = np.concatenate(([0.0], np.cumsum(np.maximum(work, 0.0))))
+        lo_a = max(sink_skip, pk - eff_w + 1)
+        hi_a = min(pk, recent_start - eff_w)
+        win_sums = cs[lo_a + eff_w : hi_a + eff_w + 1] - cs[lo_a : hi_a + 1]
+        center = max(lo_a, min(hi_a, pk - eff_w // 2))
+        tied = np.flatnonzero(win_sums >= float(win_sums.max()) - 1e-7)
+        a = lo_a + int(tied[int(np.argmin(np.abs((lo_a + tied) - center)))])
+        b = a + eff_w
         spans.append((val, pk, a, b))
         work[a:b] = -1.0
 
@@ -789,9 +795,8 @@ class FreeLongController:
 
         budget = ring_slots - pending_len - gen_len
         # Fit narrow windows (e.g. W=1024) even once MAX_GEN_HISTORY is full.
-        span_pre = SPAN_PRE if budget >= RECENT_TOKENS + SPAN_PRE + SPAN_POST else 32
-        span_post = SPAN_POST if budget >= RECENT_TOKENS + SPAN_PRE + SPAN_POST else 160
-        if budget < RECENT_TOKENS + span_pre + span_post:
+        span_w = SPAN_WIDTH if budget >= RECENT_TOKENS + SPAN_WIDTH else 256
+        if budget < RECENT_TOKENS + span_w:
             return None
 
         generated = post_prompt + pending_len
@@ -799,8 +804,7 @@ class FreeLongController:
             req.prompt_len,
             scores,
             budget=budget,
-            pre=span_pre,
-            post=span_post,
+            span_width=span_w,
             sink_skip=max(SINK_SKIP, req.base_pos),
             check_near=False,
         )
