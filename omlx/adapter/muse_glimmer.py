@@ -29,7 +29,7 @@ import logging
 import re
 from typing import Any
 
-from ..api.tool_calling import coerce_numeric_scalar
+from ..api.tool_calling import _union_keyword_types
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import (
     OutputParserFinalizeResult,
@@ -234,7 +234,14 @@ def _coerce_param_value(raw: str, schema: dict[str, Any] | None) -> Any:
     via ``tojson``. With a schema, string-typed parameters stay strings even
     when they look numeric; without one, JSON-decodable values are decoded.
     """
-    schema_type = schema.get("type") if isinstance(schema, dict) else None
+    schema_type = None
+    if isinstance(schema, dict):
+        schema_type = schema.get("type") or _union_keyword_types(schema)
+    declared = schema_type if isinstance(schema_type, list) else [schema_type]
+    whole = re.fullmatch(r"\s*([+-]?\d+)(\.0*)?\s*", raw)
+    if whole and all(name in ("integer", "number", "null") for name in declared):
+        schema_type = "integer"
+        raw = whole[1]
     if schema_type == "string":
         return raw
     if schema_type == "boolean":
@@ -242,9 +249,11 @@ def _coerce_param_value(raw: str, schema: dict[str, Any] | None) -> Any:
             return True
         if raw.strip() == "false":
             return False
-    ok, coerced = coerce_numeric_scalar(raw, schema)
-    if ok:
-        return coerced
+    if schema_type in ("integer", "number"):
+        try:
+            return int(raw.strip()) if schema_type == "integer" else float(raw.strip())
+        except ValueError:
+            pass
     stripped = raw.strip()
     if stripped == "null":
         return None
