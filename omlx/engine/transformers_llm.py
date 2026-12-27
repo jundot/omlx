@@ -615,7 +615,7 @@ class _TorchRunner:
             request.prompt if isinstance(request.prompt, _ImagePrompt) else None,
         )
         seq.generator = torch.Generator(device=self.model.device).manual_seed(
-            secrets.randbits(63) if params.seed is None else params.seed
+            secrets.randbits(63) if params.seed is None else params.seed % 2**64
         )
         if self._parser is not None:
             create = self._parser.create_session_with_tools

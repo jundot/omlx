@@ -147,6 +147,7 @@ class CompressedIndexer(nn.Module):
         b, length, _ = x.shape
         start, left = cache_layout(cache, b)
         slots = start + mx.arange(length)[None] - left[:, None]
+        q = self.query_projection(qr).reshape(b, length, self.n_heads, self.head_dim)
         tokens = self.token_key_norm(self.token_key_projection(x)).astype(x.dtype)
         pooled = self._encode(tokens, cache, start, slots, positions)
         if cache is not None:
@@ -161,7 +162,6 @@ class CompressedIndexer(nn.Module):
         groups = mx.take_along_axis(
             pooled, mx.minimum(ends, total - 1)[..., None], axis=1
         ).astype(mx.float32)
-        q = self.query_projection(qr).reshape(b, length, self.n_heads, self.head_dim)
         q = rotate(
             self.rope,
             q.swapaxes(1, 2),

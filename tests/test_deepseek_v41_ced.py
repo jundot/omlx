@@ -98,6 +98,21 @@ def test_skipped_decoder_tail_matches_running_it(follow):
             np.testing.assert_array_equal(x, y)
 
 
+@pytest.mark.parametrize("pool, limit", [(0, 1 << 29), (3 << 28, 3 << 28), (1 << 31, 1 << 30)])
+@pytest.mark.parametrize("last", [5, 2])
+def test_a_short_chunk_that_runs_the_held_tail_bounds_the_pool(last, pool, limit, monkeypatch):
+    model = make_model().language_model
+    cache = model.make_cache()
+    model._omlx_prefill(mx.array([[3, 9, 7, 12, 20, 7, 4]]), cache=cache, next_prefill_tokens=5)
+    limits = []
+    real = mx.set_cache_limit
+    monkeypatch.setattr(v41_lang, "_prefill_cache_limit", lambda: 1 << 30)
+    monkeypatch.setattr(v41_lang.mx, "set_cache_limit", lambda n: limits.append(n) or real(n))
+    monkeypatch.setattr(v41_lang.mx, "get_cache_memory", lambda: pool)
+    model._omlx_prefill(mx.array([[5, 9, 3, 12, 20][:last]]), cache=cache)
+    assert limits[0] == limit and len(limits) == 2
+
+
 @pytest.mark.parametrize("wide", [False, True])
 def test_ced_prefill_matches_full_prefill(wide):
     config = dict(index_topk=64, candidate_topk_blocks=64) if wide else {}
@@ -113,8 +128,9 @@ def test_ced_prefill_matches_full_prefill(wide):
                 ids[:, start : start + n],
                 cache=cache,
                 next_prefill_tokens=(sizes + [0])[k + 1],
+                skip_logits=True,
             )
-            assert out.shape[1] == n
+            assert ced or out.shape[1] == n
             start += n
         windows = [item[1] for item in cache]
         suffix = model(ids[:, 19:], cache=cache)
@@ -214,7 +230,7 @@ def test_scoring_and_explicit_capture_are_full_depth():
     np.testing.assert_array_equal(baseline, expected)
     model.config.ced_prefill = True
     tail = adapter._omlx_prefill(ids, cache=adapter.make_cache())
-    assert tail.shape == (1, 10, 64)
+    assert tail.shape == (1, 4, 64)
     logits, hidden = model.language_model(
         ids, cache=adapter.make_cache(), return_hidden=True
     )
@@ -310,18 +326,18 @@ def test_bos_sink_guard_blocks_get_their_own_numerics_revision():
     assert numerics_revision_for_model(VLMModelAdapter(model)) == "bos-sink-guard-1"
 
 
-def test_vlm_adapter_skip_lm_head_skips_project_logits(monkeypatch):
+def test_vlm_adapter_skip_lm_head_skips_head_logits(monkeypatch):
     model = make_model(ced_prefill=False)
     adapter = VLMModelAdapter(model)
     assert adapter.supports_skip_lm_head is True
     calls = []
-    orig = v41_lang.project_logits
+    orig = v41_lang.head_logits
 
-    def record(x, w):
+    def record(head, x):
         calls.append(tuple(x.shape))
-        return orig(x, w)
+        return orig(head, x)
 
-    monkeypatch.setattr(v41_lang, "project_logits", record)
+    monkeypatch.setattr(v41_lang, "head_logits", record)
     ids = mx.array([[3, 4, 5, 6, 7]])
     cache = adapter.make_cache()
     out = adapter._omlx_prefill(ids, cache=cache, skip_lm_head=True)

@@ -749,6 +749,9 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
     )
     assert "language_model.lm_head" in streamed.entries
     assert streamed.entries.keys() == resident.keys()
+    if kind == "flash":
+        indexer = "language_model.model.layers.0.self_attn.compressed_indexer"
+        assert f"{indexer}.query_projection" in streamed.entries
     for name, entry in resident.items():
         np.testing.assert_array_equal(streamed.entries[name].counts, entry.counts)
         np.testing.assert_allclose(

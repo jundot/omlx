@@ -29,7 +29,7 @@ from unittest.mock import MagicMock, call, patch
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
-from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
+from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
@@ -2093,8 +2093,9 @@ class TestPrefillAbortInterrupt:
         result = scheduler._check_pending_aborts_for_uids([0])
         assert result == []
 
+    @pytest.mark.parametrize("step, clears", [(2, 2), (3, 1)])
     def test_external_prefill_abort_reclaims_metal_before_raise(
-        self, mock_model, mock_tokenizer
+        self, mock_model, mock_tokenizer, step, clears
     ):
         """Aborted external prefill must clear transients before unwinding."""
         from omlx.scheduler import _PrefillAbortedError
@@ -2102,7 +2103,7 @@ class TestPrefillAbortInterrupt:
         scheduler = Scheduler(
             model=mock_model,
             tokenizer=mock_tokenizer,
-            config=SchedulerConfig(prefill_step_size=2),
+            config=SchedulerConfig(prefill_step_size=step),
         )
         request = Request(
             request_id="req-prefill-abort",
@@ -2118,7 +2119,10 @@ class TestPrefillAbortInterrupt:
         scheduler.uid_to_request_id[uid] = request.request_id
         scheduler._pending_abort_ids.add(request.request_id)
 
-        with patch.object(scheduler_module, "_sync_and_clear_cache") as clear_cache:
+        with (
+            patch.object(scheduler_module, "_sync_and_clear_cache") as clear_cache,
+            patch.object(mx, "get_cache_memory", return_value=0),
+        ):
             with pytest.raises(_PrefillAbortedError):
                 scheduler._do_external_prefill(
                     request,
@@ -2126,10 +2130,7 @@ class TestPrefillAbortInterrupt:
                     cache,
                 )
 
-        assert clear_cache.call_args_list == [
-            call(scheduler._stream),
-            call(scheduler._stream),
-        ]
+        assert clear_cache.call_args_list == [call(scheduler._stream)] * clears
         assert request._prefill_saved_rope_deltas is None
 
     def test_prefill_abort_cleanup_removes_temp_uid_and_pending_abort(
@@ -2507,6 +2508,23 @@ class TestSchedulerStatistics:
             )
         expected = scheduler_module._QWEN4_WIDE_PREFILL_STEP if offload else 0
         assert scheduler._qwen4_wide_prefill_step == expected
+
+    @pytest.mark.parametrize("nax", [False, True])
+    def test_mistral_large5_wide_prefill_needs_tensor_units(
+        self, mock_model, mock_tokenizer, nax
+    ):
+        mock_model.config.model_type = "mistral_large5"
+        with patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax):
+            scheduler = Scheduler(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(prefill_step_size=2048),
+            )
+        expected = scheduler_module._MISTRAL5_WIDE_PREFILL_STEP if nax else 0
+        assert scheduler._qwen4_wide_prefill_step == expected
+        assert scheduler._prefill_step_size_for_progress(0, 100_000) == (
+            expected or 2048
+        )
 
     def test_offload_slots_released_for_a_lone_prefill_until_decode(
         self, mock_model, mock_tokenizer
@@ -3003,6 +3021,43 @@ class TestSchedulerSuppressTokens:
 
         assert float(masked[0, 2].item()) == float("-inf")
         assert float(masked[0, 1].item()) == 4.0
+
+    @pytest.mark.parametrize("verifies_rows", [False, True])
+    def test_vlm_adapter_masks_suppressed_tokens_without_a_processor(
+        self, mock_tokenizer, tmp_path, verifies_rows
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"suppress_tokens": [2, 0]}), encoding="utf-8"
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        language_model = MagicMock(spec=["mtp_verify_rows"] if verifies_rows else [])
+        language_model.side_effect = lambda *args, **kwargs: SimpleNamespace(
+            logits=mx.array([[[5.0, 4.0, 9.0, 2.0]]]), hidden_states=[]
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+
+        scheduler = Scheduler(model=adapter, tokenizer=mock_tokenizer)
+        _, processors = scheduler._build_sampler_and_processors(SamplingParams())
+        step = adapter(mx.array([[1]]))
+        verify = adapter(mx.array([[1]]), return_hidden=True).logits
+
+        masked = [-mx.inf, 4.0, -mx.inf, 2.0]
+        expected = [5.0, 4.0, 9.0, 2.0] if verifies_rows else masked
+        assert len(processors) == int(verifies_rows)
+        assert step.tolist() == verify.tolist() == [[expected]]
+
+    def test_vlm_adapter_masks_the_logits_of_a_logits_and_hidden_pair(self):
+        language_model = MagicMock(spec=[])
+        language_model.side_effect = lambda *args, **kwargs: (
+            mx.array([[[5.0, 4.0, 9.0, 2.0]]]),
+            mx.zeros((1, 1, 2)),
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+        adapter.suppress_token_ids = (0, 2)
+
+        logits, _ = adapter(mx.array([[1]]), return_hidden=True)
+
+        assert logits.tolist() == [[[-mx.inf, 4.0, -mx.inf, 2.0]]]
 
     def test_vlm_mtp_first_bonus_uses_suppressing_sampler(
         self, mock_model, mock_tokenizer
@@ -4684,6 +4739,46 @@ class TestSchedulerRotatingBlockAlignment:
             )
 
     @pytest.mark.parametrize(
+        "requests,usage_gb,pool_gb,clears",
+        [(2, 10, 1, False), (1, 10, 1, True), (2, 41, 1, True), (2, 10, 3, True)],
+    )
+    def test_deferred_clear_keeps_a_small_pool_while_others_decode(
+        self, mock_model, mock_tokenizer, requests, usage_gb, pool_gb, clears
+    ):
+        gib = 1024**3
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._memory_limit_bytes = 40 * gib
+        scheduler._current_usage_bytes = MagicMock(return_value=usage_gb * gib)
+        scheduler._deferred_clear_at = scheduler._step_counter + 1
+        scheduler.running = {str(i): MagicMock() for i in range(requests)}
+        with (
+            patch.object(mx, "get_cache_memory", return_value=pool_gb * gib),
+            patch("omlx.scheduler._sync_and_clear_cache") as clear,
+        ):
+            scheduler.step()
+        assert clear.called == clears
+        assert scheduler._deferred_clear_at is None
+
+    @pytest.mark.parametrize("tokens,kept", [(6, False), (8, True)])
+    def test_finished_row_keeps_recurrent_state_only_at_a_block_end(
+        self, mock_model, mock_tokenizer, tokens, kept
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler._boundary_snapshot_required = True
+        bank, state = KVCache(), ArraysCache(2)
+        bank.update_and_fetch(*[mx.zeros((1, 1, tokens, 1))] * 2)
+        state.cache = [mx.zeros((1, 1))] * 2
+        row = scheduler_module._ExtractedRow([state, bank])
+        types = scheduler._extract_cache_states(row)[1].get_type_names()
+        scheduler._drop_unstorable_state(row)
+        assert row == [state if kept else None, bank]
+        assert scheduler._extract_cache_states(row)[1].get_type_names() == types
+        composite = scheduler_module._ExtractedRow([bank, CacheList(state, bank)])
+        scheduler._drop_unstorable_state(composite)
+        assert None not in composite
+
+    @pytest.mark.parametrize(
         "usage_gb,store_running,expected",
         [(41, False, "clear,submit"), (39, False, "submit"), (41, True, "submit")],
     )
@@ -4820,6 +4915,67 @@ class TestSchedulerArraysCacheBlockAlignment:
 
     def test_plain_kv_cache_is_not_arrays_cache(self):
         assert not Scheduler._cache_tree_has_arrays_cache(KVCache())
+
+    @pytest.mark.parametrize(
+        "offload,speed,nax,ram_gb,expected",
+        [
+            (True, True, True, 64, 8192),
+            (True, False, True, 64, 2048),
+            (True, True, False, 64, 2048),
+            (True, True, True, 48, 2048),
+        ],
+    )
+    def test_mistral_offload_prefill_aligns_cache_boundaries(
+        self, mock_tokenizer, tmp_path, offload, speed, nax, ram_gb, expected
+    ):
+        with (
+            patch("omlx.settings.get_system_memory", return_value=ram_gb * 1024**3),
+            patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax),
+        ):
+            scheduler = Scheduler(
+                model=self._hybrid_model("mistral_large5"),
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(
+                    paged_ssd_cache_dir=str(tmp_path),
+                    moe_offload_active=offload,
+                    prefill_speed_priority=speed,
+                ),
+            )
+        try:
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
+            assert scheduler.config.paged_cache_block_size == expected
+            if speed:
+                assert scheduler._admission_charge_tokens(32768) == expected
+                scheduler.config.prefill_speed_priority = False
+                scheduler._prefill_speed_priority = False
+                assert scheduler._prefill_step_size_for_progress(0, 14790) == 2048
+                assert scheduler.config.paged_cache_block_size == expected
+        finally:
+            scheduler.shutdown()
+
+    @pytest.mark.parametrize("paged,expected", [(False, 8192), (True, 2048)])
+    def test_mistral_live_speed_priority_respects_existing_blocks(
+        self, mock_tokenizer, tmp_path, paged, expected
+    ):
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch("omlx.custom_kernels.nax.is_nax_available", return_value=True),
+        ):
+            scheduler = Scheduler(
+                model=self._hybrid_model("mistral_large5"),
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(
+                    paged_ssd_cache_dir=str(tmp_path) if paged else None,
+                    moe_offload_active=True,
+                ),
+            )
+        try:
+            scheduler.config.prefill_speed_priority = True
+            scheduler._prefill_speed_priority = True
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
+            assert scheduler._admission_charge_tokens(32768) == expected
+        finally:
+            scheduler.shutdown()
 
     @staticmethod
     def _hybrid_model(model_type="qwen3_5_moe"):
@@ -7568,12 +7724,12 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {"gemma-req"}
         assert outputs[-1].finished is True
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         full_stream = "".join(output.new_text for output in outputs)
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
-        assert full_stream == "<think>\nreasoning</think>\nanswer"
+        assert full_stream == "<think>reasoning</think>answer"
 
     def test_gemma4_session_reports_one_logprob_per_token(self, mock_model):
         mock_model.config.model_type = "gemma4"
@@ -7666,9 +7822,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>reasoning</think>\nanswer"
+            "<think>reasoning</think>answer"
         )
-        assert outputs[-1].output_text == "<think>reasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",

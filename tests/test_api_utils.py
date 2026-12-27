@@ -87,16 +87,32 @@ class TestReasoningEffortChatTemplateKwargs:
         assert merged == {"reasoning_effort": 0.9}
         assert isinstance(merged["reasoning_effort"], float)
 
-    @pytest.mark.parametrize("effort", ["none", " Off "])
+    @pytest.mark.parametrize("effort", ["none", " Off ", "no_think"])
     def test_off_effort_disables_thinking_and_keeps_effort(self, effort):
-        assert merge_reasoning_effort_chat_template_kwargs(None, effort) == {
+        assert merge_chat_template_request_kwargs(
+            None, merge_reasoning_effort_chat_template_kwargs(None, effort)
+        ) == {
             "enable_thinking": False,
             "reasoning_effort": effort,
         }
 
+    @pytest.mark.parametrize("top_level", [None, "high"])
+    def test_off_effort_in_template_kwargs_disables_thinking(self, top_level):
+        merged = merge_chat_template_request_kwargs(
+            None,
+            merge_reasoning_effort_chat_template_kwargs(
+                {"reasoning_effort": "off"}, top_level
+            ),
+        )
+
+        assert merged == {"enable_thinking": False, "reasoning_effort": "off"}
+
     def test_explicit_enable_thinking_wins_over_none_effort(self):
-        merged = merge_reasoning_effort_chat_template_kwargs(
-            {"enable_thinking": True}, "none"
+        merged = merge_chat_template_request_kwargs(
+            None,
+            merge_reasoning_effort_chat_template_kwargs(
+                {"enable_thinking": True}, "none"
+            ),
         )
 
         assert merged == {"enable_thinking": True, "reasoning_effort": "none"}
@@ -118,6 +134,21 @@ class TestReasoningEffortChatTemplateKwargs:
         )
 
         assert merged == {"enable_thinking": True, "reasoning_effort": "none"}
+
+    def test_forced_effort_ignores_a_request_off_effort(self):
+        settings = ModelSettings(
+            chat_template_kwargs={"reasoning_effort": "high"},
+            forced_ct_kwargs=["reasoning_effort"],
+        )
+
+        merged = merge_chat_template_request_kwargs(
+            settings,
+            merge_reasoning_effort_chat_template_kwargs(
+                {"reasoning_effort": "off"}, None
+            ),
+        )
+
+        assert merged == {"reasoning_effort": "high"}
 
 
 class TestCleanOutputText:
@@ -1189,6 +1220,57 @@ class TestConvertAnthropicToInternal:
         image_parts = [p for p in content if p.get("type") == "image_url"]
         assert len(image_parts) == 1
         assert "iVBOR" in image_parts[0]["image_url"]["url"]
+
+    @pytest.mark.parametrize("split_messages", [False, True])
+    def test_parallel_tool_result_images_follow_tool_call_order(self, split_messages):
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        results = [
+            {
+                "type": "tool_result",
+                "tool_use_id": tid,
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "url", "url": f"https://x.test/{tid}.png"},
+                    }
+                ],
+            }
+            for tid in ("b", "a")
+        ]
+        text = {"type": "text", "text": "Compare both."}
+        user_contents = (
+            [results[:1], [results[1], text]] if split_messages else [[*results, text]]
+        )
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(id=tid, name="shot", input={})
+                        for tid in ("a", "b")
+                    ],
+                ),
+                *(AnthropicMessage(role="user", content=c) for c in user_contents),
+            ],
+        )
+
+        result = convert_anthropic_to_internal(
+            request, tokenizer=NativeToolTokenizer(), preserve_images=True
+        )
+
+        assert [m.get("tool_call_id") for m in result] == [None, "a", "b", None]
+        assert result[3] == {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+                {"type": "image_url", "image_url": {"url": "https://x.test/b.png"}},
+                text,
+            ],
+        }
 
     @pytest.mark.parametrize(
         "source_type,text",

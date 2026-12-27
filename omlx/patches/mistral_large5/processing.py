@@ -2,6 +2,7 @@
 """Tokenizer and Pixtral multimodal processor loading for Mistral Large 5."""
 
 import base64
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from .config import ModelConfig
 
+# transformers: continue_final_message reaches Jinja only as this tag in the content.
 CHAT_TEMPLATE = """\
 {{- bos_token -}}
 {%- if reasoning_effort is defined and reasoning_effort is not none -%}
@@ -71,14 +73,15 @@ CHAT_TEMPLATE = """\
         {%- endif -%}
         {{- '[/INST]' -}}
     {%- elif message['role'] == 'assistant' -%}
-        {%- if message.get('reasoning_content') -%}
+        {%- set keep_thinking = preserve_thinking is not false or (loop.last and 'CONTINUE_FINAL_MESSAGE_TAG' in (message.get('content') | string)) -%}
+        {%- if keep_thinking and message.get('reasoning_content') -%}
             {{- '[THINK]' + message['reasoning_content'] + '[/THINK]' -}}
         {%- endif -%}
         {%- if message.get('content') is string and message['content'] -%}
             {{- message['content'] -}}
         {%- elif message.get('content') is iterable -%}
             {%- for chunk in message['content'] -%}
-                {%- if chunk['type'] == 'thinking' -%}
+                {%- if keep_thinking and chunk['type'] == 'thinking' -%}
                     {{- '[THINK]' + chunk['thinking'] + '[/THINK]' -}}
                 {%- elif chunk['type'] == 'text' -%}
                     {{- chunk['text'] -}}
@@ -112,6 +115,10 @@ CHAT_TEMPLATE = """\
     {%- endif -%}
 {%- endfor -%}
 """
+
+_FIRST_TEMPLATE_SHA256 = (
+    "e7f66419f8075f348f368375c02e04c63b2e740fd8e58540e9c9a17459e207d5"
+)
 
 
 def _bytes_to_unicode() -> dict[int, str]:
@@ -285,6 +292,9 @@ def load_tokenizer(path: Path, *, trust_remote_code: bool = False) -> Any:
             trust_remote_code=trust_remote_code,
         )
     load_chat_template(tokenizer, str(path))
+    template = str(tokenizer.chat_template).encode()
+    if hashlib.sha256(template).hexdigest() == _FIRST_TEMPLATE_SHA256:
+        tokenizer.chat_template = CHAT_TEMPLATE
     vocab = tokenizer.get_added_vocab()
     if "[THINK]" in vocab and "[/THINK]" in vocab:
         tokenizer.think_start_id = vocab["[THINK]"]
