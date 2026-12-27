@@ -2269,6 +2269,26 @@ def test_syav_search_at_rounding_boundaries(code, digest):
     assert _search_digest(tiles, code) == digest
 
 
+@pytest.mark.parametrize(
+    "code,digest",
+    [
+        ("t2", "34c75375d7b04b0b"),
+        ("t2p5", "737f323f05b6eabb"),
+        ("t3", "8a511ca3bd8b556d"),
+        ("t3p5", "8d6eca2f8500c895"),
+        ("t4", "c67b1139a12d1202"),
+        ("t5", "4e0500eade8c1826"),
+        ("t6", "702ecd927b469dbb"),
+    ],
+)
+def test_trellis_search_with_repeated_prefixes(code, digest):
+    # Identical leading targets but different suffixes: a symbol must travel
+    # with its own first-parent word when candidates change places.
+    tiles = np.random.default_rng(137).standard_normal((16, 64, 4)).astype(np.float32)
+    tiles[:, :, :2] = 0
+    assert _search_digest(tiles, code) == digest
+
+
 @pytest.mark.parametrize("code", ["t2", "t3p5", "t6"])
 def test_trellis_rounding_serves_the_weight_and_keeps_zero_rows(code):
     rng = np.random.default_rng(1)
