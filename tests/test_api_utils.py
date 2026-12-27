@@ -1190,12 +1190,28 @@ class TestConvertAnthropicToInternal:
         assert len(image_parts) == 1
         assert "iVBOR" in image_parts[0]["image_url"]["url"]
 
-    def test_parallel_tool_results_with_images_keep_tool_run_contiguous(self):
-        """Images from parallel tool_result blocks flush after the tool run."""
-
+    @pytest.mark.parametrize("split_messages", [False, True])
+    def test_parallel_tool_result_images_follow_tool_call_order(self, split_messages):
         class NativeToolTokenizer:
             has_tool_calling = True
 
+        results = [
+            {
+                "type": "tool_result",
+                "tool_use_id": tid,
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "url", "url": f"https://x.test/{tid}.png"},
+                    }
+                ],
+            }
+            for tid in ("b", "a")
+        ]
+        text = {"type": "text", "text": "Compare both."}
+        user_contents = (
+            [results[:1], [results[1], text]] if split_messages else [[*results, text]]
+        )
         request = MessagesRequest(
             model="claude-3",
             max_tokens=1024,
@@ -1203,72 +1219,27 @@ class TestConvertAnthropicToInternal:
                 AnthropicMessage(
                     role="assistant",
                     content=[
-                        ContentBlockToolUse(id="a", name="shot", input={"n": 1}),
-                        ContentBlockToolUse(id="b", name="shot", input={"n": 2}),
+                        ContentBlockToolUse(id=tid, name="shot", input={})
+                        for tid in ("a", "b")
                     ],
                 ),
-                AnthropicMessage(
-                    role="user",
-                    content=[
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "b",
-                            "content": [
-                                {
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": "image/png",
-                                        "data": "IMG_B",
-                                    },
-                                },
-                                {"type": "text", "text": "res b"},
-                            ],
-                        },
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "a",
-                            "content": [
-                                {
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": "image/png",
-                                        "data": "IMG_A",
-                                    },
-                                },
-                                {"type": "text", "text": "res a"},
-                            ],
-                        },
-                        {"type": "text", "text": "Compare both."},
-                    ],
-                ),
+                *(AnthropicMessage(role="user", content=c) for c in user_contents),
             ],
         )
 
         result = convert_anthropic_to_internal(
-            request,
-            tokenizer=NativeToolTokenizer(),
-            preserve_images=True,
+            request, tokenizer=NativeToolTokenizer(), preserve_images=True
         )
 
-        assert [m["role"] for m in result] == ["assistant", "tool", "tool", "user"]
-        assert [m["tool_call_id"] for m in result[1:3]] == ["a", "b"]
-        user_content = result[3]["content"]
-        assert isinstance(user_content, list)
-        image_urls = [
-            p["image_url"]["url"]
-            for p in user_content
-            if p.get("type") == "image_url"
-        ]
-        assert image_urls == [
-            "data:image/png;base64,IMG_B",
-            "data:image/png;base64,IMG_A",
-        ]
-        assert any(
-            p.get("type") == "text" and p.get("text") == "Compare both."
-            for p in user_content
-        )
+        assert [m.get("tool_call_id") for m in result] == [None, "a", "b", None]
+        assert result[3] == {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+                {"type": "image_url", "image_url": {"url": "https://x.test/b.png"}},
+                text,
+            ],
+        }
 
     @pytest.mark.parametrize(
         "source_type,text",

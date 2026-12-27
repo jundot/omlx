@@ -23,7 +23,7 @@ from .anthropic_models import (
     SystemContent,
 )
 from .openai_models import ToolCall
-from .utils import _strip_client_budget_markers
+from .utils import _TOOL_IMAGES_KEY, _strip_client_budget_markers
 
 _PRESERVE_ROLE_BOUNDARY = "_preserve_role_boundary"
 logger = logging.getLogger(__name__)
@@ -316,7 +316,6 @@ def convert_anthropic_to_internal(
                     text_parts = []
                     image_parts = []
                     audio_parts = []
-                    tool_image_parts: list[dict] = []
                     saw_tool_result = False
                     for block in content:
                         block_dict = _content_block_to_dict(block)
@@ -330,20 +329,20 @@ def convert_anthropic_to_internal(
                         elif block_type == "input_audio" and preserve_images:
                             _append_anthropic_audio_part(audio_parts, block_dict)
                         elif block_type == "tool_result":
-                            if text_parts or image_parts or audio_parts:
-                                msg_dict = _build_message_from_parts(
-                                    role,
-                                    text_parts,
-                                    tool_image_parts + image_parts,
-                                    audio_parts,
-                                )
-                                if msg_dict:
-                                    processed_messages.append(msg_dict)
-                                text_parts = []
-                                image_parts = []
-                                audio_parts = []
-                                tool_image_parts = []
+                            msg_dict = _build_message_from_parts(
+                                role, text_parts, image_parts, audio_parts
+                            )
+                            if msg_dict:
+                                processed_messages.append(msg_dict)
+                            text_parts = []
+                            image_parts = []
+                            audio_parts = []
                             saw_tool_result = True
+                            tool_images: list[dict] = []
+                            if preserve_images:
+                                _extract_images_from_tool_result_content(
+                                    block_dict.get("content", ""), tool_images
+                                )
                             processed_messages.append(
                                 {
                                     "role": "tool",
@@ -353,12 +352,9 @@ def convert_anthropic_to_internal(
                                         max_tokens=max_tool_result_tokens,
                                         tokenizer=tokenizer,
                                     ),
+                                    _TOOL_IMAGES_KEY: tool_images,
                                 }
                             )
-                            if preserve_images:
-                                _extract_images_from_tool_result_content(
-                                    block_dict.get("content", ""), tool_image_parts
-                                )
                         elif block_type == "thinking":
                             # User messages don't carry reasoning_content in the
                             # Qwen 3.6 template, so native mode simply drops these
@@ -370,10 +366,7 @@ def convert_anthropic_to_internal(
                         elif block_type == "document":
                             text_parts.append(_decode_document_block(block_dict))
                     msg_dict = _build_message_from_parts(
-                        role,
-                        text_parts,
-                        tool_image_parts + image_parts,
-                        audio_parts,
+                        role, text_parts, image_parts, audio_parts
                     )
                     if msg_dict:
                         processed_messages.append(msg_dict)

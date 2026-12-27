@@ -381,6 +381,7 @@ def _extract_media_parts(content: list) -> list:
 # (e.g., JSON schema instructions), and tool messages carry tool_call_id.
 _MERGEABLE_ROLES = {"user", "assistant"}
 _PRESERVE_BOUNDARY_KEY = "_preserve_role_boundary"
+_TOOL_IMAGES_KEY = "_tool_images"
 
 # Match `role == "tool"` / `role == 'tool'` in a chat template.
 _TOOL_ROLE_CHECK_RE = re.compile(r"==\s*['\"]tool['\"]")
@@ -1030,7 +1031,10 @@ def _sort_tool_messages_by_call_order(
 
     def flush() -> None:
         run.sort(key=lambda m: call_order.get(m.get("tool_call_id", ""), float("inf")))
+        images = [part for m in run for part in m.pop(_TOOL_IMAGES_KEY, [])]
         ordered.extend(run)
+        if images:
+            ordered.append({"role": "user", "content": images})
         run.clear()
 
     for msg in messages:
