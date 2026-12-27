@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import dataclasses
 import json
 import tempfile
 from types import SimpleNamespace
@@ -20,11 +21,13 @@ from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
+from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
+from omlx.patches.mistral_large5 import a8 as mistral5_a8
 from omlx.patches.mistral_large5 import compact as mistral5_compact
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
@@ -394,6 +397,89 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert stock_calls == []
         assert actual.shape == weighted.shape
         assert mx.allclose(actual, weighted, rtol=2e-2, atol=5e-2).item()
+
+
+@needs_nax
+@pytest.mark.parametrize("routed", ["mxfp4", "affine"])
+def test_a8_prefill_tags_the_backbone_and_keeps_short_rows_exact(routed) -> None:
+    mx.random.seed(13)
+    config = _tiny_config()
+    config.text_config = dataclasses.replace(
+        config.text_config,
+        hidden_size=128,
+        head_dim=64,
+        v_head_dim=64,
+        intermediate_size=256,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        moe_intermediate_size=128,
+        moe_latent_size=128,
+    )
+    model = Model(config)
+    lm = model.language_model
+    lm.attach_mtp()
+    model.set_dtype(mx.bfloat16)
+    expert_spec = (
+        {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+        if routed == "mxfp4"
+        else {"group_size": 64, "bits": 4, "mode": "affine"}
+    )
+
+    def spec(path, module):
+        if ".switch_mlp." in path:
+            return expert_spec
+        if isinstance(module, nn.Linear) and not path.endswith(
+            (".indexer.wk", ".indexer.weights_proj")
+        ):
+            return {"group_size": 64, "bits": 8, "mode": "affine"}
+        return False
+
+    nn.quantize(model, class_predicate=spec)
+    model.eval()
+    switch = lm.model.layers[2].mlp.switch_mlp
+    x = mx.random.normal((1, 128, 128)).astype(mx.bfloat16)
+    routes = mx.random.randint(0, 8, (1, 128, 2)).astype(mx.uint32)
+    short = mx.random.randint(0, 128, (1, 4))
+    long = mx.random.randint(0, 128, (1, 128))
+    reference = [switch(x, routes), model(short).logits, model(long).logits]
+    mx.eval(reference)
+    assert numerics_revision_for_model(model) is None
+
+    assert mistral5_a8.tag(model, min_tokens=1) == 13
+
+    assert {
+        name
+        for name, module in model.named_modules()
+        if hasattr(module, mistral5_a8.A8_CALL)
+    } == {
+        f"language_model.model.layers.{name}"
+        for name in (
+            "0.self_attn.wqkv_gate",
+            "0.self_attn.o_proj",
+            "0.mlp.w1",
+            "0.mlp.w2",
+            "1.self_attn.wqkv_gate",
+            "1.self_attn.o_proj",
+            "2.self_attn.qkv_proj",
+            "2.self_attn.o_proj",
+            "2.mlp.routed_expert_down_proj",
+            "2.mlp.routed_expert_up_proj",
+            "2.mlp.shared_experts.w1",
+            "2.mlp.shared_experts.w2",
+            "2.mlp.switch_mlp.w1",
+        )
+    }
+    assert numerics_revision_for_model(model) == "a8-prefill-1"
+    routed_out = switch(x, routes)
+    assert not mx.array_equal(routed_out, reference[0]).item()
+    assert mx.linalg.norm(routed_out - reference[0]) < 0.05 * mx.linalg.norm(
+        reference[0]
+    )
+    assert mx.array_equal(model(short).logits, reference[1]).item()
+    cosine = nn.losses.cosine_similarity_loss(
+        model(long).logits.flatten(), reference[2].flatten(), axis=0
+    )
+    assert cosine.item() > 0.98
 
 
 @needs_nax

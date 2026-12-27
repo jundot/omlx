@@ -74,6 +74,7 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+from ..patches.mistral_large5 import a8 as mistral_large5_a8
 from ..patches.mistral_large5 import loading as mistral_large5_loading
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
@@ -3031,8 +3032,6 @@ class VLMBatchedEngine(BaseEngine):
             if tagged:
                 logger.info("MiniMax A8 prefill on %d modules", tagged)
         elif a8_on and self.model_type == "mistral_large5":
-            from ..patches.mistral_large5 import a8 as mistral_large5_a8
-
             tagged = mistral_large5_a8.tag(
                 self._vlm_model,
                 int(getattr(self._model_settings, "a8_prefill_min_tokens", 128)),

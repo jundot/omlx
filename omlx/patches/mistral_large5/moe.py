@@ -15,12 +15,13 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
-from . import a8
 from .config import TextConfig
 from .kernels import (
+    a8_or_none,
     clamped_relu2_fast,
     mxfp4_relu2,
     mxfp4_w2_weighted_sum,
+    project,
     wide_read_rms_norm,
     wide_write,
 )
@@ -78,12 +79,8 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        h = a8.dense(self.w1, x)
-        if h is None:
-            h = self.w1(x)
-        h = clamped_relu2(h, self.clamp_scale)
-        y = a8.dense(self.w2, h)
-        return self.w2(h) if y is None else y
+        h = clamped_relu2(project(self.w1, x), self.clamp_scale)
+        return project(self.w2, h)
 
 
 def _can_fuse_relu2(x, indices, weight, scales, qparams):
@@ -143,7 +140,7 @@ class SwitchClampedReLU2MLP(nn.Module):
         if do_sort:
             x_tok, row_map, idx, inv_order = sort_routes(x, indices)
             if type(w) is QuantizedSwitchLinear:
-                h = a8.routed_w1(self, x_tok, row_map, idx)
+                h = a8_or_none(w, x_tok, row_map, idx)
                 if h is None:
                     h = sorted_gather_qmm_rows(
                         x_tok,
@@ -156,8 +153,7 @@ class SwitchClampedReLU2MLP(nn.Module):
                         bits=w.bits,
                         mode=w.mode,
                     )
-            if h is None:
-                x = x_tok[row_map]
+            x = x_tok[row_map]
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
             w2 = self.w2
@@ -310,18 +306,12 @@ class MistralLatentMoE(nn.Module):
 
     def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
         inds, weights = self._route(shortcut_input)
-        routed_in = a8.dense(self.routed_expert_down_proj, shortcut_input)
-        if routed_in is None:
-            routed_in = self.routed_expert_down_proj(shortcut_input)
+        routed_in = project(self.routed_expert_down_proj, shortcut_input)
         routed_out = self.switch_mlp(
             routed_in, inds, scores=weights, weighted_sum=True
         )
-        routed_normed = self.routed_expert_norm(routed_out)
-        routed_up = a8.dense(self.routed_expert_up_proj, routed_normed)
-        routed_out = (
-            self.routed_expert_up_proj(routed_normed)
-            if routed_up is None
-            else routed_up
+        routed_out = project(
+            self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
         )
         shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out
