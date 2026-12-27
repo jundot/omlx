@@ -577,7 +577,6 @@ class BatchedEngine(BaseEngine):
         # oQ mixed-bit QxA8 prefill kernels. Gated on the per-model setting
         # because it quantizes activations to INT8, which changes numerics;
         # the patch itself falls through for anything it cannot route.
-        # ANE prefill reads affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
         a8_on = a8_prefill_on(self._model_settings)
         if a8_on and not reads_a8(self._model_name, self.model_type):

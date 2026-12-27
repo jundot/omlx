@@ -557,7 +557,6 @@ QUANTIZE = r"""
     }
 """
 
-# Metal does not unroll plain ``#pragma unroll`` loops over tensor operands, which halves the speed.
 GEMM_A8 = r"""
     using namespace omlx_nax;
     constexpr int BM = 32, BN = 128, G = K / 512;
@@ -755,7 +754,6 @@ def _a8_kernel(code: str):
 
 
 EXPAND_ROWS = 4096
-# From here int8 rows repay decoding the matrix to bytes on every measured shape.
 A8_ROWS = 256
 
 

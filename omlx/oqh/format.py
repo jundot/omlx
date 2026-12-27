@@ -75,7 +75,6 @@ TRELLIS_TYPES = frozenset(
         "mistral_large5",
     }
 )
-# Trellis families without routed experts, which have no int8 kernel.
 A8_TYPES = frozenset({"muse_glimmer", "qwen3_5", "qwen3_5_text"})
 
 

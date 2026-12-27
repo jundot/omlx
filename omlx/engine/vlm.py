@@ -2565,7 +2565,6 @@ class VLMBatchedEngine(BaseEngine):
         # class hooks are installed later, outside the other Qwen class patches.
         ane_count = 0
         requested_ane_sequence_length = 2048
-        # ANE prefill reads affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
         ane_on = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
         if ane_on and oqh:
