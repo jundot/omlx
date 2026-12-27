@@ -1765,7 +1765,7 @@ def _audio_feature_cache_key_ranges(
     input_features_mask: Any,
     audio_token_id: int | None,
     image_ranges: list[tuple[int, str]],
-    feature_lens: Any = None,
+    feature_lens: list[list[int]] | None = None,
 ) -> list[tuple[int, str]]:
     """Extend image cache boundaries with cumulative audio-clip identities.
 
@@ -1797,7 +1797,7 @@ def _audio_feature_cache_key_ranges(
 
     audio_hash = hashlib.sha256()
     if feature_lens is not None:
-        audio_hash.update(str(_to_np(feature_lens).tolist()).encode())
+        audio_hash.update(str(feature_lens).encode())
     audio_events = []
     if features.ndim >= 2 and len(runs) == features.shape[0]:
         for i, start in enumerate(runs):
@@ -4887,8 +4887,8 @@ class VLMBatchedEngine(BaseEngine):
         # Check for any multimodal inputs. Most processors expose audio as
         # ``input_features``; MiMo's tokenizer produces discrete
         # ``audio_codes``, and Nemotron-3 Nano Omni passes raw waveforms as
-        # ``sound_clips``. MiniCPM-o always returns ``audio_features``, which is
-        # empty when the request has no audio.
+        # ``sound_clips``.
+        # mlx-vlm: MiniCPM-o returns empty ``audio_features`` without audio
         audio_features = extra_model_inputs.get("audio_features")
         has_audio_features = audio_features is not None and audio_features.size > 0
         has_audio = has_audio_features or any(
@@ -5162,13 +5162,11 @@ class VLMBatchedEngine(BaseEngine):
                 image_ranges = image_cache_key_ranges
                 if image_hash is not None and not image_ranges:
                     image_ranges = [(0, image_hash)]
-                # MiniCPM-o has no audio token id to locate clips with, so the whole
-                # request is keyed on the audio. Padded features hide clip lengths.
                 image_cache_key_ranges = _audio_feature_cache_key_ranges(
                     token_ids,
                     audio_features,
                     None,
-                    None,
+                    self._processor.tokenizer.audio_start_id,
                     image_ranges,
                     extra_model_inputs["audio_feature_lens"],
                 )
