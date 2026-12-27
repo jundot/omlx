@@ -2805,7 +2805,7 @@ class Scheduler:
             and settings.get_system_memory() >= 64 * 1024**3
             and nax.is_nax_available()
         ):
-            self._mistral_offload_step = 16384
+            self._mistral_offload_step = 8192
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -3859,7 +3859,6 @@ class Scheduler:
                 self._mistral_offload_step if self.config.prefill_speed_priority else 0,
             ),
         )
-        # A live priority change cannot resize an existing prefix cache.
         self._mistral_offload_step = min(self._mistral_offload_step, block_size)
         if block_size != self.config.paged_cache_block_size:
             logger.info(

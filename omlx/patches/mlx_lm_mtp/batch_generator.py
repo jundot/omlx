@@ -2318,11 +2318,6 @@ def _quantize_mtp_fc(mtp) -> None:
 
 
 def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
-    """The coarse chain head for models with shared vocabulary projections.
-
-    The first call builds a 3-bit copy of the vocabulary projection and
-    quantizes eligible dense MTP ``fc`` projections to 4 bits.
-    """
     import mlx.core as mx
     import mlx.nn as nn
 
