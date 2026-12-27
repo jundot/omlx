@@ -22,7 +22,7 @@ from mlx_vlm.tools.parsers import qwen3_coder
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from omlx import memory_monitor
+from omlx import memory_monitor, oq_sensitivity
 from omlx.engine.vlm import (
     _apply_template_thinking_mode,
     _force_qwen4_exp_sanitize_on_load,
@@ -2023,6 +2023,17 @@ def test_qwen4_ple_partial_rollback_and_accept_match_sequential_replay():
     _assert_ple_state_matches(partial_cache[0], replay_cache[0])
 
 
+def test_qwen4_ngram_gate_matches_the_operations_used_for_gradients():
+    mx.random.seed(3)
+    layer = qwen4_language.Qwen4ExpPLELayer(_tiny_config().text_config, 1, 0)
+    for norm in (layer.norm_key, layer.norm_query, layer.norm_conv):
+        norm.weight = 0.3 * mx.random.normal(norm.weight.shape)
+    hidden, keys = mx.random.normal((2, 1, 5, 64))
+    args = layer, hidden, keys, mx.random.normal((1, 5, 32))
+    for got, want in zip(qwen4_language._ngram_gate(*args), oq_sensitivity._ngram_gate(*args)):
+        assert mx.allclose(got, want, rtol=1e-4, atol=1e-6)
+
+
 def test_qwen4_ple_ordinary_forward_disarms_stale_snapshot():
     """Commit a full verify window before the next ordinary forward."""
     config = _tiny_config()
@@ -2843,6 +2854,25 @@ def _make_bound_qwen4_language_model(config):
     owner.mtp = Qwen4ExpMTPModule(config.text_config)
     model.bind_mtp_owner(owner)
     return model, owner
+
+
+@pytest.mark.parametrize(
+    "rows,int8_from,routed",
+    [(5, None, True), (5, 4, False), (1024, None, False)],
+)
+def test_short_prefill_tries_the_sorted_expert_route(
+    monkeypatch, rows, int8_from, routed
+):
+    model, _owner = _make_bound_qwen4_language_model(_tiny_config())
+    language = importlib.import_module(type(model).__module__)
+    for layer in model.layers:
+        setattr(layer.mlp.switch_mlp, language.INT8_ROUTE_TAG, int8_from)
+    seen = []
+    monkeypatch.setattr(
+        language, "routed_nax_moe", lambda block, x: seen.append(x.shape[1])
+    )
+    model(mx.zeros((1, rows), dtype=mx.uint32), cache=model.make_cache())
+    assert (rows in seen) == routed
 
 
 def _assert_qwen4_lightning_mtp_hidden_width(model, text_config):

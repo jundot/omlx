@@ -350,6 +350,12 @@ _TWO_PASS_CHAINS = r"""
         sums[c] = sum_exp_score[0];
         maxs[c] = max_score[0];
     }
+    if constexpr (metal::is_same_v<T, half>) {
+        const U inv = sum_exp_score[0] > 0 ? 1.0f / sum_exp_score[0] : 0.0f;
+        for (int i = 0; i < PT; i++) {
+            o[0][i] *= inv;
+        }
+    }
     for (int e = 0; e < PT; e++) {
         partials[c * D + lane * PT + e] = static_cast<T>(o[0][e]);
     }
@@ -392,6 +398,9 @@ _TWO_PASS_COMBINE = r"""
 
     for (int b = 0; b < BLOCKS / BN; ++b) {
         U factor = fast::exp(mp[simd_gid] - max_score);
+        if constexpr (metal::is_same_v<T, half>) {
+            factor *= sp[simd_gid];
+        }
         for (int i = 0; i < elem_per_thread; i++) {
             o[i] += factor * static_cast<U>(pp[i]);
         }
