@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, WebSocket
 from fastapi.responses import RedirectResponse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.requests import HTTPConnection
@@ -360,18 +360,22 @@ def validate_api_key(api_key: str) -> tuple[bool, str]:
     return True, ""
 
 
-def verify_session(request: Request) -> bool:
+def verify_session(request: Request | WebSocket) -> bool:
     """Verify if the request has a valid admin session.
 
-    Checks for a valid session cookie in the request.
+    Checks for a valid session cookie in the request (HTTP or WebSocket:
+    same-origin browser WebSocket handshakes carry the cookie too).
 
     Args:
-        request: The FastAPI request object.
+        request: The FastAPI request or websocket object.
 
     Returns:
         True if the session is valid, False otherwise.
     """
-    token = request.cookies.get(SESSION_COOKIE_NAME)
+    cookies = getattr(request, "cookies", None)
+    if not cookies:
+        return False
+    token = cookies.get(SESSION_COOKIE_NAME)
     if not token:
         return False
     return verify_session_token(token)
@@ -429,22 +433,32 @@ async def require_admin(request: Request) -> bool:
             if is_loopback_bind(active_host) and is_local_origin(request):
                 return True
 
-    if verify_session(request):
-        return True
-
-    token = _bearer_token(request)
-    if token is not None:
+    # Explicit credentials take precedence over the browser session. A revoked
+    # or malformed key must not be masked by a still-valid admin cookie.
+    has_authorization = "authorization" in request.headers
+    has_x_api_key = "x-api-key" in request.headers
+    if has_authorization or has_x_api_key:
+        token = _bearer_token(request)
+        if token is None and has_x_api_key:
+            token = request.headers.get("x-api-key")
         gs = _get_global_settings() if _get_global_settings is not None else None
         main_key = gs.auth.api_key if gs is not None else None
-        if main_key and check_api_key(request, lambda: verify_api_key(token, main_key)):
+        if token and main_key and check_api_key(
+            request, lambda: verify_api_key(token, main_key)
+        ):
             return True
-        logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(token))
+        if token:
+            logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(token))
         raise HTTPException(
             status_code=401,
             detail="Invalid API key",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    if verify_session(request):
+        return True
+
+    # Browser requests (Accept: text/html) get redirected to login page.
     accept = request.headers.get("accept", "")
     if "text/html" in accept and _web_ui_enabled:
         raise _RedirectToLogin()

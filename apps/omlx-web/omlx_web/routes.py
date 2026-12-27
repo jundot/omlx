@@ -152,16 +152,16 @@ async def chat_page(request: Request, is_admin: bool = Depends(require_admin)):
     Render the chat page for interacting with models.
 
     Requires admin authentication via session cookie.
-    The API key is injected into the template context so that
-    the chat page can auto-set it in localStorage, bypassing
-    the manual API key entry modal.
+
+    The main API key is deliberately NOT passed to the template: the page
+    calls /v1/* with the session cookie (verify_inference_api_key accepts
+    an admin session), so the long-lived key never reaches the browser.
 
     Returns:
         HTML chat page.
     """
     _sync_locale()
-    api_key = _host.main_api_key()
-    return templates.TemplateResponse(request, "chat.html", {"api_key": api_key or ""})
+    return templates.TemplateResponse(request, "chat.html", {})
 
 
 @router.get("/static/{path:path}")

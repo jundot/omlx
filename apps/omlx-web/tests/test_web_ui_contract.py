@@ -114,12 +114,13 @@ class TestProtectedPages:
         assert __version__ in resp.text
         assert "/admin/static/js/dashboard.js?v=" in resp.text
 
-    def test_chat_injects_main_key(self, web):
+    def test_chat_page_does_not_inject_main_key(self, web):
         client, _ = web
         _login(client)
         resp = client.get("/admin/chat", headers=HTML)
         assert resp.status_code == 200
-        assert f'const serverApiKey = "{MAIN_KEY}";' in resp.text
+        assert "serverApiKey" not in resp.text
+        assert MAIN_KEY not in resp.text
 
     def test_language_change_applies_to_next_render(self, web):
         client, _ = web
@@ -199,6 +200,60 @@ class TestSessionFlows:
             params={"key": MAIN_KEY, "redirect": "https://example.com"},
         )
         assert resp.status_code == 400
+
+
+class TestBrowserSessionInference:
+    def test_chat_page_html_has_no_key(self, web):
+        client, _ = web
+        _login(client)
+        resp = client.get("/admin/chat", headers=HTML)
+        assert resp.status_code == 200
+        assert MAIN_KEY not in resp.text
+
+    def test_chat_clears_credentials_persisted_by_legacy_releases_once(self, web):
+        client, _ = web
+        _login(client)
+        source = client.get("/admin/chat", headers=HTML).text
+        marker = "omlx_chat_session_auth_v1"
+        assert marker in source
+        migration = source.index("localStorage.removeItem(API_KEY_STORAGE_KEY)")
+        read_stored_key = source.index(
+            "const storedKey = localStorage.getItem(API_KEY_STORAGE_KEY)"
+        )
+        assert migration < read_stored_key
+        assert "localStorage.setItem(AUTH_STORAGE_MIGRATION_KEY, '1')" in source
+
+    def test_session_cookie_is_accepted_for_inference(self, web):
+        client, _ = web
+        _login(client)
+        resp = client.get("/v1/models")
+        assert resp.status_code == 200
+
+    def test_explicit_bad_key_is_not_masked_by_admin_session(self, web):
+        client, _ = web
+        _login(client)
+        assert client.get(
+            "/v1/models", headers={"Authorization": "Bearer revoked-sub-key"}
+        ).status_code == 401
+        assert client.get(
+            "/admin/api/global-settings",
+            headers={"Authorization": "Bearer revoked-main-key"},
+        ).status_code == 401
+
+    def test_session_cookie_is_rejected_for_management(self, web):
+        client, _ = web
+        _login(client)
+        assert client.get("/v1/models/status").status_code == 401
+        assert client.post("/v1/models/x/load").status_code == 401
+
+    def test_no_session_no_key_is_rejected_for_inference(self, web):
+        client, _ = web
+        assert client.get("/v1/models").status_code == 401
+
+    def test_sub_key_still_works_for_inference(self, web):
+        client, _ = web
+        resp = client.get("/v1/models", headers={"Authorization": f"Bearer {SUB_KEY}"})
+        assert resp.status_code == 200
 
 
 def test_root_is_not_routed(web):
