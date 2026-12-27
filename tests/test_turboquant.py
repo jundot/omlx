@@ -17,6 +17,7 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
+from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.prefill_progress import get_prefill_tracker
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
@@ -2008,3 +2009,37 @@ def test_restored_tq_prefix_dense_dtype_follows_quantized_embedding(restored_pre
     )
     assert dtypes[0] == mx.float16
     assert decode_cache[0] is restored
+
+
+@pytest.mark.parametrize(("dim", "bits"), [(224, 3.5), (257, 3.5), (320, 4.0)])
+def test_fused_kv_quantize_norm_reduction_matches_reference(dim, bits):
+    apply_turboquant_attention_patch()
+    cache = TurboQuantKVCache(bits=bits, seed=0)
+    prefix = mx.zeros((1, 2, 2, dim), dtype=mx.float16)
+    cache.update_and_fetch(prefix, prefix)
+
+    tail = mx.ones((1, 2, 1, 32), dtype=mx.float16)
+    k = mx.concatenate([mx.zeros((1, 2, 1, dim - 32), dtype=mx.float16), tail], axis=-1)
+    v = k * 2.0
+    assert not cache.key_codec.use_rht
+    assert not cache.value_codec.use_rht
+
+    ref_k = cache.key_codec.quantize(k)
+    ref_v = cache.value_codec.quantize(v)
+    cache.update_and_fetch(k, v)
+    got_k, got_v = cache.state
+    mx.eval(
+        got_k.norms,
+        got_k.indices,
+        got_v.norms,
+        got_v.indices,
+        ref_k.norms,
+        ref_k.indices,
+        ref_v.norms,
+        ref_v.indices,
+    )
+
+    assert mx.array_equal(got_k.norms[:, :, -1:], ref_k.norms).item()
+    assert mx.array_equal(got_v.norms[:, :, -1:], ref_v.norms).item()
+    assert mx.array_equal(got_k.indices[:, :, -1:, :], ref_k.indices).item()
+    assert mx.array_equal(got_v.indices[:, :, -1:, :], ref_v.indices).item()
