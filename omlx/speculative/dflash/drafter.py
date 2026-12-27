@@ -436,20 +436,25 @@ class DFlashDrafter:
         joined = _concat_captured(captured)
         if self.freelong is not None and self.freelong.is_capturing(request_id):
             projected = variants.project_context(self.model, joined)
-            aborted_len = self.freelong.append_request(request_id, projected, position)
-            if aborted_len is not None:
-                self._request_seeds.pop(request_id, None)
-                self._request_starts.pop(request_id, None)
-                if position is not None:
-                    tail_start = max(0, aborted_len - self.window)
-                    end = int(position) + int(joined.shape[1])
-                    if end > tail_start:
+            aborted = self.freelong.append_request(request_id, projected, position)
+            if aborted is not None:
+                aborted_len, is_gap = aborted
+                tail_start = max(0, aborted_len - self.window)
+                in_tail = (
+                    position is not None
+                    and int(position) + int(joined.shape[1]) > tail_start
+                )
+                if is_gap or not in_tail:
+                    self._request_seeds.pop(request_id, None)
+                    self._request_starts.pop(request_id, None)
+                    if in_tail and position is not None:
                         keep = max(0, tail_start - int(position))
                         self._request_seeds[request_id] = [
                             mx.contiguous(joined[:, keep:])
                         ]
                         self._request_starts[request_id] = int(position) + keep
-                return
+                    return
+                # Contiguous cap abort inside the final window keeps earlier tail chunks.
             seeds = self._request_seeds.setdefault(request_id, [])
             seeds.append(joined)
             drop = sum(int(s.shape[1]) for s in seeds) - self.ring_slots

@@ -545,7 +545,9 @@ class FreeLongController:
         )
 
     @contextmanager
-    def capture_queries(self, uids: Sequence[object] | None = None):
+    def capture_queries(
+        self, uids: Sequence[object] | None = None, *, replace: bool = True
+    ):
         """Capture post-norm queries on the retrieval layer during a verify call."""
         if not self._by_uid:
             yield
@@ -564,7 +566,11 @@ class FreeLongController:
                 q_sel, layout = box[-1]
                 if uids is not None:
                     for pos, uid in enumerate(uids):
-                        if uid in self._by_uid:
+                        if uid not in self._by_uid:
+                            continue
+                        if replace:
+                            self._pending_q[uid] = [(q_sel, layout, pos)]
+                        else:
                             q_list = self._pending_q.setdefault(uid, [])
                             q_list.append((q_sel, layout, pos))
                             if len(q_list) > MAX_QUERY_TOKENS:
@@ -588,21 +594,21 @@ class FreeLongController:
 
     def append_request(
         self, request_id: str, projected: mx.array, position: int | None
-    ) -> int | None:
-        """Append a prefill chunk; return ``prompt_len`` if capture aborts."""
+    ) -> tuple[int, bool] | None:
+        """Append a prefill chunk; return ``(prompt_len, is_gap)`` on abort."""
         req = self._by_request.get(request_id)
         if req is None:
             return None
         expected = req.base_pos + req.store.total_len
         if position is not None and int(position) != expected:
             self._by_request.pop(request_id, None)
-            return req.prompt_len
+            return req.prompt_len, True
         if not req.store.append(projected):
             self._by_request.pop(request_id, None)
-            return req.prompt_len
+            return req.prompt_len, False
         if self._total_store_bytes() > self.max_store_bytes:
             self._by_request.pop(request_id, None)
-            return req.prompt_len
+            return req.prompt_len, False
         return None
 
     def bind_uid(self, request_id: str, uid) -> None:
@@ -644,7 +650,7 @@ class FreeLongController:
         req.consecutive_low_acc = (req.consecutive_low_acc + 1) if count <= 2 else 0
         queue = self._pending_q.get(uid)
         if queue:
-            q_batch, layout, pos = queue.pop(0)
+            q_batch, layout, pos = queue.pop()
             if not queue:
                 self._pending_q.pop(uid, None)
         elif self._last_verify_q is not None:

@@ -1507,7 +1507,6 @@ def _initial_batch_forward(gen_batch):
         gen_batch._next_tokens[:, None],
         gen_batch.prompt_cache,
         capture_layer_ids=_drafter_capture_ids(gen_batch.model),
-        uids=list(gen_batch.uids),
     )
     _clear_rollback(gen_batch.prompt_cache)
     return logits, hidden, [offset + 1 for offset in offsets], captured
@@ -2580,8 +2579,8 @@ def _call_backbone_impl(
     drafter = _drafter_for(model)
     freelong = getattr(drafter, "freelong", None)
     try:
-        if freelong is not None and freelong.has_active_rows():
-            with freelong.capture_queries(uids=uids):
+        if freelong is not None and freelong.has_active_rows() and uids is not None:
+            with freelong.capture_queries(uids=uids, replace=n_confirmed > 0):
                 result = model(inputs, **kwargs)
         else:
             result = model(inputs, **kwargs)
@@ -3947,7 +3946,6 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             main_tok[:, None],
             gen_batch.prompt_cache,
             capture_layer_ids=_drafter_capture_ids(gen_batch.model),
-            uids=list(gen_batch.uids),
         )
     logits, hidden, rollback_state = verify_result[:3]
     captured = verify_result[3] if len(verify_result) > 3 else None
@@ -4472,7 +4470,6 @@ def _feed_next_main_to_standard(
             state.next_main[:, None],
             gen_batch.prompt_cache,
             capture_layer_ids=_drafter_capture_ids(gen_batch.model),
-            uids=[state.uid],
         )
         if drafter is not None:
             drafter.observe(gen_batch.uids, captured)
