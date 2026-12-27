@@ -314,7 +314,7 @@ class TestApplyModelDirsRuntime:
             return f"Model directory is not writable: {args[0]}"
 
         monkeypatch.setattr(
-            "omlx.model_discovery.model_directory_write_error",
+            "omlx.admin.routes.model_directory_write_error",
             fail_write_check,
         )
 
