@@ -55,6 +55,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Optional, Union
 
@@ -71,6 +72,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from omlx._version import __version__
 
+from .adapter.gemma4 import blank_tool_call_whitespace, extract_gemma4_messages
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -182,6 +184,7 @@ from .api.responses_utils import (
     convert_responses_tools,
     format_sse_event,
     normalize_response_output_to_messages,
+    resolve_additional_tools,
     split_namespace_tool_name,
 )
 from .api.decisions import (
@@ -239,6 +242,7 @@ from .engine_pool import (
     build_claude_tier_aliases,
 )
 from .exceptions import (
+    DecodeMemoryExceededError,
     EnginePoolError,
     InsufficientMemoryError,
     InvalidRequestError,
@@ -266,6 +270,7 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
+from .settings import create_model_dir
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 from .utils.tokenizer import resolve_vocab_size
@@ -415,6 +420,12 @@ async def verify_api_key(
     """
     if _accepts_requests_without_key():
         return True
+    return _verify_presented_key(request, credentials)
+
+
+def _verify_presented_key(
+    request: FastAPIRequest, credentials: HTTPAuthorizationCredentials | None
+) -> bool:
     if _server_state.api_key is None:
         raise HTTPException(status_code=401, detail="API key required")
 
@@ -459,13 +470,22 @@ async def verify_inference_api_key(
     return await verify_api_key(request, credentials)
 
 
+async def verify_tool_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if is_other_site_page(request):
+        return _verify_presented_key(request, credentials)
+    return await verify_inference_api_key(request, credentials)
+
+
 async def verify_mcp_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> bool:
     if _accepts_requests_without_key() and not is_local_origin(request):
-        raise HTTPException(status_code=401, detail="API key required")
-    return await verify_inference_api_key(request, credentials)
+        return _verify_presented_key(request, credentials)
+    return await verify_tool_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -840,7 +860,7 @@ from .api.websearch_routes import router as websearch_router
 from .api.websearch_routes import set_global_settings_getter as _set_websearch_settings
 
 _set_websearch_settings(lambda: _server_state.global_settings)
-app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(websearch_router, dependencies=[Depends(verify_tool_api_key)])
 
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
@@ -866,6 +886,7 @@ from .admin.auth import (
     check_api_key,
     fingerprint_key,
     is_local_origin,
+    is_other_site_page,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,
@@ -1202,6 +1223,9 @@ def _streaming_error_payload(e: Exception, context: str) -> dict:
     if isinstance(e, PrefillMemoryExceededError):
         logger.warning(f"{context} prefill rejected: {e}")
         return _prefill_memory_openai_error_body(e)
+    if isinstance(e, DecodeMemoryExceededError):
+        logger.warning(f"{context} decode memory exceeded: {e}")
+        return _decode_memory_openai_error_body(e)
     logger.error(f"Error during {context}: {e}")
     return {"error": {"message": str(e), "type": "server_error"}}
 
@@ -1278,6 +1302,40 @@ async def prefill_memory_exceeded_handler(
         if exc.limit_bytes is not None:
             content["limit_bytes"] = exc.limit_bytes
     return JSONResponse(status_code=status_code, content=content)
+
+
+def _decode_memory_error_detail(exc: DecodeMemoryExceededError) -> str:
+    return (
+        "oMLX failed this request because Metal refused an allocation "
+        f"during decode: {exc} "
+        "Retry shortly; if it recurs, free system memory or reduce "
+        "concurrent requests / context length."
+    )
+
+
+def _decode_memory_openai_error_body(
+    exc: DecodeMemoryExceededError, *, anthropic: bool = False
+) -> dict:
+    content = _openai_error_body(
+        _decode_memory_error_detail(exc), 503, code="decode_memory_exceeded"
+    )
+    content["type"] = "error"
+    content["error"]["omlx_code"] = "decode_memory_exceeded"
+    if anthropic:
+        content["error"]["type"] = "api_error"
+    return content
+
+
+@app.exception_handler(DecodeMemoryExceededError)
+async def decode_memory_exceeded_handler(
+    request: FastAPIRequest, exc: DecodeMemoryExceededError
+):
+    """Map a Metal allocation refusal during decode to HTTP 503."""
+    logger.warning("%s %s -> 503: %s", request.method, request.url.path, exc)
+    content = _decode_memory_openai_error_body(
+        exc, anthropic=_is_anthropic_route(request)
+    )
+    return JSONResponse(status_code=503, content=content)
 
 
 def _metal_compiler_daemon_down(exc: BaseException | None) -> bool:
@@ -2244,6 +2302,43 @@ def _parse_logit_bias(request, engine: BaseEngine) -> dict[str, dict[int, float]
     return {"logit_bias": bias}
 
 
+_SAMPLING_NUMBER_RANGES = (
+    ("min_p", 0.0, 1.0),
+    ("xtc_probability", 0.0, 1.0),
+    ("xtc_threshold", 0.0, 0.5),
+    ("repetition_penalty", 0.0, None),
+    ("temperature", None, None),
+    ("top_p", None, None),
+    ("presence_penalty", None, None),
+    ("frequency_penalty", None, None),
+)
+
+
+def _validate_sampling_params(request) -> None:
+    for name, low, high in _SAMPLING_NUMBER_RANGES:
+        if name == "xtc_threshold" and not getattr(request, "xtc_probability", None):
+            continue
+        value = getattr(request, name, None)
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or (low is not None and value < low)
+            or (high is not None and value > high)
+        ):
+            expected = "a finite number"
+            if low is not None and high is not None:
+                expected = f"a number between {low} and {high}"
+            elif low is not None:
+                expected = f"a number of at least {low}"
+            raise InvalidRequestError(
+                f"{name} must be {expected}, but is {value!r}.",
+                field=name,
+            )
+
+
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
@@ -2775,14 +2870,11 @@ def init_server(
 
     # Create directories if needed
     for md in dir_list:
-        model_path = Path(md)
-        if not model_path.exists():
-            try:
-                model_path.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
-                continue
-            logger.warning(f"Model directory created (empty): {md}")
+        try:
+            if create_model_dir(Path(md)):
+                logger.warning(f"Model directory created (empty): {md}")
+        except OSError as e:
+            logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
 
     # Create engine pool. The pool consults enforcer.get_final_ceiling()
     # for pre-load admission — wired up later in startup once the enforcer
@@ -3323,14 +3415,7 @@ async def _with_sse_keepalive(
                 try:
                     result = task.result()
                 except Exception as e:
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                        error_data = _prefill_memory_openai_error_body(e)
-                    else:
-                        logger.error(f"SSE generator error: {e}")
-                        error_data = {
-                            "error": {"message": str(e), "type": "server_error"}
-                        }
+                    error_data = _streaming_error_payload(e, "SSE generator")
                     yield f"data: {json.dumps(error_data)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
@@ -3535,6 +3620,15 @@ async def _json_response_or_keepalive(
             return JSONResponse(
                 status_code=400,
                 content=_prefill_memory_openai_error_body(e),
+                headers=headers,
+            )
+        except DecodeMemoryExceededError as e:
+            logger.warning(f"JSON keepalive decode memory exceeded (fast path): {e}")
+            return JSONResponse(
+                status_code=503,
+                content=_decode_memory_openai_error_body(
+                    e, anthropic=_is_anthropic_route(http_request)
+                ),
                 headers=headers,
             )
         return Response(content=result, media_type=media_type, headers=headers)
@@ -4900,6 +4994,8 @@ async def create_completion(
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
 
+        _validate_sampling_params(request)
+
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
@@ -5251,9 +5347,13 @@ def _resolve_template_tools(
         )
         effective_tools = _server_state.mcp_manager.get_merged_tools(user_tools_dicts)
 
-    tools_for_template = (
-        convert_tools_for_template(effective_tools) if effective_tools else None
-    )
+    return _tools_for_template(effective_tools, resolved_model)
+
+
+def _tools_for_template(
+    tools: list | None, resolved_model: str | None
+) -> list[dict] | None:
+    tools_for_template = convert_tools_for_template(tools)
     # Gemma 4 drops required params that lack descriptions — enrich them
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
@@ -5409,7 +5509,9 @@ async def create_chat_completion(
                 engine,
                 structured_outputs=structured_outputs,
                 response_format=response_format,
-                chat_template_kwargs=merged_ct_kwargs or None,
+                chat_template_kwargs=(
+                    {"enable_thinking": False} if is_partial else merged_ct_kwargs
+                ),
                 reasoning_parser=reasoning_parser,
                 tools=tools_for_template,
             )
@@ -5465,6 +5567,7 @@ async def create_chat_completion(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -6136,6 +6239,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+        return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
     return reasoning_parser
@@ -6196,6 +6301,8 @@ def _compile_with_structural_tag(
     tag = xgr.get_builtin_structural_tag(reasoning_parser, reasoning=reasoning)
     tag_dict = tag.model_dump()
     _allow_reasoning_opener(tag_dict)
+    if fmt["type"] == "json_schema":
+        fmt = {**fmt, "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT}
     if reasoning_parser == "harmony":
         _end_harmony_final_on_stop(tag_dict)
     # Compiling the tag without the user grammar would leave the answer
@@ -7909,7 +8016,7 @@ async def stream_anthropic_messages(
                                 index=block_index, text=content_delta
                             )
 
-            if output.finished:
+            if output.finished and output.finish_reason != "error":
                 break
     except Exception as e:
         if isinstance(e, PrefillMemoryExceededError):
@@ -7921,6 +8028,9 @@ async def stream_anthropic_messages(
             yield create_error_event(
                 "invalid_request_error", _prefill_memory_error_detail(e)
             )
+        elif isinstance(e, DecodeMemoryExceededError):
+            logger.warning(f"Anthropic streaming decode memory exceeded: {e}")
+            yield create_error_event("api_error", _decode_memory_error_detail(e))
         else:
             logger.error(f"Error during Anthropic streaming: {e}")
             yield create_error_event("api_error", str(e))
@@ -8444,6 +8554,7 @@ async def create_anthropic_message(
         merged_ct_kwargs = prompt.chat_template_kwargs
         ms = prompt.model_settings
 
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -9099,11 +9210,40 @@ async def create_response(
             # can reject reasoning_content, which transformers renders as thinking.
             for msg in messages:
                 msg.pop("reasoning_content", None)
+        elif getattr(engine, "message_extractor", None) is extract_gemma4_messages:
+            for msg in messages:
+                blank_tool_call_whitespace(msg)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
         namespace_aliases: dict = {}
         openai_tools = convert_responses_tools(request.tools, namespace_aliases)
+        is_diffusion = getattr(engine, "is_diffusion_model", False)
+        tools_disabled = (
+            request.tool_choice == "none"
+            and not _keeps_uncallable_tools(
+                engine,
+                openai_tools
+                or [m for m in messages if m["role"] == "additional_tools"],
+            )
+        ) or (is_diffusion and not getattr(engine, "supports_tool_calling", False))
+        adds_tools_in_place = (
+            type(engine) in (BatchedEngine, VLMBatchedEngine)
+            and not is_diffusion
+            and not tools_disabled
+        )
+        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
+            openai_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
+        messages, openai_tools, callable_tools = resolve_additional_tools(
+            messages,
+            openai_tools,
+            namespace_aliases,
+            to_template=(
+                partial(_tools_for_template, resolved_model=resolved_model)
+                if adds_tools_in_place
+                else None
+            ),
+        )
         apply_namespace_tool_aliases(messages, namespace_aliases)
         if (
             getattr(engine, "is_diffusion_model", False)
@@ -9150,16 +9290,7 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
-        tools_disabled = (
-            request.tool_choice == "none"
-            and not _keeps_uncallable_tools(engine, openai_tools)
-        ) or (
-            getattr(engine, "is_diffusion_model", False)
-            and not getattr(engine, "supports_tool_calling", False)
-        )
         effective_tools = None if tools_disabled else openai_tools
-        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
-            effective_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
         tools_for_template = (
             convert_tools_for_template(effective_tools) if effective_tools else None
         )
@@ -9264,6 +9395,7 @@ async def create_response(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
+        _validate_sampling_params(request)
         # Build sampling kwargs
         (
             temperature,
@@ -9337,6 +9469,10 @@ async def create_response(
             tools_for_template = None
         elif tools_for_template:
             chat_kwargs["tools"] = tools_for_template
+        parser_tools = tools_for_template
+        if callable_tools:
+            parser_tools = _tools_for_template(callable_tools, resolved_model)
+            chat_kwargs["parser_tools"] = parser_tools
         if merged_ct_kwargs:
             chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
 
@@ -9469,7 +9605,7 @@ async def create_response(
                     thinking_content,
                     regular_content,
                     tokenizer=engine.tokenizer,
-                    tools=tools_for_template,
+                    tools=parser_tools,
                     finish_reason=output.finish_reason,
                 )
                 cleaned_text = extraction.cleaned_text
@@ -9479,7 +9615,7 @@ async def create_response(
                     regular_content,
                     output,
                     engine.tokenizer,
-                    tools_for_template,
+                    parser_tools,
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
@@ -9618,7 +9754,8 @@ async def stream_responses_api(
     accumulated_text = ""
     accumulated_reasoning = ""
     message_deltas = []
-    has_tools = bool(kwargs.get("tools"))
+    parser_tools = kwargs.get("parser_tools") or kwargs.get("tools")
+    has_tools = bool(parser_tools)
     # Some templates open the thinking block in the prompt itself, so the
     # generated text starts with reasoning body and only later emits </think>.
     # Template-level preserve_thinking does not imply this prompt leaves it open.
@@ -9890,14 +10027,14 @@ async def stream_responses_api(
     if has_tools:
         _content_filter = ToolCallStreamFilter(
             engine.tokenizer,
-            tools=kwargs.get("tools"),
+            tools=parser_tools,
         )
         # The thinking channel never contains a separator-prefixed DSML
         # block; holding trailing newlines would flush them as a late
         # reasoning delta after the channel closed.
         _thinking_filter = ToolCallStreamFilter(
             engine.tokenizer,
-            tools=kwargs.get("tools"),
+            tools=parser_tools,
             consume_dsml_separator=False,
         )
         if _content_filter.active:
@@ -9952,6 +10089,12 @@ async def stream_responses_api(
             failure_error = {
                 "code": guard_body.get("omlx_code", "prefill_memory_exceeded"),
                 "message": guard_body["message"],
+            }
+        elif isinstance(e, DecodeMemoryExceededError):
+            logger.warning(f"Responses API streaming decode memory exceeded: {e}")
+            failure_error = {
+                "code": "decode_memory_exceeded",
+                "message": _decode_memory_error_detail(e),
             }
         else:
             logger.error(f"Error during Responses API streaming: {e}")
@@ -10022,7 +10165,7 @@ async def stream_responses_api(
             thinking_content,
             regular_content,
             tokenizer=engine.tokenizer,
-            tools=kwargs.get("tools"),
+            tools=parser_tools,
             finish_reason=last_output.finish_reason if last_output else "stop",
         )
         cleaned_text = extraction.cleaned_text

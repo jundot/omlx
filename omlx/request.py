@@ -218,6 +218,7 @@ class Request:
     cached_tokens: int = 0  # Prefix tokens in KV, including resumed prefill
     prefill_resumed_tokens: int = 0  # Locally computed tokens retained after a pause
     remaining_tokens: Optional[List[int]] = None  # Tokens still needing processing
+    prompt_logits: Any | None = None
 
     # Paged cache fields (for BlockAwarePrefixCache)
     block_table: Optional["BlockTable"] = None  # Block table for paged cache

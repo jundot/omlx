@@ -179,7 +179,7 @@ Un Mac abbinato può anche accelerare il prefill senza suddividere il modello: i
 [Prefill Accelerator](docs/experimental/prefill-accelerator.md) esegue i primi
 livelli dei prompt lunghi sull'altro Mac, mentre il modello, la sua cache e la
 decodifica restano su questo (DeepSeek V4.1, GLM-5.3, Qwen3.8 Flash-Next,
-Qwen3.8 27B, MiniMax M3 e Inkling 2). L'helper può essere anche una macchina Linux con
+Qwen3.8 27B, MiniMax M3, Inkling 2 e Muse Glimmer 1.5). L'helper può essere anche una macchina Linux con
 GPU NVIDIA che esegue [omlx-cuda-helper](apps/omlx-cuda-helper/README.md).
 
 ### Modelli visione-linguaggio

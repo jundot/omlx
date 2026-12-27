@@ -25,7 +25,7 @@ from ..model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
@@ -577,11 +577,11 @@ class BatchedEngine(BaseEngine):
         # oQ mixed-bit QxA8 prefill kernels. Gated on the per-model setting
         # because it quantizes activations to INT8, which changes numerics;
         # the patch itself falls through for anything it cannot route.
-        # A8 and ANE prefill read affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
-        if oqh and a8_prefill_on(self._model_settings):
-            logger.warning("A8 prefill does not read oQh weights; it stays off")
-        elif a8_prefill_on(self._model_settings):
+        a8_on = a8_prefill_on(self._model_settings)
+        if a8_on and not reads_a8(self._model_name, self.model_type):
+            logger.warning("A8 prefill does not read this oQh build; it stays off")
+        elif a8_on:
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 
@@ -1434,6 +1434,7 @@ class BatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         """
@@ -1449,6 +1450,7 @@ class BatchedEngine(BaseEngine):
             repetition_penalty: Repetition penalty (1.0 = disabled)
             presence_penalty: Presence penalty (0.0 = disabled)
             tools: Optional tool definitions
+            parser_tools: Tools for parsing calls when the messages add to ``tools``
             **kwargs: Additional model-specific parameters
 
         Returns:
@@ -1504,7 +1506,7 @@ class BatchedEngine(BaseEngine):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         )
 
@@ -1601,6 +1603,7 @@ class BatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """
@@ -1616,6 +1619,7 @@ class BatchedEngine(BaseEngine):
             repetition_penalty: Repetition penalty (1.0 = disabled)
             presence_penalty: Presence penalty (0.0 = disabled)
             tools: Optional tool definitions
+            parser_tools: Tools for parsing calls when the messages add to ``tools``
             **kwargs: Additional model-specific parameters
 
         Yields:
@@ -1671,7 +1675,7 @@ class BatchedEngine(BaseEngine):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         ):
             yield output

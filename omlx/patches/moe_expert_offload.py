@@ -185,6 +185,10 @@ class CheckpointExpertStore:
     def has(self, name: str) -> bool:
         return name in self._specs
 
+    def names(self) -> list[str]:
+        """The tensors in the shards that are present."""
+        return list(self._specs)
+
     def spec(self, name: str) -> tuple[tuple[int, ...], str]:
         _, dtype, shape, _ = self._specs[name]
         return shape, dtype

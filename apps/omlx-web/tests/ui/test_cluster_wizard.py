@@ -798,8 +798,8 @@ const stepOne = component.pairingStepOne();
 await component.submitPairApproval(helper);
 await new Promise((resolve) => setTimeout(resolve));
 process.stdout.write(JSON.stringify({
-  split, stepOne, state: component.wizardState(),
-  rows: component.acceleratorRows().map((row) => [row.label, row.detail]),
+  split, stepOne, state: component.wizardState(), ready: component.acceleratorReady(),
+  rows: component.acceleratorRows().map((row) => [row.label, row.status, row.detail]),
 }));
 })();
 """)
@@ -814,10 +814,11 @@ process.stdout.write(JSON.stringify({
     # Approval goes to the accelerator checks without the purpose choice.
     assert result["state"] == "accelerator"
     assert result["rows"] == [
-        ["Control channel", "Reached 192.168.1.230:8851"],
-        ["Helper version", "0.1.0 works with this oMLX version"],
-        ["GPU memory for layers", "94.8 GB free (GPUs: 2)"],
+        ["Control channel", "pass", "Reached 192.168.1.230:8851"],
+        ["Helper version", "update", "Helper update required"],
+        ["GPU memory for layers", "pass", "94.8 GB free (GPUs: 2)"],
     ]
+    assert result["ready"] is True
 
 
 def test_retry_loading_ownership_supersedes_retained_failure_marker():

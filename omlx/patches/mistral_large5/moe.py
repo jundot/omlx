@@ -18,10 +18,12 @@ from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from .config import TextConfig
 from .kernels import (
+    a8_or_none,
     clamped_relu2_fast,
     decode_exact_linear,
     mxfp4_relu2,
     mxfp4_w2_weighted_sum,
+    project,
     wide_read_rms_norm,
     wide_write,
 )
@@ -79,8 +81,8 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        h = clamped_relu2(decode_exact_linear(self.w1, x), self.clamp_scale)
-        return decode_exact_linear(self.w2, h)
+        h = clamped_relu2(project(self.w1, x), self.clamp_scale)
+        return project(self.w2, h)
 
 
 def _can_fuse_relu2(x, indices, weight, scales, qparams):
@@ -140,17 +142,19 @@ class SwitchClampedReLU2MLP(nn.Module):
         if do_sort:
             x_tok, row_map, idx, inv_order = sort_routes(x, indices)
             if type(w) is QuantizedSwitchLinear:
-                h = sorted_gather_qmm_rows(
-                    x_tok,
-                    row_map,
-                    w.weight,
-                    w.scales,
-                    w.get("biases"),
-                    idx,
-                    group_size=w.group_size,
-                    bits=w.bits,
-                    mode=w.mode,
-                )
+                h = a8_or_none(w, x_tok, row_map, idx)
+                if h is None:
+                    h = sorted_gather_qmm_rows(
+                        x_tok,
+                        row_map,
+                        w.weight,
+                        w.scales,
+                        w.get("biases"),
+                        idx,
+                        group_size=w.group_size,
+                        bits=w.bits,
+                        mode=w.mode,
+                    )
             x = x_tok[row_map]
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
@@ -320,7 +324,7 @@ class MistralLatentMoE(nn.Module):
     ) -> mx.array:
         if routes is None:
             inds, weights = self._route(shortcut_input)
-        routed_in = decode_exact_linear(self.routed_expert_down_proj, shortcut_input)
+        routed_in = project(self.routed_expert_down_proj, shortcut_input)
         if routes is None:
             routed_out = self.switch_mlp(
                 routed_in, inds, scores=weights, weighted_sum=True
@@ -329,7 +333,7 @@ class MistralLatentMoE(nn.Module):
             routed_out, shared_out = self.switch_mlp.decode(
                 self.shared_experts, ffn_input, routed_in, *routes
             )
-        routed_out = decode_exact_linear(
+        routed_out = project(
             self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
         )
         if routes is None:

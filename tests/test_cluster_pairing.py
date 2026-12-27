@@ -676,7 +676,7 @@ def test_missing_ssh_host_key_asks_for_remote_login(tmp_path):
     joiner._ssh_host_key_provider = lambda: None
     joiner.start_join()
 
-    with pytest.raises(PairingRequestError, match="Remote Login"):
+    with pytest.raises(PairingRequestError, match=f"{joiner.friendly_name} has no"):
         joiner.request_join("coordinator.local:8080")
 
     joiner._ssh_host_key_provider = lambda: _test_public_key("host-join-node")
@@ -684,7 +684,9 @@ def test_missing_ssh_host_key_asks_for_remote_login(tmp_path):
     joiner.request_join("coordinator.local:8080")
     coordinator._ssh_host_key_provider = lambda: None
 
-    with pytest.raises(EnrollmentDriveError, match="Remote Login"):
+    with pytest.raises(
+        EnrollmentDriveError, match=f"{coordinator.friendly_name} has no"
+    ):
         coordinator.approve("join-node", code)
     assert coordinator.paired_devices() == []
 

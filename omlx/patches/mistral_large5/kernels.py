@@ -406,6 +406,21 @@ _CLAMPED_RELU2_SOURCE = """
 _KERNELS: dict[str, Any] = {}
 
 
+A8_CALL = "_omlx_ml5_a8"
+
+
+def a8_or_none(projection, *args):
+    """The A8 result of a projection that ``a8.tag`` tagged, or None for A16."""
+    call = getattr(projection, A8_CALL, None)
+    return None if call is None else call(projection, *args)
+
+
+def project(projection, x):
+    """``projection(x)``, through the A8 GEMM when tagged and long enough."""
+    y = a8_or_none(projection, x)
+    return decode_exact_linear(projection, x) if y is None else y
+
+
 def _get_kernel(
     name: str,
     inputs: list[str],

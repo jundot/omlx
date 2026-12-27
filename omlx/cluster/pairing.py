@@ -986,9 +986,9 @@ class PairingManager:
         if not host_key:
             # macOS creates host keys when sshd first accepts a connection.
             raise PairingRequestError(
-                "This Mac has no SSH host key yet. Turn on Remote Login in "
-                "System Settings > General > Sharing. If it is already on, run "
-                "ssh localhost once in Terminal to create the key, then retry."
+                f"{self.friendly_name} has no SSH host key yet. On that Mac, turn "
+                "on Remote Login in System Settings > General > Sharing, run "
+                "sudo ssh-keygen -A in Terminal, then retry."
             )
         return normalize_ssh_public_key(host_key)
 
