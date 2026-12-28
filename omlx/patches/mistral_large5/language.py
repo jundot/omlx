@@ -14,6 +14,7 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
+from ..moe_verify_gather import ExpertReads
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import (
@@ -24,7 +25,6 @@ from .kernels import (
 )
 from .moe import (
     ClampedReLU2FeedForward,
-    ExpertReads,
     MistralLatentMoE,
     WideResidualConnection,
     WideResidualReadout,

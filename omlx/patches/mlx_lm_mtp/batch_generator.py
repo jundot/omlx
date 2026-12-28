@@ -3507,7 +3507,7 @@ def _dspark_next_drafts(
             logits, _ = host.dspark_forward(
                 hidden_rows,
                 anchor,
-                state.mtp_cache,
+                state.mtp_cache or gen_batch.prompt_cache,
                 draft_length=depth,
             )
         state.hist_offset += n

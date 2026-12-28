@@ -4505,12 +4505,19 @@ async def retrieve_model(
     raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
 
-@app.post("/v1/models/{model_id}/unload")
+def _resolve_configured_alias(model_id: str) -> str:
+    if _server_state.engine_pool.get_entry(model_id) is not None:
+        return model_id
+    return _server_state.settings_manager.get_model_id_for_alias(model_id) or model_id
+
+
+@app.post("/v1/models/{model_id:path}/unload")
 async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
+    model_id = _resolve_configured_alias(model_id)
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
@@ -4536,12 +4543,13 @@ async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     return {"status": "ok", "model_id": model_id}
 
 
-@app.post("/v1/models/{model_id}/load")
+@app.post("/v1/models/{model_id:path}/load")
 async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
+    model_id = _resolve_configured_alias(model_id)
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
@@ -6632,7 +6640,7 @@ def _compile_grammar_for_request(
             if method == "homebrew":
                 detail = (
                     "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
+                    "Reinstall with: brew reinstall jundot/omlx/omlx --with-grammar"
                 )
             elif method == "dmg":
                 # DMG bundles xgrammar with a torch stub; reaching this

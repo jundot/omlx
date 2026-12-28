@@ -909,7 +909,7 @@
   "cluster.checks.ssh_ok": "Každý Mac akceptuje cluster klíč.",
   "cluster.checks.title": "Automatické kontroly",
   "cluster.checks.unlock_hint": "Rozdělení se odemkne po kontrole SSH a verzí. RDMA a benchmark mění pouze rychlost výsledku.",
-  "cluster.checks.version_fix": "Aktualizujte starší Mac na stejné sestavení oMLX. App: aktualizuje se sama. Brew: brew upgrade omlx. Zdrojový build: na obou Macích stáhněte stejný commit.",
+  "cluster.checks.version_fix": "Aktualizujte starší Mac na stejné sestavení oMLX. App: aktualizuje se sama. Brew: brew upgrade jundot/omlx/omlx. Zdrojový build: na obou Macích stáhněte stejný commit.",
   "cluster.checks.version_label": "Shoda verzí oMLX",
   "cluster.checks.version_mismatch": "{name} běží na v{peer}, tento Mac na v{self}.",
   "cluster.checks.version_ok": "Každý Mac běží na stejném sestavení.",

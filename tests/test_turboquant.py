@@ -1,5 +1,6 @@
 """Tests for TurboQuant KV cache (mlx-vlm backend + omlx BatchTurboQuantKVCache)."""
 
+import io
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -131,6 +132,18 @@ def test_batch_tq_decode_appends():
     dv = mx.random.normal((2, 4, 1, 32))
     batch.update_and_fetch(dk, dv)
     assert batch.offset[0].item() == 9
+
+
+def test_batch_tq_unread_offset_does_not_pile_up():
+    batch = BatchTurboQuantKVCache([0, 0], bits=4.0)
+    for _ in range(8):
+        x = mx.random.normal((2, 4, 1, 32))
+        batch.update_and_fetch(x, x)
+        mx.eval(batch.keys, batch.values)
+        batch.trim(1)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, batch.offset)
+    assert graph.getvalue().count("Add") <= 1
 
 
 def test_batch_tq_merge_extract():

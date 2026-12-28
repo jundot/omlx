@@ -51,7 +51,13 @@
 
 ### macOS App
 
-Download the `.dmg` from [Releases](https://github.com/jundot/omlx/releases), drag to Applications, done. The app includes in-app auto-update, so future upgrades are just one click. The macOS app also installs a lightweight `~/.omlx/bin/omlx` CLI shim so terminal commands and Apple Shortcuts can control the app-managed server.
+Install with Homebrew (no tap needed):
+
+```bash
+brew install --cask omlx
+```
+
+Or download the `.dmg` from [Releases](https://github.com/jundot/omlx/releases), drag to Applications, done. The app includes in-app auto-update, so future upgrades are just one click. The macOS app also installs a lightweight `~/.omlx/bin/omlx` CLI shim so terminal commands and Apple Shortcuts can control the app-managed server.
 
 ### Homebrew
 
@@ -61,7 +67,7 @@ brew install jundot/omlx/omlx --with-custom-kernel   # With native custom kernel
 # No full Xcode? brew install jundot/omlx/omlx installs without the kernels
 
 # Upgrade to the latest version
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Run as a background service (auto-restarts on crash)
 omlx start
