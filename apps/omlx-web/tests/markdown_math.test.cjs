@@ -4,9 +4,10 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 const {Marked} = require(path.join(__dirname, '..', 'omlx_web', 'static/js/marked.umd.js'));
+const html = require(path.join(__dirname, '..', 'omlx_web', 'static/js/markdown_html.js'));
 const math = require(path.join(__dirname, '..', 'omlx_web', 'static/js/markdown_math.js'));
 
-const render = src => new Marked({breaks: true, gfm: true}, math).parse(src);
+const render = src => new Marked({breaks: true, gfm: true}, html, math).parse(src);
 
 test('a multi-line display block keeps its backslashes and gets no <br>', () => {
     assert.equal(
@@ -33,5 +34,24 @@ test('markdown outside math is unchanged', () => {
     assert.equal(
         render('$$a$$ is short.\n\n## Next\n\n$$\nb\n$$'),
         '<p>$$a$$ is short.</p>\n<h2>Next</h2>\n<p>$$\nb\n$$</p>\n',
+    );
+});
+
+test('a tag the page cannot render is shown as text', () => {
+    assert.equal(
+        render('Set <title> in cd <folder>.\n\n<script>\nlet a = 1;\n\n## Next'),
+        '<p>Set &lt;title&gt; in cd &lt;folder&gt;.</p>\n<p>&lt;script&gt;<br>let a = 1;</p>\n<h2>Next</h2>\n',
+    );
+});
+
+test('formatting tags and drawings still render', () => {
+    assert.equal(render('a<br>b<sub>2</sub>'), '<p>a<br>b<sub>2</sub></p>\n');
+    assert.equal(
+        render('Dot: <svg width="9"><circle r="4"/></svg>'),
+        '<p>Dot: <svg width="9"><circle r="4"/></svg></p>\n',
+    );
+    assert.equal(
+        render('<svg>\n<circle r="4"/>\n\n<circle r="2"/>\n</svg>\n\nTwo dots'),
+        '<svg>\n<circle r="4"/>\n\n<circle r="2"/>\n</svg><p>Two dots</p>\n',
     );
 });
