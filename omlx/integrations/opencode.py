@@ -60,8 +60,10 @@ class OpenCodeIntegration(Integration):
                 if ctx.supports_images:
                     model_entry["attachment"] = True
                 if ctx.context_window:
+                    # Without "input", opencode 1.x subtracts "output" from "context".
                     model_entry["limit"] = {
                         "context": ctx.context_window,
+                        "input": ctx.context_window,
                         "output": ctx.max_tokens or ctx.context_window,
                     }
                 provider_config["models"] = {ctx.model: model_entry}
