@@ -15,6 +15,7 @@ import SwiftUI
 struct ModelsScreen: View {
     @Environment(AppServices.self) private var services
     private var vm: ModelsScreenVM { services.models }
+    @State private var showingReloadConfirmation = false
 
     var body: some View {
         @Bindable var vm = vm
@@ -30,7 +31,13 @@ struct ModelsScreen: View {
                 isModelLoaded: { id in vm.activeModels.contains(where: { $0.id == id }) },
                 deletingID: vm.deletingID,
                 updates: vm,
-                onReload: { Task { await vm.reload(client: services.client) } },
+                onReload: {
+                    if vm.activeModels.isEmpty {
+                        Task { await vm.reload(client: services.client) }
+                    } else {
+                        showingReloadConfirmation = true
+                    }
+                },
                 onCheckUpdates: { Task { await vm.checkForUpdates(client: services.client) } },
                 onLoad: { id in vm.load(id: id, client: services.client) },
                 onUnload: { id in vm.unload(id: id, client: services.client) },
@@ -55,6 +62,31 @@ struct ModelsScreen: View {
                     }
                 }
             )
+        }
+        .confirmationDialog(
+            String(localized: "models.reload.confirm_title",
+                   defaultValue: "Reload all models?",
+                   comment: "Confirmation dialog title before reloading all models"),
+            isPresented: $showingReloadConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "models.manager.reload",
+                          defaultValue: "Reload models",
+                          comment: "Button label that reloads the model inventory and per-model settings"),
+                   role: .destructive) {
+                showingReloadConfirmation = false
+                Task { await vm.reload(client: services.client) }
+            }
+            Button(String(localized: "common.cancel",
+                          defaultValue: "Cancel",
+                          comment: "Generic cancel button"),
+                   role: .cancel) {
+                showingReloadConfirmation = false
+            }
+        } message: {
+            Text(String(localized: "models.reload.confirm_message",
+                        defaultValue: "All loaded models will be unloaded and requests in progress will be interrupted. Continue?",
+                        comment: "Confirmation dialog message warning that reloading unloads models and interrupts requests"))
         }
         .confirmationDialog(
             String(localized: "models.delete.confirm_title",
@@ -241,7 +273,7 @@ private struct LibrarySection: View {
                         if updates.isReloading {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Image(systemName: "arrow.clockwise")
                         }
                         Text(reloadLabel)
                     }

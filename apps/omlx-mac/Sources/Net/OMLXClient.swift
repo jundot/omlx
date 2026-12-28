@@ -179,7 +179,7 @@ final class OMLXClient: ObservableObject {
 
     @discardableResult
     func reloadModels() async throws -> SimpleStatusResponse {
-        try await postEmpty(AdminAPI.reloadModels)
+        try await postEmpty(AdminAPI.reloadModels, timeout: 600)
     }
 
     @discardableResult
@@ -667,8 +667,8 @@ final class OMLXClient: ObservableObject {
         return try await request("PUT", path: path, body: data)
     }
 
-    private func postEmpty<T: Decodable>(_ path: String) async throws -> T {
-        try await request("POST", path: path, body: nil)
+    private func postEmpty<T: Decodable>(_ path: String, timeout: TimeInterval? = nil) async throws -> T {
+        try await request("POST", path: path, body: nil, timeout: timeout)
     }
 
     private func delete<T: Decodable>(_ path: String) async throws -> T {

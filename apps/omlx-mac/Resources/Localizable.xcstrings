@@ -1543,6 +1543,78 @@
         }
       }
     },
+    "models.reload.confirm_title" : {
+      "comment" : "Confirmation dialog title before reloading all models",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle Modelle neu laden?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reload all models?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricaricare tutti i modelli?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезагрузить все модели?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新加载所有模型？"
+          }
+        }
+      }
+    },
+    "models.reload.confirm_message" : {
+      "comment" : "Confirmation dialog message warning that reloading unloads models and interrupts requests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle geladenen Modelle werden entladen und laufende Anfragen werden unterbrochen. Fortfahren?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All loaded models will be unloaded and requests in progress will be interrupted. Continue?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutti i modelli caricati verranno scaricati dalla memoria e le richieste in corso verranno interrotte. Continuare?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все загруженные модели будут выгружены, а активные запросы прерваны. Продолжить?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有已加载的模型将被卸载，进行中的请求将被中断。是否继续？"
+          }
+        }
+      }
+    },
     "models.updates.check" : {
       "localizations" : {
         "de" : {

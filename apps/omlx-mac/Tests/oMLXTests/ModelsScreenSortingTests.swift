@@ -103,12 +103,13 @@ final class ModelsScreenSortingTests: XCTestCase {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ModelsReloadURLProtocol.self]
         let session = URLSession(configuration: configuration)
+        let client = OMLXClient(host: "127.0.0.1", port: 18162, session: session)
+        let vm = ModelsScreenVM()
         defer {
+            vm.stop()
             session.invalidateAndCancel()
             ModelsReloadURLProtocol.reset()
         }
-        let client = OMLXClient(host: "127.0.0.1", port: 18162, session: session)
-        let vm = ModelsScreenVM()
 
         await vm.reload(client: client)
 
@@ -117,17 +118,30 @@ final class ModelsScreenSortingTests: XCTestCase {
         XCTAssertFalse(vm.isReloading)
         XCTAssertEqual(ModelsReloadURLProtocol.reloadRequestCount, 1)
         XCTAssertEqual(ModelsReloadURLProtocol.modelListRequestCount, 1)
+        XCTAssertEqual(ModelsReloadURLProtocol.reloadTimeout, 600.0)
 
-        ModelsReloadURLProtocol.reloadStatus = 409
+        ModelsReloadURLProtocol.reloadStatus = 500
         ModelsReloadURLProtocol.modelsJSON = #"{"models":[]}"#
 
         await vm.reload(client: client)
 
-        XCTAssertEqual(vm.allModels.map(\.id), ["after"])
-        XCTAssertEqual(vm.lastError, #"HTTP 409: {"detail":"Reload models after fixing the files to retry"}"#)
+        let reloadError = #"HTTP 500: {"detail":"Engine pool not initialized"}"#
+        XCTAssertEqual(vm.lastError, reloadError)
         XCTAssertFalse(vm.isReloading)
         XCTAssertEqual(ModelsReloadURLProtocol.reloadRequestCount, 2)
         XCTAssertEqual(ModelsReloadURLProtocol.modelListRequestCount, 1)
+
+        let polling = XCTestExpectation(description: "polling model list requests")
+        polling.expectedFulfillmentCount = 2
+        polling.assertForOverFulfill = false
+        ModelsReloadURLProtocol.modelListExpectation = polling
+        await vm.start(client: client)
+        let result = await XCTWaiter.fulfillment(of: [polling], timeout: 5)
+        XCTAssertEqual(result, .completed)
+        vm.stop()
+
+        XCTAssertEqual(vm.lastError, reloadError)
+        XCTAssertGreaterThanOrEqual(ModelsReloadURLProtocol.modelListRequestCount, 3)
     }
 
     private func makeModel(
@@ -149,12 +163,16 @@ private final class ModelsReloadURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var modelsJSON = ""
     nonisolated(unsafe) static var reloadRequestCount = 0
     nonisolated(unsafe) static var modelListRequestCount = 0
+    nonisolated(unsafe) static var reloadTimeout: TimeInterval?
+    nonisolated(unsafe) static var modelListExpectation: XCTestExpectation?
 
     static func reset() {
         reloadStatus = 200
         modelsJSON = #"{"models":[{"id":"after","loaded":false,"is_loading":false,"estimated_size":0}]}"#
         reloadRequestCount = 0
         modelListRequestCount = 0
+        reloadTimeout = nil
+        modelListExpectation = nil
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -168,12 +186,14 @@ private final class ModelsReloadURLProtocol: URLProtocol, @unchecked Sendable {
         switch path {
         case "/admin/api/reload":
             Self.reloadRequestCount += 1
+            Self.reloadTimeout = request.timeoutInterval
             status = Self.reloadStatus
             body = status == 200
                 ? Data(#"{"status":"ok"}"#.utf8)
-                : Data(#"{"detail":"Reload models after fixing the files to retry"}"#.utf8)
+                : Data(#"{"detail":"Engine pool not initialized"}"#.utf8)
         case "/admin/api/models":
             Self.modelListRequestCount += 1
+            Self.modelListExpectation?.fulfill()
             body = Data(Self.modelsJSON.utf8)
         default:
             status = 404
