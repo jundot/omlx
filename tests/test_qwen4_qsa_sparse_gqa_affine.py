@@ -7,6 +7,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from omlx.custom_kernels.attention import fast as attention_fast
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -138,6 +139,7 @@ def test_qsa_nax_affine_equals_dense(bits, query_heads, first_chunk):
 
 @pytest.mark.parametrize("tensor_units", TENSOR_UNITS)
 def test_gathered_prefill_skips_dense_copy_above_threshold(monkeypatch, tensor_units):
+    monkeypatch.setattr(attention_fast, "is_native_available", lambda: False)
     if not tensor_units:
         monkeypatch.setattr(qsa_nax, "nax_available", lambda: False)
     mx.random.seed(29)

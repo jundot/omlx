@@ -1565,6 +1565,17 @@ def _native_sparse_gqa_ready(queries: mx.array, kv_heads: int) -> bool:
         or _NATIVE_QSA_MAIN_DISABLED
     ):
         return False
+    if mx.default_device() == mx.gpu and (
+        (queries.dtype == mx.bfloat16 and _nax_main_ready())
+        or qsa_rows.takes(
+            queries.shape[1],
+            kv_heads,
+            queries.shape[3],
+            qsa_nax.COMPRESS,
+            queries.dtype,
+        )
+    ):
+        return True
     try:
         from omlx.custom_kernels.attention import fast
 
