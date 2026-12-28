@@ -679,6 +679,7 @@ def test_prefill_memory_wait_covers_cache_store_and_deferred_clear():
         assert scheduler._schedule_waiting() == ([], [])
         assert list(scheduler.waiting) == [req]
         deadline = req.prefill_memory_wait_deadline
+        assert deadline is not None
 
         store.set_result(None)
         scheduler._drain_pending_async_removes()
@@ -714,7 +715,8 @@ def test_prefill_memory_rejection_fails_when_idle():
     assert req.prefill_memory_wait_deadline is None
 
 
-def test_prefill_memory_defer_rejects_after_deadline():
+@pytest.mark.parametrize("pending_store", [False, True], ids=["running", "cache-store"])
+def test_prefill_memory_defer_rejects_after_deadline(pending_store):
     """An expired wait deadline falls through to the normal rejection."""
     scheduler = _make_scheduler()
     scheduler._prefill_memory_guard = True
@@ -722,7 +724,10 @@ def test_prefill_memory_defer_rejects_after_deadline():
 
     req = _make_request(65536)
     req.prefill_memory_wait_deadline = float("-inf")
-    scheduler.running["first"] = _make_request(1)
+    if pending_store:
+        scheduler._pending_async_removes.append((None, "finished", Future()))
+    else:
+        scheduler.running["first"] = _make_request(1)
 
     with (
         _force_preflight_reject(scheduler, req),
