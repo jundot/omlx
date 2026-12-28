@@ -147,8 +147,9 @@ def _write_json(path: Path, data: dict) -> None:
     """Write *data* as pretty JSON, preserving the previous file first."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() or path.is_symlink():
+        source = path.resolve() if path.is_symlink() else path
         try:
-            current = json.loads(path.read_text(encoding="utf-8"))
+            current = json.loads(source.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning("Claude Desktop config %s is not valid JSON: %s", path, exc)
             quarantine_corrupt_file(path)
@@ -160,13 +161,15 @@ def _write_json(path: Path, data: dict) -> None:
                     "Claude Desktop config %s is not a JSON object; preserving", path
                 )
                 quarantine_corrupt_file(path)
-    temp_file = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    # Follow symlinks so the config target is updated and the link stays put.
+    target = path.resolve() if path.is_symlink() else path
+    temp_file = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
         with open(temp_file, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        temp_file.replace(path)
+        temp_file.replace(target)
     except OSError:
         temp_file.unlink(missing_ok=True)
         raise

@@ -908,6 +908,17 @@ class ModelSettingsManager:
         """Preserve an unreadable original before the first write replaces it."""
         if path not in self._corrupt_files:
             return
+        if path.exists():
+            try:
+                current = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+            else:
+                # The file was repaired externally (or by another process);
+                # never quarantine valid user data.
+                if isinstance(current, dict):
+                    self._corrupt_files.discard(path)
+                    return
         try:
             quarantine_corrupt_file(path)
         except OSError as exc:
@@ -1038,6 +1049,7 @@ class ModelSettingsManager:
         """
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
+            self._corrupt_files.discard(self.settings_file)
             self._settings = {}
             return
 
@@ -1105,6 +1117,7 @@ class ModelSettingsManager:
                     )
 
             logger.info(f"Loaded settings for {len(self._settings)} models")
+            self._corrupt_files.discard(self.settings_file)
 
         except json.JSONDecodeError as e:
             logger.error(f"Invalid JSON in settings file: {e}")
@@ -1340,8 +1353,10 @@ class ModelSettingsManager:
 
     def _load_profiles(self) -> None:
         if not self.profiles_file.exists():
+            self._corrupt_files.discard(self.profiles_file)
             self._profiles = {}
             return
+        changed = False
         try:
             with open(self.profiles_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -1355,7 +1370,6 @@ class ModelSettingsManager:
             dflash_ui_values = isinstance(version, int) and version < 3
             # Migration: strip ttl_seconds from existing profile settings and
             # add api_name for exposed-model IDs without changing internal keys.
-            changed = False
             for model_id, profiles in self._profiles.items():
                 model_changed = False
                 used_api_names: set[str] = set()
@@ -1413,12 +1427,18 @@ class ModelSettingsManager:
                         model_changed = True
                 if model_changed:
                     logger.info(f"Migrated profile api names for model '{model_id}'")
-            if changed:
-                self._save_profiles()
         except Exception as e:
             logger.error(f"Failed to load profiles file: {e}")
             self._corrupt_files.add(self.profiles_file)
             self._profiles = {}
+            return
+        self._corrupt_files.discard(self.profiles_file)
+        if changed:
+            try:
+                self._save_profiles()
+            except Exception as e:
+                # A transient write failure must not mark a valid file corrupt.
+                logger.error(f"Failed to save migrated profiles file: {e}")
 
     def _save_profiles(self) -> None:
         """Write profiles to disk atomically (temp file + rename)."""
@@ -2024,6 +2044,7 @@ class ModelSettingsManager:
         # ONLY user-created templates; a missing/empty file is the legitimate
         # initial state.
         if not self.templates_file.exists():
+            self._corrupt_files.discard(self.templates_file)
             self._templates = {}
             return
         try:
@@ -2046,6 +2067,7 @@ class ModelSettingsManager:
                     _drop_ui_default_mtp_depth(settings)
                 if settings and dflash_ui_values:
                     _drop_dflash_ui_values(settings)
+            self._corrupt_files.discard(self.templates_file)
         except Exception as e:
             logger.error(f"Failed to load templates file: {e}")
             self._corrupt_files.add(self.templates_file)

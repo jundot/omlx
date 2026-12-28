@@ -2563,6 +2563,44 @@ class TestClaudeDesktopConfigWriter:
             configure_omlx_gateway(8000, home=tmp_path)
         assert path.read_text() == "{bad"
 
+    def test_valid_symlink_config_is_followed_and_kept(self, tmp_path):
+        paths = claude_desktop._paths(tmp_path)
+        target = tmp_path / "real_claude_config.json"
+        initial = {"deploymentMode": "1p", "theme": "dark"}
+        self._write(target, initial)
+        paths["claude_config"].parent.mkdir(parents=True)
+        paths["claude_config"].symlink_to(target)
+
+        configure_omlx_gateway(8000, home=tmp_path)
+
+        assert paths["claude_config"].is_symlink()
+        assert self._read(target) == {"deploymentMode": "3p", "theme": "dark"}
+        assert self._read(paths["claude_config"]) == {
+            "deploymentMode": "3p",
+            "theme": "dark",
+        }
+        assert self._read(paths["claude_config"].with_suffix(".json.bak")) == initial
+        assert not list(paths["claude_config"].parent.glob("*.corrupt-*"))
+
+    def test_invalid_symlink_config_is_quarantined(self, tmp_path):
+        paths = claude_desktop._paths(tmp_path)
+        target = tmp_path / "real_claude_config.json"
+        corrupt = '{"mcpServers": {"second": {"command": "b"},}}'
+        target.write_text(corrupt)
+        paths["claude_config"].parent.mkdir(parents=True)
+        paths["claude_config"].symlink_to(target)
+
+        configure_omlx_gateway(8000, home=tmp_path)
+
+        preserved = list(
+            paths["claude_config"].parent.glob("claude_desktop_config.json.corrupt-*")
+        )
+        assert len(preserved) == 1
+        assert preserved[0].is_symlink()
+        assert preserved[0].read_text() == corrupt
+        assert target.read_text() == corrupt
+        assert self._read(paths["claude_config"]) == {"deploymentMode": "3p"}
+
 
 class TestCopilotIntegration:
     @pytest.fixture(autouse=True)

@@ -1173,6 +1173,135 @@ def test_corrupt_symlink_config_preserved_as_symlink(tmp_path):
     assert list(json.loads(link.read_text())["models"]) == ["d"]
 
 
+def test_migration_save_failure_does_not_mark_valid_profiles_corrupt(
+    tmp_path, monkeypatch, caplog
+):
+    profiles_file = tmp_path / "model_profiles.json"
+    original = json.dumps(
+        {
+            "version": 3,
+            "profiles": {
+                "m": {"old": {"name": "old", "display_name": "Old", "settings": {"ttl_seconds": 10}}}
+            },
+        }
+    )
+    profiles_file.write_text(original)
+    save_profiles = ModelSettingsManager._save_profiles
+
+    def fail_save(self):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(ModelSettingsManager, "_save_profiles", fail_save)
+    manager = ModelSettingsManager(tmp_path)
+    assert "Failed to save migrated profiles file" in caplog.text
+    assert [p["name"] for p in manager.list_profiles("m")] == ["old"]
+    assert profiles_file.read_text() == original
+    assert profiles_file not in manager._corrupt_files
+
+    monkeypatch.setattr(ModelSettingsManager, "_save_profiles", save_profiles)
+    manager.save_profile("m", "new", "New", None, {})
+    assert not list(tmp_path.glob("model_profiles.json.corrupt-*"))
+    assert {p["name"] for p in manager.list_profiles("m")} == {"old", "new"}
+
+
+@pytest.mark.parametrize(
+    ("filename", "reload", "key", "edit"),
+    [
+        (
+            "model_settings.json",
+            "_load",
+            "models",
+            lambda m: m.set_settings("d", ModelSettings(temperature=0.5)),
+        ),
+        (
+            "model_profiles.json",
+            "_load_profiles",
+            "profiles",
+            lambda m: m.save_profile("m", "p", "P", None, {}),
+        ),
+        (
+            "global_templates.json",
+            "_load_templates",
+            "templates",
+            lambda m: m.save_template("t", "T", None, {}),
+        ),
+    ],
+)
+def test_external_repair_clears_corrupt_marker(tmp_path, filename, reload, key, edit):
+    path = tmp_path / filename
+    path.write_text("{broken")
+    manager = ModelSettingsManager(tmp_path)
+    assert path in manager._corrupt_files
+
+    repaired = {
+        "models": {"external": {"temperature": 0.2}},
+        "profiles": {"m": {"external": {"name": "external", "display_name": "External"}}},
+        "templates": {"external": {"name": "external", "display_name": "External"}},
+    }[key]
+    path.write_text(json.dumps({"version": 4 if key == "models" else 3, key: repaired}))
+
+    getattr(manager, reload)()
+    assert path not in manager._corrupt_files
+
+    edit(manager)
+    assert not list(tmp_path.glob("*.corrupt-*"))
+    saved = json.loads(path.read_text())[key]
+    assert "external" in (saved["m"] if key == "profiles" else saved)
+
+
+def test_quarantine_concurrent_callers_never_overwrite(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime
+
+    import omlx.config as config
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 28, 12, 0, 0)
+
+    monkeypatch.setattr(config, "datetime", FixedDatetime)
+    paths = [tmp_path / f"config-{i}.json" for i in range(8)]
+    for i, path in enumerate(paths):
+        path.write_text(f"{{content-{i}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        quarantined = list(pool.map(config.quarantine_corrupt_file, paths))
+
+    assert len(set(quarantined)) == len(paths)
+    assert {p.read_text() for p in quarantined} == {
+        f"{{content-{i}" for i in range(8)
+    }
+
+
+def test_quarantine_symlink_with_existing_copy(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    import omlx.config as config
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 28, 12, 0, 0)
+
+    monkeypatch.setattr(config, "datetime", FixedDatetime)
+    target = tmp_path / "external.json"
+    corrupt = "{broken"
+    target.write_text(corrupt)
+    link = tmp_path / "model_settings.json"
+    link.symlink_to(target)
+    existing = tmp_path / "model_settings.json.corrupt-20261228-120000"
+    existing.write_text("SENTINEL")
+
+    result = config.quarantine_corrupt_file(link)
+
+    assert result.name == "model_settings.json.corrupt-20261228-120000-2"
+    assert existing.read_text() == "SENTINEL"
+    assert result.is_symlink()
+    assert result.read_text() == corrupt
+    assert target.read_text() == corrupt
+
+
 def test_reference_repair_rollback_failure_reports_backup(tmp_path, monkeypatch, caplog):
     documents = _write_legacy_profile_storage(tmp_path)
     originals = {name: (tmp_path / name).read_bytes() for name in documents}

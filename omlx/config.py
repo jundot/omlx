@@ -54,11 +54,22 @@ def quarantine_corrupt_file(path: Path) -> Path:
     """
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     base = f"{path.name}.corrupt-{stamp}"
-    candidate = path.with_name(base)
     index = 1
-    while candidate.exists() or candidate.is_symlink():
-        index += 1
-        candidate = path.with_name(f"{base}-{index}")
-    os.replace(path, candidate)
+    while True:
+        candidate = path.with_name(base if index == 1 else f"{base}-{index}")
+        try:
+            # O_EXCL reserves the name atomically, so concurrent callers
+            # cannot claim the same quarantine copy.
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            index += 1
+            continue
+        os.close(fd)
+        break
+    try:
+        os.replace(path, candidate)
+    except OSError:
+        candidate.unlink(missing_ok=True)
+        raise
     return candidate
 
