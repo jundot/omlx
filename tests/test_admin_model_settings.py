@@ -893,6 +893,23 @@ async def test_auto_type_keeps_text_only_qwen4_on_the_vlm_engine(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_auto_type_keeps_text_only_muse_glimmer_on_the_vlm_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    entry.config_model_type = "muse_glimmer"
+    entry.engine_type = "vlm"
+
+    await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(model_type_override=None),
+    )
+
+    assert (entry.model_type, entry.engine_type) == ("llm", "vlm")
+
+
+@pytest.mark.asyncio
 async def test_qwen4_mtp_setting_accepts_embedded_head(tmp_path):
     _write_qwen4_mtp_checkpoint(tmp_path, embedded_mtp=True)
     pool, entry = _failed_pool()

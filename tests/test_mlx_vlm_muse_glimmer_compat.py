@@ -518,6 +518,7 @@ def test_glimmer_text_only_load_reads_text_only_export(
     mx.save_safetensors(str(tmp_path / "model.safetensors"), exported)
     monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
 
+    assert loading.is_text_only_export(str(tmp_path))
     text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
     ids = mx.array([[1, 2, 3]])
     assert mx.array_equal(full(ids).logits, text(ids).logits).item()

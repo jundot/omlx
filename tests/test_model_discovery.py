@@ -2619,6 +2619,27 @@ class TestTextOnlySizeEstimation:
         assert entry.estimated_size - entry.text_only_size == int(expected * 1.05)
         assert _vision_weight_bytes(model) == 28
 
+    @pytest.mark.parametrize("text_only", [True, False])
+    def test_glimmer_text_only_export_uses_vlm_engine(self, tmp_path, text_only):
+        """A text-only export is an LLM entry served by the VLM engine."""
+        model = tmp_path / "muse_glimmer"
+        model.mkdir()
+        config = {
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": {"hidden_size": 64},
+        }
+        if not text_only:
+            config["vision_config"] = {"hidden_size": 64}
+        (model / "config.json").write_text(json.dumps(config))
+        _write_safetensors(
+            model / "model.safetensors",
+            {"model.embed_tokens.weight": ("F16", [100])},
+        )
+        entry = discover_models(tmp_path)["muse_glimmer"]
+        assert entry.engine_type == "vlm"
+        assert entry.model_type == ("llm" if text_only else "vlm")
+
     def test_text_only_estimate_subtracts_vision(self, tmp_path):
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         full = estimate_model_size(tmp_path)

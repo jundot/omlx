@@ -19,6 +19,11 @@ class TextOnlyGlimmer(muse_glimmer.Model):
         self.language_model = muse_glimmer.LanguageModel(config.text_config)
 
 
+def is_text_only_export(path: str) -> bool:
+    """True for a checkpoint converted without its vision modules."""
+    return not utils.load_config(Path(path)).get("vision_config")
+
+
 def load_text_only(path: str, *, trust_remote_code: bool = False, lazy: bool = False):
     model_path = Path(path)
     config = utils.load_config(model_path)
