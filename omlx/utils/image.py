@@ -17,7 +17,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from ..exceptions import InvalidRequestError
 from ..settings import get_settings
@@ -236,6 +236,16 @@ def load_image(url_or_base64: str, *, field: str = "image_url") -> Image.Image:
     return _load_image_bytes(img_bytes, field=field)
 
 
+def flatten_transparency(image: Image.Image) -> Image.Image:
+    """Composite a transparent image onto white; return any other unchanged."""
+    if "A" not in image.getbands() and "transparency" not in image.info:
+        return image
+    rgba = image.convert("RGBA")
+    flat = rgba.convert("RGB")
+    flat.paste("white", mask=ImageChops.invert(rgba.getchannel("A")))
+    return flat
+
+
 def _decode_downscaled(image: Image.Image) -> Image.Image:
     """Decode an opened image to RGB, downscaled to the max side length.
 
@@ -255,6 +265,7 @@ def _decode_downscaled(image: Image.Image) -> Image.Image:
                 max(1, math.floor(image.height * scale)),
             ),
         )
+        image = flatten_transparency(image)
         # Resize only in modes where it filters the way RGB conversion
         # followed by resizing would. Pillow resizes "1" and "P" with
         # NEAREST, premultiplies alpha, and does not resize every mode.
@@ -268,7 +279,7 @@ def _decode_downscaled(image: Image.Image) -> Image.Image:
     # Matches mlx-vlm's load_image which calls ImageOps.exif_transpose().
     oriented = ImageOps.exif_transpose(image)
     # Ensure RGB format (RGBA/P/L etc. cause broadcast errors in vision processors)
-    return oriented.convert("RGB")
+    return flatten_transparency(oriented).convert("RGB")
 
 
 def _load_image_bytes(

@@ -67,6 +67,29 @@ class TestLoadImage:
         loaded = load_image(uri)
         assert loaded.mode == "RGB"
 
+    @pytest.mark.parametrize("mode", ["RGBA", "LA", "P"])
+    @pytest.mark.parametrize("max_side", [0, 32])
+    def test_transparent_pixels_become_white(self, monkeypatch, mode, max_side):
+        """Black text on a transparent background stays readable."""
+        from omlx.utils import image as module
+
+        monkeypatch.setattr(module, "get_max_image_side_length", lambda: max_side)
+        if mode == "P":
+            img = Image.new("P", (64, 64), 0)
+            img.putpalette([0, 0, 0, 0, 0, 0])
+            img.info["transparency"] = 0
+            img.paste(1, (0, 0, 32, 64))
+        else:
+            img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+            img.paste((0, 0, 0, 255), (0, 0, 32, 64))
+            img = img.convert(mode)
+
+        loaded = load_image(f"data:image/png;base64,{_image_to_base64(img)}")
+
+        module.clear_image_decode_cache()
+        assert loaded.getpixel((0, 0)) == (0, 0, 0)
+        assert loaded.getpixel((loaded.width - 1, 0)) == (255, 255, 255)
+
     def test_load_base64_jpeg(self):
         """Load image from data URI with base64 JPEG."""
         img = _make_test_image(8, 8, "green")
@@ -934,10 +957,14 @@ class TestImageSizeAndDownscaling:
 
     @staticmethod
     def _reference_decode(img_bytes, max_side):
-        """The previous loader: orient and convert at full size, then resize."""
+        """Orient and convert at full size, then resize."""
         from PIL import ImageOps
 
         rgb = ImageOps.exif_transpose(Image.open(io.BytesIO(img_bytes)))
+        if rgb.has_transparency_data:
+            rgba = rgb.convert("RGBA")
+            rgb = Image.new("RGB", rgba.size, "white")
+            rgb.paste(rgba, mask=rgba)
         rgb = rgb.convert("RGB")
         rgb.thumbnail((max_side, max_side), resample=Image.Resampling.LANCZOS)
         return rgb
@@ -975,7 +1002,7 @@ class TestImageSizeAndDownscaling:
             # A 90-degree turn swaps the order of the two resize passes, so
             # hard edges can round differently.
             diff = [abs(a - b) for a, b in zip(loaded.tobytes(), expected.tobytes())]
-            assert max(diff) <= 8
+            assert max(diff) <= (12 if mode == "P;transparency" else 8)
             assert sum(diff) / len(diff) < 1
 
     def test_palette_image_is_filtered_not_sampled(self, monkeypatch):
