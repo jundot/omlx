@@ -1088,6 +1088,91 @@ def test_reference_repair_failure_retains_original_documents(
     assert repaired["models"]["m"]["active_profile_name"] is None
 
 
+@pytest.mark.parametrize("filename", ["model_settings.json", "model_profiles.json", "global_templates.json"])
+def test_corrupt_storage_preserved_on_first_save(tmp_path, filename):
+    path = tmp_path / filename
+    corrupt = '{"version": 4, "models": {"a": {"temperature": 0.3}},}'
+    path.write_text(corrupt)
+
+    def edit(index):
+        if filename == "model_settings.json":
+            manager.set_settings(f"d{index}", ModelSettings(temperature=0.5))
+        elif filename == "model_profiles.json":
+            manager.save_profile("m", f"p{index}", "P", None, {})
+        else:
+            manager.save_template(f"t{index}", "T", None, {})
+
+    manager = ModelSettingsManager(tmp_path)
+    assert path.read_text() == corrupt
+    assert list(tmp_path.glob("*.corrupt-*")) == []
+
+    edit(1)
+    preserved = list(tmp_path.glob(f"{filename}.corrupt-*"))
+    assert len(preserved) == 1
+    assert preserved[0].read_text() == corrupt
+    json.loads(path.read_text())
+
+    edit(2)
+    assert list(tmp_path.glob(f"{filename}.corrupt-*")) == preserved
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_corrupt_quarantine_avoids_name_collisions(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    import omlx.config as config
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 28, 12, 0, 0)
+
+    monkeypatch.setattr(config, "datetime", FixedDatetime)
+    path = tmp_path / "model_settings.json"
+    path.write_text("{first")
+    first = config.quarantine_corrupt_file(path)
+    assert first.name == "model_settings.json.corrupt-20261228-120000"
+    path.write_text("{second")
+    second = config.quarantine_corrupt_file(path)
+    assert second.name == "model_settings.json.corrupt-20261228-120000-2"
+    assert first.read_text() == "{first"
+    assert second.read_text() == "{second"
+
+
+def test_corrupt_save_aborts_when_quarantine_fails(tmp_path, monkeypatch):
+    path = tmp_path / "model_settings.json"
+    corrupt = '{"models": {"a": {}},}'
+    path.write_text(corrupt)
+    manager = ModelSettingsManager(tmp_path)
+
+    def fail(path):
+        raise OSError("read-only dir")
+
+    monkeypatch.setattr("omlx.model_settings.quarantine_corrupt_file", fail)
+    with pytest.raises(OSError, match="read-only dir"):
+        manager.set_settings("d", ModelSettings(temperature=0.5))
+    assert path.read_text() == corrupt
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_corrupt_symlink_config_preserved_as_symlink(tmp_path):
+    target = tmp_path / "external.json"
+    corrupt = '{"models": {"a": {}},}'
+    target.write_text(corrupt)
+    link = tmp_path / "model_settings.json"
+    link.symlink_to(target)
+
+    manager = ModelSettingsManager(tmp_path)
+    manager.set_settings("d", ModelSettings(temperature=0.5))
+
+    preserved = list(tmp_path.glob("model_settings.json.corrupt-*"))
+    assert len(preserved) == 1
+    assert preserved[0].is_symlink()
+    assert preserved[0].read_text() == corrupt
+    assert target.read_text() == corrupt
+    assert list(json.loads(link.read_text())["models"]) == ["d"]
+
+
 def test_reference_repair_rollback_failure_reports_backup(tmp_path, monkeypatch, caplog):
     documents = _write_legacy_profile_storage(tmp_path)
     originals = {name: (tmp_path / name).read_bytes() for name in documents}

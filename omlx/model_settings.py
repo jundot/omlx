@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .config import quarantine_corrupt_file
 from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
@@ -890,6 +891,9 @@ class ModelSettingsManager:
         self._settings: Dict[str, ModelSettings] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
+        # Unreadable originals are left untouched during load; the first save
+        # to each file moves the original aside before replacing it.
+        self._corrupt_files: set[Path] = set()
 
         # Ensure base directory exists
         self.base_path.mkdir(parents=True, exist_ok=True)
@@ -899,6 +903,21 @@ class ModelSettingsManager:
         self._load()
         self._load_profiles()
         self._load_templates()
+
+    def _quarantine_if_corrupt(self, path: Path) -> None:
+        """Preserve an unreadable original before the first write replaces it."""
+        if path not in self._corrupt_files:
+            return
+        try:
+            quarantine_corrupt_file(path)
+        except OSError as exc:
+            logger.error(
+                "Refusing to overwrite corrupt config %s; could not move it aside: %s",
+                path,
+                exc,
+            )
+            raise
+        self._corrupt_files.discard(path)
 
     def _repair_profile_references(self) -> None:
         """Detach missing references without changing saved settings or IDs."""
@@ -1089,9 +1108,11 @@ class ModelSettingsManager:
 
         except json.JSONDecodeError as e:
             logger.error(f"Invalid JSON in settings file: {e}")
+            self._corrupt_files.add(self.settings_file)
             self._settings = {}
         except Exception as e:
             logger.error(f"Failed to load settings file: {e}")
+            self._corrupt_files.add(self.settings_file)
             self._settings = {}
 
     def _save(self, settings: dict[str, ModelSettings] | None = None) -> None:
@@ -1124,6 +1145,7 @@ class ModelSettingsManager:
                 f.flush()
                 os.fsync(f.fileno())
 
+            self._quarantine_if_corrupt(self.settings_file)
             temp_file.replace(self.settings_file)
 
         except Exception as e:
@@ -1395,6 +1417,7 @@ class ModelSettingsManager:
                 self._save_profiles()
         except Exception as e:
             logger.error(f"Failed to load profiles file: {e}")
+            self._corrupt_files.add(self.profiles_file)
             self._profiles = {}
 
     def _save_profiles(self) -> None:
@@ -1408,6 +1431,7 @@ class ModelSettingsManager:
                 json.dump(data, f, indent=2, ensure_ascii=False, default=str)
                 f.flush()
                 os.fsync(f.fileno())
+            self._quarantine_if_corrupt(self.profiles_file)
             temp_file.replace(self.profiles_file)
         except Exception as e:
             logger.error(f"Failed to save profiles file: {e}")
@@ -2024,6 +2048,7 @@ class ModelSettingsManager:
                     _drop_dflash_ui_values(settings)
         except Exception as e:
             logger.error(f"Failed to load templates file: {e}")
+            self._corrupt_files.add(self.templates_file)
             self._templates = {}
 
     def _save_templates(self) -> None:
@@ -2037,6 +2062,7 @@ class ModelSettingsManager:
                 json.dump(data, f, indent=2, ensure_ascii=False, default=str)
                 f.flush()
                 os.fsync(f.fileno())
+            self._quarantine_if_corrupt(self.templates_file)
             temp_file.replace(self.templates_file)
         except Exception as e:
             logger.error(f"Failed to save templates file: {e}")
