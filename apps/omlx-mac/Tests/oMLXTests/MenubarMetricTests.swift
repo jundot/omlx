@@ -3,6 +3,7 @@
 // signature logic that gates status-item re-rasters.
 
 import Foundation
+import SwiftUI
 import XCTest
 @testable import oMLX
 
@@ -145,6 +146,53 @@ final class MenubarMetricTests: XCTestCase {
 
         defaults.set("garbage", forKey: MenubarMetricPrefs.modelLibraryScopeKey)
         XCTAssertEqual(MenubarMetricPrefs.modelLibraryScope, .all, "unknown raw values fall back to all")
+    }
+
+    // MARK: - Item visibility
+
+    func testItemVisibilityRule() {
+        let states = [(false, false), (true, false), (true, true), (false, true)]
+        func shown(_ rule: MenuBarItemVisibility) -> [Bool] {
+            states.map { rule.isShown(serverRunning: $0.0, modelLoaded: $0.1) }
+        }
+
+        XCTAssertEqual(shown(.always), [true, true, true, true])
+        XCTAssertEqual(shown(.serverRunning), [false, true, true, false])
+        XCTAssertEqual(shown(.modelLoaded), [false, false, true, false])
+    }
+
+    func testItemVisibilityPreferenceFallsBackToAlways() {
+        let defaults = UserDefaults.standard
+        let key = MenubarMetricPrefs.liveVisibilityKey
+        defer { defaults.removeObject(forKey: key) }
+
+        defaults.removeObject(forKey: key)
+        XCTAssertEqual(MenubarMetricPrefs.visibility(forKey: key), .always)
+
+        defaults.set("model", forKey: key)
+        XCTAssertEqual(MenubarMetricPrefs.visibility(forKey: key), .modelLoaded)
+
+        defaults.set("garbage", forKey: key)
+        XCTAssertEqual(MenubarMetricPrefs.visibility(forKey: key), .always)
+    }
+
+    func testItemMenuCombinesSwitchAndRule() {
+        var isOn = true
+        var rule = MenuBarItemVisibility.modelLoaded
+        let menu = Binding<MenuBarItemVisibility?>(
+            isOn: Binding(get: { isOn }, set: { isOn = $0 }),
+            visibility: Binding(get: { rule }, set: { rule = $0 })
+        )
+        XCTAssertEqual(menu.wrappedValue, .modelLoaded)
+
+        menu.wrappedValue = nil
+        XCTAssertFalse(isOn)
+        XCTAssertEqual(rule, .modelLoaded)
+        XCTAssertNil(menu.wrappedValue)
+
+        menu.wrappedValue = .serverRunning
+        XCTAssertTrue(isOn)
+        XCTAssertEqual(rule, .serverRunning)
     }
 
     // MARK: - Glyph formatting
