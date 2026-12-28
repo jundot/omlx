@@ -12,8 +12,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from threading import Lock
 
 _C_SOURCE = r"""
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -121,43 +123,48 @@ int omlx_read_runs(int fd, int worker_count, const int64_t *runs, size_t n_runs,
 _LIB = None
 _TRIED = False
 _TMPDIR = None
+_LOAD_LOCK = Lock()
 
 
 def _load():
     global _LIB, _TRIED, _TMPDIR
-    if _TRIED:
+    if _LIB is not None or _TRIED:
         return _LIB
-    _TRIED = True
-    compiler = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
-    if compiler is None:
-        return None
-    try:
-        _TMPDIR = tempfile.mkdtemp(prefix="omlx-row-runs-")
-        atexit.register(shutil.rmtree, _TMPDIR, ignore_errors=True)
-        src = Path(_TMPDIR) / "row_runs.c"
-        suffix = "dylib" if sys.platform == "darwin" else "so"
-        lib_path = Path(_TMPDIR) / f"row_runs.{suffix}"
-        src.write_text(_C_SOURCE)
-        cmd = [compiler, "-O2", "-std=c11", "-fPIC", "-shared"]
-        if sys.platform != "darwin":
-            cmd.append("-pthread")
-        cmd += [str(src), "-o", str(lib_path)]
-        subprocess.run(cmd, check=True, capture_output=True)
-        lib = ctypes.CDLL(str(lib_path))
-        lib.omlx_read_runs.argtypes = (
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int64),
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_int64),
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_int64,
-        )
-        lib.omlx_read_runs.restype = ctypes.c_int
-        _LIB = lib
-    except (OSError, subprocess.CalledProcessError, AttributeError):
-        _LIB = None
-    return _LIB
+    with _LOAD_LOCK:
+        if _LIB is not None or _TRIED:
+            return _LIB
+        compiler = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        if compiler is None:
+            _TRIED = True
+            return None
+        try:
+            _TMPDIR = tempfile.mkdtemp(prefix="omlx-row-runs-")
+            atexit.register(shutil.rmtree, _TMPDIR, ignore_errors=True)
+            src = Path(_TMPDIR) / "row_runs.c"
+            suffix = "dylib" if sys.platform == "darwin" else "so"
+            lib_path = Path(_TMPDIR) / f"row_runs.{suffix}"
+            src.write_text(_C_SOURCE)
+            cmd = [compiler, "-O2", "-std=c11", "-fPIC", "-shared"]
+            if sys.platform != "darwin":
+                cmd.append("-pthread")
+            cmd += [str(src), "-o", str(lib_path)]
+            subprocess.run(cmd, check=True, capture_output=True)
+            lib = ctypes.CDLL(str(lib_path))
+            lib.omlx_read_runs.argtypes = (
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_int64,
+            )
+            lib.omlx_read_runs.restype = ctypes.c_int
+            _LIB = lib
+        except (OSError, subprocess.CalledProcessError, AttributeError):
+            _LIB = None
+        _TRIED = True
+        return _LIB
 
 
 def read_runs(fd, worker_count, runs, inner, target, row_bytes):
