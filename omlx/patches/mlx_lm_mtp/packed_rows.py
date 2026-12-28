@@ -120,6 +120,53 @@ class RowLayout:
         return rows[self._spread]
 
 
+class PathRows(RowLayout):
+    """A lone verification block with its keys in logical sequence order."""
+
+    def __init__(self, width, tree):
+        order = mx.arange(width, dtype=mx.int32)
+        super().__init__(mx.zeros_like(order), order, 1, width)
+        self.path = None
+        if tree is not None:
+            n = tree.total
+            self.depth = mx.concatenate([tree.depth, order[n:]])
+            self.hidden = mx.pad(tree.hidden, [(0, width - n)])
+            ancestors = mx.sort(mx.where(tree.on_path, order[:n], n - 1), axis=1)
+            self.path = mx.pad(ancestors, [(0, width - n), (0, width - n)])
+        self.views = {}
+
+    def view(self, base: int, window: int | None):
+        """Keep the prefix shared and give each row its own contiguous last tiles.
+
+        Global attention loads aligned 64-key tiles. Sliding attention starts
+        at the oldest visible key, so a 32-key load can straddle the branch
+        point by up to 31 keys. Only these final tiles need to be gathered.
+        """
+        key = base, window
+        if key not in self.views:
+            stop = base + self.depth + 1
+            start = mx.maximum(stop - window, 0) if window else self.request
+            spans = mx.stack([start, stop, self.request, self.request], axis=1)
+            cut, stride, indices = base, 0, None
+            if self.path is not None:
+                cut = max(base - 31, 0) if window else base // 64 * 64
+                stride = base + self.cap - cut
+                shared = mx.broadcast_to(mx.arange(cut, base), (self.total, base - cut))
+                indices = mx.concatenate([shared, base + self.path], axis=1).flatten()
+            if not window and base + self.cap < 64 and indices is None:
+                indices = mx.minimum(mx.arange(64 - base) + base, base + self.cap - 1)
+            self.views[key] = (indices, spans, (window or base + self.cap, cut, stride))
+        return self.views[key]
+
+    @staticmethod
+    def banks(array, indices, cut):
+        if indices is None:
+            return array
+        return mx.concatenate(
+            [array[:, :, :cut], mx.take(array, indices, axis=2)], axis=2
+        )
+
+
 def share_rows(confidence: mx.array, total: int) -> RowLayout:
     """Give ``total`` rows to the drafts most likely to be reached and accepted.
 
