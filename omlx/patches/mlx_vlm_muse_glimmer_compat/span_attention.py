@@ -94,16 +94,30 @@ _PARTIAL = """
             }
         }
         for (int page = begin; page < end; page += 32) {
-            const int held = end - page;
-            const int physical = page + (page >= params[4] ? lead * params[5] : 0);
+            // Each lane reads two rows per fragment. Only the last pages can branch.
+            int column[4];
+            OMLX_NAX_UNROLL
+            for (int r = 0; r < 4; ++r) {
+                int logical = page + at.y + 8 * r;
+                column[r] = logical >= end ? 0 :
+                    (params[5] && logical >= params[4]
+                        ? int(columns[lead * params[5] + logical - params[4]])
+                        : logical);
+            }
             Frag::dtype_frag_t<float> S[2] = {
                 Frag::dtype_frag_t<float>(0), Frag::dtype_frag_t<float>(0)};
             OMLX_NAX_UNROLL
             for (int d = 0; d < DF; ++d) {
                 Frag::dtype_frag_t<T> K0, K1;
-                Frag::load_rows<T>(K0, kh + long(physical) * kst + 16 * d, kst, Int<1>{}, held);
-                Frag::load_rows<T>(
-                    K1, kh + long(physical + 16) * kst + 16 * d, kst, Int<1>{}, held - 16);
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i) {
+                    OMLX_NAX_UNROLL
+                    for (int c = 0; c < 4; ++c) {
+                        const int x = 16 * d + at.x + c;
+                        K0[4 * i + c] = kh[long(column[i]) * kst + x];
+                        K1[4 * i + c] = kh[long(column[i + 2]) * kst + x];
+                    }
+                }
                 Frag::mma(S[0], S[1], Q[d], metal::false_type{}, K0, K1, metal::true_type{});
             }
             Frag::dtype_frag_t<T> P[2];
@@ -146,9 +160,15 @@ _PARTIAL = """
                 OMLX_NAX_UNROLL
                 for (int f = 0; f < 2; ++f) {
                     Frag::dtype_frag_t<T> V0, V1;
-                    const device T* vp = vh + long(physical + 16 * f) * vst + 16 * d;
-                    Frag::load_rows<T>(V0, vp, vst, Int<1>{}, held - 16 * f);
-                    Frag::load_rows<T>(V1, vp + 16, vst, Int<1>{}, held - 16 * f);
+                    OMLX_NAX_UNROLL
+                    for (int i = 0; i < 2; ++i) {
+                        const device T* vp = vh + long(column[2 * f + i]) * vst + 16 * d + at.x;
+                        OMLX_NAX_UNROLL
+                        for (int c = 0; c < 4; ++c) {
+                            V0[4 * i + c] = vp[c];
+                            V1[4 * i + c] = vp[c + 16];
+                        }
+                    }
                     Frag::mma(
                         acc[d], acc[d + 1], P[f], metal::false_type{}, V0, V1,
                         metal::false_type{});
@@ -373,7 +393,7 @@ def _kernels(staged: bool, gated: bool):
     return (
         mx.fast.metal_kernel(
             name="omlx_span_attention" + ("_staged" if staged else ""),
-            input_names=["q", "k", "v", "spans", "params", "leads"],
+            input_names=["q", "k", "v", "spans", "params", "leads", "columns"],
             output_names=["o_part", "stats"],
             header=_STAGED_HEADER if staged else NAX_TILE_HEADER,
             source=_STAGED_PARTIAL if staged else _PARTIAL,
@@ -463,7 +483,16 @@ def _every(rows: int, step: int) -> mx.array:
 
 
 def span_attention(
-    queries, keys, values, scale: float, spans, leads=None, gate=None, *, ordered=None
+    queries,
+    keys,
+    values,
+    scale: float,
+    spans,
+    leads=None,
+    gate=None,
+    *,
+    ordered=None,
+    columns=None,
 ) -> mx.array:
     """Attend each query row to its span.
 
@@ -495,7 +524,15 @@ def span_attention(
     lines = sites * rows * parts * group
     queries = queries if staged else mx.contiguous(queries)
     o_part, stats = partial(
-        inputs=[queries, keys, values, spans, params, leads],
+        inputs=[
+            queries,
+            keys,
+            values,
+            spans,
+            params,
+            leads,
+            leads if columns is None else columns,
+        ],
         template=template,
         grid=(threads * groups, parts, sites),
         threadgroup=(threads, 1, 1),

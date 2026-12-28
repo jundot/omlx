@@ -316,13 +316,11 @@ class Attention(nn.Module):
         keys, values = cache.append_rows(keys, values, layout)
         plain = isinstance(keys, mx.array)
         if plain and span_attention.reads(queries, keys):
-            ordered = None
+            cols = ordered = None
             if isinstance(layout, packed_rows.PathRows):
                 cols, spans, ordered = layout.view(
                     keys.shape[2] - layout.cap, self.sliding_window
                 )
-                keys = layout.banks(keys, cols, ordered[1])
-                values = layout.banks(values, cols, ordered[1])
             output = span_attention.span_attention(
                 queries,
                 keys,
@@ -332,6 +330,7 @@ class Attention(nn.Module):
                 layout.leads,
                 gate,
                 ordered=ordered,
+                columns=cols,
             )
             return project(output, self.o_proj)[0]
         queries = queries.transpose(2, 1, 0, 3)

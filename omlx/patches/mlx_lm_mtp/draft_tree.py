@@ -151,6 +151,7 @@ class DraftTree(bg.SparseDraftQ):
         """One verify cycle over the whole tree of the batch's only request."""
         drafter, cache = bg._drafter_for(gen_batch.model), gen_batch.prompt_cache
         started = time.perf_counter()
+        greedy = bg._is_greedy(gen_batch)
         step = TreeStep(self)
         with window(step.layout):
             logits, hidden, _, captured = bg._call_backbone_captured(
@@ -158,9 +159,10 @@ class DraftTree(bg.SparseDraftQ):
                 self.tokens[None].astype(mx.uint32),
                 cache,
                 n_confirmed=1,
+                sampled=not greedy,
                 capture_layer_ids=bg._drafter_capture_ids(gen_batch.model),
             )
-        step.settle(logits, bg._resolve_sampler(gen_batch))
+        step.settle(logits, None if greedy else bg._resolve_sampler(gen_batch))
         mx.async_eval(step.packet)
         predrafted = drafter.predraft_batch(
             [(gen_batch, state, None, step.count, step.anchor)],
@@ -185,7 +187,9 @@ class DraftTree(bg.SparseDraftQ):
             verify_ms=verify_ms,
             defer_commit=True,
             draft_jobs=jobs,
-            stochastic_result=[len(slots) - 1, *picks, *picks, 0],
+            greedy_logprobs=step.logprobs[rows] if greedy else None,
+            greedy_result=[len(slots) - 1, *picks, 0, *picks] if greedy else None,
+            stochastic_result=None if greedy else [len(slots) - 1, *picks, *picks, 0],
         )
         path = KeptPath(slots[: accepted + 1])
         for layer in cache:
@@ -207,12 +211,16 @@ class TreeStep:
 
     def settle(self, logits: mx.array, sampler) -> None:
         tree, layout = self.tree, self.layout
-        support, logp = bg._sparse_support(
-            logits, [bg._sparse_top_k(sampler)], [sampler], normalize=True
-        )
-        picks = settle_rows(
-            support[0], logp[0], tree.children, tree.candidates, tree.laws
-        )
+        if sampler is None:
+            self.logprobs = bg._logprobs(logits[0])
+            picks = bg._greedy_targets(self.logprobs)
+        else:
+            support, logp = bg._sparse_support(
+                logits, [bg._sparse_top_k(sampler)], [sampler], normalize=True
+            )
+            picks = settle_rows(
+                support[0], logp[0], tree.children, tree.candidates, tree.laws
+            )
         agrees = tree.tokens == picks[mx.maximum(layout.parents, 0)]
         agrees |= layout.parents < 0
         kept = mx.all(agrees | ~layout.on_path, axis=1)

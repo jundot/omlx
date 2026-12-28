@@ -1512,11 +1512,14 @@ def test_greedy_window_matches_contiguous_path(applied, end):
         ids = mx.arange(16) if branch else mx.array([0, 2, 3] + [0] * 13)
         cols, spans, ordered = layout.view(end, 512)
         indices = mx.concatenate([mx.arange(end), end + ids])
-        banks = [
-            layout.banks(mx.take(x, indices, axis=2), cols, ordered[1]) for x in (k, v)
-        ]
+        banks = [mx.take(x, indices, axis=2) for x in (k, v)]
         out = span_attention.span_attention(
-            mx.take(q, ids, axis=2), *banks, 128**-0.5, spans, ordered=ordered
+            mx.take(q, ids, axis=2),
+            *banks,
+            128**-0.5,
+            spans,
+            ordered=ordered,
+            columns=cols,
         )
         return out[:, :, 3 if branch else 2]
 
