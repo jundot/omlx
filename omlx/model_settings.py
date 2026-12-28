@@ -907,9 +907,12 @@ class ModelSettingsManager:
         self._load_profiles()
         self._load_templates()
 
-    def _mark_corrupt(self, path: Path, raw: bytes) -> None:
+    def _mark_corrupt(self, path: Path, raw: bytes | None) -> None:
         self._corrupt_files.add(path)
-        self._corrupt_hashes[path] = hashlib.sha256(raw).hexdigest()
+        if raw is None:
+            self._corrupt_hashes.pop(path, None)
+        else:
+            self._corrupt_hashes[path] = hashlib.sha256(raw).hexdigest()
 
     def _quarantine_if_corrupt(self, path: Path) -> None:
         """Preserve an unreadable original before the first write replaces it."""
@@ -1064,7 +1067,7 @@ class ModelSettingsManager:
             self._settings = {}
             return
 
-        raw = b""
+        raw: bytes | None = None
         try:
             with open(self.settings_file, "rb") as f:
                 raw = f.read()
@@ -1372,7 +1375,7 @@ class ModelSettingsManager:
             self._profiles = {}
             return
         changed = False
-        raw = b""
+        raw: bytes | None = None
         try:
             with open(self.profiles_file, "rb") as f:
                 raw = f.read()
@@ -2066,7 +2069,7 @@ class ModelSettingsManager:
             self._corrupt_hashes.pop(self.templates_file, None)
             self._templates = {}
             return
-        raw = b""
+        raw: bytes | None = None
         try:
             with open(self.templates_file, "rb") as f:
                 raw = f.read()

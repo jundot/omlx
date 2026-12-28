@@ -2,6 +2,7 @@
 """Tests for profile/template CRUD on ModelSettingsManager."""
 
 import json
+import os
 
 import pytest
 
@@ -1241,6 +1242,46 @@ def test_valid_json_schema_corrupt_config_is_quarantined(
     assert preserved[0].read_text() == original
     assert path not in manager._corrupt_files
     assert path not in manager._corrupt_hashes
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read mode 0o000 files")
+@pytest.mark.parametrize(
+    ("filename", "edit"),
+    [
+        (
+            "model_settings.json",
+            lambda m: m.set_settings("d", ModelSettings(temperature=0.5)),
+        ),
+        (
+            "model_profiles.json",
+            lambda m: m.save_profile("m", "p", "P", None, {}),
+        ),
+        (
+            "global_templates.json",
+            lambda m: m.save_template("t", "T", None, {}),
+        ),
+    ],
+)
+def test_unreadable_corrupt_config_is_quarantined_after_chmod(
+    tmp_path, filename, edit
+):
+    path = tmp_path / filename
+    corrupt = "{bad"
+    path.write_text(corrupt)
+    os.chmod(path, 0o000)
+    try:
+        manager = ModelSettingsManager(tmp_path)
+    finally:
+        os.chmod(path, 0o600)
+
+    assert path in manager._corrupt_files
+    assert path not in manager._corrupt_hashes
+
+    edit(manager)
+
+    preserved = list(tmp_path.glob(f"{filename}.corrupt-*"))
+    assert len(preserved) == 1
+    assert preserved[0].read_text() == corrupt
 
 
 @pytest.mark.parametrize(
