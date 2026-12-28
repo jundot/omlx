@@ -160,9 +160,7 @@ def test_glimmer_vision_on_demand(applied, tmp_path, monkeypatch, quantized):
     mx.save_safetensors(str(tmp_path / "text.safetensors"), text)
     mx.save_safetensors(str(tower), vision)
     monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
-    model, _ = loading.load_text_only(
-        str(tmp_path), lazy=quantized, vision_on_demand=True
-    )
+    model, _ = loading.load_on_demand(str(tmp_path), lazy=quantized)
     revision = numerics_revision_for_model(full)
     assert revision and numerics_revision_for_model(model) == revision
     assert set(dict(tree_flatten(model.parameters()))) == set(text)
@@ -178,6 +176,8 @@ def test_glimmer_vision_on_demand(applied, tmp_path, monkeypatch, quantized):
     # The shard can go away after encoding. A text request or a hit in the
     # image feature cache must not try to open it again.
     saved = tower.rename(tmp_path / "saved")
+    with pytest.raises(ValueError, match="No Muse Glimmer vision weights"):
+        loading.load_on_demand(str(tmp_path))
     cached = model.get_input_embeddings(
         ids, pixels, image_grid_thw=grid, cached_image_features=features
     )
@@ -192,6 +192,42 @@ def test_glimmer_vision_on_demand(applied, tmp_path, monkeypatch, quantized):
     assert mx.array_equal(features, retry).item()
     assert set(dict(tree_flatten(model.parameters()))) == set(text)
     assert numerics_revision_for_model(model) == revision
+
+
+@pytest.mark.parametrize("config_kind", ["absent", "empty", "null"])
+def test_glimmer_text_only_export_stays_text_only_with_vision_on_demand(
+    applied, tmp_path, monkeypatch, config_kind
+):
+    import json
+    from dataclasses import asdict
+
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.patches import muse_glimmer_loading as loading
+
+    config = _tiny_config()
+    full = Model(config)
+    full.eval()
+    raw = asdict(config)
+    if config_kind == "absent":
+        del raw["vision_config"]
+    else:
+        raw["vision_config"] = {} if config_kind == "empty" else None
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    weights = {
+        name: value
+        for name, value in tree_flatten(full.parameters())
+        if name.startswith("language_model.")
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
+
+    text, _ = loading.load_on_demand(str(tmp_path))
+    assert not hasattr(text, "_omlx_deferred_vision_module")
+    assert "vision_tower" not in text
+    ids = mx.array([[1, 2, 3]])
+    assert mx.array_equal(full(ids).logits, text(ids).logits).item()
 
 
 def test_vendor_module_resolves(applied):

@@ -2214,7 +2214,7 @@ class VLMBatchedEngine(BaseEngine):
         if self._loaded:
             return
 
-        from mlx_vlm.utils import load as vlm_load
+        from mlx_vlm.utils import load as default_vlm_load
 
         from ..engine_core import AsyncEngineCore, EngineConfig
         from ..scheduler import SchedulerConfig
@@ -2370,6 +2370,13 @@ class VLMBatchedEngine(BaseEngine):
                 with _load_optiq_vision_sidecar_on_load(
                     Path(self._model_name)
                 ):
+                    vlm_load = default_vlm_load
+                    if model_type == "muse_glimmer" and getattr(
+                        self._model_settings, "vision_encoder_on_demand", False
+                    ):
+                        from ..patches.muse_glimmer_loading import load_on_demand
+
+                        vlm_load = load_on_demand
                     load_kwargs = {
                         "trust_remote_code": self._trust_remote_code,
                     }
@@ -2383,21 +2390,12 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_settings, "moe_expert_offload_enabled", False
                     ):
                         load_kwargs["lazy"] = True
-                    if model_type == "muse_glimmer":
-                        skip = getattr(
-                            self._model_settings, "skip_vision_encoder", False
-                        )
-                        on_demand = getattr(
-                            self._model_settings, "vision_encoder_on_demand", False
-                        )
-                        if skip or on_demand:
-                            from ..patches.muse_glimmer_loading import load_text_only
+                    if model_type == "muse_glimmer" and getattr(
+                        self._model_settings, "skip_vision_encoder", False
+                    ):
+                        from ..patches.muse_glimmer_loading import load_text_only
 
-                            return load_text_only(
-                                self._model_name,
-                                vision_on_demand=on_demand and not skip,
-                                **load_kwargs,
-                            )
+                        return load_text_only(self._model_name, **load_kwargs)
                     loaded = vlm_load(
                         self._model_name,
                         **load_kwargs,

@@ -19,6 +19,14 @@ class TextOnlyGlimmer(muse_glimmer.Model):
         self.language_model = muse_glimmer.LanguageModel(config.text_config)
 
 
+def load_text_only(path: str, *, trust_remote_code: bool = False, lazy: bool = False):
+    return _load(path, trust_remote_code, lazy, vision_on_demand=False)
+
+
+def load_on_demand(path: str, *, trust_remote_code: bool = False, lazy: bool = False):
+    return _load(path, trust_remote_code, lazy, vision_on_demand=True)
+
+
 class _VisionEncoder(muse_glimmer.Model):
     """The vision half of the same model, with the original checkpoint keys."""
 
@@ -64,15 +72,11 @@ class _OnDemandGlimmer(TextOnlyGlimmer):
         return features
 
 
-def load_text_only(
-    path: str,
-    *,
-    trust_remote_code: bool = False,
-    lazy: bool = False,
-    vision_on_demand: bool = False,
-):
+def _load(path: str, trust_remote_code: bool, lazy: bool, *, vision_on_demand: bool):
     model_path = Path(path)
     config = utils.load_config(model_path)
+    # An export without a vision configuration has no tower to load later.
+    vision_on_demand = vision_on_demand and bool(config.get("vision_config"))
     args = muse_glimmer.ModelConfig.from_dict(config)
     args = utils.apply_generation_config_defaults(args, config)
     model = (
