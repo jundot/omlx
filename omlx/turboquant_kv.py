@@ -570,6 +570,8 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         if isinstance(self.offset, int):
             # B=1: parent's method directly (zero overhead)
             return super().update_and_fetch(keys, values)
+        # mlx: an offset that no layer reads keeps one buffer per step until it is evaluated.
+        keys = mx.depends(keys, self.offset)
         self._reserve_columns(self._phys_end + keys.shape[2])
         if self._row_ends is not None:
             return self._update_rows(keys, values)

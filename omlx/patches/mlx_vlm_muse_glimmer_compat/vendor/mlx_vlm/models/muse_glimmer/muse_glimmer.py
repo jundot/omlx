@@ -3,18 +3,12 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.patches.mlx_vlm_masked_scatter import masked_scatter
+
 from ..base import InputEmbeddingsFeatures
 from .config import ModelConfig
 from .language import LanguageModel, RMSNormNoScale
 from .vision import VisionModel, gelu
-
-
-def masked_scatter(input_tensor: mx.array, mask: mx.array, source: mx.array):
-    shape = input_tensor.shape
-    flat_input = input_tensor.flatten()
-    flat_mask = mask.flatten()
-    flat_input[flat_mask] = source.flatten()
-    return flat_input.reshape(shape)
 
 
 class VisionAdapter(nn.Module):
@@ -32,6 +26,10 @@ class VisionAdapter(nn.Module):
 
 
 class Model(nn.Module):
+    # oMLX: Float16 Activations leaves these in bfloat16. Recast to float16,
+    # they garble every image.
+    bf16_only_prefixes = ("vision_tower.", "vision_adapter.", "vision_projection.")
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config

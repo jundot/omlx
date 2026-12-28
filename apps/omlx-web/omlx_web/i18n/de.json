@@ -909,7 +909,7 @@
   "cluster.checks.ssh_ok": "Jeder Mac akzeptiert den Cluster-Schlüssel.",
   "cluster.checks.title": "Automatische Prüfungen",
   "cluster.checks.unlock_hint": "Die Aufteilung wird verfügbar, sobald SSH und übereinstimmende Versionen erfolgreich geprüft wurden. RDMA und der Benchmark beeinflussen lediglich die Geschwindigkeit.",
-  "cluster.checks.version_fix": "Aktualisieren Sie den älteren Mac auf dieselbe oMLX-Version. App: aktualisiert sich automatisch. Brew: brew upgrade omlx. Quellcode: Auf beiden Macs denselben Commit abrufen.",
+  "cluster.checks.version_fix": "Aktualisieren Sie den älteren Mac auf dieselbe oMLX-Version. App: aktualisiert sich automatisch. Brew: brew upgrade jundot/omlx/omlx. Quellcode: Auf beiden Macs denselben Commit abrufen.",
   "cluster.checks.version_label": "Übereinstimmende oMLX-Versionen",
   "cluster.checks.version_mismatch": "{name} verwendet v{peer}, dieser Mac verwendet v{self}.",
   "cluster.checks.version_ok": "Jeder Mac verwendet denselben Build.",
