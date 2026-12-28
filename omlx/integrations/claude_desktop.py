@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -169,8 +170,10 @@ def _write_json(path: Path, data: dict) -> None:
             stream.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
+        if target.exists():
+            os.chmod(temp_file, stat.S_IMODE(target.stat().st_mode))
         temp_file.replace(target)
-    except OSError:
+    except BaseException:
         temp_file.unlink(missing_ok=True)
         raise
 

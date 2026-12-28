@@ -1205,6 +1205,45 @@ def test_migration_save_failure_does_not_mark_valid_profiles_corrupt(
 
 
 @pytest.mark.parametrize(
+    ("filename", "corrupt", "edit"),
+    [
+        (
+            "model_settings.json",
+            {"version": 4, "models": {"m": 12345}},
+            lambda m: m.set_settings("d", ModelSettings(temperature=0.5)),
+        ),
+        (
+            "model_profiles.json",
+            {"version": 3, "profiles": {"m": 12345}},
+            lambda m: m.save_profile("m", "p", "P", None, {}),
+        ),
+        (
+            "global_templates.json",
+            {"version": 3, "templates": {"t": 12345}},
+            lambda m: m.save_template("t", "T", None, {}),
+        ),
+    ],
+)
+def test_valid_json_schema_corrupt_config_is_quarantined(
+    tmp_path, filename, corrupt, edit
+):
+    path = tmp_path / filename
+    original = json.dumps(corrupt)
+    path.write_text(original)
+    manager = ModelSettingsManager(tmp_path)
+    assert path in manager._corrupt_files
+    assert path in manager._corrupt_hashes
+
+    edit(manager)
+
+    preserved = list(tmp_path.glob(f"{filename}.corrupt-*"))
+    assert len(preserved) == 1
+    assert preserved[0].read_text() == original
+    assert path not in manager._corrupt_files
+    assert path not in manager._corrupt_hashes
+
+
+@pytest.mark.parametrize(
     ("filename", "reload", "key", "edit"),
     [
         (

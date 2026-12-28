@@ -4,6 +4,7 @@ import json
 import os
 import plistlib
 import shlex
+import stat
 import sys
 import time
 from pathlib import Path
@@ -2600,6 +2601,29 @@ class TestClaudeDesktopConfigWriter:
         assert preserved[0].read_text() == corrupt
         assert target.read_text() == corrupt
         assert self._read(paths["claude_config"]) == {"deploymentMode": "3p"}
+
+    @pytest.mark.parametrize("use_symlink", [False, True])
+    def test_private_file_mode_is_preserved(self, tmp_path, use_symlink):
+        old_umask = os.umask(0o22)
+        try:
+            paths = claude_desktop._paths(tmp_path)
+            target = paths["claude_config"]
+            if use_symlink:
+                target = tmp_path / "real_claude_config.json"
+            self._write(target, {"deploymentMode": "1p"})
+            os.chmod(target, 0o600)
+            if use_symlink:
+                paths["claude_config"].parent.mkdir(parents=True)
+                paths["claude_config"].symlink_to(target)
+
+            configure_omlx_gateway(8000, home=tmp_path)
+
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+            assert self._read(paths["claude_config"]) == {"deploymentMode": "3p"}
+            if use_symlink:
+                assert paths["claude_config"].is_symlink()
+        finally:
+            os.umask(old_umask)
 
 
 class TestCopilotIntegration:
