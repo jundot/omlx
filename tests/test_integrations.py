@@ -387,6 +387,51 @@ class TestCodexConfigWriter:
         assert len(backups) == 1
         assert backups[0].read_text() == 'model = "old"'
 
+    def test_preserves_existing_sections_when_backup_fails(self, tmp_path, capsys):
+        config_path = tmp_path / "config.toml"
+        config_path.write_text(
+            'other_key = "value"\n'
+            "\n"
+            "[mcp_servers.docs]\n"
+            'command = "docs-mcp"\n'
+        )
+
+        with patch(
+            "omlx.integrations.codex.shutil.copy2",
+            side_effect=OSError("No space left on device"),
+        ):
+            write_codex_config(
+                config_path, ctx(port=8000, model="new-model"), tmp_path / "c.json"
+            )
+
+        content = config_path.read_text()
+        assert 'model = "new-model"' in content
+        assert 'other_key = "value"' in content
+        assert "[mcp_servers.docs]" in content
+        assert 'command = "docs-mcp"' in content
+        assert "[model_providers.omlx]" in content
+        assert list(tmp_path.glob("config.*.bak")) == []
+        assert "Warning:" in capsys.readouterr().out
+
+    def test_backup_success_preserves_sections_and_backup_notice(self, tmp_path, capsys):
+        config_path = tmp_path / "config.toml"
+        original = '[mcp_servers.docs]\ncommand = "docs-mcp"\n'
+        config_path.write_text(original)
+
+        write_codex_config(
+            config_path, ctx(port=8000, model="new-model"), tmp_path / "c.json"
+        )
+
+        content = config_path.read_text()
+        assert "[mcp_servers.docs]" in content
+        assert 'command = "docs-mcp"' in content
+        backups = list(tmp_path.glob("config.*.bak"))
+        assert len(backups) == 1
+        assert backups[0].read_text() == original
+        out = capsys.readouterr().out
+        assert f"Backup: {backups[0]}" in out
+        assert "Warning:" not in out
+
     def test_preserves_existing_sections(self, tmp_path):
         config_path = tmp_path / "config.toml"
         config_path.write_text(

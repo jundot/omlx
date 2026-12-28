@@ -291,8 +291,8 @@ def write_codex_config(
         timestamp = int(time.time())
         backup = config_path.with_suffix(f".{timestamp}.bak")
         try:
-            shutil.copy2(config_path, backup)
             existing_content = config_path.read_text(encoding="utf-8")
+            shutil.copy2(config_path, backup)
             print(f"Backup: {backup}")
         except OSError as e:
             print(f"Warning: could not create backup or read config: {e}")
