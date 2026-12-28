@@ -31,10 +31,12 @@ __all__ = [
 ]
 
 _FP8_BLOCK = 128
+_INT4_ZERO_POINT = 8
 _SKIPPED_PREFIXES = (
     "visual.",
     "model.mtp_layers.",
     "model.dfly_layers.confidence_head.",
+    "model.dfly_layers.lm_head.",
     "language_model.dfly.confidence_head.",
 )
 _VISION_PREFIX = "vit."
@@ -88,8 +90,29 @@ def _fp8_scale_base(key: str) -> str | None:
     return None
 
 
+def _repack_int4_experts(weights, prefix):
+    gate_up, down = (
+        [weights.pop(f"{prefix}.experts.{name}_{part}") for part in ("packed", "scale")]
+        for name in ("gate_up_proj", "down_proj")
+    )
+    mid = gate_up[0].shape[1] // 2
+    parts = (
+        [mx.contiguous(x[:, :mid]) for x in gate_up],
+        [mx.contiguous(x[:, mid:]) for x in gate_up],
+        down,
+    )
+    for name, (codes, scales) in zip(_EXPERT_NAMES, parts):
+        target = f"{prefix}.switch_mlp.{name}"
+        weights[f"{target}.weight"] = codes.view(mx.uint32)
+        weights[f"{target}.scales"] = scales
+        weights[f"{target}.biases"] = -_INT4_ZERO_POINT * scales
+
+
 def _sanitize_experts(weights, layer, args, mxfp8):
     prefix = f"model.layers.{layer}.mlp"
+    if f"{prefix}.experts.gate_up_proj_packed" in weights:
+        _repack_int4_experts(weights, prefix)
+        return
     fused = weights.pop(f"{prefix}.experts.gate_up_proj", None)
     if fused is not None:
         mid = fused.shape[-2] // 2

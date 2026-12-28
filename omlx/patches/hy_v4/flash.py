@@ -366,7 +366,7 @@ class Engram(nn.Module):
     def __call__(self, streams: mx.array, ngrams: mx.array, keep: mx.array) -> mx.array:
         dtype = streams.dtype
         rows = self.hash_rows(ngrams)
-        if streams.shape[0] == 1 and verify_dispatch.short_gpu_verify(streams.shape[1]):
+        if streams.shape[0] == 1 and verify_dispatch.eligible(streams.shape[1]):
             table = self.multi_head_embedding.embedding
             if isinstance(table, DiskEngramEmbedding) and table._resident is None:
                 # Submit the IDs first so the host can read them as soon as

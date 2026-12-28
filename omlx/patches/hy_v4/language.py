@@ -74,10 +74,8 @@ class DecoderLayer(nn.Module):
             return all(
                 type(proj) is QuantizedSwitchLinear
                 and proj.mode == "affine"
-                and (
-                    (proj.bits == 4 and proj.group_size == 64)
-                    or (proj.bits in (5, 6, 8) and proj.group_size in (32, 64, 128))
-                )
+                and proj.bits in (4, 5, 6, 8)
+                and proj.group_size in (32, 64, 128)
                 for proj in projs
             )
         return (
@@ -415,7 +413,6 @@ class LanguageModel(nn.Module):
             or not 1 <= depth < self.dfly.cfg.block_size
             or self.training
             or mx.default_device() != mx.gpu
-            or not verify_dispatch._supported_gpu()
         ):
             return None
 
