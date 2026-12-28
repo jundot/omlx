@@ -97,7 +97,8 @@ final class MenubarMetricTests: XCTestCase {
             live: MetricRates(promptTps: 100, generationTps: 10),
             average: MetricRates(promptTps: 200, generationTps: 20),
             alltime: nil,
-            serverRunning: true
+            serverRunning: true,
+            modelsLoaded: nil
         )
 
         XCTAssertTrue(store.serverIsRunning)
@@ -116,7 +117,8 @@ final class MenubarMetricTests: XCTestCase {
             live: MetricRates(promptTps: 100, generationTps: 10),
             average: MetricRates(promptTps: 200, generationTps: 20),
             alltime: MetricRates(promptTps: 300, generationTps: 30),
-            serverRunning: true
+            serverRunning: true,
+            modelsLoaded: nil
         )
 
         store.markServerStopped()
@@ -127,6 +129,28 @@ final class MenubarMetricTests: XCTestCase {
         XCTAssertNil(store.rates[.alltime])
         XCTAssertEqual(store.history[.live]?.promptTps, [100])
         XCTAssertEqual(store.history[.alltime]?.generationTps, [30])
+    }
+
+    func testModelIsLoadedSurvivesAFailedTickUntilCleared() {
+        let store = MenubarMetricsStore()
+        func tick(_ modelsLoaded: Int?) {
+            store.applyTick(
+                live: nil, average: nil, alltime: nil,
+                serverRunning: modelsLoaded != nil, modelsLoaded: modelsLoaded
+            )
+        }
+        XCTAssertFalse(store.modelIsLoaded)
+
+        tick(1)
+        XCTAssertTrue(store.modelIsLoaded)
+        tick(nil)
+        XCTAssertTrue(store.modelIsLoaded)
+        tick(0)
+        XCTAssertFalse(store.modelIsLoaded)
+
+        tick(1)
+        store.clearModelIsLoaded()
+        XCTAssertFalse(store.modelIsLoaded)
     }
 
     // MARK: - Model library scope pref
