@@ -65,6 +65,26 @@ def _load_patch_module():
     return importlib.import_module("mlx_lm.models.bailing_hybrid")
 
 
+def test_sparse_attention_accepts_a_shared_causal_mask_for_a_batch():
+    bailing = _load_patch_module()
+    args = bailing.ModelArgs.from_dict(_minimal_config(
+        q_lora_rank=16, index_compress_ratio=4, index_topk=8,
+        index_n_heads=2, index_head_dim=8, index_weighted_pooling=True,
+        index_k_norm_type="LayerNorm", indexer_rope_interleave=True,
+    ))
+    mx.random.seed(173)
+    attention = bailing.MultiLatentAttention(args)
+    attention.w_kc = mx.random.normal(attention.w_kc.shape) * 0.1
+    attention.w_vc = mx.random.normal(attention.w_vc.shape) * 0.1
+    x = mx.random.normal((4, 16, args.hidden_size))
+    mask = mx.tril(mx.ones((16, 16), dtype=mx.bool_))
+    expected = mx.concatenate([attention(x[i:i + 1], mask=mask) for i in range(4)])
+    actual = attention(x, mask=mask)
+    explicit = attention(x, mask=mx.broadcast_to(mask, (4, 1, 16, 16)))
+    assert mx.array_equal(actual, explicit).item()
+    assert mx.allclose(actual, expected, atol=1e-5).item()
+
+
 def test_apply_registers_bailing_hybrid_module():
     module = _load_patch_module()
 
@@ -981,6 +1001,70 @@ def test_dspark_restores_recurrent_and_indexed_cache(accepted):
     correction = mx.array([[41]])
     assert mx.allclose(
         model(correction, cache=verified), model(correction, cache=reference), atol=1e-4
+    )
+
+
+def test_csa_masked_first_token_preserves_group_boundaries():
+    module = _load_patch_module()
+    args = module.ModelArgs.from_dict(
+        _minimal_config(
+            q_lora_rank=16,
+            index_compress_ratio=4,
+            index_topk=8,
+            index_n_heads=2,
+            index_head_dim=16,
+        )
+    )
+    indexer = module.CSAIndexer(args)
+    x = mx.zeros((1, 13, args.hidden_size))
+    query = mx.zeros((1, 2, 13, 12))
+    key = mx.zeros((1, 1, 13, 12))
+    key[:, :, 9:, :8] = 3
+    mask = module.create_attention_mask(x, return_array=True)
+    mask[-1, 0] = False
+
+    output = indexer(x, x[..., :16], query, key, None, mask, 0, 1.0)
+
+    # [1:4] is a partial block, [4:8] and [8:12] spend the budget,
+    # and token 12 is the tail. All twelve visible keys contribute.
+    assert mx.array_equal(output[:, :, -1], mx.ones((1, 2, 8)))
+
+
+@pytest.mark.parametrize("lengths", [[1, 3], [0, 3]])
+def test_kda_partial_rollback_preserves_padded_state(lengths):
+    module = _load_patch_module()
+    mx.random.seed(217)
+    model = module.Model(
+        module.ModelArgs.from_dict(
+            _minimal_config(
+                index_compress_ratio=4,
+                q_lora_rank=16,
+                index_topk=8,
+                index_n_heads=2,
+                index_head_dim=16,
+                first_k_dense_replace=2,
+            )
+        )
+    )
+    attention = model.layers[0].attention
+    x = mx.random.normal((2, 8, 32), key=mx.random.key(1337))
+    verified, reference = (module.ArraysCache(4) for _ in range(2))
+    for cache in (verified, reference):
+        mx.eval(attention(x[:, :4], cache=cache))
+        cache.prepare(lengths=lengths)
+
+    mx.eval(attention(x[:, 4:7], cache=verified, n_confirmed=1))
+    assert model.mtp_partial_rollback([verified, module.KVCache()], 0, 2)
+    mx.eval(attention(x[:, 4:5], cache=reference))
+
+    assert all(
+        mx.allclose(actual, expected, atol=1e-6).item()
+        for actual, expected in zip(verified.cache, reference.cache, strict=True)
+    )
+    assert verified.lengths.tolist() == [length - 1 for length in lengths]
+    assert mx.allclose(
+        attention(x[:, 7:], cache=verified), attention(x[:, 7:], cache=reference),
+        atol=1e-6,
     )
 
 

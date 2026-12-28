@@ -33,6 +33,21 @@ def is_ling_dspark_target(config: dict) -> bool:
     )
 
 
+def has_ling_dspark_head_wise_gate(bundle: object) -> bool:
+    """Check the release's head-wise MLA gate before the draft overrides are merged."""
+    if not isinstance(bundle, dict):
+        return False
+    text = bundle.get("text_config")
+    draft = bundle.get("dspark_config")
+    key = "gated_attention_proj_granularity_type"
+    return (
+        isinstance(text, dict)
+        and text.get(key) == "head_wise"
+        and isinstance(draft, dict)
+        and draft.get(key, "head_wise") == "head_wise"
+    )
+
+
 def ling_dspark_weights(model_path: str | Path, config: dict) -> Path | None:
     """Locate the bundled BF16 draft without importing MLX or loading tensors."""
     if not is_ling_dspark_target(config):
@@ -46,20 +61,20 @@ def ling_dspark_weights(model_path: str | Path, config: dict) -> Path | None:
         index = json.loads((folder / "draft_model.safetensors.index.json").read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(bundle, dict) or not isinstance(index, dict):
+    if not has_ling_dspark_head_wise_gate(bundle) or not isinstance(index, dict):
         return None
-    draft = bundle.get("dspark_config")
+    draft = bundle["dspark_config"]
     mapping = index.get("weight_map")
     if (
         bundle.get("dspark_bundle_format") == "namespaced_safetensors"
         and bundle.get("dspark_bundle_version") == 1
-        and isinstance(draft, dict)
         and draft.get("architectures") == ["LingV3ForCausalLMDSparkMLA"]
         and draft.get("num_target_layers") == 72
         and draft.get("target_layer_ids") == [55, 63, 71]
         and draft.get("block_size") == 5
         and draft.get("sample_from_anchor", True) is True
-        and draft.get("quantization_config") is None
+        and "quantization_config" in draft
+        and draft["quantization_config"] is None
         and isinstance(mapping, dict)
         and mapping.get("dspark.target_proj.weight") == weights.name
     ):

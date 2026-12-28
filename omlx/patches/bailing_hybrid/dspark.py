@@ -6,6 +6,8 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ..bailing_moe_v3_vl import has_ling_dspark_head_wise_gate
+
 _TARGET_LAYERS = [55, 63, 71]
 _BLOCK = 5
 _WINDOW = 2048
@@ -179,6 +181,11 @@ def load_drafter(path, model):
     """Load the bundled BF16 draft, sharing the target vocabulary."""
     path = Path(path)
     config = json.loads((path / "config.json").read_text())
+    if not has_ling_dspark_head_wise_gate(config):
+        raise ValueError(
+            "Unsupported Ling DSpark bundle: expected head_wise attention gate "
+            "in text_config without a conflicting dspark_config override"
+        )
     draft = config["dspark_config"]
     expected = {
         "architectures": ["LingV3ForCausalLMDSparkMLA"],
@@ -198,7 +205,7 @@ def load_drafter(path, model):
     if (
         config["dspark_bundle_format"] != "namespaced_safetensors"
         or config["dspark_bundle_version"] != 1
-        or any(draft[k] != v for k, v in expected.items())
+        or any(k not in draft or draft[k] != v for k, v in expected.items())
         or not draft.get("sample_from_anchor", True)
     ):
         raise ValueError("Unsupported Ling DSpark bundle")

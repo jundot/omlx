@@ -10,7 +10,6 @@ from typing import Any, Dict, Optional, Tuple, Union
 import mlx.core as mx
 import mlx.nn as nn
 
-from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from omlx.patches import m5_gather_qmm, row_exact_gemv, row_exact_qmv
 from omlx.patches.bailing_hybrid.csa import csa_prefill, supports_csa_prefill
@@ -194,6 +193,8 @@ def clamped_swiglu(gate: mx.array, x: mx.array, limit: float) -> mx.array:
 class ClampedSwiGLU(nn.Module):
     """SwitchGLU-signature activation: ``__call__(x_up, x_gate)``."""
 
+    clamp_after_silu = True
+
     def __init__(self, limit: float):
         super().__init__()
         self.limit = float(limit)
@@ -215,6 +216,8 @@ def _verify_linear(linear, x):
 
 
 class MLP(nn.Module):
+    _oqh_keep_forward = True
+
     def __init__(
         self,
         args: ModelArgs,
@@ -362,24 +365,20 @@ class CSAIndexer(nn.Module):
                 output = mx.where(mx.any(mask, axis=-1, keepdims=True), output, 0)
             return output
 
-        starts = mx.zeros((batch, length), dtype=mx.int32)
+        # Key visibility can change per query; physical block alignment cannot.
+        padding = getattr(cache, "left_padding", None)
+        start = (
+            mx.zeros((batch, 1), dtype=mx.int32)
+            if padding is None
+            else padding[:, None]
+        )
         ends = total - length + mx.arange(1, length + 1)
-        boundaries = [0]
         holes = 0
-        if verify and mask is not None:
-            # The singleton verifier sees only causal masking and any left pad.
+        if mask is not None:
             mask = mask.reshape(-1, length, total)
-            starts = mx.broadcast_to(mx.argmax(mask[:, :1], axis=-1), (batch, length))
-        elif mask is not None:
-            mask = mask.reshape(-1, length, total)
-            starts = mx.argmax(mask, axis=-1).astype(mx.int32)
-            counts = mask.sum(axis=-1)
-            gaps = mx.where(counts > 0, ends - starts - counts, 0).max()
-            changes = (starts[:, 1:] != starts[:, :-1]).any(axis=0)
-            mx.eval(changes, gaps)
-            boundaries.extend(i + 1 for i, v in enumerate(changes.tolist()) if v)
-            holes = int(gaps.item())
-        boundaries.append(length)
+            if not verify:
+                counts = mask.sum(axis=-1)
+                holes = int(mx.where(counts > 0, ends - start - counts, 0).max().item())
         q = _verify_linear(self.wq_b, q_lora) if verify else self.wq_b(q_lora)
         q = q.reshape(batch, length, self.heads, self.dim)
         q = self._rotate(q.transpose(0, 2, 1, 3), cos, sin)
@@ -398,64 +397,60 @@ class CSAIndexer(nn.Module):
         token_ids, masks = [], []
         # Bound the gathered latent keys, not just the indexer score matrix.
         chunk = max(1, 64 // batch)
-        for first, limit in zip(boundaries, boundaries[1:]):
-            start = starts[:, first : first + 1]
-            keys = self._pool(features, start)
-            for i in range(first, limit, chunk):
-                j = min(i + chunk, limit)
-                visible = None if mask is None else mask[:, i:j]
-                if verify:
-                    # Preserve the one-row ranking and tie order. A group
-                    # completed by a future proposal must not enter argpartition.
-                    pairs = [
-                        self._select(
-                            q[:, :, t : t + 1],
-                            weights[:, :, t : t + 1],
-                            keys[:, : (total - length + t + 1) // self.ratio],
-                            start,
-                            ends[t : t + 1],
-                            None,
-                            0,
-                        )
-                        for t in range(i, j)
-                    ]
-                    ids, keep = (mx.concatenate(v, axis=1) for v in zip(*pairs))
-                else:
-                    ids, keep = self._select(
-                        q[:, :, i:j],
-                        weights[:, :, i:j],
-                        keys,
+        keys = self._pool(features, start)
+        for i in range(0, length, chunk):
+            j = min(i + chunk, length)
+            visible = None if mask is None else mask[:, i:j]
+            if verify:
+                # Preserve the one-row ranking and tie order. A group
+                # completed by a future proposal must not enter argpartition.
+                pairs = [
+                    self._select(
+                        q[:, :, t : t + 1],
+                        weights[:, :, t : t + 1],
+                        keys[:, : (total - length + t + 1) // self.ratio],
                         start,
-                        ends[i:j],
-                        visible,
-                        holes,
+                        ends[t : t + 1],
+                        None,
+                        0,
                     )
-                if visible is not None:
-                    keep = keep & mx.take_along_axis(visible, ids, axis=-1)
-                if fused:
-                    token_ids.append(ids)
-                    masks.append(keep)
-                    continue
-                selected = mx.take_along_axis(key, ids[..., None], axis=2)
-                rows = query[:, :, i:j].transpose(0, 2, 1, 3).astype(mx.float32)
-                logits = rows @ selected.astype(mx.float32).swapaxes(-1, -2) * scale
-                keep = keep[:, :, None, :]
-                logits = mx.where(keep, logits, mx.finfo(mx.float32).min)
-                probs = mx.where(keep, mx.softmax(logits, axis=-1), 0).astype(
-                    query.dtype
+                    for t in range(i, j)
+                ]
+                ids, keep = (mx.concatenate(v, axis=1) for v in zip(*pairs))
+            else:
+                ids, keep = self._select(
+                    q[:, :, i:j],
+                    weights[:, :, i:j],
+                    keys,
+                    start,
+                    ends[i:j],
+                    visible,
+                    holes,
                 )
-                values = selected[..., : -self.rotary_dim]
-                if verify:
-                    # A batched MLX value product can round differently from decode.
-                    outputs.extend(
-                        p @ v
-                        for p, v in zip(
-                            mx.split(probs, j - i, axis=1),
-                            mx.split(values, j - i, axis=1),
-                        )
+            if visible is not None:
+                keep = keep & mx.take_along_axis(visible, ids, axis=-1)
+            if fused:
+                token_ids.append(ids)
+                masks.append(keep)
+                continue
+            selected = mx.take_along_axis(key, ids[..., None], axis=2)
+            rows = query[:, :, i:j].transpose(0, 2, 1, 3).astype(mx.float32)
+            logits = rows @ selected.astype(mx.float32).swapaxes(-1, -2) * scale
+            keep = keep[:, :, None, :]
+            logits = mx.where(keep, logits, mx.finfo(mx.float32).min)
+            probs = mx.where(keep, mx.softmax(logits, axis=-1), 0).astype(query.dtype)
+            values = selected[..., : -self.rotary_dim]
+            if verify:
+                # A batched MLX value product can round differently from decode.
+                outputs.extend(
+                    p @ v
+                    for p, v in zip(
+                        mx.split(probs, j - i, axis=1),
+                        mx.split(values, j - i, axis=1),
                     )
-                else:
-                    outputs.append(probs @ values)
+                )
+            else:
+                outputs.append(probs @ values)
         if fused:
             return csa_prefill(
                 query,
@@ -882,12 +877,15 @@ class LinearAttention(nn.Module):
         proj: mx.array,
         pts: list,
         state: Tuple[Optional[mx.array], ...],
+        mask: Optional[mx.array],
+        lengths: Optional[mx.array],
     ) -> Tuple[mx.array, ...]:
-        fused = self._fused_kda_step(proj, state, compute_y=False)
-        if fused is not None:
-            return fused[1]
+        if mask is None and lengths is None:
+            fused = self._fused_kda_step(proj, state, compute_y=False)
+            if fused is not None:
+                return fused[1]
         x_q, x_k, x_v, f, _, beta = mx.split(proj, pts, axis=-1)
-        return self._process_chunk(x_q, x_k, x_v, f, beta, state, None, None)[1]
+        return self._process_chunk(x_q, x_k, x_v, f, beta, state, mask, lengths)[1]
 
     def _process_chunk(
         self,
@@ -1027,7 +1025,10 @@ class LinearAttention(nn.Module):
             if 0 < n_confirmed < L:
                 # Kept for mtp_partial_rollback to replay the accepted prefix.
                 cache.rollback_state = state
-                cache._mtp_draft_stash = stash
+                # ArraysCache.advance mutates the lengths array in place.
+                cache._mtp_draft_stash = (
+                    stash, mask, lengths + 0 if lengths is not None else None
+                )
             for slot, value in enumerate(next_state):
                 cache[slot] = value
             cache.advance(L)
@@ -1123,7 +1124,7 @@ def _prefill_experts(glu, x, ids, weights):
         ]
         if all(y is not None for y in gu):
             down = glu.down_proj
-            act = oqh_fast.act_pair_had(*gu, down.signs, down.block, glu._oqh_limit)
+            act = glu.oqh_activate(*gu)
             routed = down.matmul_rotated(act, idx, sorted_indices=True)
     if routed is None:
         routed = glu.oqh_experts(tokens[row_map], idx, sorted_indices=True)
@@ -1460,24 +1461,27 @@ class Model(nn.Module):
         replayed = {}
         for i, (layer, c) in enumerate(zip(layers, cache)):
             if not layer.is_global:
-                stash = c._mtp_draft_stash
+                stash, mask, lengths = c._mtp_draft_stash
+                if mask is not None:
+                    mask = mask[:, :keep]
                 if len(stash) == 3 and stash[0] == "fused":
                     replayed[i] = layer.attention._replay_fused(
-                        stash[1][:, :keep], stash[2], c.rollback_state
+                        stash[1][:, :keep], stash[2], c.rollback_state, mask, lengths
                     )
                 else:
                     inputs = [x[:, :keep] for x in stash]
                     if len(inputs) == 6:
                         gate = inputs.pop()
-                        packed = mx.concatenate([*inputs[:4], gate, inputs[4]], axis=-1)
-                        result = layer.attention._fused_kda_step(
-                            packed, c.rollback_state, compute_y=False
-                        )
-                        if result is not None:
-                            replayed[i] = result[1]
-                            continue
+                        if mask is None and lengths is None:
+                            packed = mx.concatenate([*inputs[:4], gate, inputs[4]], axis=-1)
+                            result = layer.attention._fused_kda_step(
+                                packed, c.rollback_state, compute_y=False
+                            )
+                            if result is not None:
+                                replayed[i] = result[1]
+                                continue
                     replayed[i] = layer.attention._process_chunk(
-                        *inputs, c.rollback_state, None, None
+                        *inputs, c.rollback_state, mask, lengths
                     )[1]
         for i, c in enumerate(cache):
             if i not in replayed:
@@ -1485,6 +1489,7 @@ class Model(nn.Module):
                 continue
             for slot, value in enumerate(replayed[i]):
                 c[slot] = value
+            c.advance(-n_trim)
             c.rollback_state = None
             c._mtp_draft_stash = None
         return True

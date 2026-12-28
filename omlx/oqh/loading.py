@@ -17,6 +17,8 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from ..custom_kernels.oqh import fast
+from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_MODEL_TYPE
+from ..patches.bailing_moe_v3_vl import is_ling_dspark_target
 from . import format as fmt
 from . import runtime, trellis
 from .modules import from_tensors
@@ -55,10 +57,20 @@ def install_load_hook() -> None:
         if isinstance(weights, str):
             weights = list(mx.load(weights).items())
         as_dict = dict(weights) if not isinstance(weights, dict) else weights
-        if any(k.endswith(trellis.WORDS) for k in as_dict):
+        ling = getattr(self, "model_type", None) == LING_MODEL_TYPE
+        declared = ling and getattr(self, "_trellis_config", None) is not None
+        if declared or any(k.endswith(trellis.WORDS) for k in as_dict):
+            if ling and (strict is not True or len(as_dict) != len(weights)):
+                raise ValueError(
+                    "Ling oQh v2 requires strict loading without duplicate tensors"
+                )
+            if ling:
+                # Direct load_weights callers need not have called sanitize.
+                self._validate_trellis_weights(as_dict)
             count = trellis.swap_modules(self, as_dict)
             result = original(self, list(as_dict.items()), strict=strict)
-            layers = trellis.install(self)
+            # Ling keeps its own router, shared experts, and residual ordering.
+            layers = 0 if ling else trellis.install(self)
             logger.info(
                 "oQh v2: %d trellis modules loaded, residual fusion in %d layers",
                 count,
@@ -88,6 +100,10 @@ def require_native(config: dict) -> None:
     # ValueError: engines pass it through as a load refusal.
     if version == fmt.TRELLIS_VERSION:
         model_type = config.get("model_type")
+        if model_type == LING_MODEL_TYPE:
+            if not is_ling_dspark_target(config):
+                raise ValueError("Ling oQh format version 2 requires Ling 3.3 Flash")
+            return
         if model_type not in fmt.TRELLIS_TYPES:
             raise ValueError(
                 f"oQh format version 2 does not support model type {model_type!r}; "

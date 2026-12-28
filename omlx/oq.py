@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
 import numpy as np
+from safetensors import SafetensorError, safe_open
 
 try:
     import mlx.core as mx
@@ -46,6 +47,8 @@ try:
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
+    from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
+    from omlx.patches.bailing_hybrid import dspark as ling_dspark
     from omlx.patches.ernie5_5 import oq as ernie5_5_oq
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
@@ -81,7 +84,12 @@ from omlx.model_discovery import (
 )
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
-from omlx.patches.bailing_moe_v3_vl import apply_ling_vl_patch, with_nextn_default
+from omlx.patches.bailing_moe_v3_vl import (
+    apply_ling_vl_patch,
+    has_ling_dspark_head_wise_gate,
+    ling_dspark_weights,
+    with_nextn_default,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2100,7 +2108,7 @@ def keeps_bundled_draft(source: str | Path, text_only: bool = False) -> bool:
     """True when the output carries a bundled DSpark draft the runtime can use."""
     if bundled_inkling2_dspark_path(source) is not None:
         return True
-    return not text_only and minimax_dspark.bundled_dspark_path(source) is not None
+    return not text_only and _nested_bundled_draft(Path(source)) is not None
 
 
 def resolve_output_name(
@@ -5547,15 +5555,108 @@ def _copy_model_sidecars(
                 _copy_sidecar_tree(codec, output / name)
 
 
-def _copy_bundled_drafts(source: Path, output: Path) -> None:
-    """Copy a bundled speculative draft checkpoint next to the output.
+_LING_DSPARK_FILES = (
+    "config.json",
+    "draft_model.safetensors.index.json",
+    "draft_model.safetensors",
+)
 
-    MiniMax M3.1 ships its DSpark draft in ``dspark/``. The draft stays in its
-    source precision: it is small and only affects draft acceptance.
-    """
-    draft = minimax_dspark.bundled_dspark_path(source)
-    if draft is not None:
+
+def _nested_bundled_draft(source: Path) -> Path | tuple[Path, ...] | None:
+    try:
+        config = json.loads((source / "config.json").read_text())
+    except (OSError, ValueError):
+        config = {}
+    if not isinstance(config, dict) or config.get("model_type") != LING_VL_MODEL_TYPE:
+        return minimax_dspark.bundled_dspark_path(source)
+
+    draft = source / "dspark"
+    files = tuple(draft / name for name in _LING_DSPARK_FILES)
+    if draft.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files):
+        return None
+    if ling_dspark_weights(source, config) is None:
+        return None
+    return files if _ling_draft_matches(files, config["text_config"]) else None
+
+
+def _ling_draft_matches(files: tuple[Path, ...], target_text: dict) -> bool:
+    cfg_path, index_path, weights = files
+    try:
+        bundle = json.loads(cfg_path.read_text())
+        if not has_ling_dspark_head_wise_gate(bundle):
+            return False
+        draft = bundle["dspark_config"]
+        # These are the loader's additional MLA constraints, beyond discovery.
+        required = {
+            "attention_type": "mla",
+            "num_hidden_layers": 3,
+            "swa_window_size": ling_dspark._WINDOW,
+            "markov_head_type": "vanilla",
+            "confidence_head_with_markov": True,
+            "layer_group_size": 1,
+            "first_k_dense_replace": 0,
+            "num_nextn_predict_layers": 0,
+        }
+        if (
+            "quantization_config" not in draft
+            or any(draft.get(k) != v for k, v in required.items())
+        ):
+            return False
+        apply_bailing_hybrid_patch()
+        args = sys.modules["mlx_lm.models.bailing_hybrid"].ModelArgs.from_dict(
+            {**bundle["text_config"], **draft, "index_compress_ratio": 1}
+        )
+        mask, rank = draft["mask_token_id"], draft["markov_rank"]
+        if (
+            args.hidden_size != target_text["hidden_size"]
+            or args.vocab_size != target_text["vocab_size"]
+            or type(mask) is not int
+            or not 0 <= mask < args.vocab_size
+            or type(rank) is not int
+            or rank <= 0
+        ):
+            return False
+        index = json.loads(index_path.read_text())
+        mapping = index["weight_map"]
+        if not isinstance(mapping, dict) or not 0 < args.num_experts <= len(mapping):
+            return False
+        shapes = ling_dspark._shapes(args, rank)
+        if mapping != dict.fromkeys(shapes, weights.name):
+            return False
+        # Slice metadata does not materialize the draft tensor payloads.
+        total_size = 0
+        with safe_open(weights, framework="np") as shard:
+            if set(shard.keys()) != shapes.keys():
+                return False
+            for name, shape in shapes.items():
+                tensor = shard.get_slice(name)
+                is_bias = name.endswith(".expert_bias")
+                dtype = "F32" if is_bias else "BF16"
+                if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != dtype:
+                    return False
+                total_size += math.prod(shape) * (4 if is_bias else 2)
+        return index["metadata"]["total_size"] == total_size
+    except (AttributeError, KeyError, OSError, SafetensorError, TypeError, ValueError):
+        return False
+
+
+def _copy_bundled_drafts(source: Path, output: Path) -> None:
+    draft = _nested_bundled_draft(source)
+    if draft is None:
+        return
+    if isinstance(draft, Path):
         _copy_sidecar_tree(draft, output / draft.name)
+        return
+
+    target = output / "dspark"
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"Ling DSpark output already exists: {target}")
+    with tempfile.TemporaryDirectory(dir=output, prefix=".dspark-") as tmp:
+        staging = Path(tmp) / target.name
+        staging.mkdir()
+        for source_file in draft:
+            shutil.copyfile(source_file, staging / source_file.name)
+        staging.rename(target)
 
 
 def _build_non_quantizable_set(config: dict) -> set:
@@ -6565,7 +6666,9 @@ def _source_imatrix_signature(
         in _NEMOTRON_H_MODEL_TYPES
     ):
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
-    elif model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE):
+    elif _is_ling_stream(config):
+        signature["layer_walk"] = "ling_vl_untied_lm_head_v2"
+    elif model_type == "bailing_hybrid":
         signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
     elif str(config.get("model_type", "")).lower() == "muse_glimmer":
         signature["layer_walk"] = "muse_glimmer_lm_head_v1"
@@ -7535,6 +7638,9 @@ def quantize_oq_streaming(
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
     search_helpers: tuple[str, ...] = (),
+    *,
+    ling_oqh_bank_rates: dict[int, float] | None = None,
+    ling_oqh_publish: Callable[[Callable[[], None]], None] | None = None,
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7614,8 +7720,19 @@ def quantize_oq_streaming(
             stays the same.
             Implies the oQe calibration. It needs the original weights, so a
             source that only a proxy can calibrate is refused.
+            For Ling 3.3 Flash, oq_level selects the native routed rate (2, 2.5,
+            3, 3.5, 4, 5, or 6). Eligible FP8 KDA projections remain Q8/g64 and
+            other tensors retain original precision. Conversion needs original
+            BF16/block-FP8 and Metal; loading needs a compatible Ling oQh v2
+            reader. Resume against the same untouched output and original input;
+            the calibration panel is rebuilt, not cached.
         search_helpers: Node ids of paired CUDA helpers that share the oQh
             trellis search with this Mac. Empty searches on this Mac only.
+        ling_oqh_bank_rates: Optional Ling 3.3 oQh overrides keyed by integer
+            routed layer (4–71). Each whole bank shares one rate; unlisted
+            banks use oq_level. Omit this with oq_level=3 for the fixed t3 recipe.
+        ling_oqh_publish: Optional wrapper for the Ling oQh config link, invoked
+            after verification to arbitrate publication against cancellation.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -7629,6 +7746,27 @@ def quantize_oq_streaming(
 
     source = Path(model_path)
     output = Path(output_path)
+    config = source_config(source) if hadamard else None
+    if hadamard and config.get("model_type") == LING_VL_MODEL_TYPE:
+        from .patches.bailing_moe_v3_vl import oq as ling_oq
+
+        if group_size != 64 or dtype != "bfloat16":
+            raise ValueError("Ling oQh requires KDA Q8/g64 and BF16 conversion")
+        if (
+            text_only or target_bpw is not None or hard_cap_bpw is not None
+            or sensitivity_model_path or sensitivity_map_override is not None
+            or stream_calibration is False or search_helpers or trust_remote_code
+            or preserve_ngram_table
+        ):
+            raise ValueError("Ling oQh requires native original-weight streaming and explicit routed rates")
+        return ling_oq.quantize(
+            source, output, config, preserve_mtp=preserve_mtp,
+            samples=imatrix_num_samples, length=imatrix_seq_length,
+            progress=progress_callback, rate=oq_level, bank_rates=ling_oqh_bank_rates,
+            publish=ling_oqh_publish,
+        )
+    if ling_oqh_bank_rates is not None:
+        raise ValueError("ling_oqh_bank_rates requires a Ling 3.3 Flash oQh build")
     resume = hadamard and oqh_format.is_unfinished_build(output)
     if output.exists() and not resume:
         raise ValueError(f"Output directory already exists: {output_path}")
@@ -7656,7 +7794,8 @@ def quantize_oq_streaming(
             logger.info("oQ%s progress %.1f%%: %s", f"{oq_level:g}", pct, message)
             _progress_last_log.update({"time": now, "pct": pct, "detail": detail})
 
-    config = source_config(source)
+    if config is None:
+        config = source_config(source)
     normalized_model_type = str(config.get("model_type", "")).lower().replace(
         "-", "_"
     )
@@ -8946,6 +9085,9 @@ def _load_builtin_calibration(
         )["code"]
         prose = [t for key in _OQ_MULTILINGUAL_KEYS for t in all_data.get(key, [])]
         code_rows = round(num_samples * _SENS_CODE_ROW_SHARE)
+        if num_samples > 0 and code_rows == 0:
+            # Zero means unlimited to _calibration_rows, not an empty slice.
+            return _calibration_rows(tokenizer, prose, num_samples, seq_length)
         return mx.concatenate(
             [
                 _calibration_rows(tokenizer, code, code_rows, seq_length),
@@ -10304,6 +10446,8 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
+    if model_type == LING_VL_MODEL_TYPE and getattr(model, "mtp", None) is None:
+        return _collect_untied_lm_head_imatrix(model.model, hidden, collector, "lm_head")
     if model_type not in (
         "glm5_next",
         "flint",
@@ -11414,23 +11558,20 @@ def _refine_qwen4_exp_final(mixer, head, hidden_states, writer, stats) -> None:
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     """Streamed counterpart of _collect_untied_lm_head_imatrix."""
     plan = _streamed_source_plan(source, config)
-    norm_key = "language_model.model.norm.weight"
-    head_key = "language_model.lm_head.weight"
+    prefix = _stream_text_layer_prefix(config).removesuffix("model.layers.")
+    norm_key = f"{prefix}model.norm.weight"
+    head_name = f"{prefix}lm_head"
+    head_key = f"{head_name}.weight"
     if head_key not in plan or norm_key not in plan:
         return 0
     collapse = None
     if _is_hy_v4_config(config):
         collapse = _streamed_hy_v4_hc_head(plan, config)
-    head_weight = plan.pop(head_key)
-    norm_weight = plan.pop(norm_key)
-    hidden_size = int(head_weight.shape[1])
+    hidden_size = int(plan.plan_shape(head_key)[1])
     norm = nn.RMSNorm(hidden_size, eps=_stream_final_norm_eps(config))
-    norm.weight = norm_weight
-    head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
-    head.weight = head_weight
+    norm.weight = plan.pop(norm_key)
+    head = nn.Linear(hidden_size, 1, bias=False)
     norm.eval()
-    head.eval()
-    mx.eval(norm.parameters(), head.parameters())
     before = len(collector.entries)
     for hidden in working:
         if collapse is not None:
@@ -11439,8 +11580,8 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
             h = hidden.mean(axis=2)
         else:
             h = hidden
-        collector.collect_dense("language_model.lm_head", head, norm(h))
-    del norm, head, head_weight, norm_weight, collapse
+        collector.collect_dense(head_name, head, norm(h))
+    del norm, head, collapse
     mx.clear_cache()
     return 1 if len(collector.entries) > before else 0
 
@@ -11890,6 +12031,7 @@ def _collect_imatrix_streaming(
             is_qwen4_exp
             or is_glm5_next
             or is_hy_v4
+            or (_is_ling_stream(config) and not collect_mtp)
             or _stream_source_model_type(config) in ("flint", "muse_glimmer")
         ):
             if is_qwen4_exp:

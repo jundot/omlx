@@ -14,7 +14,10 @@ from mlx_vlm.utils import process_inputs
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.models.vlm import VLMModelAdapter
+from omlx import oq
 from omlx.oq import quantize_oq_streaming
+from omlx.oqh import format as oqh_format
+from omlx.oqh.loading import require_native
 from omlx.patches.bailing_hybrid import dspark
 from omlx.patches.bailing_moe_v3_vl import vlm
 from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
@@ -83,6 +86,85 @@ def _ling33_config():
     return config
 
 
+def _ling33_trellis_config():
+    config = _ling33_config()
+    config["text_config"].update(
+        num_hidden_layers=72,
+        layer_group_size=([1] * 7 + [0]) * 9,
+        first_k_dense_replace=71,
+        hidden_size=128,
+        moe_intermediate_size=384,
+    )
+    prefix = "model.layers.71.mlp.switch_mlp"
+    config[oqh_format.CONFIG_KEY] = {
+        "version": oqh_format.TRELLIS_VERSION,
+        "tensors": {
+            f"{prefix}.{proj}": {"code": "t3"}
+            for proj in ("gate_up_proj", "down_proj")
+        },
+    }
+    return config, prefix
+
+
+def test_ling33_trellis_direct_load_requires_declared_banks():
+    from omlx.oqh.loading import install_load_hook
+
+    install_load_hook()
+    config, _ = _ling33_trellis_config()
+    model = Model(ModelArgs.from_dict(config))
+    original = model.model.layers[71].mlp.switch_mlp
+    with pytest.raises(ValueError, match="requires strict loading"):
+        model.load_weights([], strict=False)
+    with pytest.raises(ValueError, match=r"gate_up_proj\.tq_words"):
+        model.load_weights([("lm_head.weight", model.lm_head.weight)], strict=True)
+    assert model.model.layers[71].mlp.switch_mlp is original
+
+
+def test_ling33_trellis_checkpoint_is_admitted():
+    config, _ = _ling33_trellis_config()
+    require_native(config)
+
+
+@pytest.mark.parametrize("code,words", [("t2", 8), ("t2p5", 10), ("t3", 12), ("t3p5", 14), ("t4", 16), ("t5", 20), ("t6", 24)])
+def test_ling33_trellis_rejects_wrong_down_input_rotation_shape(code, words):
+    config, prefix = _ling33_trellis_config()
+    for spec in config[oqh_format.CONFIG_KEY]["tensors"].values():
+        spec["code"] = code
+    model = Model(ModelArgs.from_dict(config))
+    gate_up, down = f"{prefix}.gate_up_proj", f"{prefix}.down_proj"
+    signs = f"{down}.tq_isign"
+    weights = {
+        f"{gate_up}.tq_words": mx.zeros((2, 768, words), mx.uint32),
+        f"{gate_up}.tq_rscale": mx.ones((2, 768), mx.float32),
+        f"{gate_up}.tq_isign": mx.zeros((1, 4), mx.uint32),
+        f"{gate_up}.tq_osign": mx.zeros((2, 6, 4), mx.uint32),
+        f"{down}.tq_words": mx.zeros((2, 128, words * 3), mx.uint32),
+        f"{down}.tq_rscale": mx.ones((2, 128), mx.float32),
+        signs: mx.zeros((2, 3, 4), mx.uint32),
+        f"{down}.tq_osign": mx.zeros((2, 1, 4), mx.uint32),
+    }
+    assert model.sanitize(weights.copy())[signs].shape == (2, 3, 4)
+    weights[signs] = weights[signs].reshape(2, 1, 12)
+    with pytest.raises(ValueError, match=r"down_proj\.tq_isign"):
+        model.sanitize(weights)
+    from omlx.oqh.loading import install_load_hook
+
+    install_load_hook()
+    original = model.model.layers[71].mlp.switch_mlp
+    with pytest.raises(ValueError, match=r"down_proj\.tq_isign"):
+        model.load_weights(list(weights.items()), strict=True)
+    assert model.model.layers[71].mlp.switch_mlp is original
+
+
+@pytest.mark.parametrize("field,value", [("num_experts", 1024), ("moe_intermediate_size", 192)])
+def test_ling33_trellis_rejects_invalid_kernel_dimensions(field, value):
+    config, _ = _ling33_trellis_config()
+    model = Model(ModelArgs.from_dict(config))
+    setattr(model.args, field, value)
+    with pytest.raises(ValueError, match="expert dimensions"):
+        model.sanitize({})
+
+
 def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
     monkeypatch, tmp_path
 ):
@@ -123,6 +205,38 @@ def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
     assert mx.array_equal(logits, mx.concatenate(serial, axis=1))
     assert model.mtp_partial_rollback(cache, 1, 2)
     assert cache[-1].offset == 15
+
+
+def test_ling33_oqe_captures_the_untied_head_without_mtp(tmp_path, monkeypatch):
+    config = _ling33_config()
+    mx.random.seed(827)
+    model = Model(ModelArgs.from_dict(config))
+    attn = model.layers[-1].attention
+    attn.w_kc = mx.random.normal(attn.w_kc.shape) * 0.1
+    attn.w_vc = mx.random.normal(attn.w_vc.shape) * 0.1
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps(config))
+    weights = _checkpoint_weights(model, config["text_config"])
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    tokens = mx.array(np.random.default_rng(29).integers(0, 100, (4, 16)))
+    model.eval()
+    head_input = np.array(model.model(tokens))
+    expected = np.square(head_input, dtype=np.float32).sum(axis=(0, 1))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+    resident, _ = oq._collect_imatrix_from_model(
+        model, object(), config, calib_dataset=oq._OQE_CALIB_DATASET,
+        num_samples=4, seq_length=16,
+    )
+    streamed, _ = oq._collect_imatrix_streaming(
+        source, object(), config, num_samples=4, seq_length=16, calib_data=tokens
+    )
+    for entries in (resident, streamed):
+        head = entries["lm_head"]
+        assert head.counts.tolist() == [64]
+        np.testing.assert_allclose(head.in_sum2, expected, rtol=1e-5)
+        assert not any(name.startswith("mtp.") for name in entries)
 
 
 def test_ling33_config_uses_checkpoint_attention_layout():

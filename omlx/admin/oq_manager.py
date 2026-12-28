@@ -11,10 +11,13 @@ import gc
 import hashlib
 import json
 import logging
+import os
+import stat
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Callable, Optional
 
 try:
@@ -35,13 +38,14 @@ from ..model_discovery import (
 from ..model_settings import is_qwen4_exp_model_type
 from ..oq import source_config
 from ..oqh import format as oqh_format
+from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
 from ..utils.proc_memory import release_free_malloc_memory
 
 logger = logging.getLogger(__name__)
 
 
 class _QuantCancelled(Exception):
-    """Raised by progress callback when task is cancelled."""
+    """Raised in the worker when its task has been cancelled."""
 
     pass
 
@@ -64,6 +68,7 @@ _ACTIVE_STATUSES = {
     QuantStatus.QUANTIZING,
     QuantStatus.SAVING,
 }
+_LING_OQH_JOURNAL = ".ling-oqh.json"
 
 
 @dataclass
@@ -104,6 +109,7 @@ class QuantTask:
     hadamard: bool = False
     search_helpers: tuple[str, ...] = ()
     trust_remote_code: bool = False
+    _ling_oqh_published: bool = field(default=False, init=False, repr=False)
 
     @property
     def variant(self) -> str:
@@ -179,6 +185,43 @@ def _source_model_names(source: Path) -> tuple[str, str]:
     return source.name, source.name
 
 
+def _is_ling_oqh_source(config: dict) -> bool:
+    if oqh_targets.scheme_for(config) is not oqh_targets.LING33:
+        return False
+    if oqh_format.is_oqh_config(config):
+        return False
+    for section in (config, config["text_config"]):
+        if "quantization" in section:
+            return False
+        encoding = section.get("quantization_config")
+        if encoding is not None and not (
+            isinstance(encoding, dict)
+            and encoding.get("quant_method") == "fp8"
+            and encoding.get("weight_block_size") == [128, 128]
+            and "routed_experts_quant_method" not in encoding
+        ):
+            return False
+    return True
+
+
+def _can_resume_oqh(output: Path, *, ling_oqh: bool) -> bool:
+    try:
+        out_stat = output.lstat()
+        if not stat.S_ISDIR(out_stat.st_mode) or os.path.lexists(output / "config.json"):
+            return False
+        journal = output / _LING_OQH_JOURNAL
+        if ling_oqh:
+            # The writer verifies the journal and shard receipts under its lock.
+            return (
+                out_stat.st_uid == os.getuid()
+                and not out_stat.st_mode & 0o022
+                and stat.S_ISREG(journal.lstat().st_mode)
+            )
+        return not os.path.lexists(journal) and oqh_format.is_unfinished_build(output)
+    except OSError:
+        return False
+
+
 class OQManager:
     """Manages oQ quantization tasks with async execution and progress tracking.
 
@@ -198,6 +241,7 @@ class OQManager:
         self._progress_tasks: dict[str, asyncio.Task] = {}
         self._on_complete = on_complete
         self._cancelled: set[str] = set()
+        self._publication_lock = Lock()
         self._quant_sem = asyncio.Semaphore(1)
 
     def update_model_dirs(self, model_dirs: list[str]) -> None:
@@ -215,7 +259,7 @@ class OQManager:
                 _iter_readable_entries,
                 _resolve_hf_cache_entry,
             )
-            from ..oq import estimate_memory, validate_quantizable
+            from ..oq import estimate_memory, keeps_bundled_draft, validate_quantizable
             from ..utils.model_loading import (
                 _checkpoint_has_mtp_weights,
                 _has_mtp_heads,
@@ -278,6 +322,9 @@ class OQManager:
                                 continue
                             tc = config.get("text_config", {})
                             is_v41 = config.get("model_type") == "deepseek_v41"
+                            is_ling = config.get("model_type") == LING_VL_MODEL_TYPE
+                            ling_oqh = is_ling and _is_ling_oqh_source(config)
+                            ling_oqh_output = is_ling and oqh_format.is_oqh_config(config)
                             has_mtp = _has_mtp_heads(
                                 config
                             ) and _checkpoint_has_mtp_weights(path)
@@ -290,15 +337,18 @@ class OQManager:
                                 "model_type": config.get("model_type", "")
                                 or tc.get("model_type", ""),
                                 "is_quantized": "quantization" in config
-                                or "omlx_deepseek_v41" in config,
+                                or "omlx_deepseek_v41" in config
+                                or ling_oqh_output,
                                 # Treat vision_config / vit_config / mm_vision_tower as VLM
                                 # evidence (Molmo / Molmo2 use vit_config; FastVLM uses
                                 # mm_vision_tower). Same predicate as model_discovery.
                                 "is_vlm": _has_vision_subconfig(config),
                                 "has_mtp_heads": has_mtp,
-                                "has_bundled_dspark": bundled_inkling2_dspark_path(path)
-                                is not None,
-                                "oqh_supported": oqh_targets.supports(config),
+                                "has_bundled_dspark": keeps_bundled_draft(path)
+                                if ling_oqh
+                                else bundled_inkling2_dspark_path(path) is not None,
+                                "oqh_supported": ling_oqh
+                                if is_ling else oqh_targets.supports(config),
                                 "oqh_max_level": getattr(
                                     oqh_targets.scheme_for(config), "max_level", None
                                 ),
@@ -308,7 +358,9 @@ class OQManager:
                                 or 0,
                             }
                             all_models.append(info)
-                            if validate_quantizable(config):
+                            if not ling_oqh_output and (
+                                ling_oqh or validate_quantizable(config)
+                            ):
                                 info_full = dict(info)
                                 info_full["num_layers"] = config.get(
                                     "num_hidden_layers", 0
@@ -400,7 +452,29 @@ class OQManager:
             raise ValueError(f"Model not found: {model_path}")
 
         config = source_config(source)
-        if config.get("model_type") == "deepseek_v41":
+        ling_oqh = hadamard and config.get("model_type") == LING_VL_MODEL_TYPE
+        if ling_oqh:
+            if not _is_ling_oqh_source(config):
+                raise ValueError(
+                    "Ling oQh requires an original Ling 3.3 Flash BF16/block-FP8 source"
+                )
+            oqh_targets.ling33_bank_codes(oq_level)
+            if group_size != 64 or dtype != "bfloat16":
+                raise ValueError("Ling oQh requires KDA Q8/g64 and BF16 conversion")
+            if (
+                text_only or sensitivity_model_path or search_helpers
+                or trust_remote_code or preserve_ngram_table
+            ):
+                raise ValueError("Ling oQh requires native original-weight streaming")
+            if mtp_assistant_model_path:
+                raise ValueError("Ling oQh does not support an MTP donor")
+            if imatrix_cache_path or imatrix_strict:
+                raise ValueError("Ling oQh does not use an imatrix cache")
+            if type(imatrix_num_samples) is not int or imatrix_num_samples < 1:
+                raise ValueError("Ling oQh imatrix_num_samples must be a positive integer")
+            if type(imatrix_seq_length) is not int or imatrix_seq_length < 2:
+                raise ValueError("Ling oQh imatrix_seq_length must be an integer >= 2")
+        elif config.get("model_type") == "deepseek_v41":
             _validate_v41_oq_settings(oq_level, dtype, group_size)
         elif preserve_ngram_table and not is_qwen4_exp_model_type(
             config.get("model_type")
@@ -417,7 +491,7 @@ class OQManager:
 
         model_name, output_base_name = _source_model_names(source)
 
-        if preserve_mtp and not _checkpoint_has_mtp_weights(source):
+        if not ling_oqh and preserve_mtp and not _checkpoint_has_mtp_weights(source):
             logger.warning(
                 "Preserve MTP requested for %s, but no mtp.* tensors were "
                 "found in the checkpoint; disabling MTP preservation",
@@ -450,14 +524,17 @@ class OQManager:
                         assistant.name,
                     )
 
-        # oQh builds on the oQe calibration.
         enhanced = enhanced or hadamard
+        bundled_draft = (ling_oqh or not preserve_mtp) and keeps_bundled_draft(
+            source, text_only=text_only
+        )
+        if ling_oqh and preserve_mtp and not bundled_draft:
+            raise ValueError("Ling oQh: no valid bundled Ling DSpark draft to preserve")
         output_name = resolve_output_name(
             output_base_name,
             oq_level,
             dtype,
-            preserve_mtp=preserve_mtp
-            or keeps_bundled_draft(source, text_only=text_only),
+            preserve_mtp=preserve_mtp or bundled_draft,
             enhanced=enhanced,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
@@ -466,12 +543,12 @@ class OQManager:
             output_name += "-mtp"
         output_path = self._output_dir / output_name
 
-        if output_path.exists() and not (
-            hadamard and oqh_format.is_unfinished_build(output_path)
+        if os.path.lexists(output_path) and not (
+            hadamard and _can_resume_oqh(output_path, ling_oqh=ling_oqh)
         ):
             raise ValueError(
                 f"Output directory already exists: {output_path}. "
-                "Delete it first via the Manager tab."
+                "Move it aside or remove it explicitly before starting a new build."
             )
 
         # Check for duplicate active tasks (same level + dtype combo)
@@ -490,11 +567,12 @@ class OQManager:
                     f"{'h' if hadamard else ('e' if enhanced else '')} "
                     f"({dtype}) is already in progress"
                 )
-            # A failed job removes its output directory.
-            if task.output_path == str(output_path) and task.status in _ACTIVE_STATUSES:
+            if task.output_path == str(output_path) and (
+                task.status in _ACTIVE_STATUSES or task.task_id in self._active_tasks
+            ):
                 raise ValueError(f"Another quantization is writing to {output_path}")
 
-        if enhanced:
+        if enhanced and not ling_oqh:
             if imatrix_num_samples < 1:
                 raise ValueError("imatrix_num_samples must be >= 1")
             if imatrix_seq_length < 1:
@@ -552,67 +630,34 @@ class OQManager:
 
     async def cancel_quantization(self, task_id: str) -> bool:
         """Cancel an active quantization task."""
-        task = self._tasks.get(task_id)
-        if task is None:
-            return False
-        if task.status not in _ACTIVE_STATUSES:
-            return False
+        with self._publication_lock:
+            task = self._tasks.get(task_id)
+            if (
+                task is None
+                or task.status not in _ACTIVE_STATUSES
+                or task._ling_oqh_published
+            ):
+                return False
 
-        self._cancelled.add(task_id)
-        task.status = QuantStatus.CANCELLED
+            self._cancelled.add(task_id)
+            task.status = QuantStatus.CANCELLED
 
         progress_task = self._progress_tasks.pop(task_id, None)
         if progress_task and not progress_task.done():
             progress_task.cancel()
 
-        active_task = self._active_tasks.pop(task_id, None)
-
-        # Clean up partial output
-        output = Path(task.output_path)
-        if output.exists():
-            import shutil
-
-            shutil.rmtree(output, ignore_errors=True)
-
-        # Wait for the quantization thread to actually finish.
-        # Do NOT call active_task.cancel() first — that only cancels the
-        # asyncio wrapper and causes the await to return immediately while
-        # the OS thread continues running Metal commands. Instead, rely on
-        # cooperative cancellation: the progress callback raises
-        # _QuantCancelled when it sees the flag, terminating quantize_oq
-        # at the next callback point (per-layer in GPTQ, per-tensor in
-        # streaming).
+        active_task = self._active_tasks.get(task_id)
+        # Cancelling the asyncio wrapper cannot stop the writer thread.
+        # Keep its reservation until the worker observes cancellation.
         if active_task and not active_task.done():
             try:
-                await asyncio.wait_for(
-                    asyncio.shield(active_task),
-                    timeout=30.0,
-                )
+                await asyncio.wait_for(asyncio.shield(active_task), timeout=30.0)
             except asyncio.TimeoutError:
-                # Thread didn't exit cooperatively (e.g. stuck in long GPTQ
-                # block). Force-cancel as last resort and wait a bit for
-                # Metal to settle.
                 logger.warning(
-                    "oQ cancel: cooperative exit timed out, force-cancelling"
+                    "oQ cancellation requested; writer still draining (task_id=%s)",
+                    task_id,
                 )
-                active_task.cancel()
-                try:
-                    await active_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-                await asyncio.sleep(2.0)
-            except (asyncio.CancelledError, Exception):
-                pass
-
-        # GPU cleanup after thread is done
-        if HAS_MLX:
-            for _attempt in range(3):
-                try:
-                    mx.synchronize()
-                    mx.clear_cache()
-                    break
-                except Exception:
-                    await asyncio.sleep(1.0)
+                return True
 
         logger.info(f"oQ quantization cancelled: {task.model_name} (task_id={task_id})")
         return True
@@ -622,7 +667,7 @@ class OQManager:
         task = self._tasks.get(task_id)
         if task is None:
             return False
-        if task.status in _ACTIVE_STATUSES:
+        if task.status in _ACTIVE_STATUSES or task_id in self._active_tasks:
             return False
         del self._tasks[task_id]
         self._cancelled.discard(task_id)
@@ -635,7 +680,9 @@ class OQManager:
     @property
     def is_quantizing(self) -> bool:
         """Check if any quantization task is actively running."""
-        return any(t.status in _ACTIVE_STATUSES for t in self._tasks.values())
+        return bool(self._active_tasks) or any(
+            t.status in _ACTIVE_STATUSES for t in self._tasks.values()
+        )
 
     async def shutdown(self) -> None:
         """Cancel all active tasks."""
@@ -688,6 +735,13 @@ class OQManager:
                     task.progress = pct
                     task._last_progress_callback_at = time.time()
 
+                def _publish_ling_config(link: Callable[[], None]) -> None:
+                    with self._publication_lock:
+                        if task_id in self._cancelled:
+                            raise _QuantCancelled(f"Task {task_id} cancelled")
+                        link()
+                        task._ling_oqh_published = True
+
                 # Start time-based progress estimation
                 self._progress_tasks[task_id] = asyncio.create_task(
                     self._estimate_progress(task_id)
@@ -719,6 +773,7 @@ class OQManager:
                     preserve_ngram_table=task.preserve_ngram_table,
                     hadamard=task.hadamard,
                     search_helpers=task.search_helpers,
+                    ling_oqh_publish=_publish_ling_config,
                 )
 
                 if task_id in self._cancelled:
@@ -772,30 +827,29 @@ class OQManager:
                 task.error = str(e)
                 task.completed_at = time.time()
                 logger.exception(f"oQ quantization failed: {task.model_name} -> {e}")
-                # Clean up partial output
-                output = Path(task.output_path)
-                if output.exists():
-                    import shutil
-
-                    shutil.rmtree(output, ignore_errors=True)
         finally:
             pt = self._progress_tasks.pop(task_id, None)
             if pt and not pt.done():
                 pt.cancel()
-            self._active_tasks.pop(task_id, None)
-            if task.status is not QuantStatus.CANCELLED:
-                # asyncio: a resumed task holds the failed future until it yields
-                await asyncio.sleep(0)
-                gc.collect()
-                if HAS_MLX:
-                    try:
-                        mx.synchronize()
-                        mx.clear_cache()
-                    except Exception:
-                        logger.warning(
-                            "oQ quantization memory cleanup failed", exc_info=True
-                        )
-                release_free_malloc_memory()
+            if task_id in self._cancelled:
+                task.status = QuantStatus.CANCELLED
+            try:
+                if task.started_at:
+                    # asyncio: a resumed task holds the failed future until it yields
+                    await asyncio.sleep(0)
+                    gc.collect()
+                    if HAS_MLX:
+                        try:
+                            mx.synchronize()
+                            mx.clear_cache()
+                        except Exception:
+                            logger.warning(
+                                "oQ quantization memory cleanup failed", exc_info=True
+                            )
+                    release_free_malloc_memory()
+            finally:
+                self._cancelled.discard(task_id)
+                self._active_tasks.pop(task_id, None)
 
     async def _estimate_progress(self, task_id: str) -> None:
         """Estimate progress by time during quantize phase (30-90%)."""

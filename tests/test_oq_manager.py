@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the OQManager admin component."""
 
+import asyncio
 import json
 import shutil
 import weakref
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +15,7 @@ import omlx.admin.routes as admin_routes
 from omlx.admin import oq_manager
 from omlx.admin.oq_manager import OQManager, QuantStatus, QuantTask
 from omlx.model_settings import ModelSettings, ModelSettingsManager
+from tests.test_oqh_targets import ling33_config
 
 
 @pytest.fixture
@@ -830,6 +833,228 @@ async def test_start_continues_an_unfinished_oqh_output(fp_model_dir, monkeypatc
     (out / "config.json").write_text("{}")
     with pytest.raises(ValueError, match="already exists"):
         await manager.start_quantization(source, 4, hadamard=True)
+
+
+@pytest.fixture
+def ling_oq_source(fp_model_dir):
+    source = fp_model_dir / "Ling-3.3-Flash"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps(ling33_config()))
+    (source / "model.safetensors").write_bytes(b"test-only fixture")
+    return source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type, changes, available", [
+    ("bailing_moe_v3_vl", {}, True),
+    ("bailing_moe_v3_vl", {"quantization_config": {
+        "quant_method": "fp8", "weight_block_size": [128, 128],
+    }}, True),
+    ("bailing_moe_v3_vl", {"quantization_config": {"quant_method": "mxfp8"}}, False),
+    ("bailing_moe_v3_vl", {"omlx_oqh": {"version": 2}}, False),
+    ("bailing_moe_v3_vl", {"text_config": {"num_hidden_layers": 64}}, False),
+    ("qwen3_5", {}, True),
+])
+async def test_oqh_discovery_is_scoped_to_supported_configs(
+    ling_oq_source, model_type, changes, available
+):
+    cfg_path = ling_oq_source / "config.json"
+    config = json.loads(cfg_path.read_text())
+    cfg_path.write_text(json.dumps({**config, "model_type": model_type, **changes}))
+    manager = OQManager([str(ling_oq_source.parent)])
+    sources, models = await manager.list_quantizable_models()
+    model = next(m for m in models if m["path"] == str(ling_oq_source))
+    assert model["oqh_supported"] is available
+    if "omlx_oqh" in changes:
+        assert model["is_quantized"]
+        assert all(m["path"] != str(ling_oq_source) for m in sources)
+    if model_type == "bailing_moe_v3_vl" and not available:
+        with pytest.raises(ValueError, match="original Ling 3.3 Flash"):
+            await manager.start_quantization(str(ling_oq_source), 3, hadamard=True)
+        assert manager.get_tasks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level, options, error", [
+    (2.7, {}, "unsupported Ling oQh rate"),
+    (8, {}, "unsupported Ling oQh rate"),
+    (3, {"dtype": "float16"}, "BF16"),
+    (3, {"group_size": 32}, "Q8/g64"),
+    (3, {"text_only": True}, "native original-weight"),
+    (3, {"search_helpers": ("gpu-1",)}, "native original-weight"),
+    (3, {"trust_remote_code": True}, "native original-weight"),
+    (3, {"mtp_assistant_model_path": "/unused"}, "does not support an MTP donor"),
+    (3, {"preserve_mtp": True}, "no valid bundled Ling DSpark"),
+    (3, {"imatrix_cache_path": "/unused"}, "does not use an imatrix cache"),
+    (3, {"imatrix_strict": True}, "does not use an imatrix cache"),
+    (3, {"imatrix_seq_length": 1}, "imatrix_seq_length"),
+])
+async def test_ling_oqh_refuses_unsupported_requests_before_queue(
+    ling_oq_source, level, options, error
+):
+    manager = OQManager([str(ling_oq_source.parent)])
+    with pytest.raises(ValueError, match=error):
+        await manager.start_quantization(str(ling_oq_source), level, hadamard=True, **options)
+    assert manager.get_tasks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_identity", [False, True])
+async def test_ling_oqh_resumes_through_writer_without_losing_sealed_shards(
+    ling_oq_source, monkeypatch, bad_identity
+):
+    import mlx.core as mx
+    from omlx.patches.bailing_moe_v3_vl import oq as writer
+
+    out = ling_oq_source.with_name("Ling-3.3-Flash-oQ3h")
+    identity = {"fixture": "original"}
+    layout = [{"a": ("BF16", (1,))}, {"b": ("BF16", (1,))}]
+    with writer._Build(out, identity, layout) as build:
+        build.write({"a": mx.ones((1,), dtype=mx.bfloat16)})
+    shard = out / "model-00001-of-00002.safetensors"
+    initial = shard.read_bytes()
+    journal = out / ".ling-oqh.json"
+    initial_journal = journal.read_bytes()
+
+    def convert(source, output, config, *, preserve_mtp, samples, length, progress,
+                rate, bank_rates, publish):
+        assert (source, output, preserve_mtp, rate, samples, length, bank_rates) == (
+            ling_oq_source, out, False, 3, 2, 64, None
+        )
+        expected = {"fixture": "different"} if bad_identity else identity
+        with writer._Build(output, expected, layout) as build:
+            assert build.next == 1
+            build.write({"b": mx.ones((1,), dtype=mx.bfloat16)})
+            build.finish({**config, "omlx_oqh": {"version": 2}}, {}, publish=publish)
+
+    monkeypatch.setattr(writer, "quantize", convert)
+    manager = OQManager([str(out.parent)])
+    task = await manager.start_quantization(
+        str(ling_oq_source), 3, hadamard=True, imatrix_num_samples=2, imatrix_seq_length=64
+    )
+    await manager._active_tasks[task.task_id]
+    assert task.imatrix_cache_path == ""
+    assert shard.read_bytes() == initial
+    if bad_identity:
+        assert task.status is QuantStatus.FAILED
+        assert "resume identity changed" in task.error
+        assert journal.read_bytes() == initial_journal
+    else:
+        assert task.status is QuantStatus.COMPLETED
+        assert (out / "config.json").is_file()
+        with pytest.raises(ValueError, match="already exists"):
+            await manager.start_quantization(str(ling_oq_source), 3, hadamard=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["placeholder", "symlink-journal", "dangling-config"])
+async def test_ling_oqh_refuses_nonjournal_or_sealed_outputs(ling_oq_source, marker):
+    out = ling_oq_source.with_name("Ling-3.3-Flash-oQ3h")
+    out.mkdir(mode=0o700)
+    journal = out / ".ling-oqh.json"
+    if marker == "placeholder":
+        (out / "model-00001-of-PLACEHOLDER.safetensors").touch()
+    elif marker == "symlink-journal":
+        journal.symlink_to(ling_oq_source / "config.json")
+    else:
+        journal.write_text("{}")
+        (out / "config.json").symlink_to(out / "absent")
+    manager = OQManager([str(out.parent)])
+    with pytest.raises(ValueError, match="already exists"):
+        await manager.start_quantization(str(ling_oq_source), 3, hadamard=True)
+    assert manager.get_tasks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hadamard", [False, True])
+async def test_non_ling_failure_preserves_output(fp_model_dir, monkeypatch, hadamard):
+    source = fp_model_dir / "Llama-3B"
+    name = "Llama-3B-oQ4h" if hadamard else "Llama-3B-oQ4"
+    output = fp_model_dir / name
+    partial = output / "model-00001-of-PLACEHOLDER.safetensors"
+    if hadamard:
+        output.mkdir()
+        partial.write_bytes(b"existing partial")
+
+    def failed_quantize(_source, _output, *args, **kwargs):
+        if not hadamard:
+            output.mkdir()
+            partial.write_bytes(b"new partial")
+        raise RuntimeError("conversion failed")
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", failed_quantize)
+    manager = OQManager([str(fp_model_dir)])
+    task = await manager.start_quantization(str(source), 4, hadamard=hadamard)
+    await manager._active_tasks[task.task_id]
+    assert task.status is QuantStatus.FAILED
+    assert task.error == "conversion failed"
+    assert partial.read_bytes() == (b"existing partial" if hadamard else b"new partial")
+
+
+@pytest.mark.asyncio
+async def test_non_ling_oqh_cannot_claim_a_ling_journal(fp_model_dir):
+    manager = OQManager([str(fp_model_dir)])
+    out = fp_model_dir / "Llama-3B-oQ4h"
+    out.mkdir()
+    (out / ".ling-oqh.json").write_text("{}")
+    (out / "model-00001-of-PLACEHOLDER.safetensors").touch()
+    with pytest.raises(ValueError, match="already exists"):
+        await manager.start_quantization(str(fp_model_dir / "Llama-3B"), 4, hadamard=True)
+    assert manager.get_tasks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_cancelling_ling_oqh_keeps_output_reserved_until_worker_exits(
+    ling_oq_source, monkeypatch, timed_out
+):
+    source = str(ling_oq_source)
+    root = ling_oq_source.parent
+    output = root / "Ling-3.3-Flash-oQ3h"
+    journal = output / ".ling-oqh.json"
+    started = Event()
+    finish = Event()
+
+    def quantize(_source, _output, _level, _group, progress, *_args, **_kwargs):
+        output.mkdir(mode=0o700)
+        journal.write_bytes(b"partial receipt")
+        started.set()
+        assert finish.wait(5)
+        progress("quantizing", 10.0)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
+    manager = OQManager([str(root)])
+    task = await manager.start_quantization(source, 3, hadamard=True)
+    worker = manager._active_tasks[task.task_id]
+    assert await asyncio.to_thread(started.wait, 5)
+    if timed_out:
+        wait_for = asyncio.wait_for
+
+        async def expire_immediately(awaitable, timeout):
+            assert timeout == 30.0
+            return await wait_for(awaitable, timeout=0)
+
+        monkeypatch.setattr(asyncio, "wait_for", expire_immediately)
+    cancel = asyncio.create_task(manager.cancel_quantization(task.task_id))
+    before_finish = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(before_finish.set_result, None)
+    await before_finish
+    try:
+        if timed_out:
+            assert await cancel
+            assert not worker.done()
+        assert not manager.remove_task(task.task_id)
+        assert manager.is_quantizing
+        with pytest.raises(ValueError, match="in progress|Another quantization"):
+            await manager.start_quantization(source, 3, hadamard=True)
+        assert journal.read_bytes() == b"partial receipt"
+    finally:
+        finish.set()
+        await worker
+        assert await cancel
+    assert task.status is QuantStatus.CANCELLED
+    assert journal.read_bytes() == b"partial receipt"
+    assert manager.remove_task(task.task_id)
 
 
 @pytest.mark.asyncio

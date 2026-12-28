@@ -2094,6 +2094,7 @@ class TestEnginePoolAsync:
         config = {
             "dspark_bundle_format": "namespaced_safetensors",
             "dspark_bundle_version": 1,
+            "text_config": {"gated_attention_proj_granularity_type": "head_wise"},
             "dspark_config": {
                 "architectures": ["LingV3ForCausalLMDSparkMLA"],
                 "target_layer_ids": [55, 63, 71],

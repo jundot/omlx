@@ -326,6 +326,27 @@ def test_sorted_small_route_sets_use_the_gather_gemv():
     assert mx.get_peak_memory() - base < 4 * out.nbytes
 
 
+def test_bailing_oqh_dense_preserves_verify_and_clamp():
+    from omlx.oqh import runtime
+    from omlx.oqh.modules import OqhLinear
+    from omlx.patches.bailing_moe_v3_vl.model import bailing_hybrid
+    from tests.test_bailing_hybrid_patch import _minimal_config
+
+    config = _minimal_config(hidden_size=256, intermediate_size=256)
+    mlp = bailing_hybrid.MLP(bailing_hybrid.ModelArgs.from_dict(config), swiglu_limit=2.0)
+    rng = np.random.default_rng(4)
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        proj = OqhLinear(256, 256, 3, 256)
+        proj.weight = mx.array(rng.integers(0, 2**32, proj.weight.shape, np.uint32))
+        proj.rscale = mx.full((256,), 0.1, mx.bfloat16)
+        proj.oqh_signs = mx.ones((1, 256), mx.bfloat16)
+        setattr(mlp, name, proj)
+    x = mx.array(rng.standard_normal((1, 3, 256)), mx.bfloat16)
+    expected = mlp(x, verify=True)
+    runtime._install_mlp(mlp)
+    assert mx.array_equal(mlp(x, verify=True), expected)
+
+
 @pytest.mark.parametrize("limit", [None, 2.0])
 def test_bailing_oqh_prefill_weighted_sum(monkeypatch, limit):
     from omlx.oqh import runtime
@@ -367,7 +388,12 @@ def test_bailing_oqh_prefill_weighted_sum(monkeypatch, limit):
         for m in (glu.gate_proj, glu.up_proj)
     )
     proj = glu.down_proj
-    activation = fast.act_pair_had(gate, up, proj.signs, proj.block, limit)
+    if limit is None:
+        activation = fast.act_pair_had(gate, up, proj.signs, proj.block)
+    else:
+        activation = proj.rotate(
+            mx.minimum(nn.silu(gate), limit) * mx.clip(up, -limit, limit)
+        )
     down = proj.matmul_rotated(activation, idx, sorted_indices=True)
     values = switch_layers._scatter_unsort(down, inv, ids.shape).squeeze(-2)
     expected = (values * scores[..., None]).sum(axis=-2).astype(x.dtype)
@@ -389,8 +415,7 @@ def test_bailing_oqh_prefill_weighted_sum(monkeypatch, limit):
     monkeypatch.setattr(m5_gather_qmm, "sorted_gather_qmm_rows", record_map)
     actual = moe(x)
     mx.eval(actual, expected)
-    if limit is None:
-        assert mapped == [(512, 4096), (512, 4096)]
+    assert mapped == [(512, 4096), (512, 4096)]
     assert len(calls) == 1
     routed, order, weights = calls[0]
     assert mx.array_equal(routed, down)
@@ -929,6 +954,43 @@ def _trellis_experts(rng, code, n, k, isign=None):
     if isign is not None:
         tensors["tq_isign"] = mats[0][0]["tq_isign"]
     return tensors, np.stack([m[1] for m in mats])
+
+
+def test_ling33_trellis_routed_experts_keep_the_swiglu_clamp():
+    from omlx.patches.bailing_moe_v3_vl.model import bailing_hybrid
+
+    rng = np.random.default_rng(7096)
+    hidden, inter = 256, 384
+    gu, dense_gu = _trellis_experts(
+        rng, "t3", 2 * inter, hidden, _sign_bits(rng, hidden)
+    )
+    down, dense_down = _trellis_experts(rng, "t3", hidden, inter)
+    weights = {
+        f"switch_mlp.{proj}.{name}": mx.array(tensor)
+        for proj, parts in (("gate_up_proj", gu), ("down_proj", down))
+        for name, tensor in parts.items()
+    }
+    limit = 2.0
+    model = nn.Module()
+    model.switch_mlp = switch_layers.SwitchGLU(hidden, inter, len(dense_gu))
+    model.switch_mlp.activation = bailing_hybrid.ClampedSwiGLU(limit)
+    install_load_hook()
+    model.load_weights(list(weights.items()), strict=True)
+
+    x = mx.array(rng.normal(0, 16, (1, 2, hidden)).astype(np.float32), mx.bfloat16)
+    routes = mx.array([[[1, 6], [6, 1]]], mx.uint32)
+    gu_rows = mx.einsum(
+        "bth,btkih->btki", x.astype(mx.float32), mx.array(dense_gu, mx.float32)[routes]
+    )
+    gate, up = mx.split(gu_rows, 2, axis=-1)
+    activated = mx.minimum(nn.silu(gate), limit) * mx.clip(up, -limit, limit)
+    want = mx.einsum(
+        "btki,btkhi->btkh", activated, mx.array(dense_down, mx.float32)[routes]
+    )
+    actual = model.switch_mlp(x, routes)
+    assert actual.shape == (1, 2, 2, hidden)
+    assert actual.dtype == mx.bfloat16
+    assert _rel(actual, want) < 0.015
 
 
 def _tiny_trellis_qwen(tmp_path, shared_code):

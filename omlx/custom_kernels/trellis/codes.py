@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import numpy as np
 
+TILE_SIZE = 16  # rows and columns
+TILE_VALUES = TILE_SIZE ** 2
 SPEC = {
     "t2": dict(kind="syav", KS=8, W=16),
     "t2p5": dict(kind="syav", KS=10, W=20),
@@ -238,7 +240,8 @@ def repack(words: np.ndarray, code: str, n: int, k: int) -> np.ndarray:
     """
     s = SPEC[code]
     nw = s["W"]
-    w = np.asarray(words, np.uint32).reshape(n // 16, k // 16, nw)
+    row_tiles, column_tiles = n // TILE_SIZE, k // TILE_SIZE
+    w = np.asarray(words, np.uint32).reshape(row_tiles, column_tiles, nw)
     if s["kind"] == "step":
         nf, nc, wc = 2 * s["F"], s["KS"] // 2, 2 * s["KS"]
         groups = [
@@ -251,10 +254,10 @@ def repack(words: np.ndarray, code: str, n: int, k: int) -> np.ndarray:
     order = [x for g in groups for x in g[:4]] + [x for g in groups for x in g[4:]]
     w = w[..., order]
     full = k // 512 * 32
-    head = w[:, :full].reshape(n // 16, k // 512, 32, nw // 4, 4)
-    tail = w[:, full:].reshape(n // 16, 1, -1, nw // 4, 4)
-    parts = [head.transpose(0, 1, 3, 2, 4).reshape(n // 16, -1)]
-    parts.append(tail.transpose(0, 1, 3, 2, 4).reshape(n // 16, -1))
+    head = w[:, :full].reshape(row_tiles, k // 512, 32, nw // 4, 4)
+    tail = w[:, full:].reshape(row_tiles, 1, -1, nw // 4, 4)
+    parts = [head.transpose(0, 1, 3, 2, 4).reshape(row_tiles, -1)]
+    parts.append(tail.transpose(0, 1, 3, 2, 4).reshape(row_tiles, -1))
     return np.ascontiguousarray(np.concatenate(parts, axis=1)).reshape(-1)
 
 
