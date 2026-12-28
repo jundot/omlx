@@ -12157,8 +12157,6 @@ class _OQRefineWriter:
         self.quantization = quantization
         self.pending: dict[str, dict[str, mx.array]] = {}
         self.last_layer: dict[str, int] = {}
-        self._read_name: str | None = None
-        self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
             if not key.endswith(".scales"):
                 continue
@@ -12181,12 +12179,9 @@ class _OQRefineWriter:
         return int(cfg["bits"]), int(cfg["group_size"])
 
     def read(self, base: str):
-        shard = self.weight_map[f"{base}.weight"]
-        if self._read_name != shard:
-            self._read_tensors = mx.load(str(self.output / shard))
-            self._read_name = shard
+        tensors = mx.load(str(self.output / self.weight_map[f"{base}.weight"]))
         parts = ("weight", "scales", "biases")
-        return tuple(self._read_tensors[f"{base}.{part}"] for part in parts)
+        return tuple(tensors[f"{base}.{part}"] for part in parts)
 
     def write(self, base: str, packed) -> None:
         shard = self.weight_map[f"{base}.weight"]
@@ -12209,8 +12204,6 @@ class _OQRefineWriter:
         pending = self.pending.pop(shard, None)
         if not pending:
             return
-        if self._read_name == shard:
-            self._read_name, self._read_tensors = None, {}
         path = self.output / shard
         tensors = mx.load(str(path))
         tensors.update(pending)
