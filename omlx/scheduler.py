@@ -5852,11 +5852,6 @@ class Scheduler:
         base_cap, cap, margin = self._prefill_abort_description()
         if cap <= 0:
             return n_tokens
-        # Try the full chunk first in speed mode; allow shrinking after reclaim.
-        if self._prefill_speed_priority:
-            min_chunk = n_tokens
-        else:
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
         current = self._current_usage_bytes()
         if (
             current
@@ -5869,9 +5864,10 @@ class Scheduler:
 
         # Predicted to breach — reclaim transients and re-measure once.
         current = Scheduler._reclaim_settled_headroom(self)
-        if self._prefill_speed_priority:
-            # Allow smaller chunks when the full chunk exceeds the safety cap.
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
+        # A final tail can be shorter than one throttle step.
+        min_chunk = max(
+            1, min(self._prefill_min_chunk_tokens, n_tokens), minimum_tokens
+        )
         min_transient = self._admission_transient_bound(
             min_chunk, kv_len, gathered_core=gathered_core
         )

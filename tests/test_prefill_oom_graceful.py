@@ -586,6 +586,27 @@ def test_guard_recovers_after_reclaim_frees_memory():
     assert n >= ns._prefill_min_chunk_tokens
 
 
+@pytest.mark.parametrize("speed", [False, True])
+def test_guard_prices_only_the_remaining_tail_after_reclaim(speed):
+    # After reclaim two tokens fit, but the normal 32-token step would not.
+    mib = 1024 * 1024
+    current = 9 * _GB - 16 * mib
+    ns = _throttle_ctx(
+        current=current,
+        hard=10 * _GB,
+        samples_bpt=8 * mib,
+        reclaim_to=9 * _GB - 128 * mib,
+    )
+    ns._prefill_speed_priority = speed
+    ns._fake_current = current
+    assert _guard_call(ns, 2, kv_len=260734) == 2
+
+    ns._fake_current = current
+    ns._prefill_transient_tracker._dense_history.observed_max_bytes = 256 * mib
+    with pytest.raises(PrefillMemoryExceededError):
+        _guard_call(ns, 2, kv_len=260734)
+
+
 # --------------------------------------------------------------------------
 # Scheduler._predicted_chunk_transient
 # --------------------------------------------------------------------------
