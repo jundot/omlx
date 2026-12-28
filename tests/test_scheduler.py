@@ -9985,7 +9985,10 @@ def test_freed_rows_go_only_when_that_lowers_the_peak(
     mx.synchronize()
     peak = mx.get_peak_memory() - before
     assert {c._keys.shape[0] for c in banks} == {rows - dropped}
-    assert peak < copies if dropped else peak <= copies + mib
+    if dropped:
+        assert peak < copies
+    else:
+        assert peak <= copies + mib
 
 
 def test_joining_small_layers_does_not_wait_for_them(monkeypatch):

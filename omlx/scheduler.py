@@ -1375,6 +1375,9 @@ class _EvalEachLayer(list):
         for i, layer in enumerate(list.__iter__(self)):
             yield layer
             _detach_finished_row([row[i] for row in self.finished], layer, pending)
+            if pending is None:
+                # Metal: the old bank is released only after the command buffer completes.
+                mx.synchronize()
         if pending is not None:
             pending.settle()
 
