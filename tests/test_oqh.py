@@ -1824,6 +1824,8 @@ def test_trellis_mistral_expert_offload(tmp_path):
     model.language_model = nn.Module()
     model.language_model.model = nn.Module()
     model.language_model.model.layers = [layer]
+    # The verify cap reads the depth a real LanguageModel sets in __init__.
+    model.language_model._omlx_mtp_depth = 3
     ref = loaded()
 
     full = sum(v.nbytes for v in weights.values())
@@ -1831,10 +1833,14 @@ def test_trellis_mistral_expert_offload(tmp_path):
     assert estimate_offload_admission_bytes(tmp_path, full, 0.5) == (
         shared + (full - shared) // 2
     )
-    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+    assert apply_moe_expert_offload(model, tmp_path, 0.5, mtp_resident=True) == 1
     off = layer.mlp.switch_mlp
     assert off.offloaded
     assert off.cache.capacity == count // 2
+    # A streamed backbone has to cap the MTP verify window at the row count the
+    # GDP async handoff skips; a wider one captures it inside the verify graph.
+    assert model.language_model._omlx_mtp_max_verify_rows == 8
+    assert model.language_model._omlx_mtp_row_exact_verify is True
     # Mistral's read/attention overlap and its shared cross-chunk prefill both
     # reach for these once `offloaded` is true; the paged path declines both.
     assert off.can_overlap((1, 8, 1, hidden), top_k) is False
