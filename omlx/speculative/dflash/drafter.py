@@ -254,7 +254,7 @@ class DFlashDrafter:
             len(jobs) == 1
             and self.sizes_verify
             and gen_batch is not None
-            and bg._grows_tree(gen_batch, state)
+            and bg._grows_tree(gen_batch, state, self.block_size)
         )
 
     def depth_controller_factory(self, gen_batch):
