@@ -2809,7 +2809,12 @@
     // Configure marked.js
     marked.use({
         breaks: true,
-        gfm: true
+        gfm: true,
+        tokenizer: {
+            // marked also strikes through text between single tildes, as in "3~5 people, 10~20 dollars".
+            // false runs its own rule, undefined matches nothing.
+            del: src => src.startsWith('~~') ? false : undefined
+        }
     });
     marked.use(OmlxMarkdownMath);
 
