@@ -196,3 +196,23 @@ def test_gathered_prefill_skips_dense_copy_above_threshold(monkeypatch, tensor_u
     assert dense_copies == 1
     assert packed_copies == 0
     assert bool(mx.array_equal(packed_out, dense_out))
+
+
+def test_native_sparse_gqa_ready_keeps_pure_metal_when_cpp_disabled(monkeypatch):
+    monkeypatch.setattr(attention_fast, "is_native_available", lambda: False)
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", True)
+    monkeypatch.setattr(qsa_fast, "_NAX_QSA_MAIN_DISABLED", False)
+    monkeypatch.setattr(qsa_nax, "nax_available", lambda: False)
+
+    for dtype in (mx.bfloat16, mx.float16):
+        assert qsa_fast._native_sparse_gqa_ready(
+            mx.zeros((1, 16, 32, 256), dtype=dtype), 2
+        )
+    assert not qsa_fast._native_sparse_gqa_ready(
+        mx.zeros((1, 24, 32, 256), dtype=mx.bfloat16), 2
+    )
+
+    monkeypatch.setattr(qsa_nax, "nax_available", lambda: True)
+    assert qsa_fast._native_sparse_gqa_ready(
+        mx.zeros((1, 24, 32, 256), dtype=mx.bfloat16), 2
+    )
