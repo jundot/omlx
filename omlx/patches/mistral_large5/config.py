@@ -4,6 +4,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+MAX_VERIFY_ROWS = 8
+
 _HYBRID_MIXER_SYMBOLS = {
     "M": "linear_attention",
     "*": "full_attention",

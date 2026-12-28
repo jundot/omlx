@@ -49,6 +49,7 @@ class TestMMLU:
 
     def test_extract_answer_no_match(self):
         assert self.bench.extract_answer("I don't know", {}) == ""
+        assert self.bench.extract_answer("Cannot be determined", {}) == ""
 
     def test_extract_answer_lowercase(self):
         assert self.bench.extract_answer("a", {}) == "A"

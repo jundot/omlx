@@ -13,6 +13,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...cache.paged_cache import resolve_block_extra_keys
 from ...custom_kernels.nax import is_nax_available
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
@@ -76,6 +77,7 @@ class _KeptContext:
     context: mx.array | tuple[mx.array, mx.array, mx.array]
     end: int
     dtype: mx.Dtype
+    cache_keys: tuple[Any, ...]
 
 
 @dataclass
@@ -435,21 +437,29 @@ class DFlashDrafter:
                 self._request_starts.setdefault(request_id, int(position))
 
     def prepare_request(
-        self, request_id: str, prompt_tokens: Sequence[int], cached: int
+        self,
+        request_id: str,
+        prompt_tokens: Sequence[int],
+        cached: int,
+        cache_keys: tuple[Any, ...] = (),
     ) -> int:
         """Restore the context of a prefix-cache hit from a finished request.
 
         Cached tokens skip prefill, so the drafter never sees their layer
-        captures. A kept request whose tokens match the first ``cached``
-        prompt tokens supplies the rows just before ``cached``. Returns the
-        number of restored rows. Only the first call per request counts: a
-        prefill resumed after a pause keeps what its first attempt captured.
+        captures. A kept request whose tokens and media match the first
+        ``cached`` prompt tokens supplies the rows just before ``cached``.
+        ``cache_keys`` are the request's prefix-cache keys; each one covers
+        all media before it, so the key at ``cached`` identifies them all.
+        Returns the number of restored rows. Only the first call per request
+        counts: a prefill resumed after a pause keeps what its first attempt
+        captured.
         """
         cached = int(cached)
         if cached <= 0 or request_id in self._request_starts:
             return 0
         self._request_starts[request_id] = cached
         prefix = list(prompt_tokens[:cached])
+        media = resolve_block_extra_keys(cached, *cache_keys)
         for key in reversed(self._kept):
             kept = self._kept[key]
             ctx_len = (
@@ -459,6 +469,8 @@ class DFlashDrafter:
             )
             start = kept.end - ctx_len
             if not start < cached <= kept.end or kept.tokens[:cached] != prefix:
+                continue
+            if resolve_block_extra_keys(cached, *kept.cache_keys) != media:
                 continue
             take = min(self.ring_slots, cached - start)
             offset = cached - start
@@ -502,7 +514,10 @@ class DFlashDrafter:
         self._bound_pending(row)
 
     def release_request(
-        self, request_id: str, tokens: Sequence[int] | None = None
+        self,
+        request_id: str,
+        tokens: Sequence[int] | None = None,
+        cache_keys: tuple[Any, ...] = (),
     ) -> None:
         """Forget a request; with its ``tokens``, keep its context for hits."""
         self._request_seeds.pop(request_id, None)
@@ -544,6 +559,7 @@ class DFlashDrafter:
             context=stored,
             end=end,
             dtype=ctx_dtype,
+            cache_keys=cache_keys,
         )
         while len(self._kept) > _KEPT_REQUESTS:
             self._kept.popitem(last=False)

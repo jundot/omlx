@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from omlx.custom_kernels.quant_matmul import fast
@@ -32,7 +33,9 @@ OTHER_SITES = pytest.mark.parametrize(
     [{"Origin": "https://attacker.example"}, {"Host": "attacker.example:8000"}],
 )
 
+from omlx import server
 from omlx.admin import routes as admin_routes
+from omlx.settings import GlobalSettings
 
 
 @pytest.fixture
@@ -220,6 +223,69 @@ def test_init_server_rejects_network_bind_without_api_key(tmp_path):
             api_key=None,
             global_settings=settings,
         )
+
+
+def test_init_server_starts_with_a_model_dir_it_may_not_stat(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server.app.middleware_stack = None
+    locked = tmp_path / "locked"
+    monkeypatch.setenv("HF_HUB_CACHE", str(locked / "hub"))
+    model_dirs = [str(tmp_path / "models"), str(locked / "models")]
+    locked.mkdir(mode=0o000)
+    try:
+        settings = GlobalSettings(base_path=tmp_path / "base")
+        settings.model.model_dirs = model_dirs
+        settings.ensure_directories()
+        server.init_server(model_dirs, global_settings=settings)
+        listed = [
+            asyncio.run(list_models(is_admin=True))
+            for list_models in (
+                admin_routes.list_hf_models,
+                admin_routes.list_oq_models,
+                admin_routes.list_upload_oq_models,
+            )
+        ]
+        with pytest.raises(HTTPException) as deleted:
+            asyncio.run(admin_routes.delete_hf_model("missing", is_admin=True))
+    finally:
+        locked.chmod(0o700)
+
+    assert listed == [
+        {"models": []},
+        {"models": [], "all_models": []},
+        {"oq_models": [], "all_models": []},
+    ]
+    assert deleted.value.status_code == 404
+    assert settings.model.model_dirs == [str(Path(d).resolve()) for d in model_dirs]
+    assert [
+        r.levelname
+        for r in caplog.records
+        if "Hugging Face cache unavailable" in r.getMessage()
+    ] == ["WARNING"]
+
+
+def test_init_server_skips_broken_symlinks_in_model_dirs(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server.app.middleware_stack = None
+    target = tmp_path / "unmounted"
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    broken = [str(link), str(link / "models"), str(loop)]
+    settings = GlobalSettings(base_path=tmp_path / "base")
+    settings.model.model_dirs = [str(tmp_path / "models"), *broken]
+
+    settings.ensure_directories()
+    server.init_server(settings.model.model_dirs, global_settings=settings)
+
+    assert not target.exists()
+    assert settings.model.model_dirs[1:] == broken
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    for path in broken:
+        assert any(path in w and "Broken symlink" in w for w in warnings)
 
 
 def test_main_wires_global_settings(module_entry):

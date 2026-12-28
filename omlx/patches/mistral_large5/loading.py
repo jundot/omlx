@@ -12,7 +12,12 @@ import mlx.nn as nn
 from ...custom_kernels.nax import is_nax_available
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
-from .compact import CompactSwitch, pack_available, prepare_compaction
+from .compact import (
+    RESTORE_MIN_TOKENS,
+    CompactSwitch,
+    pack_available,
+    prepare_compaction,
+)
 from .config import ModelConfig
 from .model import Model
 from .processing import load_processor
@@ -149,7 +154,7 @@ def load(
         language._omlx_prefill_scratch_bytes = (
             getattr(language, "_omlx_prefill_scratch_bytes", 0) + workspace
         )
-        language._omlx_prefill_scratch_min_tokens = 1
+        language._omlx_prefill_scratch_min_tokens = RESTORE_MIN_TOKENS
         logger.info("Compacted exact-zero MXFP4 experts in %d layers", len(packed))
     if not lazy:
         mx.eval(model.parameters())
