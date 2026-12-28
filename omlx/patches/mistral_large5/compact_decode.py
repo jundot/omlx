@@ -5,80 +5,27 @@ from functools import cache
 
 import mlx.core as mx
 
-_HEADER = r"""
-inline float fp4(uint q) {
-    // Place E2M1 in binary16, then compensate for the exponent bias.
-    const ushort bits = ushort(((q & 7u) << 9u) | ((q & 8u) << 12u));
-    return float(as_type<half>(bits) * half(16384));
-}
+from .kernels import MXFP4_SHARED_HEADER, mxfp4_shared_slots
 
-inline float e8m0(uint e) {
-    // Exponent byte zero represents 2^-127. The packer rejects 255.
-    return as_type<float>(e == 0u ? 0x400000u : e << 23u);
-}
-"""
-
-_UP = r"""
-    const uint lane = thread_position_in_grid.x & 31u;
-    const uint row = (thread_position_in_grid.x >> 5u) * 4u;
-    const uint slot = thread_position_in_grid.y;
-    const uint expert = ids[slot];
-    const uint start = uint(offsets[expert]);
-    const uint width = uint(offsets[expert + 1]) - start;
-    const uint dst = slot * (threads_per_grid.x / 8u) + row;
-    if (row >= width) {
-        if (lane == 0) {
-            for (uint j = 0; j < 4; ++j) act[dst + j] = bfloat(0.f);
-        }
-        return;
-    }
-
-    const uint token = slot / 10u;
-    float sums[4] = {};
-    for (uint p = lane; p < 96u; p += 32u) {
-        float a[16];
-        #pragma unroll
-        for (uint k = 0; k < 16; ++k) {
-            a[k] = float(x[token * 1536u + p * 16u + k]);
-        }
-        #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
-            const uint r = start + row + j;
-            const uint at = r * 192u + 2u * p;
-            float dot = 0.f;
-            #pragma unroll
-            for (uint k = 0; k < 16; k += 4) {
-                const uint v = weight[at + (k >> 3u)] >> ((k & 7u) * 4u);
-                dot += a[k] * fp4(v) + a[k + 1] * fp4(v >> 4u)
-                     + a[k + 2] * fp4(v >> 8u) + a[k + 3] * fp4(v >> 12u);
-            }
-            sums[j] += dot * e8m0(scales[r * 48u + (p >> 1u)]);
-        }
-    }
-    #pragma unroll
-    for (uint j = 0; j < 4; ++j) {
-        const float value = simd_sum(sums[j]);
-        if (lane == 0) {
-            // Match the BF16 stores between projection, clamp and square.
-            const float z = float(bfloat(value));
-            const float clamped = float(bfloat(16.f * tanh(z / 16.f)));
-            const float relu = clamped > 0.f ? clamped : 0.f;
-            act[dst + j] = bfloat(relu * relu);
-        }
-    }
-"""
-
-_DOWN = r"""
-    const uint lane = thread_position_in_grid.x & 31u;
-    const uint row = (thread_position_in_grid.x >> 5u) * 4u;
-    const uint slot = thread_position_in_grid.y;
-    const uint expert = ids[slot];
-    const uint start = uint(offsets[expert]);
-    const uint words = (uint(offsets[expert + 1]) - start) >> 3u;
-    const uint base = start * 192u + row * words;
+_HEADER = (
+    MXFP4_SHARED_HEADER
+    + r"""
+// ml5_mxfp4_rows for rows of a compact down-projection: a lane's sixteen columns are
+// the live ones of its original segment, and the scale is that segment's.
+template <int NS, int R>
+inline void ml5_compact_down(
+    const device bfloat* act, const device uint* weight, const device uint8_t* scales,
+    const device uint* segments, device bfloat* out, uint expert, uint base, uint words,
+    uint cap, uint row, uint lane, const thread uint* dst) {
     const uint scale_base = (expert * 1536u + row) * 224u;
-    float sums[4] = {};
-    // Lane and scale belong to the original segment, not its compact word.
+    float sums[NS][R];
+    uint from[NS];
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        from[t] = dst[t] * cap;
+        #pragma unroll
+        for (int j = 0; j < R; ++j) sums[t][j] = 0.f;
+    }
     for (uint p = lane; p < 448u; p += 32u) {
         const uint segment = segments[expert * 448u + p];
         const uint begin = segment & 65535u;
@@ -89,45 +36,93 @@ _DOWN = r"""
         const uint shift = (begin & 7u) * 4u;
         const uint q1 = min(q + 1u, words - 1u);
         const uint q2 = min(q + 2u, words - 1u);
-        const uint src = slot * uint(act_shape[1]) + begin;
-        float a[16];
+        float a[NS][16];
         uint ranks[16];
         #pragma unroll
         for (uint k = 0; k < 16; ++k) {
             const bool live = (mask & (1u << k)) != 0u;
             ranks[k] = popcount(mask & ((1u << k) - 1u));
-            a[k] = live ? float(act[src + ranks[k]]) : 0.f;
+            #pragma unroll
+            for (int t = 0; t < NS; ++t)
+                a[t][k] = live ? float(act[from[t] + begin + ranks[k]]) : 0.f;
         }
         #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
+        for (uint j = 0; j < uint(R); ++j) {
             const uint at = base + j * words;
             const uint w0 = weight[at + q];
             const uint w1 = weight[at + q1];
             const uint w2 = weight[at + q2];
             const uint lo = (w0 >> shift) | (shift ? w1 << (32u - shift) : 0u);
             const uint hi = (w1 >> shift) | (shift ? w2 << (32u - shift) : 0u);
-            float dot = 0.f;
-            // Preserve MLX's four-term groups even across gaps in the mask.
+            const float scale = ml5_e8m0(scales[scale_base + j * 224u + (p >> 1u)]);
+            float dot[NS];
+            #pragma unroll
+            for (int t = 0; t < NS; ++t) dot[t] = 0.f;
+            // mlx: products are summed in fours, also across gaps in the mask.
             #pragma unroll
             for (uint k = 0; k < 16; k += 4) {
-                float prod[4];
+                float d[4];
                 #pragma unroll
                 for (uint m = 0; m < 4; ++m) {
                     const uint rank = ranks[k + m];
-                    const uint v = (rank < 8u ? lo : hi) >> ((rank & 7u) * 4u);
-                    prod[m] = a[k + m] * fp4(v);
+                    d[m] = ml5_fp4((rank < 8u ? lo : hi) >> ((rank & 7u) * 4u));
                 }
-                dot += prod[0] + prod[1] + prod[2] + prod[3];
+                #pragma unroll
+                for (int t = 0; t < NS; ++t)
+                    dot[t] += a[t][k] * d[0] + a[t][k + 1] * d[1]
+                            + a[t][k + 2] * d[2] + a[t][k + 3] * d[3];
             }
-            sums[j] += dot * e8m0(scales[scale_base + j * 224u + (p >> 1u)]);
+            #pragma unroll
+            for (int t = 0; t < NS; ++t) sums[t][j] += dot[t] * scale;
         }
     }
     #pragma unroll
-    for (uint j = 0; j < 4; ++j) {
-        const float value = simd_sum(sums[j]);
-        if (lane == 0) out[slot * 1536u + row + j] = bfloat(value);
+    for (int t = 0; t < NS; ++t) {
+        #pragma unroll
+        for (uint j = 0; j < uint(R); ++j) {
+            const float value = simd_sum(sums[t][j]);
+            if (lane == 0u) out[dst[t] * 1536u + row + j] = bfloat(value);
+        }
     }
+}
 """
+)
+
+_SLOT = r"""
+    const uint lane = thread_position_in_grid.x & 31u;
+    const uint row = (thread_position_in_grid.x >> 5u) * uint(R);
+    const uint slot = thread_position_in_grid.y;
+    const uint expert = ids[slot];
+    const uint start = uint(offsets[expert]);
+    const uint width = uint(offsets[expert + 1]) - start;
+"""
+
+_UP = (
+    _SLOT
+    + r"""
+    const uint cap = threads_per_grid.x / (32u / uint(R));
+    #define CALL(NS) \
+        if (row < width) { \
+            ml5_shared_relu2<NS, 1536, R>( \
+                x, weight, scales, act, 16.f, start + row, cap, row, lane, dst); \
+        } else if (lane == 0u) { \
+            for (int t = 0; t < NS; ++t) \
+                for (uint j = 0; j < uint(R); ++j) act[dst[t] * cap + row + j] = bfloat(0.f); \
+        }
+"""
+    + mxfp4_shared_slots(4)
+)
+
+_DOWN = (
+    _SLOT
+    + r"""
+    const uint words = width >> 3u;
+    #define CALL(NS) ml5_compact_down<NS, R>( \
+        act, weight, scales, segments, out, expert, start * 192u + row * words, words, \
+        uint(act_shape[1]), row, lane, dst)
+"""
+    + mxfp4_shared_slots(2)
+)
 
 
 @cache
@@ -172,15 +167,18 @@ def decode(
         raise ValueError("Unsupported compact decode inputs")
     w1, s1, w2, s2, offsets, segments = tensors
     up, down = _kernels()
+    ids = indices.reshape(-1)
     (act,) = up(
-        inputs=[x, w1, s1, offsets, indices],
-        grid=(cap * 8, indices.size, 1),
+        inputs=[x, w1, s1, offsets, ids],
+        template=[("R", 2)],
+        grid=(cap * 16, indices.size, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(indices.size, cap)],
         output_dtypes=[mx.bfloat16],
     )
     (out,) = down(
-        inputs=[act, w2, s2, offsets, segments, indices],
+        inputs=[act, w2, s2, offsets, segments, ids],
+        template=[("R", 4)],
         grid=(1536 * 8, indices.size, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(batch, tokens, 10, 1536)],

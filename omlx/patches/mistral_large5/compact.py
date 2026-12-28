@@ -20,8 +20,8 @@ from .moe import (
     SwitchClampedReLU2MLP,
     _can_sum_routes,
     _combine_experts,
-    _sort_experts,
     clamped_relu2,
+    sum_slots,
 )
 
 _PREFILL_ROWS_PER_EXPERT = (16, 40, 64, 100)
@@ -287,14 +287,7 @@ class CompactSwitch(nn.Module):
                 self.segments,
             )
             y = decode(x, indices.astype(mx.uint32), bank, self.cap)
-            if not weighted_sum:
-                return y
-            if _sort_experts(indices) and _can_sum_routes(y, indices):
-                inv_order = mx.arange(indices.size, dtype=mx.uint32)
-                return quant_fast.moe_weighted_sum(
-                    y.reshape(-1, 1, 1536), inv_order, scores
-                )
-            return _combine_experts(y, scores)
+            return sum_slots(y, indices, scores) if weighted_sum else y
 
         if eligible and _prefill_plan(indices.size, experts) in self._checked_plans:
             return self._prefill(x, indices, scores, weighted_sum)

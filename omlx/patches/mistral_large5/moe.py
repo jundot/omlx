@@ -17,10 +17,13 @@ from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from .config import TextConfig
 from .kernels import (
+    SHARED_READ_ROWS,
     a8_or_none,
     clamped_relu2_fast,
     decode_exact_linear,
     mxfp4_relu2,
+    mxfp4_shared_down,
+    mxfp4_shared_relu2,
     mxfp4_w2_weighted_sum,
     project,
     wide_read_rms_norm,
@@ -68,6 +71,15 @@ def _can_sum_routes(y, indices):
     )
 
 
+def sum_slots(y, indices, scores):
+    """The weighted sum over each row's routes of ``y`` in routing order, as the
+    sorted and the unsorted expert paths round it."""
+    if _sort_experts(indices) and _can_sum_routes(y, indices):
+        order = mx.arange(indices.size, dtype=mx.uint32)
+        return quant_fast.moe_weighted_sum(y.reshape(-1, 1, y.shape[-1]), order, scores)
+    return _combine_experts(y, scores)
+
+
 class ClampedReLU2FeedForward(nn.Module):
     """Non-gated feed-forward network with tanh-clamped squared ReLU."""
 
@@ -97,6 +109,27 @@ def _can_fuse_relu2(x, indices, weight, scales, qparams):
         and scales.dtype == mx.uint8
         and weight.dtype == mx.uint32
         and mx.default_device() == mx.gpu
+    )
+
+
+def _can_share_reads(x, indices, w1, w2):
+    return (
+        x.ndim == 5
+        and 1 <= x.shape[0] * x.shape[1] <= SHARED_READ_ROWS
+        and x.shape[2:4] == (1, 1)
+        and x.dtype == mx.bfloat16
+        and indices.shape == (*x.shape[:2], 10)
+        and mx.default_device() == mx.gpu
+        and all(
+            type(w) is QuantizedSwitchLinear
+            and (w.group_size, w.bits, w.mode) == (32, 4, "mxfp4")
+            and "bias" not in w
+            and w.input_dims % 512 == 0
+            and w.output_dims % 2 == 0
+            and w.weight.dtype == mx.uint32
+            and w.scales.dtype == mx.uint8
+            for w in (w1, w2)
+        )
     )
 
 
@@ -134,6 +167,13 @@ class SwitchClampedReLU2MLP(nn.Module):
                 x, indices, w.weight, w.scales, (w.group_size, w.bits, w.mode)
             )
         )
+        if not self.training and _can_share_reads(x, indices, w, self.w2):
+            ids = indices.astype(mx.uint32)
+            h = mxfp4_shared_relu2(
+                x.reshape(-1, x.shape[-1]), w.weight, w.scales, ids, self.clamp_scale
+            )
+            y = mxfp4_shared_down(h, self.w2.weight, self.w2.scales, ids)
+            return sum_slots(y, indices, scores) if weighted_sum else y
         do_sort = not fused and _sort_experts(indices)
         idx = indices
         inv_order = None
