@@ -6130,7 +6130,7 @@ class Scheduler:
         store = getattr(self, "_boundary_snapshot_store", None)
         if store is not None and store.pending_bytes:
             floor = self._admission_transient_bound(
-                min_chunk, kv_len, gathered_core=gathered_core
+                min(min_chunk, requested), kv_len, gathered_core=gathered_core
             )
             needed = math.ceil(current + floor - (self._prefill_abort_cap() or target))
             if needed > 0:

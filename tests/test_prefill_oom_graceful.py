@@ -355,6 +355,33 @@ def test_boundary_writer_releases_before_chunk_sizing(recovered):
             _guard_call(ns, n, kv_len=260096)
 
 
+@pytest.mark.parametrize("recovered", [True, False])
+def test_boundary_writer_prices_only_the_remaining_tail(recovered):
+    mib = 1024**2
+    ns = _throttle_ctx(current=0, hard=10 * _GB, samples_bpt=8 * mib)
+    # A pending write can cover two tokens, but not the full throttle step.
+    ns._fake_current = ns._prefill_abort_cap() - 16 * mib
+    ns._current_usage_bytes = lambda: ns._fake_current
+
+    def finish(needed, *, timeout):
+        assert 0 < needed <= 78 * mib
+        if recovered:
+            ns._fake_current -= 78 * mib
+        return True
+
+    store = ns._boundary_snapshot_store = SimpleNamespace(
+        pending_bytes=78 * mib, wait_for_release=MagicMock(side_effect=finish)
+    )
+    n = _call(ns, 2, kv_len=260734)
+    store.wait_for_release.assert_called_once()
+    assert n == 2
+    if recovered:
+        assert _guard_call(ns, n, kv_len=260734) == 2
+    else:
+        with pytest.raises(PrefillMemoryExceededError):
+            _guard_call(ns, n, kv_len=260734)
+
+
 def test_boundary_writer_respects_the_observed_floor_and_completion_race():
     mib = 1024**2
     ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
