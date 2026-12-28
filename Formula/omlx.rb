@@ -106,7 +106,7 @@ class Omlx < Formula
 
             rm -f "${TMPDIR:-/tmp}/xcrun_db"
 
-          Otherwise install omlx without the custom kernels: brew install omlx
+          Otherwise install omlx without the custom kernels: brew install jundot/omlx/omlx
         EOS
       end
 

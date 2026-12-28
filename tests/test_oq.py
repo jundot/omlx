@@ -35,17 +35,20 @@ try:
     from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
 
     from omlx import oq_sensitivity
-    from omlx.patches import m5_gather_qmm
+    from omlx.patches import m5_gather_qmm, m5_gather_qmm_nax
     from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
     from omlx.patches.flint_decode import apply_flint_decode_patch
     from omlx.oqh import loading as oqh_loading
     from omlx.oqh.trellis import TrellisExperts
     from omlx.patches import mlx_vlm_qwen4_exp_compat
     from omlx.patches.bailing_moe_v3_vl import model as ling_vl
+    from omlx.patches.inkling2 import kernels as inkling2_kernels
+    from omlx.patches.inkling2.model import ExpertProj
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
     from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, set_mtp_active
     from omlx.patches.moe_expert_offload import apply_moe_expert_offload
     from omlx.patches.moe_offload_compat import moe_offload_compatibility
+    from omlx.utils import fast_attention, nax_attention
     from omlx.utils.model_loading import maybe_apply_pre_load_patches
     from tests.test_bailing_hybrid_patch import (
         _checkpoint_weights as _ling_checkpoint_weights,
@@ -12206,6 +12209,44 @@ class TestLayerFisherReferences:
             mx.ones((1, 64)), w, scales, biases, rhs_indices=mx.array([1])
         )
         assert out.shape == (1, 1, 64)
+
+    def test_inkling2_experts_have_a_gradient_on_m5(self, monkeypatch):
+        m5_gather_qmm.apply_m5_gather_qmm_workaround()
+        monkeypatch.setattr(m5_gather_qmm, "_nax_host", True)
+        monkeypatch.setattr(m5_gather_qmm_nax, "_checked", lambda *args: True)
+        spec = {"mode": "mxfp8", "group_size": 32, "bits": 8}
+        experts = ExpertProj(4, 64, 128, spec)
+        weight = mx.random.normal((4, 64, 128))
+        experts.weight, experts.scales = mx.quantize(weight, **spec)
+        x = mx.random.normal((64, 1, 128)).astype(mx.bfloat16)
+        rows = mx.arange(64, dtype=mx.uint32)
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            grad = mx.grad(lambda x: experts(x, rows // 16, True, (x, rows)).sum())(x)
+        assert mx.abs(grad).max().item() > 0
+
+    @pytest.mark.parametrize("family", ["inkling2", "mimo_v2"])
+    def test_m5_attention_has_a_gradient(self, monkeypatch, family):
+        for name in ("_nax_available", "_self_check_passed", "banded_check_passed"):
+            monkeypatch.setattr(nax_attention, name, lambda *args: True)
+        monkeypatch.setattr(
+            fast_attention, "_native_mixed_dims_supported", lambda *dims: False
+        )
+        q = mx.random.normal((1, 2, 16, 192)).astype(mx.bfloat16)
+        rel, sink = mx.zeros((1, 16, 2, 4), q.dtype), mx.zeros((1, 16, 2), q.dtype)
+
+        def attend(q):
+            v = q[..., :128]
+            if family == "inkling2":
+                return inkling2_kernels.banded_sink_attention(
+                    v, v, v, rel, sink, scale=0.1
+                )
+            return fast_attention._block_sdpa(
+                q, q, v, scale=0.1, mask="causal", sinks=None
+            )
+
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            grad = mx.grad(lambda q: attend(q).sum())(q)
+        assert mx.abs(grad).max().item() > 0
 
     def test_recorded_layer_inputs_do_not_see_later_appends(self):
         blocks = ResidualBlocks(1e-6)

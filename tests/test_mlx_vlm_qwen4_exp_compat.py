@@ -1903,6 +1903,33 @@ def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
     assert mx.array_equal(hidden[0], inputs[-1]).item()
 
 
+def test_qwen4_batched_expert_reads_finish_per_decode_and_mtp_forward(monkeypatch):
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    finished = []
+
+    def forward(self, inputs, *args, **kwargs):
+        reads = qwen4_language.moe_verify_gather.pending_reads.get()
+        if reads is not None:
+            reads.callback(finished.append, inputs.shape)
+        return SimpleNamespace(hidden_states=[])
+
+    monkeypatch.setattr(qwen4_language.Qwen3_5LanguageModel, "__call__", forward)
+    cache = model.make_cache()
+    tokens = mx.array([[2, 3, 4], [5, 6, 7]])
+    model(tokens, cache=cache)
+    assert finished == []
+    model(tokens[:, :1], cache=cache)
+    assert finished == [(2, 1)]
+    activation = model(tokens[:, :1], cache=cache, return_hidden=True)
+    assert activation.gdn_states.active
+    activation.gdn_states.abort()
+    verified = model(tokens, cache=cache, return_hidden=True, n_confirmed=1)
+    assert finished == [(2, 1), (2, 1), (2, 3)]
+    assert verified.gdn_states.active
+    verified.gdn_states.abort()
+
+
 def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
     """A Lightning MTP window of one row (activation, depth-0 cycle) has no draft
     to roll back: it must be the serial decode step, cache and all, and leave

@@ -173,6 +173,17 @@ def test_merge_reserves_append_without_changing_logical_width(backend):
         assert row.keys.shape[2] == row.offset
 
 
+def test_unread_offset_does_not_pile_up(backend):
+    cache = make(backend[1], [3, 5])
+    for _ in range(8):
+        x = mx.ones((2, 2, 1, 8), mx.bfloat16)
+        mx.eval(cache.update_and_fetch(x, x))
+        cache.trim(1)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache.offset)
+    assert graph.getvalue().count("Add") <= 1
+
+
 def test_finished_row_is_refilled_without_copying_the_bank(backend):
     stock, patched = backend
     lengths = [4000, 3990, 3999, 3000, 3998, 3997, 3996, 3995]

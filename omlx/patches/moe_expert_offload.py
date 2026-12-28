@@ -57,7 +57,7 @@ from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
-from . import qwen35_verify_qmm
+from . import moe_verify_gather, qwen35_verify_qmm
 from .mistral_large5.config import MAX_VERIFY_ROWS, TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
 from .mistral_large5.kernels import mxfp4_down, mxfp4_offload_relu2
@@ -458,7 +458,10 @@ class ExpertCache:
             self.warm = True
         else:
             self._allocate(self.full_capacity)
-        self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
+        layout = self._plans(0)
+        self.expert_bytes = sum(plan.nbytes for _, _, plan in layout)
+        self.fields = [(name, field) for name, field, _ in layout]
+        self.slabs = [(p.fd, p.offset, p.nbytes) for _, _, p in layout]
 
     def _allocate(self, capacity: int) -> None:
         """Replace the slots with ``capacity`` empty ones, dropping every expert."""
@@ -781,12 +784,25 @@ def _expert_route_chunks(
 class OffloadSwitchGLU(nn.Module):
     """SwitchGLU whose experts live in an :class:`ExpertCache`."""
 
+    _verify_dtype = None
+
     def __init__(
         self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
     ):
         super().__init__()
         self.cache = ExpertCache(glu, capacity, disk, floor)
         self.activation = glu.activation
+        dtype = glu.gate_proj["scales"].dtype
+        if not disk._per_expert and all(
+            moe_verify_gather.supported(glu[name], dtype) for name in _PROJS
+        ):
+            types = {np.uint32: mx.uint32, np.float16: mx.float16}
+            if all(
+                (plan.mx_view or types.get(plan.np_dtype))
+                == self.cache.resident[name][field].dtype
+                for name, field, plan in self.cache._plans(0)
+            ):
+                self._verify_dtype = dtype
         # Fetch/compute overlap in decode: the GPU stays busy while slow
         # reads of missing experts are pending.
         self._overlap = True
@@ -862,6 +878,18 @@ class OffloadSwitchGLU(nn.Module):
 
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
         c = self.cache
+        do_sort = _sorted_qmm(indices.size, c.n_experts)
+        reads = moe_verify_gather.pending_reads.get()
+        if (
+            reads is not None
+            and x.dtype == self._verify_dtype
+            and not c.warm
+            and not do_sort
+            and mx.default_device() == mx.gpu
+        ):
+            slots = self._schedule_reads(indices, reads)
+            if slots is not None:
+                return self._masked_gather(x, indices, slots)
         if (
             self._overlap
             and not c.warm
@@ -872,7 +900,6 @@ class OffloadSwitchGLU(nn.Module):
         c.ensure(indices)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
-        do_sort = _sorted_qmm(indices.size, c.n_experts)
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
@@ -968,6 +995,9 @@ class OffloadSwitchGLU(nn.Module):
         # set = batch x top_k) takes the no-sync fast path; larger calls pay
         # one readback to decide, and go expert-major only when the distinct
         # working set genuinely exceeds capacity.
+        reads = moe_verify_gather.pending_reads.get()
+        if reads is not None:
+            reads.settle()
         c = self.cache
         flat_i = indices.reshape(-1, indices.shape[-1])
         n_tok, k = flat_i.shape
@@ -983,30 +1013,6 @@ class OffloadSwitchGLU(nn.Module):
         out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
 
-
-class OffloadSwitchReLU2(OffloadSwitchGLU):
-    """Mistral latent experts with the shared slot and route scheduler."""
-
-    offloaded = True
-
-    def __init__(self, mlp: SwitchClampedReLU2MLP, capacity, disk, floor):
-        nn.Module.__init__(self)
-        self.train(mlp.training)
-        self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
-        self.clamp_scale = mlp.clamp_scale
-        self._overlap = True
-        layout = self.cache._plans(0)
-        self._fields = [(name, field) for name, field, _ in layout]
-        self._slabs = [(p.fd, p.offset, p.nbytes) for _, _, p in layout]
-
-    def can_overlap(self, shape, top_k):
-        """Check that the entire decode or verify block fits in resident slots."""
-        return (
-            not self.cache.warm
-            and (shape[1] == 1 or qwen35_verify_qmm.is_row_exact_armed())
-            and shape[0] * shape[1] * top_k <= self.cache.capacity
-        )
-
     def _start_reads(self, indices):
         if load_routes is None:
             return None
@@ -1014,13 +1020,23 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         decay = (c._calls + 1) % _SCORE_DECAY_EVERY == 0
         return load_routes(
             mx.contiguous(indices),
-            [c.resident[name][field] for name, field in self._fields],
-            self._slabs,
+            [c.resident[name][field] for name, field in c.fields],
+            c.slabs,
             c.slot_expert.tolist(),
             c.free,
             c.score.tobytes(),
             _SCORE_DECAY if decay else 1.0,
         )
+
+    def _schedule_reads(self, indices, reads):
+        batch = self._start_reads(indices)
+        if batch is None:
+            return None
+        slots, result = batch
+        reads.callback(self._finish_reads, slots, result)
+        mx.async_eval(slots)
+        reads.slots = slots
+        return slots
 
     def _finish_reads(self, slots, result):
         c = self.cache
@@ -1037,7 +1053,7 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
             c._allocate(c.capacity)
             raise
         if outcome is None:
-            raise ValueError("Invalid expert index")
+            raise ValueError("Invalid expert index or too many distinct experts")
         c._calls += 1
         c.hits += hits
         c.misses += misses
@@ -1045,17 +1061,60 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         if error:
             raise OSError(error, os.strerror(error))
 
+    def _gather_slots(self, x, slots):
+        c = self.cache
+        flat = slots.reshape(-1)
+        order = moe_verify_gather.pair_order(flat)
+
+        def project(name, inputs, per_row):
+            group, bits, _ = c.qparams[name]
+            return moe_verify_gather.gather_arrays(
+                *c.resident[name], group, bits, inputs, flat, per_row, order
+            )
+
+        rows = x.reshape(-1, x.shape[-1])
+        up = project("up_proj", rows, slots.shape[-1])
+        gate = project("gate_proj", rows, slots.shape[-1])
+        return project("down_proj", self.activation(up, gate), 1).reshape(
+            *slots.shape, -1
+        )
+
+    def _masked_gather(self, x, indices, slots):
+        c = self.cache
+        old = mx.take(c.map, mx.minimum(indices.astype(mx.uint32), c.n_experts - 1))
+        resident = self._gather_slots(x, old)
+        missing = old < 0
+        mx.async_eval(resident, missing)
+        loaded = self._gather_slots(x, mx.where(missing, slots, -1))
+        return mx.where(missing[..., None], loaded, resident)
+
+
+class OffloadSwitchReLU2(OffloadSwitchGLU):
+    """Mistral latent experts with the shared slot and route scheduler."""
+
+    offloaded = True
+
+    def __init__(self, mlp: SwitchClampedReLU2MLP, capacity, disk, floor):
+        nn.Module.__init__(self)
+        self.train(mlp.training)
+        self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
+        self.clamp_scale = mlp.clamp_scale
+        self._overlap = True
+
+    def can_overlap(self, shape, top_k):
+        """Check that the entire decode or verify block fits in resident slots."""
+        return (
+            not self.cache.warm
+            and (shape[1] == 1 or qwen35_verify_qmm.is_row_exact_armed())
+            and shape[0] * shape[1] * top_k <= self.cache.capacity
+        )
+
     def prepare_routes(self, indices, scores, expert_reads):
         """Schedule independent expert reads before attention."""
         expert_reads.settle()
-        batch = self._start_reads(indices)
-        if batch is None:
+        slots = self._schedule_reads(indices, expert_reads)
+        if slots is None:
             mx.async_eval(indices, scores)
-            return indices, scores, None
-        slots, result = batch
-        expert_reads.callback(self._finish_reads, slots, result)
-        mx.async_eval(slots)
-        expert_reads.slots = slots
         return indices, scores, slots
 
     def decode(self, shared_experts, ffn_input, x, indices, scores, slots):
