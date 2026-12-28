@@ -334,8 +334,8 @@ def select_blocks(
         output_shapes=[(rows, blocks)],
         output_dtypes=[mx.float32],
     )[0]
-    # The best of a row are among the best of its parts, each longer than topk.
-    parts = max(1, blocks // _PART_BLOCKS)
+    # The best of a row are among the best of its parts, which must each hold topk full blocks.
+    parts = max(1, blocks // max(_PART_BLOCKS, 2 * topk))
     launch = {
         "threadgroup": (_SELECT_THREADS, 1, 1),
         "output_dtypes": [mx.uint32],

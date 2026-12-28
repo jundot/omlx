@@ -1106,8 +1106,10 @@ def test_windows_past_the_budget_match_single_rows(monkeypatch, key_len):
     assert mx.array_equal(partial[:, :live], alone[:, :live]).item()
 
 
-@pytest.mark.parametrize("blocks", [2048, 50001])
-def test_selected_blocks_match_a_stable_sort(blocks):
+# The last case would leave a part of the first row one block short of TOPK.
+@pytest.mark.parametrize("blocks, part", [(2048, 12288), (50001, 12288), (1024, 512)])
+def test_selected_blocks_match_a_stable_sort(monkeypatch, blocks, part):
+    monkeypatch.setattr(qsa_rows, "_PART_BLOCKS", part)
     past, rows = blocks * RATIO - 2, 4
     queries = mx.random.normal((1, 4, rows, HEAD_DIM)).astype(mx.bfloat16)
     pooled = mx.random.normal((1, blocks, HEAD_DIM)).astype(mx.bfloat16)
