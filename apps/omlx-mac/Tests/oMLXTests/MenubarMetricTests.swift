@@ -187,7 +187,7 @@ final class MenubarMetricTests: XCTestCase {
 
     func testItemVisibilityPreferenceFallsBackToAlways() {
         let defaults = UserDefaults.standard
-        let key = MenubarMetricPrefs.liveVisibilityKey
+        let key = "test.itemVisibility.\(UUID().uuidString)"
         defer { defaults.removeObject(forKey: key) }
 
         defaults.removeObject(forKey: key)

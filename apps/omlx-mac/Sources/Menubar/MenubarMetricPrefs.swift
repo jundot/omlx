@@ -102,7 +102,6 @@ enum MenuBarItemVisibility: String, CaseIterable, Sendable {
 }
 
 extension Binding where Value == MenuBarItemVisibility? {
-    /// Joins an item's on/off value and its visibility rule; nil is off.
     init(isOn: Binding<Bool>, visibility: Binding<MenuBarItemVisibility>) {
         self.init(
             get: { isOn.wrappedValue ? visibility.wrappedValue : nil },
