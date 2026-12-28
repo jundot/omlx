@@ -21,6 +21,9 @@ from .kernels import (
     affine_decode_head,
     affine_q4_decode_head,
     decode_exact_linear,
+    draft_candidate_head,
+    draft_scan_rows,
+    draft_scan_supported,
     wide_read2_rms_norm,
 )
 from .moe import (
@@ -495,15 +498,68 @@ class LanguageModel(nn.Module):
         object.__setattr__(self, "_mtp_draft_lm_head", (head, bundle))
         return bundle
 
-    def _project_mtp_draft_logits(self, h: mx.array) -> mx.array:
+    def _get_mtp_draft_scan(self, width: int) -> tuple[mx.array, mx.array] | None:
+        """The head's one-bit copy for ``draft_candidate_head``, built on first use."""
+        head = self.lm_head
+        cached = self.__dict__.get("_mtp_draft_scan")
+        if cached is not None and cached[0] is head:
+            return cached[1]
+        scan = None
+        if (
+            head is not None
+            and type(head) is nn.QuantizedLinear
+            and head.mode == "affine"
+            and head.bits == 8
+            and head.group_size == 64
+            and head.weight.shape[0] >= 65536
+            and head.weight.shape[1] == width // 4
+            and head.scales.shape == (head.weight.shape[0], width // 64)
+            and head.biases.shape == head.scales.shape
+            and head.weight.dtype == mx.uint32
+            and head.scales.dtype == head.biases.dtype == mx.bfloat16
+            and "bias" not in head
+            and draft_scan_supported(head.weight.shape[0], width)
+        ):
+            chunks = []
+            for start in range(0, head.weight.shape[0], 32768):
+                rows = slice(start, start + 32768)
+                weight = mx.dequantize(
+                    head.weight[rows],
+                    head.scales[rows],
+                    head.biases[rows],
+                    group_size=head.group_size,
+                    bits=head.bits,
+                    mode=head.mode,
+                )
+                chunks.append(draft_scan_rows(weight))
+                mx.eval(chunks[-1])
+            scan = tuple(
+                mx.concatenate([chunk[i] for chunk in chunks], axis=0)
+                for i in range(2)
+            )
+            mx.eval(scan)
+        object.__setattr__(self, "_mtp_draft_scan", (head, scan))
+        return scan
+
+    def _project_mtp_draft_logits(
+        self, h: mx.array, candidates: bool = False
+    ) -> mx.array:
         if (
             not self.training
             and h.ndim == 3
             and 1 <= h.shape[0] * h.shape[1] <= 8
-            and h.shape[2] == 3072
             and mx.default_device() == mx.gpu
         ):
-            draft_head = self._get_mtp_draft_lm_head()
+            if candidates:
+                scan = self._get_mtp_draft_scan(h.shape[2])
+                if scan is not None:
+                    # Only the rows a one-bit scan ranks highest; -inf elsewhere.
+                    head = self.lm_head
+                    x = h.astype(mx.float32).reshape(1, -1, h.shape[2])
+                    return draft_candidate_head(
+                        x, head.weight, head.scales, head.biases, *scan
+                    ).reshape(*h.shape[:2], -1)
+            draft_head = self._get_mtp_draft_lm_head() if h.shape[2] == 3072 else None
             if draft_head is not None:
                 x = h.astype(mx.float32).reshape(1, -1, 3072)
                 return affine_q4_decode_head(x, *draft_head).reshape(*h.shape[:2], -1)
@@ -516,8 +572,15 @@ class LanguageModel(nn.Module):
         cache: list[Any] | None = None,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        candidates: bool = False,
     ) -> Any:
-        """Run one sequential MTP draft step and project logits via shared lm_head."""
+        """Run one sequential MTP draft step and project logits via shared lm_head.
+
+        ``candidates`` lets a step score only the head's likeliest rows for each
+        draft row and return ``-inf`` for the rest. A caller that draws the draft
+        from those logits as they are asks for it; one that masks or reweights
+        logits must not.
+        """
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
         out_h = self.mtp(h, input_ids, self.model.embed_tokens, cache)
@@ -526,8 +589,10 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_mtp_draft_logits(logits_src)
+        logits = self._project_mtp_draft_logits(logits_src, candidates)
         return (logits, out_h) if return_hidden else logits
+
+    mtp_forward._omlx_draft_candidates = True
 
     def rollback_speculative_cache(
         self,
