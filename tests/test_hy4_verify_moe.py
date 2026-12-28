@@ -19,7 +19,6 @@ from omlx.patches.hy_v4.layers import ClampedSwiGLU  # noqa: E402
 
 
 def test_dispatch_arms_only_short_non_row_exact_gpu_verify(monkeypatch):
-    monkeypatch.setattr(verify_dispatch, "_supported_gpu", lambda: True)
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     assert not verify_dispatch.eligible(4)
     try:
@@ -37,8 +36,8 @@ def test_dispatch_arms_only_short_non_row_exact_gpu_verify(monkeypatch):
 
 @pytest.fixture
 def fast_gpu():
-    if not mx.metal.is_available() or not verify_dispatch._supported_gpu():
-        pytest.skip("short Hy4 verify kernels require the validated MLX/Metal backend")
+    if not mx.metal.is_available():
+        pytest.skip("needs Metal")
     with mx.stream(mx.gpu):
         yield
 
@@ -48,6 +47,7 @@ def fast_gpu():
     [
         (3, 4, 64),
         (4, 4, 64),
+        (4, 4, 128),
         (5, 5, 64),
         (6, 6, 64),
         (6, 6, 32),
