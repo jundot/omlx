@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
+from omlx.cluster.planner import ModelLayout
 from omlx.exceptions import ModelBusyError
 
 
@@ -992,6 +993,85 @@ def test_a_thunderbolt_cable_the_cluster_cannot_use_is_named_before_activation(
     assert "self-assigned 169.254" in warning and "Wi-Fi" in warning
 
 
+def test_a_bridge_that_hides_the_rdma_ports_is_named_with_its_fix(monkeypatch):
+    def mac(name, port, octet):
+        return _interfaces(
+            name,
+            [(port, f"10.99.1.{octet}", 30), ("bridge0", f"10.99.0.{octet}", 30)],
+            rdma={port},
+            thunderbolt={port, "bridge0"},
+        )
+
+    monkeypatch.setattr(
+        routes,
+        "probe_host_interfaces",
+        lambda host: {
+            "127.0.0.1": mac("127.0.0.1", "en4", 1),
+            "studio.local": mac("studio.local", "en2", 2),
+        }[host],
+    )
+
+    fabric = routes._resolve_fabric(
+        ["127.0.0.1", "studio.local"],
+        verifier=lambda link: (link.source.interface == "bridge0", link.reason),
+    )
+
+    assert fabric["backend"] == "ring"
+    assert (
+        "The cluster uses the TCP ring instead of JACCL, because the RDMA "
+        "ports do not answer while the hosts reach each other over bridge0. "
+        "Turn the Thunderbolt Bridge off and give the Thunderbolt port itself "
+        "the address."
+    ) in fabric["warnings"]
+
+
+def test_autoconfigure_gives_the_third_mac_of_a_mesh_its_own_route_to_rank_zero(
+    monkeypatch,
+):
+    hosts = {
+        "127.0.0.1": ["10.0.1.1", "10.0.2.1"],
+        "studio.local": ["10.0.1.2", "10.0.3.2"],
+        "mini.local": ["10.0.2.3", "10.0.3.3"],
+    }
+    _readings(
+        monkeypatch,
+        {
+            host: _interfaces(
+                host, [("en4", ips[0], 24), ("en5", ips[1], 24)], rdma={"en4", "en5"}
+            )
+            for host, ips in hosts.items()
+        },
+    )
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda hosts: _no_links())
+    monkeypatch.setattr(routes, "probe_remote_host", lambda ssh, **_: None)
+
+    proposal = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_size_bytes": 40 * 1024**3,
+                "layer_count": 32,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(3)
+                ],
+                "hosts": [
+                    {"node_id": f"node-{index}", "ssh": host, "ips": [ips[0]]}
+                    for index, (host, ips) in enumerate(hosts.items())
+                ],
+            },
+        )
+        .json()
+    )
+
+    assert proposal["activation"]["backend"] == "jaccl"
+    routes_by_rank = [
+        host.get("coordinator_ip") for host in proposal["activation"]["hosts"]
+    ]
+    assert routes_by_rank == [None, None, "10.0.2.1"]
+
+
 def test_autoconfigure_rejects_an_invalid_manual_ip_before_planning():
     response = _client().post(
         "/admin/api/cluster/autoconfigure",
@@ -1318,6 +1398,67 @@ def test_a_peer_that_cannot_import_blocks_activation_with_its_fix(
     # The command has to survive to the page verbatim: a summary that names the
     # problem and hides the one-line fix sends the user back to the logs.
     assert issue["remediation"] == 'ssh studio.local "uv pip install mlx-vlm"'
+
+
+def test_autoconfigure_carries_the_probed_peer_interpreter_to_probe_and_activation(
+    monkeypatch, tmp_path
+):
+    peer_python = "/Users/x/.omlx/bin/omlx-cluster-python"
+    probed = []
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: ModelLayout(
+            source=str(path),
+            fixed_weight_bytes=1024**3,
+            layer_weight_bytes=(1024**3,) * 8,
+            supports_pipeline=True,
+        ),
+    )
+    monkeypatch.setattr(
+        routes,
+        "probe_remote_host",
+        lambda ssh, **_: {
+            "ok": True,
+            "runtime_compatible": True,
+            "status": {"runtime": {"python_executable": peer_python}},
+        },
+    )
+    monkeypatch.setattr(routes, "peer_import_issues", lambda hosts, **_: ())
+
+    def probe(deployment):
+        probed.append([host.python_executable for host in deployment.hosts])
+        return {"ok": False}
+
+    monkeypatch.setattr(routes, "run_cluster_performance_probe", probe)
+
+    body = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_path": str(tmp_path),
+                "layer_count": 8,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(2)
+                ],
+                "hosts": [
+                    {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.0.1.1"]},
+                    {"node_id": "node-1", "ssh": "studio.local", "ips": ["10.0.1.2"]},
+                ],
+                "detect_transports": False,
+                "measure_performance": True,
+            },
+        )
+        .json()
+    )
+
+    assert probed == [[None, peer_python]]
+    assert [host["python_executable"] for host in body["activation"]["hosts"]] == [
+        None,
+        peer_python,
+    ]
 
 
 @pytest.mark.parametrize("local_only", [False, True])

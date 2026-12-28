@@ -96,6 +96,7 @@ PARTIAL = CALL.partition("</｜DSML｜ parameter>")[0]
             "Checking. " + PARTIAL + Tokenizer.tool_call_end + PARTIAL,
             ("malformed", "incomplete"),
         ),
+        ("Checking. " + CALL.replace('name="get"', 'name=""'), ("malformed",)),
         (f"The tag `{Tokenizer.tool_call_start}` opens a call.", ()),
     ],
 )

@@ -27,6 +27,8 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.cache import RotatingKVCache
 
+from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+
 logger = logging.getLogger(__name__)
 
 
@@ -78,8 +80,11 @@ def restore_bonsai_quantized_modules(model: nn.Module) -> int:
 
 
 # Language models whose forward accepts ``skip_logits`` for cache-only prefill.
-_SKIP_LOGITS_MODEL_TYPES = frozenset(
-    {"qwen4_exp", "hy_v4_vl", "hy_v4_flash", "ernie5_5_moe"}
+_SKIP_LOGITS_MODEL_TYPES = (
+    frozenset(
+        {"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe", "deepseek_v41", "mistral_large5"}
+    )
+    | QWEN4_EXP_MODEL_TYPES
 )
 
 # M-RoPE language models whose layer caches are CacheLists (the position offset
@@ -143,6 +148,7 @@ class VLMModelAdapter(nn.Module):
         self._qwen4_step_text_positions = False
         # Full prompt ids for the next prefill call (see bind_prefill_prompt_ids).
         self._prefill_prompt_ids: Optional[List[int]] = None
+        self.suppress_token_ids: tuple[int, ...] = ()
 
     def release_resources(self) -> None:
         """Drop references to VLM-owned MLX arrays before engine teardown reclaim."""
@@ -190,6 +196,7 @@ class VLMModelAdapter(nn.Module):
         mtp_cache,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        **kwargs,
     ):
         return self._language_model.mtp_forward(
             hidden_states,
@@ -197,6 +204,7 @@ class VLMModelAdapter(nn.Module):
             mtp_cache,
             return_hidden=return_hidden,
             logits_keep=logits_keep,
+            **kwargs,
         )
 
     def make_mtp_cache(self):
@@ -446,13 +454,12 @@ class VLMModelAdapter(nn.Module):
         self._uid_text_positions.add(uid)
 
     def set_step_rope_deltas(self, deltas: mx.array, uids) -> None:
-        """Bind rope deltas for one decode/verify step; a text-proven batch-one
-        request keeps Qwen4's rank-two positions, others stay rank-three."""
+        """Bind rope deltas for one decode/verify step of active requests."""
         self._batch_rope_deltas = deltas
         uids = list(uids) if uids is not None else []
         self._qwen4_text_prefill_positions = False
-        self._qwen4_step_text_positions = bool(
-            len(uids) == 1 and uids[0] in self._uid_text_positions
+        self._qwen4_step_text_positions = len(uids) == 1 and (
+            uids[0] in self._uid_text_positions or uids[0] in self._uid_rope_deltas
         )
 
     def set_batch_rope_deltas(self, deltas: mx.array) -> None:
@@ -532,7 +539,7 @@ class VLMModelAdapter(nn.Module):
         if self._uses_minimax_m3_positions:
             return seq_positions
         if (
-            self.model_type == "qwen4_exp"
+            is_qwen4_exp_model_type(self.model_type)
             and qwen4_text_prefill_positions
             and batch_size == 1
         ):
@@ -581,6 +588,11 @@ class VLMModelAdapter(nn.Module):
             0,
         )
 
+    @property
+    def prefills_last_token(self) -> bool:
+        """Whether a prefill may run the last prompt token and return its scores."""
+        return getattr(self._language_model, "prefills_last_token", False)
+
     def prefetch_ple(self, next_ids: mx.array, current_ids: mx.array) -> None:
         """Forward the prompt loop's next-chunk notice to a language model that gathers ahead."""
         hook = getattr(self._language_model, "prefetch_ple", None)
@@ -592,6 +604,11 @@ class VLMModelAdapter(nn.Module):
         hook = getattr(self._language_model, "prefetch_engram", None)
         if hook is not None:
             hook(next_ids, current_ids, cache=cache)
+
+    @property
+    def bounds_prefill_pool(self) -> bool:
+        """Whether a prefill forward caps the buffer pool it fills."""
+        return getattr(self._language_model, "bounds_prefill_pool", False) is True
 
     def ple_gathers_ahead(self) -> bool:
         """Whether the language model gathers PLE rows one prefill chunk ahead."""
@@ -705,7 +722,7 @@ class VLMModelAdapter(nn.Module):
                 # scalar offset is the batch-one case the proof is bound to.
                 qwen4_text_prefill_positions = prefill_text_positions or (
                     step_text_positions
-                    and self.model_type == "qwen4_exp"
+                    and is_qwen4_exp_model_type(self.model_type)
                     and isinstance(offsets, (int, float))
                     and offsets >= _step_text_positions_min_context()
                 )
@@ -769,6 +786,13 @@ class VLMModelAdapter(nn.Module):
                     self._vlm_model._set_position_state(input_ids)
                 result = self._language_model(input_ids, cache=cache, **kwargs)
 
+        if self.suppress_token_ids and not skip_lm_head:
+            logits = (
+                result[0]
+                if isinstance(result, tuple)
+                else getattr(result, "logits", result)
+            )
+            logits[..., list(self.suppress_token_ids)] = -mx.inf
         if return_hidden and hasattr(result, "logits"):
             return result
         if hasattr(result, "logits"):

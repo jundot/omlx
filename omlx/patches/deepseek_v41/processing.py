@@ -1,15 +1,76 @@
 # SPDX-License-Identifier: MIT
 """DeepSeek V4.1 image geometry, packing and prompt encoding."""
 
+import bisect
 import json
 import math
+import threading
+import weakref
+from copy import deepcopy
 
 import mlx.core as mx
 import numpy as np
 from PIL import Image, ImageOps
 
+from ...utils.prefix_tokens import MIN_CHARS, PrefixTokenCache
+from ..ernie5_5.processing import TokenizedPrompt
 from .config import ModelConfig
+from .encoding import _literal_tokenizer, encode_messages
 from .tool_parser import parse_tool_call, tool_call_end, tool_call_start
+
+_RECENT_PROMPTS = 4
+_span_caches = weakref.WeakKeyDictionary()
+
+
+class _SpanTokenCache:
+    def __init__(self, backend):
+        self._plain, self._special_ids = _literal_tokenizer.__wrapped__(
+            backend,
+            backend.get_vocab_size(with_added_tokens=False),
+            len(backend.get_added_tokens_decoder()),
+        )
+        self._items = []
+        self._lock = threading.Lock()
+
+    def _encode(self, text):
+        return self._plain.encode(text, add_special_tokens=False).ids
+
+    def encode(self, prompt):
+        spans = prompt.special_spans
+        with self._lock:
+            items = list(self._items)
+        reused, ids, ends = 0, [], []
+        for text, old_spans, old_ids, old_ends in items:
+            shared = PrefixTokenCache._shared_chars(text, prompt)
+            count = min(
+                bisect.bisect_right(spans, shared, key=lambda span: span[1]),
+                len(old_spans),
+            )
+            if count > reused and spans[:count] == old_spans[:count]:
+                reused = count
+                ids, ends = old_ids[: old_ends[count - 1]], old_ends[:count]
+        cursor = spans[reused - 1][1] if reused else 0
+        for start, end in spans[reused:]:
+            if start > cursor:
+                ids += self._encode(prompt[cursor:start])
+            ids.append(self._special_ids[prompt[start:end]])
+            ends.append(len(ids))
+            cursor = end
+        if cursor < len(prompt):
+            ids += self._encode(prompt[cursor:])
+        if len(prompt) >= MIN_CHARS:
+            with self._lock:
+                self._items.insert(0, (prompt, spans, ids, ends))
+                del self._items[_RECENT_PROMPTS:]
+        return list(ids)
+
+
+def _span_cache(tokenizer):
+    backend = tokenizer.backend_tokenizer
+    cache = _span_caches.get(backend)
+    if cache is None:
+        cache = _span_caches.setdefault(backend, _SpanTokenCache(backend))
+    return cache
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
@@ -161,29 +222,31 @@ class Processor:
         continue_final_message=False,
         **kwargs,
     ):
-        from copy import deepcopy
-
-        from .encoding import encode_messages
-
-        messages = deepcopy(messages)
+        messages = [dict(message) for message in messages]
         if tools:
             if not messages or messages[0]["role"] != "system":
                 messages.insert(0, {"role": "system", "content": ""})
             messages[0]["tools"] = tools
-        if continue_final_message and messages and messages[-1]["role"] == "assistant":
+        continues = bool(
+            continue_final_message and messages and messages[-1]["role"] == "assistant"
+        )
+        if continues:
             messages[-1]["wo_eos"] = True
         mode = thinking_mode or ("thinking" if enable_thinking else "chat")
         prompt = encode_messages(
             messages, thinking_mode=mode, reasoning_effort=reasoning_effort
         )
-        header = "<｜Assistant｜>" + ("<think>" if mode == "thinking" else "</think>")
-        if not add_generation_prompt and prompt.endswith(header):
-            prompt = prompt[: -len(header)]
-        return (
-            self.tokenizer.encode(prompt, add_special_tokens=False)
-            if tokenize
-            else prompt
-        )
+        token_ids = _span_cache(self.tokenizer).encode(prompt)
+        header = ["<｜Assistant｜>", "<think>" if mode == "thinking" else "</think>"]
+        header_ids = self.tokenizer.convert_tokens_to_ids(header)
+        if (
+            not add_generation_prompt
+            and not continues
+            and token_ids[-len(header) :] == header_ids
+        ):
+            prompt = prompt[: -len("".join(header))]
+            token_ids = token_ids[: -len(header)]
+        return token_ids if tokenize else TokenizedPrompt(prompt, token_ids)
 
     def __call__(self, text=None, images=None, audio=None, videos=None, **kwargs):
         if audio is not None or videos is not None:
@@ -191,7 +254,7 @@ class Processor:
         texts = [text] if isinstance(text, str) else text
         if len(texts) != 1:
             raise ValueError("Prepare each V4.1 prompt independently before batching")
-        ids = self.tokenizer.encode(texts[0], add_special_tokens=False)
+        ids = list(texts[0].token_ids)
         images = [] if images is None else images
         if ids.count(self.config.image_token_id) != len(images):
             raise ValueError("Image placeholder count does not match image count")
@@ -224,8 +287,6 @@ class Processor:
 
 def format_messages(messages, num_images):
     """Preserve text/image interleaving, retaining placeholders for decoded PIL inputs."""
-    from copy import deepcopy
-
     output, ranges, seen = deepcopy(messages), [], 0
     for i, message in enumerate(output):
         content = message.get("content")

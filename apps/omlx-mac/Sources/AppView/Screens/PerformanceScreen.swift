@@ -262,6 +262,16 @@ private struct MemoryLifecycleSection: View {
                 )
             }
             Row(
+                label: String(localized: "performance.memory.single_model_mode",
+                              defaultValue: "Keep One Model Loaded",
+                              comment: "Row label for single model mode toggle"),
+                sublabel: String(localized: "performance.memory.single_model_mode.sub",
+                                 defaultValue: "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
+                                 comment: "Sublabel for single model mode toggle")
+            ) {
+                RowSwitch(isOn: $vm.singleModelMode)
+            }
+            Row(
                 label: String(localized: "performance.memory.model_fallback",
                               defaultValue: "Model Fallback",
                               comment: "Row label for model fallback toggle"),

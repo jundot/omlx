@@ -52,6 +52,39 @@ class TestAudioToWavBytes:
         samples, _ = _read_wav(wav)
         assert len(samples) == 2
 
+    def test_stereo_keeps_two_channels(self):
+        left = np.linspace(-0.5, 0.5, 6, dtype=np.float32)
+        right = np.linspace(0.5, -0.5, 6, dtype=np.float32)
+        audio = np.stack([left, right], axis=1)
+        wav = audio_to_wav_bytes(audio, 48000)
+        buf = io.BytesIO(wav)
+        with wave.open(buf, "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getnframes() == 6
+            frames = wf.readframes(6)
+        samples = np.frombuffer(frames, dtype=np.int16).reshape(6, 2)
+        np.testing.assert_allclose(samples[:, 0], left * 32767, atol=1)
+        np.testing.assert_allclose(samples[:, 1], right * 32767, atol=1)
+
+    def test_channels_first_stereo_keeps_two_channels(self):
+        audio = np.stack(
+            [
+                np.linspace(-0.5, 0.5, 6, dtype=np.float32),
+                np.linspace(0.5, -0.5, 6, dtype=np.float32),
+            ]
+        )
+        wav = audio_to_wav_bytes(audio, 48000)
+        buf = io.BytesIO(wav)
+        with wave.open(buf, "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getnframes() == 6
+
+    def test_empty_stereo_writes_empty_wav(self):
+        wav = audio_to_wav_bytes(np.zeros((0, 2), dtype=np.float32), 48000)
+        with wave.open(io.BytesIO(wav), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getnframes() == 0
+
     def test_clipping(self):
         audio = np.array([2.0, -2.0], dtype=np.float32)
         wav = audio_to_wav_bytes(audio, 24000)

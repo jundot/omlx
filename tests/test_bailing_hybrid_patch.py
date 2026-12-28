@@ -14,7 +14,12 @@ from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 from mlx_lm.utils import load_model
 
-from omlx.oq import quantize_oq_streaming
+from omlx.oq import (
+    _OQE_CALIB_DATASET,
+    _collect_imatrix_from_model,
+    quantize_oq_streaming,
+)
+from omlx.patches.bailing_hybrid.kda_decode import bailing_kda_decode_step
 from omlx.patches.mlx_lm_mtp import batch_generator, set_mtp_active, set_mtp_depth
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
@@ -996,3 +1001,316 @@ def test_oq_preserves_ling_mtp_head(tmp_path, mtp_active):
     model, _ = load_model(output, strict=True)
     assert type(model.mtp[0].eh_proj) is nn.Linear
     assert isinstance(model.mtp[0].mlp.switch_mlp.gate_proj, QuantizedSwitchLinear)
+
+
+def test_oqe_calibrates_mtp_head_on_the_served_hidden(mtp_active, monkeypatch):
+    bailing_hybrid = _load_patch_module()
+    config = _mtp_config()
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+    tokens = mx.random.randint(0, 100, (2, 12), key=mx.random.key(7))
+    _, served = model(tokens, return_hidden=True)
+    seen = []
+    head = bailing_hybrid.MTPLayer.__call__
+
+    def record(self, h, *args):
+        seen.append(h)
+        return head(self, h, *args)
+
+    monkeypatch.setattr(bailing_hybrid.MTPLayer, "__call__", record)
+    monkeypatch.setattr("omlx.oq._load_calibration_data", lambda *a, **kw: tokens)
+    _collect_imatrix_from_model(
+        model,
+        object(),
+        config,
+        calib_dataset=_OQE_CALIB_DATASET,
+        num_samples=2,
+        seq_length=12,
+    )
+    assert mx.allclose(
+        mx.concatenate(seen), served[:, :-1], rtol=1e-5, atol=1e-6
+    ).item()
+
+
+def test_kda_fused_in_proj_matches_unfused_and_preserves_parameters(mtp_active):
+    bailing_hybrid = _load_patch_module()
+    mx.random.seed(17)
+    config = _minimal_config(
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        kv_lora_rank=16,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=8,
+        v_head_dim=16,
+        short_conv_kernel_size=4,
+        kda_safe_gate=True,
+        kda_lower_bound=-5.0,
+        num_nextn_predict_layers=1,
+    )
+    args = bailing_hybrid.ModelArgs.from_dict(config)
+
+    def quant_pred(_p, m):
+        return isinstance(m, nn.Linear) and m.weight.shape[-1] % 64 == 0
+
+    fused_model = bailing_hybrid.Model(args)
+    nn.quantize(fused_model, group_size=64, bits=8, class_predicate=quant_pred)
+    fused_model.eval()
+    mx.eval(fused_model.parameters())
+    params_before = {
+        k: (v.shape, v.dtype, mx.array(v))
+        for k, v in tree_flatten(fused_model.parameters())
+    }
+
+    ref_model = bailing_hybrid.Model(args)
+    nn.quantize(ref_model, group_size=64, bits=8, class_predicate=quant_pred)
+    ref_model.load_weights([(k, v) for k, (_, _, v) in params_before.items()])
+    ref_model.eval()
+    mx.eval(ref_model.parameters())
+    for layer in ref_model.layers:
+        if not layer.is_global:
+            layer.attention._fused_in_proj = lambda _x: None
+
+    prompt = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
+    verify_ids = mx.array([[7, 8, 9]], dtype=mx.int32)
+    follow_ids = (
+        mx.array([[10]], dtype=mx.int32),
+        mx.array([[11]], dtype=mx.int32),
+    )
+
+    for accepted in (0, 1):
+        c_fused = fused_model.make_cache()
+        c_ref = ref_model.make_cache()
+
+        assert mx.allclose(
+            fused_model(prompt, cache=c_fused),
+            ref_model(prompt, cache=c_ref),
+            rtol=1e-4,
+            atol=1e-4,
+        ).item()
+        assert mx.allclose(
+            fused_model(verify_ids, cache=c_fused, n_confirmed=1),
+            ref_model(verify_ids, cache=c_ref, n_confirmed=1),
+            rtol=1e-4,
+            atol=1e-4,
+        ).item()
+        assert fused_model.mtp_partial_rollback(c_fused, accepted, num_drafts=2)
+        assert ref_model.mtp_partial_rollback(c_ref, accepted, num_drafts=2)
+        for step_ids in follow_ids:
+            assert mx.allclose(
+                fused_model(step_ids, cache=c_fused),
+                ref_model(step_ids, cache=c_ref),
+                rtol=1e-4,
+                atol=1e-4,
+            ).item()
+
+    kda = fused_model.layers[0].attention
+    assert kda._fused_in_bank is not None
+    params_after = dict(tree_flatten(fused_model.parameters()))
+    assert set(params_after) == set(params_before)
+    for key, (shape, dtype, expected) in params_before.items():
+        actual = params_after[key]
+        assert (actual.shape, actual.dtype) == (shape, dtype)
+        assert mx.array_equal(actual, expected).item()
+
+    x = mx.random.normal((1, 2, 64), key=mx.random.key(31))
+    before_q = kda._fused_in_proj(x)[0][..., :64]
+    kda.q_proj.weight = mx.zeros_like(kda.q_proj.weight)
+    kda.q_proj.biases = mx.zeros_like(kda.q_proj.biases)
+    after_q = kda._fused_in_proj(x)[0][..., :64]
+    assert not mx.allclose(before_q, after_q).item()
+    assert mx.allclose(after_q, kda.q_proj(x), rtol=1e-4, atol=1e-4).item()
+
+    kda.b_proj = nn.QuantizedLinear.from_linear(
+        nn.Linear(64, 2, bias=False), group_size=64, bits=4
+    )
+    assert kda._fused_in_proj(x) is None
+    assert kda._fused_in_bank is None
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="needs Metal",
+)
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_bailing_kda_decode_step_metal_matches_reference(batch_size):
+    bailing_hybrid = _load_patch_module()
+    heads, hd = 4, 128
+    qkv = heads * hd
+    config = _minimal_config(
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=heads,
+        num_key_value_heads=heads,
+        head_dim=hd,
+        kv_lora_rank=64,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=32,
+        v_head_dim=64,
+        short_conv_kernel_size=4,
+        kda_safe_gate=True,
+        kda_lower_bound=-5.0,
+    )
+    args = bailing_hybrid.ModelArgs.from_dict(config)
+    layer = bailing_hybrid.LinearAttention(args, layer_idx=0)
+    layer.A_log = mx.random.normal((heads,), key=mx.random.key(11)) * 0.2
+    layer.dt_bias = mx.random.normal((qkv,), key=mx.random.key(12)) * 0.1
+    layer.o_norm.weight = mx.random.uniform(
+        0.5, 1.5, (hd,), key=mx.random.key(13)
+    ).astype(mx.bfloat16)
+    for conv in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d):
+        conv.weight = conv.weight.astype(mx.bfloat16)
+    mx.eval(layer.parameters())
+
+    pts = [qkv, 2 * qkv, 3 * qkv, 4 * qkv, 5 * qkv]
+
+    def run_ref(p, st):
+        x_q, x_k, x_v, f, g, beta = mx.split(p, pts, axis=-1)
+        out_r, next_st = layer._process_chunk(x_q, x_k, x_v, f, beta, st, None, None)
+        y_r = layer.o_norm(out_r, g.reshape(batch_size, p.shape[1], heads, hd)).reshape(
+            batch_size, p.shape[1], qkv
+        )
+        return y_r, next_st
+
+    def run_fused(p, st, compute_y=True):
+        return bailing_kda_decode_step(
+            p,
+            layer.q_conv1d.weight,
+            layer.k_conv1d.weight,
+            layer.v_conv1d.weight,
+            layer.A_log,
+            layer.dt_bias,
+            layer.o_norm.weight if compute_y else None,
+            st,
+            heads=heads,
+            head_dim=hd,
+            norm_eps=layer.o_norm.eps,
+            lower_bound=layer.lower_bound,
+            compute_y=compute_y,
+        )
+
+    state_ref = (None, None, None, None)
+    state_fused = (None, None, None, None)
+    prev_state_ref = (None, None, None, None)
+    prev_state_fused = (None, None, None, None)
+
+    for step, tokens in enumerate((1, 3, 4, 8)):
+        proj = (
+            mx.random.normal(
+                (batch_size, tokens, 5 * qkv + heads),
+                key=mx.random.key(20 + 10 * batch_size + step),
+            )
+            * 0.2
+        ).astype(mx.bfloat16)
+        y_ref, state_ref = run_ref(proj, state_ref)
+        res = run_fused(proj, state_fused, compute_y=True)
+        assert res is not None
+        y_f, state_fused = res
+        mx.eval(y_ref, y_f, *state_ref, *state_fused)
+        assert mx.allclose(y_f, y_ref, rtol=1e-2, atol=2e-2).item()
+        for sr, sf in zip(state_ref, state_fused):
+            assert mx.allclose(sf, sr, rtol=1e-3, atol=1e-3).item()
+
+        if tokens > 1:
+            for keep in dict.fromkeys((1, tokens - 1)):
+                _, st_ref_k = run_ref(proj[:, :keep], prev_state_ref)
+                rep = run_fused(proj[:, :keep], prev_state_fused, compute_y=False)
+                assert rep is not None and rep[0] is None
+                st_f_k = rep[1]
+                for sr, sf in zip(st_ref_k, st_f_k):
+                    assert mx.allclose(sf, sr, rtol=1e-3, atol=1e-3).item()
+                for follow in range(2):
+                    f_proj = (
+                        mx.random.normal(
+                            (batch_size, 1, 5 * qkv + heads),
+                            key=mx.random.key(200 + 20 * step + 4 * keep + follow),
+                        )
+                        * 0.2
+                    ).astype(mx.bfloat16)
+                    fy_ref, st_ref_k = run_ref(f_proj, st_ref_k)
+                    f_res = run_fused(f_proj, st_f_k, compute_y=True)
+                    assert f_res is not None
+                    fy_f, st_f_k = f_res
+                    mx.eval(fy_ref, fy_f, *st_ref_k, *st_f_k)
+                    assert mx.allclose(fy_f, fy_ref, rtol=1e-2, atol=2e-2).item()
+        prev_state_ref = state_ref
+        prev_state_fused = state_fused
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="needs Metal",
+)
+@pytest.mark.parametrize("accepted", [None, 0, 2])
+def test_kda_fused_decode_model_matches_reference_with_rollback(
+    accepted, mtp_active, monkeypatch
+):
+    bailing_hybrid = _load_patch_module()
+    mx.random.seed(19)
+    config = _mtp_config(
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        head_dim=128,
+        short_conv_kernel_size=4,
+        kda_safe_gate=True,
+        kda_lower_bound=-5.0,
+    )
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+
+    def quant_pred(_p, m):
+        return isinstance(m, nn.Linear) and m.weight.shape[-1] % 64 == 0
+
+    nn.quantize(model, group_size=64, bits=8, class_predicate=quant_pred)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    mx.eval(model.parameters())
+
+    prompt = mx.array([[3, 5, 7, 9, 11, 13, 15, 17, 19, 21]], dtype=mx.int32)
+    block = mx.array([[23, 29, 31, 37]], dtype=mx.int32)
+
+    def run():
+        cache = model.make_cache()
+        model(prompt, cache=cache)
+        if accepted is None:
+            outputs = [model(block[:, :1], cache=cache), model(block, cache=cache)]
+        else:
+            model(block, cache=cache, return_hidden=True, n_confirmed=1)
+            assert model.mtp_partial_rollback(cache, accepted, num_drafts=3)
+            outputs = [
+                model(mx.array([[tok]], dtype=mx.int32), cache=cache)
+                for tok in (41, 43)
+            ]
+        states = [
+            s
+            for c in cache
+            if not isinstance(c, bailing_hybrid.KVCache)
+            for s in c.cache
+        ]
+        mx.eval(outputs, states)
+        return outputs, states
+
+    calls = []
+    real_step = bailing_hybrid.bailing_kda_decode_step
+
+    def counted_step(*args, **kwargs):
+        calls.append(kwargs.get("compute_y", True))
+        return real_step(*args, **kwargs)
+
+    monkeypatch.setattr(bailing_hybrid, "bailing_kda_decode_step", counted_step)
+    fused = run()
+    assert True in calls
+    if accepted is not None:
+        assert False in calls
+
+    monkeypatch.setattr(bailing_hybrid, "bailing_kda_decode_step", lambda *a, **k: None)
+    reference = run()
+
+    for actual, expected in zip(fused[0] + fused[1], reference[0] + reference[1]):
+        assert actual.shape == expected.shape
+        assert mx.allclose(actual, expected, rtol=2e-2, atol=2e-2).item()

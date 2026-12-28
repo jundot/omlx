@@ -29,6 +29,7 @@ from functools import cache
 import mlx.core as mx
 import mlx.nn as nn
 
+from . import live_rows
 from .moe_verify_gather import _GROUP_SIZES, _HEADER, qmv_fast_layout
 
 logger = logging.getLogger(__name__)
@@ -370,7 +371,8 @@ def unrolled_tile_verified(shape: tuple, run, weights: list, bits: int, group_si
     verdict = _UNROLLED_VERDICTS.get(shape)
     if verdict is None:
         x = (mx.random.normal((rows, k), key=mx.random.key(rows)) * 0.5).astype(dtype)
-        got = run(x)
+        with live_rows.paused():
+            got = run(x)
         want = [
             mx.concatenate(
                 [
@@ -407,9 +409,19 @@ def _header(bits: int, group_size: int, fast: bool, unrolled: bool = False) -> s
     )
 
 
+_TILE_ROW = "int(threadgroup_position_in_grid.y) * ROWS"
+
+
+def _launch_rows(launch):
+    groups = launch["grid"][1] // launch["threadgroup"][1]
+    return groups * live_rows.template_rows("ROWS")(launch)
+
+
 @cache
 def _kernel(bits: int, group_size: int, fast: bool, unrolled: bool = False):
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row=_TILE_ROW,
+        rows=_launch_rows,
         name=f"omlx_row_exact_qmv_b{bits}_gs{group_size}_{int(fast)}" + ("_u" if unrolled else ""),
         input_names=["x", "w", "scales", "biases"],
         output_names=["y"],
@@ -423,7 +435,9 @@ def _group_kernel(bits: int, group_size: int, fast: bool, count: int, unrolled: 
     inputs = ["x"]
     for i in range(count):
         inputs += [f"w{i}", f"scales{i}", f"biases{i}"]
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row=_TILE_ROW,
+        rows=_launch_rows,
         name=f"omlx_row_exact_qmv_group{count}_b{bits}_gs{group_size}_{int(fast)}"
         + ("_u" if unrolled else ""),
         input_names=inputs,
@@ -502,11 +516,12 @@ class _Plan:
         k = int(x.shape[-1])
         n = int(linear.weight.shape[0])
         bits = int(linear.bits)
+        group_size = int(linear.group_size)
         fast = qmv_fast_layout(k, n, bits)
         rows_per_group, rps = _launch_geometry(bits, fast, n, rows, k)
         self.padding = -rows % rows_per_group
         padded_rows = rows + self.padding
-        self.kernel = _kernel(bits, int(linear.group_size), fast)
+        self.kernel = _kernel(bits, group_size, fast)
         self.template = [
             ("T", x.dtype),
             ("K_SIZE", k),
@@ -522,6 +537,42 @@ class _Plan:
         self.output_shapes = [(padded_rows, n)]
         self.output_dtypes = [x.dtype]
         self.bias = "bias" in linear
+        if fast and rows_per_group > 1 and unrolled_tile_ok(bits, rps, rows_per_group):
+            unrolled = _kernel(bits, group_size, True, True)
+            shape = (
+                "single",
+                bits,
+                group_size,
+                k,
+                n,
+                rows_per_group,
+                rps,
+                x.dtype,
+            )
+            probe_grid = (32, 2, self.grid[2])
+            probe_shapes = [(rows_per_group, n)]
+
+            def run(probe):
+                return unrolled(
+                    inputs=[probe, linear.weight, linear.scales, linear.biases],
+                    template=self.template,
+                    grid=probe_grid,
+                    threadgroup=(32, 2, 1),
+                    output_shapes=probe_shapes,
+                    output_dtypes=self.output_dtypes,
+                )
+
+            if unrolled_tile_verified(
+                shape,
+                run,
+                [(linear.weight, linear.scales, linear.biases)],
+                bits,
+                group_size,
+                rows_per_group,
+                k,
+                x.dtype,
+            ):
+                self.kernel = unrolled
 
 
 def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:

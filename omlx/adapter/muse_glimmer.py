@@ -29,6 +29,7 @@ import logging
 import re
 from typing import Any
 
+from ..api.tool_calling import _union_keyword_types
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import (
     OutputParserFinalizeResult,
@@ -208,6 +209,17 @@ class _MuseChannelSplitter:
         return stream, visible
 
 
+def _normalize_tool_name(name: str, registered: dict[str, dict[str, Any]]) -> str:
+    if name in registered:
+        return name
+    head, _, tail = name.partition(".")
+    if head == "functions" and tail in registered:
+        return tail
+    if head in registered and tail in ("", head):
+        return head
+    return name
+
+
 def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, Any]]:
     """Map function name -> {param name -> JSON schema} from an OpenAI tools list."""
     schemas: dict[str, dict[str, Any]] = {}
@@ -216,12 +228,13 @@ def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, Any]]:
             continue
         fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
         name = fn.get("name")
-        parameters = fn.get("parameters")
-        if not isinstance(name, str) or not isinstance(parameters, dict):
+        if not isinstance(name, str):
             continue
-        properties = parameters.get("properties")
-        if isinstance(properties, dict):
-            schemas[name] = properties
+        parameters = fn.get("parameters")
+        properties = (
+            parameters.get("properties") if isinstance(parameters, dict) else None
+        )
+        schemas[name] = properties if isinstance(properties, dict) else {}
     return schemas
 
 
@@ -233,7 +246,14 @@ def _coerce_param_value(raw: str, schema: dict[str, Any] | None) -> Any:
     via ``tojson``. With a schema, string-typed parameters stay strings even
     when they look numeric; without one, JSON-decodable values are decoded.
     """
-    schema_type = schema.get("type") if isinstance(schema, dict) else None
+    schema_type = None
+    if isinstance(schema, dict):
+        schema_type = schema.get("type") or _union_keyword_types(schema)
+    declared = schema_type if isinstance(schema_type, list) else [schema_type]
+    whole = re.fullmatch(r"\s*([+-]?\d+)(\.0*)?\s*", raw)
+    if whole and all(name in ("integer", "number", "null") for name in declared):
+        schema_type = "integer"
+        raw = whole[1]
     if schema_type == "string":
         return raw
     if schema_type == "boolean":
@@ -296,7 +316,7 @@ def _extract_tool_calls(
         if recipient in ("self", "user"):
             continue
         for invoke in _INVOKE_RE.finditer(body):
-            name = invoke.group(1)
+            name = _normalize_tool_name(invoke.group(1), schemas)
             arguments: dict[str, Any] = {}
             for param in _PARAM_RE.finditer(invoke.group(2)):
                 arguments[param.group(1)] = _coerce_param_value(

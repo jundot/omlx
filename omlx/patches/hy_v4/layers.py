@@ -20,6 +20,7 @@ from mlx_vlm.models.base import create_attention_mask
 from ...custom_kernels.attention import fast as attn_fast
 from ...custom_kernels.nax import is_nax_available
 from ...oqh.modules import exact_rows as oqh_exact_rows
+from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
 from . import exact, indexing, verify_dispatch
@@ -369,6 +370,8 @@ class MoE(nn.Module):
         unsorted gather; rows are grouped to stay below it as well.
         """
         switch = self.switch_mlp
+        if isinstance(switch, TrellisExperts):
+            return switch(routed, inds, scores=weights, weighted_sum=True)
         k = inds.shape[-1]
         if hasattr(switch, "oqh_experts"):
             with oqh_exact_rows():
@@ -808,6 +811,7 @@ class Attention(nn.Module):
                 and latent.shape == (1, 1, total, 512)
                 and q_latent.dtype == latent.dtype == scores.dtype == sinks.dtype
                 and latent.dtype == mx.bfloat16
+                and _nax_host()
                 and verify_dispatch.eligible(length)
             ):
                 return self.unembed_out(

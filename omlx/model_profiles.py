@@ -65,6 +65,9 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "qwen35_ane_prefill_cpu_gdn_fraction",
     "qwen35_ane_prefill_cpu_threads",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_mlp_fraction",
+    "qwen35_ane_prefill_attn_q_gate",
     "a8_prefill_enabled",
     "a8_prefill_min_tokens",
     "moe_expert_offload_enabled",
@@ -103,6 +106,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "display_name",
         "description",
         "model_alias",
+        "additional_aliases",
         "model_type_override",
         "active_profile_name",
         "ttl_seconds",
@@ -110,6 +114,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "qwen4_ple_ssd_offload",
         "deepseek_v41_engram_ssd_offload",
         "hy4_engram_ssd_offload",
+        "skip_vision_encoder",
         # Architecture-level prefill strategy; explicit per model.
         "deepseek_v41_ced_prefill_enabled",
         # Which other Mac helps depends on this setup, not on the model.
@@ -118,8 +123,6 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Only meaningful for checkpoints that carry bfloat16 leaves; the
         # dashboard gates it per model, so a profile must not carry it over.
         "activation_fp16_enabled",
-        # Gain and memory cost depend on the checkpoint's GDN recipe.
-        "qwen4_gdn_decode_wide_proj",
         # Which engine serves the model depends on what this Mac has installed.
         "external_engine",
         # Security flag must be explicit per model — never propagated via profiles.
@@ -186,8 +189,13 @@ def normalize_turboquant_kv_bits(value: Any) -> Any:
 
 
 def filter_profile_fields(data: dict[str, Any]) -> dict[str, Any]:
-    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values."""
+    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values.
+
+    A cleared lora_adapter stays as None, so a profile can turn off the base adapter.
+    """
     filtered = _filter_and_sanitize(data, PROFILE_FIELDS_SET)
+    if "lora_adapter" in data and not data["lora_adapter"]:
+        filtered["lora_adapter"] = None
     if "turboquant_kv_bits" in filtered:
         filtered["turboquant_kv_bits"] = normalize_turboquant_kv_bits(
             filtered["turboquant_kv_bits"]

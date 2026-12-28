@@ -13,6 +13,7 @@ from omlx.cluster.planner import (
     NodeBudget,
     PipelineAssignment,
     PlanningError,
+    _tensor_parallel_divisors,
     apply_pipeline_assignment,
     inspect_safetensors_layout,
     install_unequal_pipeline_plan,
@@ -58,6 +59,31 @@ def test_inspect_safetensors_layout_reads_headers_without_loading_tensors(tmp_pa
     assert layout.layer_weight_bytes == (500, 400)
     assert layout.total_weight_bytes == 1050
     assert layout.tensor_count == 5
+
+
+def test_inspect_safetensors_layout_reads_an_index_with_an_entry_per_expert_tensor(
+    tmp_path,
+):
+    _write_safetensors(
+        tmp_path / "model.safetensors",
+        [("model.layers.0.mlp.down_proj.weight", 300)],
+    )
+    weight_map = {
+        f"language_model.model.layers.{layer}.block_sparse_moe.experts.{expert}"
+        f".{projection}.{part}": "model.safetensors"
+        for layer in range(1, 93)
+        for expert in range(896)
+        for projection in ("w1", "w2", "w3")
+        for part in ("weight_packed", "weight_scale")
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}, indent=2)
+    )
+
+    layout = inspect_safetensors_layout(tmp_path)
+
+    assert layout.layer_weight_bytes == (300,)
+    assert layout.tensor_count == 1
 
 
 def test_inspect_safetensors_layout_rejects_offset_past_file(tmp_path):
@@ -658,6 +684,19 @@ def test_nemotron_h_quant_group_divisors_cap_tp_degree():
     assert 29 not in divisors, divisors  # routed fc2 handled by the uneven path
     assert all(v % 2 == 0 for v in divisors)  # TP=2 stays viable
     assert not all(v % 4 == 0 for v in divisors)  # TP=4 rejected (58 % 4 != 0)
+
+
+def test_kimi_k31_tensor_degree_divides_the_kda_heads():
+    config = {
+        "model_type": "kimi_k31",
+        "text_config": {
+            "num_attention_heads": 96,
+            "num_key_value_heads": 96,
+            "linear_attn_config": {"num_heads": 64},
+        },
+    }
+
+    assert set(_tensor_parallel_divisors(config)) == {96, 64}
 
 
 def test_nemotron_h_divisors_omit_quant_groups_when_unquantized():

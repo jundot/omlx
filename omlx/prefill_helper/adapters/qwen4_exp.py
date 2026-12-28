@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import importlib
 import sys
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -29,10 +30,7 @@ from ...patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
 from ...patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
 from ...patches.qwen35_fa256_attention import apply_qwen35_fa256_attention_patch
 from ...patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
-from ...patches.qwen35_gdn_prework import (
-    apply_qwen35_gdn_prework_patch,
-    configure_qwen4_decode,
-)
+from ...patches.qwen35_gdn_prework import apply_qwen35_gdn_prework_patch
 from ...patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 from ...patches.qwen35_q4_mlp import (
     apply_qwen35_q4_mlp_patch,
@@ -69,31 +67,21 @@ def _positions(item: Any, length: int) -> mx.array:
 
 def _run_layers(
     lm: Any, h: mx.array, tokens: mx.array, layers: list, cache: list
-) -> mx.array:
-    """``layers`` on the residual streams; returns them with every write applied."""
+) -> Iterator[mx.array]:
     language = _language(lm)
-    attention = next(
-        (c for layer, c in zip(layers, cache) if not layer.is_linear), None
-    )
-    linear = next((c for layer, c in zip(layers, cache) if layer.is_linear), None)
-    fa_mask = (
-        language._create_qwen3_5_attention_mask(h, attention)
-        if attention is not None
-        else None
-    )
-    ssm_mask = (
-        language.q35_language._create_qwen3_5_ssm_mask(h, linear)
-        if linear is not None
-        else None
-    )
-    positions = _positions(attention, h.shape[1]) if attention is not None else None
+    masks: dict[bool, Any] = {}
+    positions = write = None
     defer = language.hc_fused.write_enabled()
-    write = None
     for layer, c in zip(layers, cache):
+        if layer.is_linear and True not in masks:
+            masks[True] = language.q35_language._create_qwen3_5_ssm_mask(h, c)
+        elif not layer.is_linear and False not in masks:
+            masks[False] = language._create_qwen3_5_attention_mask(h, c)
+            positions = _positions(c, h.shape[1])
         h = layer(
             h,
             tokens,
-            mask=ssm_mask if layer.is_linear else fa_mask,
+            mask=masks[layer.is_linear],
             cache=c,
             position_ids=positions,
             write=write,
@@ -101,7 +89,9 @@ def _run_layers(
         )
         if defer:
             h, write = h[0], h[1:]
-    return h if write is None else language._hc_write(h, *write)
+            if layer is layers[-1]:
+                h = language._hc_write(h, *write)
+        yield h
 
 
 def _host_view(array: mx.array) -> tuple[np.ndarray, str]:
@@ -128,8 +118,12 @@ def _ple_reader(table: Any, language: Any) -> Callable[[np.ndarray], tuple]:
             plan = table._plan(rows)
             if plan is None:
                 raise RuntimeError("PLE shards with mixed formats are not supported")
+            _, _, _, _, families, dtypes, bits, group_size, mode = plan
+            if mode == "nvfp4":
+                raise RuntimeError(
+                    "The prefill helper does not support nvfp4 PLE tables"
+                )
             buffers = table._assemble(rows, plan)
-            _, _, _, _, families, dtypes, bits, group_size = plan
             arrays = [
                 (buffers[f], _SAFETENSORS_DTYPES.get(dtypes[f], dtypes[f].lower()))
                 for f in families
@@ -235,10 +229,22 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
     if not _is_qsa(item):
         return {f"{i}.{s}": v for s, v in enumerate(item.cache) if v is not None}
     start = since or 0
+    keys, values = (
+        (
+            mx.dequantize(
+                *(p[..., start : item.offset, :] for p in kv),
+                group_size=item.group_size,
+                bits=item.bits,
+            )
+            if isinstance(kv, tuple)
+            else kv[..., start : item.offset, :]
+        )
+        for kv in (item.keys, item.values)
+    )
     positions = item.index_position_ids[..., start:]
     return {
-        f"{i}.k": item.keys[..., start : item.offset, :],
-        f"{i}.v": item.values[..., start : item.offset, :],
+        f"{i}.k": keys,
+        f"{i}.v": values,
         f"{i}.ik": item.index_keys[:, start:],
         # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
         f"{i}.ip": positions[0] if positions.ndim == 3 else positions,
@@ -246,8 +252,9 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
 
 
 class Qwen4ExpAdapter(StageAdapter):
-    model_types = ("qwen4_exp",)
+    model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
+    streams_layers = True
 
     def layer_count(self, lm: Any) -> int:
         return len(_layers(lm))
@@ -279,7 +286,9 @@ class Qwen4ExpAdapter(StageAdapter):
         finally:
             lm.model.layers = layers
 
-    def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
+    def load_first(
+        self, path: str, k: int, a8_min_tokens: int | None = None, stream: Any = None
+    ) -> Any:
         maybe_apply_pre_load_patches(path, None, for_vlm=True)
         # Resident tables open no PLE files; keep_first drops the table.
         configure_qwen4_exp_runtime(path, "resident")
@@ -297,11 +306,11 @@ class Qwen4ExpAdapter(StageAdapter):
             vlm_utils.load_config = load_config
         lm = model.language_model
         self.keep_first(lm, k)
-        apply_moe_gate_up_fusion(lm)
+        for part in stream.attach(lm.model.layers) if stream else [lm]:
+            apply_moe_gate_up_fusion(part)
         # The server's engine start installs these prefill kernels.
         apply_sdpa256_attention_patch()
         apply_qwen35_fa256_attention_patch()
-        configure_qwen4_decode(model, wide_projections=False)
         apply_qwen35_gdn_prework_patch()
         apply_qwen35_gdn_prefill_patch()
         apply_qwen35_q4_mlp_patch()
@@ -353,7 +362,7 @@ class Qwen4ExpAdapter(StageAdapter):
 
         return feed
 
-    def run_first(
+    def first_layers(
         self,
         lm: Any,
         cache: list,
@@ -361,20 +370,17 @@ class Qwen4ExpAdapter(StageAdapter):
         next_tokens: int,
         inputs: HostArrays | None = None,
         capture: Capture | None = None,
-    ) -> tuple[Arrays, Arrays]:
-        layers = _layers(lm)
-        for i, layer in enumerate(layers):
-            if "ple" in layer:
-                layer.ple.ple_embedding.ngram_embedding.put(inputs, i)
-        before = {i: c.offset for i, c in enumerate(cache) if _is_qsa(c)}
+    ) -> Iterator[tuple[Arrays, Arrays]]:
         h = lm.model.embed_tokens(tokens)
         h = mx.tile(h, (1, 1, lm.model.args.hc_count))
-        h = _run_layers(lm, h, tokens, layers, cache)
-        state: Arrays = {}
-        for i, c in enumerate(cache):
-            state.update(_cache_state(i, c, before.get(i)))
-        mx.eval(h, list(state.values()))
-        return {"h": h}, state
+        layers = _layers(lm)
+        run = _run_layers(lm, h, tokens, layers, cache)
+        for i, (layer, c) in enumerate(zip(layers, cache)):
+            if "ple" in layer:
+                layer.ple.ple_embedding.ngram_embedding.put(inputs, i)
+            before = c.offset if _is_qsa(c) else None
+            h = next(run)
+            yield {"h": h}, _cache_state(i, c, before)
 
     def run_rest(
         self,
@@ -388,7 +394,8 @@ class Qwen4ExpAdapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
-        h = _run_layers(lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:])
+        run = _run_layers(lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:])
+        (h,) = deque(run, maxlen=1)
         host_ref = getattr(lm.model, "_omlx_mtp_prime_host", None)
         host = host_ref() if host_ref is not None else None
         if host is None or not prompt_priming.capture_eligible(host, cache):

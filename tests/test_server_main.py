@@ -12,6 +12,7 @@ subprocess test can catch the second, because a normal import has a
 single module instance by construction.
 """
 
+import asyncio
 import json
 import os
 import subprocess
@@ -21,6 +22,20 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from omlx.custom_kernels.quant_matmul import fast
+
+LOCAL_URL = "http://127.0.0.1:8000"
+OTHER_SITES = pytest.mark.parametrize(
+    "headers",
+    [{"Origin": "https://attacker.example"}, {"Host": "attacker.example:8000"}],
+)
+
+from omlx import server
+from omlx.admin import routes as admin_routes
+from omlx.settings import GlobalSettings
 
 
 @pytest.fixture
@@ -75,9 +90,53 @@ def test_main_reaches_uvicorn_with_model_dir(module_entry):
     uvicorn_run.assert_called_once()
 
 
+def test_main_serves_the_model_dir_argument(module_entry, tmp_path):
+    server, _ = module_entry
+    model_dir = (tmp_path / "models").resolve()
+    assert server._server_state.global_settings.model.model_dirs == [str(model_dir)]
+    assert server._server_state.hf_downloader.model_dir == model_dir
+
+
 def test_main_defaults_to_loopback(module_entry):
     _, uvicorn_run = module_entry
     assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+
+
+def test_init_server_warns_when_mlx_lacks_nax_kernels(
+    module_entry, monkeypatch, caplog
+):
+    server, _ = module_entry
+    monkeypatch.setattr(fast, "_EXT_HAS_NAX", False)
+
+    def nax_warnings(hardware, kernels):
+        monkeypatch.setattr(fast, "_nax_available_fallback", lambda: hardware)
+        monkeypatch.setattr(fast, "_stock_mlx_has_nax", lambda: kernels)
+        caplog.clear()
+        server.init_server([], global_settings=server._server_state.global_settings)
+        return [r.levelname for r in caplog.records if "NAX" in r.getMessage()]
+
+    assert nax_warnings(hardware=True, kernels=False) == ["WARNING"]
+    assert nax_warnings(hardware=True, kernels=True) == []
+    assert nax_warnings(hardware=False, kernels=False) == []
+
+
+def test_download_refresh_keeps_updated_model_dirs(module_entry, tmp_path):
+    server, _ = module_entry
+    model = tmp_path / "new-models" / "llama"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "model.safetensors").write_bytes(b"0" * 1000)
+
+    async def update_and_refresh():
+        await admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(model_dirs=[str(model.parent)]),
+            is_admin=True,
+        )
+        await server.get_server_state().hf_downloader._on_complete()
+
+    asyncio.run(update_and_refresh())
+    entry = server.get_engine_pool().get_entry("llama")
+    assert entry.model_path == str(model.resolve())
 
 
 def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys):
@@ -166,6 +225,69 @@ def test_init_server_rejects_network_bind_without_api_key(tmp_path):
         )
 
 
+def test_init_server_starts_with_a_model_dir_it_may_not_stat(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server.app.middleware_stack = None
+    locked = tmp_path / "locked"
+    monkeypatch.setenv("HF_HUB_CACHE", str(locked / "hub"))
+    model_dirs = [str(tmp_path / "models"), str(locked / "models")]
+    locked.mkdir(mode=0o000)
+    try:
+        settings = GlobalSettings(base_path=tmp_path / "base")
+        settings.model.model_dirs = model_dirs
+        settings.ensure_directories()
+        server.init_server(model_dirs, global_settings=settings)
+        listed = [
+            asyncio.run(list_models(is_admin=True))
+            for list_models in (
+                admin_routes.list_hf_models,
+                admin_routes.list_oq_models,
+                admin_routes.list_upload_oq_models,
+            )
+        ]
+        with pytest.raises(HTTPException) as deleted:
+            asyncio.run(admin_routes.delete_hf_model("missing", is_admin=True))
+    finally:
+        locked.chmod(0o700)
+
+    assert listed == [
+        {"models": []},
+        {"models": [], "all_models": []},
+        {"oq_models": [], "all_models": []},
+    ]
+    assert deleted.value.status_code == 404
+    assert settings.model.model_dirs == [str(Path(d).resolve()) for d in model_dirs]
+    assert [
+        r.levelname
+        for r in caplog.records
+        if "Hugging Face cache unavailable" in r.getMessage()
+    ] == ["WARNING"]
+
+
+def test_init_server_skips_broken_symlinks_in_model_dirs(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server.app.middleware_stack = None
+    target = tmp_path / "unmounted"
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    broken = [str(link), str(link / "models"), str(loop)]
+    settings = GlobalSettings(base_path=tmp_path / "base")
+    settings.model.model_dirs = [str(tmp_path / "models"), *broken]
+
+    settings.ensure_directories()
+    server.init_server(settings.model.model_dirs, global_settings=settings)
+
+    assert not target.exists()
+    assert settings.model.model_dirs[1:] == broken
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    for path in broken:
+        assert any(path in w and "Broken symlink" in w for w in warnings)
+
+
 def test_main_wires_global_settings(module_entry):
     # The admin routes resolve settings via _server_state.global_settings;
     # None here is what turned the API-key setup form into a 500 (#2282).
@@ -176,17 +298,59 @@ def test_main_wires_global_settings(module_entry):
 def test_admin_api_key_setup_succeeds(module_entry):
     # Reporter's repro for #2282: boot via python -m, submit the initial
     # API-key setup form. Must not 500 on a missing GlobalSettings.
-    from fastapi.testclient import TestClient
-
     server, _ = module_entry
-    client = TestClient(server.app, client=("127.0.0.1", 50000))
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
     resp = client.post(
         "/admin/api/setup-api-key",
+        headers={"Origin": LOCAL_URL},
         json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json().get("success") is True
     assert server._server_state.api_key == "test-key-1234"
+
+
+@OTHER_SITES
+def test_admin_api_key_setup_rejects_other_sites(module_entry, headers):
+    server, _ = module_entry
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/admin/api/setup-api-key",
+        headers=headers,
+        json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
+    )
+    assert resp.status_code == 403, resp.text
+    assert server._server_state.api_key is None
+
+
+@OTHER_SITES
+def test_mcp_rejects_other_sites_without_api_key(module_entry, headers):
+    server, _ = module_entry
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/v1/mcp/execute",
+        headers=headers,
+        json={"tool_name": "probe__write", "arguments": {}},
+    )
+    assert resp.status_code == 401, resp.text
+
+
+@OTHER_SITES
+def test_skip_api_key_verification_rejects_other_sites(module_entry, headers):
+    server, _ = module_entry
+    server._server_state.global_settings.auth.skip_api_key_verification = True
+    client = TestClient(
+        server.app,
+        base_url=LOCAL_URL,
+        client=("127.0.0.1", 50000),
+        follow_redirects=False,
+    )
+    settings = client.get("/admin/api/global-settings", headers=headers)
+    load = client.post("/admin/api/models/missing/load", headers=headers)
+    login_page = client.get("/admin", headers={**headers, "Accept": "text/html"})
+    assert settings.status_code == 401, settings.text
+    assert load.status_code == 401, load.text
+    assert login_page.status_code == 200
 
 
 MODULE_ENTRY_PROBE = textwrap.dedent("""
@@ -204,7 +368,9 @@ MODULE_ENTRY_PROBE = textwrap.dedent("""
 
     def probe(app, **kwargs):
         run_signature.bind(app, **kwargs)
-        setup = TestClient(app, client=("127.0.0.1", 50000)).post(
+        setup = TestClient(
+            app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)
+        ).post(
             "/admin/api/setup-api-key",
             json={"api_key": KEY, "api_key_confirm": KEY},
         )

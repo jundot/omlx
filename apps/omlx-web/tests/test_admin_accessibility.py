@@ -2,6 +2,8 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
 THEME = (ROOT / "omlx_web/static/css/theme.css").read_text(encoding="utf-8")
@@ -68,6 +70,15 @@ def test_focus_ring_contrasts_with_login_backgrounds():
     assert _contrast_ratio(dark_ring, dark_control) >= 3
 
 
+@pytest.mark.parametrize("mode", [r":root", r'\[data-theme="dark"\]'])
+def test_syntax_colours_contrast_with_the_code_background(mode):
+    hljs = (ROOT / "omlx_web/static/css/hljs-theme.css").read_text(encoding="utf-8")
+    code_bg = _css_color(THEME, mode, "--code-bg")
+    for token in set(re.findall(r"(?<![-\w])color:\s*var\(--([a-z-]+)\)", hljs)):
+        colour = _css_color(THEME, mode, f"--{token}")
+        assert _contrast_ratio(colour, code_bg) >= 4.3, token
+
+
 # docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg
 # 16/18, xl/2xl 20/24, and it names one arbitrary value — the serving stat
 # figures at `lg:text-[32px]`. Everything else must name a step.
@@ -130,3 +141,30 @@ def test_toggle_controls_expose_their_state():
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
+
+
+class _ColorStepParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.offenders = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = " ".join(v or "" for name, v in attrs if name in ("class", ":class"))
+        steps = set(re.findall(r"[\w:-]+", classes))
+        if (
+            ("text-red-500" in steps and tag not in ("i", "button"))
+            or {"bg-neutral-900", "hover:bg-neutral-700"} <= steps
+            or "hover:bg-neutral-150" in steps
+        ):
+            self.offenders.append(f"line {self.getpos()[0]}: <{tag}> {classes}")
+
+
+def test_error_text_and_hovers_use_a_readable_color_step():
+    offenders = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _ColorStepParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        offenders += [f"{page.relative_to(ROOT)} {item}" for item in parser.offenders]
+    assert not offenders, "\n".join(offenders)

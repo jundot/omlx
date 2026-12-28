@@ -23,6 +23,8 @@ import weakref
 
 import mlx.core as mx
 
+from ...model_settings import is_qwen4_exp_model_type
+
 logger = logging.getLogger(__name__)
 
 _FP8_DTYPE = "F8_E4M3"
@@ -33,7 +35,7 @@ def _is_qwen4_exp(config: dict) -> bool:
     if not isinstance(text_config, dict):
         text_config = {}
     return any(
-        str(model_type or "").lower().startswith("qwen4_exp")
+        is_qwen4_exp_model_type(model_type)
         for model_type in (config.get("model_type"), text_config.get("model_type"))
     )
 

@@ -1000,6 +1000,22 @@ def test_sub_floor_tail_release_is_charged():
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
 
 
+def test_a_chunk_beside_a_foreign_pool_does_not_lower_the_learned_cost():
+    ns = _throttle_ctx(current=50 * _GB, hard=119 * _GB)
+    for unowned in (0, _GB):
+        Scheduler._record_chunk_transient(
+            ns,
+            2048,
+            0,
+            2 * _GB,
+            request_id="r",
+            loop_label="test",
+            unowned_pool_bytes=unowned,
+        )
+    learned = ns._prefill_transient_tracker.bytes_per_token_for(False)
+    assert learned == 2 * _GB / 2048
+
+
 def test_skipped_positive_sample_clears_reclaim_charge():
     """Any positive delta drops the charge, even on EWMA-skipped samples."""
     released = 6 * _GB
@@ -1265,13 +1281,16 @@ def _filled_caches():
     return keys, kv, inner, rotating, pool, [kv, CacheList(inner, pool), rotating]
 
 
-def _reserve_ctx(*, current=0, cap=0, floor_transient=0, headroom=1.0, busy=False):
+def _reserve_ctx(
+    *, current=0, pool=0, cap=0, floor_transient=0, headroom=1.0, busy=False
+):
     mx = sched_mod.mx
     charged = []
     return SimpleNamespace(
         charged=charged,
         running={"other": object()} if busy else {},
         _stream=mx.default_stream(mx.default_device()),
+        _last_mlx_cache_memory_bytes=pool,
         _memory_hard_limit_bytes=cap,
         _prefill_headroom_safety=headroom,
         _PREFILL_HEADROOM_SAFETY=Scheduler._PREFILL_HEADROOM_SAFETY,
@@ -1372,6 +1391,21 @@ def test_prefill_reserve_keeps_room_for_a_floor_chunk():
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
 
 
+def test_prefill_reserve_releases_a_pool_that_blocks_it():
+    _, kv, _, _, pool, caches = _filled_caches()
+    usage = [10 * _GB]
+    ns = _reserve_ctx(pool=_GB, cap=10 * _GB)
+    ns._current_usage_bytes = lambda: usage[0]
+
+    def release(stream=None):
+        usage[0] = 9 * _GB
+
+    with patch.object(sched_mod, "_sync_and_clear_cache", side_effect=release):
+        assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
+    assert kv.keys.shape[2] == 768
+    assert pool._pool_buf.shape[1] == 150
+
+
 @pytest.mark.parametrize(
     ("monitor", "expected_gathered"),
     [(_qwen4_monitor(), True), (_monitor(head_dim=192), False)],
@@ -1397,6 +1431,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         _stream="stream",
         _memory_limit_bytes=0,
         _glm_dsa_adaptive_prefill=None,
+        _mistral_offload_step=0,
         model=lambda *args, **kwargs: events.append("model"),
         _supports_skip_lm_head=lambda: False,
         _adaptive_chunk_size=lambda n, **kwargs: events.append("adaptive") or n,
@@ -1988,7 +2023,7 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
     )
     ns._prefill_min_chunk_tokens = 32
     # Contended chunked prefill below soft keeps its pool between chunks.
-    ns._should_clear_after_chunk = lambda: False
+    ns._should_clear_after_chunk = lambda *_: False
     mib = 1024**2
     pool = [0]
     cleared = [True]

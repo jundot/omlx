@@ -20,6 +20,11 @@ import mlx.nn as nn
 import pytest
 from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten
+from mlx_audio.stt.models.nemo.alignment import (
+    AlignedToken,
+    sentences_to_result,
+    tokens_to_sentences,
+)
 from mlx_audio.stt.models.qwen3_asr.config import ModelConfig
 from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel
 
@@ -244,6 +249,26 @@ class TestSTTEngineLanguageForwarding:
         assert "language" not in generate_kwargs
 
     @pytest.mark.asyncio
+    async def test_transcribe_lets_cohere_v2_detect_language(self, tmp_path):
+        generate_kwargs = {}
+
+        class FakeCohereV2:
+            def generate(self, audio_path, *, language="en", **kwargs):
+                generate_kwargs["language"] = language
+                return SimpleNamespace(text="안녕하세요", language=language, segments=[])
+
+        FakeCohereV2.__module__ = "mlx_audio.stt.models.cohere_asr_v2.cohere_asr_v2"
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(TINY_WAV)
+        engine = STTEngine("cohere-transcribe-2.0")
+        engine._model = FakeCohereV2()
+
+        result = await engine.transcribe(str(audio_path))
+
+        assert generate_kwargs["language"] == "auto"
+        assert result["language"] is None
+
+    @pytest.mark.asyncio
     async def test_transcribe_reports_audio_length(self, tmp_path):
         """``duration`` is the audio length, not the backend's processing time."""
 
@@ -259,6 +284,29 @@ class TestSTTEngineLanguageForwarding:
         result = await engine.transcribe(str(audio_path))
 
         assert result["duration"] == pytest.approx(1.5)
+
+    @pytest.mark.asyncio
+    async def test_transcribe_reads_parakeet_sentences_as_segments(self, tmp_path):
+        tokens = [
+            AlignedToken(1, "hello", 0.0, 0.5),
+            AlignedToken(2, " world", 0.5, 0.5),
+        ]
+
+        class FakeModel:
+            def generate(self, audio_path, **kwargs):
+                return sentences_to_result(tokens_to_sentences(tokens))
+
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(TINY_WAV)
+        engine = STTEngine("parakeet")
+        engine._model = FakeModel()
+
+        result = await engine.transcribe(str(audio_path))
+
+        (segment,) = result["segments"]
+        assert segment["text"] == "hello world"
+        assert (segment["start"], segment["end"]) == (0.0, 1.0)
+        assert [token["text"] for token in segment["tokens"]] == ["hello", " world"]
 
 
 @pytest.fixture

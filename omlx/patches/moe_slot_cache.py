@@ -4,13 +4,7 @@ from __future__ import annotations
 from concurrent.futures import wait
 
 import mlx.core as mx
-
-from .moe_expert_offload import (
-    CheckpointExpertStore,
-    _GLUStoreView,
-    _io_batch,
-    _io_pool,
-)
+import numpy as np
 
 INFLIGHT_BYTES = 512 * 1024 * 1024
 
@@ -19,22 +13,33 @@ def _fields(lin) -> tuple[str, ...]:
     return ("weight", "scales") + (("biases",) if lin.get("biases") is not None else ())
 
 
+def expert_groups(cache, ids):
+    order = np.lexsort((ids, ~np.isin(ids, list(cache.slot_of))))
+    sorted_ids = ids[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(sorted_ids)) + 1]
+    return order, sorted_ids, [*starts[:: cache.capacity], ids.size]
+
+
 class SlotCache:
     """LRU slots living inside the module's own projection tensors."""
 
     moe_offload_cache = True
 
-    def __init__(self, glu, capacity: int, view: _GLUStoreView, projs):
+    def __init__(self, glu, capacity: int, view, projs):
         self.glu = glu
         self.view = view
-        self.n_experts = glu[projs[0]]["weight"].shape[0]
+        fields = (
+            projs if isinstance(projs, dict) else {p: _fields(glu[p]) for p in projs}
+        )
+        first = next(iter(fields))
+        self.n_experts = glu[first][fields[first][0]].shape[0]
         self.capacity = min(capacity, self.n_experts)
         self.resident: dict[str, list] = {}
         self.global_scales: dict[str, mx.array] = {}
         for proj in projs:
             lin = glu[proj]
             arrays = []
-            for field in _fields(lin):
+            for field in fields[proj]:
                 src = lin[field]
                 slots = mx.zeros((self.capacity, *src.shape[1:]), dtype=src.dtype)
                 setattr(lin, field, slots)
@@ -51,9 +56,8 @@ class SlotCache:
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self.warm = False
-        self._writes = [
-            (proj, field, proj) for proj in projs for field in _fields(glu[proj])
-        ]
+        self._ahead: dict[int, list] = {}
+        self._writes = [(proj, field, proj) for proj in projs for field in fields[proj]]
         self.expert_bytes = sum(
             view.plan(src, field, 0).nbytes for _, field, src in self._writes
         )
@@ -62,6 +66,47 @@ class SlotCache:
         if self.warm:
             return
         self.ensure_ids(idx.reshape(-1).tolist())
+
+    def route(self, idx):
+        self.ensure(idx)
+        return self.map[idx]
+
+    def _plans(self, e):
+        return [
+            (write, self.view.plan(write[2], write[1], e)) for write in self._writes
+        ]
+
+    def read_ahead(self, ids) -> int:
+        """Start reads a later ``ensure_ids`` would otherwise wait for.
+
+        The window is the ``INFLIGHT_BYTES`` bound ``ensure_ids`` enforces, and
+        carried entries count against it when that call consumes them.
+        """
+        store, pool, batch = self.view.reader()
+        if pool is None:
+            return 0
+        window = max(1, min(batch, INFLIGHT_BYTES // max(1, self.expert_bytes)))
+        room = window - len(self._ahead)
+        started = 0
+        for e in dict.fromkeys(int(v) for v in ids):
+            if started >= room:
+                break
+            if e in self.slot_of or e in self._ahead:
+                continue
+            self._ahead[e] = [
+                (write, plan, pool.submit(store.read, plan))
+                for write, plan in self._plans(e)
+            ]
+            started += 1
+        return started
+
+    def release_read_ahead(self) -> None:
+        """Drop every read-ahead entry a call did not consume."""
+        ahead, self._ahead = self._ahead, {}
+        futures = [f for group in ahead.values() for _, _, f in group]
+        for future in futures:
+            future.cancel()
+        wait(futures)
 
     def ensure_ids(self, ids) -> None:
         """Load missing experts through the shared reader and protect current hits."""
@@ -77,18 +122,11 @@ class SlotCache:
             return
         protected = set(needed)
         pending: dict[int, list] = {}
-        pool = _io_pool()
+        store, pool, batch = self.view.reader()
         window = 0
         if pool is not None:
-            window = max(
-                1, min(_io_batch(), INFLIGHT_BYTES // max(1, self.expert_bytes))
-            )
+            window = max(1, min(batch, INFLIGHT_BYTES // max(1, self.expert_bytes)))
         submitted = 0
-
-        def plans(e):
-            return [
-                (write, self.view.plan(write[2], write[1], e)) for write in self._writes
-            ]
 
         def submit(limit):
             nonlocal submitted
@@ -97,9 +135,9 @@ class SlotCache:
             while submitted < min(limit, len(misses)):
                 e = misses[submitted]
                 submitted += 1
-                pending[e] = [
-                    (write, plan, pool.submit(CheckpointExpertStore.read, plan))
-                    for write, plan in plans(e)
+                pending[e] = self._ahead.pop(e, None) or [
+                    (write, plan, pool.submit(store.read, plan))
+                    for write, plan in self._plans(e)
                 ]
 
         try:
@@ -110,8 +148,8 @@ class SlotCache:
                     raws = [(write, plan, f.result()) for write, plan, f in pending[e]]
                 else:
                     raws = [
-                        (write, plan, CheckpointExpertStore.read(plan))
-                        for write, plan in plans(e)
+                        (write, plan, store.read(plan))
+                        for write, plan in self._plans(e)
                     ]
                 if self.free:
                     slot = self.free.pop()
@@ -120,7 +158,7 @@ class SlotCache:
                     slot = self.slot_of.pop(victim)
                     self.map[victim] = -1
                 for (proj, field, _), plan, raw in raws:
-                    self.glu[proj][field][slot] = CheckpointExpertStore.to_mx(plan, raw)
+                    self.glu[proj][field][slot] = store.to_mx(plan, raw)
                 self.slot_expert[slot] = e
                 if self.global_scales:
                     # mlx: a slot write chains onto the table until a read evaluates it

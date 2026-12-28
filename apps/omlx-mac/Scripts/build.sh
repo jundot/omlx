@@ -577,6 +577,7 @@ ok "  + cpython-3.11"
 
 log "Copying framework-mlx-base from donor (~1 GB)…"
 ditto "$DONOR_LAYERS/framework-mlx-base" "$PYTHON_DIR/framework-mlx-base"
+rm -f "$PYTHON_DIR/framework-mlx-base/lib/python3.11/site-packages/sitecustomize.py"
 ok "  + framework-mlx-base"
 
 if [ -d "$DONOR_LAYERS/__venvstacks__" ]; then
@@ -656,6 +657,7 @@ MLX_SITE="$PYROOT/framework-mlx-base/lib/python3.11/site-packages"
 
 export PYTHONHOME="$CPYTHON"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONNOUSERSITE=1
 if [ -n "${PYTHONPATH:-}" ]; then
     export PYTHONPATH="$RESOURCES:$MLX_SITE:$PYTHONPATH"
 else
@@ -692,6 +694,7 @@ MLX_SITE="$PYROOT/framework-mlx-base/lib/python3.11/site-packages"
 
 export PYTHONHOME="$CPYTHON"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONNOUSERSITE=1
 if [ -n "${PYTHONPATH:-}" ]; then
     export PYTHONPATH="$RESOURCES:$MLX_SITE:$PYTHONPATH"
 else
@@ -756,6 +759,13 @@ if [ -d "$ICON_BUNDLE" ] && [ -d "$XCASSETS_DIR" ]; then
     fi
     rm -rf "$ICON_TMP"
 fi
+
+log "Syncing LSMinimumSystemVersion with embedded MLX wheels..."
+MIN_MACOS_VERSION="$("$PYTHON_BIN" "$PACKAGING_DIR/build.py" \
+    --sync-min-macos-version "$INFO_PLIST" \
+    "$PYTHON_DIR/framework-mlx-base/lib/python3.11/site-packages")" \
+    || die "failed to sync LSMinimumSystemVersion."
+ok "  + LSMinimumSystemVersion ($MIN_MACOS_VERSION)"
 
 # --- Re-sign ad-hoc -------------------------------------------------------
 #

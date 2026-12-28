@@ -257,6 +257,11 @@ class BaseEngine(ABC):
         return False
 
     @property
+    def unsupported_request_fields(self) -> tuple[str, ...]:
+        """Sampling fields the API rejects because the engine cannot apply them."""
+        return ()
+
+    @property
     def supports_logprobs(self) -> bool:
         """Whether chat outputs can carry per-token logprobs."""
         return False

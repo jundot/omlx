@@ -52,6 +52,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     let externalEngines: ExternalEnginesStatus?
     let mcp: MCPSettings?
     let usage: UsageSettings?
+    let logging: LoggingSettings?
 
     struct ServerSettings: Codable, Equatable, Sendable {
         let host: String
@@ -67,6 +68,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let modelDirs: [String]?
         let modelDir: String?
         let modelFallback: Bool?
+        let singleModelMode: Bool?
     }
 
     struct SchedulerSettings: Codable, Equatable, Sendable {
@@ -155,6 +157,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     struct HuggingFaceDTO: Codable, Equatable, Sendable {
         let endpoint: String
         let hfCacheEnabled: Bool?
+        let tokenSet: Bool?
     }
 
     /// Mirrors `omlx.settings.SamplingSettings`. The full server surface
@@ -186,6 +189,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let opencodeModel: String?
         let openclawModel: String?
         let piModel: String?
+        let ompModel: String?
         let vibeModel: String?
         let openclawToolsProfile: String?
         let hermesModel: String?
@@ -210,8 +214,11 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let splashActivations: String?
         let splashMaxMemoryGb: Double?
         let splashSsdCacheGb: Double?
+        let splashSparseKvMemoryGb: Double?
         let splashAnePrefill: Bool?
         let splashMaxConcurrentRequests: Int?
+        let splashStrictThinking: Bool?
+        let splashExactCachedStates: Bool?
         let transformersEngineEnabled: Bool?
         let latestTransformersEnabled: Bool?
     }
@@ -290,6 +297,12 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let usageHistory: Bool?
     }
 
+    /// Mirrors `omlx.settings.LoggingSettings`. Patched via the flat
+    /// `save_logs_to_disk` key; the server reads it at start.
+    struct LoggingSettings: Codable, Equatable, Sendable {
+        let saveToDisk: Bool?
+    }
+
     /// Mirrors `omlx.settings.ModelScopeSettings`. Empty string means
     /// "use the default" (modelscope.cn). Patched via `ms_endpoint`.
     struct ModelScopeDTO: Codable, Equatable, Sendable {
@@ -344,6 +357,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var integrationsOpencodeModel: String? = nil
     var integrationsOpenclawModel: String? = nil
     var integrationsPiModel: String? = nil
+    var integrationsOmpModel: String? = nil
     var integrationsVibeModel: String? = nil
     var integrationsOpenclawToolsProfile: String? = nil
     var integrationsHermesModel: String? = nil
@@ -374,8 +388,11 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var splashActivations: String? = nil
     var splashMaxMemoryGb: PatchOptionalInt? = nil
     var splashSsdCacheGb: PatchOptionalInt? = nil
+    var splashSparseKvMemoryGb: PatchOptionalInt? = nil
     var splashAnePrefill: Bool? = nil
     var splashMaxConcurrentRequests: PatchOptionalInt? = nil
+    var splashStrictThinking: Bool? = nil
+    var splashExactCachedStates: Bool? = nil
     var transformersEngineEnabled: Bool? = nil
     var latestTransformersEnabled: Bool? = nil
 
@@ -388,6 +405,9 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// runtime; turning it off keeps the existing usage.sqlite3 so turning
     /// it back on resumes the same history.
     var usageHistory: Bool? = nil
+
+    /// Write server logs to disk. Takes effect after a server restart.
+    var saveLogsToDisk: Bool? = nil
 
     // Auth (PR 9)
     var skipApiKeyVerification: Bool? = nil
@@ -413,6 +433,9 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// HF_ENDPOINT env var to the HF default (huggingface.co). Patches in-
     /// place via `omlx/admin/routes.py:2804`.
     var hfEndpoint: String? = nil
+    /// Hugging Face access token. Empty string clears the stored token.
+    /// The server never returns it; `huggingface.token_set` reports presence.
+    var hfToken: String? = nil
     /// Discover MLX-compatible models from the standard Hugging Face Hub
     /// local cache. Server default is true.
     var hfCacheEnabled: Bool? = nil
@@ -445,6 +468,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// When the requested model isn't loaded, fall back to any loaded
     /// model rather than 404.
     var modelFallback: Bool? = nil
+    var singleModelMode: Bool? = nil
     /// Ordered model roots. The first directory is the primary download
     /// target; all entries are scanned for local models.
     var modelDirs: [String]? = nil

@@ -21,6 +21,7 @@ def collect_imatrix(
         _OQE_MAX_ADAPTIVE_SAMPLES,
         _OQE_MAX_SAMPLE_MULTIPLIER,
         OQImatrixCollector,
+        _imatrix_coverage_stalled,
         _imatrix_expert_coverage_stats,
         _imatrix_expert_coverage_sufficient,
         _load_calibration_data,
@@ -68,7 +69,7 @@ def collect_imatrix(
                     coverage, require_expert_counts=collector.switch_capture_modules > 0
                 )
                 rounds.append(dict(processed_samples=processed, coverage=coverage))
-                if sufficient:
+                if sufficient or _imatrix_coverage_stalled(rounds):
                     break
         if not collector.entries:
             raise ValueError("V4.1 oQe captured no projection inputs")
