@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
-from .sandbox import limited_python_command
+from .sandbox import run_limited_python
 
 logger = logging.getLogger(__name__)
 
@@ -66,13 +66,10 @@ def _execute_with_tests(code: str, test_list: list[str], setup_code: str = "") -
         tmp_path = f.name
 
     try:
-        result = subprocess.run(
-            limited_python_command(
-                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
-            ),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
+        result = run_limited_python(
+            tmp_path,
+            EXEC_MEMORY_LIMIT_BYTES,
+            EXEC_TIMEOUT_SECONDS + 5,
             timeout=EXEC_TIMEOUT_SECONDS,
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
