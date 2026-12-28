@@ -992,7 +992,12 @@ def test_history_and_clone_match_independent_heads(size, stochastic, quantized):
         )
     model = SimpleNamespace(_language_model=host, mtp_forward=host.mtp_forward)
     states = [
-        bg._MtpState(uid=i, mtp_cache=host.make_mtp_cache(), head_clone=True)
+        bg._MtpState(
+            uid=i,
+            mtp_cache=host.make_mtp_cache(),
+            head_clone=True,
+            drafts=mx.zeros((0,), dtype=mx.uint32),
+        )
         for i in range(size)
     ]
     refs = [
@@ -1160,8 +1165,6 @@ def _model(seed, kda_bits, heads=16):
 
     from omlx.patches.deepseek_v4.switch_layers import SwitchLinear
 
-    from omlx.patches.mlx_vlm_mtp import is_mtp_attach_enabled, set_mtp_attach_enabled
-
     _, language = _runtime()
     text = glm5_next.TextConfig(
         model_type="glm5_next_text",
@@ -1206,12 +1209,12 @@ def _model(seed, kda_bits, heads=16):
         num_nextn_predict_layers=1,
     )
     mx.random.seed(seed)
-    attach = is_mtp_attach_enabled()
-    set_mtp_attach_enabled(True)
+    active = mlx_lm_mtp.is_mtp_active()
+    mlx_lm_mtp.set_mtp_active(True)
     try:
         model = language.LanguageModel(text)
     finally:
-        set_mtp_attach_enabled(attach)
+        mlx_lm_mtp.set_mtp_active(active)
     assert hasattr(model, "mtp")
     nn.quantize(
         model,

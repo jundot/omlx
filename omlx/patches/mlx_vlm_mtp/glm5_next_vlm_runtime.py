@@ -539,11 +539,10 @@ def _patch_language_model(g5_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
+        if self._omlx_mtp_decode_enabled:
             # A list (not a submodule attr) so weight paths are mtp.<i>.*,
             # matching how glm_moe_dsa binds its head.
             self.mtp = [g5_lang.Glm5NextMTPBlock(args) for _ in range(n_mtp)]
-        if self._omlx_mtp_decode_enabled:
             self._omlx_mtp_chain = True
             # PoolingCache stashes its undo log only for updates of 8 rows or
             # fewer, and a depth-k chain verifies k+1 rows, so at the admin

@@ -195,6 +195,7 @@ enum SettingsSearch {
             ("integrations.splash.ssd_cache", "disk storage size"),
             ("integrations.splash.ane_prefill", "ANE prompt processing"),
             ("integrations.splash.strict_thinking", "strict thinking reasoning end of sequence"),
+            ("integrations.splash.exact_cached_states", "cache state precision int8 restore"),
         ])
         add(.integrations, ["integrations.websearch.section_label"], [
             ("integrations.websearch.provider", "internet DDGS DuckDuckGo Brave SearXNG"),

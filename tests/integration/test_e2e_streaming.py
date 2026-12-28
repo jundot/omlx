@@ -5093,6 +5093,37 @@ async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize(
+    "call",
+    [
+        "",
+        _RECOVERY_CALL,
+        '<tool_call>function_calls><invoke name="write"><parameter name="content">'
+        "hello</parameter></invoke></function_calls></tool_call>",
+    ],
+    ids=["prose_only", "then_call", "then_drifted_call"],
+)
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "It starts with `<function=...` and `<function=NAME>` names the tool. ",
+        "Wrap it in `<tool_call>` with `<function=NAME>` inside. ",
+        "Use <tool_call> to start. After <tool_call> write the function name. ",
+        "Calls open with <tool_call> and close with </tool_call> tags. ",
+    ],
+    ids=["function_tag", "tool_call_tag", "tool_call_tag_twice", "tag_pair"],
+)
+async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
+    events = await _recovery_stream(prose + call, api, chunk_size=chunk_size)
+
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == prose
+    assert [c["name"] for c in _recovery_calls(events, api)] == ["write"] * bool(call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize(
     "qwen_parser", [True, False], ids=["qwen3_coder", "no_qwen_parser"]
 )
@@ -5163,7 +5194,7 @@ async def test_recoverable_quoted_marker_without_qwen_parser():
         ("<tool_call>", ""),
         (
             "The tag <tool_call> is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-            "The tag ",
+            "The tag <tool_call> is it. Now calling: ",
         ),
         (_RECOVERY_MALFORMED_CLOSED + " The tag <tool_call> is it. END", " The tag "),
         ('Saving now. <tool_call>write(content="hel', "Saving now. "),
@@ -5644,8 +5675,7 @@ def test_responses_namespace_tool_round_trip(monkeypatch, stream):
     assert calls[0]["name"] == "get_weather"
     assert calls[0]["namespace"] == "mcp__demo__"
     assert json.loads(calls[0]["arguments"]) == {"city": "Paris"}
-    others = [item for item in items if item["type"] != "function_call"]
-    assert others and all("namespace" not in item for item in others)
+    assert [item["type"] for item in items] == ["function_call"]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -5653,7 +5683,7 @@ def test_responses_flat_tool_call_carries_no_namespace(monkeypatch, stream):
     """Flat function tools keep returning a bare name, on every item type."""
     client = _responses_tool_call_client(
         monkeypatch,
-        "<think>Checking.</think>"
+        "<think>Checking.</think>\n\n"
         '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>',
     )
     response = client.post(
@@ -5680,7 +5710,7 @@ def test_responses_flat_tool_call_carries_no_namespace(monkeypatch, stream):
     calls = [item for item in items if item["type"] == "function_call"]
     assert len(calls) == 1, items
     assert calls[0]["name"] == "get_weather"
-    assert {item["type"] for item in items} >= {"message", "reasoning"}
+    assert {item["type"] for item in items} == {"reasoning", "function_call"}
     assert all("namespace" not in item for item in items)
 
 

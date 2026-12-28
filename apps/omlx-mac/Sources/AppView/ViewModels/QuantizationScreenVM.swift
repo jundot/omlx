@@ -99,6 +99,10 @@ final class QuantizationScreenVM {
         models.first(where: { $0.path == selectedModelPath })?.hasMtpHeads ?? false
     }
 
+    var selectedHasBundledDspark: Bool {
+        models.first(where: { $0.path == selectedModelPath })?.hasBundledDspark ?? false
+    }
+
     var selectedHasEngram: Bool {
         Self.ngramTableModelTypes.contains(selectedModelTypeNormalized)
     }

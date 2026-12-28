@@ -173,6 +173,17 @@ def test_merge_reserves_append_without_changing_logical_width(backend):
         assert row.keys.shape[2] == row.offset
 
 
+def test_unread_offset_does_not_pile_up(backend):
+    cache = make(backend[1], [3, 5])
+    for _ in range(8):
+        x = mx.ones((2, 2, 1, 8), mx.bfloat16)
+        mx.eval(cache.update_and_fetch(x, x))
+        cache.trim(1)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache.offset)
+    assert graph.getvalue().count("Add") <= 1
+
+
 def test_finished_row_is_refilled_without_copying_the_bank(backend):
     stock, patched = backend
     lengths = [4000, 3990, 3999, 3000, 3998, 3997, 3996, 3995]
@@ -272,15 +283,26 @@ def test_early_growth_moves_one_bank_per_allowance(backend, monkeypatch, kept, r
     equal(a, other)
 
 
-def test_finish_of_the_longest_row_drops_the_padding_in_place(backend):
+@pytest.mark.parametrize("copied_bytes, waits", [(0, True), (2**20, False)])
+def test_finish_of_the_longest_row_drops_the_padding_in_place(
+    backend, monkeypatch, copied_bytes, waits
+):
     stock, patched = backend
+    monkeypatch.setattr(capacity, "_COPIED_BANK_BYTES", copied_bytes)
     lengths = [300, 290, 299, 200]
     a, b = make(stock, lengths), make(patched, lengths)
-    for c in (a, b):
-        c.filter(_refill_order([1, 2, 3]))
+    a.filter(_refill_order([1, 2, 3]))
+    held = b.extract(0)
+    evaluate, calls = mx.eval, []
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", lambda *x: calls.append(x) or evaluate(*x))
+        b.filter(_refill_order([1, 2, 3]))
+    assert bool(calls) == waits
     # The spare row stays for the next join.
     assert b._keys.shape[0] == 4 and b.keys.shape[0] == 3
     equal(a, b)
+    first = make(stock, lengths[:1])
+    assert mx.array_equal(held.state[0], first.keys).item()
 
 
 def test_held_extract_does_not_make_the_padding_drop_copy_the_bank():

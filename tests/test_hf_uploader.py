@@ -203,6 +203,32 @@ class TestGenerateModelCard:
         assert rows[0].endswith("| **16.000** |")
         assert rows[1] == "| **Total** | **0.002B** | **0.006 GB / 0.006 GiB** |"
 
+    def test_root_level_inkling_draft_is_reported_as_dspark(self, tmp_path):
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"),
+            {"model.llm.embed.weight": mx.ones((1000, 1000), mx.bfloat16)},
+        )
+        mx.save_safetensors(
+            str(tmp_path / "mtp.safetensors"),
+            {"fuse_weight": mx.ones((1000, 1000), dtype=mx.float32)},
+        )
+        config = {
+            "model_type": "inkling2_loop",
+            "mtp_config": {"num_hidden_layers": 1, "markov_head_type": "rnn_hidden"},
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+
+        card = _generate_model_card("Inkling-2-Mini-oQ4-mtp", tmp_path, config)
+
+        assert "- mtp" in card
+        assert (
+            "The effective average is 16.000 bits/weight for the model weights, "
+            "or 24.000 bits/weight including the DSpark draft."
+        ) in card
+        assert "| Language model | 0.001B | 0.002 GB / 0.002 GiB |" in card
+        assert "| DSpark draft (MTP) | 0.001B | 0.004 GB / 0.004 GiB |" in card
+        assert "| F32 |" not in card
+
     def test_lookup_tables_are_reported_apart_from_the_average(self, tmp_path):
         ple = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0"
         table = mx.ones((32, 160), dtype=mx.bfloat16)
@@ -235,6 +261,39 @@ class TestGenerateModelCard:
         assert (
             "The effective average is 16.000 bits/weight excluding the N-gram "
             "embedding table, or"
+        ) in card
+
+    def test_trellis_linears_report_logical_weights_and_tag(self, tmp_path):
+        path = "language_model.model.layers.0.mlp.switch_mlp.down_proj"
+        tensors = {
+            f"{path}.tq_words": ("U32", [2, 256, 10], 20480),
+            f"{path}.tq_rscale": ("F32", [2, 256], 2048),
+            f"{path}.tq_isign": ("U32", [2, 1, 4], 32),
+            f"{path}.tq_osign": ("U32", [2, 2, 4], 64),
+        }
+        header, offset = {}, 0
+        for key, (dtype, shape, size) in tensors.items():
+            header[key] = {
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + size],
+            }
+            offset += size
+        encoded = json.dumps(header).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        (tmp_path / "model.safetensors").write_bytes(
+            struct.pack("<Q", len(encoded)) + encoded + bytes(offset)
+        )
+        config = {"omlx_oqh": {"version": 2, "tensors": {path: {"code": "t2p5"}}}}
+
+        card = _generate_model_card("Qwen-oQ2h", tmp_path, config)
+
+        assert "- oqh-trellis" in card.split("---")[1].splitlines()
+        assert (
+            "| Trellis 2.5-bit, row scale | 0.000B | 100.000% | 0.000 GiB | 2.76 |"
+        ) in card
+        assert (
+            "| **Total** | **0.000B** | **100%** | **0.000 GiB** | **2.762** |"
         ) in card
 
     def test_v41_fp8_engram_tables_keep_source_storage(self, tmp_path):

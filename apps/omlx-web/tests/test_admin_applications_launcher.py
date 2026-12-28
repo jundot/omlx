@@ -18,6 +18,7 @@ TOOL_COMMANDS = {
     "openclaw": ["openclawCommand"],
     "hermes": ["hermesCommand"],
     "pi": ["piCommand"],
+    "omp": ["ompCommand"],
     "vibe": ["vibeCommand"],
     "copilot": ["copilotCommand"],
 }

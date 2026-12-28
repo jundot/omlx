@@ -10,9 +10,19 @@ from omlx.cache.paged_ssd_cache import (
     numerics_revision_for_model,
 )
 from omlx.models.vlm import VLMModelAdapter
+from omlx.patches.deepseek_v41 import language as v41_lang
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.language import Attention
 from omlx.patches.deepseek_v41.model import Model
+from omlx.patches.mlx_lm_mtp import prompt_priming
+from omlx.prefill.packed import (
+    PackedBatch,
+    PackedRow,
+    PackedRows,
+    install_packed_prefill,
+    run_packed_prefill,
+)
+from tests.test_deepseek_v41_fused_decode import build as build_fused_decode_model
 
 
 def make_model(mtp=False, targets=(3, 4, 5), **config):
@@ -86,6 +96,74 @@ def test_skipped_decoder_tail_matches_running_it(follow):
         assert len(a.cache) == len(b.cache) == 7
         for x, y in zip(a.cache, b.cache):
             np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("pool, limit", [(0, 1 << 29), (3 << 28, 3 << 28), (1 << 31, 1 << 30)])
+@pytest.mark.parametrize("last", [5, 2])
+def test_a_short_chunk_that_runs_the_held_tail_bounds_the_pool(last, pool, limit, monkeypatch):
+    model = make_model().language_model
+    cache = model.make_cache()
+    model._omlx_prefill(mx.array([[3, 9, 7, 12, 20, 7, 4]]), cache=cache, next_prefill_tokens=5)
+    limits = []
+    real = mx.set_cache_limit
+    monkeypatch.setattr(v41_lang, "_prefill_cache_limit", lambda: 1 << 30)
+    monkeypatch.setattr(v41_lang.mx, "set_cache_limit", lambda n: limits.append(n) or real(n))
+    monkeypatch.setattr(v41_lang.mx, "get_cache_memory", lambda: pool)
+    model._omlx_prefill(mx.array([[5, 9, 3, 12, 20][:last]]), cache=cache)
+    assert limits[0] == limit and len(limits) == 2
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_ced_prefill_matches_full_prefill(wide):
+    config = dict(index_topk=64, candidate_topk_blocks=64) if wide else {}
+    model = make_model(**config).language_model
+    ids = mx.array([[3 + (7 * i) % 50 for i in range(20)]])
+    sizes = [7, 7, 5]
+    runs = []
+    for ced in (True, False):
+        model._config.ced_prefill = ced
+        cache, start = model.make_cache(), 0
+        for k, n in enumerate(sizes):
+            out = model._omlx_prefill(
+                ids[:, start : start + n],
+                cache=cache,
+                next_prefill_tokens=(sizes + [0])[k + 1],
+                skip_logits=True,
+            )
+            assert ced or out.shape[1] == n
+            start += n
+        windows = [item[1] for item in cache]
+        suffix = model(ids[:, 19:], cache=cache)
+        decoded = model(mx.array([[30]]), cache=cache)
+        runs.append(([*windows, suffix, decoded], cache))
+    (logits, cache), (expected, baseline) = runs
+    for x, y in zip(logits, expected):
+        np.testing.assert_array_equal(x, y)
+    for a, b in zip(cache, baseline):
+        for x, y in zip(a.cache, b.cache):
+            np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("image", [False, True])
+def test_ced_pending_text_after_cached_prefix(image):
+    model = v41_lang.LanguageModel(
+        tiny_ced(window_size=6, vision_n_layers=1, image_token_id=61)
+    )
+    load_reference_weights(model)
+    prefix = mx.array([[3, 10, 17, 24]])
+    text = mx.array([[31, 38, 45, 52, 9, 16, 23]])
+    suffix = mx.array([[30, 61, 44, 51, 8, 15, 22]] if image else [[30, 37]])
+    embeds = model.embed(suffix) if image else None
+
+    def run(ced):
+        model._config.ced_prefill = ced
+        cache = model.make_cache()
+        model._omlx_prefill(prefix, cache=cache)
+        model._omlx_prefill(text, cache=cache, next_prefill_tokens=7)
+        model._omlx_prefill(suffix, cache=cache, inputs_embeds=embeds)
+        return model(mx.array([[44]]), cache=cache)
+
+    np.testing.assert_array_equal(run(True), run(False))
 
 
 @pytest.mark.parametrize("follow", [7, 2])
@@ -195,7 +273,7 @@ def test_ced_and_full_prefill_blocks_share_one_ssd_budget(tmp_path):
     )
     ced = numerics_revision_for_model(VLMModelAdapter(Model(tiny_ced())))
     assert full is None
-    assert ced == "ced-prefill-1"
+    assert ced == "ced-prefill-2"
 
     data = [(mx.zeros((1, 2, 32, 8)), mx.zeros((1, 2, 32, 8)))]
 
@@ -240,4 +318,201 @@ def test_a8_prefill_blocks_get_their_own_numerics_revision():
         return numerics_revision_for_model(VLMModelAdapter(Model(tiny_ced(**config))))
 
     assert revision(ced_prefill=False, a8_prefill=True) == "a8-prefill-1"
-    assert revision(a8_prefill=True) == "a8-prefill-1,ced-prefill-1"
+    assert revision(a8_prefill=True) == "a8-prefill-1,ced-prefill-2"
+
+
+def test_bos_sink_guard_blocks_get_their_own_numerics_revision():
+    model = Model(tiny_ced(ced_prefill=False, bos_sink_guard=True))
+    assert numerics_revision_for_model(VLMModelAdapter(model)) == "bos-sink-guard-1"
+
+
+def test_vlm_adapter_skip_lm_head_skips_head_logits(monkeypatch):
+    model = make_model(ced_prefill=False)
+    adapter = VLMModelAdapter(model)
+    assert adapter.supports_skip_lm_head is True
+    calls = []
+    orig = v41_lang.head_logits
+
+    def record(head, x):
+        calls.append(tuple(x.shape))
+        return orig(head, x)
+
+    monkeypatch.setattr(v41_lang, "head_logits", record)
+    ids = mx.array([[3, 4, 5, 6, 7]])
+    cache = adapter.make_cache()
+    out = adapter._omlx_prefill(ids, cache=cache, skip_lm_head=True)
+    mx.eval([c.state for c in cache], out)
+    assert calls == []
+    assert out.shape[-1] == model.config.dim
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_packed_prefill_ced_and_dspark_priming_match_single_chunks(mtp):
+    model = make_model(mtp=mtp, targets=(4, 5))
+    adapter = VLMModelAdapter(model)
+    assert install_packed_prefill(adapter)
+
+    seq_a = [5, 9, 3, 12, 20, 7, 4, 8, 2, 11, 6, 13, 10, 1]
+    seq_b = [14, 15, 16, 17, 18, 19, 20, 21, 22]
+    seq_c = [4, 7, 10, 13, 16, 19, 22, 2, 5]
+
+    ref_caches = []
+    ref_prime = []
+    ref_logits = []
+    for rid, chunks in [
+        ("a", [(seq_a[:7], 7), (seq_a[7:], 0)]),
+        ("b", [(seq_b[:2], 7), (seq_b[2:], 0)]),
+        ("c", [(seq_c[:7], 7), (seq_c[7:], 0)]),
+    ]:
+        ca = adapter.make_cache()
+        if mtp:
+            prompt_priming.prepare_prefix_context(
+                adapter,
+                request_id=f"ref-{rid}",
+                prompt_tokens=sum((c for c, _ in chunks), []),
+                prefix_len=0,
+            )
+        for tok, nxt in chunks:
+            if mtp:
+                prompt_priming.activate_request(adapter, f"ref-{rid}")
+            adapter._omlx_prefill(
+                mx.array([tok], dtype=mx.int32),
+                cache=ca,
+                next_prefill_tokens=nxt,
+                skip_lm_head=True,
+            )
+            mx.eval([x.state for x in ca])
+        ref_caches.append(ca)
+        if mtp:
+            prompt_priming.activate_request(adapter, f"ref-{rid}")
+            ctx = model.language_model._omlx_mtp_prime_ctx
+            ref_prime.append(
+                (ctx.expected_target_offset, [np.asarray(k.keys.astype(mx.float32)) for k in ctx.caches])
+            )
+            prompt_priming.release_request(adapter, f"ref-{rid}")
+        dec = adapter(mx.array([[30]], dtype=mx.int32), cache=ca)
+        mx.eval(dec)
+        ref_logits.append(dec)
+
+    ca_a, ca_b, ca_c = adapter.make_cache(), adapter.make_cache(), adapter.make_cache()
+    if mtp:
+        for rid, seq in (("pack-a", seq_a), ("pack-b", seq_b), ("pack-c", seq_c)):
+            prompt_priming.prepare_prefix_context(
+                adapter, request_id=rid, prompt_tokens=seq, prefix_len=0
+            )
+
+    run_packed_prefill(
+        adapter,
+        [
+            PackedRow("pack-a", mx.array([seq_a[:7]], dtype=mx.int32), ca_a, next_prefill_tokens=7),
+            PackedRow("pack-b", mx.array([seq_b[:2]], dtype=mx.int32), ca_b, next_prefill_tokens=7),
+            PackedRow("pack-c", mx.array([seq_c[:7]], dtype=mx.int32), ca_c, next_prefill_tokens=7),
+        ],
+    )
+    mx.eval([x.state for ca in (ca_a, ca_b, ca_c) for x in ca])
+    assert ca_a[3].has_pending() and not ca_b[3].has_pending() and ca_c[3].has_pending()
+
+    run_packed_prefill(
+        adapter,
+        [
+            PackedRow("pack-a", mx.array([seq_a[7:]], dtype=mx.int32), ca_a, next_prefill_tokens=0),
+            PackedRow("pack-b", mx.array([seq_b[2:]], dtype=mx.int32), ca_b, next_prefill_tokens=0),
+            PackedRow("pack-c", mx.array([seq_c[7:]], dtype=mx.int32), ca_c, next_prefill_tokens=0),
+        ],
+    )
+    mx.eval([x.state for ca in (ca_a, ca_b, ca_c) for x in ca])
+    assert not ca_a[3].has_pending() and not ca_b[3].has_pending() and not ca_c[3].has_pending()
+
+    for idx, (rid, ca, ref_ca, ref_dec) in enumerate(
+        zip(("pack-a", "pack-b", "pack-c"), (ca_a, ca_b, ca_c), ref_caches, ref_logits)
+    ):
+        if mtp:
+            prompt_priming.activate_request(adapter, rid)
+            ctx = model.language_model._omlx_mtp_prime_ctx
+            exp_off, exp_keys = ref_prime[idx]
+            assert ctx.expected_target_offset == exp_off
+            for actual_k, exp_k in zip(ctx.caches, exp_keys):
+                np.testing.assert_array_equal(np.asarray(actual_k.keys.astype(mx.float32)), exp_k)
+            prompt_priming.release_request(adapter, rid)
+        for a, b in zip(ca, ref_ca):
+            assert a.size() == b.size() - 1
+        dec = adapter(mx.array([[30]], dtype=mx.int32), cache=ca)
+        mx.eval(dec)
+        np.testing.assert_array_equal(dec, ref_dec)
+        for a, b in zip(ca, ref_ca):
+            for x, y in zip(a.cache, b.cache):
+                np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize(
+    "trellis",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                mx.default_device() != mx.gpu,
+                reason="Trellis kernels are Metal-only",
+            ),
+            id="trellis",
+        ),
+    ],
+)
+def test_packed_prefill_packs_moe_above_min_row_tokens_and_requires_skip_logits(
+    monkeypatch, trellis
+):
+    if trellis:
+        language_model = build_fused_decode_model(
+            fmt="trellis", ced_prefill=False, max_seq_len=128
+        )
+        model = Model(language_model._config)
+        model.language_model = language_model
+        len_a, len_b = 68, 72
+    else:
+        model = make_model(ced_prefill=False)
+        len_a, len_b = 36, 40
+    adapter = VLMModelAdapter(model)
+    assert install_packed_prefill(adapter)
+
+    seq_a = [3 + (i * 7) % 50 for i in range(len_a)]
+    seq_b = [5 + (i * 11) % 50 for i in range(len_b)]
+    ref_a, ref_b = adapter.make_cache(), adapter.make_cache()
+    adapter._omlx_prefill(mx.array([seq_a], dtype=mx.int32), cache=ref_a, skip_lm_head=True)
+    adapter._omlx_prefill(mx.array([seq_b], dtype=mx.int32), cache=ref_b, skip_lm_head=True)
+    mx.eval([x.state for x in ref_a], [x.state for x in ref_b])
+
+    seen_moe_widths = []
+    orig_moe = v41_lang.MoE.__call__
+
+    def record_moe(self, x, image_mask, *, routing=None):
+        seen_moe_widths.append((int(x.shape[1]), routing is not None))
+        return orig_moe(self, x, image_mask, routing=routing)
+
+    monkeypatch.setattr(v41_lang.MoE, "__call__", record_moe)
+    ca_a, ca_b = adapter.make_cache(), adapter.make_cache()
+    run_packed_prefill(
+        adapter,
+        [
+            PackedRow("a", mx.array([seq_a], dtype=mx.int32), ca_a),
+            PackedRow("b", mx.array([seq_b], dtype=mx.int32), ca_b),
+        ],
+    )
+    mx.eval([x.state for x in ca_a], [x.state for x in ca_b])
+    assert seen_moe_widths == [(len_a + len_b, True)] * model.config.n_layers
+    for actual, expected in ((ca_a, ref_a), (ca_b, ref_b)):
+        for a, b in zip(actual, expected):
+            for x, y in zip(a.cache, b.cache):
+                if x is not None and x.dtype == mx.bfloat16:
+                    assert y.dtype == mx.bfloat16
+                    x, y = x.view(mx.uint16), y.view(mx.uint16)
+                np.testing.assert_array_equal(x, y)
+
+    batch = PackedBatch(
+        [PackedRow("a", mx.array([[3, 4]], dtype=mx.int32), adapter.make_cache())]
+    )
+    packed_cache = [
+        PackedRows(batch, [batch.rows[0].cache[layer]])
+        for layer in range(model.config.n_layers)
+    ]
+    with pytest.raises(ValueError, match="skip_logits"):
+        model.language_model(mx.array([[3, 4]], dtype=mx.int32), cache=packed_cache)

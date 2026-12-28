@@ -189,11 +189,10 @@ def _patch_vlm_language_model(g4_lang: Any) -> None:
         asst_cfg = getattr(config, "mtp_assistant_config", None)
         attach = bool(asst_cfg) and bool(is_mtp_attach_enabled())
         self._omlx_mtp_decode_enabled = bool(attach and is_mtp_active())
-        if attach:
+        if self._omlx_mtp_decode_enabled:
             drafter_config = Gemma4AssistantConfig.from_dict(asst_cfg)
             self.mtp = Gemma4AssistantDraftModel(drafter_config)
             # Defer binding until quantization replaces the initial embedding.
-        if self._omlx_mtp_decode_enabled:
             # The chain cycle applies the backbone's final RMSNorm to the
             # verify hidden rows (HEAD_HIDDEN_POST_NORM) — exactly the
             # ``speculative_draft_hidden`` variant this drafter consumes.

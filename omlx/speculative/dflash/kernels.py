@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import time
+import functools
 
 import mlx.core as mx
 
@@ -71,56 +71,28 @@ def conv_finish(conv, hidden: mx.array, dynamic: mx.array) -> mx.array:
     return _convolve(conv, hidden, dynamic, 1)
 
 
-# One threadgroup per row walks the positions: simdgroup c scores candidate
-# c against the previous pick, then simdgroup 0 applies the row's filters
-# (as ``selection.sample_candidates``) and draws by inverse CDF. Temperature <= 0
-# takes the first argmax.
-_SELECT_SOURCE = """
-    constexpr int C = 16;
-    uint lane = thread_index_in_simdgroup;
-    uint sg = simdgroup_index_in_threadgroup;
-    uint b = threadgroup_position_in_grid.x;
-    threadgroup float scores[C];
-    threadgroup int pred_tg;
-    if (sg == 0 && lane == 0)
-        pred_tg = anchors[b];
-    float temp = params[b * 5 + 0];
-    float top_p = params[b * 5 + 1];
-    int top_k = int(params[b * 5 + 2]);
-    float min_p = params[b * 5 + 3];
-    float post_softcap = params[b * 5 + 4];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int p = 0; p < P; ++p) {
-        int row = int(b) * P + p;
-        int pred = pred_tg;
-        int cid = cand[row * C + int(sg)];
-        auto pc = pcb + long(pred) * R;
-        auto sc = scb + long(cid) * R;
-        auto pj = proj + long(row) * R;
-        float acc = 0.0f;
-        for (int i = 0; i < R / 32; ++i) {
-            int d = int(lane) + i * 32;
-            acc += float(pc[d]) * float(pj[d]) * float(sc[d]);
-        }
-        acc = simd_sum(acc);
-        if (lane == 0) {
-            float score = float(unary[row * C + int(sg)]) + acc;
-            if (post_softcap > 0.0f)
-                score = post_softcap * tanh(score / post_softcap);
-            scores[sg] = score;
+_SCORE = """
+        {
+            auto pc = pcb + long(pred) * R;
+            auto sc = scb + long(cand[row * C + int(sg)]) * R;
+            auto pj = proj + long(row) * R;
+            float acc = 0.0f;
+            for (int i = 0; i < R / 32; ++i) {
+                int d = int(lane) + i * 32;
+                acc += float(pc[d]) * float(pj[d]) * float(sc[d]);
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) {
+                float score = float(unary[row * C + int(sg)]) + acc;
+                if (post_softcap > 0.0f)
+                    score = post_softcap * tanh(score / post_softcap);
+                scores[sg] = score;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            bool live = int(lane) < C;
-            float s = live ? scores[lane] : -INFINITY;
-            float m = simd_max(s);
-            int pick;
-            float q = -INFINITY;
-            float sure = 0.0f;
-            if (temp <= 0.0f) {
-                pick = simd_min((live && s == m) ? int(lane) : C);
-                sure = 1.0f / simd_sum(live ? exp(s - m) : 0.0f);
-            } else {
+"""
+
+_FILTER = """
                 float lp = s - m - log(simd_sum(live ? exp(s - m) : 0.0f));
                 if (!live)
                     lp = -INFINITY;
@@ -150,6 +122,48 @@ _SELECT_SOURCE = """
                 float sm = simd_max(scaled);
                 float e = scaled == -INFINITY ? 0.0f : exp(scaled - sm);
                 float total = simd_sum(e);
+"""
+
+_DRAFT_INPUTS = """
+    constexpr int C = 16;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint b = threadgroup_position_in_grid.x;
+    threadgroup float scores[C];
+    float temp = params[b * 5 + 0];
+    float top_p = params[b * 5 + 1];
+    int top_k = int(params[b * 5 + 2]);
+    float min_p = params[b * 5 + 3];
+    float post_softcap = params[b * 5 + 4];
+"""
+
+_SELECT_SOURCE = (
+    _DRAFT_INPUTS
+    + """
+    threadgroup int pred_tg;
+    if (sg == 0 && lane == 0)
+        pred_tg = anchors[b];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int p = 0; p < P; ++p) {
+        int row = int(b) * P + p;
+        int pred = pred_tg;
+"""
+    + _SCORE
+    + """
+        if (sg == 0) {
+            bool live = int(lane) < C;
+            float s = live ? scores[lane] : -INFINITY;
+            float m = simd_max(s);
+            int pick;
+            float q = -INFINITY;
+            float sure = 0.0f;
+            if (temp <= 0.0f) {
+                pick = simd_min((live && s == m) ? int(lane) : C);
+                sure = 1.0f / simd_sum(live ? exp(s - m) : 0.0f);
+            } else {
+"""
+    + _FILTER
+    + """
                 q = scaled == -INFINITY ? -INFINITY : scaled - sm - log(total);
                 sure = 1.0f / total;
                 float cdf = simd_prefix_inclusive_sum(e) / total;
@@ -170,6 +184,7 @@ _SELECT_SOURCE = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
+)
 _SELECT_KERNEL = None
 
 
@@ -192,6 +207,136 @@ def select_kernel():
             source=_SELECT_SOURCE,
         )
     return _SELECT_KERNEL
+
+
+TREE_CHILDREN = 3
+
+_TREE_SOURCE = (
+    _DRAFT_INPUTS
+    + """
+    constexpr int N = P + 1;
+    const float bias[3] = {0.15f, -0.8f, -1.2f};
+    threadgroup int token[N], parent[N], depth[N], child[N * M];
+    threadgroup float chance[N], open[N * M], law[N * C];
+    if (sg == 0 && lane == 0) {
+        token[0] = anchors[0];
+        parent[0] = depth[0] = 0;
+        chance[0] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int n = 0; n < N; ++n) {
+        int pred = token[n];
+        int level = depth[n];
+        bool leaf = level >= P;
+        int row = leaf ? 0 : level;
+"""
+    + _SCORE
+    + """
+        if (sg == 0) {
+            bool live = int(lane) < C;
+            float s = live ? scores[lane] : -INFINITY;
+            float m = simd_max(s);
+            float soft = live ? exp(s - m) : 0.0f;
+            soft /= simd_sum(soft);
+            float key = s;
+            float share = 0.0f;
+            if (temp > 0.0f) {
+"""
+    + _FILTER
+    + """
+                share = e / total;
+                float u = live ? max(uniforms[n * C + int(lane)], 1e-30f) : 1.0f;
+                key = e > 0.0f ? log(e) - log(-log(u)) : -INFINITY;
+            }
+            if (live)
+                law[n * C + int(lane)] = leaf ? 0.0f : share;
+            float left = 1.0f;
+            for (int o = 0; o < M; ++o) {
+                float top = leaf ? -INFINITY : simd_max(key);
+                int pick = simd_min(key == top ? int(lane) : 32);
+                bool drawn = top > -INFINITY;
+                float q = clamp(simd_sum(int(lane) == pick ? soft : 0.0f), 1e-6f, 1.0f - 1e-6f);
+                float hit = min(left, 1.0f / (1.0f + exp(-0.55f * log(q / (1.0f - q)) - bias[o])));
+                left = max(left - hit, 1e-6f);
+                if (lane == 0) {
+                    child[n * M + o] = drawn ? cand[row * C + pick] : -1;
+                    open[n * M + o] = drawn ? chance[n] * hit : -1.0f;
+                }
+                if (int(lane) == pick)
+                    key = -INFINITY;
+            }
+            if (lane == 0 && n + 1 < N) {
+                int best = 0;
+                for (int i = 1; i < (n + 1) * M; ++i)
+                    if (open[i] > open[best]) best = i;
+                token[n + 1] = child[best];
+                chance[n + 1] = open[best];
+                parent[n + 1] = best / M;
+                depth[n + 1] = depth[best / M] + 1;
+                open[best] = -1.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg == 0 && lane == 0) {
+        int size[N], next[N];
+        uint path[N];
+        for (int n = 0; n < N; ++n) size[n] = 1;
+        for (int n = N - 1; n > 0; --n) size[parent[n]] += size[n];
+        for (int n = 0; n < N; ++n) {
+            int at = n ? next[parent[n]] : 0;
+            next[n] = at + 1;
+            if (n) next[parent[n]] += size[n];
+            path[n] = (1u << at) | (n ? path[parent[n]] : 0u);
+            tokens[at] = token[n];
+            depths[at] = depth[n];
+            paths[at] = path[n];
+            for (int o = 0; o < M; ++o) children[at * M + o] = child[n * M + o];
+            for (int c = 0; c < C; ++c) {
+                ids[at * C + c] = cand[min(depth[n], P - 1) * C + c];
+                laws[at * C + c] = law[n * C + c];
+            }
+        }
+    }
+"""
+)
+
+
+@functools.cache
+def tree_kernel():
+    """Grows a tree of ``P + 1`` nodes over a request's block of ``P`` positions.
+
+    A node is the anchor or a drafted token. Each node draws up to ``M`` children
+    without replacement from the draft's filtered law at the next position, or takes
+    the likeliest ones at temperature 0. The next node is the drawn child with the
+    highest estimate anywhere in the tree: its parent's estimate times the chance that
+    the target picks it, which follows from its draft probability and draw order.
+
+    Nodes are numbered depth first, a node's likeliest child first, so the likeliest
+    path holds the first numbers. ``paths`` has one bit per node on a node's path.
+    """
+    return mx.fast.metal_kernel(
+        name="omlx_dflash2_tree",
+        input_names=[
+            "cand",
+            "unary",
+            "proj",
+            "anchors",
+            "pcb",
+            "scb",
+            "params",
+            "uniforms",
+        ],
+        output_names=[
+            "tokens",
+            "depths",
+            "paths",
+            "children",
+            "ids",
+            "laws",
+        ],
+        source=_TREE_SOURCE,
+    )
 
 
 _ATTENTION_STRIPES = 16
@@ -348,33 +493,3 @@ def block_attention(
         output_dtypes=[queries.dtype],
     )
     return out
-
-
-_FASTER: dict = {}
-_FASTER_MARGIN = 0.9
-_FASTER_ROUNDS = 3
-
-
-def faster_on_this_gpu(key, candidate, stock) -> bool:
-    """Whether ``candidate()`` beats ``stock()`` on the running GPU.
-
-    Both are lazy arrays of the same shape. Timed once per ``key``, on the
-    caller's own inputs; later calls return the verdict.
-    """
-    verdict = _FASTER.get(key)
-    if verdict is None:
-
-        def best(build):
-            fastest = float("inf")
-            for _ in range(_FASTER_ROUNDS):
-                array = build()
-                mx.synchronize()
-                started = time.perf_counter()
-                mx.eval(array)
-                mx.synchronize()
-                fastest = min(fastest, time.perf_counter() - started)
-            return fastest
-
-        mx.eval(candidate(), stock())
-        verdict = _FASTER[key] = best(candidate) < _FASTER_MARGIN * best(stock)
-    return verdict

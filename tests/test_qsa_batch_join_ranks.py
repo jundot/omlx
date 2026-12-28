@@ -90,6 +90,23 @@ class TestExtendMixedRanks:
         assert b.index_position_ids.ndim == 3
         assert b.index_position_ids.shape == (3, 2, 4)
 
+    def test_position_promotion_reuses_reserved_index_keys(self):
+        batch = _batch_text(4)
+        batch.extend(_batch_text(4, start=20))
+        keys = batch._index_keys
+        new_keys = mx.full((2, 1, D), 42.0)
+        positions = mx.arange(6).reshape(3, 2, 1)
+        expected_keys = mx.concatenate([batch.index_keys, new_keys], axis=1)
+        expected_positions = mx.concatenate(
+            [mx.broadcast_to(batch.index_position_ids, (3, 2, 4)), positions], axis=-1
+        )
+
+        batch.update_indexer(new_keys, positions)
+
+        assert batch._index_keys is keys
+        assert mx.array_equal(batch.index_keys, expected_keys).item()
+        assert mx.array_equal(batch.index_position_ids, expected_positions).item()
+
     def test_empty_left_batch_keeps_kv_and_indexer_row_counts_equal(self):
         """KV extension must not change the empty indexer's source row count."""
         batch = BatchQSAKVCache([0])

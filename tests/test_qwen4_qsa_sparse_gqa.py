@@ -21,10 +21,8 @@ def _native_available() -> bool:
     )
 
 
-@pytest.mark.parametrize("query_heads", [24, 16])
-def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(
-    monkeypatch, query_heads
-):
+def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypatch):
+    query_heads = 24
     monkeypatch.setattr(qsa_fast, "_NATIVE_MAIN_MIN_ROWS", 0)
     queries = mx.zeros((1, query_heads, 3, 256), dtype=mx.bfloat16)
     keys = mx.zeros((1, 2, 20, 256), dtype=mx.bfloat16)

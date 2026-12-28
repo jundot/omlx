@@ -29,13 +29,33 @@ public:
   int output_dim() const;
   int sequence_length() const;
   size_t weight_bytes() const;
-  MTL::Buffer *input_buffer() const;
-  MTL::Buffer *output_buffer() const;
+  MTL::Buffer *input_buffer(int slot = 0) const;
+  MTL::Buffer *output_buffer(int slot = 0) const;
+  bool shares_input_with(const AneLinearModel &other) const;
+  void share_input_from(const AneLinearModel &other);
 
   struct Ticket {
     uint64_t ready;
     uint64_t done;
   };
+
+  struct AsyncSlotTicket {
+    int slot = 0;
+    uint64_t done_value = 0;
+    uint64_t merge_value = 0;
+  };
+
+  int next_async_slot();
+  void wait_slot_ready_for_reuse(int slot);
+  void encode_wait_done(MTL::CommandBuffer *command_buffer, int slot);
+  void encode_signal_merge(MTL::CommandBuffer *command_buffer, int slot);
+  void submit_fw_async(int slot, void *shared_ready_event, uint64_t ready_value,
+                       int profile_category, bool is_die1);
+  void *alloc_ready_signal(uint64_t &out_ready_value);
+  void encode_signal_ready(MTL::CommandBuffer *command_buffer,
+                           void *ready_event, uint64_t ready_value);
+  void attach_pack_error_guard(MTL::CommandBuffer *command_buffer,
+                               void *ready_event, uint64_t ready_value);
 
   Ticket begin(MTL::CommandBuffer *command_buffer);
   void execute(Ticket ticket);
@@ -124,7 +144,10 @@ private:
 };
 
 bool ane_available();
+bool ane_fw_events_available();
 bool ane_hybrid_nax_enabled();
+void ane_pair_shared_inputs(const std::shared_ptr<AneLinearModel> &model0,
+                            const std::shared_ptr<AneLinearModel> &model1);
 bool cpu_shared_resource_available();
 void ane_profile_set_enabled(bool enabled);
 void ane_profile_reset();
@@ -338,6 +361,29 @@ mlx::core::array ane_dual_cpu_fp16_q4_swiglu_down_t(
     const std::shared_ptr<AneLinearModel> &ane_model1, int variant = 8,
     int group_size = 128, int cpu_threads = 0,
     bool cpu_shared_resource = false,
+    mlx::core::StreamOrDevice s = {});
+
+mlx::core::array ane_dual_only_t(
+    const mlx::core::array &x,
+    const std::shared_ptr<AneLinearModel> &ane_model0,
+    const std::shared_ptr<AneLinearModel> &ane_model1,
+    bool fuse_swiglu = false, int profile_category = 0,
+    mlx::core::StreamOrDevice s = {});
+
+mlx::core::array ane_dual_launch(
+    const mlx::core::array &x,
+    const std::shared_ptr<AneLinearModel> &ane_model0,
+    const std::shared_ptr<AneLinearModel> &ane_model1,
+    int slot = 0, int profile_category = 0,
+    mlx::core::StreamOrDevice s = {});
+
+mlx::core::array ane_dual_consume(
+    const mlx::core::array &token,
+    const std::shared_ptr<AneLinearModel> &ane_model0,
+    const std::shared_ptr<AneLinearModel> &ane_model1,
+    int slot = 0, bool fuse_swiglu = false, int profile_category = 0,
+    const std::optional<mlx::core::array> &gpu_suffix = std::nullopt,
+    mlx::core::Dtype output_dtype = mlx::core::bfloat16,
     mlx::core::StreamOrDevice s = {});
 
 } // namespace omlx::quant_matmul

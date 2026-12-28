@@ -230,6 +230,9 @@ class DeepseekV41Adapter(StageAdapter):
         capture: Capture | None = None,
         **kwargs: Any,
     ) -> Any:
+        c = lm._config
+        tail = c.ced_tail() if c.ced_prefill else None
+        lm._restore_pending(cache, c.n_layers // 2, tokens.shape[1], tail)
         shared = {
             name: boundary[name] for name in ("idx", "candidates") if name in boundary
         }

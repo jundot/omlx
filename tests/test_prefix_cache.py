@@ -20,7 +20,10 @@ from omlx.cache.paged_cache import (
     PagedCacheManager,
     compute_block_hash,
 )
-from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.cache.paged_ssd_cache import (
+    PagedSSDCacheManager,
+    _restore_tensor_from_bytes,
+)
 from omlx.cache.prefix_cache import BlockAwarePrefixCache, BlockCacheEntry
 from omlx.cache.hybrid_cache import ModelCacheConfig
 from omlx.cache.stats import PrefixCacheStats
@@ -359,6 +362,27 @@ class TestBlockAwarePrefixCache:
             )
         finally:
             restarted_ssd_manager.close()
+
+    @pytest.mark.parametrize(("length", "shared"), [(3, 0), (7, 4)])
+    def test_exact_prefix_isolates_adapter_blocks(self, tmp_path, length, shared):
+        cache, _, manager = self._make_ssd_prefix_cache(tmp_path)
+        tokens = list(range(length))
+        keys = mx.ones((1, 1, length, 1))
+        states = [
+            {"state": (keys, keys), "meta_state": (length,), "cache_type": "KVCache"}
+        ]
+        adapter = ("lora", "first")
+
+        try:
+            cache.store_exact_prefix("write", tokens, states, extra_keys=adapter)
+            assert cache.fetch_exact_prefix("base", tokens) is None
+            assert cache.fetch_cache("ordinary", tokens) == (None, tokens)
+            hit = cache.fetch_exact_prefix("same", tokens, extra_keys=adapter)
+            assert hit is not None and hit.num_tokens == length
+            _, remaining = cache.fetch_cache("partial", tokens, extra_keys=adapter)
+            assert remaining == tokens[shared:]
+        finally:
+            manager.close()
 
     def test_aligned_exact_prefix_does_not_reuse_placeholder_terminal(self, tmp_path):
         """An aligned static tip must not collide with an ordinary chain block."""
@@ -5155,14 +5179,14 @@ TYPES = ["ArraysCache", "KVCache", "CacheList"]
 ## MockModel: uses the existing one in this module
 
 
-def _make_cache(cache_dir, *, num_layers=None, ssd_only=False):
+def _make_cache(cache_dir, *, num_layers=None, ssd_only=False, hot_cache_only=True):
     if num_layers is None:
         num_layers = len(TYPES)
     ssd = PagedSSDCacheManager(
         cache_dir=cache_dir,
         max_size_bytes=1024**3,
         hot_cache_max_bytes=0 if ssd_only else 64 * 1024**2,
-        hot_cache_only=not ssd_only,
+        hot_cache_only=hot_cache_only and not ssd_only,
         expected_model_name="test-model",
         expected_num_layers=num_layers,
         expected_block_size=BLOCK_SIZE,
@@ -5422,6 +5446,97 @@ def test_bounded_restore_keeps_non_arrays_layers_intact(tmp_path, monkeypatch):
     # One droppable (ArraysCache) layer: blocks 1..2 dropped, same as the
     # arrays-only case; rotating payloads are never touched.
     assert sum(drops) == NUM_BLOCKS - 2
+    ssd.close()
+
+
+def _store_windows(cache, request_id="store", rotating="RotatingKVCache"):
+    types = [rotating, "KVCache"]
+    total = NUM_BLOCKS * BLOCK_SIZE
+
+    def data(n):
+        return [_rotating_data(n), _cache_data(n)[1]]
+
+    table = cache.store_cache(
+        request_id,
+        list(range(total + 2)),
+        data(total + 2),
+        model_cache_config=ModelCacheConfig.from_type_list(
+            types, model_name="test-model"
+        ),
+        boundary_snapshots={
+            BLOCK_SIZE * i: data(BLOCK_SIZE * i) for i in range(1, NUM_BLOCKS + 1)
+        },
+    )
+    assert table is not None and len(table.block_ids) == NUM_BLOCKS
+    return total
+
+
+def _assert_restored_windows(restored, tokens):
+    window, values = _rotating_data(tokens)["state"]
+    assert mx.array_equal(restored[0].keys, window).item()
+    assert mx.array_equal(restored[0].values, values).item()
+    assert mx.array_equal(restored[1].keys, _position_kv(tokens)[0]).item()
+
+
+@pytest.mark.parametrize(
+    "rotating", ["RotatingKVCache", "PrefillReadyRotatingKVCache"]
+)
+def test_hot_restore_converts_only_the_final_rotating_window(
+    tmp_path, monkeypatch, rotating
+):
+    cache, ssd = _make_cache(tmp_path / "ssd", num_layers=2)
+    total = _store_windows(cache, rotating=rotating)
+
+    lengths = []
+
+    def restore_tensor(raw, dtype_str, shape):
+        lengths.append(shape[2])
+        return _restore_tensor_from_bytes(raw, dtype_str, shape)
+
+    monkeypatch.setattr(
+        "omlx.cache.paged_ssd_cache._restore_tensor_from_bytes", restore_tensor
+    )
+    restored, tokens = _restore(cache, total, "hot")
+
+    assert tokens == total
+    _assert_restored_windows(restored, total)
+    assert sorted(lengths) == [BLOCK_SIZE] * 2 * NUM_BLOCKS + [ROTATING_MAX] * 2
+    ssd.close()
+
+
+@pytest.mark.parametrize("lost_blocks, tokens", [((), 12), ((2, 3), 4)])
+def test_branch_restores_the_window_of_a_block_promoted_without_it(
+    tmp_path, lost_blocks, tokens
+):
+    cache, ssd = _make_cache(tmp_path / "ssd", num_layers=2, hot_cache_only=False)
+    total = _store_windows(cache)
+    ssd.clear_hot_cache()
+    assert ssd.wait_for_pending_writes(10)
+
+    restored, _ = _restore(cache, total, "promote")
+    _assert_restored_windows(restored, total)
+    bytes_per_token = _position_kv(1)[0].nbytes * 2
+    assert (
+        ssd.get_stats().hot_cache_size_bytes == (total + ROTATING_MAX) * bytes_per_token
+    )
+
+    table, _ = cache.fetch_cache("hashes", list(range(total)) + [99])
+    for number in lost_blocks:
+        block = cache.paged_cache.allocated_blocks[table.block_ids[number - 1]]
+        ssd.get_block_metadata(block.block_hash).file_path.unlink()
+    cache.release_cache("hashes")
+
+    restored, restored_tokens = _restore(cache, 3 * BLOCK_SIZE, "branch")
+    assert restored_tokens == tokens
+    _assert_restored_windows(restored, tokens)
+
+    _store_windows(cache, "store again")
+    for blocks in (3, 2):
+        restored, restored_tokens = _restore(
+            cache, blocks * BLOCK_SIZE, f"branch again at {blocks}"
+        )
+        assert restored_tokens == blocks * BLOCK_SIZE
+        _assert_restored_windows(restored, blocks * BLOCK_SIZE)
     ssd.close()
 
 

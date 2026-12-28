@@ -90,6 +90,7 @@ from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
+from .qwen35_moe_grouped_rows import beats_stock_kernels, grouped_formats, grouped_rows
 from .qwen35_moe_router import (
     TOPK_HEADER,
     fused_router_topk,
@@ -99,8 +100,10 @@ from .qwen35_moe_router import (
     softmax_topk_row,
     softmax_topk_rows,
 )
+from .qwen35_moe_weighted_sum import routed_nax_moe
 from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
+from .row_exact_qmv import MAX_ROWS as _ROW_EXACT_MAX_ROWS
 from .row_exact_qmv import quantized_linear as row_exact_linear
 
 logger = logging.getLogger(__name__)
@@ -118,9 +121,8 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# Row-exact verify windows up to the hyper-connection and GDN verify
-# kernels' 16-row ceiling; the kernels index rows from the grid.
-WINDOW_MAX_ROWS = 16
+WINDOW_MAX_ROWS = 64
+_ROUTER_MAX_ROWS = 32
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -903,6 +905,7 @@ class _Plan(NamedTuple):
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
+    grouped_formats: tuple | None = None
 
 
 def _mxfp8_activation_dtype(block) -> mx.Dtype | None:
@@ -1104,6 +1107,9 @@ def _build_plan(block) -> _Plan | None:
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
+        grouped_formats=grouped_formats(gu_fmt, d_fmt, sgu_fmt, sd_fmt, g_fmt, inter)
+        if width == inter
+        else None,
     )
 
 
@@ -1252,7 +1258,9 @@ def routed_verify_window(block, x):
     if plan is None or plan.hidden != hidden or plan.dtype != x.dtype or not plan.fold:
         return None
     gate = block.get("gate")
-    if plan.router_logits is None and not _quantized_ok(gate, nn.QuantizedLinear):
+    if plan.router_logits is None and (
+        rows > _ROW_EXACT_MAX_ROWS or not _quantized_ok(gate, nn.QuantizedLinear)
+    ):
         return None
     x = x.reshape(rows, hidden)
     if plan.router_logits is not None:
@@ -1286,6 +1294,31 @@ def routed_verify_window(block, x):
     return y
 
 
+def routed_grouped_rows(block, x, prompt: bool = False, sampled: bool = False):
+    """The block's output for ``x`` ([B, L, hidden]) with each expert read once
+    for all of its rows, or None outside ``qwen35_moe_grouped_rows``' layout."""
+    rows = x.size // x.shape[-1]
+    if not beats_stock_kernels(rows, block.num_experts, prompt, sampled):
+        return None
+    plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
+    if plan is None or plan.grouped_formats is None or plan.dtype != x.dtype:
+        return None
+    flat = x.reshape(rows, -1)
+    one_row_router = plan.router_logits is not None and rows <= _ROUTER_MAX_ROWS
+    logits = plan.router_logits(flat) if one_row_router else block["gate"](flat)
+    if logits.dtype != x.dtype or not softmax_topk_eligible(logits, rows):
+        return None
+    y = grouped_rows(
+        flat,
+        logits,
+        plan.top_k,
+        (plan.gate_up_operands, plan.down_operands),
+        (plan.shared_gate_up_operands, plan.shared_down_operands),
+        plan.grouped_formats,
+    )
+    return y.reshape(x.shape)
+
+
 def _ensure_verify_window_patch(cls) -> None:
     """Serve verify MoE blocks through ``routed_verify_window``.
 
@@ -1300,11 +1333,20 @@ def _ensure_verify_window_patch(cls) -> None:
 
     @wraps(original)
     def verify_window(self, feed_forward, x):
-        armed = is_row_exact_armed() or is_verify_armed()
-        if armed and isinstance(feed_forward, cls):
-            y = routed_verify_window(feed_forward, x)
+        row_exact = is_row_exact_armed()
+        if (row_exact or is_verify_armed()) and isinstance(feed_forward, cls):
+            y = None
+            if not row_exact:
+                sampled = getattr(self, "greedy_is_row_exact", False)
+                y = routed_grouped_rows(feed_forward, x, sampled=sampled)
+            if y is None and not row_exact:
+                y = routed_nax_moe(feed_forward, x)
+            if y is None:
+                y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
+            if not row_exact and x.size > _ROW_EXACT_MAX_ROWS * x.shape[-1]:
+                return feed_forward(x)
         return original(self, feed_forward, x)
 
     verify_window._omlx_routed_verify_window = True

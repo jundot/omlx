@@ -9,8 +9,9 @@ import mlx.core as mx
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.mlx_lm_mtp import batched_head
+from ...patches.mlx_lm_mtp.draft_tree import DraftTree
 from ...utils.sampling import top_k_indices
-from .kernels import select_kernel
+from .kernels import TREE_CHILDREN, select_kernel, tree_kernel
 
 
 def greedy_proposals(logits: mx.array) -> mx.array:
@@ -125,31 +126,18 @@ def fused_select_eligible(selector, hidden) -> bool:
     )
 
 
-def select_fused(
-    selector,
-    hidden,
-    logits,
-    anchors,
-    samplers,
-    *,
-    post_softcap: float | None = None,
-    valid_vocab_size: int | None = None,
-    rows=None,
-) -> list[tuple]:
-    """``select_sampled`` in one launch with sparse q over the candidates.
-
-    With ``rows`` (a ``vocabulary.Selection``), ``logits`` holds those head
-    rows alone and the candidates are mapped back to token ids.
-    """
-    batch, length, vocab = logits.shape
+def _selector_inputs(
+    selector, hidden, logits, anchors, samplers, post_softcap, valid_vocab_size, rows
+) -> list[mx.array]:
     search_logits = (
-        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+        logits[..., :valid_vocab_size]
+        if valid_vocab_size is not None and rows is None
+        else logits
     )
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     if rows is not None:
         candidates = mx.take(rows.ids, candidates)
-        vocab = rows.vocab
     projected = selector.hidden_projection(hidden)
     cap = float(post_softcap or 0.0)
     params = mx.array(
@@ -169,19 +157,49 @@ def select_fused(
         ],
         dtype=mx.float32,
     )
-    pcb = selector.predecessor_codebook.weight
+    return [
+        candidates,
+        unary,
+        projected,
+        anchors.reshape(-1).astype(mx.int32),
+        selector.predecessor_codebook.weight,
+        selector.successor_codebook.weight,
+        params,
+    ]
+
+
+def select_fused(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+    rows=None,
+) -> list[tuple]:
+    """``select_sampled`` in one launch with sparse q over the candidates.
+
+    With ``rows`` (a ``vocabulary.Selection``), ``logits`` holds those head
+    rows alone and the candidates are mapped back to token ids.
+    """
+    batch, length, vocab = logits.shape
+    vocab = vocab if rows is None else rows.vocab
+    inputs = _selector_inputs(
+        selector,
+        hidden,
+        logits,
+        anchors,
+        samplers,
+        post_softcap,
+        valid_vocab_size,
+        rows,
+    )
+    candidates = inputs[0]
     tokens, logq, conf = select_kernel()(
-        inputs=[
-            candidates,
-            unary,
-            projected,
-            anchors.reshape(-1).astype(mx.int32),
-            pcb,
-            selector.successor_codebook.weight,
-            params,
-            mx.random.uniform(shape=(batch, length)),
-        ],
-        template=[("P", length), ("R", pcb.shape[-1])],
+        inputs=[*inputs, mx.random.uniform(shape=(batch, length))],
+        template=[("P", length), ("R", inputs[4].shape[-1])],
         grid=(32 * selector.top_k * batch, 1, 1),
         threadgroup=(32 * selector.top_k, 1, 1),
         output_shapes=[
@@ -202,6 +220,48 @@ def select_fused(
         )
         for index, sampler in enumerate(samplers)
     ]
+
+
+def grow_tree(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+    rows=None,
+) -> list[tuple]:
+    """``select_fused`` with a tree of drafts, for one request."""
+    inputs = _selector_inputs(
+        selector,
+        hidden,
+        logits,
+        anchors,
+        samplers,
+        post_softcap,
+        valid_vocab_size,
+        rows,
+    )
+    nodes, width = logits.shape[1] + 1, selector.top_k
+    grown = tree_kernel()(
+        inputs=[*inputs, mx.random.uniform(shape=(nodes, width))],
+        template=[("P", nodes - 1), ("R", inputs[4].shape[-1]), ("M", TREE_CHILDREN)],
+        grid=(32 * width, 1, 1),
+        threadgroup=(32 * width, 1, 1),
+        output_shapes=[
+            (nodes,),
+            (nodes,),
+            (nodes,),
+            (nodes, TREE_CHILDREN),
+            (nodes, width),
+            (nodes, width),
+        ],
+        output_dtypes=[mx.int32, mx.int32, mx.uint32, mx.int32, mx.int32, mx.float32],
+    )
+    tree = DraftTree(*grown, logits.shape[-1] if rows is None else rows.vocab)
+    return [(tree.children[:1, :1], tree)]
 
 
 class GreedyDraft(list):

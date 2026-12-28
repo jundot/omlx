@@ -2,12 +2,15 @@
 """Affine4 routing through model attention, batching, and scheduler admission."""
 
 import importlib
+import shutil
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import mlx.core as mx
+import numpy as np
 import pytest
+from mlx_lm.generate import BatchGenerator, GenerationBatch, StopSequences
 from mlx_lm.models.cache import (
     ArraysCache,
     KVCache,
@@ -22,12 +25,23 @@ from omlx.affine4 import (
     BatchAffine4KVCache,
     BatchAffine8KVCache,
 )
+from omlx.cache.hybrid_cache import ModelCacheConfig
+from omlx.cache.paged_cache import PagedCacheManager
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
+from omlx.cache.type_registry import CacheTypeRegistry
 from omlx.engine_pool import EnginePool
 from omlx.model_settings import ModelSettings
+from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_batch
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, _is_turboquant_kv_family_cache
 from omlx.turboquant_kv import BatchTurboQuantKVCache, TurboQuantKVCache
+
+compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+qsa = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 
 
 @pytest.fixture
@@ -57,6 +71,150 @@ def test_scheduler_preserves_hybrid_layout_and_last_layer(scheduler, populated):
     assert caches[0].offset == (7 if populated else 0)
     assert _is_turboquant_kv_family_cache(caches[0])
     assert scheduler._turboquant_eligible(caches)
+
+
+def _attend_packed(inputs, cache):
+    embed = mx.random.normal((32, 2, 1, 64), key=mx.random.key(7))
+    head = mx.random.normal((128, 32), key=mx.random.key(8))
+    hidden = embed[inputs[:, 0]]
+    for layer in cache:
+        mask = layer.make_mask(1)
+        keys, values = layer.update_and_fetch(hidden, hidden)
+        hidden = layer.attention(hidden, keys, values, scale=0.125, mask=mask)
+    return hidden.reshape(hidden.shape[0], 1, -1) @ head
+
+
+def _append_zeros(inputs, cache):
+    token = mx.zeros((inputs.shape[0], 2, 1, 64), mx.float16)
+    for layer in cache:
+        layer.update_and_fetch(token, token)
+    states = [part for layer in cache for state in layer.state for part in state]
+    return mx.depends(mx.zeros((inputs.shape[0], 1, 32)), states)
+
+
+def _three_row_batch(model, length, leavers, steps):
+    lengths = [
+        length if row == leavers[0] else length - 16 - 8 * row for row in range(3)
+    ]
+    layers = [
+        BatchAffine8KVCache.merge(
+            [_affine8_cache(n, 10 * i + row) for row, n in enumerate(lengths)]
+        )
+        for i in range(4)
+    ]
+    return GenerationBatch(
+        model,
+        [0, 1, 2],
+        mx.array([1, 2, 3]),
+        layers,
+        [[], [], []],
+        [None] * 3,
+        lambda logprobs: mx.argmax(logprobs, axis=-1),
+        [[], [], []],
+        [StopSequences()] * 3,
+        [steps if row in leavers else 100 for row in range(3)],
+    )
+
+
+@pytest.mark.parametrize("leavers", [(0,), (1,), (2,), (0, 2)])
+def test_a_leave_peaks_at_one_packed_layer(monkeypatch, leavers):
+    monkeypatch.setattr("omlx.scheduler._EARLY_GROWTH_MIN_BYTES", 1)
+    monkeypatch.setattr("omlx.scheduler._JOINT_EVAL_BYTES", 0)
+    batch = _three_row_batch(_append_zeros, 4096, leavers, steps=2)
+    batch.next()
+    mx.synchronize()
+    mx.clear_cache()
+    bank = sum(a.nbytes for s in batch.prompt_cache[0].state for a in s)
+
+    def step():
+        mx.synchronize()
+        before = mx.get_active_memory()
+        mx.reset_peak_memory()
+        responses = batch.next()
+        mx.synchronize()
+        return responses, mx.get_peak_memory() - before
+
+    responses, leave_peak = step()
+    assert tuple(r.uid for r in responses if r.prompt_cache) == leavers
+    assert leave_peak < 1.25 * bank
+    _, append_peak = step()
+    assert append_peak < 0.25 * bank
+
+
+def test_growing_packed_layers_leave_one_old_bank_in_the_pool(monkeypatch):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", 1)
+    layers = [
+        BatchAffine8KVCache.merge([_affine8_cache(4096, row) for row in range(2)])
+        for _ in range(4)
+    ]
+    bank = layers[0].nbytes
+    capacity = layers[0].keys.norms.shape[2]
+    while layers[0].keys.norms.shape[2] == capacity:
+        mx.clear_cache()
+        mx.eval(_append_zeros(mx.zeros((2, 1)), layers))
+    mx.synchronize()
+    assert mx.get_cache_memory() < 1.5 * bank
+
+
+def test_a_leave_without_a_prefix_cache_frees_the_row(scheduler):
+    batch = scheduler._create_batch_generator(SamplingParams())._generation_batch
+    batch.model = _append_zeros
+    batch.extend(_three_row_batch(_append_zeros, 4096, [1], steps=2))
+    batch.next()
+    mx.synchronize()
+    states = [state for layer in batch.prompt_cache for state in layer.state]
+    row_bytes = sum(part.nbytes for state in states for part in state) // 3
+    del states
+    before = mx.get_active_memory()
+    responses = batch.next()
+    mx.synchronize()
+    assert [r.finish_reason for r in responses] == [None, "length", None]
+    assert before - mx.get_active_memory() > 0.9 * row_bytes
+
+
+@pytest.mark.parametrize("leaver", [0, 1, 2])
+def test_a_row_leaving_a_packed_batch_changes_no_row(scheduler, leaver):
+    def decode(steps):
+        batch = _three_row_batch(_attend_packed, 300, [leaver], steps)
+        responses = [r for _ in range(12) for r in batch.next()]
+        rows = [[r for r in responses if r.uid == uid] for uid in range(3)]
+        return batch, rows
+
+    with mx.stream(mx.cpu):
+        whole, expected = decode(100)
+        batch, rows = decode(3)
+        expected[leaver] = expected[leaver][:3]
+        for got, want in zip(rows, expected):
+            assert [r.token for r in got] == [r.token for r in want]
+            for a, b in zip(got, want):
+                assert mx.allclose(a.logprobs, b.logprobs, atol=1e-4).item()
+
+        stored, _ = scheduler._extract_cache_states(rows[leaver][-1].prompt_cache)
+        for i, layer in enumerate(batch.prompt_cache):
+            want = whole.prompt_cache[i]
+            parts = [part for state in stored[i]["state"] for part in state]
+            assert _fields_equal(parts, _row_fields(want, leaver, 0, 304))
+            for row, uid in enumerate(batch.uids):
+                length = layer.offset[row].item()
+                start, end = layer.left_padding[row].item(), layer._phys_end
+                assert end - start == length == want.offset[uid].item()
+                assert _fields_equal(
+                    _row_fields(layer, row, start, end),
+                    _row_fields(want, uid, want._phys_end - length, want._phys_end),
+                )
+
+
+def test_a_snapshot_taken_between_steps_is_left_alone_when_a_row_leaves():
+    batch = _three_row_batch(_append_zeros, 300, [0], steps=2)
+    batch.next()
+    generator = BatchGenerator(_append_zeros)
+    generator._generation_batch = batch
+    snapshot, _ = generator.extract_cache([1])[1]
+    keys = snapshot[0].keys
+    batch.next()
+    assert batch.uids == [2, 1]
+    assert snapshot[0].keys is keys
+    generator.close()
 
 
 def test_scheduler_signature_matches_selected_format(scheduler):
@@ -180,6 +338,25 @@ def _fields_equal(left, right):
     return all(mx.array_equal(a, b).item() for a, b in zip(left, right))
 
 
+def test_one_row_merge_reuses_packed_storage_without_mutating_the_donor():
+    source = _affine8_cache(300, 17)
+    mx.eval(source.keys, source.values)
+    batch = source.merge([source])
+    mx.eval(batch.keys, batch.values)
+    for side in ("keys", "values"):
+        for src, dst in zip(getattr(source, side), getattr(batch, side)):
+            assert np.shares_memory(np.asarray(src), np.asarray(dst))
+    original = np.asarray(source.keys.indices).copy()
+    batch.trim(1)
+    update = mx.zeros((1, 2, 1, 64), mx.float16)
+    batch.update_and_fetch(update, update)
+    mx.eval(batch.keys, batch.values)
+    assert batch.offset.tolist() == [300]
+    written = np.asarray(batch.keys.indices)[..., 299, :]
+    assert not np.array_equal(written, original[..., 299, :])
+    np.testing.assert_array_equal(np.asarray(source.keys.indices), original)
+
+
 def test_join_writes_end_aligned_rows_with_room_to_grow():
     generate = importlib.import_module("mlx_lm.generate")
     running, joining = _affine8_cache(300, 1), _affine8_cache(700, 2)
@@ -220,6 +397,63 @@ def test_merge_of_several_requests_drops_donors_and_keeps_empty_rows_zero():
         assert _fields_equal(_row_fields(batch, 0, 0, 600), expected[0][i])
         assert not mx.any(batch.keys.norms[1]).item()
         assert _fields_equal(_row_fields(batch, 2, 300, 600), expected[1][i])
+
+
+@pytest.mark.parametrize("captures_last_layer", [False, True])
+def test_external_prefill_updates_the_last_layer_state_in_place(
+    scheduler, monkeypatch, apply_drafter_target, captures_last_layer
+):
+    module = importlib.import_module("mlx_lm.models.llama")
+    model = module.Model(
+        module.ModelArgs(
+            model_type="llama",
+            hidden_size=256,
+            num_hidden_layers=2,
+            intermediate_size=256,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-5,
+            vocab_size=64,
+        )
+    )
+    model.set_dtype(mx.bfloat16)
+    seeds = []
+    if captures_last_layer:
+        apply_drafter_target(model)
+        model._omlx_drafter = SimpleNamespace(
+            window=2048,
+            target_layer_ids=[1],
+            seed_request=lambda request_id, captured, position: seeds.append(captured),
+        )
+    scheduler.model = model
+    scheduler._turboquant_kv_scheme = "affine8"
+    scheduler._turboquant_kv_bits = 8
+    scheduler._turboquant_skip_last = False
+    scheduler.config.prefill_step_size = 256
+    scheduler.config.paged_cache_block_size = 0
+    apply_turboquant_attention_patch()
+    prompt = [i % 64 for i in range(1025)]
+    request = Request("in-place", prompt=prompt, sampling_params=SamplingParams())
+    request.prompt_token_ids = prompt
+    buffers = []
+    original = Affine8KVCache.update_and_fetch
+
+    def record(self, keys, values):
+        if self.final_layer and self.offset >= 256:
+            buffers.append(
+                tuple(
+                    np.asarray(state.indices).__array_interface__["data"][0]
+                    for state in (self.keys, self.values)
+                )
+            )
+        return original(self, keys, values)
+
+    monkeypatch.setattr(Affine8KVCache, "update_and_fetch", record)
+    scheduler._do_external_prefill(request, prompt, None)
+
+    assert len(seeds) == (4 if captures_last_layer else 0)
+    assert len(buffers) == 3
+    assert buffers[1:] == buffers[:1] * 2
 
 
 @pytest.mark.parametrize(
@@ -410,3 +644,222 @@ def test_unlimited_ocr_caches_are_not_packed(scheduler, scheme):
     scheduler._turboquant_kv_scheme = scheme
     assert not scheduler._turboquant_eligible([DashKVCache(None)])
     assert not scheduler._turboquant_eligible([RingSlidingKVCache(128)])
+
+
+def _qwen4_layers():
+    return [ArraysCache(size=2), qsa.QSAKVCache(), ArraysCache(size=2), qsa.QSAKVCache()]
+
+
+def _fill_qsa(cache, n, positions=None):
+    cache.update_and_fetch(
+        mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
+        mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
+    )
+    cache.update_indexer(
+        mx.random.normal((1, n, 16)).astype(mx.bfloat16),
+        mx.arange(n, dtype=mx.int32)[None] if positions is None else positions,
+    )
+
+
+@pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
+@pytest.mark.parametrize("populated", [False, True])
+def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
+    scheduler, scheme, bits, populated
+):
+    scheduler._turboquant_kv_scheme = scheme
+    scheduler._turboquant_kv_bits = bits
+    caches = _qwen4_layers()
+    if populated:
+        _fill_qsa(caches[1], 7)
+        _fill_qsa(caches[3], 7)
+
+    assert scheduler._turboquant_eligible(caches)
+    (
+        scheduler._apply_turboquant_kv_convert
+        if populated
+        else scheduler._apply_turboquant_kv_empty
+    )(caches)
+    assert type(caches[1]) is qsa.QSAQuantizedKVCache
+    assert (caches[1].bits, caches[1].group_size, caches[1].offset) == (
+        int(bits),
+        64,
+        7 if populated else 0,
+    )
+    assert type(caches[3]) is qsa.QSAKVCache
+
+    scheduler.model = SimpleNamespace(make_cache=_qwen4_layers)
+    types, sig_bits, _ = scheduler._infer_live_layer_cache_types()
+    assert types == ["ArraysCache", "QSAQuantizedKVCache", "ArraysCache", "QSAKVCache"]
+    assert sig_bits == bits
+    scheduler._turboquant_kv_scheme = "turboquant"
+    assert scheduler._infer_live_layer_cache_types()[1] is None
+
+    if populated:
+        other = qsa.QSAQuantizedKVCache(group_size=64, bits=int(bits))
+        _fill_qsa(other, 4)
+        merged = qsa.QSAQuantizedKVCache.merge([caches[1], other])
+        assert type(merged) is qsa.BatchQSAQuantizedKVCache
+        assert merged.extract(1).index_keys.shape == (1, 4, 16)
+        handler = CacheTypeRegistry.get_handler_for_object(merged)
+        restored = handler.deserialize_state(
+            handler.serialize_state(merged),
+            meta_state=handler.extract_state(merged)["meta_state"],
+        )
+        assert type(restored) is qsa.BatchQSAQuantizedKVCache
+        assert restored.offset.tolist() == [7, 4]
+        assert restored.left_padding.tolist() == [0, 3]
+        for part, restored_part in zip(merged.keys, restored.keys):
+            assert mx.array_equal(part, restored_part).item()
+
+
+@pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
+def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
+    tmp_path, scheduler, scheme, bits
+):
+    block_size = 16
+    tokens = list(range(100, 132))
+    quantized_types = ["ArraysCache", "QSAQuantizedKVCache", "ArraysCache", "QSAKVCache"]
+
+    def _prefix(cache_dir, expected_bits=bits, layer_types=quantized_types):
+        ssd = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=32 * 1024**2,
+            hot_cache_max_bytes=0,
+            expected_model_name="qwen4-qsa-ssd-test",
+            expected_num_layers=4,
+            expected_block_size=block_size,
+        )
+        ssd.set_expected_layer_signature(
+            list(layer_types), turboquant_kv_bits=expected_bits
+        )
+        paged = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=16,
+            initial_blocks=16,
+            model_name="qwen4-qsa-ssd-test",
+        )
+        paged.set_paged_ssd_cache_manager(ssd)
+        model = SimpleNamespace(layers=[object()] * 4)
+        return BlockAwarePrefixCache(model, paged, ssd), ssd
+
+    mx.random.seed(901 + int(bits))
+    caches = _qwen4_layers()
+    caches[1] = qsa.QSAQuantizedKVCache(group_size=64, bits=int(bits))
+    for arrays in (caches[0], caches[2]):
+        arrays[0] = mx.random.normal((1, 2, 4)).astype(mx.bfloat16)
+        arrays[1] = mx.random.normal((1, 2, 4, 4)).astype(mx.bfloat16)
+    image_positions = mx.stack(
+        [
+            mx.full((1, 16), 16, dtype=mx.int32),
+            mx.arange(16, 32, dtype=mx.int32)[None],
+            mx.arange(100, 116, dtype=mx.int32)[None],
+        ]
+    )
+    for cache in (caches[1], caches[3]):
+        _fill_qsa(cache, 16)
+        _fill_qsa(cache, 16, image_positions)
+    mx.eval([c.state for c in caches])
+
+    extracted = []
+    for cache in caches:
+        handler = CacheTypeRegistry.get_handler_for_object(cache)
+        extracted.append(
+            {
+                "state": handler.serialize_state(cache),
+                "meta_state": handler.serialize_meta_state(cache),
+                "class_name": type(cache).__name__,
+                "cache_type": handler.cache_type.value,
+            }
+        )
+    bf16_types = ["ArraysCache", "QSAKVCache", "ArraysCache", "QSAKVCache"]
+    cache_dir = tmp_path / "ssd"
+    prefix, ssd = _prefix(cache_dir)
+    try:
+        table = prefix.store_cache(
+            "write",
+            tokens,
+            extracted,
+            model_cache_config=ModelCacheConfig.from_type_list(
+                bf16_types, model_name="qwen4-qsa-ssd-test"
+            ),
+        )
+        assert table is not None and table.num_tokens == 32
+        assert ssd.wait_for_pending_writes(timeout=10.0)
+    finally:
+        ssd.close()
+
+    for name, expected_bits, layer_types, hit in (
+        ("same", bits, quantized_types, True),
+        ("bf16", None, bf16_types, False),
+    ):
+        read_dir = tmp_path / name
+        shutil.copytree(cache_dir, read_dir)
+        prefix, ssd = _prefix(read_dir, expected_bits, layer_types)
+        try:
+            table, _ = prefix.fetch_cache(name, tokens + [999])
+            restored = None if table is None else prefix.reconstruct_cache(table)
+        finally:
+            ssd.close()
+        if not hit:
+            assert restored is None
+            continue
+        assert type(restored[1]) is qsa.QSAQuantizedKVCache
+        assert type(restored[3]) is qsa.QSAKVCache
+        assert (restored[1].group_size, restored[1].bits, restored[1].offset) == (
+            64,
+            int(bits),
+            32,
+        )
+        for part, restored_part in zip(
+            caches[1].keys + caches[1].values, restored[1].keys + restored[1].values
+        ):
+            assert mx.array_equal(part[..., :32, :], restored_part).item()
+        assert mx.array_equal(caches[1].index_keys, restored[1].index_keys).item()
+        assert restored[1].index_position_ids.shape == (3, 1, 32)
+        assert mx.array_equal(
+            caches[1].index_position_ids, restored[1].index_position_ids
+        ).item()
+
+        packed = mx.array(restored[1].keys[0])
+        scheduler._turboquant_kv_scheme = scheme
+        scheduler._turboquant_kv_bits = bits
+        scheduler._apply_turboquant_kv_convert(restored)
+        assert mx.array_equal(packed, restored[1].keys[0]).item()
+
+
+def _cache_batch(layers):
+    batch = SimpleNamespace(prompt_cache=layers, uids=[0, 1, 2])
+    batch.extract_cache = lambda i: [c.extract(i) for c in batch.prompt_cache]
+    return batch
+
+
+def test_replacing_a_row_holds_one_layer_of_the_batch_at_a_time():
+    kv = mx.zeros((1, 2, 2048, 64), dtype=mx.bfloat16)
+
+    def row():
+        cache = Affine8KVCache()
+        cache.update_and_fetch(kv, kv)
+        return cache
+
+    batch = _cache_batch(
+        [BatchAffine8KVCache.merge([row() for _ in range(3)]) for _ in range(4)]
+    )
+    replacement = [row() for _ in range(4)]
+    mx.eval([c.state for c in [*batch.prompt_cache, *replacement]])
+    bank = sum(c.nbytes for c in batch.prompt_cache)
+    mx.synchronize()
+    active = mx.get_active_memory()
+    mx.reset_peak_memory()
+    mtp_batch._replace_cache_rows(batch, {1: replacement})
+    assert mx.get_peak_memory() - active < bank // 2
+
+
+def test_replacing_a_row_leaves_row_backed_caches_undensified():
+    def row():
+        cache = DeepseekV41Cache()
+        cache[1] = mx.zeros((1, 8, 4))
+        return cache
+
+    batch = _cache_batch([DeepseekV41Cache.merge([row() for _ in range(3)])])
+    mtp_batch._replace_cache_rows(batch, {1: [row()]})
+    assert batch.prompt_cache[0]._dense is None

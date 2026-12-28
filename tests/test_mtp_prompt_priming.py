@@ -151,6 +151,7 @@ def test_block_prefix_cache_mtp_sidecar_uses_live_chain_hash_and_evicts(boundary
     cache.block_size = 4
     cache.paged_cache = SimpleNamespace(
         model_name="tiny-mtp-test",
+        cache_revision=None,
         cached_block_hash_to_block=hash_map,
     )
     cache._prefix_index = {}
@@ -203,6 +204,7 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     cache.block_size = 4
     cache.paged_cache = SimpleNamespace(
         model_name="tiny-mtp-lru-test",
+        cache_revision=None,
         cached_block_hash_to_block=hash_map,
         is_shared_tail=shared.__contains__,
     )

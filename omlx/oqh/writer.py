@@ -219,16 +219,17 @@ class OqhWriter:
         self.done.update(n for n, _ in items)
         jobs = []
         if "gate" in by:
-            (gate, gm), (_, um) = by["gate"], by["up"]
+            gate = by["gate"][0]
+            parts = [by[p][1] for p in ("gate", "up") if p in by]
             base = targets.expert_projection(gate)[0]
 
-            def weights(a, b, gm=gm, um=um):
-                return mx.concatenate(
-                    [oq._float_experts(gm, a, b), oq._float_experts(um, a, b)], 1
-                )
+            def weights(a, b, parts=parts):
+                return mx.concatenate([oq._float_experts(m, a, b) for m in parts], 1)
 
             n, k = self.shapes[gate][-2:]
-            jobs.append((f"{base}.gate_up_proj", gate, weights, True, 2 * n, k))
+            jobs.append(
+                (f"{base}.gate_up_proj", gate, weights, True, len(parts) * n, k)
+            )
         if "gate_up" in by:
             gate_up, gum = by["gate_up"]
             base = targets.expert_projection(gate_up)[0]

@@ -43,8 +43,11 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..custom_kernels import matrix_rows_qmm
+from ..lora_adapters import lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
+from .mlx_lm_mtp import packed_rows
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -91,8 +94,7 @@ _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
 _QWEN4_VERIFY_MAX_ROWS = 16
-# The widest block the fused and replay verify commits record.
-_VERIFY_PREWORK_MAX_ROWS = 32
+_VERIFY_PREWORK_MAX_ROWS = 512
 _VERIFY_REJECT_DIAG = 0
 
 # mx.sum reduces a row's lane partials with simd_sum, which MLX runs in FP32
@@ -835,7 +837,7 @@ def _kernel():
             input_names=["qkv", "conv_state", "conv_w", "q_scale", "k_scale"],
             output_names=["q_out", "k_out", "v_out", "conv_out"],
             header=_L2_SUM_HEADER,
-            source=_SOURCE,
+            source=_runtime_width_prework_source("qkv_shape[1]"),
         )
     return _KERNEL
 
@@ -861,7 +863,6 @@ def gdn_prework_fused(
             ("DV", dv),
             ("NKEEP", 3),
             ("C", c_dim),
-            ("S", s_len),
             ("L2", 1 if l2 else 0),
         ],
         grid=(32, batch_size * s_len, 2 * hk + hv),
@@ -966,9 +967,7 @@ def qwen4_decode_prework_fused(
     )
 
 
-def _qwen4_prefill_prework_source() -> str:
-    # The verify L2 prework with the row count read at run time, so every
-    # prefill width shares one pipeline.
+def _runtime_width_prework_source(width: str) -> str:
     source = _SOURCE
     for old, new in (
         ("uint(NKEEP - S)", "uint(NKEEP) - S_rt"),
@@ -978,7 +977,7 @@ def _qwen4_prefill_prework_source() -> str:
         if old not in source:
             raise RuntimeError(f"GDN prework source changed: {old!r} missing")
         source = source.replace(old, new)
-    return "    const uint S_rt = uint(s_len);\n" + source
+    return f"    const uint S_rt = uint({width});\n" + source
 
 
 def _qwen4_prefill_norm_gate_source() -> str:
@@ -1008,7 +1007,7 @@ def _qwen4_prefill_kernels():
                 ],
                 output_names=["q_out", "k_out", "v_out", "conv_out"],
                 header=_L2_SUM_HEADER,
-                source=_qwen4_prefill_prework_source(),
+                source=_runtime_width_prework_source("s_len"),
             ),
             mx.fast.metal_kernel(
                 name="omlx_qwen4_gdn_prefill_norm_gate",
@@ -1579,7 +1578,9 @@ def _qwen4_decode_static_check(module) -> bool:
     ):
         if not _canonical_projection(linear, rows, dtype, hidden):
             return False
-    return _canonical_projection(module.out_proj, hidden, dtype, module.value_dim)
+    return _canonical_projection(
+        lora_base(module.out_proj), hidden, dtype, module.value_dim
+    )
 
 
 def _linear_ids(linears):
@@ -1643,22 +1644,15 @@ def _one_row_fused_projections(linears, dtype):
     )
 
 
-def _decode_quantized_linears_fused(linears, x):
+def _decode_quantized_linears_fused(linears, x, product=None):
     if x.ndim != 3 or x.shape[1] != 1 or len(linears) != 4:
         return None
     fused = _one_row_fused_projections(linears, x.dtype)
     if fused is None:
         return None
     weights, scales, biases, split_indices, group_size, bits, mode = fused
-    output = mx.quantized_matmul(
-        x,
-        weights,
-        scales=scales,
-        biases=biases,
-        transpose=True,
-        group_size=group_size,
-        bits=bits,
-        mode=mode,
+    output = (product or mx.quantized_matmul)(
+        x, weights, scales, biases, group_size=group_size, bits=bits, mode=mode
     )
     return tuple(mx.split(output, split_indices, axis=-1))
 
@@ -1711,6 +1705,12 @@ def _quantized_launch(linear):
     return launch
 
 
+def _with_adapter(kernel, module):
+    if kernel is None or lora_base(module) is module:
+        return kernel
+    return lambda x: module.add_delta(x, kernel(x))
+
+
 def _build_qwen4_decode_plan(module):
     """Resolved operands of the fused B1/T1 decode, or None when ineligible."""
     if not _qwen4_decode_static_check(module):
@@ -1737,19 +1737,21 @@ def _build_qwen4_decode_plan(module):
     ):
         gates = tuple(_quantized_launch(linear) for linear in projections[2:])
     out = module.out_proj
-    out_qmv = (
+    base_out = lora_base(out)
+    out_qmv = _with_adapter(
         one_row_qmv(
-            out.weight,
-            out.scales,
-            out.biases,
-            out.bits,
-            out.group_size,
-            out.mode,
+            base_out.weight,
+            base_out.scales,
+            base_out.biases,
+            base_out.bits,
+            base_out.group_size,
+            base_out.mode,
             dtype,
             _QWEN4_OUT_QMV_RPS,
         )
-        if isinstance(out, nn.QuantizedLinear)
-        else None
+        if isinstance(base_out, nn.QuantizedLinear)
+        else None,
+        out,
     )
     return (
         projections,
@@ -1837,9 +1839,9 @@ def _qwen4_verify_out_geometry(rows):
 # tile's register envelope at every bit width the kernel serves (at most 16
 # values per lane). Other block sizes keep the pairs above.
 _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3), 7: (8, 1), 8: (4, 2)}
-_QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4)}
+_QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4), 12: (4, 4)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
-_QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2)}
+_QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2), 12: (2, 4)}
 
 
 def _qwen4_verify_in_tile(rows):
@@ -1904,6 +1906,7 @@ def _build_qwen4_verify_plan(module):
     ):
         return None
     out = module.out_proj
+    base_out = lora_base(out)
     fused = _one_row_fused_projections(projections, dtype)
     if isinstance(module.in_proj_qkv, TrellisLinear):
         in_rows = in_batch = functools.partial(
@@ -1912,22 +1915,24 @@ def _build_qwen4_verify_plan(module):
         out_rows = out_batch = out
     elif fused is None:
         dense_fused = _one_row_fused_dense_projections(projections, dtype)
-        if dense_fused is None or type(out) is not nn.Linear:
+        if dense_fused is None or type(base_out) is not nn.Linear:
             return None
         dense_w_t = dense_fused[0].swapaxes(-1, -2)
         in_rows = _dense_verify_proj(dense_fused[0])
-        out_rows = _dense_verify_proj(out.weight)
+        out_rows = _with_adapter(_dense_verify_proj(base_out.weight), out)
 
         def in_batch(x, w_t=dense_w_t):
             return mx.matmul(x, w_t)
 
         out_batch = out
     else:
-        if not isinstance(out, nn.QuantizedLinear):
+        if not isinstance(base_out, nn.QuantizedLinear):
             return None
         weights, scales, biases, _, group_size, bits, mode = fused
         in_tile = _qwen4_verify_in_tile_8bit if bits == 8 else _qwen4_verify_in_tile
-        out_tile = _qwen4_verify_out_tile_8bit if out.bits == 8 else _qwen4_verify_out_tile
+        out_tile = (
+            _qwen4_verify_out_tile_8bit if base_out.bits == 8 else _qwen4_verify_out_tile
+        )
         in_rows = rows_qmv(
             weights,
             scales,
@@ -1940,18 +1945,19 @@ def _build_qwen4_verify_plan(module):
             unrolled=True,
         )
         out_rows = rows_qmv(
-            out.weight,
-            out.scales,
-            out.biases,
-            out.bits,
-            out.group_size,
-            out.mode,
+            base_out.weight,
+            base_out.scales,
+            base_out.biases,
+            base_out.bits,
+            base_out.group_size,
+            base_out.mode,
             dtype,
             out_tile,
             unrolled=True,
         )
         if in_rows is None or out_rows is None:
             return None
+        out_rows = _with_adapter(out_rows, out)
 
         stacked = types.SimpleNamespace(
             weight=weights,
@@ -1970,13 +1976,18 @@ def _build_qwen4_verify_plan(module):
             b=bits,
             m=mode,
         ):
+            batch, steps, width = x.shape
+            rows = batch * steps
             if (
                 m == "affine"
                 and qwen35_verify_qmm._is_armed()
-                and _ultra_without_nax()
+                and (
+                    _ultra_without_nax()
+                    or matrix_rows_qmm.eligible(
+                        rows, width, sc.shape[0], b, gs, x.dtype
+                    )
+                )
             ):
-                batch, steps, width = x.shape
-                rows = batch * steps
                 route = qwen35_verify_qmm._verify_route(
                     rows, width, sc.shape[0], b, gs, x.dtype
                 )
@@ -2061,7 +2072,7 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact=True):
         flat = inputs if batch == 1 else inputs.reshape(1, batch * steps, -1)
         proj = _verify_block_rows(in_rows(flat), batch, steps)
     else:
-        proj = in_batch(inputs)
+        proj = packed_rows.project(in_batch, inputs)
     conv_start, start = cache[0], cache[1]
     deferred = (
         _QWEN4_VERIFY_DEFERRED_STATES
@@ -2514,7 +2525,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # and both cache states.
         batch = inputs.shape[0]
         armed_row_exact = is_row_exact_armed()
-        row_exact = batch == 1 or armed_row_exact
+        row_exact = armed_row_exact or inputs.shape[0] * length == 1
         if (
             l2_norm
             and _QWEN4_VERIFY_FUSED
@@ -2523,10 +2534,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.is_speculating
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
-            and (
-                (batch == 1 and (length == 1 or armed_row_exact))
-                or (batch > 1 and (not armed_row_exact or batch * length <= _QWEN4_VERIFY_MAX_ROWS))
-            )
+            and (not armed_row_exact or batch * length <= _QWEN4_VERIFY_MAX_ROWS)
         ):
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.
@@ -2630,7 +2638,12 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         replayed = not fused and qwen35_gdn_verify_fused.replay_eligible(
             layer, q, cache, length
         )
-        if fused and 0 not in cache._speculation["records"]:
+        deferred = (
+            length > 32
+            and inputs.shape[0] == 1
+            and qwen35_gdn_verify_fused.deferred_states_ready(cache, 1, length)
+        )
+        if (fused or deferred) and 0 not in cache._speculation["records"]:
             qwen35_gdn_verify_fused.record_window(
                 cache, 0, cache[0], mixed_qkv, layer.conv_kernel_size - 1
             )
@@ -2640,7 +2653,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         cache[0] = conv_state
         if fused:
             out = qwen35_gdn_verify_fused.verify_block(layer, cache, q, k, v, a, b, z)
-        elif replayed:
+        elif replayed or deferred:
             batch = inputs.shape[0]
             start = cache[1]
             if start is None:
@@ -2659,15 +2672,35 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 state=start,
                 use_kernel=not layer.training,
             )
-            rows = (
-                k,
-                v,
-                a.reshape(batch, length, layer.num_v_heads),
-                b.reshape(batch, length, layer.num_v_heads),
-            )
-            qwen35_gdn_verify_fused.record_replay(
-                cache, 1, layer, start, rows, length, final
-            )
+            if replayed:
+                rows = (
+                    k,
+                    v,
+                    a.reshape(batch, length, layer.num_v_heads),
+                    b.reshape(batch, length, layer.num_v_heads),
+                )
+                qwen35_gdn_verify_fused.record_replay(
+                    cache, 1, layer, start, rows, length, final
+                )
+            else:
+
+                def state_after(keep):
+                    return q35.gated_delta_update(
+                        q[:, :keep],
+                        k[:, :keep],
+                        v[:, :keep],
+                        a[:, :keep],
+                        b[:, :keep],
+                        layer.A_log,
+                        layer.dt_bias,
+                        state=start,
+                        use_kernel=not layer.training,
+                    )[1]
+
+                qwen35_gdn_verify_fused.record_deferred_states(
+                    cache, 1, start, final, length, state_after
+                )
+                cache[1] = final
         else:
             out, _ = q35.gated_delta_update(
                 q,

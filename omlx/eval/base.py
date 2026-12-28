@@ -179,7 +179,9 @@ class BaseBenchmark(ABC):
         if all_matches:
             return all_matches[-1]
 
-        if stripped[0].upper() in valid_upper:
+        if stripped[0].upper() in valid_upper and not re.match(
+            r"[A-Za-z]{2}", stripped
+        ):
             return stripped[0].upper()
 
         ascii_matches = re.findall(
@@ -337,14 +339,9 @@ class BaseBenchmark(ABC):
         kwargs["max_tokens"] = self._question_max_tokens(
             engine, enable_thinking, max_tokens_override
         )
-        # Greedy/neutral defaults keep scores reproducible. setdefault (not
-        # force-set) lets the caller's "model_settings" sampling profile supply
-        # its own temperature/penalties; the default profile passes none, so
-        # these fall through to deterministic values.
         kwargs.setdefault("temperature", 0.0)
         kwargs.setdefault("presence_penalty", 0.0)
         kwargs.setdefault("repetition_penalty", 1.0)
-        # Merge enable_thinking into any existing chat_template_kwargs
         ct_kwargs = kwargs.pop("chat_template_kwargs", {}) or {}
         ct_kwargs["enable_thinking"] = enable_thinking
         kwargs["chat_template_kwargs"] = ct_kwargs
@@ -377,7 +374,7 @@ class BaseBenchmark(ABC):
             return index, item, text, prompt_text, raw_text, diagnostics
         except Exception as e:
             logger.warning(f"Engine error on question {index}: {e}")
-            diagnostics = {}
+            diagnostics = {"finish_reason": "error"}
             if getattr(engine, "is_external_api", False):
                 diagnostics = {
                     "status": getattr(e, "status", "invalid_response"),

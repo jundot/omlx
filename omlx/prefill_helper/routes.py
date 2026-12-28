@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException
 
 from .. import __version__
 from ..cluster.registry import get_device_registry
+from ..model_settings import a8_prefill_on
 from ..oqh import format as oqh_format
 from . import agent, launcher
 from .adapters import adapter_for_model
@@ -71,6 +72,11 @@ def _adapter(entry: Any) -> Any:
     )
 
 
+def _as_is(settings: Any) -> bool:
+    fp16 = getattr(settings, "activation_fp16_enabled", False)
+    return not (fp16 or a8_prefill_on(settings))
+
+
 def prepare_unloaded(entry: Any, settings: Any) -> None:
     """Copy the helper's files for a saved choice before the model loads."""
     adapter = _adapter(entry)
@@ -81,6 +87,7 @@ def prepare_unloaded(entry: Any, settings: Any) -> None:
         adapter,
         getattr(settings, "prefill_helper_node_id", None),
         getattr(settings, "prefill_helper_layers", None),
+        as_is=_as_is(settings),
     )
 
 
@@ -133,6 +140,7 @@ def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
             info, adapter, row["name"], oqh_format.checkpoint_version(model_path)
         )
         is None,
+        "update_to": agent.MIN_HELPER_VERSION if agent.outdated(info) else None,
         "layers_fit": held,
         "budget": info.get("budget"),
         "on_battery": bool(info.get("on_battery")),
@@ -299,6 +307,7 @@ async def model_action(model_id: str, action: str) -> dict:
                 node_id,
                 getattr(settings, "prefill_helper_layers", None),
                 check_only=True,
+                as_is=_as_is(settings),
             )
         return helper_status(entry) or {"state": "unloaded"}
     if prep is None:

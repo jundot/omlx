@@ -7,11 +7,14 @@ then serves one authenticated connection at a time. Jobs run in arrival order.
 Each job streams one frame per chunk and stays at most ``WINDOW`` frames ahead
 of the host's acknowledgements, so a slow host never piles chunks in memory.
 A job that takes host inputs (``feed``) also waits for each chunk's inputs.
+A job may ask for groups of chunks that run together, layer by layer; the next
+group then starts once the host has taken all chunks before the last group.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import queue
@@ -27,13 +30,16 @@ from typing import Any
 
 import mlx.core as mx
 import numpy as np
+import psutil
 
 from .. import __version__
 from ..exceptions import is_metal_out_of_memory
+from ..utils.model_loading import cast_bf16_params_to_fp16
 from . import wire
 from .adapter import Capture
 from .adapters import adapter_for
 from .lending import active_lending, active_marker_path
+from .streaming import HAND_BACK_ABOVE, LayerStream, read_rate
 
 WINDOW = wire.WINDOW
 _KEEP_WARM_SECONDS = 0.5
@@ -54,6 +60,7 @@ class _Job:
     feed: bool = False
     # Block drafter layers to return: {"layers": [...], "from": job row}.
     capture: dict | None = None
+    group: int = 1
     inputs: dict[int, dict] = field(default_factory=dict)
     acked: int = -1
     cancelled: bool = False
@@ -82,10 +89,12 @@ class HelperServer:
         token: bytes,
         info: dict,
         memory_limit: int = 0,
+        stream: LayerStream | None = None,
     ):
         self.lm, self.adapter, self.k, self.token = lm, adapter, k, token
         # A job whose caches outgrow this hands the prompt back to the host.
         self.memory_limit = memory_limit
+        self.stream = stream
         self.info = info
         self.state = "idle"
         self._session: _Session | None = None
@@ -97,6 +106,9 @@ class HelperServer:
         if session is None or session.closed:
             return
         sent = threading.Event()
+        with contextlib.suppress(queue.Empty):
+            while True:
+                session.outbox.get_nowait()
         session.outbox.put(({"op": "stopped", "replaced": replaced}, None))
         session.outbox.put(("flush", sent))
         sent.wait(timeout)
@@ -158,6 +170,7 @@ class HelperServer:
                             prefix or None,
                             bool(meta.get("feed")),
                             meta.get("capture"),
+                            int(meta.get("group", 1)),
                         )
                         session.jobs.append(job)
                         session.by_id[job.job_id] = job
@@ -211,6 +224,8 @@ class HelperServer:
         self.state = "working"
         cache = None
         try:
+            if self.stream is not None:
+                self.stream.begin(job.layers)
             with self.adapter.use_first(self.lm, job.layers):
                 cache = self.lm.make_cache()
                 self._run_chunks(session, job, cache)
@@ -228,35 +243,54 @@ class HelperServer:
     def _run_chunks(self, session: _Session, job: _Job, cache: list) -> None:
         if job.prefix:
             self.adapter.load_prefix(cache, job.prefix)
-        start = 0
-        for index, size in enumerate(job.chunks):
+        for first in range(0, len(job.chunks), job.group):
+            group = range(first, min(first + job.group, len(job.chunks)))
             with session.changed:
                 while (
-                    index - job.acked > WINDOW or (job.feed and index not in job.inputs)
+                    first - job.acked >= WINDOW + job.group
+                    or (job.feed and any(i not in job.inputs for i in group))
                 ) and not (job.cancelled or session.closed):
                     session.changed.wait()
                 if job.cancelled or session.closed:
                     return
-                # None is the warm-up call; a real chunk always has a dict.
-                inputs = job.inputs.pop(index, {})
+            self._compute(session, job, cache, group)
+        session.outbox.put(({"op": "done", "job_id": job.job_id}, None))
+
+    def _compute(self, session: _Session, job: _Job, cache: list, group: range) -> None:
+        sizes = [job.chunks[i] for i in group]
+        starts = [sum(job.chunks[:i]) for i in group]
+        chunks = []
+        for index, start, size in zip(group, starts, sizes):
             tokens = mx.array(job.tokens[start : start + size])[None]
             following = job.chunks[index + 1] if index + 1 < len(job.chunks) else 0
+            inputs = job.inputs.pop(index, {})
             capture = None
             if job.capture and start + size > job.capture["from"]:
                 capture = Capture(
                     job.capture["layers"], max(0, job.capture["from"] - start)
                 )
-            began = time.perf_counter()
-            boundary, state = self.adapter.run_first(
-                self.lm, cache, tokens, following, inputs, capture
+            chunks.append((tokens, following, inputs, capture))
+
+        def stopped() -> bool:
+            return job.cancelled or session.closed
+
+        began = time.perf_counter()
+        results = self.adapter.run_group(self.lm, cache, chunks, stopped)
+        elapsed = time.perf_counter() - began
+        if stopped():
+            return
+        if self.stream is not None:
+            elapsed -= self.stream.waited
+            self.stream.waited = 0.0
+        if self.memory_limit and mx.get_active_memory() > self.memory_limit:
+            raise _OutOfMemoryError(
+                "the helper Mac has no GPU memory left for this prompt"
             )
+        for index, start, size, (*_, capture), (boundary, state) in zip(
+            group, starts, sizes, chunks, results
+        ):
             if capture is not None:
                 boundary.update({f"cap.{i}": v for i, v in capture.out.items()})
-            elapsed = time.perf_counter() - began
-            if self.memory_limit and mx.get_active_memory() > self.memory_limit:
-                raise _OutOfMemoryError(
-                    "the helper Mac has no GPU memory left for this prompt"
-                )
             arrays = {f"b:{n}": wire.to_host(v) for n, v in boundary.items()}
             arrays.update({f"s:{n}": wire.to_host(v) for n, v in state.items()})
             session.outbox.put(
@@ -267,13 +301,11 @@ class HelperServer:
                         "index": index,
                         "start": start,
                         "size": size,
-                        "seconds": elapsed,
+                        "seconds": elapsed * size / sum(sizes),
                     },
                     arrays,
                 )
             )
-            start += size
-        session.outbox.put(({"op": "done", "job_id": job.job_id}, None))
 
 
 def _keep_gpu_warm():
@@ -336,6 +368,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warm-tokens", type=int, default=8192)
     parser.add_argument("--host-name", default="")
     parser.add_argument("--a8-min-tokens", type=int)
+    parser.add_argument("--activation-fp16", action="store_true")
+    parser.add_argument("--resident", type=int)
     args = parser.parse_args(argv)
     # The session token arrives on stdin so it never shows up in ps.
     token = sys.stdin.readline().strip().encode()
@@ -353,12 +387,23 @@ def main(argv: list[str] | None = None) -> int:
     info = mx.device_info()
     mx.set_cache_limit(int(info["memory_size"]))
     mx.set_wired_limit(int(info["max_recommended_working_set_size"]))
-    lm = adapter.load_first(args.model, args.layers, args.a8_min_tokens)
+    stream, options = None, {}
+    if args.resident is not None:
+        stream = options["stream"] = LayerStream(adapter, args.model, args.resident)
+    lm = adapter.load_first(args.model, args.layers, args.a8_min_tokens, **options)
+    if args.activation_fp16:
+        cast_bf16_params_to_fp16(lm)
 
+    as_is = args.a8_min_tokens is None and not args.activation_fp16
+    read_bps = read_rate(args.model) if adapter.streams_layers and as_is else None
+    if stream is not None:
+        stream.begin(args.layers)
     began = time.perf_counter()
     warm = np.arange(args.warm_tokens, dtype=np.int32) % 1000 + 3
     adapter.run_first(lm, lm.make_cache(), mx.array(warm)[None], 0)
     warm_seconds = time.perf_counter() - began
+    if stream is not None:
+        warm_seconds -= stream.waited
     mx.clear_cache()
 
     # getaddrinfo keeps the interface scope of a link-local address.
@@ -377,8 +422,10 @@ def main(argv: list[str] | None = None) -> int:
         "layers": args.layers,
         "warm_tokens": args.warm_tokens,
         "warm_seconds": warm_seconds,
+        "read_bps": read_bps,
         "active_gib": mx.get_active_memory() / 2**30,
         "device": info.get("device_name", ""),
+        "start_seconds": time.time() - psutil.Process().create_time(),
     }
     marker = _write_marker(
         {
@@ -396,7 +443,8 @@ def main(argv: list[str] | None = None) -> int:
         args.layers,
         token,
         hello,
-        memory_limit=int(info["max_recommended_working_set_size"] * 0.95),
+        memory_limit=int(info["max_recommended_working_set_size"] * HAND_BACK_ABOVE),
+        stream=stream,
     )
 
     def stop(*_: Any) -> None:
