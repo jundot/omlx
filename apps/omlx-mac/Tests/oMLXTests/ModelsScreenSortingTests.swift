@@ -1,6 +1,7 @@
 import XCTest
 @testable import oMLX
 
+@MainActor
 final class ModelsScreenSortingTests: XCTestCase {
 
     func testSortModelsByNameIgnoresCase() throws {
@@ -97,6 +98,38 @@ final class ModelsScreenSortingTests: XCTestCase {
         XCTAssertTrue(filterModelsByName(models, query: "missing").isEmpty)
     }
 
+    func testReloadRefreshesModelsAndKeepsReloadError() async {
+        ModelsReloadURLProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ModelsReloadURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer {
+            session.invalidateAndCancel()
+            ModelsReloadURLProtocol.reset()
+        }
+        let client = OMLXClient(host: "127.0.0.1", port: 18162, session: session)
+        let vm = ModelsScreenVM()
+
+        await vm.reload(client: client)
+
+        XCTAssertEqual(vm.allModels.map(\.id), ["after"])
+        XCTAssertNil(vm.lastError)
+        XCTAssertFalse(vm.isReloading)
+        XCTAssertEqual(ModelsReloadURLProtocol.reloadRequestCount, 1)
+        XCTAssertEqual(ModelsReloadURLProtocol.modelListRequestCount, 1)
+
+        ModelsReloadURLProtocol.reloadStatus = 409
+        ModelsReloadURLProtocol.modelsJSON = #"{"models":[]}"#
+
+        await vm.reload(client: client)
+
+        XCTAssertEqual(vm.allModels.map(\.id), ["after"])
+        XCTAssertEqual(vm.lastError, #"HTTP 409: {"detail":"Reload models after fixing the files to retry"}"#)
+        XCTAssertFalse(vm.isReloading)
+        XCTAssertEqual(ModelsReloadURLProtocol.reloadRequestCount, 2)
+        XCTAssertEqual(ModelsReloadURLProtocol.modelListRequestCount, 1)
+    }
+
     private func makeModel(
         _ id: String, displayName: String? = nil, settings: Any? = nil
     ) throws -> ModelDTO {
@@ -109,4 +142,49 @@ final class ModelsScreenSortingTests: XCTestCase {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(ModelDTO.self, from: JSONSerialization.data(withJSONObject: json))
     }
+}
+
+private final class ModelsReloadURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var reloadStatus = 200
+    nonisolated(unsafe) static var modelsJSON = ""
+    nonisolated(unsafe) static var reloadRequestCount = 0
+    nonisolated(unsafe) static var modelListRequestCount = 0
+
+    static func reset() {
+        reloadStatus = 200
+        modelsJSON = #"{"models":[{"id":"after","loaded":false,"is_loading":false,"estimated_size":0}]}"#
+        reloadRequestCount = 0
+        modelListRequestCount = 0
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        var status = 200
+        let body: Data
+        switch path {
+        case "/admin/api/reload":
+            Self.reloadRequestCount += 1
+            status = Self.reloadStatus
+            body = status == 200
+                ? Data(#"{"status":"ok"}"#.utf8)
+                : Data(#"{"detail":"Reload models after fixing the files to retry"}"#.utf8)
+        case "/admin/api/models":
+            Self.modelListRequestCount += 1
+            body = Data(Self.modelsJSON.utf8)
+        default:
+            status = 404
+            body = Data()
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status,
+                                       httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

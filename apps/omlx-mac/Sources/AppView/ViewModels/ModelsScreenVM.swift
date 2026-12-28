@@ -17,6 +17,7 @@ final class ModelsScreenVM {
     /// Files tab of the model card opened from an update badge.
     var updateTarget: ModelCardTarget?
     private(set) var isCheckingUpdates = false
+    private(set) var isReloading = false
     private(set) var updateStatus: String?
     /// Results of the last update check, keyed by lowercased repo id.
     private var updates: [String: HFModelUpdateDTO] = [:]
@@ -39,6 +40,19 @@ final class ModelsScreenVM {
     func showUpdate(for id: String) {
         guard let repo = repoByModel[id] else { return }
         updateTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
+    }
+
+    func reload(client: OMLXClient) async {
+        guard !isReloading else { return }
+        isReloading = true
+        self.client = client
+        defer { isReloading = false }
+        do {
+            _ = try await client.reloadModels()
+            await refresh()
+        } catch {
+            lastError = error.omlxDescription
+        }
     }
 
     func checkForUpdates(client: OMLXClient) async {
