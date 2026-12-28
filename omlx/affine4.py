@@ -1517,7 +1517,6 @@ def _native_attention(
     if simd and (
         not isinstance(cache.key_codec, Affine8Codec)
         or dim != 128
-        or query_length > 16
         or not (hasattr(mx, "metal") and mx.metal.is_available())
     ):
         return None

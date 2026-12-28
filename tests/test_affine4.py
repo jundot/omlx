@@ -711,7 +711,7 @@ def test_left_padded_batch_verify_uses_affine_attention(monkeypatch, cache_class
     close(out, expected, 4e-3, 4e-3)
 
 
-@pytest.mark.parametrize("rows", [1, 3, 16])
+@pytest.mark.parametrize("rows", [1, 3, 16, 22])
 def test_affine8_without_tensor_ops_keeps_history_packed(monkeypatch, rows):
     if not mx.metal.is_available():
         pytest.skip("This path uses Metal simdgroup matrices")
@@ -729,17 +729,18 @@ def test_affine8_without_tensor_ops_keeps_history_packed(monkeypatch, rows):
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_affine8_simd_strided_codes_mask_and_sinks(dtype):
+@pytest.mark.parametrize("rows", [5, 48])
+def test_affine8_simd_strided_codes_mask_and_sinks(dtype, rows):
     if not mx.metal.is_available() or not affine4._simd_lanes_as_assumed():
         pytest.skip("Requires the 8x8 simdgroup matrix layout")
     cache = Affine8KVCache()
-    q = random((1, 32, 5, 128), dtype, 9)
+    q = random((1, 32, rows, 128), dtype, 9)
     cache.update_and_fetch(
         random((1, 2, 2049, 128), dtype),
         random((1, 2, 2049, 128), dtype, 1),
     )
     keys, values = map(cache._unwrap, cache.state)
-    mask = mx.broadcast_to(mx.arange(2049) % 3 != 1, (5, 2049))
+    mask = mx.broadcast_to(mx.arange(2049) % 3 != 1, (rows, 2049))
     sinks = mx.linspace(4, 9, 32)
     k, v = cache.dequantize()
     expected = mx.fast.scaled_dot_product_attention(
