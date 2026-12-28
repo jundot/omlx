@@ -70,7 +70,7 @@ from .mistral_large5.moe import (
     clamped_relu2,
 )
 from .moe_offload_compat import mistral_expert_layout, oqh_switch_layout
-from .moe_slot_cache import SlotCache
+from .moe_slot_cache import SCORE_DECAY, SCORE_DECAY_EVERY, SlotCache
 
 logger = logging.getLogger(__name__)
 
@@ -330,10 +330,6 @@ def _shutdown_io_pool() -> None:
         pool.shutdown(wait=True)
 
 
-# Eviction score decay (the best setting of a replayed-trace grid).
-_SCORE_DECAY = 0.7
-_SCORE_DECAY_EVERY = 4
-
 # Poll interval while the overlap path waits on reads (see _GpuKeepalive).
 _KEEPALIVE_PERIOD_S = 50e-6
 _KEEPALIVE_LOCAL = threading.local()
@@ -394,7 +390,7 @@ class ExpertCache:
     """Contiguous resident slots over one layer's experts.
 
     A miss evicts the expert with the lowest decayed routing count (+1 per
-    route, x``_SCORE_DECAY`` every ``_SCORE_DECAY_EVERY`` calls).
+    route, x``SCORE_DECAY`` every ``SCORE_DECAY_EVERY`` calls).
 
     Holds no reference to the wrapped module's expert tensors — only the
     resident slots and the store view. That is the difference between saving
@@ -653,8 +649,8 @@ class ExpertCache:
             raise ValueError("Expert cache capacity is smaller than the call's routes")
         np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
         self._calls += 1
-        if self._calls % _SCORE_DECAY_EVERY == 0:
-            self.score *= _SCORE_DECAY
+        if self._calls % SCORE_DECAY_EVERY == 0:
+            self.score *= SCORE_DECAY
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
         if not misses:
@@ -1017,7 +1013,7 @@ class OffloadSwitchGLU(nn.Module):
         if load_routes is None:
             return None
         c = self.cache
-        decay = (c._calls + 1) % _SCORE_DECAY_EVERY == 0
+        decay = (c._calls + 1) % SCORE_DECAY_EVERY == 0
         return load_routes(
             mx.contiguous(indices),
             [c.resident[name][field] for name, field in c.fields],
@@ -1025,7 +1021,7 @@ class OffloadSwitchGLU(nn.Module):
             c.slot_expert.tolist(),
             c.free,
             c.score.tobytes(),
-            _SCORE_DECAY if decay else 1.0,
+            SCORE_DECAY if decay else 1.0,
         )
 
     def _schedule_reads(self, indices, reads):
