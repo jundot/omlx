@@ -1020,7 +1020,10 @@ class EnginePool:
 
             estimate = qwen4_exp_residency_estimate(entry.model_path)
             if getattr(settings, "moe_expert_offload_enabled", False):
-                from .patches.moe_expert_offload import estimate_offload_admission_bytes
+                from .patches.moe_expert_offload import (
+                    estimate_offload_admission_bytes,
+                    keep_mtp_experts_resident,
+                )
 
                 fraction = settings.moe_expert_offload_resident_fraction
                 # Price expert residency before deciding whether PLE must use SSD.
@@ -1029,8 +1032,9 @@ class EnginePool:
                     entry.model_path,
                     estimate.checkpoint_bytes,
                     fraction,
-                    # A resident native MTP head is not discounted as offloaded.
-                    mtp_resident=bool(getattr(settings, "mtp_enabled", False)),
+                    mtp_resident=keep_mtp_experts_resident(
+                        entry.model_path, entry.config_model_type, settings
+                    ),
                 )
                 # PLE estimates include a 5% allowance on checkpoint bytes;
                 # offloaded expert bytes must release the same allowance.

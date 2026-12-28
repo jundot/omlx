@@ -16,6 +16,7 @@ import gc
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1680,6 +1681,77 @@ def test_mtp_resident_keeps_native_head_unwrapped(tmp_path, mtp_resident):
     assert isinstance(model.layers[0].experts.switch_glu, OffloadSwitchGLU)
     assert (model.mtp.layers[0].experts.switch_glu is head) is mtp_resident
     assert (priced > streamed) is mtp_resident
+
+
+@pytest.mark.parametrize("fraction,stream", [(0.25, True), (0.5, False)])
+def test_qwen4_mtp_expert_slots_follow_minimum_residency(tmp_path, fraction, stream):
+    model = nn.Module()
+    model.model = nn.Module()
+    model.mtp = nn.Module()
+    tensors = {}
+    for seed, name in enumerate(("model", "mtp")):
+        layer = nn.Module()
+        layer.mlp = nn.Module()
+        layer.mlp.switch_mlp = _make_glu(seed)
+        model[name].layers = [layer]
+        tensors.update(
+            _glu_tensors(layer.mlp.switch_mlp, f"{name}.layers.0.mlp.switch_mlp")
+        )
+    head = model.mtp.layers[0].mlp.switch_mlp
+    _save_checkpoint(tmp_path, tensors)
+    text = dict(
+        num_experts=E,
+        num_experts_per_tok=8,
+        hidden_size=D,
+        moe_intermediate_size=INTER,
+        num_hidden_layers=1,
+        mtp_num_hidden_layers=1,
+    )
+    config = dict(
+        model_type="qwen4_moe",
+        text_config=text,
+        quantization={"bits": 4, "group_size": GROUP},
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    settings = SimpleNamespace(
+        mtp_enabled=True, moe_expert_offload_resident_fraction=fraction
+    )
+    resident = offload_module.keep_mtp_experts_resident(tmp_path, "qwen4_moe", settings)
+    assert offload_module.keep_mtp_experts_resident(tmp_path, "qwen4_exp", settings)
+    full = (tmp_path / "model.safetensors").stat().st_size
+    priced = estimate_offload_admission_bytes(
+        tmp_path, full, fraction, mtp_resident=resident
+    )
+    layers = apply_moe_expert_offload(model, tmp_path, fraction, mtp_resident=resident)
+    assert layers == 1 + int(stream)
+    assert (model.mtp.layers[0].mlp.switch_mlp is head) is (not stream)
+    released = sum((E - c.capacity) * c.expert_bytes for c in moe_offload_caches(model))
+    assert full - priced == released
+    for start in (0, 8, 16, 0):
+        x = mx.random.normal((1, 1, D))
+        indices = mx.arange(start, start + 8).reshape(1, 1, 8)
+        actual = model.mtp.layers[0].mlp.switch_mlp(x, indices)
+        assert mx.array_equal(actual, head(x, indices)).item()
+
+
+def test_qwen4_incomplete_mtp_experts_stay_resident(tmp_path):
+    tensors = _glu_tensors(_make_glu(), "mtp.layers.0.mlp.switch_mlp")
+    del tensors["mtp.layers.0.mlp.switch_mlp.up_proj.scales"]
+    _save_checkpoint(tmp_path, tensors)
+    config = dict(
+        model_type="qwen4_moe",
+        num_experts=E,
+        num_experts_per_tok=8,
+        hidden_size=D,
+        moe_intermediate_size=INTER,
+        mtp_num_hidden_layers=1,
+        quantization={"bits": 4, "group_size": GROUP},
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    settings = SimpleNamespace(
+        mtp_enabled=True, moe_expert_offload_resident_fraction=0.25
+    )
+    assert offload_module.keep_mtp_experts_resident(tmp_path, "qwen4_moe", settings)
 
 
 def _offloaded_switch(tmp_path, glu, fraction):

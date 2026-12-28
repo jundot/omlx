@@ -69,7 +69,7 @@ from .mistral_large5.moe import (
     _sort_experts,
     clamped_relu2,
 )
-from .moe_offload_compat import mistral_expert_layout, oqh_switch_layout
+from .moe_offload_compat import _quantized_sizes, mistral_expert_layout, oqh_switch_layout
 from .moe_slot_cache import SlotCache
 
 logger = logging.getLogger(__name__)
@@ -1237,6 +1237,41 @@ def _resolve_model_dir(model_path: str | Path) -> Path | None:
             str(model_path),
         )
         return None
+
+
+def keep_mtp_experts_resident(model_path, model_type, settings) -> bool:
+    """Stream Qwen4 draft experts only at minimum backbone residency."""
+    if not getattr(settings, "mtp_enabled", False):
+        return False
+    if model_type != "qwen4_moe":
+        return True
+    directory = _resolve_model_dir(model_path)
+    if directory is None or not (directory / "config.json").is_file():
+        return True
+    config = json.loads((directory / "config.json").read_text())
+    text = config.get("text_config", config)
+    count = text.get("num_experts", 0)
+    floor = _minimum_experts(directory)
+    if (
+        config.get("model_type") != model_type
+        or text.get("mtp_num_hidden_layers") != 1
+        or count <= floor
+        or round(count * settings.moe_expert_offload_resident_fraction) > floor
+    ):
+        return True
+    # Admission must not discount a head the loader cannot stream.
+    try:
+        _quantized_sizes(
+            CheckpointExpertStore(directory),
+            config,
+            count,
+            text["hidden_size"],
+            text["moe_intermediate_size"],
+            ["mtp.layers.0.mlp.switch_mlp"],
+        )
+    except (KeyError, ValueError):
+        return True
+    return False
 
 
 def _is_mtp_path(path: str) -> bool:

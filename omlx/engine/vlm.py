@@ -2447,6 +2447,7 @@ class VLMBatchedEngine(BaseEngine):
         if getattr(self._model_settings, "moe_expert_offload_enabled", False):
             from ..patches.moe_expert_offload import (
                 apply_moe_expert_offload,
+                keep_mtp_experts_resident,
                 materialize_offload_state,
                 moe_offload_caches,
                 moe_offload_stats,
@@ -2469,8 +2470,8 @@ class VLMBatchedEngine(BaseEngine):
                 get_mlx_executor(),
                 functools.partial(
                     apply_moe_expert_offload,
-                    mtp_resident=bool(
-                        getattr(self._model_settings, "mtp_enabled", False)
+                    mtp_resident=keep_mtp_experts_resident(
+                        self._model_name, self.model_type, self._model_settings
                     ),
                 ),
                 self._vlm_model,
