@@ -41,6 +41,8 @@ from omlx.admin.benchmark import (
 )
 from omlx.model_settings import ModelSettings
 
+pytestmark = pytest.mark.usefixtures("global_settings")
+
 # =============================================================================
 # BenchmarkRequest validation tests
 # =============================================================================
@@ -1068,6 +1070,23 @@ class TestBenchmarkEngineSelection:
         # exactly 2,048 tokens for the ANE-eligible prefill invocation.
         assert len(engine.calls[0]["prompt"]) == 2049
         assert len(engine.calls[1]["prompt"]) == 1024
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_uploaded_when_uploads_are_off(global_settings):
+    global_settings.usage.upload_benchmarks = False
+    run = BenchmarkRun(
+        bench_id="bench-upload-off",
+        request=BenchmarkRequest(model_id="test-model", prompt_lengths=[1024]),
+    )
+
+    with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()) as upload:
+        await run_benchmark(run, _FakeBenchEnginePool())
+
+    upload.assert_not_awaited()
+    assert run.status == "completed"
+    assert run.events[-1]["reason"] == "disabled"
+    assert run.upload_state["skipped_reason"] == "disabled"
 
 
 # =============================================================================

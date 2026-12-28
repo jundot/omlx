@@ -764,13 +764,17 @@ private struct UploadStatusRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if upload.skipped != nil {
+            if let skipped = upload.skipped {
                 Image(systemName: "info.circle")
                     .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
-                Text(String(localized: "bench.accuracy.upload.skipped_min",
-                            defaultValue: "Not uploaded (needs at least 100 questions)",
-                            comment: "Accuracy result card status when the run was below the community upload minimum"))
+                Text(skipped == "disabled"
+                     ? String(localized: "bench.accuracy.upload.skipped_disabled",
+                              defaultValue: "Not uploaded (turned off in Server settings)",
+                              comment: "Accuracy result card status when the user turned benchmark uploads off")
+                     : String(localized: "bench.accuracy.upload.skipped_min",
+                              defaultValue: "Not uploaded (needs at least 100 questions)",
+                              comment: "Accuracy result card status when the run was below the community upload minimum"))
                     .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)
                 Spacer(minLength: 0)

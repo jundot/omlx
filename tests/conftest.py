@@ -39,6 +39,15 @@ from omlx.patches.m5_gather_qmm import apply_m5_gather_qmm_workaround
 apply_m5_gather_qmm_workaround()
 
 from omlx.request import Request, SamplingParams
+from omlx.settings import GlobalSettings
+
+
+@pytest.fixture
+def global_settings(tmp_path, monkeypatch):
+    settings = GlobalSettings(base_path=tmp_path)
+    monkeypatch.setattr("omlx.settings._global_settings", settings)
+    return settings
+
 
 # Tests that keep the GPU busy for seconds on the CI runner. Under --dist
 # loadgroup they share one worker so concurrent command buffers do not trip the

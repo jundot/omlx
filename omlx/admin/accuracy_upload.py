@@ -24,6 +24,7 @@ from typing import Any
 import requests
 
 from .._version import __version__
+from ..settings import get_settings
 from ..utils.hardware import (
     compute_owner_hash,
     get_chip_name,
@@ -238,6 +239,8 @@ async def upload_intelligence_result(
     run: Any, ctx: dict, result_data: dict
 ) -> dict:
     """Upload one suite result. Never raises; returns the outcome dict."""
+    if not get_settings().usage.upload_benchmarks:
+        return {"skipped": "disabled"}
     if result_data.get("total", 0) < _MIN_UPLOAD_QUESTIONS:
         return {"skipped": "min_questions"}
     if ctx.get("lora_adapter"):

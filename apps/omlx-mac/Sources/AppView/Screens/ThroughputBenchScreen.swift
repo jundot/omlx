@@ -822,8 +822,8 @@ private struct TextExportSection: View {
 // MARK: - Community leaderboard upload
 
 /// Renders the result of the post-bench upload to the public omlx.ai
-/// leaderboard. The upload happens server-side automatically after every
-/// run (omlx/admin/benchmark.py:_upload_to_omlx_ai); we just surface the
+/// leaderboard. The upload happens server-side after every run unless the
+/// user turned it off (omlx/admin/benchmark.py:_upload_to_omlx_ai); we surface the
 /// state. Three modes:
 ///   • uploading: progress row + spinner
 ///   • skipped:   amber banner (external-endpoint runs only — accelerated
@@ -1079,6 +1079,10 @@ private struct SkippedBanner: View {
             return String(localized: "bench.throughput.upload.skipped.cluster",
                           defaultValue: "Cluster results are not submitted because the leaderboard lists each result under a single Mac.",
                           comment: "Skipped-upload reason when the benchmarked model ran on a cluster of Macs")
+        case "disabled":
+            return String(localized: "bench.throughput.upload.skipped.disabled",
+                          defaultValue: "Benchmark uploads are turned off in Server settings.",
+                          comment: "Skipped-upload reason when the user turned benchmark uploads off")
         default:
             return String(localized: "bench.throughput.upload.skipped.default",
                           defaultValue: "The server skipped uploading these results.",

@@ -78,7 +78,10 @@ enum SettingsSearch {
             ("server.row.log_level", "debug trace verbosity"),
             ("server.row.save_logs", "privacy file disk"),
         ])
-        add(.server, ["server.section.usage"], [("server.row.usage_history", "statistics metrics requests")])
+        add(.server, ["server.section.usage"], [
+            ("server.row.usage_history", "statistics metrics requests"),
+            ("server.row.upload_benchmarks", "privacy leaderboard share"),
+        ])
         add(.server, ["server.section.storage"], [
             ("server.row.base_path", "directory folder data settings logs"),
             ("server.row.models_directories", "folder storage model path"),

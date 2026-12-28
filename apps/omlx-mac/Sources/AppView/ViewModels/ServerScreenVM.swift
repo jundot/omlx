@@ -23,6 +23,7 @@ final class ServerScreenVM {
     /// Live switch; commits through `saveUsageHistory()` like the other
     /// auto-apply rows rather than the Apply button.
     var usageHistoryEnabled: Bool = true
+    var uploadBenchmarks: Bool = true
     var saveLogsToDisk: Bool = true
     private(set) var hasPendingDefaults = false
     @ObservationIgnored
@@ -86,6 +87,7 @@ final class ServerScreenVM {
             serverAliasesText: serverAliasesText,
             hfCacheEnabled: hfCacheEnabled,
             usageHistoryEnabled: usageHistoryEnabled,
+            uploadBenchmarks: uploadBenchmarks,
             saveLogsToDisk: saveLogsToDisk,
             samplingContextText: samplingContextText,
             samplingMaxTokensText: samplingMaxTokensText,
@@ -109,6 +111,7 @@ final class ServerScreenVM {
                 self.serverAliasesText = previous.serverAliasesText
                 self.hfCacheEnabled = previous.hfCacheEnabled
                 self.usageHistoryEnabled = previous.usageHistoryEnabled
+                self.uploadBenchmarks = previous.uploadBenchmarks
                 self.saveLogsToDisk = previous.saveLogsToDisk
                 self.samplingContextText = previous.samplingContextText
                 self.samplingMaxTokensText = previous.samplingMaxTokensText
@@ -128,6 +131,7 @@ final class ServerScreenVM {
             self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
             self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
+            self.uploadBenchmarks = dto.usage?.uploadBenchmarks ?? true
             self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
             if let s = dto.sampling {
                 self.samplingContextText = String(s.maxContextWindow)
@@ -182,6 +186,7 @@ final class ServerScreenVM {
             self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
             self.hfTokenSet = dto.huggingface?.tokenSet ?? false
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
+            self.uploadBenchmarks = dto.usage?.uploadBenchmarks ?? true
             self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
             if let s = dto.sampling {
                 self.samplingContextText = String(s.maxContextWindow)
@@ -258,6 +263,7 @@ final class ServerScreenVM {
             patch.sseKeepaliveMode = sseKeepaliveMode
             patch.autoStartOnLaunch = autoStartOnLaunch
             patch.usageHistory = usageHistoryEnabled
+            patch.uploadBenchmarks = uploadBenchmarks
             patch.saveLogsToDisk = saveLogsToDisk
         }
 
@@ -723,6 +729,10 @@ final class ServerScreenVM {
 
     func saveUsageHistory() {
         Task { await commit(GlobalSettingsPatch(usageHistory: usageHistoryEnabled)) }
+    }
+
+    func saveUploadBenchmarks() {
+        Task { await commit(GlobalSettingsPatch(uploadBenchmarks: uploadBenchmarks)) }
     }
 
     func saveSaveLogsToDisk() {

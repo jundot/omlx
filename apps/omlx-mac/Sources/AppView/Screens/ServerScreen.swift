@@ -136,10 +136,20 @@ struct ServerScreen: View {
                                   comment: "Row label for the switch that records local hourly usage history"),
                     sublabel: String(localized: "server.row.usage_history.sub",
                                      defaultValue: "Stores hourly per-model token totals in usage.sqlite3. Turning this off keeps existing history.",
-                                     comment: "Sublabel explaining the usage history switch"),
-                    isLast: true
+                                     comment: "Sublabel explaining the usage history switch")
                 ) {
                     RowSwitch(isOn: vm.bind($vm.usageHistoryEnabled, save: vm.saveUsageHistory))
+                }
+                Row(
+                    label: String(localized: "server.row.upload_benchmarks",
+                                  defaultValue: "Upload benchmark results",
+                                  comment: "Row label for the switch that uploads benchmark results to omlx.ai"),
+                    sublabel: String(localized: "server.row.upload_benchmarks.sub",
+                                     defaultValue: "Sends results to omlx.ai with your Mac's hardware details, the model name and an ID based on your hardware. Intelligence results include the model's answers.",
+                                     comment: "Sublabel explaining the switch that uploads benchmark results to omlx.ai"),
+                    isLast: true
+                ) {
+                    RowSwitch(isOn: vm.bind($vm.uploadBenchmarks, save: vm.saveUploadBenchmarks))
                 }
             }
 
