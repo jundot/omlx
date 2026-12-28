@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..oqh import offload as trellis_offload
 from ..oqh.format import CONFIG_KEY, is_oqh_config
+from .mistral_large5.config import TextConfig
 
 _SUPPORTED_TYPES = frozenset(
     {
@@ -24,6 +25,7 @@ _SUPPORTED_TYPES = frozenset(
         "glm5_next",
         "minicpmv4_7",
         "inkling2_loop",
+        "mistral_large5",
         "bailing_hybrid",
     }
 )
@@ -76,9 +78,12 @@ def _inspect(path, signature):
 
     from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
 
-    if trellis_offload.is_trellis(raw):
+    if kind == "mistral_large5" or trellis_offload.is_trellis(raw):
+        inspect = (
+            mistral_expert_layout if kind == "mistral_large5" else oqh_switch_layout
+        )
         try:
-            oqh_switch_layout(raw, CheckpointExpertStore(path))
+            inspect(raw, CheckpointExpertStore(path))
         except (KeyError, ValueError) as error:
             return False, f"Could not read the expert layout: {error}"
         return True, ""
@@ -159,6 +164,28 @@ def _inspect(path, signature):
     return True, ""
 
 
+def mistral_expert_layout(raw, store):
+    """Return the routed trunk layers and their bytes per expert."""
+    text = TextConfig.from_dict(raw["text_config"])
+    count = text.n_routed_experts
+    hidden = text.moe_latent_size
+    intermediate = text.moe_intermediate_size
+    if (
+        min(count, hidden, intermediate) <= 0
+        or not 1 <= text.num_experts_per_tok <= count
+        or len(text.ffn_layer_types) != text.num_hidden_layers
+    ):
+        raise ValueError("Invalid Mistral MoE geometry")
+    paths = [
+        f"language_model.model.layers.{i}.mlp.switch_mlp"
+        for i, kind in enumerate(text.ffn_layer_types)
+        if kind == "moe"
+    ]
+    if not paths:
+        raise ValueError("No routed Mistral expert layers")
+    return count, _quantized_sizes(store, raw, count, hidden, intermediate, paths)
+
+
 def oqh_switch_layout(raw, store):
     """Validate v2 routed layers and count each expert's pageable bytes."""
     count, hidden, intermediate, paths = trellis_offload.switch_geometry(raw)
@@ -192,19 +219,23 @@ def oqh_switch_layout(raw, store):
 
 def _quantized_sizes(store, raw, count, hidden, intermediate, paths):
     kind = raw["model_type"]
-    quant = raw.get("quantization", raw.get("text_config", {}).get("quantization"))
+    if kind == "mistral_large5":
+        quant = raw.get("quantization") or raw.get("quantization_config")
+    else:
+        quant = raw.get("quantization", raw.get("text_config", {}).get("quantization"))
     if not isinstance(quant, dict):
         raise ValueError("Expert offload requires an MLX quantized checkpoint.")
     sizes = {}
-    projs = (
-        (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
-        if kind == "inkling2_loop"
-        else (
+    if kind == "inkling2_loop":
+        projs = (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
+    elif kind == "mistral_large5":
+        projs = (("w1", intermediate, hidden), ("w2", hidden, intermediate))
+    else:
+        projs = (
             ("gate_proj", intermediate, hidden),
             ("up_proj", intermediate, hidden),
             ("down_proj", hidden, intermediate),
         )
-    )
     for prefix in paths:
         parent = prefix.rsplit(".", 1)[0]
         per_expert = not store.has(f"{prefix}.{projs[0][0]}.weight")

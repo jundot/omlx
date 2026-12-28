@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from omlx.cluster.autoconfigure import (
+    build_rdma_matrix,
     candidate_tensor_parallel_sizes,
     choose_backend,
     choose_parallelism,
@@ -1418,6 +1419,25 @@ def test_a_mesh_gives_each_pair_its_own_port_not_one_per_host():
         ("rdma_en1", None, "rdma_en2"),
         ("rdma_en1", "rdma_en2", None),
     )
+
+
+def test_both_ends_of_a_cabled_pair_get_the_device_on_the_same_cable():
+    matrix = build_rdma_matrix(
+        [
+            _interfaces(
+                "a",
+                [("en3", "10.99.0.1", 30), ("en4", "10.99.2.1", 30)],
+                rdma={"en3", "en4"},
+            ),
+            _interfaces(
+                "b",
+                [("en2", "10.99.0.2", 30), ("en13", "10.99.2.2", 30)],
+                rdma={"en2", "en13"},
+            ),
+        ]
+    )
+
+    assert matrix.rows == ((None, "rdma_en3"), ("rdma_en2", None))
 
 
 def test_a_mac_without_rdma_is_named_so_the_fallback_to_ring_is_explainable():

@@ -223,29 +223,14 @@ def vlm_mtp_positioned_sampling_available(target_language_model: Any) -> bool:
     return hasattr(adapter_lm, "speculative_logits_from_hidden")
 
 
-def load_vlm_mtp_drafter(path: str) -> Optional[VLMMTPDrafter]:
-    """Load an MTP drafter (gemma4_assistant or qwen3_5_mtp); return None
-    and log if the artifact is the wrong kind. Soft-fails so a misconfigured
-    toggle does not crash model loading."""
-    try:
-        drafter_model, resolved_kind = _vlm_load_drafter(path, kind=None)
-    except Exception as e:
-        logger.warning(
-            "VLM MTP drafter load failed for %r: %s — toggle will be ignored",
-            path,
-            e,
-        )
-        return None
-
+def load_vlm_mtp_drafter(path: str) -> VLMMTPDrafter:
+    """Load an MTP drafter (gemma4_assistant or qwen3_5_mtp)."""
+    drafter_model, resolved_kind = _vlm_load_drafter(path, kind=None)
     if resolved_kind != "mtp":
-        logger.warning(
-            "VLM MTP drafter %r resolved to kind=%r (expected 'mtp') — "
-            "toggle will be ignored. Only MTP-kind drafters "
-            "(gemma4_assistant, qwen3_5_mtp, etc.) are supported.",
-            path,
-            resolved_kind,
+        raise ValueError(
+            f"{path} is a {resolved_kind} drafter; VLM MTP needs an MTP drafter "
+            "such as gemma4_assistant or qwen3_5_mtp"
         )
-        return None
 
     model_type = _read_model_type(drafter_model)
 

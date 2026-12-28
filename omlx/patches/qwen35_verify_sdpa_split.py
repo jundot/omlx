@@ -14,7 +14,10 @@ cycle, and it is the reason deeper MTP chains stop paying on this family.
 MLX's SDPA vector kernel serves causal blocks up to ``q_len * gqa <= 32``
 (rows <= 5 on the dense 24/4 layout, <= 4 on the 16/2 MoE one), with
 bottom-right alignment — exactly the per-row causal windows the loop
-reproduces by hand. So a verify block of L rows needs only ceil(L / limit)
+reproduces by hand. MLX 0.33 lowered that budget to 8 rows before M3
+(architecture generation < 15) and sends wider blocks to its split kernel, so
+the chunk limit follows the GPU's budget; a group wider than the budget falls
+to single-row chunks, which stay on the decode step's kernel. So a verify block of L rows needs only ceil(L / limit)
 dispatches: rows are chunked at the vector-kernel row limit, each chunk c
 covering rows [c0, c1) against ``keys[: kv_len - (L - c1)]`` with
 ``mask="causal"``. (Same construction as mlx-serve's ``splitCausalSdpa``,
@@ -47,16 +50,19 @@ import struct
 import mlx.core as mx
 
 from ..utils.hardware import get_apple_gpu_generation, get_gpu_core_count
+from . import live_rows
 from .qwen35_verify_qmm import is_row_exact_armed
+from .row_exact_qmv import MAX_ROWS as ROW_EXACT_MAX_ROWS
 
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
 _ENGAGED_LOGGED: set[int] = set()
 
-# MLX fast::ScaledDotProductAttention routes to the vector kernel only while
-# q_len * gqa_factor <= 32; wider blocks fall to the composed unfused path.
-_VECTOR_ROW_BUDGET = 32
+
+def vector_row_budget() -> int:
+    # mlx: the vector SDPA kernel takes 32 query rows x GQA factor since M3 and 8 on older or unknown GPUs.
+    return 32 if get_apple_gpu_generation() >= 15 else 8
 
 
 def _log_engaged(q_len: int) -> None:
@@ -102,7 +108,7 @@ def _gpu_class() -> str:
 
 
 def _vector_plan(key_len: int, gqa_factor: int, rows: int) -> tuple:
-    """MLX 0.32's vector-SDPA kernel plan for ``rows`` query rows over
+    """MLX's vector-SDPA kernel plan for ``rows`` query rows over
     ``key_len`` keys (any head dim): one pass, or two passes with this many
     key partitions. A row's arithmetic depends on the plan, not on the rows
     sharing the call."""
@@ -960,9 +966,7 @@ def _eligible(queries, keys, cache) -> int:
     kv_heads = keys.shape[-3]
     if kv_heads <= 0 or q_heads % kv_heads != 0:
         return 0
-    limit = _VECTOR_ROW_BUDGET // (q_heads // kv_heads)
-    if limit <= 0:
-        return 0
+    limit = max(1, vector_row_budget() // (q_heads // kv_heads))
     q_len = queries.shape[-2]
     if q_len <= 1 or q_len > keys.shape[-2]:
         return 0
@@ -1014,6 +1018,10 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         # the tile kernels below round probabilities
                         # differently.
                         out = row_exact_causal_sdpa(queries, keys, values, scale, limit)
+                    elif live_rows.active(q_len):
+                        # Invariant: a row past the live count holds undefined keys and values.
+                        # - The tile kernels multiply them by zero weights, so a NaN reaches live rows.
+                        out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     elif (
                         q_len <= _WIDE_MAX_ROWS
                         and keys.shape[-2] >= _GQA_MIN_KEYS
@@ -1023,6 +1031,10 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         out = _gqa_causal_sdpa(queries, keys, values, scale)
                     elif wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
                         out = _wide_causal_sdpa(queries, keys, values, scale)
+                    elif q_len > ROW_EXACT_MAX_ROWS:
+                        out = mx.fast.scaled_dot_product_attention(
+                            queries, keys, values, scale=scale, mask="causal"
+                        )
                     else:
                         out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     _log_engaged(queries.shape[-2])

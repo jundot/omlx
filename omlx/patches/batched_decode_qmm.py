@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 # On M3 Ultra sg8 is slower than stock qmv_wide at four decode rows.
 MIN_ROWS = 6
 # vk takes the 6-row layers sg8 cannot read (8-bit), which mma starts above.
-_ROUTES = ("sg8", "mma", "m1_mma", "vk")
+_ROUTES = ("sg8", "matrix_rows", "mma", "m1_mma", "vk")
 
 _PATCHED = False
 _ENABLED = False
@@ -40,20 +40,9 @@ _ENGAGED_LOGGED = False
 _CHECKED: dict[tuple, bool] = {}
 
 
-def _stock_qmv_nax(K: int, N: int, bits: int) -> bool:
-    # mlx: use_qmv_mma, the affine shapes qmv_nax reads at 6 to 16 rows
-    return (
-        qwen35_verify_qmm.is_nax_available()
-        and bits != 2
-        and K >= 1024
-        and K % 128 == 0
-        and N % 32 == 0
-    )
-
-
 @functools.lru_cache(maxsize=1024)
 def _route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
-    if _stock_qmv_nax(K, N, bits):
+    if qwen35_verify_qmm.stock_qmv_nax(K, N, bits):
         return None
     route = qwen35_verify_qmm._verify_route(rows, K, N, bits, group_size, dtype)
     # Decode rows keep mma; the skinny kernel is measured on verify rows only.
@@ -104,14 +93,16 @@ def apply_batched_decode_qmm_patch() -> bool:
             # Kernel build and launch errors surface at eval time.
             try:
                 mx.eval(y)
-            except Exception:
-                logger.warning(
-                    "Batched decode %s kernel failed for %s; using stock qmm",
-                    route,
-                    key[1:],
-                    exc_info=True,
-                )
-                _CHECKED[key] = False
+            except Exception as exc:
+                # mlx: the arrays of a function being compiled cannot be evaluated.
+                if "function transformations" not in str(exc):
+                    logger.warning(
+                        "Batched decode %s kernel failed for %s; using stock qmm",
+                        route,
+                        key[1:],
+                        exc_info=True,
+                    )
+                    _CHECKED[key] = False
                 return orig_call(self, x)
             _CHECKED[key] = True
         if hasattr(self, "bias"):

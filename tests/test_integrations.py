@@ -48,6 +48,8 @@ from omlx.integrations.dsh import (
     write_dsh_patch,
 )
 from omlx.integrations.hermes import HermesIntegration
+from omlx.integrations.omp import OhMyPiIntegration
+from omlx.integrations.omp import _get_agent_dir as _get_omp_agent_dir
 from omlx.integrations.openclaw import OpenClawIntegration
 from omlx.integrations.opencode import OpenCodeIntegration
 from omlx.integrations.pi import PiIntegration, _get_agent_dir
@@ -68,7 +70,7 @@ def ctx(**overrides) -> IntegrationContext:
 class TestIntegrationRegistry:
     def test_list_integrations(self):
         integrations = list_integrations()
-        assert len(integrations) == 11
+        assert len(integrations) == 12
         names = {i.name for i in integrations}
         assert names == {
             "claude",
@@ -80,6 +82,7 @@ class TestIntegrationRegistry:
             "openclaw",
             "hermes",
             "pi",
+            "omp",
             "vibe",
             "dsh",
         }
@@ -94,6 +97,7 @@ class TestIntegrationRegistry:
         assert get_integration("openclaw") is not None
         assert get_integration("hermes") is not None
         assert get_integration("pi") is not None
+        assert get_integration("omp") is not None
         assert get_integration("vibe") is not None
         assert get_integration("dsh") is not None
         assert get_integration("nonexistent") is None
@@ -1538,6 +1542,140 @@ class TestPiIntegration:
         assert pi.display_name == "Pi"
 
 
+class TestOhMyPiIntegration:
+    def test_get_agent_dir_custom_env(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "custom_omp"))
+        assert _get_omp_agent_dir() == tmp_path / "custom_omp"
+
+    def test_get_command(self):
+        omp = OhMyPiIntegration()
+        with patch(
+            "omlx.integrations.omp.get_cli_command_prefix",
+            return_value="'/Applications/My oMLX.app/Contents/MacOS/omlx-cli'",
+        ):
+            cmd = omp.get_command(ctx(port=8000, api_key="key", model="qwen3.5"))
+        assert (
+            cmd
+            == "'/Applications/My oMLX.app/Contents/MacOS/omlx-cli' launch omp --model qwen3.5"
+        )
+
+    def test_configure_new_file(self, tmp_path):
+        models_path = tmp_path / "omp" / "agent" / "models.yml"
+
+        omp = OhMyPiIntegration()
+        with patch.object(OhMyPiIntegration, "MODELS_PATH", models_path):
+            omp.configure(ctx(port=8000, api_key="test-key", model="qwen3.5"))
+
+        provider = yaml.safe_load(models_path.read_text())["providers"]["omlx"]
+        assert provider == {
+            "baseUrl": "http://127.0.0.1:8000/v1",
+            "api": "openai-completions",
+            "apiKey": "test-key",
+            "authHeader": True,
+            "models": [
+                {
+                    "id": "qwen3.5",
+                    "name": "qwen3.5",
+                    "reasoning": False,
+                    "input": ["text"],
+                    "cost": {
+                        "input": 0,
+                        "output": 0,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                    },
+                }
+            ],
+        }
+
+    def test_configure_creates_backup(self, tmp_path):
+        models_path = tmp_path / "models.yml"
+        models_path.write_text("providers:\n  old: {}\n")
+
+        omp = OhMyPiIntegration()
+        with patch.object(OhMyPiIntegration, "MODELS_PATH", models_path):
+            omp.configure(ctx(port=8000, api_key="", model="test"))
+
+        backups = list(tmp_path.glob("models.*.bak"))
+        assert len(backups) == 1
+        assert yaml.safe_load(backups[0].read_text()) == {"providers": {"old": {}}}
+
+    def test_configure_vlm_model(self, tmp_path):
+        models_path = tmp_path / "models.yml"
+
+        omp = OhMyPiIntegration()
+        with patch.object(OhMyPiIntegration, "MODELS_PATH", models_path):
+            omp.configure(
+                ctx(
+                    port=8000,
+                    api_key="key",
+                    model="qwen2.5-vl",
+                    model_type="vlm",
+                    context_window=32768,
+                    max_tokens=8192,
+                )
+            )
+
+        model_config = yaml.safe_load(models_path.read_text())["providers"]["omlx"][
+            "models"
+        ][0]
+        assert model_config["input"] == ["text", "image"]
+        assert model_config["contextWindow"] == 32768
+        assert model_config["maxTokens"] == 8192
+
+    def test_configure_preserves_existing(self, tmp_path):
+        models_path = tmp_path / "models.yml"
+        models_path.write_text(
+            yaml.safe_dump(
+                {"providers": {"anthropic": {"baseUrl": "https://api.anthropic.com"}}}
+            )
+        )
+
+        omp = OhMyPiIntegration()
+        with patch.object(OhMyPiIntegration, "MODELS_PATH", models_path):
+            omp.configure(ctx(port=9000, api_key="", model="llama"))
+
+        models_config = yaml.safe_load(models_path.read_text())
+        assert "anthropic" in models_config["providers"]
+        assert models_config["providers"]["omlx"]["apiKey"] == "omlx"
+
+    def test_launch_scrubs_python_env_and_forwards_extra_args(self, tmp_path):
+        omp = OhMyPiIntegration()
+        models_path = tmp_path / "models.yml"
+        captured = {}
+
+        def fake_execvpe(binary, argv, env):
+            captured["binary"] = binary
+            captured["argv"] = argv
+            captured["env"] = env
+
+        base_env = {
+            "PATH": "/usr/bin",
+            "PYTHONHOME": "/bundle/python",
+            "PYTHONPATH": "/bundle/lib",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        with (
+            patch.object(OhMyPiIntegration, "MODELS_PATH", models_path),
+            patch("omlx.integrations.omp.os.environ", base_env),
+            patch("omlx.integrations.omp.os.execvpe", side_effect=fake_execvpe),
+        ):
+            omp.launch(
+                ctx(
+                    port=8000,
+                    api_key="key",
+                    model="qwen3.5",
+                    extra_args=("--continue",),
+                )
+            )
+
+        assert captured["binary"] == "omp"
+        assert captured["argv"] == ["omp", "--model", "omlx/qwen3.5", "--continue"]
+        assert "PYTHONHOME" not in captured["env"]
+        assert "PYTHONPATH" not in captured["env"]
+        assert "PYTHONDONTWRITEBYTECODE" not in captured["env"]
+
+
 class TestVibeIntegration:
     @staticmethod
     def _launch(context: IntegrationContext) -> tuple[list[str], dict[str, str]]:
@@ -2676,6 +2814,7 @@ class TestIntegrationSettings:
         assert settings.openclaw_model is None
         assert settings.hermes_model is None
         assert settings.pi_model is None
+        assert settings.omp_model is None
         assert settings.vibe_model is None
         assert settings.dsh_model is None
         assert settings.openclaw_tools_profile == "coding"
@@ -2684,7 +2823,10 @@ class TestIntegrationSettings:
         from omlx.settings import IntegrationSettings
 
         settings = IntegrationSettings(
-            codex_model="qwen3.5", vibe_model="local", dsh_model="Qwen3.8"
+            codex_model="qwen3.5",
+            omp_model="qwen3.6",
+            vibe_model="local",
+            dsh_model="Qwen3.8",
         )
         d = settings.to_dict()
         assert d["copilot_model"] is None
@@ -2692,6 +2834,7 @@ class TestIntegrationSettings:
         assert d["opencode_model"] is None
         assert d["hermes_model"] is None
         assert d["pi_model"] is None
+        assert d["omp_model"] == "qwen3.6"
         assert d["vibe_model"] == "local"
         assert d["dsh_model"] == "Qwen3.8"
         assert d["openclaw_tools_profile"] == "coding"
@@ -2705,6 +2848,7 @@ class TestIntegrationSettings:
                 "codex_model": "llama",
                 "opencode_model": "qwen",
                 "hermes_model": "hermes-qwen",
+                "omp_model": "qwen3.6",
                 "vibe_model": "local",
                 "dsh_model": "Qwen3.8",
             }
@@ -2715,6 +2859,7 @@ class TestIntegrationSettings:
         assert settings.openclaw_model is None
         assert settings.hermes_model == "hermes-qwen"
         assert settings.pi_model is None
+        assert settings.omp_model == "qwen3.6"
         assert settings.vibe_model == "local"
         assert settings.dsh_model == "Qwen3.8"
 

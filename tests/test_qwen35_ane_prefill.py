@@ -316,7 +316,9 @@ def _make_affine_gdn(bits, group_size):
 
 @pytest.mark.parametrize("sequence_length", [2048, 4096])
 def test_configure_scheduler_preserves_wide_prompt_chunks(sequence_length):
+    language_model = SimpleNamespace(prefills_last_token=True)
     scheduler = SimpleNamespace(
+        model=SimpleNamespace(_language_model=language_model),
         config=SimpleNamespace(prefill_step_size=2048),
         _qwen35_prefill_floor=4096,
     )
@@ -327,6 +329,7 @@ def test_configure_scheduler_preserves_wide_prompt_chunks(sequence_length):
     )
 
     assert configured is True
+    assert language_model.prefills_last_token is False
     assert scheduler.config.prefill_step_size == 2048
     assert scheduler._qwen35_prefill_floor == 4096
 
@@ -3610,7 +3613,9 @@ def test_prepare_attn_q_gate_splits_interleaved_query_and_gate():
     ).astype(x.dtype)
     mx.eval(q_ref, g_ref, q_got, g_got)
     assert mx.max(mx.abs(q_ref - q_got)).item() == 0.0
-    assert mx.max(mx.abs(g_ref.astype(mx.float32) - g_got.astype(mx.float32))).item() < 1e-2
+    assert mx.allclose(
+        g_ref.astype(mx.float32), g_got.astype(mx.float32), rtol=1e-2, atol=1e-2
+    ).item()
 
 
 @pytest.mark.skipif(

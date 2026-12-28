@@ -761,15 +761,9 @@ def _affine_tails(kv):
 
 
 def _trim_kv_rows(kv, extra) -> None:
-    ends = [t + e for t, e in zip(_kv_tails(kv) or [0] * len(extra), extra)]
-    common = min(ends)
-    kv._idx -= common
-    kv.offset = kv.offset - mx.array(extra, dtype=kv.offset.dtype)
-    kv.__dict__[deferred.TAIL] = [end - common for end in ends]
-    if (
-        max(ends) - common > deferred._MAX_TAIL
-        and not kv.__dict__.get(deferred.UNBOUNDED_TAIL)
-    ):
+    deferred.trim_rows(kv, extra)
+    bounded = not kv.__dict__.get(deferred.UNBOUNDED_TAIL)
+    if bounded and max(kv.__dict__[deferred.TAIL]) > deferred._MAX_TAIL:
         deferred.realign(kv)
 
 
@@ -870,6 +864,9 @@ class Inkling2Attention(nn.Module):
                 q, _, _, r, gate, sink = mx.split(pq, self._cuts, axis=-1)
                 k = pk[..., self._cuts[0] : self._cuts[1]]
                 v = pv[..., self._cuts[1] : self._cuts[2]]
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xk, k)
+                v = self._lora("v_proj", xv, v)
             k, ks = kernels.short_conv(k, self.k_conv, ks, self._sconv_scale)
             v, vs = kernels.short_conv(
                 v, self.v_conv, vs, self._sconv_scale, out_dtype=mx.float32

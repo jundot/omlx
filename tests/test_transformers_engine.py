@@ -31,6 +31,11 @@ from transformers import (
     XLMRobertaModel,
 )
 
+from omlx.adapter.output_parser import (
+    OutputParserFactory,
+    OutputParserFinalizeResult,
+    OutputParserTokenResult,
+)
 from omlx.admin import routes as admin_routes
 from omlx.cache import transformers_cache
 from omlx.engine import transformers_engine, transformers_llm
@@ -516,6 +521,29 @@ async def test_llm_without_prefix_cache_skips_the_cache_layout_check(
     await engine.stop()
 
     assert len(output.output_token_ids) == 4
+
+
+@needs_mps
+async def test_llm_cut_tool_call_keeps_length_finish(tmp_path):
+    engine = TransformersLLMEngine(str(_tiny_qwen3(tmp_path / "tiny")))
+    await engine.start()
+    session = SimpleNamespace(
+        process_token=lambda token: OutputParserTokenResult(),
+        finalize=lambda: OutputParserFinalizeResult(
+            tool_calls=[{"name": "write", "arguments": "{}"}],
+            finish_reason="tool_calls",
+        ),
+    )
+    engine._engine.engine.runner._parser = OutputParserFactory(
+        kind="test", create_session=lambda tokenizer: session
+    )
+    output = await engine._engine.generate(
+        prompt=[4, 5, 6],
+        sampling_params=SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True),
+    )
+    await engine.stop()
+
+    assert output.finish_reason == "length"
 
 
 @needs_mps

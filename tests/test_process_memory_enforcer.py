@@ -1614,6 +1614,46 @@ class TestMetalWiredLimit:
         static = 48 * 1024**3 - tier_reserve_bytes("balanced", 48 * 1024**3)
         assert enforcer._metal_wired_limit_request == static // 1024**2 * 1024**2
 
+    def _start_custom(self, mock_engine_pool, caplog, cap_gb):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=40.0,
+        )
+        with (
+            caplog.at_level("WARNING", logger="omlx.process_memory_enforcer"),
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=cap_gb * 1024**3,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+                return_value=cap_gb * 1024**3,
+            ),
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(asyncio, "create_task", side_effect=_close_coro),
+        ):
+            mock_mx.set_wired_limit.return_value = 0
+            enforcer.start()
+            enforcer.memory_guard_custom_ceiling_bytes = 30 * 1024**3
+            request_after_change = enforcer._metal_wired_limit_request
+        return mock_mx, request_after_change
+
+    def test_custom_tier_cap_above_custom_ceiling_not_nagged(
+        self, mock_engine_pool, caplog
+    ):
+        mock_mx, request = self._start_custom(mock_engine_pool, caplog, cap_gb=44)
+        mock_mx.set_wired_limit.assert_called_once_with(44 * 1024**3)
+        assert "Raise it with" not in caplog.text
+        assert request == 30 * 1024**3
+
+    def test_custom_tier_cap_below_custom_ceiling_suggests_custom_ceiling(
+        self, mock_engine_pool, caplog
+    ):
+        self._start_custom(mock_engine_pool, caplog, cap_gb=32)
+        assert "iogpu.wired_limit_mb=40960" in caplog.text
+
     def test_start_skips_when_guard_disabled(self, mock_engine_pool):
         """Guard off means we should not touch Metal limits either."""
         enforcer = ProcessMemoryEnforcer(

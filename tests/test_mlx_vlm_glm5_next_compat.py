@@ -601,7 +601,9 @@ def test_oq_roundtrip_with_nextn_weights(tmp_path, monkeypatch, text_only, prese
     )
     text["linear_attn_config"].update(kda_layers=[0], full_attn_layers=[1])
     config.text_config = glm5_next.TextConfig.from_dict(text)
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", True)
     model = glm5_next.Model(config)
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", preserve_mtp)
     weights = dict(tree_flatten(model.parameters()))
     for prefix in (
         "language_model.model.layers.1.self_attn.",

@@ -1334,11 +1334,7 @@ raise SystemExit(2)
                 new_text=text,
                 prompt_tokens=int(usage["prompt_tokens"]),
                 completion_tokens=int(usage["completion_tokens"]),
-                finish_reason=(
-                    "tool_calls"
-                    if tool_calls
-                    else (choice.get("finish_reason") or "stop")
-                ),
+                finish_reason=choice.get("finish_reason") or "stop",
                 tool_calls=tool_calls,
                 cached_tokens=int(details.get("cached_tokens", 0)),
                 generated_at=started_at,
@@ -1600,7 +1596,7 @@ raise SystemExit(2)
             new_text="",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            finish_reason=("tool_calls" if tool_calls else (finish_reason or "stop")),
+            finish_reason=finish_reason or "stop",
             finished=True,
             tool_calls=tool_calls,
             cached_tokens=cached_tokens,

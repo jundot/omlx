@@ -22,16 +22,11 @@ import importlib
 import logging
 from functools import partial
 
+from mlx_vlm import utils as vlm_utils
+
 logger = logging.getLogger(__name__)
 
 
-# Process-wide gate read by ``LanguageModel.__init__`` (in both
-# ``qwen35_moe_vlm_runtime`` and ``qwen35_vlm_runtime``) to decide whether
-# to attach ``MTPModule`` when the config declares ``mtp_num_hidden_layers
-# > 0``. Default True preserves PR #1404 behavior: VLM checkpoints that
-# actually ship persisted ``mtp.*`` weights need the head bound even with
-# ``mtp_enabled=False`` so strict ``load_weights`` succeeds.
-#
 # Caller (``utils/model_loading.py::maybe_apply_pre_load_patches``) flips
 # this to False right before ``mlx_vlm.utils.load()`` runs when the
 # checkpoint declares MTP heads in config but ships no ``mtp.*`` weights
@@ -47,10 +42,8 @@ def set_mtp_attach_enabled(enabled: bool) -> None:
     """Toggle whether subsequent ``mlx_vlm.utils.load()`` calls attach the
     VLM MTPModule.
 
-    Independent of ``mlx_lm_mtp.set_mtp_active``: attach controls module
-    presence so strict load can bind persisted ``mtp.*`` weights, active
-    controls whether BatchGenerator actually invokes the MTP head during
-    decode.
+    The head attaches only when this and ``mlx_lm_mtp.set_mtp_active`` are
+    both on.
     """
     global _MTP_ATTACH_ENABLED
     _MTP_ATTACH_ENABLED = bool(enabled)
@@ -76,8 +69,36 @@ def apply_mlx_vlm_mtp_patch() -> bool:
         logger.debug("Qwen3.5 MoE VLM MTP sanitize patch did not apply")
     if not inkling_vlm_runtime.apply_sanitize():
         logger.debug("Inkling MTP sanitize hook did not apply")
+    _install_unbound_mtp_filter()
 
     return True
+
+
+def _drop_unbound_mtp_weights(model, weights: dict) -> dict:
+    if any("mtp" in name.split(".") for name, _ in model.named_modules()):
+        return weights
+    kept = {k: v for k, v in weights.items() if "mtp" not in k.split(".")}
+    if len(kept) < len(weights):
+        logger.info(
+            "No MTP head attached: skipped %d mtp.* tensors (%.2f GB)",
+            len(weights) - len(kept),
+            sum(v.nbytes for k, v in weights.items() if k not in kept) / 1e9,
+        )
+    return kept
+
+
+def _install_unbound_mtp_filter() -> None:
+    original = vlm_utils.load_model_weights
+    if getattr(original, "_omlx_unbound_mtp_filter", False):
+        return
+
+    def load_model_weights(model, config, weights, *args, **kwargs):
+        return original(
+            model, config, _drop_unbound_mtp_weights(model, weights), *args, **kwargs
+        )
+
+    load_model_weights._omlx_unbound_mtp_filter = True
+    vlm_utils.load_model_weights = load_model_weights
 
 
 # The unscoped sweep, in the order it has always run. Every entry in
@@ -116,6 +137,7 @@ _RUNTIME_PATCHES_BY_TYPE: dict[str, tuple[str, ...]] = {
     "hy_v4_vl": (),
     "hy_v4_flash": (),
     "bailing_moe_v3_vl": (),
+    "mistral_large5": (),
 }
 
 

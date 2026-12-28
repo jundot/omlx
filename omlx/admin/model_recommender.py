@@ -682,7 +682,10 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
     layers = _config_int(config, "num_hidden_layers", 0)
     if layers <= 0:
         return 0, 0
-    if int(text.get("kv_lora_rank") or 0) > 0:
+    if (
+        int(text.get("kv_lora_rank") or 0) > 0
+        or config.get("model_type") == "deepseek_v41"
+    ):
         return _kv_bytes_per_token_per_layer(config) * layers, 0
 
     layer_types = text.get("layer_types")

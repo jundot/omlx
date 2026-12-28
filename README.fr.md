@@ -52,17 +52,23 @@
 
 ### Application macOS
 
-Téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/releases), glissez-le dans Applications, c'est tout. L'application inclut une mise à jour automatique intégrée, les futures mises à jour se font en un clic. L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
+Installez avec Homebrew (aucun tap requis) :
+
+```bash
+brew install --cask omlx
+```
+
+Ou téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/releases), glissez-le dans Applications, c'est tout. L'application inclut une mise à jour automatique intégrée, les futures mises à jour se font en un clic. L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
 
 ### Homebrew
 
 ```bash
 brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
-# Sans Xcode complet : brew install omlx installe sans les kernels
+brew install jundot/omlx/omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
+# Sans Xcode complet : brew install jundot/omlx/omlx installe sans les kernels
 
 # Mettre à jour vers la dernière version
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Lancer en service en arrière-plan (redémarre automatiquement en cas de crash)
 brew services start omlx
@@ -278,7 +284,7 @@ Les modèles sont auto-détectés par type. Vous pouvez aussi télécharger des 
 | LLM | Tout modèle supporté par [mlx-lm](https://github.com/ml-explore/mlx-lm) |
 | VLM | Série Qwen3.5, GLM-4V, Pixtral, et autres modèles [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) |
 | OCR | DeepSeek-OCR, DOTS-OCR, GLM-OCR |
-| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2 |
+| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2, Jina Embeddings v5 omni |
 | Reranker | ModernBERT, XLM-RoBERTa |
 | Decision | Clef, Clef-Flash, OpenJev, Decision 3.0 (d3, d3-flash, d3-mini, d3-nano, d3-lite, d3-edge) |
 

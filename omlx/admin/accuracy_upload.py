@@ -34,6 +34,7 @@ from ..utils.hardware import (
     parse_chip_info,
 )
 from .benchmark import (
+    OMLX_AI_HEADERS,
     _derive_feature_flags,
     _detect_quantization,
     _filter_uploaded_settings,
@@ -101,7 +102,9 @@ def build_upload_context(request: Any, engine_pool: Any) -> dict:
     if sm is not None:
         try:
             ms = sm.get_settings(request.model_id)
-            lora_adapter = getattr(ms, "lora_adapter", None)
+            lora_adapter = getattr(ms, "lora_adapter", None) or getattr(
+                getattr(entry, "engine", None), "lora_adapters", None
+            )
             model_type = (
                 str(getattr(entry, "config_model_type", "") or "")
                 .replace("-", "_")
@@ -304,7 +307,11 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
         payload["owner_hash"] = ctx["owner_hash_full"]
 
     resp = await asyncio.to_thread(
-        requests.post, OMLX_AI_INTEL_API_URL, json=payload, timeout=15
+        requests.post,
+        OMLX_AI_INTEL_API_URL,
+        json=payload,
+        headers=OMLX_AI_HEADERS,
+        timeout=15,
     )
 
     if resp.status_code == 409:
@@ -334,7 +341,7 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
                 requests.put,
                 put_url,
                 data=raw_gzip,
-                headers={"Content-Type": "application/gzip"},
+                headers={**OMLX_AI_HEADERS, "Content-Type": "application/gzip"},
                 timeout=60,
             )
             outcome["raw_uploaded"] = resp2.status_code == 200

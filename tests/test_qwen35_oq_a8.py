@@ -16,10 +16,15 @@ the classification logic are exercised regardless.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+from omlx.patches import qwen35_oq_a8
+from omlx.patches import qwen35_q4_mlp as q4
+from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 
 mx = pytest.importorskip("mlx.core")
 
@@ -459,9 +464,8 @@ def test_dispatch_runs_and_tracks_the_original(monkeypatch, variant):
     assert 0.0 < rel < 0.05, f"dispatch did not reach the kernel (rel={rel})"
 
 
-@pytest.mark.parametrize("bits", [2, 6])
+@pytest.mark.parametrize("bits", [2, 3])
 def test_unsupported_bit_widths_are_not_claimed(bits):
-    """Only Q4, Q5 and Q8 are production paths here; the rest stay on MLX."""
     from omlx.patches import qwen35_oq_a8 as dispatch
 
     assert dispatch.classify_linear(_quantized_linear(256, 128, bits)) is None
@@ -469,7 +473,8 @@ def test_unsupported_bit_widths_are_not_claimed(bits):
 
 @requires_kernels
 @pytest.mark.parametrize(
-    "bits, kernel", [(4, "q4a8_g64"), (5, "q5a8_g64"), (8, "q8a8_g64")]
+    "bits, kernel",
+    [(4, "q4a8_g64"), (5, "q5a8_g64"), (6, "q6a8_g64"), (8, "q8a8_g64")],
 )
 def test_gs64_projections_have_a8_plan(bits, kernel):
     from omlx.patches import qwen35_oq_a8 as dispatch
@@ -479,17 +484,8 @@ def test_gs64_projections_have_a8_plan(bits, kernel):
     assert (plan.bits, plan.group_size, plan.kernel) == (bits, 64, kernel)
 
 
-def test_q6_projections_have_no_a8_plan():
-    """Q6 stays on the A16 path, at either supported group size."""
-    from omlx.patches import qwen35_oq_a8 as dispatch
-
-    for group_size in (64, 128):
-        linear = _quantized_linear(256, 128, 6, group_size=group_size)
-        assert dispatch.classify_linear(linear) is None
-
-
 @requires_kernels
-@pytest.mark.parametrize("bits", [4, 5, 8])
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
 def test_output_width_that_does_not_tile_has_no_a8_plan(bits):
     """N must be a multiple of the tile width (64). Qwen3.8's linear-attention
     in_proj_a / in_proj_b are N=48, so those projections stay on the A16 path."""
@@ -499,7 +495,7 @@ def test_output_width_that_does_not_tile_has_no_a8_plan(bits):
     assert dispatch.classify_linear(_quantized_linear(256, 64, bits)) is not None
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [4, 6, 8])
 def test_group_size_128_is_not_claimed(bits):
     from omlx.patches import qwen35_oq_a8 as dispatch
 
@@ -983,9 +979,13 @@ def test_single_token_mlp_stays_on_decode_when_floor_is_one(monkeypatch, batch):
     assert wrapped(_opt_in(SimpleNamespace(), min_tokens=1), x) == "decode"
     route.assert_not_called()
     assert not dispatch._shape_eligible(x, dispatch.OqA8Config(min_tokens=1))
-    assert dispatch._shape_eligible(
-        mx.zeros((1, 128, 64), mx.float16), dispatch.OqA8Config(min_tokens=1)
-    )
+    prompt = mx.zeros((1, 128, 64), mx.float16)
+    assert dispatch._shape_eligible(prompt, dispatch.OqA8Config(min_tokens=1))
+    set_verify_qmm_armed(True)
+    try:
+        assert not dispatch._shape_eligible(prompt, dispatch.OqA8Config(min_tokens=1))
+    finally:
+        set_verify_qmm_armed(False)
 
 
 @requires_kernels
@@ -1110,7 +1110,7 @@ def test_q8_rejects_group_major_metadata():
         )
 
 
-@pytest.mark.parametrize("bits", [4, 5, 8])
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
 def test_apply_plan_metadata_layout(monkeypatch, bits):
     """Q8 gets the layer's own [N, K/64] arrays; Q4/Q5 a cached [K/64, N] copy."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -1311,3 +1311,142 @@ def test_q8_mtp_head_not_tagged(head_bits, tagged):
 
     assert dispatch._config_for(model.proj) is not None
     assert (dispatch._config_for(model.head.proj) is not None) is tagged
+
+
+def _tiny_muse_text_config():
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+
+    return TextConfig(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=4096,
+        sliding_window=64,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[10000.0, 0],
+    )
+
+
+def _quantize_muse_linears(module, names, bits=4):
+    import mlx.nn as nn
+
+    for name in names:
+        linear = getattr(module, name)
+        setattr(
+            module,
+            name,
+            nn.QuantizedLinear.from_linear(
+                linear, group_size=64, bits=bits, mode="affine"
+            ),
+        )
+
+
+@requires_kernels
+def test_muse_attention_wrapper_routes_prefill_and_leaves_decode_untouched(
+    monkeypatch,
+):
+    from omlx.patches import qwen35_oq_a8 as dispatch
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer.language import Attention
+
+    raw_call = getattr(
+        Attention,
+        "_omlx_q4_muse_attn_original_call",
+        getattr(Attention, "_omlx_oq_a8_original_call", Attention.__call__),
+    )
+
+    mx.random.seed(3)
+    attn = Attention(_tiny_muse_text_config(), 1)
+    attn.set_dtype(mx.bfloat16)
+    _quantize_muse_linears(attn, ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"))
+    config = dispatch.OqA8Config(min_tokens=64)
+    for module in attn.modules():
+        setattr(module, dispatch._CONFIG_ATTR, config)
+
+    patched_call = dispatch._make_patched_muse_attention(raw_call)
+    stage_calls = []
+    original_stage_a = dispatch.stage_a
+
+    def counting_stage_a(*args, **kwargs):
+        stage_calls.append(args)
+        return original_stage_a(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "stage_a", counting_stage_a)
+
+    prefill = mx.random.normal((1, 64, 128)).astype(mx.bfloat16)
+    patched = patched_call(attn, prefill, mask=None, cache=None)
+    reference = raw_call(attn, prefill, mask=None, cache=None)
+    mx.eval(patched, reference)
+    assert len(stage_calls) == 2
+
+    p = np.array(patched.astype(mx.float32))
+    r = np.array(reference.astype(mx.float32))
+    rel = np.abs(p - r).max() / max(np.abs(r).max(), 1e-6)
+    assert 0.0 < rel < 0.08, f"Muse attention did not route (rel={rel})"
+
+    stage_calls.clear()
+    decode = mx.random.normal((1, 1, 128)).astype(mx.bfloat16)
+    patched = patched_call(attn, decode, mask=None, cache=None)
+    reference = raw_call(attn, decode, mask=None, cache=None)
+    mx.eval(patched, reference)
+    assert stage_calls == []
+    assert bool(mx.array_equal(patched, reference))
+
+    short = mx.random.normal((1, 32, 128)).astype(mx.bfloat16)
+    patched = patched_call(attn, short, mask=None, cache=None)
+    reference = raw_call(attn, short, mask=None, cache=None)
+    mx.eval(patched, reference)
+    assert stage_calls == []
+    assert bool(mx.array_equal(patched, reference))
+
+
+def test_muse_a8_patch_stays_outside_the_q4_wrappers(monkeypatch):
+    from omlx.patches import qwen35_oq_a8 as dispatch
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer.language import MLP, Attention
+
+    monkeypatch.setattr(dispatch, "_MUSE_PATCHED", False)
+    monkeypatch.setattr(q4, "_MUSE_PATCHED", False)
+    monkeypatch.setattr(q4, "_has_native_qmm", lambda: True)
+
+    assert dispatch._patch_muse_glimmer_a8() is True
+    assert q4.apply_muse_glimmer_q4_prefill_patch() is True
+    assert dispatch._patch_muse_glimmer_a8() is True
+
+    for cls in (MLP, Attention):
+        assert cls.__call__.__module__ == dispatch.__name__
+        assert cls._omlx_oq_a8_original_call.__module__ == q4.__name__
+
+
+def test_muse_a8_patch_waits_for_vendored_module(monkeypatch):
+    from omlx.patches import mlx_vlm_muse_glimmer_compat as muse_compat
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    monkeypatch.setattr(dispatch, "_MUSE_PATCHED", False)
+    monkeypatch.setattr(muse_compat, "_APPLIED", False)
+    for name in list(sys.modules):
+        if name.startswith("mlx_vlm.models.muse_glimmer"):
+            monkeypatch.delitem(sys.modules, name)
+
+    assert dispatch._patch_muse_glimmer_a8() is False
+    assert "mlx_vlm.models.muse_glimmer" not in sys.modules
+
+
+def test_a8_prefill_leaves_the_last_prompt_token_to_the_decode_kernels(monkeypatch):
+    monkeypatch.setattr(qwen35_oq_a8, "_kernels_available", lambda: True)
+    language_model = SimpleNamespace(prefills_last_token=True)
+    model = SimpleNamespace(language_model=language_model, named_modules=lambda: [])
+    qwen35_oq_a8.apply_qwen35_oq_a8_patch(model)
+    assert language_model.prefills_last_token is False

@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import pytest
+from mlx_lm.models.cache import ArraysCache
 
 from omlx.memory_monitor import (
     _SDPA_FALLBACK_SCORE_DTYPE_SIZE,
@@ -25,6 +26,7 @@ from omlx.memory_monitor import (
     estimate_mla_kv_bytes_per_token,
     estimate_qwen4_exp_kv_bytes_per_token,
 )
+from omlx.patches.mistral_large5.config import ModelConfig, TextConfig
 from omlx.scheduler import Scheduler, SchedulerConfig
 
 
@@ -133,6 +135,21 @@ def test_qwen4_qsa_memory_includes_indexer_and_mrope_state():
     assert estimate == 12 * (2 * 2 * 128 * 2 + 128 * 2 + 3 * 8)
 
 
+def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only():
+    text_config = TextConfig(
+        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+    )
+    sched = _make_scheduler()
+    sched.memory_monitor = MagicMock()
+    sched.model = MagicMock()
+    sched.model.config = ModelConfig(text_config=text_config)
+
+    sched._set_model_info_for_monitor()
+
+    kwargs = sched.memory_monitor.set_model_info.call_args.kwargs
+    assert kwargs["kv_bytes_per_token"] == 8 * (2 * 256 + 128) * 2
+
+
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 
@@ -170,6 +187,48 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     assert gathered * 8 < dense
     # 147GB resident + this gathered gulp stays under the 214GB safety cap.
     assert gathered < 12 * 1024**3
+
+
+def test_qwen4_affine8_admission_prices_packed_qsa_kv():
+    config = SimpleNamespace(
+        model_type="qwen4_exp",
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        full_attention_interval=4,
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
+    )
+    sched = _make_scheduler()
+    sched.model = MagicMock()
+    sched.model.config = config
+    sched.model._language_model = None
+    sched.model.language_model = None
+    del sched.model.args
+    sched.model.make_cache.return_value = [
+        QSAKVCache() if (i + 1) % 4 == 0 else ArraysCache(size=2) for i in range(40)
+    ]
+    sched.memory_monitor = MemoryMonitor(None, eviction_enabled=False)
+    sched._turboquant_kv_bits = 8.0
+    sched._turboquant_kv_scheme = "affine8"
+    sched._turboquant_skip_last = True
+
+    sched._set_model_info_for_monitor()
+
+    assert sched.memory_monitor.is_qwen4_gathered_prefill_profile() is True
+    per_token = 9 * 2 * 2 * 272 + 2 * 2 * 512 + 10 * 280
+    assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == per_token * 1000
+    dequantized_layer = 2 * 2 * 256 * 2 * 131_072
+    assert (
+        sched.memory_monitor.estimate_chunk_transient_bytes(
+            32, 131_072, gathered_core=True
+        )
+        > dequantized_layer
+    )
 
 
 class TestSetModelInfoForMonitorVLMWalk:

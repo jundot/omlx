@@ -193,6 +193,7 @@ class Request:
     sampling_params: SamplingParams
     arrival_time: float = field(default_factory=time.monotonic)
     priority: int = 0  # Lower is higher priority
+    adapter: str | None = None
 
     # Set after tokenization
     prompt_token_ids: Optional[List[int]] = None
@@ -217,6 +218,7 @@ class Request:
     cached_tokens: int = 0  # Prefix tokens in KV, including resumed prefill
     prefill_resumed_tokens: int = 0  # Locally computed tokens retained after a pause
     remaining_tokens: Optional[List[int]] = None  # Tokens still needing processing
+    prompt_logits: Any | None = None
 
     # Paged cache fields (for BlockAwarePrefixCache)
     block_table: Optional["BlockTable"] = None  # Block table for paged cache
@@ -272,11 +274,16 @@ class Request:
     rope_deltas: float = 0.0  # Per-request mRoPE position delta (set after VLM prefill)
 
     @property
+    def lora_cache_keys(self) -> Optional[Tuple[str, str]]:
+        """The LoRA adapter this request runs with, as prefix cache extra_keys."""
+        return None if self.adapter is None else ("lora", self.adapter)
+
+    @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash wrapped as extra_keys tuple."""
+        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
         if self.vlm_image_hash:
             return (self.vlm_image_hash,)
-        return None
+        return self.lora_cache_keys
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:

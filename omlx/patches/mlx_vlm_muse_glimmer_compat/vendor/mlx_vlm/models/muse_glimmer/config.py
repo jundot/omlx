@@ -19,6 +19,7 @@ class VisionConfig(BaseModelConfig):
     patch_size: int = 14
     patch_temporal: int = 2
     merge_size: int = 2
+    use_ij_pos_encoding: bool = False
     pos_emb_height: int = 32
     pos_emb_width: int = 32
     hidden_size: int = 1536

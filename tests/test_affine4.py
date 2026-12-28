@@ -20,7 +20,10 @@ from omlx.affine4 import (
     BatchAffine8KVCache,
 )
 from omlx.patches import turboquant_attention
+from omlx.patches.mlx_lm_mtp.draft_tree import TreeLayout
+from omlx.patches.mlx_lm_mtp.packed_rows import KeptPath, RowLayout
 from omlx.scheduler import Scheduler
+from omlx.utils import gpu_timing
 
 
 def random(shape, dtype=mx.float16, seed=0):
@@ -239,6 +242,200 @@ def test_actual_native_matches_portable(
     close(native, portable, atol=6e-3 if dtype == mx.bfloat16 else 2e-3)
 
 
+def _rows_kernel_launches(monkeypatch, verdict):
+    require_tensor_ops()
+    if not affine4.is_nax_available():
+        pytest.skip("The rows kernel needs the tensor unit")
+    launches = []
+    kernel_for = affine4._mpp_attention_kernel
+
+    def recording(*geometry):
+        launches.append(geometry)
+        return kernel_for(*geometry)
+
+    monkeypatch.setattr(affine4, "_mpp_attention_kernel", recording)
+    monkeypatch.setattr(affine4, "_rows_lanes_as_assumed", lambda dim, bits: True)
+    monkeypatch.setattr(affine4, "faster_on_this_gpu", lambda *args: verdict)
+    return launches
+
+
+@pytest.mark.parametrize(
+    "cache_class,heads,repeats,rows,dim,tokens,with_sinks",
+    [
+        (Affine8KVCache, 2, 16, 1, 128, 1000, False),
+        (Affine8KVCache, 2, 16, 9, 128, 4100, True),
+        (Affine4KVCache, 2, 16, 3, 128, 1500, False),
+        (Affine4KVCache, 3, 4, 2, 96, 257, True),
+        (Affine8KVCache, 2, 3, 48, 64, 700, False),
+    ],
+)
+def test_rows_kernel_matches_dense_attention(
+    monkeypatch, cache_class, heads, repeats, rows, dim, tokens, with_sinks
+):
+    launches = _rows_kernel_launches(monkeypatch, True)
+    cache = cache_class()
+    cache.update_and_fetch(
+        random((1, heads, tokens, dim), mx.bfloat16),
+        random((1, heads, tokens, dim), mx.bfloat16, 1),
+    )
+    q = random((1, heads * repeats, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    sinks = mx.linspace(4, 9, heads * repeats) if with_sinks else None
+    out = affine4._native_attention(cache, q, *cache.state, dim**-0.5, mask, sinks)
+    row_groups = -(-repeats * rows // 16)
+    assert launches == [
+        (dim, repeats, rows, 16, row_groups, 16, 1, heads, cache.key_codec.bits, True)
+    ]
+    close(out, dense(cache, q, mask, sinks), atol=6e-3)
+
+
+@pytest.mark.parametrize("cache_class", [BatchAffine4KVCache, BatchAffine8KVCache])
+def test_rows_kernel_batch_padding_mask_and_row_ends(monkeypatch, cache_class):
+    launches = _rows_kernel_launches(monkeypatch, True)
+    cache = cache_class([37, 0])
+    cache.update_and_fetch(random((2, 2, 260, 64)), random((2, 2, 260, 64), seed=1))
+    mask = cache.make_mask(7) & (mx.arange(267) % 3 != 0)
+    cache.update_and_fetch(random((2, 2, 7, 64), seed=3), random((2, 2, 7, 64), seed=4))
+    q = random((2, 6, 7, 64), seed=2)
+    out = affine4._native_attention(cache, q, *cache.state, 0.125, mask)
+    close(out, dense(cache, q, mask))
+
+    ragged = cache_class([0, 0, 0])
+    q = _ragged(ragged, 2, 128, 700, 5, [0, 4, 2], 1)
+    out = affine4._native_attention(ragged, q, *ragged.state, 128**-0.5, None)
+    close(out, _row_reference(ragged, q, ragged._row_ends), atol=4e-3, rtol=4e-3)
+    assert [launch[-1] for launch in launches] == [True, True]
+
+
+def test_rows_kernel_runs_only_where_timed_faster(monkeypatch):
+    launches = _rows_kernel_launches(monkeypatch, False)
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 1000, 128), mx.bfloat16),
+        random((1, 2, 1000, 128), mx.bfloat16, 1),
+    )
+    q = random((1, 32, 3, 128), mx.bfloat16, 2)
+    out = affine4._native_attention(cache, q, *cache.state, 128**-0.5, "causal")
+    assert launches == [(128, 16, 3, 16, 3, 16, 4, 2, 8, False)]
+    close(out, dense(cache, q, "causal"), atol=6e-3)
+
+    def untimed(*args):
+        raise AssertionError("wide heads keep the chunked kernel without a timing")
+
+    monkeypatch.setattr(affine4, "faster_on_this_gpu", untimed)
+    wide = Affine8KVCache()
+    wide.update_and_fetch(
+        random((1, 2, 300, 256), mx.bfloat16), random((1, 2, 300, 256), mx.bfloat16, 1)
+    )
+    q = random((1, 16, 1, 256), mx.bfloat16, 2)
+    assert affine4._native_attention(wide, q, *wide.state, 0.0625, None) is not None
+    assert launches[-1] == (256, 8, 1, 8, 1, 8, 4, 2, 8, False)
+
+
+@pytest.mark.parametrize("cache_class", [BatchAffine4KVCache, BatchAffine8KVCache])
+@pytest.mark.parametrize("rows", [1, 5])
+def test_rows_kernel_left_padding_without_an_array_mask(monkeypatch, cache_class, rows):
+    launches = _rows_kernel_launches(monkeypatch, True)
+    cache = cache_class([37, 300])
+    cache.update_and_fetch(random((2, 2, 700, 64)), random((2, 2, 700, 64), seed=1))
+    cache.update_and_fetch(
+        random((2, 2, rows, 64), seed=3), random((2, 2, rows, 64), seed=4)
+    )
+    q = random((2, 6, rows, 64), seed=2)
+    mask = "causal" if rows > 1 else None
+    out = affine4._native_attention(cache, q, *cache.state, 0.125, mask)
+    assert [launch[-1] for launch in launches] == [True]
+    padded = create_causal_mask(rows, offset=700, left_padding=cache.left_padding)
+    close(out, dense(cache, q, padded), 4e-3, 4e-3)
+
+
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+def test_rows_kernel_large_queries_and_value_scales(monkeypatch, cache_class):
+    launches = _rows_kernel_launches(monkeypatch, True)
+    keys = random((1, 2, 1000, 128), mx.bfloat16)
+    cache = cache_class()
+    cache.update_and_fetch(keys, random((1, 2, 1000, 128), mx.bfloat16, 1))
+    q = mx.full((1, 32, 3, 128), 1e6, mx.bfloat16)
+    out = affine4._native_attention(cache, q, *cache.state, 128**-0.5, "causal")
+    close(out, dense(cache, q, "causal"), atol=0.02)
+
+    large = cache_class()
+    large.update_and_fetch(keys, random((1, 2, 1000, 128), mx.bfloat16, 1) * 1e30)
+    q = random((1, 32, 3, 128), mx.bfloat16, 2)
+    out = affine4._native_attention(large, q, *large.state, 128**-0.5, "causal")
+    assert [launch[-1] for launch in launches] == [True, True]
+    close(out, dense(large, q, "causal"), atol=6e27, rtol=3e-3)
+
+
+@pytest.mark.parametrize(
+    "broken,repeats,kernels",
+    [
+        ("_MPP_ROWS_SOURCE", 5, [True, False, False, False]),
+        ("_MPP_ATTENTION_SOURCE", 7, [True, False, True, True]),
+    ],
+)
+def test_kernel_that_cannot_compile_leaves_the_other_kernel(
+    monkeypatch, broken, repeats, kernels
+):
+    launches = _rows_kernel_launches(monkeypatch, None)
+    monkeypatch.setattr(affine4, "faster_on_this_gpu", gpu_timing.faster_on_this_gpu)
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {})
+    monkeypatch.setattr(affine4, broken, "undefined_symbol;")
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 3, 700, 96), mx.bfloat16), random((1, 3, 700, 96), mx.bfloat16, 1)
+    )
+    q = random((1, 3 * repeats, 2, 96), mx.bfloat16, 2)
+    expected = dense(cache, q, "causal")
+
+    def no_dequantize(*args, **kwargs):
+        raise AssertionError("attention dequantized the whole cache")
+
+    monkeypatch.setattr(Affine4Codec, "dequantize_rotated", no_dequantize)
+    for _ in range(2):
+        close(cache.attention(q, scale=96**-0.5, mask="causal"), expected, atol=6e-3)
+    assert [launch[-1] for launch in launches] == kernels
+
+
+@pytest.mark.parametrize(
+    "cache_class,dim,shift,kernels",
+    [
+        (Affine8KVCache, 128, 0, [True, True]),
+        (Affine4KVCache, 96, 0, [True, True]),
+        (Affine8KVCache, 128, 1, [True, False]),
+    ],
+)
+def test_rows_kernel_runs_only_with_the_lane_layout_it_assumes(
+    monkeypatch, cache_class, dim, shift, kernels
+):
+    checked = affine4._rows_lanes_as_assumed.__wrapped__
+    launches = _rows_kernel_launches(monkeypatch, True)
+    kernel_for = affine4._mpp_attention_kernel
+
+    def shifted(*geometry):
+        kernel = kernel_for(*geometry)
+
+        def launch(**kwargs):
+            owned, *rest = kernel(**kwargs)
+            if ("LaneLayout", True) in kwargs["template"]:
+                owned = mx.roll(owned, shift, axis=0)
+            return [owned, *rest]
+
+        return launch
+
+    monkeypatch.setattr(affine4, "_mpp_attention_kernel", shifted)
+    monkeypatch.setattr(affine4, "_rows_lanes_as_assumed", checked)
+    cache = cache_class()
+    cache.update_and_fetch(
+        random((1, 2, 1000, dim), mx.bfloat16),
+        random((1, 2, 1000, dim), mx.bfloat16, 1),
+    )
+    q = random((1, 8, 3, dim), mx.bfloat16, 2)
+    out = affine4._native_attention(cache, q, *cache.state, dim**-0.5, "causal")
+    assert [launch[-1] for launch in launches] == kernels
+    close(out, dense(cache, q, "causal"), atol=6e-3)
+
+
 @pytest.mark.parametrize(
     "cache_class,codec_class,packed_code,decoded_code,tokens",
     [
@@ -310,6 +507,62 @@ def test_bf16_prefill_forces_fused_sdpa_only_where_supported(
     output = cache.attention(queries, scale=dim**-0.5, mask=mask)
     assert calls == [(mx.bfloat16, mx.bfloat16, force_fused)]
     close(output, dense(cache, queries, mask), atol=8e-3, rtol=8e-3)
+
+
+def test_final_layer_prefill_output_stays_lazy(monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("Fused prefill requires Metal")
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 513, dim), mx.bfloat16),
+        random((1, 2, 513, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, 16, 64, dim), mx.bfloat16, 2)
+    eager = cache.attention(queries, scale=dim**-0.5, mask="causal")
+    evaluations = []
+    original = mx.eval
+
+    def count(*args, **kwargs):
+        evaluations.append(len(args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", count)
+    cache.final_layer = True
+    lazy = cache.attention(queries, scale=dim**-0.5, mask="causal")
+    assert evaluations == []
+    assert mx.array_equal(lazy, eager).item()
+
+
+@pytest.mark.parametrize(
+    "heads,tokens,rows,evaluated",
+    [(2, 100, 9, []), (4, 255, 1, []), (5, 255, 1, [1, 1])],
+)
+def test_attention_stays_lazy_up_to_one_mebibyte_of_unpacked_kv(
+    monkeypatch, heads, tokens, rows, evaluated
+):
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, heads, tokens, dim), mx.bfloat16),
+        random((1, heads, tokens, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, heads * 16, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    expected = dense(cache, queries, mask)
+    cache.attention(queries, scale=dim**-0.5, mask=mask)
+    evaluations = []
+    original = mx.eval
+
+    def count(*args, **kwargs):
+        evaluations.append(len(args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", count)
+    output = cache.attention(queries, scale=dim**-0.5, mask=mask)
+    assert evaluations == evaluated
+    monkeypatch.undo()
+    close(output, expected, atol=8e-3, rtol=8e-3)
 
 
 @pytest.mark.parametrize(
@@ -809,6 +1062,127 @@ def test_trim_rows_keeps_each_row_through_filter_and_extend():
     batch.extend(Affine8KVCache.merge([joiner]))
     assert batch._row_ends is None
     assert same(0, references[2]) and same(1, references[0]) and same(2, joiner)
+
+
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+@pytest.mark.parametrize("kernel", ["rows", "chunks", None])
+def test_packed_rows_match_a_masked_block(monkeypatch, cache_class, kernel):
+    if kernel:
+        launches = _rows_kernel_launches(monkeypatch, kernel == "rows")
+    else:
+        monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    heads, dim, cap = 2, 128, 5
+
+    def kv(rows, length, seed):
+        shape = (rows, heads, length, dim)
+        return random(shape, mx.bfloat16, seed), random(shape, mx.bfloat16, seed + 1)
+
+    def batch_of(*lengths):
+        singles = [cache_class() for _ in lengths]
+        for seed, (single, length) in enumerate(zip(singles, lengths)):
+            single.update_and_fetch(*kv(1, length, 2 * seed))
+        return cache_class.merge(singles)
+
+    def step(counts, kept, seed):
+        layout = RowLayout(
+            mx.array([row for row, n in enumerate(counts) for _ in range(n)]),
+            mx.array([depth for n in counts for depth in range(n)]),
+            len(counts),
+            cap,
+        )
+        keys, values = kv(len(counts), cap, seed)
+        queries = random((len(counts), 32, cap, dim), mx.bfloat16, seed + 2)
+        mask = masked.make_mask(cap)
+        states = masked.update_and_fetch(keys, values)
+        want = masked.attention(queries, *states, dim**-0.5, mask)
+        masked.trim_rows([cap - count for count in kept])
+
+        spans = layout.spans(*packed.open_rows(cap), None)
+        rows = [layout.pack(x.transpose(0, 2, 1, 3)) for x in (keys, values, queries)]
+        states = packed.append_rows(*rows[:2], layout)
+        got = packed.attend_rows(
+            rows[2][:, :, None], *states, dim**-0.5, spans, layout
+        )
+        close(got[:, :, 0], layout.pack(want.transpose(0, 2, 1, 3)), 4e-3, 4e-3)
+        packed.commit_rows(kept)
+        assert packed.offset.tolist() == masked.offset.tolist()
+        assert packed._ends() == masked._ends()
+        for row in range(len(counts)):
+            pairs = zip(packed.extract(row).state, masked.extract(row).state)
+            for state, reference in pairs:
+                assert mx.array_equal(state.norms, reference.norms).item()
+                assert mx.array_equal(state.indices, reference.indices).item()
+
+    packed, masked = (batch_of(190, 150, 183) for _ in range(2))
+    assert packed.keys.norms.shape[2] == 256
+    for seed in range(14):
+        step([5, 1, 4], [5, 1, 2], 10 * seed)
+    assert packed._ends() == [260, 204, 218]
+    for batch in (packed, masked):
+        batch.filter([1, 2])
+    step([2, 5], [1, 5], 201)
+    for batch in (packed, masked):
+        batch.extend(batch_of(400))
+    step([1, 4, 5], [1, 2, 5], 211)
+    step([3, 3, 2], [2, 2, 2], 221)
+    if kernel:
+        warps = 1 if kernel == "rows" else 4
+        geometry = (dim, 16, 1, 16, 1, 16, warps, heads, cache_class.bits)
+        single_rows = {launch for launch in launches if launch[2] == 1}
+        assert single_rows == {(*geometry, kernel == "rows")}
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+@pytest.mark.parametrize("kernel", ["rows", "chunks", None])
+def test_tree_rows_match_their_paths_as_chains(
+    monkeypatch, cache_class, kernel, batched
+):
+    if kernel:
+        _rows_kernel_launches(monkeypatch, kernel == "rows")
+    else:
+        monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    dim, parents = 128, [-1, 0, 0, 1, 2, 1, 4, 3, 6, 0, 8, 5, 10, 7, 12, 9]
+    paths = []
+    for row, parent in enumerate(parents):
+        paths.append([*(paths[parent] if row else []), row])
+    layout = TreeLayout(
+        mx.array([len(path) - 1 for path in paths], dtype=mx.int32),
+        mx.array([sum(1 << r for r in p) for p in paths], dtype=mx.uint32),
+    )
+    queries = random((1, 32, 16, dim), mx.bfloat16, 1)
+    keys, values = (random((1, 2, 16, dim), mx.bfloat16, seed) for seed in (2, 3))
+    keys = keys + 0.5 * queries[:, ::16]
+
+    def history(length):
+        cache = cache_class()
+        cache.update_and_fetch(
+            *(random((1, 2, length, dim), mx.bfloat16, seed) for seed in (4, 5))
+        )
+        return cache
+
+    for length in (304, 314, 320):
+        cache = history(length)
+        if batched:
+            cache = cache_class.merge([cache])
+        spans = layout.spans(*cache.open_rows(16), None)
+        rows = [x[0].swapaxes(0, 1) for x in (keys, values, queries)]
+        states = cache.append_rows(*rows[:2], layout)
+        got = cache.attend_rows(rows[2][:, :, None], *states, dim**-0.5, spans, layout)
+        for row, path in enumerate(paths):
+            chain, at = history(length), mx.array(path)
+            states = chain.update_and_fetch(keys[:, :, at], values[:, :, at])
+            want = chain.attention(queries[:, :, at], *states, dim**-0.5, "causal")
+            close(got[row, :, 0], want[0, :, -1], 6e-3, 6e-3)
+
+        cache.commit_rows([len(paths[13])], KeptPath(paths[13]))
+        kept = cache.extract(0) if batched else cache
+        chain, at = history(length), mx.array(paths[13])
+        chain.update_and_fetch(keys[:, :, at], values[:, :, at])
+        assert kept.offset == chain.offset
+        for state, reference in zip(kept.state, chain.state):
+            assert mx.array_equal(state.norms, reference.norms).item()
+            assert mx.array_equal(state.indices, reference.indices).item()
 
 
 @pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])

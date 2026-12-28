@@ -10,8 +10,7 @@
 <script src="/admin/static/js/markdown_math.js"></script>
 
 <!-- Code highlighting -->
-<link rel="stylesheet" id="hljs-light-theme" href="/admin/static/css/hljs-github.min.css">
-<link rel="stylesheet" id="hljs-dark-theme" href="/admin/static/css/hljs-github-dark.min.css" disabled>
+<link rel="stylesheet" href="/admin/static/css/hljs-theme.css">
 <script src="/admin/static/js/highlight.min.js"></script>
 <script src="/admin/static/js/hljs-python.min.js"></script>
 <script src="/admin/static/js/hljs-javascript.min.js"></script>
@@ -1213,7 +1212,7 @@
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    <div class="api-key-modal fixed inset-0 bg-black/50 flex items-center justify-center z-[1000]"
+    <div class="api-key-modal fixed inset-0 modal-scrim flex items-center justify-center z-[1000]"
         :class="{ 'hidden': apiKeySet }" x-cloak>
         <div class="bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl">
             <h2 class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
@@ -2718,7 +2717,7 @@
         x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100"
         x-transition:leave="transition ease-in duration-150"
         x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0">
-        <div class="fixed inset-0 bg-black/50" @click="showChatSettingsModal = false"></div>
+        <div class="fixed inset-0 modal-scrim" @click="showChatSettingsModal = false"></div>
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop
                 x-transition:enter="transition ease-out duration-200"
@@ -2772,8 +2771,8 @@
 
     <!-- Keyboard Shortcuts Help -->
     <div x-show="showShortcutsHelp" x-cloak x-transition.opacity
-        class="fixed inset-0 z-[200] flex items-center justify-center px-4"
-        style="background-color: rgb(var(--palette-black) / 0.6);" @click="showShortcutsHelp = false">
+        class="fixed inset-0 z-[200] flex items-center justify-center px-4 modal-scrim"
+        @click="showShortcutsHelp = false">
         <div class="w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
             <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
                 <h3 class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
@@ -6468,7 +6467,7 @@
         window.addEventListener('beforeunload', session._beforeUnload);
 
         const renderLive = () => {
-            if (this.micSession !== session) return;
+            if (this.micSession?.ws !== session.ws) return;
             stream.streamingContent = session.committed + session.partial;
             if (!stream.finalContent && stream.streamingContent.trim()) {
                 stream.finalContent = true;
@@ -6485,7 +6484,7 @@
             }));
         };
         ws.onmessage = async (event) => {
-            if (this.micSession !== session) return;
+            if (this.micSession?.ws !== session.ws) return;
             let data;
             try { data = JSON.parse(event.data); } catch (e) { return; }
             if (data.type === 'ready') {
@@ -6523,7 +6522,7 @@
             }
         };
         ws.onclose = () => {
-            if (this.micSession !== session || session.finalized) return;
+            if (this.micSession?.ws !== session.ws || session.finalized) return;
             // Connection dropped without a done event: keep committed text
             if (session.committed) {
                 this._finalizeMicTranscription(session, stream, chatSession);
@@ -6533,7 +6532,7 @@
             }
         };
         ws.onerror = () => {
-            if (this.micSession !== session || session.finalized) return;
+            if (this.micSession?.ws !== session.ws || session.finalized) return;
             this._failMicTranscription(session, stream, chatSession,
                 window.t('chat.error.asr_not_available'));
         };
@@ -6658,7 +6657,7 @@
                 session.ws.close();
             }
         } catch (e) { }
-        if (this.micSession === session) {
+        if (this.micSession?.ws === session.ws) {
             this.micSession = null;
             this.micSeconds = 0;
         }
@@ -6803,6 +6802,7 @@
             let buffer = '';
             const toolCallsMap = {}; // accumulate streaming tool_call chunks by index
             let finishReason = null;
+            let streamError = null;
             let firstToken = false;  // flipped on first content/reasoning delta
             let lastUsage = null;    // filled by the stream_options usage chunk
 
@@ -6822,6 +6822,10 @@
                             const data = JSON.parse(line.slice(6));
                             if (data.prompt_progress) {
                                 this.applyPromptProgress(context.chatId, data.prompt_progress);
+                                continue;
+                            }
+                            if (data.error) {
+                                streamError = data.error;
                                 continue;
                             }
                             const choice = data.choices?.[0];
@@ -6935,6 +6939,8 @@
                 stream._thinkSecs = thinkSecs;
                 stream._thinkTokens = this.recentStats?.thinking_tokens || 0;
             }
+
+            if (streamError) throw new Error(streamError.message);
 
             // Log usage metrics as a single compact entry
             if (lastUsage) {
@@ -8480,13 +8486,6 @@
             this.systemThemeListener = (e) => {
                 this.activeTheme = e.matches ? 'dark' : 'light';
                 document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-                const lightTheme = document.getElementById('hljs-light-theme');
-                const darkTheme = document.getElementById('hljs-dark-theme');
-                if (lightTheme && darkTheme) {
-                    lightTheme.disabled = this.activeTheme === 'dark';
-                    darkTheme.disabled = this.activeTheme === 'light';
-                }
             };
             window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
         } else {
@@ -8495,13 +8494,6 @@
         }
 
         document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-        const lightTheme = document.getElementById('hljs-light-theme');
-        const darkTheme = document.getElementById('hljs-dark-theme');
-        if (lightTheme && darkTheme) {
-            lightTheme.disabled = this.activeTheme === 'dark';
-            darkTheme.disabled = this.activeTheme === 'light';
-        }
     }
         };
     }

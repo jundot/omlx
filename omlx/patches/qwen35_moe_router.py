@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 _KERNEL = None
 _ENGAGED_LOGGED = False
 _MAX_ROWS = 8
+VERIFY_MAX_ROWS = 16
 _COMBINE_KERNEL = None
 # Top-k widths whose k-sum order was checked against mlx's reduction.
 _COMBINE_TOP_K = (8, 10)
@@ -708,7 +709,7 @@ def _ensure_vlm_verify_patch() -> None:
         if not (
             isinstance(feed_forward, Qwen3_5MoeSparseMoeBlock)
             and x.ndim == 3
-            and router_eligible(x, feed_forward.num_experts)
+            and router_eligible(x, feed_forward.num_experts, VERIFY_MAX_ROWS)
         ):
             return original(self, feed_forward, x)
         gates = mx.softmax(self._linear(feed_forward.gate, x), axis=-1, precise=True)
