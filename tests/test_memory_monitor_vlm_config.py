@@ -25,6 +25,7 @@ from omlx.memory_monitor import (
     collect_kv_layer_specs,
     estimate_mla_kv_bytes_per_token,
     estimate_qwen4_exp_kv_bytes_per_token,
+    qwen4_dense_kv_max_tokens,
     set_model_info_from_model,
 )
 from omlx.patches.mistral_large5.config import ModelConfig, TextConfig
@@ -194,7 +195,18 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     assert gathered < 12 * 1024**3
 
 
-def test_qwen4_affine8_admission_prices_packed_qsa_kv(monkeypatch):
+@pytest.mark.parametrize(
+    "generation, query, limit",
+    [(13, 64, 131_072), (13, 65, 262_144), (16, 64, 32_768)],
+)
+def test_qwen4_affine8_admission_prices_packed_qsa_kv(
+    monkeypatch, generation, query, limit
+):
+    monkeypatch.setattr("omlx.memory_monitor.get_apple_gpu_generation", lambda: generation)
+    for bits in (4, 8):
+        assert qwen4_dense_kv_max_tokens(
+            bits, tensor_units=False, query_tokens=query
+        ) == limit
     monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: False)
     config = SimpleNamespace(
         model_type="qwen4_exp",
@@ -230,23 +242,23 @@ def test_qwen4_affine8_admission_prices_packed_qsa_kv(monkeypatch):
     assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == per_token * 1000
     assert (
         sched.memory_monitor.estimate_chunk_transient_bytes(
-            32, 16_384, gathered_core=True
+            query, limit, gathered_core=True
         )
-        > 2 * 2 * 256 * 2 * 16_384
+        > 2 * 2 * 256 * 2 * limit
     )
     assert (
         sched.memory_monitor.estimate_chunk_transient_bytes(
-            32, 131_072, gathered_core=True
+            query, limit + 1, gathered_core=True
         )
-        < 2 * 2 * 256 * 2 * 131_072
+        < 2 * 2 * 256 * 2 * (limit + 1)
     )
     config.num_attention_heads = 24
     sched._set_model_info_for_monitor()
     assert (
         sched.memory_monitor.estimate_chunk_transient_bytes(
-            32, 131_072, gathered_core=True
+            query, limit + 1, gathered_core=True
         )
-        > 2 * 2 * 256 * 2 * 131_072
+        > 2 * 2 * 256 * 2 * (limit + 1)
     )
 
 

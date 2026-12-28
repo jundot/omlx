@@ -37,7 +37,11 @@ from omlx.patches.ernie5_5 import (
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
 from omlx.patches.mistral_large5.config import TextConfig as MistralLarge5TextConfig
 from omlx.patches.mistral_large5.kv_affine8 import row_width as mistral_large5_row_width
-from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
+from omlx.utils.hardware import (
+    format_bytes,
+    get_apple_gpu_generation,
+    get_max_working_set_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,8 +85,13 @@ _QWEN4_DENSE_KV_MAX_TOKENS = {
 }
 
 
-def qwen4_dense_kv_max_tokens(bits: int, *, tensor_units: bool) -> int:
+def qwen4_dense_kv_max_tokens(
+    bits: int, *, tensor_units: bool, query_tokens: int
+) -> int:
     """Longest cache prefill still reads through a dense copy of affine K/V."""
+    if not tensor_units and get_apple_gpu_generation() == 13:
+        # M1 unpacks the same K/V groups for every query in the packed kernel.
+        return 131_072 if query_tokens <= 64 else 262_144
     return _QWEN4_DENSE_KV_MAX_TOKENS[bool(tensor_units)][bits]
 
 
@@ -1375,7 +1384,8 @@ class _Qwen4ExpPrefillMemoryProfile:
     dtype_size: float
     score_dtype_size: float
     kv_dtype_size: float
-    packed_kv_min_tokens: int | None = None
+    packed_kv_bits: int | None = None
+    packed_tensor_units: bool = False
 
     def estimate_resident_kv_bytes(
         self, num_tokens: int, *, chunk_tokens: int = 1
@@ -1449,8 +1459,12 @@ class _Qwen4ExpPrefillMemoryProfile:
         if self.kv_dtype_size != self.dtype_size and not (
             gathered_core
             and kv_len > self.indexer_budget
-            and self.packed_kv_min_tokens is not None
-            and kv_len > self.packed_kv_min_tokens
+            and self.packed_kv_bits is not None
+            and kv_len > qwen4_dense_kv_max_tokens(
+                self.packed_kv_bits,
+                tensor_units=self.packed_tensor_units,
+                query_tokens=query_tokens,
+            )
         ):
             core += int(
                 2
@@ -1736,7 +1750,8 @@ def _make_qwen4_exp_prefill_memory_profile(
         qsa_layers = int(num_layers) // int(interval)
     if qsa_layers <= 0:
         return None
-    packed_kv_min_tokens: int | None = None
+    packed_kv_bits = None
+    use_nax = False
     if (
         kv_bits in (4, 8)
         and compute_dtype_size == 2
@@ -1751,9 +1766,7 @@ def _make_qwen4_exp_prefill_memory_profile(
         if (use_nax and int(num_attention_heads) in (16, 24)) or (
             not use_nax and int(num_attention_heads) == 16
         ):
-            packed_kv_min_tokens = qwen4_dense_kv_max_tokens(
-                int(kv_bits), tensor_units=use_nax
-            )
+            packed_kv_bits = int(kv_bits)
     return _Qwen4ExpPrefillMemoryProfile(
         qsa_layers=qsa_layers,
         num_attention_heads=int(num_attention_heads),
@@ -1768,7 +1781,8 @@ def _make_qwen4_exp_prefill_memory_profile(
         kv_dtype_size=float(
             compute_dtype_size if kv_dtype_size is None else kv_dtype_size
         ),
-        packed_kv_min_tokens=packed_kv_min_tokens,
+        packed_kv_bits=packed_kv_bits,
+        packed_tensor_units=use_nax,
     )
 
 

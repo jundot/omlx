@@ -166,7 +166,7 @@ def test_gathered_prefill_skips_dense_copy_above_threshold(monkeypatch, tensor_u
         monkeypatch.setattr(
             qsa_fast,
             "qwen4_dense_kv_max_tokens",
-            lambda _bits, *, tensor_units: limit,
+            lambda _bits, *, tensor_units, query_tokens: limit,
         )
         out = qsa_fast.contiguous_causal_gathered_qsa(
             queries,

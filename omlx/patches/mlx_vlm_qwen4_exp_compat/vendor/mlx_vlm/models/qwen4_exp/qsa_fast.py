@@ -2323,7 +2323,7 @@ def contiguous_causal_gathered_qsa(
         else None
     )
     if packed_family is not None and key_tokens <= qwen4_dense_kv_max_tokens(
-        kv_bits, tensor_units=(packed_family == "nax")
+        kv_bits, tensor_units=(packed_family == "nax"), query_tokens=query_tokens
     ):
         packed_family = None
     if native_quantized and packed_family is None:
