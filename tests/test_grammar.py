@@ -13,12 +13,14 @@ Covers:
 import importlib
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
+import omlx.server as srv
 from omlx.api.grammar import (
     GRAMMAR_CACHE_LIMIT_BYTES,
     GrammarConstraintProcessor,
@@ -27,6 +29,8 @@ from omlx.api.grammar import (
 from omlx.api.openai_models import StructuredOutputOptions
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.api.utils import merge_reasoning_effort_chat_template_kwargs
+from omlx.engine.base import GenerationOutput
+from omlx.engine.batched import BatchedEngine
 from omlx.patches.k2_horizon.tool_grammar import compile_tool_grammar
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
@@ -456,6 +460,33 @@ class TestCompileWithStructuralTag:
         assert not (bitmask[0, 0] >> vocab.index("<|end|>")) & 1
         assert matcher.accept_token(ret)
         assert matcher.is_terminated()
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "parser,before_json",
+        [
+            ("qwen_3_5", "a" + " " * 40 + "b</think>\n\n"),
+            (
+                "harmony",
+                "<|channel|>analysis<|message|>a" + " " * 40 + "b<|end|>"
+                "<|start|>assistant<|channel|>final<|message|>",
+            ),
+        ],
+        ids=["qwen_3_5", "harmony"],
+    )
+    def test_json_whitespace_is_bounded_after_reasoning(
+        self, tool_compiler, parser, before_json
+    ):
+        fmt = {"type": "json_schema", "json_schema": _TOOL_SCHEMA}
+        compiled = self._call(tool_compiler, fmt, parser)
+
+        accepted = [
+            xgr.GrammarMatcher(compiled).accept_string(
+                before_json + "{" + " " * count + '"answer"'
+            )
+            for count in (32, 33)
+        ]
+        assert accepted == [True, False]
 
 
 class TestInkling2StructuralTag:
@@ -998,6 +1029,63 @@ class TestToolCallAlternative:
     def test_schemaless_json_schema_adds_no_instruction(self):
         rf = {"type": "json_schema"}
         assert _json_instruction_for_request(None, None, response_format=rf) is None
+
+
+@requires_xgrammar
+@pytest.mark.parametrize("partial", [False, True])
+def test_qwen4_exp_request_grammar_follows_thinking(
+    monkeypatch, tool_compiler, partial
+):
+    parser = importlib.import_module("mlx_lm.tool_parsers.qwen3_coder")
+    engine = BatchedEngine(model_name="test-model")
+    engine._loaded = True
+    engine._model = SimpleNamespace(config=SimpleNamespace(model_type="qwen4_exp"))
+    engine._tokenizer = SimpleNamespace(
+        encode=lambda *args, **kwargs: [11],
+        tool_call_start=parser.tool_call_start,
+        tool_call_end=parser.tool_call_end,
+    )
+    engine._preprocess_messages = lambda messages: messages
+    engine._apply_chat_template = MagicMock(return_value="prompt")
+    engine.start = AsyncMock()
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text=_TOOL_FINAL))
+    monkeypatch.setattr(
+        BatchedEngine, "grammar_compiler", property(lambda _self: tool_compiler)
+    )
+    state = srv.ServerState()
+    state.engine_pool = MagicMock()
+    state.engine_pool.get_entry.return_value = None
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    prefill = {"role": "assistant", "content": "Answer:", "partial": True}
+    body = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Hi"}] + [prefill] * partial,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": _TOOL_SCHEMA},
+        },
+        "tools": _TOOLS,
+    }
+
+    response = TestClient(srv.app).post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200, response.text
+    grammar = engine.chat.call_args.kwargs["compiled_grammar"]
+    prefix = "" if partial else "Check.</think>\n\n"
+    for answer in (_TOOL_FINAL, _TOOL_CALL):
+        matcher = xgr.GrammarMatcher(grammar)
+        assert matcher.accept_string(prefix + answer)
+        assert matcher.accept_token(256)
+        assert matcher.is_terminated()
+    assert not xgr.GrammarMatcher(grammar).accept_string(prefix + '{"answer":"maybe"}')
 
 
 class TestResponseFormatRequestsStrict:

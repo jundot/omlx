@@ -7,11 +7,27 @@ guard surfaces in production, so a refactor that changes either the
 error body shape or the HTTP code will be caught here.
 """
 
+import json
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from omlx.exceptions import PrefillMemoryAbortedError, PrefillMemoryExceededError
+import omlx.server as srv
+from omlx.api.anthropic_models import MessagesRequest
+from omlx.engine.base import GenerationOutput
+from omlx.exceptions import (
+    DecodeMemoryExceededError,
+    PrefillMemoryAbortedError,
+    PrefillMemoryExceededError,
+)
+
+
+def _decode_refusal():
+    return DecodeMemoryExceededError(
+        "[metal::malloc] Resource limit (499000) exceeded."
+    )
 
 
 def _build_test_app():
@@ -193,6 +209,25 @@ class TestPostCommitPrefillMemorySurface:
         assert body["error"]["code"] == "prefill_memory_exceeded"
         assert body["error"]["omlx_code"] == "prefill_memory_exceeded"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "error_type"),
+        [("/v1/chat/completions", "server_error"), ("/v1/messages", "api_error")],
+    )
+    async def test_json_keepalive_emits_decode_memory_error_body(
+        self, path, error_type
+    ):
+        request = MagicMock(is_disconnected=AsyncMock(return_value=False))
+        request.url.path = path
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                request, AsyncMock(side_effect=_decode_refusal())()
+            )
+        ]
+        error = json.loads("".join(chunks))["error"]
+        assert (error["type"], error["code"]) == (error_type, "decode_memory_exceeded")
+
 
 class TestJsonResponseOrKeepaliveFastPath:
     """Regression for the bug where a request aborted mid-prefill by the
@@ -240,6 +275,19 @@ class TestJsonResponseOrKeepaliveFastPath:
         )
         assert resp.status_code == 200
         assert resp.body == b'{"ok": true}'
+
+    @pytest.mark.asyncio
+    async def test_decode_memory_fast_failure_keeps_status_and_headers(self):
+        request = MagicMock()
+        request.url.path = "/v1/chat/completions"
+        resp = await srv._json_response_or_keepalive(
+            request,
+            AsyncMock(side_effect=_decode_refusal())(),
+            headers={"X-oMLX-Request-ID": "req-1"},
+        )
+        assert resp.status_code == 503
+        assert resp.headers["X-oMLX-Request-ID"] == "req-1"
+        assert json.loads(resp.body)["error"]["code"] == "decode_memory_exceeded"
 
     @pytest.mark.asyncio
     async def test_fast_failure_releases_lease(self):
@@ -486,3 +534,35 @@ class TestStreamingErrorPayload:
 
         body = srv._streaming_error_payload(ValueError("boom"), "chat streaming")
         assert body == {"error": {"message": "boom", "type": "server_error"}}
+
+    def test_decode_memory_keeps_structured_body(self):
+        body = srv._streaming_error_payload(_decode_refusal(), "chat streaming")
+        assert body["error"]["code"] == "decode_memory_exceeded"
+        assert "Resource limit (499000) exceeded" in body["error"]["message"]
+
+
+class _FailedEngine:
+    tokenizer = None
+
+    async def stream_chat(self, messages, **kwargs):
+        yield GenerationOutput(text="", finished=True, finish_reason="error")
+        raise _decode_refusal()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_reports_decode_refusal_instead_of_end_turn():
+    request = MessagesRequest(
+        model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=8
+    )
+    frames = [
+        frame
+        async for frame in srv.stream_anthropic_messages(_FailedEngine(), [], request)
+    ]
+    events = [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "error",
+        "message_stop",
+    ]
+    assert events[1]["error"]["type"] == "api_error"
+    assert "Resource limit (499000) exceeded" in events[1]["error"]["message"]

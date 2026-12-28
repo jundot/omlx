@@ -59,6 +59,7 @@ def test_short_verify_graph_is_bounded_by_decoder_lifetime(monkeypatch):
         gc.collect()
         assert owner() is None and child() is None
 
+        assert all(fixture(bits)._can_compile_moe(sample) for bits in (5, 6, 8))
         other = fixture(3)
         assert mx.array_equal(other._mlp_forward(sample), sample).item()
         assert other._verify_moe_graph is None

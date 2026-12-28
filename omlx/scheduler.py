@@ -57,6 +57,7 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
+from . import settings
 from .affine4 import Affine4KVCache
 from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
@@ -69,6 +70,7 @@ from .cache.prefix_cache import (
     BlockAwarePrefixCache,
     cachelist_pm_member_plan,
 )
+from .custom_kernels import nax
 from .decode_activity import get_decode_activity
 from .exceptions import (
     InvalidRequestError,
@@ -97,6 +99,7 @@ from .patches.vlm_batch_kv_capacity import (
 )
 from .prefill.packed import (
     PackedRow,
+    _is_vlm_adapter,
     install_packed_prefill,
     packed_contended_finish_only,
     packed_min_row_tokens,
@@ -240,6 +243,13 @@ def _make_suppress_logits_processor(
     _suppress_logits._omlx_suppress_processor = True  # type: ignore[attr-defined]
 
     return _suppress_logits
+
+
+def _masks_suppress_tokens(model: Any) -> bool:
+    if not _is_vlm_adapter(model):
+        return False
+    verifies_without_adapter = hasattr(model._language_model, "mtp_verify_rows")
+    return not verifies_without_adapter
 
 
 def _make_suppressing_sampler(
@@ -731,10 +741,6 @@ class _CacheKeys(NamedTuple):
     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None
 
 
-def _can_reuse_drafter_context(request: Request) -> bool:
-    return not request.bypass_prefix_cache and not request.vlm_extra_keys_for_cache
-
-
 def _cache_keys(request: Request) -> _CacheKeys:
     return _CacheKeys(
         request.vlm_extra_keys_for_cache,
@@ -788,6 +794,7 @@ class _RegisteredRow(NamedTuple):
 
 _UID_ROW_REGISTRY_MAX = 4096
 _QWEN4_WIDE_PREFILL_STEP = 8192
+_MISTRAL5_WIDE_PREFILL_STEP = 8192
 # Keyed by (id(model), uid): mlx-lm's BatchGenerator numbers uids per
 # instance starting at 0, so two engines serving concurrently (or an engine
 # reload) produce colliding uid sequences. The model object is the one
@@ -2792,6 +2799,8 @@ class Scheduler:
         # Load generation_config.suppress_tokens once and apply them on every
         # sampling path. Gemma 4 uses this to suppress multimodal close markers.
         self._model_suppress_tokens: set[int] = self._load_model_suppress_tokens()
+        if _masks_suppress_tokens(self.model):
+            self.model.suppress_token_ids = tuple(sorted(self._model_suppress_tokens))
 
         # Compute model-specific prefill geometry before aligning paged-cache
         # boundaries. ArraysCache snapshots materialize recurrent GDN state at
@@ -2799,6 +2808,14 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
+        self._mistral_offload_step = 0
+        if (
+            self.config.moe_offload_active
+            and getattr(model, "model_type", None) == "mistral_large5"
+            and settings.get_system_memory() >= 64 * 1024**3
+            and nax.is_nax_available()
+        ):
+            self._mistral_offload_step = 8192
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -3846,8 +3863,13 @@ class Scheduler:
                 else 0
             ),
             rotating_floor=self._qwen35_prefill_floor if wide else 0,
-            arrays_floor=max(self._qwen35_prefill_floor, self._qwen4_wide_prefill_step),
+            arrays_floor=max(
+                self._qwen35_prefill_floor,
+                self._qwen4_wide_prefill_step,
+                self._mistral_offload_step if self.config.prefill_speed_priority else 0,
+            ),
         )
+        self._mistral_offload_step = min(self._mistral_offload_step, block_size)
         if block_size != self.config.paged_cache_block_size:
             logger.info(
                 "Paged cache block_size=%s set to %s for the model's cache layers",
@@ -3943,13 +3965,15 @@ class Scheduler:
         return 0
 
     def _detect_qwen4_wide_prefill_step(self) -> int:
-        """Return the wide Qwen4-Exp prefill step (0 when the host cannot use it)."""
         try:
             model_type = str(getattr(self.model, "model_type", "") or "")
             if not model_type:
                 model_type = str(
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
+            if model_type == "mistral_large5":
+                wide = nax.is_nax_available() and not self.config.moe_offload_active
+                return _MISTRAL5_WIDE_PREFILL_STEP if wide else 0
             if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
@@ -4277,7 +4301,7 @@ class Scheduler:
         suppress_processor = _make_suppress_logits_processor(
             self._model_suppress_tokens
         )
-        if suppress_processor is not None:
+        if suppress_processor is not None and not _masks_suppress_tokens(self.model):
             logits_processors.append(suppress_processor)
 
         # Convert stop tokens from Set[int] to Sequence[Sequence[int]]
@@ -5202,7 +5226,11 @@ class Scheduler:
             # #2183 engine hangs on macOS 26.
             _trace_model_start = time.perf_counter()
             with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
-                model_kwargs: dict[str, Any] = {}
+                model_kwargs = Scheduler._prefill_forward_kwargs(
+                    self,
+                    n_to_process,
+                    keep_last_logit=whole_prompt and n_to_process == remaining,
+                )
                 if embeds_array is None:
                     # External text prefill is interleaved chunk-by-chunk with
                     # active decode. A finishing VLM row clears the adapter's
@@ -5222,10 +5250,6 @@ class Scheduler:
                         model_kwargs["vlm_extra_kwargs"] = _slice_vlm_extra(
                             extra_kwargs, n_to_process
                         )
-                if whole_prompt and n_to_process == remaining:
-                    model_kwargs["logits_to_keep"] = 1
-                elif self._supports_skip_lm_head():
-                    model_kwargs["skip_lm_head"] = True
                 # Tell gather-ahead models which tokens come next. PLE starts
                 # the next chunk's rows; Engram starts its first table read,
                 # including on the final chunk so it can activate the carry.
@@ -6533,18 +6557,15 @@ class Scheduler:
         return max(0, keep_from - start)
 
     def _dflash_prepare_request(self, request: "Request", cached: int) -> None:
-        """Let the drafter restore context for the cached prompt tokens.
-
-        Cached tokens skip prefill; a finished request may have kept the
-        drafter context for them. Tokens alone cannot tell media apart, so
-        media requests keep no context.
-        """
         drafter = _block_drafter_for(self.model)
-        if drafter is None or not _can_reuse_drafter_context(request):
+        if drafter is None or request.bypass_prefix_cache:
             return
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
             drafter.prepare_request(
-                request.request_id, request.prompt_token_ids, cached
+                request.request_id,
+                request.prompt_token_ids,
+                cached,
+                _cache_keys(request),
             )
 
     def _dflash_seed_prefill(
@@ -6985,6 +7006,16 @@ class Scheduler:
             / 1024**2,
             self._prefill_transient_tracker.samples_for(gathered_core),
         )
+
+    def _prefill_forward_kwargs(self, n: int, *, keep_last_logit: bool = False) -> dict:
+        kwargs = {}
+        if keep_last_logit:
+            kwargs["logits_to_keep"] = 1
+        elif self._supports_skip_lm_head():
+            kwargs["skip_lm_head"] = True
+        if self._mistral_offload_step and n > self.config.prefill_step_size:
+            kwargs["expert_batch_step"] = self.config.prefill_step_size
+        return kwargs
 
     def _supports_skip_lm_head(self) -> bool:
         """Whether prefill can omit the vocabulary projection.
@@ -7452,6 +7483,8 @@ class Scheduler:
             floor = getattr(self, "_qwen35_prefill_floor", 0)
             if floor and size < floor:
                 size = floor
+            if self._mistral_offload_step and self._prefill_speed_priority:
+                size = max(size, self._mistral_offload_step)
             wide = getattr(self, "_qwen4_wide_prefill_step", 0)
             if wide and (
                 processed_tokens > 0 or getattr(self, "_qwen4_wide_first_chunk", False)
@@ -8216,9 +8249,7 @@ class Scheduler:
             )
         state.request.text_positions_proven = True
         prefill_model = getattr(self.model, "_omlx_prefill", self.model)
-        chunk_kwargs = {}
-        if self._supports_skip_lm_head():
-            chunk_kwargs["skip_lm_head"] = True
+        chunk_kwargs = Scheduler._prefill_forward_kwargs(self, n)
         if _takes_next_prefill_tokens(prefill_model):
             chunk_kwargs["next_prefill_tokens"] = (
                 Scheduler._next_prefill_chunk_len(self, state, n)
@@ -9401,7 +9432,7 @@ class Scheduler:
         suppress_processor = _make_suppress_logits_processor(
             self._model_suppress_tokens
         )
-        if suppress_processor is not None:
+        if suppress_processor is not None and not _masks_suppress_tokens(self.model):
             logits_processors.append(suppress_processor)
 
         # Bare grammars constrain the answer from its first token. Forcing a
@@ -15763,15 +15794,14 @@ class Scheduler:
             request = self.running.get(request_id)
             finished_drafter = _block_drafter_for(self.model)
             if finished_drafter is not None:
-                keep = request is not None and _can_reuse_drafter_context(request)
-                finished_drafter.release_request(
-                    request_id,
-                    (
-                        list(request.prompt_token_ids) + list(request.output_token_ids)
-                        if keep
-                        else None
-                    ),
-                )
+                if request is None or request.bypass_prefix_cache:
+                    finished_drafter.release_request(request_id)
+                else:
+                    finished_drafter.release_request(
+                        request_id,
+                        list(request.prompt_token_ids) + list(request.output_token_ids),
+                        _cache_keys(request),
+                    )
 
             # Store cache for future reuse (G2-async): submit to background
             # executor so the post-finish 28GB+ memcpy doesn't block response

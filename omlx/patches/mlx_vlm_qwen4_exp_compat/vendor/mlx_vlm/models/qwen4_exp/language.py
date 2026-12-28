@@ -34,7 +34,7 @@ from omlx.utils.hardware import get_apple_gpu_generation
 from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
-from omlx.patches import half_products
+from omlx.patches import half_products, moe_verify_gather
 from omlx.patches import qwen35_deferred_realign as _deferred
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import live_rows, qwen4_gdn_packed_step, row_exact_gemv, row_exact_qmv
@@ -85,6 +85,7 @@ from .qsa_fast import (
     decode_block_selection_mask,
     decode_block_selection_masks_rows,
     decode_block_selection_scores_masks,
+    indexer_products,
     masked_decode_sdpa,
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
@@ -2391,14 +2392,15 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
             if fused_mask is not None:
                 return fused_mask.reshape(1, 1, 1, key_len)
+        if batch == 1 and seq_len == 1 and past_len == key_len - 1:
+            scores = indexer_products(query[:, :, 0], pooled_keys)[:, :, None]
+            return self.aligned_row_mask(scores, key_len)
         pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
         scores = query.astype(mx.float32) @ pooled_keys.astype(mx.float32).transpose(
             0, 1, 3, 2
         )
-        if batch == 1 and seq_len == 1 and past_len == key_len - 1:
-            return self.aligned_row_mask(scores, key_len)
         return self._selection_mask(
             scores, past_len, key_len, key_len // self.compress_ratio
         )
@@ -3322,11 +3324,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries.dtype, indexer.n_heads, indexer.head_dim, length
             ):
                 max_blocks = n_last // indexer.compress_ratio
-                pooled_keys = mx.expand_dims(
-                    raw_pooled_keys[:, :max_blocks], axis=1
-                ).astype(mx.float32)
-                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
-                    0, 1, 3, 2
+                all_scores = mx.unflatten(
+                    indexer_products(
+                        index_queries.flatten(1, 2), raw_pooled_keys[:, :max_blocks]
+                    ),
+                    1,
+                    index_queries.shape[1:3],
                 )
                 masks_2d = decode_block_selection_masks_rows(
                     all_scores,
@@ -3336,16 +3339,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     block_topk=indexer.block_topk,
                 )
         if masks_2d is None:
-            pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
             row_masks = []
             for row in range(length):
                 key_tokens = past_len + row + 1
                 blocks = key_tokens // indexer.compress_ratio
-                # A contiguous one-row FP32 query, as the serial step builds it: a
-                # strided row view takes another matmul kernel (other FP32 sums).
-                scores = index_queries[:, :, row : row + 1].astype(
-                    mx.float32
-                ) @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                scores = indexer_products(
+                    index_queries[:, :, row], raw_pooled_keys[:, :blocks]
+                )[:, :, None]
                 row_masks.append(indexer.aligned_row_mask(scores, key_tokens))
             if all(m.dtype == mx.bool_ and m.shape == (1, 1, 1, past_len + r + 1) for r, m in enumerate(row_masks)):
                 padded = [
@@ -6786,8 +6786,14 @@ class Qwen4ExpModel(nn.Module):
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+            reads = moe_verify_gather.pending_reads.get()
+            if (
+                eager
+                and (reads is None or reads.slots is None)
+                and (
+                    index < _EAGER_DISPATCH_WARMUP
+                    or index % _EAGER_DISPATCH_EVERY == 0
+                )
             ):
                 mx.async_eval(hidden_states, *(write or ()))
             if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
@@ -7059,12 +7065,19 @@ class LanguageModel(Qwen3_5LanguageModel):
         elif mtp_capture:
             kwargs["capture_layer_ids"] = []
         verify = return_hidden and (mtp_capture or drafter is not None)
+        text_ids = inputs_embeds is None and inputs is not None
+        single_token = text_ids and tuple(inputs.shape) == (1, 1)
+        batched_decode = (
+            text_ids
+            and cache is not None
+            and inputs.shape[0] > 1
+            and (inputs.shape[1] == 1 or mtp_capture)
+        )
         # One-row windows (the activation step, depth-0 cycles) have no draft to
         # reject, so they run the serial decode step rather than a verify forward.
         one_row_step = (
             verify
-            and inputs_embeds is None
-            and tuple(inputs.shape) == (1, 1)
+            and single_token
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
@@ -7075,7 +7088,12 @@ class LanguageModel(Qwen3_5LanguageModel):
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         try:
-            with half_products.scope(0 if inputs is None else inputs.shape[-1]):
+            with (
+                half_products.scope(0 if inputs is None else inputs.shape[-1]),
+                moe_verify_gather.read_scope(
+                    single_token or batched_decode or _row_exact_verify_armed()
+                ),
+            ):
                 output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
             if observe:
                 drafter.observe(scope, output.hidden_states)
