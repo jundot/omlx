@@ -326,6 +326,66 @@ def test_throttle_floors_at_min_chunk_when_over_ceiling():
     assert _call(ns, 2048, kv_len=5000) == 32
 
 
+@pytest.mark.parametrize("recovered", [True, False])
+def test_boundary_writer_releases_before_chunk_sizing(recovered):
+    mib = 1024**2
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    target = Scheduler._prefill_peak_target(ns)
+    ns._fake_current = target + 20 * mib
+    ns._current_usage_bytes = lambda: ns._fake_current
+
+    def finish(needed, *, timeout):
+        assert 20 * mib < needed < 78 * mib
+        assert 0 < timeout <= sched_mod._POOL_RELEASE_WAIT_S
+        if recovered:
+            ns._fake_current -= 78 * mib
+        return True
+
+    store = ns._boundary_snapshot_store = SimpleNamespace(
+        pending_bytes=78 * mib, wait_for_release=MagicMock(side_effect=finish)
+    )
+    n = _call(ns, 255, kv_len=260096)
+    store.wait_for_release.assert_called_once()
+    if recovered:
+        assert n == _guard_call(ns, n, kv_len=260096) == 255
+    else:
+        # A finished write does not prove the OS released the pages.
+        assert n == 32
+        with pytest.raises(PrefillMemoryExceededError):
+            _guard_call(ns, n, kv_len=260096)
+
+
+def test_boundary_writer_respects_the_observed_floor_and_completion_race():
+    mib = 1024**2
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    target = Scheduler._prefill_peak_target(ns)
+    ns._fake_current = target - 70 * mib
+    ns._current_usage_bytes = lambda: ns._fake_current
+    ns._admission_transient_bound = lambda *a, **kw: 100 * mib
+
+    def finish(needed, *, timeout):
+        assert needed == 30 * mib
+        # The snapshot completed between the sample and the wait.
+        ns._fake_current -= 78 * mib
+        return False
+
+    ns._boundary_snapshot_store = SimpleNamespace(
+        pending_bytes=78 * mib, wait_for_release=finish
+    )
+    n = _call(ns, 255)
+    assert n == _guard_call(ns, n) == 255
+
+
+def test_boundary_writer_does_not_delay_a_fitting_chunk():
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    ns._fake_current = 10 * _GB
+    ns._boundary_snapshot_store = SimpleNamespace(
+        pending_bytes=_GB, wait_for_release=MagicMock()
+    )
+    assert _call(ns, 255) == 255
+    ns._boundary_snapshot_store.wait_for_release.assert_not_called()
+
+
 def test_throttle_emits_one_info_notice_per_request(caplog):
     """A throttled prefill has to be visible at the default log level.
 

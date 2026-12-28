@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import math
 import threading
 import time
 import weakref
@@ -6126,6 +6127,20 @@ class Scheduler:
         # reach the Metal wall (the uncatchable async OOM).
         target = Scheduler._prefill_peak_target(self)
         soft_watermark = int(soft_base * self._prefill_safe_zone_ratio)
+
+        # A pending boundary write can briefly make even the smallest chunk
+        # look impossible. The guard also charges the largest observed floor,
+        # which can exceed the prediction for the entire requested span.
+        store = getattr(self, "_boundary_snapshot_store", None)
+        if store is not None and store.pending_bytes:
+            floor = self._admission_transient_bound(
+                min_chunk, kv_len, gathered_core=gathered_core
+            )
+            needed = math.ceil(current + floor - (self._prefill_abort_cap() or target))
+            if needed > 0:
+                store.wait_for_release(needed, timeout=_POOL_RELEASE_WAIT_S)
+                # Completion can race the wait. Only measured usage counts.
+                current = self._current_usage_bytes()
 
         if per_token <= 0:
             # No usable predictor (e.g. model info unavailable). Fall back to

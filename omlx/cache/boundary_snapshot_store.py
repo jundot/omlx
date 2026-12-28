@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import mmap
 import os
 import queue
 import shutil
@@ -589,6 +590,16 @@ class BoundarySnapshotSSDStore:
         with self._pending_lock:
             return self._pending_bytes
 
+    def wait_for_release(self, needed: int, *, timeout: float) -> bool:
+        """Wait only if outstanding writes can cover the prefill shortfall."""
+        with self._pending_cond:
+            remaining = self._pending_bytes - needed
+            if needed <= 0 or remaining < 0:
+                return False
+            return self._pending_cond.wait_for(
+                lambda: self._pending_bytes <= remaining, timeout=timeout
+            )
+
     @property
     def pending_peak_bytes(self) -> int:
         with self._pending_lock:
@@ -1104,7 +1115,6 @@ class BoundarySnapshotSSDStore:
         cleanly. Called only on the writer thread.
         """
         pw_key, pending, file_path = item
-        tensors_raw = pending["tensors_raw"]
         metadata = pending["metadata"]
 
         # If cleanup cleared this key, or a newer save superseded this queue
@@ -1160,7 +1170,7 @@ class BoundarySnapshotSSDStore:
                     file_path,
                 )
                 return
-            _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+            _write_safetensors_no_mx(str(temp_path), pending["tensors_raw"], metadata)
 
             # Request may have been cleaned up while serializing.
             if self._is_cancelled(pw_key[0]):
@@ -1230,6 +1240,9 @@ class BoundarySnapshotSSDStore:
                     pending,
                     release_reservation=False,
                 )
+                # The queue item still owns this dict when the waiter wakes.
+                # Drop its mapping before advertising the released bytes.
+                pending.pop("tensors_raw", None)
                 self._release_pending_reservation_locked(pending)
             if removed and (
                 not self._is_safe_snapshot_path(file_path)
@@ -1242,7 +1255,7 @@ class BoundarySnapshotSSDStore:
         extracted: list[dict[str, Any]],
         request_id: str,
         token_count: int,
-    ) -> tuple[dict[str, tuple[bytes, str, list[int]]], dict[str, str]]:
+    ) -> tuple[dict[str, tuple[bytes | memoryview, str, list[int]]], dict[str, str]]:
         """Convert extracted cache states to tensors_raw + metadata.
 
         Must be called on the inference thread (for mx.eval / _extract_tensor_bytes).
@@ -1363,10 +1376,22 @@ class BoundarySnapshotSSDStore:
         if arrays:
             mx.eval(*arrays.values())
 
-        # Extract raw bytes (Metal-safe memoryview copy).
+        # One private mapping per snapshot. Its last slice returns the pages
+        # to the OS even when malloc would retain the individual tensor copies.
+        size = sum(arr.nbytes for arr in arrays.values())
+        buffer = None
+        if size:
+            try:
+                buffer = memoryview(mmap.mmap(-1, size, access=mmap.ACCESS_COPY))
+            except (OSError, OverflowError, ValueError, MemoryError):
+                logger.debug("Snapshot mapping unavailable, copying to bytes")
+        offset = 0
         tensors_raw = {}
         for name, arr in arrays.items():
-            tensors_raw[name] = _extract_tensor_bytes(arr)
+            end = offset + arr.nbytes
+            dest = buffer[offset:end] if buffer is not None else None
+            tensors_raw[name] = _extract_tensor_bytes(arr, destination=dest)
+            offset = end
 
         metadata = {
             "request_id": request_id,
@@ -1636,7 +1661,7 @@ class BoundarySnapshotSSDStore:
 
     def _decode_gdn_state_raw(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
         info: dict[str, str],
         layer_idx: int,
         state_idx: int,
@@ -1754,7 +1779,7 @@ class BoundarySnapshotSSDStore:
 
     def _deserialize(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
         metadata: dict[str, str],
     ) -> list[dict[str, Any]] | None:
         """Reconstruct extracted cache states from raw bytes + metadata."""
@@ -1813,7 +1838,7 @@ class BoundarySnapshotSSDStore:
 
     def _read_state_tuple_raw(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
         info: dict[str, str],
         layer_idx: int,
     ) -> Any:
