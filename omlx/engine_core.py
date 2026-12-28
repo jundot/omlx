@@ -1245,19 +1245,19 @@ class EngineCore:
                     yield output
 
                     if output.error:
-                        # Check if this is a Metal resource limit error
+                        # A fork-side addition on top of #6937: clear the Metal
+                        # cache before the typed error path, so later requests
+                        # do not hit the same allocation refusal.
                         if "Resource limit" in output.error and "metal::malloc" in output.error:
                             logger.warning(
                                 f"Metal resource limit exceeded during streaming, "
                                 f"clearing cache and aborting stream..."
                             )
-                            # Clear Metal cache to allow subsequent requests to succeed
                             try:
                                 mx.synchronize()
                                 mx.clear_cache()
                             except Exception as e:
                                 logger.warning(f"Cache clear failed: {e}")
-                            raise RuntimeError(output.error)
                         _raise_request_output_error(output)
 
                     if output.finished:
