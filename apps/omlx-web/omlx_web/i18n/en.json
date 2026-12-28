@@ -909,7 +909,7 @@
   "cluster.checks.ssh_ok": "Each Mac accepts the cluster key.",
   "cluster.checks.title": "Automatic checks",
   "cluster.checks.unlock_hint": "The split unlocks once SSH and matching versions pass. RDMA and the benchmark only change how fast the result is.",
-  "cluster.checks.version_fix": "Update the older Mac to the same oMLX build. App: it auto-updates. Brew: brew upgrade omlx. Source: pull the same commit on both Macs.",
+  "cluster.checks.version_fix": "Update the older Mac to the same oMLX build. App: it auto-updates. Brew: brew upgrade jundot/omlx/omlx. Source: pull the same commit on both Macs.",
   "cluster.checks.version_label": "Matching oMLX versions",
   "cluster.checks.version_mismatch": "{name} runs v{peer}, this Mac runs v{self}.",
   "cluster.checks.version_ok": "Every Mac runs the same build.",

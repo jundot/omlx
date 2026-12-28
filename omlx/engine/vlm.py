@@ -2152,7 +2152,7 @@ class VLMBatchedEngine(BaseEngine):
             elif method == "homebrew":
                 logger.info(
                     "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
+                    "Reinstall with: brew reinstall jundot/omlx/omlx --with-grammar"
                 )
             else:
                 logger.info(

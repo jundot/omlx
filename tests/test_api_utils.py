@@ -1221,6 +1221,57 @@ class TestConvertAnthropicToInternal:
         assert len(image_parts) == 1
         assert "iVBOR" in image_parts[0]["image_url"]["url"]
 
+    @pytest.mark.parametrize("split_messages", [False, True])
+    def test_parallel_tool_result_images_follow_tool_call_order(self, split_messages):
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        results = [
+            {
+                "type": "tool_result",
+                "tool_use_id": tid,
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "url", "url": f"https://x.test/{tid}.png"},
+                    }
+                ],
+            }
+            for tid in ("b", "a")
+        ]
+        text = {"type": "text", "text": "Compare both."}
+        user_contents = (
+            [results[:1], [results[1], text]] if split_messages else [[*results, text]]
+        )
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(id=tid, name="shot", input={})
+                        for tid in ("a", "b")
+                    ],
+                ),
+                *(AnthropicMessage(role="user", content=c) for c in user_contents),
+            ],
+        )
+
+        result = convert_anthropic_to_internal(
+            request, tokenizer=NativeToolTokenizer(), preserve_images=True
+        )
+
+        assert [m.get("tool_call_id") for m in result] == [None, "a", "b", None]
+        assert result[3] == {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+                {"type": "image_url", "image_url": {"url": "https://x.test/b.png"}},
+                text,
+            ],
+        }
+
     @pytest.mark.parametrize(
         "source_type,text",
         [

@@ -69,7 +69,6 @@ from omlx.patches.mistral_large5.kernels import (
 )
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import (
-    ExpertReads,
     MistralLatentMoE,
     SwitchClampedReLU2MLP,
     clamped_relu2,
@@ -85,6 +84,7 @@ from omlx.patches.moe_expert_offload import (
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import batched_head
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
+from omlx.patches.moe_verify_gather import ExpertReads
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
@@ -2910,6 +2910,21 @@ def test_metal3_indexer_matches_reference() -> None:
         scale = mx.max(mx.abs(mx.where(visible, reference, 0.0))).item()
         error = mx.max(mx.abs(mx.where(visible, got - reference, 0.0))).item()
         assert error <= 2e-2 * scale
+
+
+def test_merge_image_features_preserves_bf16_values() -> None:
+    image_token = 9
+    input_ids = mx.array([[1, 1, 1], [9, 1, 9], [1, 9, 1]])
+    inputs_embeds = mx.ones((3, 3, 1), dtype=mx.bfloat16)
+    image_features = mx.array([[1 / 512], [2], [3]], dtype=mx.bfloat16)
+
+    merged = Model._merge_image_features(
+        image_token, image_features, inputs_embeds, input_ids
+    )
+
+    assert merged.dtype == mx.bfloat16
+    assert merged.squeeze(-1).tolist() == [[1, 1, 1], [1 / 512, 1, 2], [1, 3, 1]]
+    assert mx.all(inputs_embeds == 1).item()
 
 
 def test_stacked_images_are_encoded_one_at_a_time() -> None:
