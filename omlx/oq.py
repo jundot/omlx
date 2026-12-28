@@ -5171,15 +5171,16 @@ def _build_model_sanitizer(
             model_config_cls = model_module.ModelConfig
             model_config = model_config_cls.from_dict(config)
 
-            vision_config = model_config.vision_config
+            # Text-only mlx-vlm models like LFM3 use the top-level config.
+            vision_config = getattr(model_config, "vision_config", None)
             if isinstance(vision_config, dict):
                 vision_config = model_module.VisionConfig.from_dict(vision_config)
-            text_config = model_config.text_config
+                model_config.vision_config = vision_config
+            text_config = getattr(model_config, "text_config", model_config)
             if isinstance(text_config, dict):
                 text_config = model_module.TextConfig.from_dict(text_config)
+                model_config.text_config = text_config
 
-            model_config.vision_config = vision_config
-            model_config.text_config = text_config
             # Gemma 4 E2B/E4B carry an audio tower; their sanitize reads
             # audio_config.subsampling_conv_channels, so leaving the dict in
             # place made sanitize raise and the build fall back to raw names.

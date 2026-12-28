@@ -12108,6 +12108,21 @@ class TestLfm3OmniSanitize:
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
 
 
+def test_lfm3_sanitize_matches_calibration_paths():
+    config = {"model_type": "lfm3", "num_hidden_layers": 1, "layer_types": ["conv"]}
+    sanitize = _build_model_sanitizer(config)
+    weights = sanitize(
+        {
+            "model.layers.0.conv.conv.weight": mx.zeros((32, 1, 7)),
+            "model.layers.0.feed_forward.w1.weight": mx.zeros((64, 32)),
+        }
+    )
+    assert {name: value.shape for name, value in weights.items()} == {
+        "language_model.model.layers.0.conv.conv.weight": (32, 7, 1),
+        "language_model.model.layers.0.feed_forward.w1.weight": (64, 32),
+    }
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="compares Metal kernels")
 class TestLayerFisherReferences:
     def test_muse_spark_references_match_the_fused_kernels(self):
