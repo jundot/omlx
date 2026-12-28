@@ -1261,9 +1261,14 @@ def test_imatrix_report_records_sensitivity_map(tmp_path, monkeypatch):
     assert override["sensitivity_source"] == "override"
     assert override["sensitivity"] == {"0": 2.0, "1": 0.5}
 
-    (source / "oq_sensitivity_map.json").write_text(json.dumps(measured["sensitivity"]))
-    replayed, replayed_plan = build("replayed")
-    assert replayed["sensitivity_source"] == "source_file"
+    replayed, replayed_plan = build(
+        "replayed",
+        sensitivity_map_override={
+            int(index): score
+            for index, score in measured["sensitivity"].items()
+        },
+    )
+    assert replayed["sensitivity_source"] == "override"
     assert replayed["sensitivity"] == measured["sensitivity"]
     assert replayed_plan == measured_plan
 

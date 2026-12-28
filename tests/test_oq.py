@@ -6030,13 +6030,12 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             ),
             encoding="utf-8",
         )
-        (src / "oq_sensitivity_map.json").write_text(
-            json.dumps({"0": 0.1}), encoding="utf-8"
-        )
         assert [f.name for f in _source_weight_files(src)] == ["model.safetensors"]
 
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=4)
+        quantize_oq_streaming(
+            str(src), str(out), oq_level=4, sensitivity_map_override={0: 0.1}
+        )
 
         index = json.loads((out / "model.safetensors.index.json").read_text())
         assert set(index["weight_map"]) == {
@@ -6068,12 +6067,17 @@ class TestQuantizeOqStreamingPassthroughDtypes:
                 }
             )
         )
-        (src / "oq_sensitivity_map.json").write_text('{"0": 0.1}')
         monkeypatch.setattr(oq, "_build_model_sanitizer", lambda *a, **kw: None)
         monkeypatch.setattr(oq, "_build_non_quantizable_set", lambda config: set())
 
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=4, dtype="float16")
+        quantize_oq_streaming(
+            str(src),
+            str(out),
+            oq_level=4,
+            dtype="float16",
+            sensitivity_map_override={0: 0.1},
+        )
 
         weights = mx.load(str(out / "model.safetensors"))
         assert weights[f"{table}.scales"].dtype == mx.bfloat16
@@ -6121,9 +6125,6 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             ),
             encoding="utf-8",
         )
-        (src / "oq_sensitivity_map.json").write_text(
-            json.dumps({"0": 0.1}), encoding="utf-8"
-        )
         return src
 
     def test_d3_readout_is_copied_beside_an_indexed_backbone(self, tmp_path):
@@ -6133,7 +6134,9 @@ class TestQuantizeOqStreamingPassthroughDtypes:
         assert [f.name for f in _source_weight_files(src)] == ["model.safetensors"]
 
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=4)
+        quantize_oq_streaming(
+            str(src), str(out), oq_level=4, sensitivity_map_override={0: 0.1}
+        )
 
         index = json.loads((out / "model.safetensors.index.json").read_text())
         assert set(index["weight_map"].values()) == {"model.safetensors"}
@@ -6148,7 +6151,11 @@ class TestQuantizeOqStreamingPassthroughDtypes:
         src = self._d3_source(tmp_path)
         with pytest.raises(ValueError, match="vision tower"):
             quantize_oq_streaming(
-                str(src), str(tmp_path / "out"), oq_level=4, text_only=True
+                str(src),
+                str(tmp_path / "out"),
+                oq_level=4,
+                text_only=True,
+                sensitivity_map_override={0: 0.1},
             )
 
     @pytest.mark.parametrize(
@@ -6195,12 +6202,10 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             ),
             encoding="utf-8",
         )
-        (src / "oq_sensitivity_map.json").write_text(
-            json.dumps({"0": 0.1}), encoding="utf-8"
-        )
-
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=4)
+        quantize_oq_streaming(
+            str(src), str(out), oq_level=4, sensitivity_map_override={0: 0.1}
+        )
 
         assert set(mx.load(str(out / "model.safetensors"))) == {
             "model.layers.0.input_layernorm.weight",
@@ -6251,12 +6256,14 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             ),
             encoding="utf-8",
         )
-        (src / "oq_sensitivity_map.json").write_text(
-            json.dumps({"0": 0.1}), encoding="utf-8"
-        )
-
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=4, dtype="float16")
+        quantize_oq_streaming(
+            str(src),
+            str(out),
+            oq_level=4,
+            dtype="float16",
+            sensitivity_map_override={0: 0.1},
+        )
 
         tensors = {}
         for sf in out.glob("*.safetensors"):
@@ -6314,12 +6321,14 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             ),
             encoding="utf-8",
         )
-        (src / "oq_sensitivity_map.json").write_text(
-            json.dumps({"0": 0.1}), encoding="utf-8"
-        )
-
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=4, dtype=target_dtype)
+        quantize_oq_streaming(
+            str(src),
+            str(out),
+            oq_level=4,
+            dtype=target_dtype,
+            sensitivity_map_override={0: 0.1},
+        )
 
         config = json.loads((out / "config.json").read_text(encoding="utf-8"))
         assert config["dtype"] == target_dtype
@@ -6886,6 +6895,64 @@ class TestBuildModelSanitizerTextOnly:
         "num_hidden_layers": 28,
         "hidden_size": 3584,
     }
+
+    @pytest.mark.parametrize(
+        ("alias", "expected"),
+        [
+            ("qwen3_6", "qwen3_5"),
+            ("qwen3_6_moe", "qwen3_5_moe"),
+            ("qwen3_6_text", "qwen3_5"),
+            ("qwen3_6_moe_text", "qwen3_5_moe"),
+            ("Qwen3-6", "qwen3_5"),
+            ("Qwen3-6-MOE", "qwen3_5_moe"),
+        ],
+    )
+    def test_qwen36_alias_normalizes_for_sanitizer(self, alias, expected):
+        from omlx.oq import _build_model_sanitizer
+        from omlx.utils.model_loading import normalize_qwen35_text_config
+
+        config = {
+            "architectures": ["Qwen2ForCausalLM"],
+            "model_type": alias,
+            "num_hidden_layers": 28,
+            "hidden_size": 3584,
+            "intermediate_size": 8192,
+            "text_config": {
+                "model_type": alias,
+                "num_hidden_layers": 28,
+                "hidden_size": 3584,
+                "intermediate_size": 8192,
+            },
+        }
+
+        normalize_qwen35_text_config(config)
+        assert config["model_type"] == expected
+        assert config["text_config"]["model_type"] == expected
+        assert _build_model_sanitizer(config, text_only=True) is not None
+
+    @pytest.mark.parametrize(
+        ("top_alias", "nested_alias", "expected_top", "expected_nested"),
+        [
+            ("qwen3_6", "qwen3_6_moe", "qwen3_5_moe", "qwen3_5_moe"),
+            ("qwen3_6_moe", "qwen3_6", "qwen3_5_moe", "qwen3_5_moe"),
+            ("qwen3_6", "qwen3_6_text", "qwen3_5", "qwen3_5"),
+            ("ling", "qwen3_5_moe_text", "ling", "qwen3_5_moe"),
+            ("Ling-VL", "qwen3_5_moe_text", "ling_vl", "qwen3_5_moe"),
+        ],
+    )
+    def test_qwen36_normalization_reconciles_top_and_nested_moe(
+        self, top_alias, nested_alias, expected_top, expected_nested
+    ):
+        from omlx.utils.model_loading import normalize_qwen35_text_config
+
+        config = {
+            "model_type": top_alias,
+            "text_config": {"model_type": nested_alias},
+        }
+        normalize_qwen35_text_config(config)
+
+        assert config["model_type"] == expected_top
+        assert config["text_config"]["model_type"] == expected_nested
 
     def test_vlm_config_without_text_only_attempts_vlm_path(self):
         """Baseline: VLM config without text_only should try the VLM path."""
@@ -7891,7 +7958,7 @@ class TestMeasureSensitivityQuantizedGroupSize:
 
 
 # =============================================================================
-# Test pre-computed sensitivity map loading (oq_sensitivity_map.json)
+# Test explicit sensitivity map override and legacy disk-map handling
 # =============================================================================
 
 
@@ -7984,20 +8051,182 @@ class TestSensitivityMapOverride:
             _normalize_sensitivity_map_override(config, override)
 
 
+class TestResidentSensitivityStreamFallback:
+    def test_metal_timeout_falls_back_to_streamed(self, monkeypatch):
+        import mlx.core as mx
+        from omlx import oq
+
+        monkeypatch.setattr(
+            oq,
+            "_measure_sensitivity",
+            MagicMock(
+                side_effect=RuntimeError(
+                    "[METAL] Command buffer execution failed: "
+                    "Caused GPU Timeout Error "
+                    "(kIOGPUCommandBufferCallbackErrorTimeout)"
+                )
+            ),
+        )
+        streamed = MagicMock(return_value={"0": 0.5, "1": 0.25})
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+        monkeypatch.setattr(mx, "synchronize", MagicMock())
+        monkeypatch.setattr(mx, "clear_cache", MagicMock())
+
+        result, source = oq._measure_resident_sensitivity_with_stream_fallback(
+            "/fixture",
+            {"model_type": "qwen3_5"},
+            4,
+            num_samples=128,
+            seq_length=512,
+            trust_remote_code=False,
+            hadamard=True,
+            allow_stream_fallback=True,
+        )
+
+        assert source == "streaming_fallback"
+        assert result == {"0": 0.5, "1": 0.25}
+        streamed.assert_called_once()
+
+    def test_explicit_false_does_not_fallback(self, monkeypatch):
+        from omlx import oq
+
+        timeout = RuntimeError(
+            "[METAL] Command buffer execution failed: "
+            "Caused GPU Timeout Error "
+            "(kIOGPUCommandBufferCallbackErrorTimeout)"
+        )
+        monkeypatch.setattr(oq, "_measure_sensitivity", MagicMock(side_effect=timeout))
+        streamed = MagicMock(side_effect=AssertionError("must not fall back"))
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+
+        with pytest.raises(RuntimeError, match="GPU Timeout"):
+            oq._measure_resident_sensitivity_with_stream_fallback(
+                "/fixture",
+                {"model_type": "qwen3_5"},
+                4,
+                num_samples=128,
+                seq_length=512,
+                trust_remote_code=False,
+                hadamard=True,
+                allow_stream_fallback=False,
+            )
+        streamed.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RuntimeError("[METAL] Command buffer execution failed: GPU Hang"),
+            RuntimeError("invalid calibration data"),
+        ],
+    )
+    def test_non_timeout_does_not_fallback(self, monkeypatch, error):
+        from omlx import oq
+
+        monkeypatch.setattr(oq, "_measure_sensitivity", MagicMock(side_effect=error))
+        streamed = MagicMock(side_effect=AssertionError("must not fall back"))
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+
+        with pytest.raises(RuntimeError):
+            oq._measure_resident_sensitivity_with_stream_fallback(
+                "/fixture",
+                {"model_type": "qwen3_5"},
+                4,
+                num_samples=128,
+                seq_length=512,
+                trust_remote_code=False,
+                hadamard=True,
+                allow_stream_fallback=True,
+            )
+        streamed.assert_not_called()
+
+    def test_unsupported_layout_does_not_fallback(self, monkeypatch):
+        from omlx import oq
+
+        timeout = RuntimeError(
+            "[METAL] Command buffer execution failed: "
+            "Caused GPU Timeout Error "
+            "(kIOGPUCommandBufferCallbackErrorTimeout)"
+        )
+        monkeypatch.setattr(oq, "_measure_sensitivity", MagicMock(side_effect=timeout))
+        streamed = MagicMock(side_effect=AssertionError("must not fall back"))
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+
+        with pytest.raises(RuntimeError, match="GPU Timeout"):
+            oq._measure_resident_sensitivity_with_stream_fallback(
+                "/fixture",
+                {"model_type": "llama"},
+                4,
+                num_samples=128,
+                seq_length=512,
+                trust_remote_code=False,
+                hadamard=True,
+                allow_stream_fallback=True,
+            )
+        streamed.assert_not_called()
+
+
 class TestPrecomputedSensitivityMap:
-    """Tests for the oq_sensitivity_map.json disk cache feature.
+    """Tests for explicit sensitivity map overrides and legacy disk maps."""
 
-    When a pre-computed sensitivity map file exists at
-    ``{model_path}/oq_sensitivity_map.json``, quantize_oq_streaming loads it
-    directly and skips the entire sensitivity measurement pipeline
-    (proxy building, model loading, calibration, etc.).
-    """
+    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_6"])
+    def test_plain_oq_explicit_false_uses_resident_sensitivity(
+        self, tmp_path, monkeypatch, model_type
+    ):
+        """Plain oQ must honor stream_calibration=False without calling streamed sensitivity."""
+        if not HAS_MLX:
+            pytest.skip("mlx not available")
+        from safetensors.numpy import save_file as np_save
+        from omlx import oq as _oq
 
-    def test_loads_existing_sensitivity_map_and_skips_measurement(
+        src = tmp_path / "src"
+        src.mkdir()
+        np_save(
+            {
+                "model.layers.0.self_attn.q_proj.weight": np.ones(
+                    (128, 128), dtype=np.float32
+                ),
+                "model.layers.0.input_layernorm.weight": np.ones(
+                    128, dtype=np.float32
+                ),
+            },
+            str(src / "model.safetensors"),
+        )
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": model_type,
+                    "num_hidden_layers": 1,
+                    "hidden_size": 128,
+                    "intermediate_size": 256,
+                    "num_attention_heads": 8,
+                    "rms_norm_eps": 1e-5,
+                    "vocab_size": 256,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        resident = MagicMock(return_value={"0": 0.05})
+        streamed = MagicMock(side_effect=RuntimeError("streamed sensitivity called"))
+        monkeypatch.setattr(_oq, "_measure_sensitivity", resident)
+        monkeypatch.setattr(_oq, "_measure_sensitivity_streaming", streamed)
+
+        out = tmp_path / "out"
+        quantize_oq_streaming(
+            str(src),
+            str(out),
+            oq_level=4,
+            stream_calibration=False,
+            auto_proxy_sensitivity=False,
+        )
+
+        resident.assert_called_once()
+        streamed.assert_not_called()
+
+    def test_legacy_sensitivity_map_is_ignored_and_measurement_runs(
         self, tmp_path, monkeypatch
     ):
-        """When oq_sensitivity_map.json exists, it is loaded and measurement
-        functions are never called."""
+        """Legacy oq_sensitivity_map.json files never bypass measurement."""
         if not HAS_MLX:
             pytest.skip("mlx not available")
         from safetensors.numpy import save_file as np_save
@@ -8017,11 +8246,12 @@ class TestPrecomputedSensitivityMap:
 
         from omlx import oq as _oq
 
-        # Stub all measurement functions — they should NOT be called
+        # Stub all measurement functions — exactly one resident measurement
+        # must replace the legacy implicit cache.
         monkeypatch.setattr(
             _oq,
             "_measure_sensitivity",
-            MagicMock(side_effect=RuntimeError("should not call")),
+            MagicMock(return_value={"0": 0.05, "1": 0.03, "2": 0.01}),
         )
         monkeypatch.setattr(
             _oq,
@@ -8037,7 +8267,7 @@ class TestPrecomputedSensitivityMap:
         out = tmp_path / "out"
         quantize_oq_streaming(str(src), str(out), oq_level=4)
 
-        _oq._measure_sensitivity.assert_not_called()
+        _oq._measure_sensitivity.assert_called_once()
         _oq._measure_sensitivity_from_quantized_model.assert_not_called()
         _oq._build_proxy_for_sensitivity.assert_not_called()
 
@@ -8112,8 +8342,8 @@ class TestPrecomputedSensitivityMap:
         }
 
     def test_sensitivity_map_used_in_quant_plan(self, tmp_path, monkeypatch):
-        """The loaded sensitivity map is stored in config['_oq_sensitivity_map']
-        and flows into _build_quant_plan."""
+        """An explicit sensitivity map is stored in
+        config['_oq_sensitivity_map'] and flows into _build_quant_plan."""
         if not HAS_MLX:
             pytest.skip("mlx not available")
         from safetensors.numpy import save_file as np_save
@@ -8139,9 +8369,6 @@ class TestPrecomputedSensitivityMap:
         )
 
         sensitivity_map = {str(i): 0.1 / (i + 1) for i in range(32)}
-        (src / "oq_sensitivity_map.json").write_text(
-            json.dumps(sensitivity_map), encoding="utf-8"
-        )
 
         from omlx import oq as _oq
 
@@ -8156,7 +8383,12 @@ class TestPrecomputedSensitivityMap:
         monkeypatch.setattr(_oq, "_build_quant_plan", _capture_build_plan)
 
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=4)
+        quantize_oq_streaming(
+            str(src),
+            str(out),
+            oq_level=4,
+            sensitivity_map_override=sensitivity_map,
+        )
 
         assert len(captured_configs) == 1
         config = captured_configs[0]
@@ -8197,25 +8429,18 @@ class TestPrecomputedSensitivityMap:
         _oq._measure_sensitivity.assert_called_once()
         assert _oq._measure_sensitivity.call_args.kwargs["trust_remote_code"] is True
 
-    @pytest.mark.parametrize(
-        ("content,expected_exc,expected_match"),
-        [
-            ("{}", RuntimeError, "sensitivity measurement produced no scores"),
-            ("not valid json", ValueError, None),
-        ],
-    )
-    def test_sensitivity_map_file_errors(
+    @pytest.mark.parametrize("content", ["{}", "not valid json"])
+    def test_legacy_sensitivity_map_content_is_always_ignored(
         self,
         tmp_path,
         monkeypatch,
         content,
-        expected_exc,
-        expected_match,
     ):
-        """Sensitivity map file issues (empty JSON or malformed JSON) should raise."""
+        """Invalid legacy map content must not alter measurement behavior."""
         if not HAS_MLX:
             pytest.skip("mlx not available")
         from safetensors.numpy import save_file as np_save
+        from omlx import oq as _oq
 
         src = tmp_path / "src"
         src.mkdir()
@@ -8226,8 +8451,15 @@ class TestPrecomputedSensitivityMap:
         (src / "config.json").write_text('{"model_type": "llama"}')
         (src / "oq_sensitivity_map.json").write_text(content, encoding="utf-8")
 
-        with pytest.raises(expected_exc, match=expected_match or ".*"):
-            quantize_oq_streaming(str(src), str(tmp_path / "out"), oq_level=4)
+        monkeypatch.setattr(
+            _oq,
+            "_measure_sensitivity",
+            MagicMock(return_value={"0": 0.05}),
+        )
+
+        quantize_oq_streaming(str(src), str(tmp_path / "out"), oq_level=4)
+
+        _oq._measure_sensitivity.assert_called_once()
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
@@ -8332,12 +8564,10 @@ class TestQuantizeOqStreamingOq25:
             ),
             encoding="utf-8",
         )
-        (src / "oq_sensitivity_map.json").write_text(
-            json.dumps({"0": 0.1}), encoding="utf-8"
-        )
-
         out = tmp_path / "out"
-        quantize_oq_streaming(str(src), str(out), oq_level=2.5)
+        quantize_oq_streaming(
+            str(src), str(out), oq_level=2.5, sensitivity_map_override={0: 0.1}
+        )
 
         config = json.loads((out / "config.json").read_text())
         q = config["quantization"]
@@ -10107,6 +10337,12 @@ class TestStreamedCalibration:
             (None, "llama", False, True, False),
             (False, "qwen4_exp", True, True, False),
             (True, "qwen4_exp", False, False, True),
+            (None, "qwen3_5", False, False, False),
+            (None, "qwen3_5_moe", False, False, False),
+            (False, "qwen3_5", False, False, False),
+            (None, "qwen3_6", False, False, False),
+            (None, "qwen3_6_moe", False, False, False),
+            (False, "qwen3_6", False, False, False),
             (None, "qwen3_5_moe", True, False, True),
             (None, "qwen3_5_text", True, False, True),
             (None, "muse_glimmer", True, False, True),
@@ -10126,6 +10362,75 @@ class TestStreamedCalibration:
             )
             is expected
         )
+
+    def test_nested_qwen36_moe_uses_moe_decoder(self):
+        import omlx.oq as oq
+        import mlx_lm.models.qwen3_5 as qwen3_5
+
+        config = {
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_6_moe",
+                "hidden_size": 128,
+                "num_hidden_layers": 1,
+                "intermediate_size": 256,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 1,
+                "vocab_size": 256,
+            },
+        }
+
+        assert oq._stream_source_model_type(config) == "qwen3_5_moe"
+        _, layer_cls = oq._qwen3_5_stream_text_args(config)
+        assert layer_cls is qwen3_5.DecoderLayer
+
+    def test_top_level_family_takes_precedence_over_nested_moe(self):
+        import omlx.oq as oq
+
+        assert oq._stream_source_model_type(
+            {
+                "model_type": "ling",
+                "text_config": {"model_type": "qwen3_5_moe_text"},
+            }
+        ) == "ling"
+
+    def test_case_and_hyphen_aliases_are_normalized(self):
+        import omlx.oq as oq
+
+        assert oq._stream_source_model_type(
+            {"model_type": "Qwen3-6", "text_config": {"model_type": "Qwen3-6"}}
+        ) == "qwen3_5"
+
+    def test_nested_qwen36_moe_uses_vlm_moe_decoder(self, monkeypatch):
+        pytest.importorskip("mlx_vlm.models.qwen3_5_moe.language")
+        import omlx.oq as oq
+        import mlx_vlm.models.qwen3_5_moe.config as moe_config
+        from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeDecoderLayer
+
+        monkeypatch.setattr(
+            moe_config.TextConfig,
+            "from_dict",
+            classmethod(lambda cls, params: object()),
+        )
+
+        config = {
+            "model_type": "qwen3_5",
+            "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+            "vision_config": {"hidden_size": 128},
+            "text_config": {
+                "model_type": "qwen3_6_moe",
+                "hidden_size": 128,
+                "num_hidden_layers": 1,
+                "intermediate_size": 256,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 1,
+                "vocab_size": 256,
+            },
+        }
+
+        assert oq._stream_source_model_type(config) == "qwen3_5_moe"
+        _, layer_cls = oq._qwen3_5_stream_text_args(config)
+        assert layer_cls is Qwen3_5MoeDecoderLayer
 
     def test_explicit_unsupported_layout_fails_before_loading(self):
         import omlx.oq as oq

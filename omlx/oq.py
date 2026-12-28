@@ -7462,6 +7462,9 @@ def _resolve_stream_calibration(
     not fit in RAM, where the resident collector would otherwise calibrate on
     a lossy quantized proxy of the model, or when its block-FP8 weights would
     be re-quantized by a resident load. The streamed walk decodes them exactly.
+    Resident is the standard Qwen3.5/3.6 sensitivity path after the 128x512
+    reproduction run; streamed use is explicit unless memory/layout rules
+    require it.
 
     Streaming only works for the layouts the sourcer understands
     (_STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES). For every other model_type
@@ -7489,6 +7492,83 @@ def _resolve_stream_calibration(
             )
         return bool(stream_calibration)
     return (model_exceeds_ram or block_fp8) and supported
+
+
+def _is_metal_gpu_timeout(error: BaseException) -> bool:
+    """Whether an exception identifies a Metal GPU command-buffer timeout."""
+    seen = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current)
+        if (
+            "GPU Timeout Error" in text
+            or "kIOGPUCommandBufferCallbackErrorTimeout" in text
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _measure_resident_sensitivity_with_stream_fallback(
+    model_path: str,
+    config: dict,
+    oq_level,
+    *,
+    num_samples: int,
+    seq_length: int,
+    trust_remote_code: bool,
+    hadamard: bool,
+    allow_stream_fallback: bool,
+) -> tuple[dict, str]:
+    """Measure resident sensitivity, falling back to streamed only on Metal timeout."""
+    try:
+        result = _measure_sensitivity(
+            model_path,
+            config,
+            oq_level,
+            num_samples=num_samples,
+            seq_length=seq_length,
+            trust_remote_code=trust_remote_code,
+            hadamard=hadamard,
+        )
+        return result, "resident"
+    except Exception as error:
+        model_type = str(
+            config.get("model_type")
+            or (config.get("text_config") or {}).get("model_type")
+            or ""
+        ).lower()
+        supported = _stream_calibration_supported(model_type)
+        if (
+            not allow_stream_fallback
+            or not supported
+            or not _is_metal_gpu_timeout(error)
+        ):
+            raise
+        logger.warning(
+            "Resident sensitivity hit a Metal GPU timeout; falling back to "
+            "streamed sensitivity for model_type=%s",
+            model_type,
+        )
+        try:
+            mx.synchronize()
+        except Exception:
+            pass
+        try:
+            mx.clear_cache()
+        except Exception:
+            pass
+        result = _measure_sensitivity_streaming(
+            model_path,
+            config,
+            oq_level,
+            num_samples=num_samples,
+            seq_length=seq_length,
+            trust_remote_code=trust_remote_code,
+            hadamard=hadamard,
+        )
+        return result, "streaming_fallback"
 
 
 def quantize_oq_streaming(
@@ -7564,13 +7644,17 @@ def quantize_oq_streaming(
             scores. When supplied, skips cached/measured sensitivity and the
             sensitivity proxy path. Missing layers receive score zero. This
             does not skip oQe imatrix calibration when enhanced is True.
+            Legacy `{model_path}/oq_sensitivity_map.json` files are ignored;
+            they are never loaded implicitly.
         stream_calibration: Calibrate by streaming one decoder layer at a
             time from the source checkpoint instead of loading a whole model.
             The layer sensitivity and, for oQe, the imatrix run on the real
             weights with a single layer resident, so no RAM-safe proxy is
-            built. An existing oq_sensitivity_map.json or an explicit
-            sensitivity_model_path still wins. None (default) streams when
-            the source exceeds the RAM budget or holds block-FP8 weights.
+            built. An explicit sensitivity_map_override or
+            sensitivity_model_path still wins. Legacy
+            oq_sensitivity_map.json files are ignored. None (default) streams
+            for Qwen3.5 layouts, when the source exceeds the RAM budget, or
+            when the source holds block-FP8 weights.
             Only the layouts in _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES
             stream, so the auto rule stays on the RAM-safe proxy for every
             other model_type, and an explicit stream_calibration=True on an
@@ -7767,7 +7851,7 @@ def quantize_oq_streaming(
         f"{len(weight_files)} shards"
     )
 
-    sensitivity_map_path = Path(model_path, "oq_sensitivity_map.json")
+    legacy_sensitivity_map_path = Path(model_path, "oq_sensitivity_map.json")
     from omlx.settings import get_system_memory as _get_system_memory
 
     # Size admission for the representation used by the calibration loader:
@@ -7888,7 +7972,7 @@ def quantize_oq_streaming(
     streamed = _resolve_stream_calibration(
         stream_calibration,
         model_exceeds_ram=_model_requires_proxy,
-        model_type=str(config.get("model_type", "")),
+        model_type=_stream_source_model_type(config),
         block_fp8=_block_fp8_source(config),
         mxfp4_routed=_ling_mxfp4_routed_source(config),
     )
@@ -7975,11 +8059,13 @@ def quantize_oq_streaming(
             f"{oq_level:g}",
             ",".join(str(idx) for idx in sensitivity_map),
         )
-    elif sensitivity_map_path.exists():
-        sensitivity_map = json.loads(sensitivity_map_path.read_text(encoding="utf-8"))
-        sensitivity_source = "source_file"
-        logger.info(f"{sensitivity_map_path} found, skipping measuring.")
     else:
+        if legacy_sensitivity_map_path.exists():
+            logger.warning(
+                "Ignoring legacy %s: implicit sensitivity-map loading is "
+                "disabled. Pass sensitivity_map_override explicitly instead.",
+                legacy_sensitivity_map_path,
+            )
         # --- Sensitivity measurement (before sanitize-plan discovery) ---------
         # Must run before _build_model_sanitizer + _discover_sanitize_plan,
         # because the discovery pass feeds _TrackedTensor proxies through
@@ -8072,15 +8158,17 @@ def quantize_oq_streaming(
             logger.info(
                 f"oQ{oq_level:g}: measuring layer sensitivity for streaming path"
             )
-            sensitivity_source = "resident"
-            sensitivity_map = _measure_sensitivity(
-                model_path,
-                config,
-                oq_level,
-                num_samples=_SENS_NUM_SAMPLES,
-                seq_length=256,
-                trust_remote_code=trust_remote_code,
-                hadamard=hadamard,
+            sensitivity_map, sensitivity_source = (
+                _measure_resident_sensitivity_with_stream_fallback(
+                    model_path,
+                    config,
+                    oq_level,
+                    num_samples=_SENS_NUM_SAMPLES,
+                    seq_length=256,
+                    trust_remote_code=trust_remote_code,
+                    hadamard=hadamard,
+                    allow_stream_fallback=stream_calibration is not False,
+                )
             )
 
     # Single enforcement point. Inner measurement helpers may return {} on
@@ -10815,7 +10903,16 @@ def _stream_embed_key(config: dict) -> str:
 
 # Qwen3.5 / 3.6 and their text-only Hugging Face names.
 _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
-    {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"}
+    {
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen3_6",
+        "qwen3_6_moe",
+        "qwen3_6_text",
+        "qwen3_6_moe_text",
+    }
 )
 
 # Only these checkpoint model_types have a streamed sourcer. Every other layout
@@ -11067,7 +11164,33 @@ def _streamed_embed(embed_weight, calib_data, config: dict):
 
 
 def _stream_source_model_type(config: dict) -> str:
-    return str(config.get("model_type", "")).lower()
+    aliases = {
+        "qwen3_5_text": "qwen3_5",
+        "qwen3_5_moe_text": "qwen3_5_moe",
+        "qwen3_6": "qwen3_5",
+        "qwen3_6_moe": "qwen3_5_moe",
+        "qwen3_6_text": "qwen3_5",
+        "qwen3_6_moe_text": "qwen3_5_moe",
+    }
+    top = str(config.get("model_type") or "").lower().replace("-", "_")
+    text_config = config.get("text_config")
+    nested = (
+        str(text_config.get("model_type") or "").lower().replace("-", "_")
+        if isinstance(text_config, dict)
+        else ""
+    )
+    top = aliases.get(top, top)
+    nested = aliases.get(nested, nested)
+
+    if top.startswith(("qwen3_5", "qwen3_6")):
+        if "moe" in top:
+            return top
+        if nested and "moe" in nested:
+            return nested
+        return top
+    if top:
+        return top
+    return nested
 
 
 def _is_qwen3_5_stream(config: dict) -> bool:
@@ -11077,11 +11200,12 @@ def _is_qwen3_5_stream(config: dict) -> bool:
 def _qwen3_5_stream_text_args(config: dict):
     """Qwen3.5 decoder config and block of the library the resident path loads."""
     text_config = config.get("text_config") or config
+    effective_model_type = _stream_source_model_type(config)
     if not _is_vlm_load(config):
         from mlx_lm.models import qwen3_5
 
         return qwen3_5.TextModelArgs.from_dict(text_config), qwen3_5.DecoderLayer
-    if "moe" in _stream_source_model_type(config):
+    if "moe" in effective_model_type:
         from mlx_vlm.models.qwen3_5_moe.config import TextConfig
         from mlx_vlm.models.qwen3_5_moe.language import (
             Qwen3_5MoeDecoderLayer as layer_cls,

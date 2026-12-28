@@ -367,10 +367,52 @@ def expand_glm_moe_dsa_fused_quant_keys(cfg: dict) -> dict:
 
 
 def normalize_qwen35_text_config(cfg: dict) -> dict:
-    """Use mlx-lm's Qwen3.5 names for text-only Hugging Face checkpoints."""
-    model_type = cfg.get("model_type")
-    if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
-        cfg["model_type"] = model_type.removesuffix("_text")
+    """Normalize Qwen3.5/3.6 family names to mlx-lm/mlx-vlm Qwen3.5 names."""
+    aliases = {
+        "qwen3_5_text": "qwen3_5",
+        "qwen3_5_moe_text": "qwen3_5_moe",
+        "qwen3_6": "qwen3_5",
+        "qwen3_6_moe": "qwen3_5_moe",
+        "qwen3_6_text": "qwen3_5",
+        "qwen3_6_moe_text": "qwen3_5_moe",
+    }
+    raw_top = cfg.get("model_type")
+    raw_top = raw_top.lower().replace("-", "_") if isinstance(raw_top, str) else ""
+    model_type = raw_top
+    if model_type in aliases:
+        cfg["model_type"] = aliases[model_type]
+    elif model_type:
+        cfg["model_type"] = model_type
+    text_config = cfg.get("text_config")
+    raw_nested = ""
+    normalized_text_model_type = None
+    if isinstance(text_config, dict):
+        text_model_type = text_config.get("model_type")
+        raw_nested = (
+            text_model_type.lower().replace("-", "_")
+            if isinstance(text_model_type, str)
+            else ""
+        )
+        if raw_nested in aliases:
+            text_config["model_type"] = aliases[raw_nested]
+            normalized_text_model_type = text_config["model_type"]
+        elif raw_nested:
+            text_config["model_type"] = raw_nested
+            normalized_text_model_type = raw_nested
+
+    normalized_top = cfg.get("model_type")
+    top_is_qwen_family = raw_top.startswith(("qwen3_5", "qwen3_6"))
+    nested_is_qwen_family = raw_nested.startswith(("qwen3_5", "qwen3_6"))
+    effective_moe = (
+        isinstance(normalized_top, str) and "moe" in normalized_top
+    ) or (
+        isinstance(normalized_text_model_type, str)
+        and "moe" in normalized_text_model_type
+    )
+    if top_is_qwen_family and nested_is_qwen_family and effective_moe:
+        cfg["model_type"] = "qwen3_5_moe"
+        if isinstance(text_config, dict):
+            text_config["model_type"] = "qwen3_5_moe"
     return cfg
 
 
