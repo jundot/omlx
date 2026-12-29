@@ -705,3 +705,44 @@ def test_row_exact_verify_delta_matches_decode(shape):
     finally:
         set_verify_qmm_armed(False)
     assert mx.array_equal(verify, decode)
+
+
+@pytest.mark.parametrize("rows", [4, 8])
+def test_verify_swiglu_takes_a_lora_down_proj(rows):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.patches import qwen35_verify_qmm as vq
+
+    vq._patch_verify_swiglu()
+    k, n, rank = 2048, 4096, 8
+    mx.random.seed(0)
+
+    def quantized(i, o):
+        linear = nn.Linear(i, o, bias=False)
+        linear.weight = (mx.random.normal((o, i)) * 0.02).astype(mx.bfloat16)
+        return nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4)
+
+    mlp = nn.Module()
+    mlp.gate_proj, mlp.up_proj, mlp.down_proj = (
+        quantized(k, n),
+        quantized(k, n),
+        quantized(n, k),
+    )
+    x = (mx.random.normal((1, rows, k)) * 0.5).astype(mx.bfloat16)
+    forward = Qwen3_5BatchInvariantForward()
+    vq.set_verify_qmm_armed(True)
+    try:
+        assert vq.sg8_swiglu_eligible(mlp.gate_proj, mlp.up_proj, x)
+        want = forward._feed_forward(mlp, x)
+        # A zero adapter on down_proj must leave the fused path's output as is.
+        mlp.down_proj = LoRALinear(
+            mlp.down_proj,
+            mx.zeros((rank, n), mx.bfloat16),
+            mx.zeros((rank, k), mx.bfloat16),
+        )
+        got = forward._feed_forward(mlp, x)
+    finally:
+        vq.set_verify_qmm_armed(False)
+    assert mx.array_equal(got, want)
