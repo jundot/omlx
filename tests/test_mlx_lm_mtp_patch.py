@@ -21,7 +21,7 @@ from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator, GenerationBatch
-from mlx_lm.models import qwen3, qwen3_5
+from mlx_lm.models import nanbeige, qwen3, qwen3_5
 from mlx_lm.models.cache import (
     BatchKVCache,
     BatchRotatingKVCache,
@@ -34,9 +34,10 @@ from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
-from omlx import scheduler
+from omlx import affine4, scheduler
 from omlx.affine4 import Affine8KVCache
 from omlx.api.grammar import GrammarConstraintProcessor
+from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings
 from omlx.models.vlm import VLMModelAdapter
@@ -61,6 +62,7 @@ from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
 from omlx.speculative.dflash import selection
+from omlx.speculative.dflash.depth import ConfidenceSizer, SizerStats
 from omlx.utils.model_loading import (
     _has_mtp_heads,
     _is_mtp_compatible,
@@ -4357,6 +4359,20 @@ def test_block_drafter_proposals_are_verified_under_the_grammar(kind, sampled):
     assert any(n_confirmed == 1 for _, n_confirmed in model.calls)
 
 
+def test_block_drafter_batch_logs_why_it_decodes_without_drafts(caplog):
+    with caplog.at_level("INFO", logger=bg.__name__):
+        generate(
+            _drafted_counting_model(2),
+            [[1, 2], [10, 11]],
+            [8, 8],
+            processors=[[_grammar_processor("forced", "stand-in")], []],
+        )
+    assert [m for m in caplog.messages if m.startswith("MTP inactive")] == [
+        "MTP inactive for 2-row batch: "
+        "grammar-constrained decoding is single-request only"
+    ]
+
+
 def test_block_drafter_serves_sampled_rows_with_draft_distribution():
     """A sampled row rides Leviathan acceptance against the drafter's q."""
     from omlx.utils.sampling import make_sampler
@@ -4465,6 +4481,53 @@ def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
     assert "adopt" not in calls
 
 
+@pytest.mark.parametrize(
+    "budget,plain,closed",
+    [(1000, set(), []), (21, {17, 21}, [20]), (20, {12, 20}, [19])],
+)
+def test_a_lone_drafted_request_leaves_the_fast_path_only_where_its_budget_acts(
+    monkeypatch, budget, plain, closed
+):
+    model = _drafted_counting_model(7, adaptive=True)
+    drafter = model._omlx_drafter
+    draft, verify = drafter.draft, bg._run_verify_cycle_chain
+    sizer = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
+    sizer.depth = lambda conf: mx.array([4], dtype=mx.int32)
+    cycles, windows, predrafts = set(), set(), set()
+
+    def draft_with_confidence(jobs):
+        draft(jobs)
+        for _, state, *_ in jobs:
+            state.draft_accept_lps = selection.GreedyDraft(mx.ones((7,)))
+
+    def predraft(batch, *_):
+        predrafts.add(batch._num_tokens[0])
+        return False
+
+    def record_cycle(batch, state):
+        emitted = batch._num_tokens[0]
+        verify(batch, state)
+        cycles.add(emitted)
+        if state.live_depth is not None:
+            windows.add(emitted)
+
+    drafter.draft = draft_with_confidence
+    drafter.predraft = predraft
+    drafter.depth_sizer = lambda batch, depth: sizer
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+
+    def run():
+        processors = [[ThinkingBudgetProcessor([60], budget)]]
+        return generate(model, [[1, 2]], [40], processors=processors)[0]
+
+    drafted = run()
+    assert cycles - windows == cycles - predrafts == plain
+    model._omlx_mtp_decode_enabled = False
+    assert drafted == run()
+    assert [at for at, token in enumerate(drafted[0]) if token == 60] == closed
+
+
 def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
     model = _drafted_counting_model(2)
     model._omlx_mtp_commit_align = 4
@@ -4521,6 +4584,27 @@ def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
             max_position_embeddings=512,
             rope_theta=10000.0,
             tie_word_embeddings=False,
+        )
+    )
+    mx.eval(model.parameters())
+    return model
+
+
+def _tiny_nanbeige(seed=0):
+    mx.random.seed(seed)
+    model = nanbeige.Model(
+        nanbeige.ModelArgs(
+            model_type="nanbeige",
+            hidden_size=32,
+            num_hidden_layers=3,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            rms_norm_eps=1e-6,
+            vocab_size=64,
+            max_position_embeddings=512,
+            num_loops=2,
         )
     )
     mx.eval(model.parameters())
@@ -4689,6 +4773,40 @@ def _tiny_dflash2_params(hidden, layer_ids, block_size=4):
     }
 
 
+def test_looped_target_numbers_layers_across_passes(apply_drafter_target):
+    model = _tiny_nanbeige(seed=3)
+    inner = model.model
+    tokens = mx.array([[1, 2, 3, 4, 5]])
+    expected, h = [], inner.embed_tokens(tokens)
+    for _ in range(2):
+        for layer in inner.layers:
+            h = layer(h, "causal")
+            expected.append(h)
+        h = inner.norm(h)
+    logits = model.lm_head(h)
+
+    apply_drafter_target(model)
+    out = model(
+        tokens,
+        cache=make_prompt_cache(model),
+        return_hidden=True,
+        capture_layer_ids=[1, 3, 4],
+    )
+    assert mx.allclose(out.logits, logits, atol=1e-5).item()
+    assert len(out.hidden_states) == 4
+    for got, index in zip(out.hidden_states, (1, 3, 4, 5)):
+        assert mx.allclose(got, expected[index], atol=1e-5).item()
+
+
+def test_dflash2_counts_a_looped_target_by_executed_layers(apply_drafter_target):
+    model = _tiny_nanbeige()
+    apply_drafter_target(model)
+    _attach_tiny_dflash2(model, model, hidden=32, layer_ids=[1, 3, 5], seed=4)
+    assert model._omlx_drafter.target_layer_ids == [1, 3, 5]
+    with pytest.raises(ValueError, match="layer-count mismatch"):
+        _attach_tiny_dflash2(model, model, hidden=32, layer_ids=[0, 2], seed=4)
+
+
 def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
     config = DFlash2Config.from_dict(_tiny_dflash2_params(hidden, layer_ids))
     mx.random.seed(seed)
@@ -4705,7 +4823,7 @@ def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
     dd.attach_drafter(host, drafter)
 
 
-@pytest.mark.parametrize("make_target", [_tiny_qwen3, _tiny_laguna])
+@pytest.mark.parametrize("make_target", [_tiny_qwen3, _tiny_laguna, _tiny_nanbeige])
 def test_plain_attention_target_drafts_like_plain_decode(
     monkeypatch, apply_drafter_target, make_target
 ):
@@ -4836,8 +4954,8 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
 
 
 def _tiny_drafter_target(family):
-    if family == "muse":
-        return _tiny_glimmer(0, "plain")
+    if family in ("muse", "muse_affine8"):
+        return _tiny_glimmer(0, "plain" if family == "muse" else "skip_last")
     mx.random.seed(0)
     return _model("qwen4")
 
@@ -4846,6 +4964,7 @@ def _tiny_drafter_target(family):
     "family",
     [
         "muse",
+        "muse_affine8",
         pytest.param(
             "qwen4",
             marks=pytest.mark.skipif(
@@ -4854,13 +4973,19 @@ def _tiny_drafter_target(family):
         ),
     ],
 )
+@pytest.mark.parametrize("budget,apart", [(None, set()), (1000, set()), (24, {20, 24})])
 def test_packed_steps_with_uneven_rows_match_each_request_alone(
-    monkeypatch, apply_drafter_target, family
+    monkeypatch, apply_drafter_target, family, budget, apart
 ):
     monkeypatch.setattr(packed_rows, "_BANK_STEP", 4)
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {})
     prompts = [[1, 2, 3, 4], list(range(10, 22)), list(range(30, 42))]
     limits = [40, 30, 12]
-    device = mx.cpu if family == "muse" else mx.default_device()
+
+    def processors(uid=0):
+        return [[ThinkingBudgetProcessor([1], budget)] if budget and not uid else []]
+
+    device = mx.default_device() if family == "qwen4" else mx.cpu
     # mlx-lm: the default generation stream stays on the device it was imported on.
     stream = mx.new_thread_local_stream(device)
     previous_device = mx.default_device()
@@ -4871,7 +4996,9 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
             alone = _tiny_drafter_target(family)
             alone._language_model._omlx_mtp_decode_enabled = False
             alone._omlx_mtp_decode_enabled = False
-            expected[uid] = generate(alone, [prompt], [limit], stream=stream)[0][0]
+            expected[uid] = generate(
+                alone, [prompt], [limit], processors=processors(uid), stream=stream
+            )[0][0]
         rng = random.Random(0)
         scripted = {
             uid: [(token + (rng.random() < 0.25)) % 64 for token in tokens]
@@ -4880,7 +5007,7 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
         model = _tiny_drafter_target(family)
         model._omlx_mtp_commit_align = 16
         vlm, language_model = model._vlm_model, model._language_model
-        if family == "muse":
+        if family != "qwen4":
             apply_drafter_target(language_model)
         engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
         engine._vlm_model, engine._adapter = vlm, model
@@ -4907,8 +5034,8 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
                 2 * len(self.uids), len(self.uids) * (drafts + 1)
             ),
         )
-        cycle = bg._run_verify_cycle_batched
-        shared = []
+        cycle, advance = bg._run_verify_cycle_batched, fused_batch.advance
+        shared, shared_at, cycles_at = [], set(), set()
 
         def scripted_cycle(batch, batch_state):
             for index, uid in enumerate(batch.uids):
@@ -4926,19 +5053,35 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
             shared.append([drafted for drafted, _ in batch_state.shared_rows])
             return result
 
+        def record_advance(batch, batch_state, total=None):
+            if 0 in batch.uids:
+                cycles_at.add(batch._num_tokens[0])
+                if total is not None:
+                    shared_at.add(batch._num_tokens[0])
+            return advance(batch, batch_state, total)
+
         monkeypatch.setattr(bg, "_run_verify_cycle_batched", scripted_cycle)
+        monkeypatch.setattr(fused_batch, "advance", record_advance)
         output, _ = generate(
-            model, prompts, limits, late_join=True, join_step=6, stream=stream
+            model,
+            prompts,
+            limits,
+            late_join=True,
+            join_step=6,
+            processors=processors(),
+            stream=stream,
         )
     finally:
         mx.set_default_device(previous_device)
     assert output == expected
+    assert cycles_at - shared_at == apart
     assert any(len(set(counts)) > 1 for counts in shared)
     assert any(len(counts) == 3 for counts in shared)
 
 
+@pytest.mark.parametrize("family", ["muse", "muse_affine8"])
 def test_a_lone_request_with_draft_trees_decodes_as_without(
-    monkeypatch, apply_drafter_target
+    monkeypatch, apply_drafter_target, family
 ):
     monkeypatch.setattr(packed_rows, "_BANK_STEP", 4)
     prompt, limit = [1, 2, 3, 4], 40
@@ -4947,11 +5090,11 @@ def test_a_lone_request_with_draft_trees_decodes_as_without(
     previous_device = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
-        plain = _tiny_drafter_target("muse")
+        plain = _tiny_drafter_target(family)
         plain._omlx_mtp_decode_enabled = False
         plain._language_model._omlx_mtp_decode_enabled = False
         expected = generate(plain, [prompt], [limit], stream=stream)[0][0]
-        model = _tiny_drafter_target("muse")
+        model = _tiny_drafter_target(family)
         model._omlx_mtp_commit_align = 16
         vlm, language_model = model._vlm_model, model._language_model
         apply_drafter_target(language_model)
@@ -7017,6 +7160,84 @@ def test_batched_head_drafts_between_commit_boundaries(monkeypatch, family):
         mlx_lm_mtp.set_mtp_depth(previous_depth)
 
 
+@pytest.mark.parametrize("stochastic", [False, True])
+@pytest.mark.parametrize(
+    "budget,row_verified,row_drafted",
+    [
+        (9, {9}, {5, 9}),
+        (10, {9, 13}, {9, 13}),
+        (11, {13}, {9, 13}),
+        (1000, set(), set()),
+    ],
+)
+def test_thinking_budget_batches_until_it_can_act(
+    monkeypatch, budget, row_verified, row_drafted, stochastic
+):
+    active = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(3)
+    verify, draft = bg._run_verify_cycle_chain, batched_head.draft
+    backbone = bg._call_backbone_captured
+    cycles, shared, drafted = {}, [], []
+
+    def record_cycle(row, state, **kwargs):
+        emitted = len(row.tokens[0])
+        cycles[state.uid, emitted] = state.drafts.tolist()
+        settled = kwargs.get("greedy_result"), kwargs.get("stochastic_result")
+        if state.uid == 0 and settled != (None, None):
+            shared.append(emitted)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        drafted.append(len(jobs[0][0].tokens[0]))
+        return draft(batch, jobs)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        hit = mx.arange(logits.shape[-1]) == targets[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    try:
+        mx.random.seed(173)
+        model = _model("qwen_vlm")
+        mx.eval(model.parameters())
+
+        def run():
+            cycles.clear(), shared.clear(), drafted.clear()
+            output, _ = generate(
+                model,
+                [[3, 4, 5], [3, 6, 7]],
+                [40, 40],
+                processors=[[ThinkingBudgetProcessor([31], budget)], []],
+                samplers=(
+                    [_coupled_sampler(0), _coupled_sampler(1)] if stochastic else None
+                ),
+            )
+            return output, dict(cycles)
+
+        batched = run()
+        starts = {emitted for uid, emitted in batched[1] if uid == 0}
+        assert starts - set(shared) == row_verified
+        assert starts - set(drafted) == row_drafted
+        assert budget == 1000 or batched[0][0].index(31) == budget - 1
+        if not stochastic:
+            monkeypatch.setattr(bg, "_live_processors", lambda procs, positions: procs)
+            assert batched == run()
+            assert not shared and not drafted
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
 @pytest.mark.parametrize("copying", [1, 2])
 def test_batched_head_yields_when_every_row_copies(monkeypatch, copying):
     active = mlx_lm_mtp.is_mtp_active()
@@ -8080,6 +8301,73 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     assert state.draft_accept_lps == []
     assert state.draft_lps == []
     assert state.hist_offset == 2
+
+
+def test_chain_next_drafts_asks_for_candidates_only_without_processors():
+    class Language(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self):
+            super().__init__()
+            self.lm_head = nn.Linear(16, 1024, bias=False)
+            self.asked = []
+
+        def mtp_forward(
+            self, h, ids, cache, return_hidden=False, logits_keep=0, **kwargs
+        ):
+            self.asked.append(kwargs)
+            logits = self.lm_head(h[:, -1:]).astype(mx.float32)
+            return (logits, h) if return_hidden else logits
+
+    class Plain(Language):
+        def mtp_forward(
+            self, h, ids, cache, return_hidden=False, logits_keep=0
+        ):
+            self.asked.append({})
+            logits = self.lm_head(h[:, -1:]).astype(mx.float32)
+            return (logits, h) if return_hidden else logits
+
+    class Adapter(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self, kind=Language):
+            super().__init__()
+            self._language_model = kind()
+
+        @property
+        def asked(self):
+            return self._language_model.asked
+
+        def mtp_forward(self, h, ids, cache, return_hidden=False, **kwargs):
+            return self._language_model.mtp_forward(
+                h, ids, cache, return_hidden=return_hidden, **kwargs
+            )
+
+    Language.mtp_forward._omlx_draft_candidates = True
+    hidden = mx.random.normal((1, 2, 16), key=mx.random.key(3))
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    min_p = make_sampler(temp=1.0, min_p=0.005)
+    top_p = make_sampler(temp=1.0, top_p=0.9)
+
+    def asked(kind, sampler, processors=None):
+        lang = kind()
+        gen_batch = SimpleNamespace(
+            model=lang, samplers=[sampler], logits_processors=processors
+        )
+        state = bg._MtpState(uid=0, mtp_cache=[], depth=3)
+        bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
+        mx.eval(state.drafts)
+        assert state.drafts.shape == (3,)
+        return lang.asked
+
+    assert asked(Language, min_p) == [{"candidates": True}] * 3
+    assert asked(Adapter, min_p) == [{"candidates": True}] * 3
+    assert asked(lambda: Adapter(Plain), min_p) == [{}] * 3
+    assert asked(Language, top_p) == [{"candidates": True}] * 3
+    assert asked(Language, lambda lp: mx.argmax(lp, -1)) == [{"candidates": True}] * 3
+    assert asked(Plain, min_p) == [{}] * 3
+    shift = [[lambda tokens, logits: logits + 1.0]]
+    assert asked(Language, min_p, shift) == [{}] * 3
 
 
 def test_batch_park_verdict_outlives_its_cohort():

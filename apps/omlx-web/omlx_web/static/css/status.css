@@ -73,3 +73,7 @@
 [data-theme="dark"] .text-red-600 { color: var(--danger-fg-600, rgb(var(--palette-red-400))); }
 [data-theme="dark"] .text-red-700 { color: var(--danger-fg-700, rgb(var(--palette-red-300))); }
 [data-theme="dark"] .text-blue-700 { color: var(--info-fg-700, rgb(var(--palette-blue-300))); }
+
+.modal-scrim {
+    background-color: var(--overlay);
+}

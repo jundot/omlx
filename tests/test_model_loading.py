@@ -16,11 +16,15 @@ import pytest
 from jinja2.exceptions import SecurityError
 from mlx.utils import tree_flatten
 from mlx_vlm.models.base import install_auto_processor_patch
+from mlx_vlm.models.llava.processing_llava import LlavaProcessor
 from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
 from mlx_vlm.models.qwen3_5 import qwen3_5
 from mlx_vlm.prompt_utils import get_message_json
+from PIL import Image
 from tokenizers import Tokenizer, models
-from transformers import AutoProcessor, AutoTokenizer
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerFast
+from transformers.models.llava.image_processing_pil_llava import LlavaImageProcessorPil
 
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
@@ -1604,6 +1608,54 @@ class TestMoondreamCompatibility:
             token="test-token",
         )
         assert processor.tokenizer.convert_tokens_to_ids("<|md_reserved_2|>") == 3
+
+
+def test_llava_processor_accepts_padding_kwarg_from_prepare_inputs(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(LlavaProcessor, "__call__", LlavaProcessor.__call__)
+    maybe_apply_pre_load_patches(
+        _write_config(tmp_path, '{"model_type": "llava"}'), for_vlm=True
+    )
+
+    backbone = Tokenizer(
+        models.WordLevel(
+            {
+                "<unk>": 0,
+                "<s>": 1,
+                "</s>": 2,
+                "describe": 3,
+                "this": 4,
+                "image": 5,
+                "<image>": 6,
+            },
+            unk_token="<unk>",
+        )
+    )
+    backbone.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backbone,
+        unk_token="<unk>",
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="</s>",
+    )
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<image>"]})
+    processor = LlavaProcessor(
+        image_processor=LlavaImageProcessorPil(),
+        tokenizer=tokenizer,
+        patch_size=14,
+        vision_feature_select_strategy="default",
+    )
+    image = Image.new("RGB", (32, 32), "red")
+
+    inputs = mlx_vlm_utils.prepare_inputs(
+        processor, images=[image], prompts=["<image> describe this image"]
+    )
+
+    assert inputs["input_ids"].tolist() == [[6] * 255 + [3, 4, 5]]
+    assert inputs["attention_mask"].tolist() == [[1] * 258]
+    assert inputs["pixel_values"].shape == (1, 3, 224, 224)
 
 
 def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):

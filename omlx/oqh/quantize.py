@@ -76,8 +76,9 @@ def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h[:, dead] = 0
         h[np.diag_indices_from(h)] += _DAMP * d[~dead].mean()
         h[dead, dead] = 1.0
-    upper = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
-    return np.linalg.inv(upper), dead
+    lower = mx.array(np.linalg.cholesky(h[::-1, ::-1]), dtype=mx.float64)
+    inverse = np.asarray(mx.linalg.tri_inv(lower, stream=mx.cpu))
+    return inverse[::-1, ::-1].astype(np.float32), dead
 
 
 def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.ndarray]:
@@ -92,7 +93,7 @@ def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.nd
     g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
     g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
     parts = list(_POOL.map(_factor, list(g)))
-    u = np.stack([p[0] for p in parts]).astype(np.float32)
+    u = np.stack([p[0] for p in parts])
     dead = np.stack([p[1] for p in parts])
     nb = k // 16
     blocks = u.reshape(len(u), nb, 16, nb, 16)[:, np.arange(nb), :, np.arange(nb), :]

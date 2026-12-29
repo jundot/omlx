@@ -41,7 +41,7 @@ from omlx.oqh.trellis import (  # noqa: E402
     fold_shared,
     install,
 )
-from omlx.patches import live_rows, mlx_lm_mtp  # noqa: E402
+from omlx.patches import live_rows, mlx_lm_mtp, qwen35_oq_a8  # noqa: E402
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
@@ -977,6 +977,10 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
     for rows in (1, 3, 8, 40, gemm.EXPAND_ROWS):
         x = mx.random.normal((rows, k)).astype(mx.bfloat16)
         assert _rel(linear(x), x.astype(mx.float32) @ weight.T) < 0.02
+    prefill = linear.kernels()[1]
+    assert prefill.expands(gemm.EXPAND_ROWS_SIMD) == (not prefill.nax)
+    assert not prefill.expands(gemm.EXPAND_ROWS_SIMD - 1)
+    assert prefill.expands(gemm.EXPAND_ROWS)
     x = mx.random.normal((12, k)).astype(mx.bfloat16)
     rows = mx.concatenate([linear(r[None]) for r in x])
     with exact_rows():
@@ -995,7 +999,9 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     decode, prefill = linear.kernels()
     monkeypatch.setattr(prefill, "nax", True)
     object.__setattr__(
-        linear, "_nax", lambda flat: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16)
+        linear,
+        "_nax",
+        lambda flat, rotated: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16),
     )
     x3, x4, x16 = (
         mx.random.normal((1, rows, 1024)).astype(mx.bfloat16) for rows in (3, 4, 16)
@@ -1005,6 +1011,34 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     assert mx.array_equal(linear(x3), linear._decoded(x3, decode).astype(x3.dtype))
     with exact_rows():
         assert mx.array_equal(linear(x4), linear._decoded(x4, decode).astype(x4.dtype))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+@pytest.mark.parametrize("code", ["t2", "t4", "t5"])
+def test_a8_prefill_multiplies_int8_rows_in_the_rotated_basis(code):
+    rng = np.random.default_rng(17)
+    isign = _sign_bits(rng, 1536)
+    siblings, dense = nn.Module(), {}
+    for name, n, c in (("fine", 128, "t6"), ("gate", 256, code), ("up", 384, code)):
+        tensors, w = _trellis_matrix(rng, c, n, 1536, isign)
+        dense[name] = mx.array(w.astype(np.float32))
+        setattr(
+            siblings,
+            name,
+            TrellisLinear(
+                name, {f"{name}.{k}": mx.array(v) for k, v in tensors.items()}
+            ),
+        )
+    install(siblings)
+    x = mx.random.normal((1, 300, 1536)).astype(mx.bfloat16)
+    plain = {name: getattr(siblings, name)(x) for name in dense}
+    mx.eval(plain)
+    qwen35_oq_a8._tag_modules(siblings, qwen35_oq_a8.OqA8Config(min_tokens=300))
+    for name, w in dense.items():
+        y = getattr(siblings, name)(x)
+        assert mx.array_equal(y, plain[name]) == (name == "fine")
+        assert _rel(y, x.astype(mx.float32) @ w.T) < 0.02
+        assert mx.array_equal(getattr(siblings, name)(x[:, :299]), plain[name][:, :299])
 
 
 def _live(count):
@@ -1827,6 +1861,23 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     mx.eval(first)
     second = block._summed(x, parts, inds, scores, None, mx.bfloat16)
     assert mx.array_equal(first, second).item()
+
+
+def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
+    rng = np.random.default_rng(29)
+    moe, _, hidden = _routed_trellis_moe(rng)
+    block = moe.kernels()
+    monkeypatch.setattr(block, "nax", False)
+    assert block._bm(767) == 16
+    assert block._bm(768) == 32
+    x = mx.array(rng.normal(0, 0.2, (780, hidden)), mx.bfloat16)
+    res = mx.array(rng.normal(0, 0.2, (780, hidden)), mx.bfloat16)
+    inds, scores = moe._route(moe._logits(x))
+    mx.eval(x, res, inds, scores)
+    got32 = block.prefill(x, inds, scores, res)
+    monkeypatch.setattr(block, "_bm", lambda _m: 16)
+    want16 = block.prefill(x, inds, scores, res)
+    assert mx.array_equal(got32, want16).item()
 
 
 def test_trellis_modules_take_empty_inputs():
@@ -2780,3 +2831,37 @@ def test_job_rejects_zeroed_scales_for_nonzero_weights(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="collapsed to all-zero scales"):
         quantize.Job("t4", w, ineg, oneg, factors, lambda _: None)
+
+
+def test_mixed_code_siblings_stack_by_code_and_share_nax_rotation():
+    rng = np.random.default_rng(17)
+    k = 6656
+    isign = _sign_bits(rng, k)
+    specs = [("q", "t4", 256), ("k", "t4", 128), ("v", "t4", 128), ("g", "t3", 256)]
+    mod = nn.Module()
+    for name, code, n in specs:
+        t, _ = _trellis_matrix(rng, code, n, k, isign)
+        setattr(
+            mod,
+            name,
+            TrellisLinear(name, {f"{name}.{p}": mx.array(v) for p, v in t.items()}),
+        )
+    xs = [mx.random.normal((1, rows, k)).astype(mx.bfloat16) for rows in (1, 8)]
+    want = [[getattr(mod, name)(x) for name, _, _ in specs] for x in xs]
+    mx.eval(want)
+    install(mod)
+    assert len({id(getattr(mod, name)._group[0]) for name in ("q", "k", "v")}) == 1
+    assert mod.g._group is None
+    assert len({getattr(mod, name)._input_key for name, _, _ in specs}) == 1
+    for x, expected in zip(xs, want):
+        for (name, _, _), y in zip(specs, expected):
+            assert _rel(getattr(mod, name)(x), y) < 1e-2
+    with exact_rows():
+        rows = [
+            mx.concatenate(
+                [getattr(mod, name)(xs[1][:, i : i + 1]) for i in range(8)], axis=1
+            )
+            for name, _, _ in specs
+        ]
+        for (name, _, _), y in zip(specs, rows):
+            assert mx.array_equal(getattr(mod, name)(xs[1]), y)

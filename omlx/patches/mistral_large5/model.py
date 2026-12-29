@@ -45,24 +45,21 @@ class Model(nn.Module):
         image_features = image_features.astype(inputs_embeds.dtype)
 
         batch_size, seq_len = input_ids.shape
-        outputs = []
+        merged = inputs_embeds[:]
         feat_offset = 0
         for b in range(batch_size):
             ids_b = input_ids[b]
-            emb_b = inputs_embeds[b]
             mask_b = ids_b == image_token_index
             positions = mx.where(mask_b, mx.arange(seq_len, dtype=mx.int32), -1)
             pos_list = [int(p) for p in positions.tolist() if p >= 0]
             n_img = len(pos_list)
             if n_img == 0:
-                outputs.append(emb_b)
                 continue
             feats_b = image_features[feat_offset : feat_offset + n_img]
             feat_offset += n_img
             idx_arr = mx.array(pos_list, dtype=mx.int32)
-            emb_b = emb_b.at[idx_arr].add(feats_b - emb_b[idx_arr])
-            outputs.append(emb_b)
-        return mx.stack(outputs, axis=0)
+            merged[b, idx_arr] = feats_b
+        return merged
 
     def get_input_embeddings(
         self,

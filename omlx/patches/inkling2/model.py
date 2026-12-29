@@ -1104,6 +1104,10 @@ class Inkling2Layer(nn.Module):
         self.mlp_conv = mx.zeros((h, args.sconv_kernel_size))
         self._conv_scale = 1.0 / math.sqrt(args.sconv_kernel_size + 1)
         self._conv_k = args.sconv_kernel_size
+        self.reset_projection_state()
+
+    def reset_projection_state(self) -> None:
+        """Compile the layer halves; their traces hold the current projections."""
         # A weak proxy: compiled bound methods would make each layer a
         # reference cycle, so a released model would wait for the cyclic GC.
         layer = weakref.proxy(self)
