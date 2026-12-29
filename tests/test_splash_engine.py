@@ -3628,3 +3628,32 @@ class TestLaterSystem:
         ]
 
         assert engine.count_chat_tokens(messages) == len("<system>lead\n\nnote<user>hi")
+
+    async def test_tokenize_chat_returns_rendered_ids(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._tokenizer = SimpleNamespace(
+            apply_chat_template=lambda messages, **kwargs: list(
+                range(len(messages) + (1 if kwargs["add_generation_prompt"] else 0))
+            )
+        )
+        messages = [{"role": "user", "content": "hi"}]
+
+        assert await engine.tokenize_chat(messages) == [0, 1]
+        assert (
+            await engine.tokenize_chat(messages, add_generation_prompt=False)
+            == [0]
+        )
+
+    async def test_tokenize_chat_keeps_later_system_in_place(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._tokenizer = SimpleNamespace(
+            apply_chat_template=lambda messages, **kwargs: list(
+                "".join(f"<{m['role']}>{m['content']}" for m in messages)
+            )
+        )
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "note"},
+        ]
+
+        assert await engine.tokenize_chat(messages) == list("<user>hi<system>note")
