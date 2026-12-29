@@ -8,6 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .. import qwen35_verify_qmm, row_exact_gemv
+from . import prefill_m3
 
 _WIDE_READ_RMS_SOURCE = """
     // Grid: (256, N, 1), threadgroup: (256, 1, 1)
@@ -418,6 +419,8 @@ def a8_or_none(projection, *args):
 def project(projection, x):
     """``projection(x)``, through the A8 GEMM when tagged and long enough."""
     y = a8_or_none(projection, x)
+    if y is None and prefill_m3.eligible(x):
+        y = prefill_m3.linear(projection, x)
     return decode_exact_linear(projection, x) if y is None else y
 
 
