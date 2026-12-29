@@ -141,7 +141,6 @@ class Model(nn.Module):
             elif key.startswith(_NESTED_VISION_PREFIXES):
                 key = key[len("model.") :]
             elif key.startswith(("model.", "lm_head.")):
-                # A text-only export keeps mlx-lm's layout: model.layers.N...
                 key = "language_model." + key
             sanitized[key] = value
         return sanitized

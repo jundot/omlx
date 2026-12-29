@@ -1245,9 +1245,7 @@ def estimate_model_size(model_path: Path) -> int:
 
 SKIP_VISION_ENCODER_MODEL_TYPES = frozenset({"mistral_large5", "muse_glimmer"})
 
-# Families whose text-only checkpoints are served by the VLM engine. Muse
-# Glimmer's DFlash drafter runs only there; mlx-lm still loads the weights, so
-# a failed VLM load keeps its LLM fallback.
+# Invariant: mlx-lm can load these too, so a failed VLM load falls back to the LLM engine.
 TEXT_ONLY_VLM_ENGINE_MODEL_TYPES = QWEN4_EXP_MODEL_TYPES | {"muse_glimmer"}
 
 GLIMMER_VISION_PREFIXES = tuple(

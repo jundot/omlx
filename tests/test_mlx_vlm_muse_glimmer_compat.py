@@ -101,8 +101,11 @@ def _tiny_config():
     )
 
 
+@pytest.mark.parametrize("text_only_export", [False, True])
 @pytest.mark.parametrize("lazy", [False, True])
-def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch, lazy):
+def test_glimmer_text_only_load_preserves_logits(
+    applied, tmp_path, monkeypatch, lazy, text_only_export
+):
     import json
     from dataclasses import asdict
 
@@ -114,11 +117,20 @@ def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch,
     config = _tiny_config()
     full = Model(config)
     full.eval()
-    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
-    weights = dict(tree_flatten(full.parameters()))
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    raw = asdict(config)
+    weights = stored = dict(tree_flatten(full.parameters()))
+    if text_only_export:
+        raw["vision_config"] = None
+        stored = {
+            key.removeprefix("language_model."): value
+            for key, value in weights.items()
+            if key.startswith("language_model.")
+        }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), stored)
     monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
 
+    assert loading.is_text_only_export(str(tmp_path)) is text_only_export
     text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
     assert set(dict(tree_flatten(text.parameters()))) == {
         key for key in weights if key.startswith("language_model.")
@@ -464,64 +476,6 @@ def test_sanitize_maps_checkpoint_prefixes(applied):
     assert "language_model.model.layers.0.self_attn.q_proj.weight" in weights
     assert "vision_tower.ln_pre.weight" in weights
     assert "language_model.lm_head.weight" in weights
-
-
-def test_sanitize_maps_text_only_export_layout(applied):
-    from mlx_vlm.models.muse_glimmer import Model
-
-    model = Model(_tiny_config())
-    weights = model.sanitize(
-        {
-            "model.layers.0.self_attn.q_proj.weight": mx.zeros((16, 16)),
-            "model.embed_tokens.weight": mx.zeros((64, 16)),
-            "model.norm.weight": mx.ones((16,)),
-            "model.vision_adapter.fc1.weight": mx.zeros((16, 32)),
-            "model.perception_emb_norm.weight": mx.ones((16,)),
-            "lm_head.weight": mx.zeros((64, 16)),
-        }
-    )
-    assert set(weights) == {
-        "language_model.model.layers.0.self_attn.q_proj.weight",
-        "language_model.model.embed_tokens.weight",
-        "language_model.model.norm.weight",
-        "vision_adapter.fc1.weight",
-        "perception_emb_norm.weight",
-        "language_model.lm_head.weight",
-    }
-
-
-@pytest.mark.parametrize("lazy", [False, True])
-def test_glimmer_text_only_load_reads_text_only_export(
-    applied, tmp_path, monkeypatch, lazy
-):
-    """An oQ ``text_only`` build stores ``model.layers...`` and ``lm_head...``."""
-    import json
-    from dataclasses import asdict
-
-    from mlx.utils import tree_flatten
-    from mlx_vlm.models.muse_glimmer import Model
-
-    from omlx.patches import muse_glimmer_loading as loading
-
-    config = _tiny_config()
-    full = Model(config)
-    full.eval()
-    exported = {
-        key[len("language_model.") :]: value
-        for key, value in tree_flatten(full.parameters())
-        if key.startswith("language_model.")
-    }
-    assert any(key.startswith("model.layers.") for key in exported)
-    raw = asdict(config)
-    raw["vision_config"] = None
-    (tmp_path / "config.json").write_text(json.dumps(raw))
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), exported)
-    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
-
-    assert loading.is_text_only_export(str(tmp_path))
-    text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
-    ids = mx.array([[1, 2, 3]])
-    assert mx.array_equal(full(ids).logits, text(ids).logits).item()
 
 
 # Muse Spark runs on mlx-lm's model (omlx.patches.muse_spark.model). The
