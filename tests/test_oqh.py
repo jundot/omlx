@@ -85,6 +85,7 @@ from tests.test_oq import (  # noqa: E402
     _assert_streamed_sensitivity_matches,
     _flint_checkpoint,
     _flint_config,
+    _muse_glimmer_stream_source,
 )
 
 pytestmark = pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
@@ -2935,6 +2936,40 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+
+@pytest.mark.parametrize("text_only", [False, True], ids=["vlm", "text"])
+def test_muse_glimmer_oqh_build_serves_trellis_linears(
+    tmp_path, monkeypatch, text_only
+):
+    source, out = tmp_path / "src", tmp_path / "oq3h"
+    _muse_glimmer_stream_source(source, hidden_size=512, intermediate_size=512)
+    tokens = mx.arange(2, 34).reshape(2, 16)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        3,
+        hadamard=True,
+        text_only=text_only,
+        stream_calibration=True,
+        imatrix_num_samples=2,
+        imatrix_seq_length=16,
+        sensitivity_map_override={0: 1.0, 1: 1.0},
+    )
+    built = json.loads((out / "config.json").read_text())
+    assert len(built[fmt.CONFIG_KEY]["tensors"]) == 16
+    install_load_hook()
+    twin = _decoded_twin(out, tmp_path / "twin")
+    if text_only:
+        (v2, _), (want, _) = load_model(out), load_model(twin)
+    else:
+        v2, want = (load_vlm_model(p, lazy=False, strict=True) for p in (out, twin))
+    for layer in v2.layers:
+        assert layer.mlp.gate_proj._group[0] is layer.mlp.up_proj._group[0]
+    for ids in (tokens, tokens[:1, :1], tokens[:1, :8]):
+        got, ref = (getattr(y, "logits", y) for y in (v2(ids), want(ids)))
+        assert _rel(got, ref) < 0.05
 
 
 def test_job_rejects_zeroed_scales_for_nonzero_weights(monkeypatch):

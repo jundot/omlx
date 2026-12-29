@@ -5068,7 +5068,12 @@ def _build_model_sanitizer(
         or (
             text_only
             and model_type
-            not in ("glm5_next", *_HY_V4_MODEL_TYPES, *QWEN4_EXP_MODEL_TYPES)
+            not in (
+                "glm5_next",
+                "muse_glimmer",
+                *_HY_V4_MODEL_TYPES,
+                *QWEN4_EXP_MODEL_TYPES,
+            )
         )
     )
 
