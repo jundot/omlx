@@ -30,7 +30,6 @@ from .config import load_mcp_config, validate_config
 from .client import MCPClient
 from .manager import MCPClientManager
 from .tools import mcp_tool_to_openai, openai_call_to_mcp, format_tool_result
-from .executor import ToolExecutor
 
 __all__ = [
     # Types
@@ -49,6 +48,4 @@ __all__ = [
     "mcp_tool_to_openai",
     "openai_call_to_mcp",
     "format_tool_result",
-    # Executor
-    "ToolExecutor",
 ]

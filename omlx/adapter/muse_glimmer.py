@@ -250,12 +250,14 @@ def _coerce_param_value(raw: str, schema: dict[str, Any] | None) -> Any:
     if isinstance(schema, dict):
         schema_type = schema.get("type") or _union_keyword_types(schema)
     declared = schema_type if isinstance(schema_type, list) else [schema_type]
+    if "string" in declared and all(t in ("string", "null") for t in declared):
+        if "null" in declared and raw.strip() == "null":
+            return None
+        return raw
     whole = re.fullmatch(r"\s*([+-]?\d+)(\.0*)?\s*", raw)
     if whole and all(name in ("integer", "number", "null") for name in declared):
         schema_type = "integer"
         raw = whole[1]
-    if schema_type == "string":
-        return raw
     if schema_type == "boolean":
         if raw.strip() == "true":
             return True

@@ -984,6 +984,19 @@ def test_text_decode_leaves_no_unread_position_history():
     assert graph.getvalue().count("SliceUpdate") <= 1
 
 
+@pytest.mark.parametrize("config", [_hy4_config, _flash_config])
+def test_short_context_leaves_no_unread_index_history(config):
+    lm = _model(config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    index = cache[0].caches[1]
+    for array in (index.keys, index.values):
+        graph = io.StringIO()
+        mx.export_to_dot(graph, array)
+        assert graph.getvalue().count("SliceUpdate") <= 1
+
+
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
     from mlx_vlm.utils import load_model
@@ -1660,3 +1673,32 @@ def test_flash_history_restored_without_positions_still_serves_text():
         np.array(lm(mx.array([[int(t)]]), cache=cache).logits)[0, 0] for t in ids[24:]
     ]
     np.testing.assert_allclose(np.stack(steps), expected[24:], atol=2e-4)
+
+
+def test_refine_slots_releases_engram_embedding_before_writer():
+    cfg = _flash_config()
+    text = ModelConfig.from_dict(cfg).text_config
+    layer_idx = text.engram_layer_ids[0] - 1
+    block = language.DecoderLayer(text, layer_idx)
+    mx.eval(block.parameters())
+    assert block.engram_layer.multi_head_embedding.embedding.weight.size > 0
+    seen_sizes = []
+
+    class DummyWriter:
+        def process(self, collector, modules, stats):
+            seen_sizes.append(
+                block.engram_layer.multi_head_embedding.embedding.weight.size
+            )
+
+        def layer_done(self, idx):
+            pass
+
+    oq._refine_slots(
+        block,
+        f"language_model.model.layers.{layer_idx}.",
+        layer_idx,
+        lambda collector: True,
+        DummyWriter(),
+        {"skipped_layers": 0},
+    )
+    assert seen_sizes == [0]

@@ -1289,6 +1289,227 @@ def affine_q4_decode_head(
     )[0]
 
 
+DRAFT_SCAN_GROUP = 128
+DRAFT_SCAN_BLOCK = 128
+
+# Invariant: one 32-input word is 10 uints, eight bit planes then step and sum.
+_DRAFT_SCAN_PLANES = """
+    const uint p = thread_position_in_grid.x;
+    const uint m = thread_position_in_grid.y;
+    const device float *row = x + m * uint(K) + p * 32u;
+    float top = 0.f, total = 0.f;
+    for (uint i = 0; i < 32; ++i) {
+        top = max(top, fabs(row[i]));
+        total += row[i];
+    }
+    const float step = top > 0.f ? top / 127.f : 1.f;
+    uint plane[8] = {};
+    for (uint i = 0; i < 32; ++i) {
+        const uint y = uint(int(rint(row[i] / step)) + 128);
+        #pragma unroll
+        for (uint b = 0; b < 8; ++b) plane[b] |= ((y >> b) & 1u) << i;
+    }
+    const size_t o = (size_t(m) * uint(K / 32) + p) * 10u;
+    #pragma unroll
+    for (uint b = 0; b < 8; ++b) out[o + b] = plane[b];
+    out[o + 8] = as_type<uint>(step);
+    out[o + 9] = as_type<uint>(total);
+"""
+
+_DRAFT_SCAN = """
+    constexpr uint R = 4;
+    const uint tid = thread_position_in_grid.x;
+    const uint lane = tid & 31u;
+    const uint base = (tid >> 5) * R;
+    const uint vocab = uint(bits_shape[0]);
+    if (base >= vocab) return;
+    float acc[R][M] = {};
+    for (uint p = lane; p < uint(K / 32); p += 32u) {
+        uint plane[M][8];
+        float step[M], total[M];
+        #pragma unroll
+        for (uint m = 0; m < M; ++m) {
+            const size_t o = (size_t(m) * uint(K / 32) + p) * 10u;
+            #pragma unroll
+            for (uint b = 0; b < 8; ++b) plane[m][b] = planes[o + b];
+            step[m] = as_type<float>(planes[o + 8]);
+            total[m] = as_type<float>(planes[o + 9]);
+        }
+        const uint g = p / uint(G / 32);
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            const size_t row = size_t(base + r);
+            const uint u = bits[row * uint(K / 32) + p];
+            const int offset = int(popcount(u)) << 7;
+            const size_t at = row * uint(2 * K / G) + 2u * g;
+            const float gap = float(meta[at]);
+            const float low = float(meta[at + 1]);
+            #pragma unroll
+            for (uint m = 0; m < M; ++m) {
+                uint c = 0u;
+                #pragma unroll
+                for (uint b = 0; b < 8; ++b) c += popcount(u & plane[m][b]) << b;
+                const float picked = step[m] * float(int(c) - offset);
+                acc[r][m] = fma(gap, picked, fma(low, total[m], acc[r][m]));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        #pragma unroll
+        for (uint m = 0; m < M; ++m) {
+            const float v = simd_sum(acc[r][m]);
+            if (lane == 0u) out[size_t(m) * vocab + base + r] = v;
+        }
+    }
+"""
+
+_AFFINE_HEAD_GATED = """
+    constexpr uint R = 2;
+    constexpr uint P_END = K / 16;
+    constexpr uint N_GRP = K / 64;
+    const uint tid = thread_position_in_grid.x;
+    const uint lane = tid & 31u;
+    const uint base = (tid >> 5) * R;
+    const uint vocab = uint(weight_shape[0]);
+    if (base >= vocab) return;
+
+    const device uint4 *packed4 = (const device uint4 *)weight;
+    const device float4 *x4 = (const device float4 *)x;
+
+    for (uint m = 0; m < M; ++m) {
+        const size_t o = size_t(m) * vocab + base;
+        const bool on0 = score[o] >= cut[m], on1 = score[o + 1] >= cut[m];
+        if (!(on0 || on1)) {
+            if (lane == 0) {
+                out[o] = -INFINITY;
+                out[o + 1] = -INFINITY;
+            }
+            continue;
+        }
+        float acc[R] = {};
+        for (uint p = lane; p < P_END; p += 32) {
+            const uint g = p >> 2;
+            uint xm = m * (K / 4) + p * 4;
+            float4 a0 = x4[xm + 0];
+            float4 a1 = x4[xm + 1];
+            float4 a2 = x4[xm + 2];
+            float4 a3 = x4[xm + 3];
+            float4 s = (a0 + a1) + (a2 + a3);
+            float sx = (s.x + s.y) + (s.z + s.w);
+
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                size_t row = size_t(base + r);
+                uint4 u = packed4[row * P_END + p];
+                float4 d0 = float4(as_type<uchar4>(u.x));
+                float4 d1 = float4(as_type<uchar4>(u.y));
+                float4 d2 = float4(as_type<uchar4>(u.z));
+                float4 d3 = float4(as_type<uchar4>(u.w));
+                float dp = (dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3));
+                size_t sb = row * N_GRP + g;
+                acc[r] = fma(float(scales[sb]), dp, fma(float(biases[sb]), sx, acc[r]));
+            }
+        }
+        const float v0 = simd_sum(acc[0]);
+        const float v1 = simd_sum(acc[1]);
+        if (lane == 0) {
+            out[o] = on0 ? v0 : -INFINITY;
+            out[o + 1] = on1 ? v1 : -INFINITY;
+        }
+    }
+"""
+
+
+def draft_scan_rows(weight: mx.array) -> tuple[mx.array, mx.array]:
+    """The one-bit copy of float rows ``[rows, K]`` that ``draft_scan`` reads.
+
+    Returns the bits, 32 a word, and per group the gap between the mean of the
+    weights above the group's mean and the mean of the rest, then that lower mean.
+    """
+    rows, width = weight.shape
+    group = DRAFT_SCAN_GROUP
+    w = weight.astype(mx.float32).reshape(rows, width // group, group)
+    high = w > mx.mean(w, axis=-1, keepdims=True)
+    count = mx.sum(high.astype(mx.float32), axis=-1)
+    above = mx.sum(mx.where(high, w, 0.0), axis=-1)
+    upper = above / mx.maximum(count, 1.0)
+    lower = (mx.sum(w, axis=-1) - above) / mx.maximum(group - count, 1.0)
+    meta = mx.stack([upper - lower, lower], axis=-1).reshape(rows, -1)
+    place = mx.left_shift(mx.array(1, dtype=mx.uint32), mx.arange(32, dtype=mx.uint32))
+    zero = mx.array(0, dtype=mx.uint32)
+    bits = mx.sum(
+        mx.where(high.reshape(rows, width // 32, 32), place, zero), axis=-1
+    )
+    return bits, meta.astype(mx.bfloat16)
+
+
+def draft_scan(x: mx.array, bits: mx.array, meta: mx.array) -> mx.array:
+    """Approximate logits ``[M, vocab]`` of FP32 rows ``[1, M, K]``.
+
+    ``bits`` and ``meta`` come from ``draft_scan_rows``. Each row is rounded to
+    eight bits a 32-input word before it meets the bits, which moves a score by
+    a few percent of the scores' spread.
+    """
+    rows, width, vocab = x.shape[1], x.shape[2], bits.shape[0]
+    planes = _get_kernel("ml5_draft_scan_planes", ["x"], ["out"], _DRAFT_SCAN_PLANES)(
+        inputs=[x],
+        template=[("K", width)],
+        grid=(width // 32, rows, 1),
+        threadgroup=(width // 32, 1, 1),
+        output_shapes=[(rows, width // 32, 10)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    kernel = _get_kernel(
+        "ml5_draft_scan", ["planes", "bits", "meta"], ["out"], _DRAFT_SCAN
+    )
+    return kernel(
+        inputs=[planes, bits, meta],
+        template=[("K", width), ("G", DRAFT_SCAN_GROUP), ("M", rows)],
+        grid=((((vocab // 4) * 32 + 63) // 64) * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(rows, vocab)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def draft_candidate_head(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    bits: mx.array,
+    meta: mx.array,
+) -> mx.array:
+    """MTP draft rows through the 8-bit head, for each row's best scan rows only.
+
+    ``x`` is ``[1, M, K]`` FP32. Returns ``[1, M, vocab]``: what
+    ``affine_decode_head`` gives one row at a time for every head row whose scan
+    score reaches that draft row's cut, -inf for the rest. The cut is the upper
+    quartile of the maxima over blocks of ``DRAFT_SCAN_BLOCK`` head rows, so at
+    least a quarter as many rows as blocks pass, the scan's own best among them.
+    """
+    rows, vocab = x.shape[1], weight.shape[0]
+    score = draft_scan(x, bits, meta)
+    blocks = vocab // DRAFT_SCAN_BLOCK
+    peaks = mx.max(score.reshape(rows, blocks, DRAFT_SCAN_BLOCK), axis=-1)
+    cut = mx.sort(peaks, axis=-1)[:, blocks - blocks // 4]
+    kernel = _get_kernel(
+        "ml5_affine_head_gated",
+        ["x", "weight", "scales", "biases", "score", "cut"],
+        ["out"],
+        _AFFINE_HEAD_GATED,
+    )
+    return kernel(
+        inputs=[x, weight, scales, biases, score, cut],
+        template=[("K", x.shape[-1]), ("M", rows)],
+        grid=((((vocab // 2) * 32 + 127) // 128) * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, rows, vocab)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
     """Fused tanh-clamped squared ReLU Metal kernel."""
     total = x.size

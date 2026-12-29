@@ -22,7 +22,7 @@ from omlx.patches.glm_moe_dsa.indexer_nax import (
     nax_indexer_available,
 )
 
-from . import qsa_nax, qsa_rows
+from . import qsa_nax, qsa_prefill_select, qsa_rows
 
 IndexKeyNorm = Callable[[mx.array], mx.array]
 IndexRoPE = Callable[[mx.array, mx.array], mx.array]
@@ -1794,6 +1794,8 @@ def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
         return None
     if scores.shape[1] < _NATIVE_TOPK_MIN_ROWS:
         return None
+    if scores.shape[2] >= qsa_prefill_select.MIN_BLOCKS:
+        return qsa_prefill_select.topk_indices(scores)
     try:
         from omlx.custom_kernels.sparse_index import fast
 

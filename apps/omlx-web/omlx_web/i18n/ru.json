@@ -1793,7 +1793,7 @@
   "bench.config.single_request": "Тесты по одному запросу",
   "bench.config.generation_hint": "Длина генерации: 128 токенов (фиксировано)",
   "bench.config.ane_aligned_prompt": "ANE-aligned prompts (+1 token)",
-  "bench.config.ane_aligned_prompt_hint": "Runs PP4097/8193/etc. so prefill contains exact 2,048-token blocks. These diagnostic results stay local.",
+  "bench.config.ane_aligned_prompt_hint": "Shows the top prefill speed of models with ANE acceleration on. Adds one token to each single request test, so PP4096 runs as PP4097 and fills two whole 2,048-token ANE blocks.",
   "bench.config.batch_tests": "Непрерывные пакетные тесты",
   "bench.config.batch_hint": "Пакетные тесты используют PP1024 / TG128",
   "bench.config.run_button": "Запустить тест",

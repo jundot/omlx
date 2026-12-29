@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
-const {Marked} = require(path.join(__dirname, '..', 'omlx_web', 'static/js/marked.umd.js'));
-const html = require(path.join(__dirname, '..', 'omlx_web', 'static/js/markdown_html.js'));
-const math = require(path.join(__dirname, '..', 'omlx_web', 'static/js/markdown_math.js'));
+const WEB = path.join(__dirname, '..', 'omlx_web');
+const {Marked} = require(path.join(WEB, 'static/js/marked.umd.js'));
+const html = require(path.join(WEB, 'static/js/markdown_html.js'));
+const math = require(path.join(WEB, 'static/js/markdown_math.js'));
 
-const render = src => new Marked({breaks: true, gfm: true}, html, math).parse(src);
+const chat = fs.readFileSync(path.join(WEB, 'templates/chat.html'), 'utf8');
+const [, options] = /marked\.use\((\{[\s\S]*?\n    \})\);/.exec(chat);
+const render = src => new Marked(vm.runInNewContext(`(${options})`), html, math).parse(src);
 
 test('a multi-line display block keeps its backslashes and gets no <br>', () => {
     assert.equal(
@@ -34,6 +39,13 @@ test('markdown outside math is unchanged', () => {
     assert.equal(
         render('$$a$$ is short.\n\n## Next\n\n$$\nb\n$$'),
         '<p>$$a$$ is short.</p>\n<h2>Next</h2>\n<p>$$\nb\n$$</p>\n',
+    );
+});
+
+test('only a double tilde strikes text through', () => {
+    assert.equal(
+        render('3~5 people, 10~20 dollars, ~~old~~ new'),
+        '<p>3~5 people, 10~20 dollars, <del>old</del> new</p>\n',
     );
 });
 

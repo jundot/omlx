@@ -632,6 +632,8 @@ class Attention(nn.Module):
         indexer = self.index_module
         if indexer is not None:
             topk = indexer(x, qr, mask, index_cache, offset=offset, positions=positions)
+            if index_cache is not None:
+                q_nope = mx.depends(q_nope, [index_cache.keys, index_cache.values])
         elif self.kind == "sparse":
             topk = prev_topk
         if self._capture_topk:

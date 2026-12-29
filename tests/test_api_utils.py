@@ -815,6 +815,9 @@ class TestUsesNativeReasoningContent:
     def test_detects_glm5_next(self, key):
         assert uses_native_reasoning_content("any-name", **{key: "glm5_next"})
 
+    def test_detects_mistral5_nano_gguf(self):
+        assert uses_native_reasoning_content("any-name", config_model_type="nemochonk")
+
     @pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
     def test_detects_mimo_v2_family(self, model_type):
         assert uses_native_reasoning_content("any-name", config_model_type=model_type)

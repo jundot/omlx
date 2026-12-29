@@ -82,7 +82,6 @@ from ..scheduler import (
     system_prefix_end,
 )
 from ..utils.image import extract_images_from_messages, image_hash_prefixes
-from ..utils.metal_sync import _mx_buffer_access_lock
 from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.tokenizer import (
     create_streaming_detokenizer,
@@ -135,6 +134,7 @@ def _sample(
     logits: torch.Tensor,
     params: SamplingParams,
     recent: list[int],
+    output: list[int],
     generator: torch.Generator | None,
 ) -> int:
     logits = logits.float()
@@ -148,10 +148,8 @@ def _sample(
             selected * params.repetition_penalty,
             selected / params.repetition_penalty,
         )
-    if params.presence_penalty != 0.0:
-        logits[
-            torch.tensor(recent[-20:], device=logits.device)
-        ] -= params.presence_penalty
+    if output and params.presence_penalty != 0.0:
+        logits[torch.tensor(output, device=logits.device)] -= params.presence_penalty
     if params.frequency_penalty != 0.0:
         ids = torch.tensor(recent[-20:], device=logits.device)
         logits.index_add_(
@@ -378,20 +376,17 @@ class _PrefixCache:
                     shared = self._boundary_data(
                         request_id, captured, len(shared_tokens), True, [], full
                     )
-            with _mx_buffer_access_lock:
-                self.blocks.store_cache(
-                    request_id,
-                    tokens,
-                    data,
-                    boundary_snapshots=provider,
-                    extra_key_ranges=key_ranges,
-                    _store_tail_terminal=provider is not None
-                    and provider.tail_terminal_token_count == len(tokens),
-                )
-                if shared is not None:
-                    self._store_shared_tail(
-                        request_id, shared_tokens, *shared, key_ranges
-                    )
+            self.blocks.store_cache(
+                request_id,
+                tokens,
+                data,
+                boundary_snapshots=provider,
+                extra_key_ranges=key_ranges,
+                _store_tail_terminal=provider is not None
+                and provider.tail_terminal_token_count == len(tokens),
+            )
+            if shared is not None:
+                self._store_shared_tail(request_id, shared_tokens, *shared, key_ranges)
         finally:
             self.release(request_id)
 
@@ -877,6 +872,7 @@ class _TorchRunner:
             logits,
             request.sampling_params,
             (request.prompt_token_ids[-window:] + seq.sampled[-window:])[-window:],
+            seq.sampled,
             seq.generator,
         )
         seq.sampled.append(token)

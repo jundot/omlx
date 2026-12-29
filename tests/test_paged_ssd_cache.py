@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
+import omlx.cache.paged_ssd_cache as paged_ssd_cache_module
 from omlx.cache.paged_ssd_cache import (
     GDNCheckpointMetadata,
     PagedSSDBlockMetadata,
@@ -30,6 +31,7 @@ from omlx.cache.paged_ssd_cache import (
     _block_turboquant_bits,
     _cache_compat_signature,
     _extract_tensor_bytes,
+    _extract_tensors_bytes,
     _restore_tensor_from_bytes,
     _signature_turboquant_bits,
     _write_safetensors_no_mx,
@@ -2552,6 +2554,37 @@ class TestAsyncBackgroundWrite:
         assert dtype_str == "F32"
         assert shape == [1, 2, 8, 4]
         assert mx.allclose(expected, restored).item()
+
+    @pytest.mark.skipif(
+        not getattr(paged_ssd_cache_module, "_HAS_NATIVE_TENSOR_BYTES", False),
+        reason="native extension not built",
+    )
+    def test_native_tensor_bytes_match_memoryview(self, mx):
+        base = mx.arange(1 * 8 * 64 * 128, dtype=mx.float32).reshape(1, 8, 64, 128)
+        base_bf16 = base.astype(mx.bfloat16)
+        large_a = mx.arange(384 * 1024, dtype=mx.float32).reshape(384, 1024)
+        large_b = mx.arange(384 * 1024, dtype=mx.float16).reshape(384, 1024)
+        mat = mx.arange(24 * 16, dtype=mx.float16).reshape(24, 16)
+        row = mx.arange(32, dtype=mx.int32)
+        mx.eval(base_bf16, large_a, large_b, mat, row)
+        batch = {
+            "kv_slice": base_bf16[:, :, 8:56, :],
+            "every_other_head": base_bf16[:, ::2, 8:56, :],
+            "reversed_heads": base_bf16[:, ::-1, 8:56, :],
+            "large_a": large_a,
+            "large_b": large_b,
+            "transposed": mat.T,
+            "sub32_inner": mat[:, ::2][:, :4],
+            "broadcast": mx.broadcast_to(row, (5, 32)),
+            "scalar": mx.array(19, dtype=mx.int32),
+            "empty": mx.zeros((2, 0, 4), dtype=mx.float32),
+        }
+
+        native_out = _extract_tensors_bytes(batch)
+        with patch.object(paged_ssd_cache_module, "_HAS_NATIVE_TENSOR_BYTES", False):
+            fallback_out = _extract_tensors_bytes(batch)
+
+        assert native_out == fallback_out
 
     def test_write_safetensors_no_mx_roundtrip(self, mx, tmp_path):
         """Write safetensors without mx API, then load with mx.load()."""
