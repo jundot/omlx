@@ -118,6 +118,15 @@ class Job:
         self.e, self.n, self.k = wr.shape
         self.scale = _row_scales(wr)
         mx.eval(wr, self.scale)
+        zeroed = ~np.array(self.scale).any(axis=-1) & ~dead.any(axis=-1)
+        if zeroed.any():
+            peak = mx.maximum(mx.max(w, axis=(1, 2)), -mx.min(w, axis=(1, 2)))
+            lost = int((zeroed & np.array(peak > 1e-4)).sum())
+            if lost:
+                raise RuntimeError(
+                    f"oQh trellis {code}: {lost}/{self.e} non-zero slices collapsed "
+                    "to all-zero scales after basis rotation (likely Metal memory pressure)"
+                )
         self._inv = mx.where(self.scale > 0, 1.0 / self.scale, 0.0)[:, :, None]
         self.states, self.fines = [], []
         self._steps = self._blocks(wr, u, ub)

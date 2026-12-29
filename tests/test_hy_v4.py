@@ -1673,3 +1673,32 @@ def test_flash_history_restored_without_positions_still_serves_text():
         np.array(lm(mx.array([[int(t)]]), cache=cache).logits)[0, 0] for t in ids[24:]
     ]
     np.testing.assert_allclose(np.stack(steps), expected[24:], atol=2e-4)
+
+
+def test_refine_slots_releases_engram_embedding_before_writer():
+    cfg = _flash_config()
+    text = ModelConfig.from_dict(cfg).text_config
+    layer_idx = text.engram_layer_ids[0] - 1
+    block = language.DecoderLayer(text, layer_idx)
+    mx.eval(block.parameters())
+    assert block.engram_layer.multi_head_embedding.embedding.weight.size > 0
+    seen_sizes = []
+
+    class DummyWriter:
+        def process(self, collector, modules, stats):
+            seen_sizes.append(
+                block.engram_layer.multi_head_embedding.embedding.weight.size
+            )
+
+        def layer_done(self, idx):
+            pass
+
+    oq._refine_slots(
+        block,
+        f"language_model.model.layers.{layer_idx}.",
+        layer_idx,
+        lambda collector: True,
+        DummyWriter(),
+        {"skipped_layers": 0},
+    )
+    assert seen_sizes == [0]

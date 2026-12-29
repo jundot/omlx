@@ -12475,6 +12475,11 @@ def _refine_slots(
         collector.begin_forward()
         held[id(block)] = (collector, complete)
         return
+    engram = getattr(block, "engram_layer", None)
+    if engram is not None:
+        _release_weights(engram.multi_head_embedding)
+        mx.synchronize()
+        mx.clear_cache()
     if complete:
         writer.process(collector, modules, stats)
     else:
