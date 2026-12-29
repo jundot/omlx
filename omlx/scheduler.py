@@ -13997,8 +13997,8 @@ class Scheduler:
                     e,
                 )
 
-    def fail_all_requests(self) -> list[str]:
-        """Remove all running and waiting requests after unrecoverable error.
+    def fail_all_requests(self, keep_waiting: bool = False) -> list[str]:
+        """Remove running and waiting requests after unrecoverable error.
 
         Used as a safety net by engine_core when step() raises an
         unexpected exception, to prevent infinite loops.
@@ -14007,9 +14007,27 @@ class Scheduler:
         is called for non-corruption errors — corruption is already
         handled inside step().
 
+        Args:
+            keep_waiting: Leave queued requests that never started a prefill
+                or decode. At least one request is removed either way.
+
         Returns:
             List of failed request IDs.
         """
+        kept: list[Request] = []
+        if keep_waiting:
+            kept = [
+                request
+                for request in self.waiting
+                if request.prefill_started_at is None
+                and request.generation_started_at is None
+            ]
+            unstarted = {request.request_id for request in kept}
+            # Removing nothing would repeat a persistent error forever.
+            removable = self.requests.keys() - unstarted
+            if not removable - self._inflight_store_futures.keys():
+                del kept[:1]
+        kept_ids = {request.request_id for request in kept}
         failed_ids: list[str] = []
         for request_id in list(self.running):
             failed_ids.append(request_id)
@@ -14029,6 +14047,8 @@ class Scheduler:
         self.prefilling.clear()
         self._prefill_states.clear()
         for request in list(self.waiting):
+            if request.request_id in kept_ids:
+                continue
             failed_ids.append(request.request_id)
             req = self.requests.pop(request.request_id, None)
             self._clear_request_admission_bookkeeping(request.request_id)
@@ -14036,6 +14056,7 @@ class Scheduler:
                 req._extracted_cache = None
                 req.prompt_cache = None
         self.waiting.clear()
+        self.waiting.extend(kept)
         # Catch in-flight orphans: a request popped from self.waiting but
         # not yet added to self.running (or self.prefilling) sits as a
         # local in _schedule_waiting. If _do_external_prefill raises, the
@@ -14053,7 +14074,7 @@ class Scheduler:
         # success for non-streaming ``generate()`` callers (engine_core
         # returns the last queued output).
         for request_id in list(self.requests):
-            if request_id in self._inflight_store_futures:
+            if request_id in self._inflight_store_futures or request_id in kept_ids:
                 continue
             failed_ids.append(request_id)
             req = self.requests.pop(request_id, None)
@@ -14107,7 +14128,7 @@ class Scheduler:
         tracker = get_prefill_tracker()
         for rid in failed_ids:
             tracker.remove(rid)
-        # Republish the admin snapshot now that the queues are empty. The
+        # Republish the admin snapshot now that the queues changed. The
         # snapshot is normally published at the end of a successful step();
         # when step() raises, the last published snapshot still lists the
         # failed requests, so the dashboard and the macOS app keep showing
