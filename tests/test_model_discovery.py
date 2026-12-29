@@ -716,6 +716,37 @@ class TestDetectModelType:
         assert detect_model_type(tmp_path) == "decision"
         assert decision_kind(tmp_path) == "hindsight"
 
+    def test_detect_nemotron_decision_by_config_and_sidecars(self, tmp_path):
+        model_dir = tmp_path / "nemotron-decision"
+        model_dir.mkdir()
+        config = {
+            "model_type": "ministral3",
+            "architectures": ["NemotronForDecision"],
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        assert decision_kind(model_dir) is None
+        assert detect_model_type(model_dir) != "decision"
+
+        (model_dir / "decision.json").write_text(
+            json.dumps({"readout_token_id": 100, "noul_options": ["false", "true"]})
+        )
+        assert decision_kind(model_dir) is None
+
+        (model_dir / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert detect_model_type(model_dir) == "decision"
+        assert decision_kind(model_dir) == "nemotron"
+
+        plain_dir = tmp_path / "ministral3-chat"
+        plain_dir.mkdir()
+        (plain_dir / "config.json").write_text(
+            json.dumps(
+                {"model_type": "ministral3", "architectures": ["Ministral3ForCausalLM"]}
+            )
+        )
+        (plain_dir / "decision.json").write_text("{}")
+        (plain_dir / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert decision_kind(plain_dir) is None
+
     def test_detect_openjev_by_helper_or_directory_name(self, tmp_path):
         config = {
             "model_type": "qwen3_5",
@@ -1823,6 +1854,21 @@ class TestReadModelContextLength:
         """A broken config.json must not raise — discovery should keep going."""
         (tmp_path / "config.json").write_text("{not valid json")
         assert _read_model_context_length(tmp_path) is None
+
+    def test_nemotron_context_length_capped_by_decision_json(self, tmp_path):
+        self._write(
+            tmp_path,
+            config={
+                "model_type": "ministral3",
+                "architectures": ["NemotronForDecision"],
+                "max_position_embeddings": 262144,
+            },
+        )
+        (tmp_path / "decision.json").write_text(
+            json.dumps({"max_input_tokens": 131072})
+        )
+        (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert _read_model_context_length(tmp_path) == 131072
 
 
 class TestTwoLevelDiscovery:
