@@ -378,8 +378,10 @@ def test_composed_route_matches_mlx_without_its_extra_buffers(
     assert peak < 3 * heads * rows * kv_len + 2 * q.nbytes
 
 
-def test_should_route_gate():
+def test_should_route_gate(monkeypatch):
     from omlx.patches import sdpa256_attention as sdpa256
+
+    monkeypatch.setattr(sdpa256, "is_nax_available", lambda: False)
 
     def qk(q_len, k_len, head_dim=256):
         return (
@@ -400,9 +402,33 @@ def test_should_route_gate():
         assert sdpa256._should_route(qv, kv, None, "causal", None) is False
     qv, kv = qk(16, 16384)
     assert sdpa256._should_route(qv, kv, None, "causal", None) is True
-    # short kv -> keep the faster fallback
+    # short kv -> keep the faster fallback for causal/no-mask, while whole-prompt
+    # 4D array masks route earlier on pre-NAX GPUs to bound composed score buffers.
     qs, ks = qk(2048, 4096)
     assert sdpa256._should_route(qs, ks, None, "causal", None) is False
+    mask_2048 = mx.ones((1, 1, 2048, 2048), dtype=mx.bool_)
+    mask_4095 = mx.ones((1, 1, 4095, 4095), dtype=mx.bool_)
+    mask_4096 = mx.ones((1, 1, 4096, 4096), dtype=mx.bool_)
+    mask_4096_f16 = mx.zeros((1, 1, 4096, 4096), dtype=mx.float16)
+    mask_4096_f32 = mx.zeros((1, 1, 4096, 4096), dtype=mx.float32)
+    mask_4096_i32 = mx.ones((1, 1, 4096, 4096), dtype=mx.int32)
+    mask_2d = mx.ones((4096, 4096), dtype=mx.bool_)
+    mask_short_q = mx.ones((1, 1, 16, 4096), dtype=mx.bool_)
+    q2, k2 = qk(2048, 2048)
+    q4095, k4095 = qk(4095, 4095)
+    q4, k4 = qk(4096, 4096)
+    q16, k16 = qk(16, 4096)
+    assert sdpa256._should_route(q2, k2, None, mask_2048, None) is False
+    assert sdpa256._should_route(q4095, k4095, None, mask_4095, None) is False
+    assert sdpa256._should_route(q4, k4, None, mask_4096, None) is True
+    assert sdpa256._should_route(q4, k4, None, mask_4096_f16, None) is True
+    assert sdpa256._should_route(q4, k4, None, mask_4096_f32, None) is False
+    assert sdpa256._should_route(q4, k4, None, mask_4096_i32, None) is False
+    assert sdpa256._should_route(q4, k4, None, mask_2d, None) is False
+    assert sdpa256._should_route(q16, k16, None, mask_short_q, None) is False
+    monkeypatch.setattr(sdpa256, "is_nax_available", lambda: True)
+    assert sdpa256._should_route(q4, k4, None, mask_4096, None) is False
+    monkeypatch.setattr(sdpa256, "is_nax_available", lambda: False)
     # wrong head_dim
     qh, kh = qk(2048, 16384, head_dim=128)
     assert sdpa256._should_route(qh, kh, None, "causal", None) is False
@@ -419,6 +445,39 @@ def test_should_route_gate():
         bits = 4
 
     assert sdpa256._should_route(q, k, _QuantCache(), "causal", None) is False
+
+
+def test_whole_prompt_4d_isolated_mask_route_parity(monkeypatch):
+    import numpy as np
+
+    from omlx.patches import sdpa256_attention as sdpa256
+
+    monkeypatch.setattr(sdpa256, "is_nax_available", lambda: False)
+    q, k, v = _qkv(4096, 4096, n_q=8, n_kv=2, head_dim=256, dtype=mx.bfloat16)
+    seg = mx.array(np.repeat(np.arange(3, dtype=np.int32), (2048, 1024, 1024)))
+    mask = ((seg[:, None] == 0) | (seg[None, :] == 0) | (seg[:, None] == seg[None, :]))[
+        None, None, :, :
+    ]
+    assert sdpa256._should_route(q, k, None, mask, None) is True
+    tiled_calls = []
+
+    def fail_tiled(*_args, **_kwargs):
+        tiled_calls.append(True)
+        raise AssertionError("unexpected fallback to _array_tiled_sdpa256")
+
+    monkeypatch.setattr(sdpa256, "_array_tiled_sdpa256", fail_tiled)
+    actual = sdpa256._flash_sdpa256(q, k, v, SCALE_256, mask)
+    ref = mx.fast.scaled_dot_product_attention(
+        q.astype(mx.float32),
+        k.astype(mx.float32),
+        v.astype(mx.float32),
+        scale=SCALE_256,
+        mask=mask,
+    ).astype(mx.bfloat16)
+    mx.eval(actual, ref)
+    assert tiled_calls == []
+    assert bool(mx.all(mx.isfinite(actual)).item())
+    assert _max_abs(actual, ref) < 2e-2
 
 
 # --- patched dispatcher passthrough vs route -----------------------------

@@ -40,6 +40,9 @@ HEAD_DIM = 256
 # Force the bounded kernel only once the context is long enough that the
 # default unfused route's O(L^2) score matrix becomes a memory problem.
 _SDPA256_MIN_KV_LEN = 8192
+# Whole-prompt 4D array-masked calls allocate 0.6-3.3 GiB score matrices in
+# [4096, 8192) on pre-NAX GPUs; keep <4096 on _composed_sdpa to avoid overhead.
+_SDPA256_MIN_ARRAY_MASK_KV_LEN = 4096
 # Decode-shaped multi-row calls (MTP verify: q_len = 1 + draft depth <= 9)
 # do not need the forced full-attention route. Below this floor the stock path's
 # score matrix is at most n_q * 15 * kv_len and is not a memory problem.
@@ -415,7 +418,19 @@ def _should_route(queries, keys, cache, mask, sinks) -> bool:
             return False
         if queries.shape[-1] != HEAD_DIM:
             return False
-        if keys.shape[-2] < _SDPA256_MIN_KV_LEN:
+        whole_prompt_4d_mask = (
+            isinstance(mask, mx.array)
+            and mask.ndim == 4
+            and (mask.dtype == mx.bool_ or mask.dtype == queries.dtype)
+            and queries.shape[-2] == keys.shape[-2]
+            and not is_nax_available()
+        )
+        min_kv = (
+            min(_SDPA256_MIN_KV_LEN, _SDPA256_MIN_ARRAY_MASK_KV_LEN)
+            if whole_prompt_4d_mask
+            else _SDPA256_MIN_KV_LEN
+        )
+        if keys.shape[-2] < min_kv:
             return False
         # Quantized KV cache (TurboQuant etc.): keys/values are packed state,
         # not plain [.., kv, hd] arrays. MLX's own dispatcher detects this via
