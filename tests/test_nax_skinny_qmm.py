@@ -65,6 +65,31 @@ def test_group_128_batched_verify_matches_stock(bits, dtype):
     assert mx.array_equal(actual.reshape(2, 9, N), stock).item()
 
 
+@needs_nax
+def test_group_128_shared_launch_preserves_stock_projections(monkeypatch):
+    monkeypatch.setattr(nsq, "gpu_cores", lambda: 20)
+    K, dtype = 6656, mx.bfloat16
+    linears = []
+    for seed, N in enumerate((2048, 256, 256, 2048)):
+        layer = nn.QuantizedLinear(K, N, bias=False, group_size=128, bits=4)
+        layer.weight, layer.scales, layer.biases = _weights(K, N, 4, dtype, seed, 128)
+        linears.append(layer)
+    x = _rows(18, K, dtype, seed=13).reshape(2, 9, K)
+    stock = [layer(x) for layer in linears]
+    assert not vq._sharing_a_tensor_launch(linears, 18, dtype)
+    vq.set_verify_qmm_armed(True)
+    try:
+        for rows in (16, 33):
+            assert not vq._sharing_a_tensor_launch(linears, rows, dtype)
+        assert vq._sharing_a_tensor_launch(linears, 18, dtype) == [0, 1, 2, 3]
+        for actual, expected in zip(vq.project(x, *linears), stock, strict=True):
+            assert mx.array_equal(actual, expected).item()
+        linears[1].group_size = 64
+        assert not vq._sharing_a_tensor_launch(linears, 18, dtype)
+    finally:
+        vq.set_verify_qmm_armed(False)
+
+
 def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     monkeypatch.setattr(vq, "is_nax_available", lambda: True)
     bf16 = mx.bfloat16
@@ -80,12 +105,13 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
         assert vq._verify_route(rows, 512, 4096, 4, 64, bf16) == "skinny"
     for rows in (17, 18, 27, 32):
         assert vq._verify_route(rows, 6656, 256, 4, 128, bf16) == "skinny"
-        assert vq._verify_route(rows, 6656, 4096, 4, 128, bf16) == "skinny"
+        assert vq._verify_route(rows, 6656, 2048, 4, 128, bf16) == "skinny"
         assert vq._verify_route(rows, 19968, 6656, 4, 128, bf16) is None
         assert vq._verify_route(rows, 6656, 19968, 4, 128, bf16) is None
     assert not vq.skinny_eligible(33, 6656, 4096, 4, 128, bf16)
     assert not vq.skinny_eligible(33, 6656, 19968, 4, 128, bf16)
     for args in (
+        (18, 4096, 6656, 4, 128, bf16),
         (18, 1152, 1056, 4, 128, bf16),
         (17, 4096, 512, 4, 64, bf16),
         (17, 6144, 5120, 3, 64, bf16),

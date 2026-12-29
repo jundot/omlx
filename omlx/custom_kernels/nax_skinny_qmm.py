@@ -307,16 +307,16 @@ def split(N: int) -> int:
     return min((2, 3, 4, 5) if tiles * 8 > places else (2, 3, 4, 5, 8), key=idle)
 
 
-def reads(linear, dtype) -> bool:
+def reads(linear, dtype, group_size=64) -> bool:
     """Whether the kernel takes this ``nn.QuantizedLinear`` for rows of ``dtype``."""
     columns, groups = linear.scales.shape
     return (
         linear.mode == "affine"
         and "bias" not in linear
         and linear.bits in BITS
-        and linear.group_size == 64
+        and linear.group_size == group_size
         and columns % 32 == 0
-        and groups * 2 * linear.bits == linear.weight.shape[1]
+        and groups * group_size * linear.bits == 32 * linear.weight.shape[1]
         and linear.scales.dtype == linear.biases.dtype == dtype
     )
 
@@ -373,7 +373,7 @@ def underfills_gpu(linears, rows: int) -> bool:
 
 
 def multiply(x2: mx.array, linears) -> list[mx.array]:
-    """``x2`` (M, K) through every group-64 projection of ``linears`` in one launch."""
+    """``x2`` (M, K) through every compatible projection of ``linears`` in one launch."""
     rows, width = x2.shape
     frags = _PROMPT_FRAGS if rows > MAX_ROWS else -(-rows // 16)
     weights = [a for one in linears for a in (one.weight, one.scales, one.biases)]
@@ -383,7 +383,8 @@ def multiply(x2: mx.array, linears) -> list[mx.array]:
     )
     columns = sum(n for n, *_ in shapes) * -(-rows // (16 * frags))
     layout = [("PACKED", 0), ("TILE_N", 128)]
-    return _launch(x2, weights, width, shapes, layout, max(4, split(columns)), frags)
+    parts = ordered_parts(width, shapes[0][0]) if shapes[0][2] == 128 else max(4, split(columns))
+    return _launch(x2, weights, width, shapes, layout, parts, frags)
 
 
 def _launch(x2, weights, K, shapes, layout, parts, row_frags, finish=()):

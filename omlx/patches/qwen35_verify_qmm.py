@@ -1729,13 +1729,13 @@ def _m1_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
 @cache
 def _ordered_skinny(K, N, bits, dtype):
     return (
-        K <= 8192
-        and K % 256 == 0
+        4096 < K <= 8192
+        and K % 512 == 0
         and N % 64 == 0
-        and (N >= 1024 or (K > 4096 and N >= 256))
+        and N >= 256
         and bits in nax_skinny_qmm.BITS
         and dtype in (mx.bfloat16, mx.float16)
-        and nax_skinny_qmm.ordered_parts(K, N) > 1
+        and nax_skinny_qmm.ordered_parts(K, N) == 4
     )
 
 
@@ -1960,6 +1960,19 @@ def _sharing_a_tensor_launch(linears, rows: int, dtype) -> list[int]:
         shared = narrow
     else:
         shared = []
+    if shared and linears[0].group_size == 128:
+        if not _NAX_MMA_MAX_ROWS < rows <= 32:
+            return []
+        width = linears[0].scales.shape[1] * 128
+        # Every output has to use the same four contiguous K partitions.
+        if all(
+            nax_skinny_qmm.reads(one, dtype, 128)
+            and one.scales.shape[1] * 128 == width
+            and _ordered_skinny(width, one.scales.shape[0], one.bits, dtype)
+            for one in linears
+        ):
+            return shared
+        return []
     return shared if all(nax_skinny_qmm.reads(linears[i], dtype) for i in shared) else []
 
 
