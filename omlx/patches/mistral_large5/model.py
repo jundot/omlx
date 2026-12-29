@@ -61,8 +61,9 @@ class Model(nn.Module):
             merged[b, idx_arr] = feats_b
         return merged
 
-    def encode_images(self, pixel_values: Any, image_sizes: Any) -> list[mx.array]:
-        """Return the projected features of each image, encoded one at a time."""
+    def encode_images(
+        self, pixel_values: mx.array | list[mx.array], image_sizes: mx.array
+    ) -> list[mx.array]:
         if not isinstance(pixel_values, list) and pixel_values.ndim == 3:
             pixel_values = pixel_values[None, ...]
         feats_list: list[mx.array] = []

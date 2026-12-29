@@ -4059,8 +4059,8 @@ class VLMBatchedEngine(BaseEngine):
     ) -> Optional[mx.array]:
         """Encode only uncached images and combine with cached ones in order.
 
-        Qwen-style and Pixtral towers attend within each image, so a subset
-        encodes independently. Returns None when the request cannot be split safely.
+        Qwen-style towers attend within each image, so a subset encodes
+        independently. Returns None when the request cannot be split safely.
         """
         model = self._vlm_model
         model_type = self.model_type or ""
