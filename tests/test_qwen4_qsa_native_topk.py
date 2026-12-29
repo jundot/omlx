@@ -151,7 +151,7 @@ def test_qwen4_qsa_topk_fails_closed_outside_fixed_contract(scores, topk):
         fast.qsa_topk_indices(scores, topk)
 
 
-@pytest.mark.parametrize("blocks", [12_288, 40_961, 262_144])
+@pytest.mark.parametrize("blocks", [16_384, 40_961, 262_144])
 @pytest.mark.parametrize("kind", ["normal", "ties", "masked", "constant", "clustered"])
 def test_qwen4_qsa_prompt_selection_matches_argpartition(blocks, kind):
     rng = np.random.default_rng(blocks)

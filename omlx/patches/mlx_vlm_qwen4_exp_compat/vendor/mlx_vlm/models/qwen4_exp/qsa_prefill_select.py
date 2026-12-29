@@ -2,8 +2,9 @@
 """The 512 best blocks of each QSA prompt row, reading its scores once.
 
 A floor taken from evenly spaced samples leaves a few times 512 candidates, and
-the winners are selected among those. A row whose floor leaves fewer than 512 or
-more than ``CAP`` candidates is selected from all of its scores instead.
+the winners are selected among those. When ties at the floor leave more than
+``CAP``, the candidates are the scores above it, or the floor is the cutoff if
+those are fewer than 512. Any other row is selected from all of its scores.
 """
 
 from __future__ import annotations
@@ -16,8 +17,8 @@ TOPK = 512
 THREADS = 256
 CAP = 3072
 SAMPLES = 2048
-# M5 Max: the six-pass selector is as fast at 8,192 blocks.
-MIN_BLOCKS = 12288
+# M3 Ultra: the six-pass selector is as fast at 12,288 blocks.
+MIN_BLOCKS = 16384
 
 _HEADER = r"""
 inline uint okey(float x) {
@@ -49,7 +50,6 @@ _SOURCE = r"""
     device int* o = out + size_t(row) * TOPK;
     constexpr uint PT = SAMPLES / THREADS;
 
-    // Two radix passes fix the floor's top 16 key bits; the rest are zero.
     uint mine[PT];
     for (uint j = 0; j < PT; ++j) {
         mine[j] = okey(s[(uint64_t(tid * PT + j) * K) / SAMPLES]);
@@ -81,34 +81,105 @@ _SOURCE = r"""
         }
     }
 
-    // Each thread reads one contiguous segment and packs its candidates in index order.
     const uint seg = (K + THREADS - 1) / THREADS;
     const uint start = min(tid * seg, K), stop = min(start + seg, K);
     uint mask[MASKW];
-    uint cnt = 0;
-    for (uint m = 0; m < MASKW; ++m) {
-        uint bits = 0;
-        const uint a = start + m * 32;
-        if (a + 32 <= stop) {
-            for (uint q = 0; q < 8; ++q) {
-                const uint4 k4 = okey4(*(const device packed_float4*)(s + a + q * 4));
-                const bool4 hit = k4 >= floor_key;
-                bits |= (uint(hit.x) | (uint(hit.y) << 1) | (uint(hit.z) << 2) | (uint(hit.w) << 3)) << (q * 4);
+    uint pos = 0, total = 0, above = 0;
+    auto mark = [&](uint cut) {
+        uint cnt = 0, high = 0;
+        for (uint m = 0; m < MASKW; ++m) {
+            uint bits = 0;
+            const uint a = start + m * 32;
+            if (a + 32 <= stop) {
+                for (uint q = 0; q < 8; ++q) {
+                    const uint4 k4 = okey4(*(const device packed_float4*)(s + a + q * 4));
+                    const bool4 hit = k4 >= cut;
+                    bits |= (uint(hit.x) | (uint(hit.y) << 1) | (uint(hit.z) << 2) | (uint(hit.w) << 3)) << (q * 4);
+                    const uint4 over = uint4(k4 > floor_key);
+                    high += over.x + over.y + over.z + over.w;
+                }
+            } else {
+                for (uint e = a; e < stop; ++e) {
+                    const uint k = okey(s[e]);
+                    bits |= uint(k >= cut) << (e - a);
+                    high += uint(k > floor_key);
+                }
             }
-        } else {
-            for (uint e = a; e < stop; ++e) bits |= uint(okey(s[e]) >= floor_key) << (e - a);
+            mask[m] = bits;
+            cnt += popcount(bits);
         }
-        mask[m] = bits;
-        cnt += popcount(bits);
-    }
-    uint pos = simd_prefix_exclusive_sum(cnt);
-    if (lane == 31) pa[sg] = pos + cnt;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint total = 0;
-    for (uint g = 0; g < SG; ++g) {
-        if (g == sg) pos += total;
-        total += pa[g];
-    }
+        pos = simd_prefix_exclusive_sum(cnt);
+        high = simd_sum(high);
+        if (lane == 31) { pa[sg] = pos + cnt; pb[sg] = high; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        total = 0;
+        above = 0;
+        for (uint g = 0; g < SG; ++g) {
+            if (g == sg) pos += total;
+            total += pa[g];
+            above += pb[g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    mark(floor_key);
+    const bool floor_is_cutoff = total >= TOPK && above < TOPK;
+    if (total > CAP && above >= TOPK && above <= CAP) mark(floor_key + 1);
+
+    auto pick = [&](uint c0, uint c1, auto key, auto index) {
+        uint prefix = floor_key, greater = above;
+        if (!floor_is_cutoff) {
+            prefix = 0;
+            greater = 0;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint c = c0; c < c1; ++c) {
+                    const uint k = key(c);
+                    if (shift == 24 || (k >> uint(shift + 8)) == (prefix >> uint(shift + 8))) {
+                        atomic_fetch_add_explicit(&hist[(k >> uint(shift)) & 255u], 1, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    uint g = greater, b = 255;
+                    for (;; --b) {
+                        const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                        if (g + c >= TOPK || b == 0) break;
+                        g += c;
+                    }
+                    state[0] = b; state[1] = g;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                prefix |= state[0] << uint(shift);
+                greater = state[1];
+            }
+        }
+        uint ng = 0, nt = 0;
+        for (uint c = c0; c < c1; ++c) {
+            const uint k = key(c);
+            ng += uint(k > prefix);
+            nt += uint(k == prefix);
+        }
+        uint pg = simd_prefix_exclusive_sum(ng), pt = simd_prefix_exclusive_sum(nt);
+        if (lane == 31) { pa[sg] = pg + ng; pb[sg] = pt + nt; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tg_ = 0, tt = 0;
+        for (uint g = 0; g < SG; ++g) {
+            if (g == sg) { pg += tg_; pt += tt; }
+            tg_ += pa[g]; tt += pb[g];
+        }
+        const uint skip = tt - (TOPK - greater);
+        for (uint c = c0; c < c1; ++c) {
+            const uint k = key(c);
+            if (k > prefix) {
+                o[pg + (pt > skip ? pt - skip : 0)] = int(index(c));
+                ++pg;
+            } else if (k == prefix) {
+                if (pt >= skip) o[pg + pt - skip] = int(index(c));
+                ++pt;
+            }
+        }
+    };
 
     if (total >= TOPK && total <= CAP) {
         for (uint m = 0; m < MASKW; ++m) {
@@ -124,107 +195,9 @@ _SOURCE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint cseg = (total + THREADS - 1) / THREADS;
         const uint c0 = min(tid * cseg, total), c1 = min(c0 + cseg, total);
-        uint prefix = 0, greater = 0;
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint c = c0; c < c1; ++c) {
-                const uint k = ck[c];
-                if (shift == 24 || (k >> uint(shift + 8)) == (prefix >> uint(shift + 8))) {
-                    atomic_fetch_add_explicit(&hist[(k >> uint(shift)) & 255u], 1, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
-                uint g = greater, b = 255;
-                for (;; --b) {
-                    const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
-                    if (g + c >= TOPK || b == 0) break;
-                    g += c;
-                }
-                state[0] = b; state[1] = g;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            prefix |= state[0] << uint(shift);
-            greater = state[1];
-        }
-        uint ng = 0, nt = 0;
-        for (uint c = c0; c < c1; ++c) {
-            ng += uint(ck[c] > prefix);
-            nt += uint(ck[c] == prefix);
-        }
-        // The highest indices win a tie at the cutoff.
-        uint pg = simd_prefix_exclusive_sum(ng), pt = simd_prefix_exclusive_sum(nt);
-        if (lane == 31) { pa[sg] = pg + ng; pb[sg] = pt + nt; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint tg_ = 0, tt = 0;
-        for (uint g = 0; g < SG; ++g) {
-            if (g == sg) { pg += tg_; pt += tt; }
-            tg_ += pa[g]; tt += pb[g];
-        }
-        const uint skip = tt - (TOPK - greater);
-        for (uint c = c0; c < c1; ++c) {
-            const uint k = ck[c];
-            if (k > prefix) {
-                o[pg + (pt > skip ? pt - skip : 0)] = int(ci[c]);
-                ++pg;
-            } else if (k == prefix) {
-                if (pt >= skip) o[pg + pt - skip] = int(ci[c]);
-                ++pt;
-            }
-        }
-        return;
-    }
-
-    // The floor missed: select from the whole row.
-    uint prefix = 0, greater = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint e = start; e < stop; ++e) {
-            const uint k = okey(s[e]);
-            if (shift == 24 || (k >> uint(shift + 8)) == (prefix >> uint(shift + 8))) {
-                atomic_fetch_add_explicit(&hist[(k >> uint(shift)) & 255u], 1, memory_order_relaxed);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint g = greater, b = 255;
-            for (;; --b) {
-                const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
-                if (g + c >= TOPK || b == 0) break;
-                g += c;
-            }
-            state[0] = b; state[1] = g;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix |= state[0] << uint(shift);
-        greater = state[1];
-    }
-    uint ng = 0, nt = 0;
-    for (uint e = start; e < stop; ++e) {
-        const uint k = okey(s[e]);
-        ng += uint(k > prefix);
-        nt += uint(k == prefix);
-    }
-    uint pg = simd_prefix_exclusive_sum(ng), pt = simd_prefix_exclusive_sum(nt);
-    if (lane == 31) { pa[sg] = pg + ng; pb[sg] = pt + nt; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tg_ = 0, tt = 0;
-    for (uint g = 0; g < SG; ++g) {
-        if (g == sg) { pg += tg_; pt += tt; }
-        tg_ += pa[g]; tt += pb[g];
-    }
-    const uint skip = tt - (TOPK - greater);
-    for (uint e = start; e < stop; ++e) {
-        const uint k = okey(s[e]);
-        if (k > prefix) {
-            o[pg + (pt > skip ? pt - skip : 0)] = int(e);
-            ++pg;
-        } else if (k == prefix) {
-            if (pt >= skip) o[pg + pt - skip] = int(e);
-            ++pt;
-        }
+        pick(c0, c1, [&](uint c) { return ck[c]; }, [&](uint c) { return ci[c]; });
+    } else {
+        pick(start, stop, [&](uint e) { return okey(s[e]); }, [&](uint e) { return e; });
     }
 """
 
