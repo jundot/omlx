@@ -724,6 +724,7 @@ class TestMuseGlimmerStructuralTag:
         assert "max_whitespace_cnt" not in fmt
 
     @requires_xgrammar
+    @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_glimmer_text"])
     @pytest.mark.parametrize(
         "request_kwargs",
         [
@@ -733,7 +734,7 @@ class TestMuseGlimmerStructuralTag:
     )
     @pytest.mark.parametrize("effort", [None, "none", "low"])
     def test_request_dispatch_covers_json_object_and_structured_outputs(
-        self, request_kwargs, effort
+        self, model_type, request_kwargs, effort
     ):
         # Exercises full _compile_grammar_for_request dispatch for both
         # OpenAI json_object (empty schema) and oMLX structured_outputs.
@@ -744,9 +745,7 @@ class TestMuseGlimmerStructuralTag:
         compiler = xgr.GrammarCompiler(
             xgr.TokenizerInfo(self._VOCAB, stop_token_ids=stops)
         )
-        engine = SimpleNamespace(
-            model_type="muse_glimmer", grammar_compiler=compiler
-        )
+        engine = SimpleNamespace(model_type=model_type, grammar_compiler=compiler)
         parser = _grammar_reasoning_parser(engine, None)
         compiled = _compile_grammar_for_request(
             engine,

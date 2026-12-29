@@ -265,10 +265,8 @@ from .model_settings import (
     specprefill_draft,
 )
 from .models.decision import DecisionContextLengthError, DecisionRequestError
-from .adapter.muse_glimmer import (
-    MUSE_GLIMMER_MODEL_TYPES,
-    compile_muse_glimmer_grammar,
-)
+from .adapter.muse_glimmer import compile_muse_glimmer_grammar
+from .adapter.output_parser import MUSE_GLIMMER_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.grammar import compile_answer_grammar
 from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
