@@ -1583,6 +1583,10 @@ class TestBatchedEngineA8ModelGuard:
                 "omlx.utils.model_loading.apply_post_load_transforms",
                 return_value=model,
             ),
+            patch("omlx.patches.sdpa256_attention.apply_sdpa256_attention_patch"),
+            patch(
+                "omlx.patches.qwen35_fa256_attention.apply_qwen35_fa256_attention_patch"
+            ),
             patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
             patch(
                 "omlx.engine.batched.ane_prefill_backend",
