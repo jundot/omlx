@@ -74,10 +74,7 @@ _RUSAGE_INFO_V4 = 4
 _PROC_PGRP_ONLY = 2
 
 
-# task_vm_info from /usr/include/mach/task_info.h (rev7). Metal buffers are
-# charged to the resident and compressed graphics ledgers, so subtracting both
-# gives the CPU-side footprint. The kernel fills only whole revisions that fit
-# the caller's count, so the struct must span a complete revision.
+# macOS: task_info (mach/task_info.h, rev7) fills only whole revisions that fit.
 class _TaskVMInfo(ctypes.Structure):
     _fields_ = [
         ("virtual_size", ctypes.c_uint64),
