@@ -893,7 +893,6 @@ class TestAdvanceChunkedPrefills:
         assert req.prefill_oom_retries == 0
 
     def test_unfinished_request_ends_the_call(self):
-        """Later requests wait until the first one is prefilled."""
         sched = _make_scheduler()
         reqs = [_make_request(f"r{i}") for i in range(3)]
         for req in reqs:

@@ -183,12 +183,27 @@ def test_uncontended_or_disabled_fairness_keeps_advancing_one_request(
     assert scheduler._decode_time_owed_s == 0
 
 
-def run_prompts(arrivals):
-    """Step until every (id, cached, uncached) prompt is prefilled.
+def test_accelerated_prefill_advances_behind_a_local_one():
+    scheduler = make_scheduler()
+    scheduler._prefill_helper = object()
+    add_prefill(scheduler, "local")
+    add_prefill(scheduler, "accelerated")
+    scheduler._prefill_states["accelerated"].helper = SimpleNamespace(
+        job=SimpleNamespace(ready=lambda: True)
+    )
+    advanced = []
 
-    ``arrivals`` maps a step to the prompts added before it. Returns the owner
-    of each forward and the order in which the prompts finished.
-    """
+    def advance(state):
+        advanced.append(state.request.request_id)
+        return False
+
+    with patch.object(scheduler, "_step_prefill_chunk", side_effect=advance):
+        scheduler._advance_chunked_prefills([], [])
+
+    assert advanced == ["local", "accelerated"]
+
+
+def run_prompts(arrivals):
     scheduler = make_scheduler(decode_fairness=False, max_num_seqs=64)
     uncached = {}
     owners, finished = [], []
@@ -220,7 +235,6 @@ def test_prefills_finish_in_the_order_they_would_finish_alone():
     owners, finished = run_prompts(
         {0: [("cold", 0, 41)], 2: [("late", 0, 41), ("cached", 100, 10)]}
     )
-    # Each prompt runs its first 4-token chunk when it is admitted.
     assert owners == (
         ["cold"] * 3 + ["late"] + ["cached"] * 3 + ["cold"] * 7 + ["late"] * 9
     )
@@ -230,7 +244,6 @@ def test_prefills_finish_in_the_order_they_would_finish_alone():
 def test_later_short_prompts_cannot_hold_back_a_long_one():
     arrivals = {step: [(f"short-{step}", 0, 13)] for step in range(1, 12)}
     _, finished = run_prompts({0: [("long", 0, 41)], **arrivals})
-    # short-3 arrives after 28 prefilled tokens: 28 + 13 is no earlier than 41.
     assert finished == [
         "short-1",
         "short-2",

@@ -8830,8 +8830,6 @@ class Scheduler:
     ) -> None:
         """Advance in-flight prefills until decode fairness requires a yield.
 
-        Unpacked prefills run in ``prefill_due`` order, and a call ends after
-        the first chunk that leaves its request unfinished.
         With packed prefill, later requests can ride in an earlier request's
         forward (see _plan_prefill_rows).
         Completed prefills are inserted into BatchGenerator and moved to self.running.
@@ -8865,7 +8863,6 @@ class Scheduler:
             # would wait for its whole prefill, so they run first.
             pending_prefills.sort(key=lambda request: not too_short_to_pack(request))
         else:
-            # An unpacked chunk serves one request: turns would delay every finish.
             pending_prefills.sort(key=lambda request: request.prefill_due)
         if first:
             pending_prefills.sort(key=lambda request: request.request_id not in first)
@@ -8980,10 +8977,11 @@ class Scheduler:
                     self._complete_chunked_prefill(
                         companion, plan.state, scheduled, None
                     )
-            if packed or contended or (not packing and not done[0]):
-                # One forward per step after a pack or a contended chunk, so
-                # finished rows decode first. An uncontended lone head of a
-                # packable model lets later prefills advance.
+            if (
+                packed
+                or contended
+                or not (packing or done[0] or self._prefill_helper)
+            ):
                 still_prefilling.extend(pending_prefills[index + 1 :])
                 break
 
@@ -12033,19 +12031,23 @@ class Scheduler:
     def _should_defer_for_live_prefix(self, request: Request) -> bool:
         if self._pending_prefill_eviction_request is not None:
             return False
-        packed = Scheduler._packed_prefill_ready(self)
+        packed = Scheduler._packed_prefill_ready(
+            self
+        ) and Scheduler._packing_fits_contended_cap(self)
         for state in self._prefill_states.values():
             length = self._live_prefix_len(request, state.request)
-            if not length:
-                continue
-            missing = self._prefill_tokens_before_publish(state, length)
-            queued = sum(
+            due = self._chunk_prefilled_tokens + len(request.prompt_token_ids)
+            overtaken = sum(
                 other.tokens_remaining.shape[1]
                 for other in self._prefill_states.values()
-                if not packed and other.request.prefill_due < state.request.prefill_due
+                if not packed
+                and due < other.request.prefill_due < state.request.prefill_due
             )
-            own = length + len(request.prompt_token_ids)
-            if missing > 0 and missing + queued < own:
+            if length and (
+                0
+                < self._prefill_tokens_before_publish(state, length)
+                < length + len(request.prompt_token_ids) - overtaken
+            ):
                 return True
         return False
 
