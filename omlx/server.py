@@ -6425,7 +6425,7 @@ def _compile_with_structural_tag(
             fmt,
             ct_kwargs,
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
-            allow_tool_calls=bool(tools),
+            tools=tools,
         )
     if reasoning_parser == "mistral_large5":
         return compile_mistral5_grammar(
@@ -9474,7 +9474,7 @@ async def create_response(
                         response_format=rf,
                         chat_template_kwargs=merged_ct_kwargs or None,
                         reasoning_parser=reasoning_parser,
-                        tools=tools_for_template,
+                        tools=callable_tools or tools_for_template,
                     )
                     if compiled_grammar is None:
                         response_format_warning = _response_format_warning_header(rf)

@@ -492,9 +492,8 @@ class TestCompileWithStructuralTag:
 class TestInkling2StructuralTag:
     _VOCAB = [
         "<|message_model|>", "<|content_text|>", "<|content_thinking|>",
-        "<|content_invoke_tool_json|>",
         "<|end_message|>", "<|content_model_end_sampling|>",
-        "Ok", "read_file", '{"', "name", '":"', "A", '"}',
+        "Ok", '{"', "name", '":"', "A", '"}',
     ]
     _SCHEMA = {
         "type": "json_schema",
@@ -505,13 +504,9 @@ class TestInkling2StructuralTag:
         },
     }
     _JSON = ['{"', "name", '":"', "A", '"}']
-    _TOOL_CALL = [
-        "<|message_model|>", "read_file", "<|content_invoke_tool_json|>",
-        *['{"', "name", '":"', "A", '"}'], "<|end_message|>",
-    ]
     _END = ["<|end_message|>", "<|content_model_end_sampling|>"]
 
-    def _compile(self, chat_template_kwargs=None, *, tools=None):
+    def _compile(self, chat_template_kwargs=None):
         stop = self._VOCAB.index("<|content_model_end_sampling|>")
         compiler = xgr.GrammarCompiler(
             xgr.TokenizerInfo(self._VOCAB, stop_token_ids=[stop])
@@ -520,7 +515,7 @@ class TestInkling2StructuralTag:
             SimpleNamespace(model_type="inkling2_loop"), None
         )
         return _compile_with_structural_tag(
-            compiler, self._SCHEMA, parser, chat_template_kwargs, tools=tools
+            compiler, self._SCHEMA, parser, chat_template_kwargs
         )
 
     def _allowed(self, matcher, token):
@@ -589,60 +584,6 @@ class TestInkling2StructuralTag:
         answers = [block["content"] for block in tag["format"]["elements"]]
         assert [answer["max_whitespace_cnt"] for answer in answers] == [32, 32]
         assert "max_whitespace_cnt" not in fmt
-
-    @requires_xgrammar
-    def test_tool_calls_rejected_without_tools(self):
-        matcher = xgr.GrammarMatcher(self._compile({"enable_thinking": False}))
-
-        self._accept(matcher, ["<|message_model|>"])
-        assert not self._allowed(matcher, "read_file")
-        assert not self._allowed(matcher, "<|content_invoke_tool_json|>")
-
-    @requires_xgrammar
-    def test_tool_calls_allowed_with_tools(self):
-        matcher = xgr.GrammarMatcher(
-            self._compile({"enable_thinking": False}, tools=_TOOLS)
-        )
-
-        self._accept(matcher, [*self._TOOL_CALL, "<|content_model_end_sampling|>"])
-        assert matcher.is_terminated()
-
-    @requires_xgrammar
-    def test_parallel_tool_calls_allowed_with_tools(self):
-        matcher = xgr.GrammarMatcher(
-            self._compile({"enable_thinking": False}, tools=_TOOLS)
-        )
-
-        self._accept(
-            matcher,
-            [*self._TOOL_CALL, *self._TOOL_CALL, "<|content_model_end_sampling|>"],
-        )
-        assert matcher.is_terminated()
-
-    @requires_xgrammar
-    def test_thinking_then_tool_call_allowed_with_tools(self):
-        matcher = xgr.GrammarMatcher(self._compile(tools=_TOOLS))
-
-        self._accept(
-            matcher,
-            [
-                "<|message_model|>", "<|content_thinking|>", "Ok", "<|end_message|>",
-                *self._TOOL_CALL, "<|content_model_end_sampling|>",
-            ],
-        )
-        assert matcher.is_terminated()
-
-    @requires_xgrammar
-    def test_text_answer_still_enforces_schema_with_tools(self):
-        matcher = xgr.GrammarMatcher(
-            self._compile({"enable_thinking": False}, tools=_TOOLS)
-        )
-
-        self._accept(matcher, ["<|message_model|>", "<|content_text|>"])
-        assert not self._allowed(matcher, "Ok")
-        assert not self._allowed(matcher, "<|content_invoke_tool_json|>")
-        self._accept(matcher, [*self._JSON, *self._END])
-        assert matcher.is_terminated()
 
 
 class TestCompileBareGrammar:
@@ -1085,28 +1026,33 @@ class TestToolCallAlternative:
         assert matcher.accept_string(answer)
         assert not matcher.accept_string(begin)
 
-    def test_inkling2_compile_grammar_for_request_allows_tool_calls(self, tool_compiler):
-        tokenizer = SimpleNamespace(
-            tool_call_start="<|message_model|>", tool_call_end="<|end_message|>"
-        )
-        grammar = _compile_grammar_for_request(
-            _make_engine(grammar_compiler=tool_compiler, tokenizer=tokenizer),
-            tools=_TOOLS,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {"schema": _TOOL_SCHEMA},
-            },
-            reasoning_parser="inkling2",
-            chat_template_kwargs={"enable_thinking": False},
-        )
-        tool_matcher = xgr.GrammarMatcher(grammar)
-        assert tool_matcher.accept_string(
-            '<|message_model|>lookup<|content_invoke_tool_json|>{"q":"x"}<|end_message|>'
-        )
-        answer_matcher = xgr.GrammarMatcher(grammar)
-        assert answer_matcher.accept_string(
-            f"<|message_model|><|content_text|>{_TOOL_FINAL}<|end_message|>"
-        )
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_inkling2_declared_calls_replace_the_answer(self, tool_compiler, thinking):
+        def accepts(text, tools=_TOOLS):
+            grammar = _compile_grammar_for_request(
+                _make_engine(grammar_compiler=tool_compiler),
+                structured_outputs={"json": _TOOL_SCHEMA},
+                tools=tools,
+                reasoning_parser="inkling2",
+                chat_template_kwargs={"enable_thinking": thinking},
+            )
+            thought = "<|message_model|><|content_thinking|>Ok<|end_message|>"
+            return self._accepts(grammar, thought * thinking + text)
+
+        def call(name, payload):
+            return (
+                f"<|message_model|>{name}<|content_invoke_tool_json|>"
+                f"{payload}<|end_message|>"
+            )
+
+        valid = call("check", '{"name":"check","args":{"text":"<|message_model|>"}}')
+        answer = f"<|message_model|><|content_text|>{_TOOL_FINAL}<|end_message|>"
+        free_text = "<|message_model|><|content_text|>Checking.<|end_message|>"
+        assert accepts(answer) and accepts(valid) and accepts(valid * 2)
+        assert accepts(valid + free_text)
+        assert not accepts(free_text)
+        assert not accepts(valid, tools=None)
+        assert not accepts(call("other", '{"name":"other","args":{}}'))
 
     def test_schemaless_json_schema_adds_no_instruction(self):
         rf = {"type": "json_schema"}
