@@ -792,8 +792,11 @@ class TestOpenCodeIntegration:
 
         config = json.loads(config_path.read_text())
         model_config = config["provider"]["omlx"]["models"]["qwen3.5"]
-        assert model_config["limit"]["context"] == 32768
-        assert model_config["limit"]["output"] == 32768
+        assert model_config["limit"] == {
+            "context": 32768,
+            "input": 32768,
+            "output": 32768,
+        }
 
     def test_configure_without_limits(self, tmp_path):
         oc = OpenCodeIntegration()
