@@ -1811,6 +1811,41 @@ class TestMuseGlimmerOutputParserSession:
         assert visible == ""
         assert final.tool_calls[0]["name"] == "browser.search"
 
+    def test_commentary_is_content_before_a_tool_call(self):
+        token_map = {
+            1: " to=commentary",
+            2: "<|message|>",
+            3: "Reading the file.",
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=read",
+            7: '<atem:invoke name="read"></atem:invoke>',
+            8: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        stream, visible, _, final = self._run(session, [1, 2, 3, 4, 5, 6, 2, 7, 8])
+
+        assert stream == visible == "Reading the file."
+        assert [call["name"] for call in final.tool_calls] == ["read"]
+
+    def test_commentary_is_separated_from_the_answer(self):
+        token_map = {
+            1: " to=commentary",
+            2: "<|message|>",
+            3: "Checking.",
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=user",
+            7: "Done.",
+            8: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        stream, visible, *_ = self._run(session, [1, 2, 3, 4, 5, 6, 2, 7, 8])
+
+        assert stream == visible == "Checking.\n\nDone."
+
     def test_atem_example_in_reasoning_not_parsed(self):
         token_map = {
             1: " to=self",
