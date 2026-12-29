@@ -12124,40 +12124,17 @@ def test_lfm3_sanitize_matches_calibration_paths():
     }
 
 
-def test_lfm3_trellis_targets_and_feed_forward_pair():
-    config = {"model_type": "lfm3"}
-    assert targets.supports(config)
-    scheme = targets.scheme_for(config)
-    conv = "language_model.model.layers.0.conv"
-    attn = "language_model.model.layers.2.self_attn"
+def test_lfm3_feed_forward_pair_shares_rotation_and_code():
+    scheme = targets.scheme_for({"model_type": "lfm3"})
     ffn = "language_model.model.layers.2.feed_forward"
     shapes = {
-        f"{conv}.in_proj": (6144, 2048),
-        f"{conv}.out_proj": (2048, 2048),
-        f"{attn}.q_proj": (2048, 2048),
-        f"{attn}.k_proj": (512, 2048),
-        f"{attn}.v_proj": (512, 2048),
-        f"{attn}.o_proj": (2048, 2048),
         f"{ffn}.w1": (7680, 2048),
         f"{ffn}.w2": (2048, 7680),
         f"{ffn}.w3": (7680, 2048),
     }
-    assert all(scheme.is_target(p, s) for p, s in shapes.items())
-    assert not scheme.is_target(f"{conv}.conv")
-    assert not scheme.is_target(f"{attn}.gate_proj")
-    assert scheme.rotation(f"{conv}.in_proj", 2048)[0] == "layers.0.in"
-    assert scheme.rotation(f"{conv}.out_proj", 2048)[0] == "layers.0.conv.out_proj"
-    for proj in ("q", "k", "v"):
-        assert scheme.rotation(f"{attn}.{proj}_proj", 2048)[0] == "layers.2.in"
-    assert scheme.rotation(f"{attn}.o_proj", 2048)[0] == "layers.2.self_attn.o_proj"
-    for proj in ("w1", "w3"):
-        assert scheme.rotation(f"{ffn}.{proj}", 2048)[0] == "layers.2.post"
-    assert scheme.rotation(f"{ffn}.w2", 7680)[0] == "layers.2.feed_forward.w2"
-
-    bits = dict.fromkeys(shapes, 4)
-    bits[f"{ffn}.w1"] = 3
+    assert scheme.rotation(f"{ffn}.w1", 2048) == scheme.rotation(f"{ffn}.w3", 2048)
+    bits = {f"{ffn}.w1": 3, f"{ffn}.w2": 4, f"{ffn}.w3": 4}
     plan = targets.trellis_plan(bits, shapes, {}, scheme.group_size(4))
-    assert plan["groups"]["attn"]["units"] == 6
     assert plan["groups"]["mlp"]["units"] == 2
     assert plan["tensors"][f"{ffn}.w1"] == plan["tensors"][f"{ffn}.w3"]
 

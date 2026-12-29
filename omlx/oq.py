@@ -38,7 +38,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
-    from mlx_vlm.models import kolibri1
+    from mlx_vlm.models import kolibri1, lfm3
 
     from omlx import oq_sensitivity
     from omlx.oqh import format as oqh_format
@@ -5041,6 +5041,8 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "lfm3":
+        return lfm3.Model(lfm3.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "kolibri1":
         return kolibri1.Model(kolibri1.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":
@@ -5171,16 +5173,15 @@ def _build_model_sanitizer(
             model_config_cls = model_module.ModelConfig
             model_config = model_config_cls.from_dict(config)
 
-            # Text-only mlx-vlm models like LFM3 use the top-level config.
-            vision_config = getattr(model_config, "vision_config", None)
+            vision_config = model_config.vision_config
             if isinstance(vision_config, dict):
                 vision_config = model_module.VisionConfig.from_dict(vision_config)
-                model_config.vision_config = vision_config
-            text_config = getattr(model_config, "text_config", model_config)
+            text_config = model_config.text_config
             if isinstance(text_config, dict):
                 text_config = model_module.TextConfig.from_dict(text_config)
-                model_config.text_config = text_config
 
+            model_config.vision_config = vision_config
+            model_config.text_config = text_config
             # Gemma 4 E2B/E4B carry an audio tower; their sanitize reads
             # audio_config.subsampling_conv_channels, so leaving the dict in
             # place made sanitize raise and the build fall back to raw names.

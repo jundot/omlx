@@ -89,7 +89,6 @@ oQh stores weights as trellis codes. oMLX's own engine, built for Apple GPUs, ha
 The code types follow the FITQ specification.
 
 - **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, LFM3 (text only) and RecursiveSI Flint.
-- **LFM3** requires a text checkpoint with `model_type` set to `lfm3`. On LFM3-1.7B, oQ4h encodes 142 matrices with trellis codes across attention, convolution input and output, and feed-forward layers. The attention gates use affine quantization. The convolution kernels stay in floating point (BF16 by default).
 - **Flint:** oQh encodes the routed experts. The dense layers, router and shared experts use the ordinary oQ plan. MoE expert offload supports Flint oQ, oQe and oQh v2 builds.
 - **Other models:** oQh stops with an error that names the model type.
 - **What changes:** every decoder linear the kernels can take, attention and experts alike.
@@ -131,7 +130,6 @@ Qwen3.8-Flash-Next text-only exports use the mlx-vlm engine to serve text reques
 
 - Writing needs little memory. Tensors are handled one at a time.
 - Calibration needs the model in memory.
-- LFM3 uses in-memory calibration. If you call `quantize_oq_streaming` from Python, leave `stream_calibration` unset or set it to `False`.
 - If the model does not fit, oQ calibrates on a temporary 4-bit copy. This needs extra disk space while it runs.
 - MiniMax M3 and Qwen4-Exp calibrate one layer at a time.
 - If the model does not fit, some models skip oQe's output check. `oq_imatrix_report.json` records it.

@@ -362,7 +362,8 @@ _SHARED_UNIT = re.compile(r"^(?P<pre>.+\.shared_expert)\.(?P<proj>gate|up|down)_
 _SHARED_EXPERTS = re.compile(
     r"^(?P<pre>.+\.shared_experts)\.(?:(?:gate|up|down)_proj|w[123])$"
 )
-_DENSE_PAIR = re.compile(r"\.(?:(?:mlp|ffn)\.(?:gate|up)_proj|feed_forward\.w[13])$")
+_DENSE_PAIR = re.compile(r"^(?P<pre>.+\.(?:mlp|ffn))\.(?P<proj>gate|up)_proj$")
+_FEED_FORWARD_PAIR = re.compile(r"^(?P<pre>.+\.feed_forward)\.w[13]$")
 
 
 def _numel(shape) -> int:
@@ -454,12 +455,16 @@ def trellis_outputs(members: dict) -> list[tuple[str, tuple, bool]]:
 
 
 def _unit_of(path: str) -> str:
-    for rx in (_ROUTED_UNIT, _SHARED_UNIT, _SHARED_EXPERTS):
+    for rx, suffix in (
+        (_ROUTED_UNIT, ""),
+        (_SHARED_UNIT, ""),
+        (_SHARED_EXPERTS, ""),
+        (_DENSE_PAIR, ".gate_up"),
+        (_FEED_FORWARD_PAIR, ".gate_up"),
+    ):
         m = rx.match(path)
         if m:
-            return m["pre"]
-    if _DENSE_PAIR.search(path):
-        return path.rsplit(".", 1)[0] + ".gate_up"
+            return m["pre"] + suffix
     return path
 
 
