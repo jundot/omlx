@@ -43,7 +43,7 @@ from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
 from omlx.engine.transformers_llm import TransformersLLMEngine, _sample
 from omlx.engine.vlm import _patch_video_processor_bug
-from omlx.engine_core import get_mlx_executor
+from omlx.engine_core import EngineConfig, get_mlx_executor
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import ModelLoadingError, ModelUnavailableError
 from omlx.model_settings import ModelSettings
@@ -114,6 +114,16 @@ async def _put_engine(pool: EnginePool, model_id: str, engine_id: str) -> str:
             is_admin=True,
         )
     return manager.set_settings.call_args.args[1].external_engine
+
+
+async def test_transformers_core_starts_with_idle_runner():
+    runner = SimpleNamespace(has_work=lambda: False)
+    core = transformers_llm.TransformersEngineCore(runner, EngineConfig())
+    try:
+        await core.start()
+        assert core.is_running() is True
+    finally:
+        await core.stop()
 
 
 async def test_settings_pick_transformers_for_hugging_face_checkpoints(
