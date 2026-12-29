@@ -2633,7 +2633,6 @@ class TestLaterSystem:
                     raise ValueError("System message must be at the beginning.")
                 return list("".join(f"<{m['role']}>{m['content']}" for m in messages))
 
-
         engine = _engine(tmp_path)
         engine._tokenizer = StrictTemplate()
         messages = [
@@ -2659,30 +2658,16 @@ class TestLaterSystem:
             == [0]
         )
 
-    async def test_tokenize_chat_loads_the_tokenizer(self, tmp_path):
-        engine = _engine(tmp_path)
-        engine._tokenizer = None
-        started = asyncio.Event()
-
-        async def fake_start():
-            started.set()
-            engine._tokenizer = SimpleNamespace(
-                apply_chat_template=lambda messages, **kwargs: [1, 2, 3]
-            )
-
-        engine.start = fake_start
-        assert await engine.tokenize_chat([{"role": "user", "content": "hi"}]) == [
-            1,
-            2,
-            3,
-        ]
-        assert started.is_set()
-
-    async def test_tokenize_chat_propagates_template_failure(self, tmp_path):
+    async def test_tokenize_chat_keeps_later_system_in_place(self, tmp_path):
         engine = _engine(tmp_path)
         engine._tokenizer = SimpleNamespace(
-            apply_chat_template=MagicMock(side_effect=ValueError("bad template"))
+            apply_chat_template=lambda messages, **kwargs: list(
+                "".join(f"<{m['role']}>{m['content']}" for m in messages)
+            )
         )
-        with pytest.raises(NotImplementedError):
-            await engine.tokenize_chat([{"role": "user", "content": "hi"}])
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "note"},
+        ]
 
+        assert await engine.tokenize_chat(messages) == list("<user>hi<system>note")

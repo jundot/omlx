@@ -42,7 +42,7 @@ from typing import Any
 import httpx
 from transformers import AutoTokenizer
 
-from ..api.utils import _consolidate_system_messages
+from ..api.utils import _consolidate_system_messages, has_nonleading_system_message
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
@@ -1698,27 +1698,30 @@ class SplashEngine(BaseEngine):
         chat_template_kwargs=None,
         add_generation_prompt: bool = True,
     ) -> list[int] | None:
-        # The local template can reject a later system message that Splash
-        # renders in place; the folded form has the same text.
-        messages = _consolidate_system_messages(messages)
+        renderings = [messages]
+        if has_nonleading_system_message(messages):
+            renderings.append(_consolidate_system_messages(messages))
         template = dict(chat_template_kwargs or {})
         attempts = (
             template,
             {k: v for k, v in template.items() if k != "reasoning_effort"},
         )
-        for attempt in attempts:
-            try:
-                ids = self._tokenizer.apply_chat_template(
-                    messages,
-                    tools=tools,
-                    add_generation_prompt=add_generation_prompt,
-                    tokenize=True,
-                    **attempt,
-                )
-                # Newer transformers return a BatchEncoding, not a list of ids.
-                return ids["input_ids"] if hasattr(ids, "keys") else ids
-            except Exception:  # an effort value this template rejects
-                logger.debug("Splash: chat template tokenize failed", exc_info=True)
+        for rendering in renderings:
+            for attempt in attempts:
+                try:
+                    ids = self._tokenizer.apply_chat_template(
+                        rendering,
+                        tools=tools,
+                        add_generation_prompt=add_generation_prompt,
+                        tokenize=True,
+                        **attempt,
+                    )
+                    # transformers: newer versions return a BatchEncoding, not ids.
+                    return ids["input_ids"] if hasattr(ids, "keys") else ids
+                except Exception:
+                    logger.debug(
+                        "Splash: chat template tokenize failed", exc_info=True
+                    )
         return None
 
     async def tokenize_chat(
@@ -1730,8 +1733,6 @@ class SplashEngine(BaseEngine):
         add_generation_prompt: bool | None = None,
         add_special_tokens: bool | None = None,
     ) -> list[int]:
-        if self._tokenizer is None:
-            await self.start()
         ids = self._chat_prompt_ids(
             messages,
             tools,
