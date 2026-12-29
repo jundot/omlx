@@ -38,7 +38,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
-    from mlx_vlm.models import kolibri1
+    from mlx_vlm.models import kolibri1, lfm3
 
     from omlx import oq_sensitivity
     from omlx.oqh import format as oqh_format
@@ -5041,6 +5041,8 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "lfm3":
+        return lfm3.Model(lfm3.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "kolibri1":
         return kolibri1.Model(kolibri1.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":

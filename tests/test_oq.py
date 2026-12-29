@@ -143,6 +143,7 @@ from omlx.oq import (
     universal_quant_predicate,
     validate_quantizable,
 )
+from omlx.oqh import targets
 from omlx.utils import model_loading
 
 # =============================================================================
@@ -12209,6 +12210,36 @@ class TestLfm3OmniSanitize:
         actual = model.embedding_norm(hidden)
         expected = model(tokens)
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+
+
+def test_lfm3_sanitize_matches_calibration_paths():
+    config = {"model_type": "lfm3", "num_hidden_layers": 1, "layer_types": ["conv"]}
+    sanitize = _build_model_sanitizer(config)
+    weights = sanitize(
+        {
+            "model.layers.0.conv.conv.weight": mx.zeros((32, 1, 7)),
+            "model.layers.0.feed_forward.w1.weight": mx.zeros((64, 32)),
+        }
+    )
+    assert {name: value.shape for name, value in weights.items()} == {
+        "language_model.model.layers.0.conv.conv.weight": (32, 7, 1),
+        "language_model.model.layers.0.feed_forward.w1.weight": (64, 32),
+    }
+
+
+def test_lfm3_feed_forward_pair_shares_rotation_and_code():
+    scheme = targets.scheme_for({"model_type": "lfm3"})
+    ffn = "language_model.model.layers.2.feed_forward"
+    shapes = {
+        f"{ffn}.w1": (7680, 2048),
+        f"{ffn}.w2": (2048, 7680),
+        f"{ffn}.w3": (7680, 2048),
+    }
+    assert scheme.rotation(f"{ffn}.w1", 2048) == scheme.rotation(f"{ffn}.w3", 2048)
+    bits = {f"{ffn}.w1": 3, f"{ffn}.w2": 4, f"{ffn}.w3": 4}
+    plan = targets.trellis_plan(bits, shapes, {}, scheme.group_size(4))
+    assert plan["groups"]["mlp"]["units"] == 2
+    assert plan["tensors"][f"{ffn}.w1"] == plan["tensors"][f"{ffn}.w3"]
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="compares Metal kernels")
