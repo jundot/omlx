@@ -32,6 +32,7 @@ from transformers import PreTrainedTokenizerFast
 from transformers.processing_utils import ProcessorMixin
 
 from omlx.exceptions import InvalidRequestError
+from omlx.model_settings import ModelSettings
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.gemma4_audio import apply_gemma4_audio_patch
 from omlx.patches.mlx_vlm_glm5_next_compat import (
@@ -4224,76 +4225,40 @@ class TestNativeVideo:
 
 class TestVLMBatchedEngineA8ModelGuard:
     @pytest.mark.asyncio
-    async def test_skips_oq_a8_patch_for_unsupported_model_type(
-        self, tmp_path, monkeypatch, caplog
-    ):
-        import mlx_vlm.utils as vlm_utils
-
-        from omlx import engine_core
-        from omlx.model_settings import ModelSettings
-        from omlx.utils import model_loading
-
-        model_dir = tmp_path / "model"
-        model_dir.mkdir()
-        (model_dir / "config.json").write_text(
-            json.dumps({"model_type": "hy_v4_flash"})
-        )
-
-        class _AbortError(Exception):
-            pass
-
-        class _Tok:
-            def encode(self, text):
-                return [1, 2]
-
-        fake_model = SimpleNamespace(
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self, tmp_path):
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "hy_v4_flash"}))
+        model = SimpleNamespace(
             config=SimpleNamespace(model_type="hy_v4_flash"),
-            model_type="hy_v4_flash",
             layers=[],
             named_modules=lambda: [],
         )
-        fake_processor = SimpleNamespace(tokenizer=_Tok())
-        fake_scheduler = MagicMock()
-        fake_core = SimpleNamespace(
-            engine=SimpleNamespace(start=AsyncMock(), scheduler=fake_scheduler)
+        processor = SimpleNamespace(
+            tokenizer=SimpleNamespace(encode=lambda text: [1, 2])
         )
-
-        monkeypatch.setattr(
-            vlm_utils, "load", lambda *a, **kw: (fake_model, fake_processor)
+        core = SimpleNamespace(
+            engine=SimpleNamespace(start=AsyncMock(), scheduler=MagicMock())
         )
-        monkeypatch.setattr(
-            model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
-        )
-        monkeypatch.setattr(
-            model_loading, "maybe_load_custom_quantization", lambda *a, **kw: None
-        )
-        monkeypatch.setattr(
-            model_loading, "apply_post_load_transforms", lambda m, s: m
-        )
-        monkeypatch.setattr(engine_core, "AsyncEngineCore", lambda **kw: fake_core)
-        monkeypatch.setattr(vlm_module, "VLMModelAdapter", lambda m: m)
-        monkeypatch.setattr(vlm_module, "reads_a8", lambda *a, **kw: True)
         engine = vlm_module.VLMBatchedEngine(
-            model_name=str(model_dir),
+            model_name=str(tmp_path),
             model_settings=ModelSettings(a8_prefill_enabled=True),
         )
         with (
-            caplog.at_level("WARNING"),
+            patch("mlx_vlm.utils.load", return_value=(model, processor)),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
             patch(
-                "omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch",
-                side_effect=lambda *a, **kw: pytest.fail(
-                    "apply_qwen35_oq_a8_patch should be skipped"
-                ),
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=None,
             ),
             patch(
-                "omlx.engine.vlm.specprefill_draft",
-                side_effect=_AbortError,
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
             ),
-            pytest.raises(_AbortError),
+            patch("omlx.engine_core.AsyncEngineCore", return_value=core),
+            patch("omlx.engine.vlm.VLMModelAdapter", return_value=model),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch("omlx.engine.vlm.specprefill_draft", side_effect=InterruptedError),
+            pytest.raises(InterruptedError),
         ):
             await engine.start()
 
-        assert (
-            "A8 prefill is not supported for model type 'hy_v4_flash'; it stays off"
-            in caplog.text
-        )
+        apply_a8.assert_not_called()

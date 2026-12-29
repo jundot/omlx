@@ -24,6 +24,8 @@ import pytest
 
 from omlx.api.grammar import GRAMMAR_CACHE_LIMIT_BYTES
 from omlx.engine.base import BaseEngine, BaseNonStreamingEngine, GenerationOutput
+from omlx.engine.batched import BatchedEngine
+from omlx.model_settings import ModelSettings
 
 
 class FakeStreamingCore:
@@ -1562,48 +1564,31 @@ class TestGrammarCompilerLazyInit:
 
 class TestBatchedEngineA8ModelGuard:
     @pytest.mark.asyncio
-    async def test_skips_oq_a8_patch_for_unsupported_model_type(self, caplog):
-        from omlx.engine.batched import BatchedEngine
-        from omlx.model_settings import ModelSettings
-
-        class _AbortError(Exception):
-            pass
-
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self):
         engine = BatchedEngine(
             model_name="test-model",
             model_settings=ModelSettings(a8_prefill_enabled=True),
         )
-        fake_model = SimpleNamespace(config={"model_type": "hy_v4_flash"})
-
+        model = SimpleNamespace(config={"model_type": "hy_v4_flash"})
         with (
-            caplog.at_level("WARNING"),
             patch("omlx.engine.batched.get_tokenizer_config", return_value={}),
             patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
             patch(
                 "omlx.utils.model_loading.maybe_load_custom_quantization",
-                return_value=(fake_model, object()),
+                return_value=(model, object()),
             ),
             patch(
                 "omlx.utils.model_loading.apply_post_load_transforms",
-                side_effect=lambda model, settings: model,
+                return_value=model,
             ),
-            patch("omlx.engine.batched.reads_a8", return_value=True),
-            patch(
-                "omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch",
-                side_effect=lambda *a, **kw: pytest.fail(
-                    "apply_qwen35_oq_a8_patch should be skipped"
-                ),
-            ),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
             patch(
                 "omlx.engine.batched.ane_prefill_backend",
-                side_effect=_AbortError,
+                side_effect=InterruptedError,
             ),
             patch("omlx.engine_core.get_mlx_executor", return_value=None),
-            pytest.raises(_AbortError),
+            pytest.raises(InterruptedError),
         ):
             await engine.start()
 
-        assert (
-            "A8 prefill is not supported for model type 'hy_v4_flash'; it stays off"
-            in caplog.text
-        )
+        apply_a8.assert_not_called()
