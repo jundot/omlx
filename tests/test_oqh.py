@@ -1071,6 +1071,38 @@ def test_trellis_linear_window_skips_the_passes_past_the_live_rows(total):
         set_verify_qmm_armed(False)
 
 
+@pytest.mark.parametrize(
+    "code,n,k,rot", [("t4", 24576, 512, 512), ("t5", 6144, 8192, 4096)]
+)
+def test_trellis_wide_verify_matches_single_rows_across_splits_and_parts(
+    code, n, k, rot
+):
+    rng = np.random.default_rng(42)
+    words = rng.integers(0, 2**32, n * k * codes.SPEC[code]["W"] // 256, np.uint32)
+    decode = gemv.GroupDecode(
+        code,
+        n,
+        k,
+        mx.array(words),
+        mx.full((n,), 1e-5),
+        mx.array(_sign_bits(rng, k)),
+        mx.array(_sign_bits(rng, n)),
+        rot,
+        parts=(n - 2048, 2048),
+    )
+    x = mx.random.normal((16, k)).astype(mx.bfloat16)
+    single = [decode(row[None]) for row in x]
+    want = [mx.concatenate(part) for part in zip(*single)]
+    for rows in (5, 8, 9, 16):
+        for got, expected in zip(decode(x[:rows]), want):
+            assert mx.array_equal(got, expected[:rows])
+    with live_rows.window(_live(4), 8):
+        live = decode(x[:8])
+    for got, expected in zip(live, want):
+        assert mx.array_equal(got[:4], expected[:4])
+        assert not mx.any(got[4:] != 0)
+
+
 def test_trellis_launches_keep_no_state_between_calls():
     tensors, _ = _trellis_matrix(np.random.default_rng(5), "t4", 256, 2048)
     linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
