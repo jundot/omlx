@@ -888,9 +888,11 @@ class _TorchRunner:
             stop_ids |= self._stop_ids
         is_stop = token in stop_ids
         text = ""
+        protocol_tool_calls = False
         if seq.parser is not None and not is_stop:
             result = seq.parser.process_token(token)
             text = result.stream_text
+            protocol_tool_calls = result.protocol_tool_calls
             request.output_text += result.visible_text
             parser_stop = result.is_stop and not params.ignore_eos
             is_stop = parser_stop
@@ -939,6 +941,7 @@ class _TorchRunner:
             completion_tokens=request.num_output_tokens,
             generated_at=generated_at,
             generated_until=generated_at,
+            protocol_tool_calls=protocol_tool_calls,
             cached_tokens=request.cached_tokens,
         )
         if finish_reason is not None:
@@ -986,6 +989,7 @@ class _TorchRunner:
             if not streamed_stop:
                 request.output_text += final.visible_text
                 output.tool_calls = final.tool_calls or None
+                output.protocol_tool_calls = final.protocol_tool_calls
                 if final.finish_reason and finish_reason != "length":
                     output.finish_reason = final.finish_reason
                 elif (

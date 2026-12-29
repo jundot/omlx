@@ -19,6 +19,7 @@ import pytest
 
 from fastapi.testclient import TestClient
 from mlx_embeddings.tokenizer_utils import TokenizerWrapper
+from mlx_lm.tool_parsers import muse_spark
 from starlette.datastructures import Headers
 
 from omlx.api.responses_utils import ResponseStore
@@ -63,6 +64,7 @@ class MockGenerationOutput:
     new_text: str = ""
     finished: bool = True
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    protocol_tool_calls: bool = False
     cached_tokens: int = 0
 
 
@@ -3813,3 +3815,77 @@ class TestCacheStoreHeader:
         assert response.status_code == 200
         assert recorded and "skip_cache_store" not in recorded[-1]
         assert "bypass_prefix_cache" not in recorded[-1]
+
+
+@pytest.mark.parametrize("api", ["chat/completions", "messages", "responses"])
+def test_nonstream_protocol_tool_calls_preserves_quoted_atem_commentary(
+    client, mock_llm_engine, api
+):
+    quote = (
+        'Next I would run <atem:function_calls><atem:invoke name="fake">'
+        '<atem:parameter name="a">1</atem:parameter>'
+        "</atem:invoke></atem:function_calls>."
+    )
+    mock_llm_engine.tokenizer.has_tool_calling = True
+    mock_llm_engine.tokenizer.tool_call_start = muse_spark.tool_call_start
+    mock_llm_engine.tokenizer.tool_call_end = muse_spark.tool_call_end
+    mock_llm_engine.tokenizer.tool_parser = muse_spark.parse_tool_call
+    mock_llm_engine.chat = AsyncMock(
+        return_value=MockGenerationOutput(
+            text=f"<think>{quote}</think>{quote}\n\nNo tool needed.",
+            finish_reason="stop",
+            tool_calls=None,
+            protocol_tool_calls=True,
+        )
+    )
+    body = _nonstream_body(api)
+    if api == "messages":
+        body["tools"] = [
+            {
+                "name": "fake",
+                "description": "Fake tool",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                },
+            }
+        ]
+    elif api == "responses":
+        body["tools"] = [
+            {
+                "type": "function",
+                "name": "fake",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                },
+            }
+        ]
+    else:
+        body["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "fake",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+
+    response = client.post(f"/v1/{api}", json=body)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    content, reasoning = _nonstream_channels(api, data)
+    assert content == quote + "\n\nNo tool needed."
+    assert reasoning == quote
+    if api == "chat/completions":
+        assert data["choices"][0]["message"].get("tool_calls") is None
+        assert data["choices"][0]["finish_reason"] == "stop"
+    elif api == "messages":
+        assert not any(b["type"] == "tool_use" for b in data["content"])
+        assert data["stop_reason"] == "end_turn"
+    else:
+        assert not any(item["type"] == "function_call" for item in data["output"])

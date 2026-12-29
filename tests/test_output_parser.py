@@ -1910,6 +1910,101 @@ class TestMuseGlimmerOutputParserSession:
         assert stopped
         assert final.tool_calls == []
 
+    def test_atem_example_in_commentary_not_parsed(self):
+        token_map = {
+            1: " to=commentary",
+            2: "<|message|>",
+            3: (
+                "Next I would run "
+                '<atem:function_calls><atem:invoke name="fake">'
+                '<atem:parameter name="a">1</atem:parameter>'
+                "</atem:invoke></atem:function_calls>."
+            ),
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=user",
+            7: "No tool needed.",
+            8: "<|eot|>",
+            9: "assistant to=read",
+            10: '<atem:invoke name="read"></atem:invoke>',
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        stream, visible, stopped, final = self._run(
+            session, [1, 2, 3, 4, 5, 6, 2, 7, 8]
+        )
+
+        assert stopped
+        assert stream == visible == token_map[3] + "\n\nNo tool needed."
+        assert final.tool_calls == []
+        assert final.finish_reason is None
+        assert final.protocol_tool_calls is True
+
+        session_with_call = factory.create_session(tokenizer)
+        stream_call, visible_call, stopped_call, final_call = self._run(
+            session_with_call, [1, 2, 3, 4, 5, 9, 2, 10, 8]
+        )
+
+        assert stopped_call
+        assert stream_call == visible_call == token_map[3]
+        assert final_call.tool_calls == [{"name": "read", "arguments": "{}"}]
+        assert final_call.finish_reason == "tool_calls"
+        assert final_call.protocol_tool_calls is True
+
+    @pytest.mark.parametrize("name_len", [83, 84, 101])
+    def test_long_declared_tool_header_does_not_leak_arguments(self, name_len):
+        wire_name = "workspace__" + "a" * (name_len - len("workspace__"))
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": wire_name,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"secret": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        token_map = {
+            1: " to=commentary",
+            2: "<|message|>",
+            3: "Checking.",
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: f"assistant to={wire_name}",
+            7: (
+                f'<atem:function_calls><atem:invoke name="{wire_name}">'
+                '<atem:parameter name="secret">ok</atem:parameter>'
+                "</atem:invoke></atem:function_calls>"
+            ),
+            8: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        stream, visible, stopped, final = self._run(
+            session, [1, 2, 3, 4, 5, 6, 2, 7, 8]
+        )
+
+        assert stopped
+        assert stream == visible == "Checking."
+        assert final.tool_calls == [{"name": wire_name, "arguments": '{"secret":"ok"}'}]
+        assert final.finish_reason == "tool_calls"
+        assert final.protocol_tool_calls is True
+
+    def test_unframed_atem_output_stays_unclassified(self):
+        raw = '<atem:function_calls>\n<atem:invoke name="read">'
+        token_map = {1: raw}
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        step = session.process_token(1)
+        final = session.finalize()
+
+        assert step.protocol_tool_calls is False
+        assert final.protocol_tool_calls is False
+        assert final.visible_text == raw
+        assert final.tool_calls == []
+
     def test_off_protocol_text_flushes_after_head_limit(self):
         long_text = "word " * 30  # 150 chars, no markers at all
         token_map = {1: long_text, 2: "more text"}

@@ -15556,6 +15556,7 @@ class Scheduler:
             # Only append token if not stopping due to EOS token
             new_text = ""
             stop_prefix_chars = None
+            protocol_tool_calls = False
 
             # Check if this request uses a protocol-specific output parser
             parser_session = self._get_output_parser_session(request_id)
@@ -15563,6 +15564,7 @@ class Scheduler:
             if parser_session is not None and not is_stop:
                 parser_result = parser_session.process_token(response.token)
                 new_text = parser_result.stream_text
+                protocol_tool_calls = parser_result.protocol_tool_calls
                 if parser_result.visible_text:
                     request.output_text += parser_result.visible_text
 
@@ -15696,6 +15698,7 @@ class Scheduler:
                 completion_tokens=request.num_output_tokens,
                 generated_at=output_generated_at,
                 generated_until=output_generated_at,
+                protocol_tool_calls=protocol_tool_calls,
                 cached_tokens=max(
                     0, request.cached_tokens - request.prefill_resumed_tokens
                 ),
@@ -15755,6 +15758,7 @@ class Scheduler:
                             )
                     if final_result.tool_calls:
                         output.tool_calls = final_result.tool_calls
+                    output.protocol_tool_calls = final_result.protocol_tool_calls
                     if final_result.finish_reason and output.finish_reason != "length":
                         output.finish_reason = final_result.finish_reason
                     elif (

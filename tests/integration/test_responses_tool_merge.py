@@ -61,6 +61,7 @@ class MockGenerationOutput:
         self.completion_tokens = kwargs.get("completion_tokens", 5)
         self.finish_reason = kwargs.get("finish_reason", "stop")
         self.tool_calls = kwargs.get("tool_calls", None)
+        self.protocol_tool_calls = kwargs.get("protocol_tool_calls", False)
         self.cached_tokens = kwargs.get("cached_tokens", 0)
 
 

@@ -222,6 +222,8 @@ class GenerationOutput:
     finished: bool = True
     # For tool calling (Harmony and other models)
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    # True when a protocol output parser classified this output's channels.
+    protocol_tool_calls: bool = False
     # Per-token logprobs: the new tokens when streaming, all tokens otherwise.
     logprobs: Optional[List[TokenLogprob]] = None
     # Prefix cache stats

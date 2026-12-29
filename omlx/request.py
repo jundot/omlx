@@ -456,6 +456,8 @@ class RequestOutput:
 
     # Tool calls (for Harmony and other models with tool calling support)
     tool_calls: Optional[List[Dict[str, str]]] = None
+    # True when a protocol output parser classified this output's channels.
+    protocol_tool_calls: bool = False
     # One entry per token in new_token_ids when the request asked for logprobs.
     logprobs: Optional[List[TokenLogprob]] = None
     # Prefix cache stats

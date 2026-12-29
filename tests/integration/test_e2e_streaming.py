@@ -13,10 +13,17 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import pytest
+from mlx_lm.tool_parsers import muse_spark
 
+from omlx.api.anthropic_models import MessagesRequest as AnthropicMessagesRequest
+from omlx.api.openai_models import ChatCompletionRequest
 from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import BaseEngine
-from omlx.server import stream_responses_api
+from omlx.server import (
+    stream_anthropic_messages,
+    stream_chat_completion,
+    stream_responses_api,
+)
 from omlx.server_metrics import ServerMetrics
 
 
@@ -32,6 +39,7 @@ class MockGenerationOutput:
     new_text: str = ""
     finished: bool = False
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    protocol_tool_calls: bool = False
     cached_tokens: int = 0
     generated_at: Optional[float] = None
     first_token_at: Optional[float] = None
@@ -5999,3 +6007,143 @@ async def test_responses_stream_reports_resolved_sampling():
     for name in ("response.created", "response.completed"):
         response = next(e["response"] for e in events if e["type"] == name)
         assert (response["temperature"], response["top_p"]) == (0.2, 0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+async def test_stream_protocol_tool_calls_preserves_quoted_atem_and_recovery(api):
+    quote = (
+        'Next I would run <atem:function_calls><atem:invoke name="fake">'
+        '<atem:parameter name="a">1</atem:parameter>'
+        "</atem:invoke></atem:function_calls>."
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "fake",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {"name": "read", "parameters": {"type": "object"}},
+        },
+    ]
+
+    tokenizer = MockTokenizer()
+    tokenizer.has_tool_calling = True
+    tokenizer.tool_call_start = muse_spark.tool_call_start
+    tokenizer.tool_call_end = muse_spark.tool_call_end
+    tokenizer.tool_parser = muse_spark.parse_tool_call
+    assert tokenizer.tool_parser is muse_spark.parse_tool_call
+
+    engine = MockBaseEngine()
+    engine._tokenizer = tokenizer
+
+    # 1. Framed Muse commentary quote with zero real calls stays verbatim.
+    full_text = quote + "\n\nNo tool needed."
+    engine.set_stream_outputs(
+        [
+            MockGenerationOutput(
+                text=quote,
+                new_text=quote,
+                completion_tokens=4,
+                finished=False,
+                protocol_tool_calls=True,
+            ),
+            MockGenerationOutput(
+                text=full_text,
+                new_text="\n\nNo tool needed.",
+                completion_tokens=6,
+                finished=True,
+                finish_reason="stop",
+                tool_calls=None,
+                protocol_tool_calls=True,
+            ),
+        ]
+    )
+    _, content, reasoning, calls = await _stream_thinking_channels(api, engine, tools)
+    assert content == full_text
+    assert reasoning == ""
+    assert calls == []
+
+    # 2. Framed commentary quote before a real tool call preserves quote and call.
+    engine.set_stream_outputs(
+        [
+            MockGenerationOutput(
+                text=quote,
+                new_text=quote,
+                completion_tokens=4,
+                finished=False,
+                protocol_tool_calls=True,
+            ),
+            MockGenerationOutput(
+                text=quote,
+                new_text="",
+                completion_tokens=6,
+                finished=True,
+                finish_reason="tool_calls",
+                tool_calls=[{"name": "read", "arguments": "{}"}],
+                protocol_tool_calls=True,
+            ),
+        ]
+    )
+    _, content_call, _, calls_real = await _stream_thinking_channels(api, engine, tools)
+    assert content_call == quote
+    assert calls_real == ["read"]
+
+    # 3. Unframed incomplete ATEM payload (protocol_tool_calls=False) keeps recovery.
+    unframed = '<atem:function_calls>\n<atem:invoke name="read">'
+    engine.set_stream_outputs(
+        [
+            MockGenerationOutput(
+                text=unframed,
+                new_text=unframed,
+                completion_tokens=4,
+                finished=True,
+                finish_reason="stop",
+                tool_calls=None,
+                protocol_tool_calls=False,
+            )
+        ]
+    )
+    messages = [{"role": "user", "content": "Reply OK"}]
+    if api == "chat":
+        req = ChatCompletionRequest(model="test-model", messages=messages)
+        frames = [
+            frame
+            async for frame in stream_chat_completion(
+                engine, messages, req, tools=tools
+            )
+        ]
+        events = parse_sse_events("".join(frames))
+        assert any(
+            event.get("error", {}).get("code") == "incomplete_tool_call"
+            for event in events
+        )
+    elif api == "responses":
+        req = ResponsesRequest(model="test-model", input="Reply OK")
+        frames = [
+            frame
+            async for frame in stream_responses_api(
+                engine, messages, req, store_response=False, tools=tools
+            )
+        ]
+        events = parse_sse_events("".join(frames))
+        assert any(event.get("type") == "response.failed" for event in events)
+    else:
+        req = AnthropicMessagesRequest(
+            model="test-model", messages=messages, max_tokens=64
+        )
+        frames = [
+            frame
+            async for frame in stream_anthropic_messages(
+                engine, messages, req, tools=tools
+            )
+        ]
+        events = parse_sse_events("".join(frames))
+        assert any(event.get("type") == "error" for event in events)

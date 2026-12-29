@@ -5979,13 +5979,19 @@ async def create_chat_completion(
                     engine, messages, chat_kwargs
                 ),
             )
-            cleaned_thinking = sanitize_tool_call_markup(
-                thinking_content, engine.tokenizer
+            protocol_tool_calls = output.protocol_tool_calls
+            cleaned_thinking = (
+                thinking_content
+                if protocol_tool_calls
+                else sanitize_tool_call_markup(thinking_content, engine.tokenizer)
             )
 
             # Protocol parsers can return structured tool_calls directly.
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                cleaned_text = regular_content
+            elif protocol_tool_calls:
+                tool_calls = None
                 cleaned_text = regular_content
             else:
                 extraction = extract_tool_calls_with_thinking(
@@ -7461,7 +7467,7 @@ async def stream_chat_completion(
 
                 # Emit reasoning_content delta
                 if thinking_delta:
-                    if thinking_filter:
+                    if thinking_filter and not output.protocol_tool_calls:
                         thinking_delta = thinking_filter.feed(thinking_delta)
                         # Thinking-channel calls are terminal fallback only:
                         # content-channel calls take precedence, so they cannot
@@ -7492,7 +7498,7 @@ async def stream_chat_completion(
                 # tools are present so clients see clean streamed text.
                 if content_delta:
                     ordered_segments: list[ToolCallStreamSegment] = []
-                    if tool_filter:
+                    if tool_filter and not output.protocol_tool_calls:
                         content_delta = tool_filter.feed(content_delta)
                         if stream_completed_qwen_tools:
                             ordered_segments = tool_filter.take_ordered_segments()
@@ -7607,6 +7613,7 @@ async def stream_chat_completion(
     finally:
         await _aclose_async_iterator(engine_stream)
 
+    protocol_tool_calls = bool(last_output and last_output.protocol_tool_calls)
     # Flush remaining buffered content from thinking/tool-call parsers
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
@@ -7615,7 +7622,7 @@ async def stream_chat_completion(
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
-            if thinking_filter:
+            if thinking_filter and not protocol_tool_calls:
                 thinking_delta = thinking_filter.feed(thinking_delta)
             if thinking_delta:
                 accumulated_reasoning += thinking_delta
@@ -7654,7 +7661,7 @@ async def stream_chat_completion(
                 mark_visible_delta()
                 yield event
         if content_delta:
-            if tool_filter:
+            if tool_filter and not protocol_tool_calls:
                 content_delta = tool_filter.feed(content_delta)
             if content_delta:
                 chunk = ChatCompletionChunk(
@@ -7698,7 +7705,7 @@ async def stream_chat_completion(
         # Protocol parser already extracted structured tool calls.
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
         cleaned_text = ""
-    elif has_tools:
+    elif has_tools and not protocol_tool_calls:
         # Separate thinking from content, then parse tool calls from content
         # (falls back to thinking content for small models)
         thinking_content, regular_content = extract_thinking(
@@ -7761,6 +7768,17 @@ async def stream_chat_completion(
                 event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
                 mark_visible_delta()
                 yield event
+    elif has_tools and request.response_format:
+        _, regular_content = extract_thinking(
+            accumulated_text,
+            leading_only=leading_only,
+            truncated=last_output is not None and last_output.finish_reason == "length",
+        )
+        cleaned_text, _, is_valid, error = parse_json_output(
+            regular_content, request.response_format
+        )
+        if not is_valid:
+            logger.warning(f"JSON validation failed: {error}")
 
     # Surface an unterminated paired envelope only when final parsing could not
     # recover a structured tool call. The candidate begins at the opening marker,
@@ -8153,7 +8171,7 @@ async def stream_anthropic_messages(
 
                 # Emit thinking content as thinking block
                 if thinking_delta:
-                    if thinking_filter:
+                    if thinking_filter and not output.protocol_tool_calls:
                         thinking_delta = thinking_filter.feed(thinking_delta)
                     if thinking_delta:
                         # Close any open text block before starting a new
@@ -8177,7 +8195,7 @@ async def stream_anthropic_messages(
                 # Emit regular content as text block — filter tool-call
                 # markup when a known start marker is available.
                 if content_delta:
-                    if tool_filter:
+                    if tool_filter and not output.protocol_tool_calls:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
                         # When tools are requested AND we haven't yet opened
@@ -8235,6 +8253,7 @@ async def stream_anthropic_messages(
     finally:
         await _aclose_async_iterator(engine_stream)
 
+    protocol_tool_calls = bool(last_output and last_output.protocol_tool_calls)
     # Flush remaining buffered content from thinking parser
     thinking_delta, content_delta = thinking_parser.finish(
         truncated=last_output is not None and last_output.finish_reason == "length",
@@ -8242,7 +8261,7 @@ async def stream_anthropic_messages(
         or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
     if thinking_delta:
-        if thinking_filter:
+        if thinking_filter and not protocol_tool_calls:
             thinking_delta = thinking_filter.feed(thinking_delta)
         if thinking_delta:
             if text_block_started:
@@ -8273,7 +8292,7 @@ async def stream_anthropic_messages(
                 index=block_index, thinking=remaining_thinking
             )
     if content_delta:
-        if tool_filter:
+        if tool_filter and not protocol_tool_calls:
             content_delta = tool_filter.feed(content_delta)
         if content_delta:
             if thinking_block_started and not text_block_started:
@@ -8319,7 +8338,7 @@ async def stream_anthropic_messages(
     if last_output and last_output.tool_calls:
         # Protocol parser already extracted structured tool calls.
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
-    elif kwargs.get("tools"):
+    elif kwargs.get("tools") and not protocol_tool_calls:
         # Non-Harmony: separate thinking, then parse tool calls from content
         # (falls back to thinking content for small models)
         thinking_content, regular_content = extract_thinking(
@@ -8921,13 +8940,19 @@ async def create_anthropic_message(
                     engine, messages, chat_kwargs
                 ),
             )
-            cleaned_thinking = sanitize_tool_call_markup(
-                thinking_content, engine.tokenizer
+            protocol_tool_calls = output.protocol_tool_calls
+            cleaned_thinking = (
+                thinking_content
+                if protocol_tool_calls
+                else sanitize_tool_call_markup(thinking_content, engine.tokenizer)
             )
 
             # Protocol parsers can return structured tool_calls directly.
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                cleaned_text = regular_content
+            elif protocol_tool_calls:
+                tool_calls = None
                 cleaned_text = regular_content
             else:
                 extraction = extract_tool_calls_with_thinking(
@@ -9789,12 +9814,19 @@ async def create_response(
             )
 
             # Parse tool calls
+            protocol_tool_calls = output.protocol_tool_calls
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
                 cleaned_text = regular_content
-                cleaned_thinking = sanitize_tool_call_markup(
-                    thinking_content, engine.tokenizer
+                cleaned_thinking = (
+                    thinking_content
+                    if protocol_tool_calls
+                    else sanitize_tool_call_markup(thinking_content, engine.tokenizer)
                 )
+            elif protocol_tool_calls:
+                tool_calls = None
+                cleaned_text = regular_content
+                cleaned_thinking = thinking_content
             else:
                 extraction = extract_tool_calls_with_thinking(
                     thinking_content,
@@ -10263,13 +10295,13 @@ async def stream_responses_api(
                 thinking_delta, content_delta = thinking_parser.feed(output.new_text)
 
                 if thinking_delta:
-                    if thinking_filter:
+                    if thinking_filter and not output.protocol_tool_calls:
                         thinking_delta = thinking_filter.feed(thinking_delta)
                     for ev in _emit_reasoning_delta(thinking_delta):
                         yield ev
 
                 if content_delta:
-                    if tool_filter:
+                    if tool_filter and not output.protocol_tool_calls:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
                         for ev in _emit_content_delta(content_delta):
@@ -10314,6 +10346,7 @@ async def stream_responses_api(
         stream_state.prefilling = False
         await _aclose_async_iterator(engine_stream)
 
+    protocol_tool_calls = bool(last_output and last_output.protocol_tool_calls)
     # Flush remaining content from parsers
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
@@ -10322,7 +10355,7 @@ async def stream_responses_api(
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
-            if thinking_filter:
+            if thinking_filter and not protocol_tool_calls:
                 thinking_delta = thinking_filter.feed(thinking_delta)
             for ev in _emit_reasoning_delta(thinking_delta):
                 yield ev
@@ -10331,7 +10364,7 @@ async def stream_responses_api(
             for ev in _emit_reasoning_delta(remaining_thinking):
                 yield ev
         if content_delta:
-            if tool_filter:
+            if tool_filter and not protocol_tool_calls:
                 content_delta = tool_filter.feed(content_delta)
             if content_delta:
                 for ev in _emit_content_delta(content_delta):
@@ -10350,7 +10383,7 @@ async def stream_responses_api(
     if last_output and last_output.tool_calls:
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
         cleaned_text = ""
-    elif has_tools:
+    elif has_tools and not protocol_tool_calls:
         thinking_content, regular_content = extract_thinking(
             accumulated_text,
             leading_only=leading_only,

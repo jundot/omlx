@@ -27,6 +27,7 @@ header's recipient classifies the body:
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 import logging
 import re
 from typing import Any
@@ -60,6 +61,7 @@ MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_spark"})
 _MUSE_ANSWER_AFTER_HEADER = f"{_MUSE_START}assistant to=user{_MUSE_MESSAGE}"
 _MUSE_DIRECT_HEADERS = (f" to=user{_MUSE_MESSAGE}", f"to=user{_MUSE_MESSAGE}")
 _MUSE_THINKING_HEADERS = (f" to=self{_MUSE_MESSAGE}", f"to=self{_MUSE_MESSAGE}")
+_TEXT_RECIPIENTS = frozenset({"user", "commentary"})
 
 _RECIPIENT_RE = re.compile(r"\bto=([^\s<]+)")
 
@@ -82,13 +84,37 @@ _PARAM_RE = re.compile(
 class _MuseChannelSplitter:
     """Streaming splitter for the ``<|start|>``/``<|message|>`` protocol."""
 
-    def __init__(self) -> None:
+    def __init__(self, tool_names: Collection[str] = ()) -> None:
         self._buffer = ""
         self._channel: str | None = None  # None = reading a header
         self._head = ""
         self._think_open = False
         self._after_commentary = False
+        self._saw_channel = False
+        self._had_unclassified = False
+        self._tool_headers = tuple(
+            header
+            for name in tool_names
+            if name
+            for header in (
+                f"to={name}",
+                f"to=functions.{name}",
+                *((f"to={name}.{name}",) if "." not in name else ()),
+            )
+        )
         self.stopped = False
+
+    @property
+    def protocol_classified(self) -> bool:
+        return self._saw_channel and not self._had_unclassified
+
+    def _is_declared_tool_header_prefix(self) -> bool:
+        if not self._tool_headers:
+            return False
+        head = self._head.lstrip()
+        if head.startswith("assistant"):
+            head = head[len("assistant") :].lstrip()
+        return any(header.startswith(head) for header in self._tool_headers)
 
     def _partial_suffix_len(self, text: str) -> int:
         max_len = min(len(text), max(len(m) for m in _MUSE_MARKERS) - 1)
@@ -112,9 +138,13 @@ class _MuseChannelSplitter:
         # Header: buffer until <|message|> classifies it — but bail out to
         # the text channel if it grows implausibly long (off-protocol).
         self._head += text
-        if len(self._head) > _HEAD_FLUSH_LIMIT:
+        if (
+            len(self._head) > _HEAD_FLUSH_LIMIT
+            and not self._is_declared_tool_header_prefix()
+        ):
             head, self._head = self._head, ""
             self._channel = "text"
+            self._had_unclassified = True
             return head, head
         return "", ""
 
@@ -131,6 +161,7 @@ class _MuseChannelSplitter:
     def _handle_marker(self, marker: str) -> tuple[str, str]:
         stream = visible = ""
         if marker == _MUSE_MESSAGE:
+            self._saw_channel = True
             head, self._head = self._head, ""
             match = _RECIPIENT_RE.search(head)
             recipient = match.group(1) if match else None
@@ -140,7 +171,7 @@ class _MuseChannelSplitter:
                     stream += "<think>"
                     visible += "<think>"
                     self._think_open = True
-            elif recipient is None or recipient in ("user", "commentary"):
+            elif recipient is None or recipient in _TEXT_RECIPIENTS:
                 if self._think_open:
                     # A text message after an unterminated thinking message
                     # still closes the visible thinking span.
@@ -214,6 +245,7 @@ class _MuseChannelSplitter:
         # nothing the model produced is ever dropped.
         head, self._head = self._head, ""
         if head:
+            self._had_unclassified = True
             stream += head
             visible += head
         if self._think_open:
@@ -298,15 +330,15 @@ def _extract_tool_calls(
 ) -> list[dict[str, str]]:
     """Extract ATEM tool calls from tool-channel message bodies.
 
-    Only bodies whose header recipient is neither ``self`` nor ``user`` are
-    scanned, so ATEM examples the model may quote inside reasoning are never
-    parsed as calls. The first generated message has no leading
-    ``<|start|>assistant`` (the generation prompt supplied it), so one is
-    prepended before matching. The header regex allows ``\\s*`` rather than
-    ``\\s+`` because the streaming detokenizer strips the leading space off
-    the first segment: a turn that opens directly with a tool call (common
-    right after a tool-error result) arrives as ``to=bash...``, and the
-    prepend then yields ``assistantto=bash...``.
+    Bodies directed to ``self`` or ``_TEXT_RECIPIENTS`` are skipped so quoted
+    ATEM examples inside reasoning or commentary are never parsed as calls.
+    The first generated message has no leading ``<|start|>assistant`` (the
+    generation prompt supplied it), so one is prepended before matching. The
+    header regex allows ``\\s*`` rather than ``\\s+`` because the streaming
+    detokenizer strips the leading space off the first segment: a turn that
+    opens directly with a tool call (common right after a tool-error result)
+    arrives as ``to=bash...``, and the prepend then yields
+    ``assistantto=bash...``.
     """
     schemas = _tool_param_schemas(tools)
     tool_calls: list[dict[str, str]] = []
@@ -329,7 +361,7 @@ def _extract_tool_calls(
     )
     for match in message_re.finditer(search_text):
         recipient, body = match.group(1), match.group(2)
-        if recipient in ("self", "user"):
+        if recipient == "self" or recipient in _TEXT_RECIPIENTS:
             continue
         for invoke in _INVOKE_RE.finditer(body):
             name = _normalize_tool_name(invoke.group(1), schemas)
@@ -361,7 +393,7 @@ class MuseGlimmerOutputParserSession:
         self._tokenizer = tokenizer
         self._tools = tools
         self._raw_text = ""
-        self._splitter = _MuseChannelSplitter()
+        self._splitter = _MuseChannelSplitter(tuple(_tool_param_schemas(tools)))
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
         if self._detokenizer is not None:
             self._detokenizer.reset()
@@ -377,7 +409,11 @@ class MuseGlimmerOutputParserSession:
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if self._splitter.stopped:
-            return OutputParserTokenResult(is_stop=True, record_token=False)
+            return OutputParserTokenResult(
+                is_stop=True,
+                record_token=False,
+                protocol_tool_calls=self._splitter.protocol_classified,
+            )
         decoded_text = self._decode_token(token_id)
         self._raw_text += decoded_text
         stream_text, visible_text = self._splitter.feed(decoded_text)
@@ -387,6 +423,7 @@ class MuseGlimmerOutputParserSession:
             visible_text=visible_text,
             is_stop=is_stop,
             record_token=not is_stop,
+            protocol_tool_calls=self._splitter.protocol_classified,
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
@@ -410,6 +447,7 @@ class MuseGlimmerOutputParserSession:
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            protocol_tool_calls=self._splitter.protocol_classified,
         )
 
 

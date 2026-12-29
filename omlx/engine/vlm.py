@@ -5515,6 +5515,7 @@ class VLMBatchedEngine(BaseEngine):
             completion_tokens=output.completion_tokens,
             finish_reason=output.finish_reason,
             tool_calls=output.tool_calls,
+            protocol_tool_calls=bool(getattr(output, "protocol_tool_calls", False)),
             logprobs=output.logprobs,
             cached_tokens=output.cached_tokens,
             first_token_at=output.first_token_at,
@@ -5654,6 +5655,9 @@ class VLMBatchedEngine(BaseEngine):
                     finished=output.finished,
                     finish_reason=output.finish_reason,
                     tool_calls=output.tool_calls,
+                    protocol_tool_calls=bool(
+                        getattr(output, "protocol_tool_calls", False)
+                    ),
                     logprobs=output.logprobs,
                     cached_tokens=output.cached_tokens,
                     generated_at=getattr(output, "generated_at", None),

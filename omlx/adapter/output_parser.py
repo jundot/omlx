@@ -50,6 +50,7 @@ class OutputParserTokenResult:
     visible_text: str = ""
     is_stop: bool = False
     record_token: bool | None = None
+    protocol_tool_calls: bool = False
 
 
 @dataclass
@@ -62,6 +63,7 @@ class OutputParserFinalizeResult:
     tool_calls: list[dict[str, str]] = field(default_factory=list)
     finish_reason: str | None = None
     tool_call_failed: bool = False
+    protocol_tool_calls: bool = False
 
 
 class OutputParserSession(Protocol):
