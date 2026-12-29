@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import importlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.utils.gpu_timing import faster_on_this_gpu
+
+from . import oq_a8_gs256
 from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
 from .mlx_vlm_mtp.qwen35_verify_linear import verify_is_armed
@@ -110,6 +113,8 @@ class OqA8Plan:
 
     @property
     def layout(self) -> int:
+        if self.group_size == 256:
+            return _LAYOUT_QAD
         return _layout_for_bits(self.bits)
 
 
@@ -125,6 +130,7 @@ def _act_mode_for_bits(bits: int) -> int:
 # the Q8 kernel reads Qa in checkpoint order and no permuting copy is needed.
 _LAYOUT_V8 = 0
 _LAYOUT_NATURAL = 1
+_LAYOUT_QAD = 2
 
 
 def _layout_for_bits(bits: int) -> int:
@@ -253,6 +259,75 @@ def _variant_bn(variant: int) -> int:
     return _variant_tile(variant)[1]
 
 
+def _muse_qad_wins(layers, compact) -> bool:
+    # Reusing one layer can keep its weights in cache and reverse this comparison.
+    down = [layer.mlp.down_proj for layer in layers[:4]]
+    n, words = down[0].weight.shape
+    x = mx.random.normal((512, words * 8), key=mx.random.key(0)).astype(mx.bfloat16)
+    native = stage_a(x)
+    qa, sa, ra = oq_a8_gs256.quantize(x)
+    return faster_on_this_gpu(
+        ("muse_qad_prefill", n, words, len(down)),
+        lambda: [
+            oq_a8_gs256.project(qa, sa, ra, proj.weight, *compact[id(proj)])
+            for proj in down
+        ],
+        lambda: [apply_plan(proj, native, classify_linear(proj)) for proj in down],
+        margin=1.0,
+    )
+
+
+def _prepare_muse_qad(model: nn.Module) -> None:
+    projections = []
+    for layer in model.layers:
+        for block, names in (
+            (layer.mlp, ("gate_proj", "up_proj", "down_proj")),
+            (layer.self_attn, ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")),
+        ):
+            for name in names:
+                linear = getattr(block, name)
+                plan = classify_linear(linear)
+                if (
+                    plan is None
+                    or plan.bits != 4
+                    or plan.group_size != _GROUP_SIZE
+                    or plan.packed
+                    or plan.act_mode != _ACT_MODE_ROW
+                    or linear.scales.dtype != mx.bfloat16
+                    or linear.weight.shape[1] % 32
+                    or linear.weight.shape[1] * 8 > 19968
+                ):
+                    return
+                projections.append((linear, plan))
+
+    # A GS64 repack can duplicate the original GS256 grid. Neither the
+    # checkpoint name nor the equality of scales alone establishes this.
+    matches = [
+        mx.all(t.reshape(t.shape[0], -1, 4) == t[:, ::4, None])
+        for linear, _ in projections
+        for t in (linear.scales, linear.biases)
+    ]
+    if not matches or not mx.all(mx.stack(matches)).item():
+        return
+
+    compact = {
+        id(linear): (
+            mx.contiguous(linear.scales[:, ::4].T),
+            mx.contiguous(linear.biases[:, ::4].T),
+        )
+        for linear, _ in projections
+    }
+    if not _muse_qad_wins(model.layers, compact):
+        return
+    mx.eval(list(compact.values()))
+    for linear, plan in projections:
+        object.__setattr__(linear, _PLAN_ATTR, replace(plan, group_size=256))
+        object.__setattr__(
+            linear, _PREPARED_ATTR, (linear.weight, *compact[id(linear)])
+        )
+    object.__setattr__(model, "_omlx_muse_qad", True)
+
+
 def _prepared_weights(linear: Any):
     """Cache transposed Q4/Q5 metadata; Q8 and PackedLinear are read as stored."""
     if not isinstance(linear, PackedLinear) and linear.bits == 8:
@@ -307,7 +382,9 @@ def stage_a(
     """
     from omlx.custom_kernels.quant_matmul import fast
 
-    if layout == _LAYOUT_NATURAL:
+    if layout == _LAYOUT_QAD:
+        qa, sa, ra = oq_a8_gs256.quantize(x)
+    elif layout == _LAYOUT_NATURAL:
         qa, sa, ra = fast.oq_a8_stage_a_natural(x, act_mode)
     else:
         qa, sa, ra = fast.oq_a8_stage_a_v8(x, act_mode)
@@ -330,6 +407,8 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
     from omlx.custom_kernels.quant_matmul import fast
 
     weight, scales, biases = _prepared_weights(linear)
+    if plan.layout == _LAYOUT_QAD:
+        return oq_a8_gs256.project(stage.qa, stage.sa, stage.ra, weight, scales, biases)
     return fast.oq_a8_qmm_t(
         stage.qa,
         stage.sa,
@@ -396,6 +475,10 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
     shared = stage_a(x, gate_plan.act_mode, gate_plan.layout)
     g = apply_plan(gate, shared, gate_plan)
     u = apply_plan(up, shared, up_plan)
+    if down_plan.layout == _LAYOUT_QAD and activation is _swiglu():
+        qa, sa, ra = oq_a8_gs256.quantize(g, up=u)
+        stage = StageA(qa, sa, ra, down_plan.act_mode, down_plan.layout)
+        return apply_plan(down, stage, down_plan)
     h = activation(g, u)
 
     if not _shape_eligible(h, config):
@@ -710,6 +793,8 @@ def apply_qwen35_oq_a8_patch(
     config = OqA8Config(min_tokens=floor)
 
     tagged = _tag_modules(model, config) if model is not None else 0
+    if getattr(model, "model_type", None) == "muse_glimmer":
+        _prepare_muse_qad(model)
     if model is not None:
         # The routed-expert Gate+Up follows the same per-model opt-in.
         tag_routed_a8_modules(model, floor)
