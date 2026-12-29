@@ -135,11 +135,15 @@ class RequestOutputCollector:
         # Combine new tokens
         merged_new_token_ids = existing.new_token_ids + new.new_token_ids
         merged_new_text = existing.new_text + new.new_text
+        merged_new_think_tags = new.new_think_tags
+        if existing.new_think_tags is not None:
+            merged_new_think_tags = existing.new_think_tags + (new.new_think_tags or [])
 
         return replace(
             new,
             new_token_ids=merged_new_token_ids,
             new_text=merged_new_text,
+            new_think_tags=merged_new_think_tags,
             generated_at=(
                 existing.generated_at
                 if existing.generated_at is not None

@@ -20,6 +20,7 @@ from typing import Any, Protocol
 
 from mlx_lm import tokenizer_utils
 
+from ..api.thinking import ThinkTagEvents
 from ..patches.hy_v4.tool_parser import is_hy_v4_template
 from ..utils.tokenizer import (
     create_streaming_detokenizer,
@@ -50,6 +51,8 @@ class OutputParserTokenResult:
     visible_text: str = ""
     is_stop: bool = False
     record_token: bool | None = None
+    # ThinkTagEvents for stream_text; None when the parser does not report them.
+    think_tags: list[str] | None = None
 
 
 @dataclass
@@ -62,6 +65,7 @@ class OutputParserFinalizeResult:
     tool_calls: list[dict[str, str]] = field(default_factory=list)
     finish_reason: str | None = None
     tool_call_failed: bool = False
+    think_tags: list[str] | None = None
 
 
 class OutputParserSession(Protocol):
@@ -918,6 +922,7 @@ class _InklingChannelSplitter:
         self._channel: str | None = None
         self._head = ""
         self._think_open = False
+        self.think_tags = ThinkTagEvents()
         self.stopped = False
 
     def _partial_suffix_len(self, text: str) -> int:
@@ -932,8 +937,10 @@ class _InklingChannelSplitter:
         if not text:
             return "", ""
         if self._channel in ("text", "xml"):
+            self.think_tags.add_text(text)
             return text, text
         if self._channel == "thinking":
+            self.think_tags.add_text(text)
             # Thinking flows to BOTH channels wrapped in <think> markers
             # (minimax pattern): the scheduler accumulates only
             # visible_text into request.output_text, and the API layer
@@ -949,6 +956,7 @@ class _InklingChannelSplitter:
         head, self._head = self._head, ""
         if not head:
             return "", ""
+        self.think_tags.add_text(head)
         return head, head
 
     def _handle_marker(self, marker: str) -> tuple[str, str]:
@@ -960,6 +968,7 @@ class _InklingChannelSplitter:
             if not self._think_open:
                 stream += "<think>"
                 visible += "<think>"
+                self.think_tags.add_tag()
                 self._think_open = True
             self._channel = "thinking"
         elif marker in (_INKLING_CONTENT_TEXT, _INKLING_CONTENT_XML):
@@ -971,6 +980,7 @@ class _InklingChannelSplitter:
                 # closes the visible thinking span.
                 stream += "</think>"
                 visible += "</think>"
+                self.think_tags.add_tag()
                 self._think_open = False
             self._channel = "text" if marker == _INKLING_CONTENT_TEXT else "xml"
         elif marker == _INKLING_CONTENT_TOOL_JSON:
@@ -982,6 +992,7 @@ class _InklingChannelSplitter:
             if self._channel == "thinking" and self._think_open:
                 stream += "</think>"
                 visible += "</think>"
+                self.think_tags.add_tag()
                 self._think_open = False
             s, v = self._flush_head_as_text()
             stream += s
@@ -1038,6 +1049,7 @@ class _InklingChannelSplitter:
         if self._think_open:
             stream += "</think>"
             visible += "</think>"
+            self.think_tags.add_tag()
             self._think_open = False
         return stream, visible
 
@@ -1082,6 +1094,7 @@ class InklingOutputParserSession:
             visible_text=visible_text,
             is_stop=is_stop,
             record_token=not is_stop,
+            think_tags=self._splitter.think_tags.take(),
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
@@ -1157,6 +1170,7 @@ class InklingOutputParserSession:
             finish_reason="tool_calls" if tool_calls else None,
             tool_call_failed=not tool_calls
             and _INKLING_CONTENT_TOOL_JSON in self._raw_text,
+            think_tags=self._splitter.think_tags.take(),
         )
 
 

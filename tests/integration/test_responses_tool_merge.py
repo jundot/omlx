@@ -57,6 +57,7 @@ class MockGenerationOutput:
     def __init__(self, text="Chat response.", **kwargs):
         self.text = text
         self.tokens = kwargs.get("tokens", [1, 2, 3])
+        self.think_tags = kwargs.get("think_tags", None)
         self.prompt_tokens = kwargs.get("prompt_tokens", 10)
         self.completion_tokens = kwargs.get("completion_tokens", 5)
         self.finish_reason = kwargs.get("finish_reason", "stop")

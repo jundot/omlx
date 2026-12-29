@@ -204,6 +204,7 @@ class Request:
     num_computed_tokens: int = 0
     output_token_ids: List[int] = field(default_factory=list)
     output_text: str = ""
+    think_tags: Optional[List[str]] = None
     generation_started_at: Optional[float] = None
     prefill_started_at: Optional[float] = None
     last_activity_at: Optional[float] = None
@@ -436,6 +437,10 @@ class RequestOutput:
     # Cumulative output
     output_token_ids: List[int] = field(default_factory=list)
     output_text: str = ""
+    # Real and quoted think tags in new_text and in output_text, in text order.
+    # None when the output parser does not report them.
+    new_think_tags: Optional[List[str]] = None
+    think_tags: Optional[List[str]] = None
     # Status
     finished: bool = False
     finish_reason: Optional[str] = None

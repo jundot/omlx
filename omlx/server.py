@@ -199,10 +199,13 @@ from .api.decisions import (
 from .api.decisions_models import DecisionRequest
 from .api.systemone_models import SystemOneRequest
 from .api.thinking import (
+    THINK_CLOSE_SENTINEL,
+    THINK_OPEN_SENTINEL,
     ThinkingParser,
     extract_thinking,
     leading_thinking_only,
     prompt_opens_thinking,
+    think_tag_marker,
 )
 from .api.tool_calling import (
     ToolCallExtraction,
@@ -5803,12 +5806,31 @@ async def create_chat_completion(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
+            starts_in_thinking = _chat_prompt_opens_thinking(
+                engine, messages, chat_kwargs
+            )
+            marker = think_tag_marker(
+                getattr(engine, "tokenizer", None),
+                start_in_thinking=starts_in_thinking,
+            )
+            if marker is not None:
+                raw_text = marker.feed(
+                    raw_text, output.tokens, output.think_tags
+                ) + marker.finish()
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
+                ),
+                **(
+                    {
+                        "open_tag": THINK_OPEN_SENTINEL,
+                        "close_tag": THINK_CLOSE_SENTINEL,
+                    }
+                    if marker is not None
+                    else {}
                 ),
             )
             cleaned_thinking = sanitize_tool_call_markup(
@@ -7008,11 +7030,25 @@ def _nonstream_recovery_text(
         return None, False
     # Judge the text the stream filter would see, before special tokens are
     # cleaned out of it.
+    probe_marker = think_tag_marker(
+        tokenizer, start_in_thinking=start_in_thinking
+    )
+    probe_text = output.text or ""
+    if probe_marker is not None:
+        probe_text = (
+            probe_marker.feed(probe_text, output.tokens, output.think_tags)
+            + probe_marker.finish()
+        )
     _, generated = extract_thinking(
-        output.text or "",
+        probe_text,
         truncated=output.finish_reason == "length",
         start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
+        **(
+            {"open_tag": THINK_OPEN_SENTINEL, "close_tag": THINK_CLOSE_SENTINEL}
+            if probe_marker is not None
+            else {}
+        ),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
     probe.feed(generated)
@@ -7152,9 +7188,20 @@ async def stream_chat_completion(
     except Exception as exc:
         logger.debug("Could not detect chat stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
-    thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking, leading_only=leading_only
+    think_marker = think_tag_marker(
+        getattr(engine, "tokenizer", None), start_in_thinking=start_in_thinking
     )
+    if think_marker is not None:
+        thinking_parser = ThinkingParser(
+            start_in_thinking=start_in_thinking,
+            leading_only=leading_only,
+            open_tag=THINK_OPEN_SENTINEL,
+            close_tag=THINK_CLOSE_SENTINEL,
+        )
+    else:
+        thinking_parser = ThinkingParser(
+            start_in_thinking=start_in_thinking, leading_only=leading_only
+        )
 
     def mark_visible_delta() -> None:
         nonlocal first_visible_time
@@ -7266,11 +7313,21 @@ async def stream_chat_completion(
                 # same-output raw envelope from racing its structured result.
                 stream_completed_qwen_tools = False
                 stream_tool_sequence_safe = False
-            if output.new_text:
-                accumulated_text += output.new_text
+            if output.new_text or output.tokens:
+                marked_text = (
+                    think_marker.feed(
+                        output.new_text or "", output.tokens, output.think_tags
+                    )
+                    if think_marker is not None
+                    else output.new_text
+                )
+            else:
+                marked_text = ""
+            if marked_text:
+                accumulated_text += marked_text
 
-            if stream_content and output.new_text:
-                thinking_delta, content_delta = thinking_parser.feed(output.new_text)
+            if stream_content and marked_text:
+                thinking_delta, content_delta = thinking_parser.feed(marked_text)
 
                 # Emit reasoning_content delta
                 if thinking_delta:
@@ -7420,13 +7477,24 @@ async def stream_chat_completion(
     finally:
         await _aclose_async_iterator(engine_stream)
 
+    # A think-tag prefix the marker held as a possible tag is literal text once
+    # the stream ends: route it through the parser like any other chunk so it
+    # lands in the channel the stream was in.
+    marker_tail = think_marker.finish() if think_marker is not None else ""
+    accumulated_text += marker_tail
+
     # Flush remaining buffered content from thinking/tool-call parsers
     if stream_content:
+        feed_thinking, feed_content = (
+            thinking_parser.feed(marker_tail) if marker_tail else ("", "")
+        )
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
+        thinking_delta = feed_thinking + thinking_delta
+        content_delta = feed_content + content_delta
         if thinking_delta:
             if thinking_filter:
                 thinking_delta = thinking_filter.feed(thinking_delta)
@@ -7518,6 +7586,11 @@ async def stream_chat_completion(
             accumulated_text,
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
+            **(
+                {"open_tag": THINK_OPEN_SENTINEL, "close_tag": THINK_CLOSE_SENTINEL}
+                if think_marker is not None
+                else {}
+            ),
         )
         extraction = extract_tool_calls_with_thinking(
             thinking_content,
@@ -7887,9 +7960,20 @@ async def stream_anthropic_messages(
     except Exception as exc:
         logger.debug("Could not detect Anthropic stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
-    thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking, leading_only=leading_only
+    think_marker = think_tag_marker(
+        getattr(engine, "tokenizer", None), start_in_thinking=start_in_thinking
     )
+    if think_marker is not None:
+        thinking_parser = ThinkingParser(
+            start_in_thinking=start_in_thinking,
+            leading_only=leading_only,
+            open_tag=THINK_OPEN_SENTINEL,
+            close_tag=THINK_CLOSE_SENTINEL,
+        )
+    else:
+        thinking_parser = ThinkingParser(
+            start_in_thinking=start_in_thinking, leading_only=leading_only
+        )
     thinking_block_started = False
     text_block_started = False
     block_index = 0
@@ -7960,9 +8044,19 @@ async def stream_anthropic_messages(
             if first_token_time is None and output.new_text:
                 first_token_time = time.perf_counter()
 
-            if output.new_text:
-                accumulated_text += output.new_text
-                thinking_delta, content_delta = thinking_parser.feed(output.new_text)
+            if output.new_text or output.tokens:
+                marked_text = (
+                    think_marker.feed(
+                        output.new_text or "", output.tokens, output.think_tags
+                    )
+                    if think_marker is not None
+                    else output.new_text
+                )
+            else:
+                marked_text = ""
+            if marked_text:
+                accumulated_text += marked_text
+                thinking_delta, content_delta = thinking_parser.feed(marked_text)
 
                 # Emit thinking content as thinking block
                 if thinking_delta:
@@ -8048,12 +8142,23 @@ async def stream_anthropic_messages(
     finally:
         await _aclose_async_iterator(engine_stream)
 
+    # A think-tag prefix the marker held as a possible tag is literal text once
+    # the stream ends: route it through the parser like any other chunk so it
+    # lands in the channel the stream was in.
+    marker_tail = think_marker.finish() if think_marker is not None else ""
+    accumulated_text += marker_tail
+    feed_thinking, feed_content = (
+        thinking_parser.feed(marker_tail) if marker_tail else ("", "")
+    )
+
     # Flush remaining buffered content from thinking parser
     thinking_delta, content_delta = thinking_parser.finish(
         truncated=last_output is not None and last_output.finish_reason == "length",
         has_tool_calls=bool(last_output and last_output.tool_calls)
         or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
+    thinking_delta = feed_thinking + thinking_delta
+    content_delta = feed_content + content_delta
     if thinking_delta:
         if thinking_filter:
             thinking_delta = thinking_filter.feed(thinking_delta)
@@ -8139,6 +8244,11 @@ async def stream_anthropic_messages(
             accumulated_text,
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
+            **(
+                {"open_tag": THINK_OPEN_SENTINEL, "close_tag": THINK_CLOSE_SENTINEL}
+                if think_marker is not None
+                else {}
+            ),
         )
         extraction = extract_tool_calls_with_thinking(
             thinking_content,
@@ -8726,12 +8836,31 @@ async def create_anthropic_message(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
+            starts_in_thinking = _chat_prompt_opens_thinking(
+                engine, messages, chat_kwargs
+            )
+            marker = think_tag_marker(
+                getattr(engine, "tokenizer", None),
+                start_in_thinking=starts_in_thinking,
+            )
+            if marker is not None:
+                raw_text = marker.feed(
+                    raw_text, output.tokens, output.think_tags
+                ) + marker.finish()
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
+                ),
+                **(
+                    {
+                        "open_tag": THINK_OPEN_SENTINEL,
+                        "close_tag": THINK_CLOSE_SENTINEL,
+                    }
+                    if marker is not None
+                    else {}
                 ),
             )
             cleaned_thinking = sanitize_tool_call_markup(
@@ -9592,12 +9721,31 @@ async def create_response(
 
             # Process output text
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
+            starts_in_thinking = _chat_prompt_opens_thinking(
+                engine, messages, chat_kwargs
+            )
+            marker = think_tag_marker(
+                getattr(engine, "tokenizer", None),
+                start_in_thinking=starts_in_thinking,
+            )
+            if marker is not None:
+                raw_text = marker.feed(
+                    raw_text, output.tokens, output.think_tags
+                ) + marker.finish()
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
+                ),
+                **(
+                    {
+                        "open_tag": THINK_OPEN_SENTINEL,
+                        "close_tag": THINK_CLOSE_SENTINEL,
+                    }
+                    if marker is not None
+                    else {}
                 ),
             )
 
@@ -9780,9 +9928,20 @@ async def stream_responses_api(
     except Exception as exc:
         logger.debug("Could not detect Responses stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
-    thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking, leading_only=leading_only
+    think_marker = think_tag_marker(
+        getattr(engine, "tokenizer", None), start_in_thinking=start_in_thinking
     )
+    if think_marker is not None:
+        thinking_parser = ThinkingParser(
+            start_in_thinking=start_in_thinking,
+            leading_only=leading_only,
+            open_tag=THINK_OPEN_SENTINEL,
+            close_tag=THINK_CLOSE_SENTINEL,
+        )
+    else:
+        thinking_parser = ThinkingParser(
+            start_in_thinking=start_in_thinking, leading_only=leading_only
+        )
     stream_state = stream_state or _ResponsesStreamState()
     seq = 0
 
@@ -10069,11 +10228,21 @@ async def stream_responses_api(
                 ):
                     first_token_time = time.perf_counter()
             last_output = output
-            if output.new_text:
-                accumulated_text += output.new_text
+            if output.new_text or output.tokens:
+                marked_text = (
+                    think_marker.feed(
+                        output.new_text or "", output.tokens, output.think_tags
+                    )
+                    if think_marker is not None
+                    else output.new_text
+                )
+            else:
+                marked_text = ""
+            if marked_text:
+                accumulated_text += marked_text
 
-            if stream_content and output.new_text:
-                thinking_delta, content_delta = thinking_parser.feed(output.new_text)
+            if stream_content and marked_text:
+                thinking_delta, content_delta = thinking_parser.feed(marked_text)
 
                 if thinking_delta:
                     if thinking_filter:
@@ -10127,13 +10296,24 @@ async def stream_responses_api(
         stream_state.prefilling = False
         await _aclose_async_iterator(engine_stream)
 
+    # A think-tag prefix the marker held as a possible tag is literal text once
+    # the stream ends: route it through the parser like any other chunk so it
+    # lands in the channel the stream was in.
+    marker_tail = think_marker.finish() if think_marker is not None else ""
+    accumulated_text += marker_tail
+
     # Flush remaining content from parsers
     if stream_content:
+        feed_thinking, feed_content = (
+            thinking_parser.feed(marker_tail) if marker_tail else ("", "")
+        )
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
+        thinking_delta = feed_thinking + thinking_delta
+        content_delta = feed_content + content_delta
         if thinking_delta:
             if thinking_filter:
                 thinking_delta = thinking_filter.feed(thinking_delta)
@@ -10168,6 +10348,11 @@ async def stream_responses_api(
             accumulated_text,
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
+            **(
+                {"open_tag": THINK_OPEN_SENTINEL, "close_tag": THINK_CLOSE_SENTINEL}
+                if think_marker is not None
+                else {}
+            ),
         )
         extraction = extract_tool_calls_with_thinking(
             thinking_content,
@@ -10199,6 +10384,11 @@ async def stream_responses_api(
             accumulated_text,
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
+            **(
+                {"open_tag": THINK_OPEN_SENTINEL, "close_tag": THINK_CLOSE_SENTINEL}
+                if think_marker is not None
+                else {}
+            ),
         )
         cleaned_text = clean_special_tokens(regular_content, engine.tokenizer) if regular_content else ""
 
