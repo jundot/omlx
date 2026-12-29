@@ -4,6 +4,7 @@
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -94,11 +95,10 @@ class TestBoundarySnapshotSSDStore:
             time.sleep(0.02)
         raise AssertionError(f"snapshot was not written: {file_path}")
 
-    def test_snapshot_releases_buffer_before_waking_prefill(self):
-        import weakref
-
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_snapshot_releases_buffer_before_waking_prefill(self, cancelled):
+        self.store._CLEANUP_REQUEST_TIMEOUT_S = 0.01
         extracted = _make_extracted()
-        # A strided source and BF16 share the same ownership and disk format.
         extracted[1]["state"] = (
             mx.arange(48, dtype=mx.float32).reshape(3, 16)[:, ::2],
             extracted[1]["state"][1],
@@ -107,24 +107,22 @@ class TestBoundarySnapshotSSDStore:
             assert self.store.save(
                 "edge", 2048, [MagicMock()], lambda _: (extracted, None)
             )
-            with self.store._pending_lock:
-                pending = self.store._pending_writes[("edge", 2048)]
-                raws = [entry[0] for entry in pending["tensors_raw"].values()]
-                assert all(isinstance(raw, memoryview) and raw.readonly for raw in raws)
-                assert all(raw.obj is raws[0].obj for raw in raws)
-                mapped = weakref.ref(raws[0].obj)
-                size = sum(map(len, raws))
-                del raws
-            assert self.store.pending_bytes == size
-            assert not self.store.wait_for_release(size + 1, timeout=1)
+            pending = self.store._pending_writes[("edge", 2048)]
+            mapped = weakref.ref(next(iter(pending["tensors_raw"].values()))[0].obj)
+            size = self.store.pending_bytes
+            assert not self.store.wait_for_release(size + 1, timeout=5)
             assert not self.store.wait_for_release(size, timeout=0)
-            before = self.store.load("edge", 2048)
+            loaded = [self.store.load("edge", 2048)]
+            if cancelled:
+                self.store.cleanup_request("edge")
         assert (
             self.store.wait_for_release(size, timeout=5) or not self.store.pending_bytes
         )
         assert mapped() is None
-        for loaded in (before, self.store.load("edge", 2048)):
-            for actual, expected in zip(loaded[1]["state"], extracted[1]["state"]):
+        if not cancelled:
+            loaded.append(self.store.load("edge", 2048))
+        for snapshot in loaded:
+            for actual, expected in zip(snapshot[1]["state"], extracted[1]["state"]):
                 assert actual.dtype == expected.dtype
                 assert mx.array_equal(actual, expected).item()
 
@@ -149,19 +147,6 @@ class TestBoundarySnapshotSSDStore:
         assert len(state) == 2
         assert state[0].shape == (1, 3, 16)
         assert state[1].shape == (1, 4, 8, 12)
-
-    def test_snapshot_mapping_failure_keeps_original_format(self):
-        from unittest.mock import patch
-
-        extracted = _make_extracted()
-        expected, metadata = self.store._serialize_extracted(extracted, "edge", 2048)
-        with patch("omlx.cache.boundary_snapshot_store.mmap") as mapping:
-            mapping.mmap.side_effect = OSError("out of mappings")
-            actual, fallback = self.store._serialize_extracted(extracted, "edge", 2048)
-        mapping.mmap.assert_called_once()
-        assert all(isinstance(entry[0], bytes) for entry in actual.values())
-        assert actual == expected
-        assert fallback == metadata
 
     def test_has_returns_true_after_save(self):
         self.store.save("req-1", 2048, [MagicMock()], _mock_extract_cache_states)

@@ -984,7 +984,7 @@ _ST_DTYPE_TO_NP = {
 def _extract_tensor_bytes(
     arr: mx.array, *, destination: memoryview | None = None
 ) -> tuple[bytes | memoryview, str, list[int]]:
-    """Copy an mx.array into owned bytes or a slice of a snapshot buffer.
+    """Extract raw bytes from an mx.array.
 
     Materialize the array at this last-mile boundary before touching the
     Python buffer protocol. ``store_cache`` may create lazy block slices,
@@ -998,7 +998,6 @@ def _extract_tensor_bytes(
 
     Args:
         arr: MLX array to serialize.
-        destination: Optional byte slice with space for exactly this tensor.
 
     Returns:
         Tuple of (raw_bytes, safetensors_dtype_string, shape_list).

@@ -128,17 +128,13 @@ async def _run_scheduler_preflight_with_cleanup_retry(
         )
         now = time.monotonic()
         if cleanup_pending:
-            # A finished request may still own a large KV cache while its
-            # asynchronous store runs. Keep the normal settling window from
-            # the last pending store, bounded by one admission stall timeout.
-            # Deferred Metal clears alone retain the original deadline.
-            timeout = getattr(scheduler, "route_preflight_store_timeout_s", None)
-            budget = timeout() if callable(timeout) else None
-            if isinstance(budget, (int, float)) and budget > 0:
-                deadline = max(
-                    deadline,
-                    min(started + budget, now + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S),
-                )
+            deadline = max(
+                deadline,
+                min(
+                    started + scheduler.route_preflight_store_timeout_s(),
+                    now + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S,
+                ),
+            )
         if cleanup_pending and now < deadline:
             if not waited_for_cleanup:
                 waited_for_cleanup = True

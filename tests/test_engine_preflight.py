@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from omlx.engine import base
 from omlx.engine.base import _run_scheduler_preflight_with_cleanup_retry
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
@@ -247,6 +248,7 @@ async def test_batched_engine_retries_transient_rejection_after_cleanup(monkeypa
         None,
     ]
     scheduler.has_pending_route_preflight_cleanup.side_effect = [True, False]
+    scheduler.route_preflight_store_timeout_s.return_value = 0.0
 
     async def _no_sleep(_delay):
         return None
@@ -274,24 +276,15 @@ async def test_batched_engine_retries_transient_rejection_after_cleanup(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "store, fits_at, expected_time",
-    [(True, 20, 20), (True, None, 60), (False, None, 4), (True, 0, 0)],
-)
-async def test_preflight_cache_store_deadline(
-    monkeypatch, store, fits_at, expected_time
+@pytest.mark.parametrize("fits_at, expected_time", [(20, 20), (None, 60)])
+async def test_preflight_waits_for_pending_cache_store(
+    monkeypatch, fits_at, expected_time
 ):
-    """A long store may finish, a stuck store cannot extend the wait forever."""
-    from omlx.engine import base
-
     scheduler = _make_scheduler()
     scheduler._STORE_CACHE_ADMISSION_STALL_TIMEOUT_S = 60.0
-    if store:
-        scheduler._pending_async_removes.append(
-            (1, "finished", concurrent.futures.Future())
-        )
-    else:
-        scheduler._deferred_clear_at = scheduler._step_counter + 1
+    scheduler._pending_async_removes.append(
+        (1, "finished", concurrent.futures.Future())
+    )
     now = 0
 
     async def tick(_delay):

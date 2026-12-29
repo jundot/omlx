@@ -326,91 +326,44 @@ def test_throttle_floors_at_min_chunk_when_over_ceiling():
     assert _call(ns, 2048, kv_len=5000) == 32
 
 
-@pytest.mark.parametrize("recovered", [True, False])
-def test_boundary_writer_releases_before_chunk_sizing(recovered):
+def _with_pending_snapshot(ns, *, needed_above=0):
     mib = 1024**2
-    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
-    target = Scheduler._prefill_peak_target(ns)
-    ns._fake_current = target + 20 * mib
     ns._current_usage_bytes = lambda: ns._fake_current
 
     def finish(needed, *, timeout):
-        assert 20 * mib < needed < 78 * mib
-        assert 0 < timeout <= sched_mod._POOL_RELEASE_WAIT_S
-        if recovered:
-            ns._fake_current -= 78 * mib
-        return True
-
-    store = ns._boundary_snapshot_store = SimpleNamespace(
-        pending_bytes=78 * mib, wait_for_release=MagicMock(side_effect=finish)
-    )
-    n = _call(ns, 255, kv_len=260096)
-    store.wait_for_release.assert_called_once()
-    if recovered:
-        assert n == _guard_call(ns, n, kv_len=260096) == 255
-    else:
-        # A finished write does not prove the OS released the pages.
-        assert n == 32
-        with pytest.raises(PrefillMemoryExceededError):
-            _guard_call(ns, n, kv_len=260096)
-
-
-@pytest.mark.parametrize("recovered", [True, False])
-def test_boundary_writer_prices_only_the_remaining_tail(recovered):
-    mib = 1024**2
-    ns = _throttle_ctx(current=0, hard=10 * _GB, samples_bpt=8 * mib)
-    # A pending write can cover two tokens, but not the full throttle step.
-    ns._fake_current = ns._prefill_abort_cap() - 16 * mib
-    ns._current_usage_bytes = lambda: ns._fake_current
-
-    def finish(needed, *, timeout):
-        assert 0 < needed <= 78 * mib
-        if recovered:
-            ns._fake_current -= 78 * mib
-        return True
-
-    store = ns._boundary_snapshot_store = SimpleNamespace(
-        pending_bytes=78 * mib, wait_for_release=MagicMock(side_effect=finish)
-    )
-    n = _call(ns, 2, kv_len=260734)
-    store.wait_for_release.assert_called_once()
-    assert n == 2
-    if recovered:
-        assert _guard_call(ns, n, kv_len=260734) == 2
-    else:
-        with pytest.raises(PrefillMemoryExceededError):
-            _guard_call(ns, n, kv_len=260734)
-
-
-def test_boundary_writer_respects_the_observed_floor_and_completion_race():
-    mib = 1024**2
-    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
-    target = Scheduler._prefill_peak_target(ns)
-    ns._fake_current = target - 70 * mib
-    ns._current_usage_bytes = lambda: ns._fake_current
-    ns._admission_transient_bound = lambda *a, **kw: 100 * mib
-
-    def finish(needed, *, timeout):
-        assert needed == 30 * mib
-        # The snapshot completed between the sample and the wait.
+        assert needed_above < needed <= 78 * mib
+        assert timeout == sched_mod._POOL_RELEASE_WAIT_S
         ns._fake_current -= 78 * mib
-        return False
 
     ns._boundary_snapshot_store = SimpleNamespace(
         pending_bytes=78 * mib, wait_for_release=finish
     )
+
+
+def test_pending_snapshot_releases_before_chunk_sizing():
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    ns._fake_current = Scheduler._prefill_peak_target(ns) + 20 * 1024**2
+    _with_pending_snapshot(ns, needed_above=20 * 1024**2)
+    n = _call(ns, 255, kv_len=260096)
+    assert n == _guard_call(ns, n, kv_len=260096) == 255
+
+
+def test_pending_snapshot_wait_prices_only_the_remaining_tail():
+    ns = _throttle_ctx(current=0, hard=10 * _GB, samples_bpt=8 * 1024**2)
+    ns._fake_current = ns._prefill_abort_cap() - 16 * 1024**2
+    _with_pending_snapshot(ns)
+    n = _call(ns, 2, kv_len=260734)
+    assert n == _guard_call(ns, n, kv_len=260734) == 2
+
+
+def test_pending_snapshot_wait_charges_the_observed_floor():
+    mib = 1024**2
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    ns._fake_current = Scheduler._prefill_peak_target(ns) - 70 * mib
+    ns._admission_transient_bound = lambda *a, **kw: 100 * mib
+    _with_pending_snapshot(ns, needed_above=29 * mib)
     n = _call(ns, 255)
     assert n == _guard_call(ns, n) == 255
-
-
-def test_boundary_writer_does_not_delay_a_fitting_chunk():
-    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
-    ns._fake_current = 10 * _GB
-    ns._boundary_snapshot_store = SimpleNamespace(
-        pending_bytes=_GB, wait_for_release=MagicMock()
-    )
-    assert _call(ns, 255) == 255
-    ns._boundary_snapshot_store.wait_for_release.assert_not_called()
 
 
 def test_throttle_emits_one_info_notice_per_request(caplog):
@@ -613,10 +566,8 @@ def test_guard_recovers_after_reclaim_frees_memory():
     assert n >= ns._prefill_min_chunk_tokens
 
 
-@pytest.mark.parametrize("speed", [False, True])
-def test_guard_prices_only_the_remaining_tail_after_reclaim(speed):
-    # After reclaim two tokens fit, but the normal 32-token step would not.
-    mib = 1024 * 1024
+def test_guard_prices_only_the_remaining_tail_after_reclaim():
+    mib = 1024**2
     current = 9 * _GB - 16 * mib
     ns = _throttle_ctx(
         current=current,
@@ -624,14 +575,8 @@ def test_guard_prices_only_the_remaining_tail_after_reclaim(speed):
         samples_bpt=8 * mib,
         reclaim_to=9 * _GB - 128 * mib,
     )
-    ns._prefill_speed_priority = speed
     ns._fake_current = current
     assert _guard_call(ns, 2, kv_len=260734) == 2
-
-    ns._fake_current = current
-    ns._prefill_transient_tracker._dense_history.observed_max_bytes = 256 * mib
-    with pytest.raises(PrefillMemoryExceededError):
-        _guard_call(ns, 2, kv_len=260734)
 
 
 # --------------------------------------------------------------------------

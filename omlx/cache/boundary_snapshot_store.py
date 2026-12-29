@@ -594,7 +594,7 @@ class BoundarySnapshotSSDStore:
         """Wait only if outstanding writes can cover the prefill shortfall."""
         with self._pending_cond:
             remaining = self._pending_bytes - needed
-            if needed <= 0 or remaining < 0:
+            if remaining < 0:
                 return False
             return self._pending_cond.wait_for(
                 lambda: self._pending_bytes <= remaining, timeout=timeout
@@ -934,6 +934,7 @@ class BoundarySnapshotSSDStore:
         if pending.get("reservation_released", False):
             return
         pending["reservation_released"] = True
+        pending.pop("tensors_raw", None)
         self._pending_bytes = max(
             0, self._pending_bytes - int(pending.get("raw_size", 0))
         )
@@ -1240,9 +1241,6 @@ class BoundarySnapshotSSDStore:
                     pending,
                     release_reservation=False,
                 )
-                # The queue item still owns this dict when the waiter wakes.
-                # Drop its mapping before advertising the released bytes.
-                pending.pop("tensors_raw", None)
                 self._release_pending_reservation_locked(pending)
             if removed and (
                 not self._is_safe_snapshot_path(file_path)
@@ -1376,21 +1374,16 @@ class BoundarySnapshotSSDStore:
         if arrays:
             mx.eval(*arrays.values())
 
-        # One private mapping per snapshot. Its last slice returns the pages
-        # to the OS even when malloc would retain the individual tensor copies.
-        size = sum(arr.nbytes for arr in arrays.values())
-        buffer = None
-        if size:
-            try:
-                buffer = memoryview(mmap.mmap(-1, size, access=mmap.ACCESS_COPY))
-            except (OSError, OverflowError, ValueError, MemoryError):
-                logger.debug("Snapshot mapping unavailable, copying to bytes")
+        # macOS: freed malloc pages stay in phys_footprint, unmapped pages do not.
+        size = max(1, sum(arr.nbytes for arr in arrays.values()))
+        buffer = memoryview(mmap.mmap(-1, size, access=mmap.ACCESS_COPY))
         offset = 0
         tensors_raw = {}
         for name, arr in arrays.items():
             end = offset + arr.nbytes
-            dest = buffer[offset:end] if buffer is not None else None
-            tensors_raw[name] = _extract_tensor_bytes(arr, destination=dest)
+            tensors_raw[name] = _extract_tensor_bytes(
+                arr, destination=buffer[offset:end]
+            )
             offset = end
 
         metadata = {
