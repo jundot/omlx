@@ -549,6 +549,62 @@ def enforce_mongrel_kv_thinking_disabled(
                     f"MongrelKV pages cannot be combined with chat_template_kwargs.{bkey}",
                     field="chat_template_kwargs",
                 )
+        ct_thinking = ctk_src.get("thinking")
+        if ct_thinking is not None and ct_thinking is not False:
+            if isinstance(ct_thinking, Mapping):
+                tt = ct_thinking.get("type")
+                if not isinstance(tt, str) or tt.strip().lower() != "disabled":
+                    raise InvalidRequestError(
+                        "MongrelKV pages require chat_template_kwargs.thinking disabled",
+                        field="chat_template_kwargs",
+                    )
+                if ct_thinking.get("budget_tokens") is not None:
+                    raise InvalidRequestError(
+                        "MongrelKV pages cannot be combined with chat_template_kwargs.thinking.budget_tokens",
+                        field="chat_template_kwargs",
+                    )
+            else:
+                raise InvalidRequestError(
+                    "MongrelKV pages require chat_template_kwargs.thinking disabled",
+                    field="chat_template_kwargs",
+                )
+        ct_reasoning = ctk_src.get("reasoning")
+        if ct_reasoning is not None and ct_reasoning is not False:
+            if isinstance(ct_reasoning, Mapping):
+                if (
+                    not ct_reasoning
+                    or ct_reasoning.get("enabled") not in (None, False)
+                    or ct_reasoning.get("max_tokens") is not None
+                    or ct_reasoning.get("budget_tokens") is not None
+                    or (
+                        ct_reasoning.get("effort") is not None
+                        and (
+                            not isinstance(ct_reasoning.get("effort"), str)
+                            or ct_reasoning.get("effort").strip().lower()
+                            not in _DISABLED_EFFORTS
+                        )
+                    )
+                ):
+                    raise InvalidRequestError(
+                        "MongrelKV pages require chat_template_kwargs.reasoning disabled",
+                        field="chat_template_kwargs",
+                    )
+            else:
+                raise InvalidRequestError(
+                    "MongrelKV pages require chat_template_kwargs.reasoning disabled",
+                    field="chat_template_kwargs",
+                )
+        ct_oc = ctk_src.get("output_config")
+        if isinstance(ct_oc, Mapping):
+            oc_eff = ct_oc.get("effort")
+            if oc_eff is not None and (
+                not isinstance(oc_eff, str)
+                or oc_eff.strip().lower() not in _DISABLED_EFFORTS
+            ):
+                raise InvalidRequestError(
+                    "MongrelKV pages require chat_template_kwargs.output_config.effort disabled",
+                    field="chat_template_kwargs",
+                )
 
     if engine_enable_thinking is True and not ct_explicit_false:
         raise InvalidRequestError(
@@ -932,11 +988,17 @@ def _infer_layer_rope_params(
         raise MongrelKVCompatibilityError(
             f"Layer {layer_idx} has no attention module for RoPE rebasing"
         )
+    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
+    model_type = str(
+        getattr(model, "model_type", "")
+        or getattr(cfg, "model_type", "")
+        or ""
+    ).lower()
+    if model_type in ("nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni"):
+        return 0, 10000.0, "none", 1.0
     rope = getattr(attn, "rope", None)
     if rope is None:
-        return 0, 10000.0, "proportional", 1.0
-
-    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
+        return 0, 10000.0, "none", 1.0
     if getattr(attn, "k_norm_after_rope", False) or (
         cfg is not None and getattr(cfg, "has_k_norm_after_rope", False)
     ):

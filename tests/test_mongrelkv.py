@@ -2074,6 +2074,94 @@ class TestOMLXMongrelKV(unittest.TestCase):
         finally:
             omlx_server._server_state.engine_pool = old_pool
 
+    def test_pr_review_nested_thinking_pure_nope_and_kept_turn_cache_isolation(self):
+        """Regression tests for nested chat_template_kwargs thinking, pure-NoPE, and _KeptTurnCache."""
+        from omlx.mongrelkv import (
+            _infer_layer_rope_params,
+            enforce_mongrel_kv_thinking_disabled,
+        )
+
+        # 1. Nested chat_template_kwargs.{thinking,reasoning,output_config} MUST fail closed.
+        for bad_req in (
+            {"chat_template_kwargs": {"thinking": {"type": "enabled"}}},
+            {"chat_template_kwargs": {"thinking": {"type": "disabled", "budget_tokens": 64}}},
+            {"chat_template_kwargs": {"thinking": True}},
+            {"chat_template_kwargs": {"reasoning": {}}},
+            {"chat_template_kwargs": {"reasoning": {"enabled": True}}},
+            {"chat_template_kwargs": {"reasoning": {"effort": "high"}}},
+            {"chat_template_kwargs": {"reasoning": {"budget_tokens": 128}}},
+            {"chat_template_kwargs": {"output_config": {"effort": "medium"}}},
+        ):
+            with self.assertRaises(InvalidRequestError, msg=f"Failed to reject {bad_req}"):
+                enforce_mongrel_kv_thinking_disabled(bad_req)
+
+        # Explicitly disabled nested forms remain permitted.
+        enforce_mongrel_kv_thinking_disabled(
+            {
+                "chat_template_kwargs": {
+                    "enable_thinking": False,
+                    "thinking": {"type": "disabled"},
+                    "reasoning": {"enabled": False, "effort": "none"},
+                    "output_config": {"effort": "none"},
+                }
+            }
+        )
+
+        # 2. Pure-NoPE Nemotron-H MUST return rope_dim=0, rope_type="none" regardless
+        #    of any stray partial_rotary_factor on model args.
+        nope_model = SimpleNamespace(
+            model_type="nemotron_h",
+            args=SimpleNamespace(
+                model_type="nemotron_h",
+                partial_rotary_factor=0.5,
+                rope_parameters={
+                    "rope_type": "default",
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.5,
+                },
+            ),
+            layers=[
+                SimpleNamespace(
+                    mixer=SimpleNamespace(
+                        config=SimpleNamespace(
+                            model_type="nemotron_h",
+                            partial_rotary_factor=0.5,
+                        ),
+                        rope=SimpleNamespace(dims=32),
+                    )
+                )
+            ],
+        )
+        self.assertEqual(
+            _infer_layer_rope_params(nope_model, 0, 64),
+            (0, 10000.0, "none", 1.0),
+        )
+
+        # 3. Upstream _KeptTurnCache MUST never store or serve a MongrelKV request.
+        sched = Scheduler.__new__(Scheduler)
+        sched._kept_turn_cache = None
+        sched.waiting = []
+        sched.prefilling = []
+        sched.running = {}
+        mk_req = Request(
+            request_id="mk-kept-1",
+            prompt="hi",
+            prompt_token_ids=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_tokens=4),
+            mongrel_kv=SimpleNamespace(cache_salt="mk:salt"),
+        )
+        kv = KVCache()
+        kv.keys = mx.zeros((1, 2, 4, 8), dtype=mx.float32)
+        kv.values = mx.zeros((1, 2, 4, 8), dtype=mx.float32)
+        kv.offset = 4
+        sched._keep_turn_cache({"mk-kept-1"}, mk_req, [1, 2, 3, 4], [{}], [kv])
+        self.assertIsNone(sched._kept_turn_cache)
+
+        sched._kept_turn_cache = SimpleNamespace(
+            tokens=[1, 2, 3], keys=[1, 2, 3], layers=[(kv, None)]
+        )
+        self.assertFalse(sched._kept_turn_cache_serves(mk_req))
+
 
 if __name__ == "__main__":
     unittest.main()
