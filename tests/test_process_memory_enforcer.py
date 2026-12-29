@@ -3273,6 +3273,26 @@ class TestPressureReclaimGrace:
         enforcer._engine_pool._find_lru_victim.return_value = None
         return engine
 
+    @pytest.mark.parametrize("hard_threshold", [1.0, 1.2])
+    @pytest.mark.asyncio
+    async def test_kept_turn_cache_goes_before_an_idle_model(
+        self, enforcer, hard_threshold
+    ):
+        enforcer._hard_threshold = hard_threshold
+        engine = MagicMock()
+        engine.scheduler.holds_kept_turn_cache = True
+        pool = enforcer._engine_pool
+        pool._entries = {"idle": _make_entry("idle", engine=engine)}
+        pool._find_lru_victim.return_value = "idle"
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(enforcer, "_current_usage_bytes", return_value=11 * 1024**3),
+        ):
+            mock_mx.get_cache_memory.return_value = 0
+            await enforcer._check_and_enforce()
+        engine.scheduler.request_pressure_reclaim.assert_called_once()
+        pool._unload_engine.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_dynamic_dip_reclaims_below_stable_abort_cap(self, enforcer):
         engine = self._busy_setup(enforcer)

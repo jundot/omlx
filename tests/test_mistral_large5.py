@@ -2576,11 +2576,6 @@ class _SpaceTok:
 
 
 def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: bool):
-    """Run rounds of two conversations' turns, each round's turns together.
-
-    Returns (conversation, cached, output) per turn and the token counts
-    that were rebuilt from stored blocks.
-    """
     sched = Scheduler(
         VLMModelAdapter(model),
         _SpaceTok(),
@@ -2638,12 +2633,8 @@ def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: 
 @pytest.mark.parametrize(
     ("rounds", "kept_turns"),
     [
-        # One conversation: every follow-up turn takes the kept cache.
         ([[0], [0], [0]], 2),
-        # Another conversation's request in between releases it.
         ([[0], [0], [1], [0]], 1),
-        # Turns that run together: only a turn that finished alone is kept,
-        # and only for its own conversation's next turn.
         ([[0, 1], [0, 1], [1], [1, 0], [0, 1], [1, 0]], None),
     ],
 )
@@ -2662,7 +2653,6 @@ def test_scheduler_hands_a_finished_turn_its_cache_on_the_next_turn(
     kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
 
     assert sum(cached > 0 for _, cached, _ in from_blocks) == len(block_rebuilds)
-    # Same prefix reached and same reply, whichever way the cache came back.
     assert kept == from_blocks
     saved = len(block_rebuilds) - len(kept_rebuilds)
     assert saved == kept_turns if kept_turns is not None else saved > 0

@@ -2403,6 +2403,30 @@ class TestSchedulerQueryMethods:
         scheduler.step()
         assert len(calls) == 1
 
+    def test_kept_turn_cache_is_released_after_ten_idle_minutes(
+        self, mock_model, mock_tokenizer, monkeypatch
+    ):
+        now = 1000.0
+        monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: now)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        request = Request(
+            request_id="turn", prompt="Hello", sampling_params=SamplingParams()
+        )
+        live = KVCache()
+        live.update_and_fetch(mx.zeros((1, 1, 2, 4)), mx.zeros((1, 1, 2, 4)))
+        scheduler._keep_turn_cache({"turn"}, request, [1, 2], [{}], [live])
+
+        now += 599
+        assert scheduler.has_requests() is False
+        scheduler.step()
+        assert scheduler.holds_kept_turn_cache is True
+
+        now += 1
+        assert scheduler.has_requests() is True
+        scheduler.step()
+        assert scheduler.holds_kept_turn_cache is False
+        assert scheduler.has_requests() is False
+
     def test_get_num_waiting(self, mock_model, mock_tokenizer):
         """Test get_num_waiting() returns correct count."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
