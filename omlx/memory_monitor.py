@@ -89,6 +89,8 @@ def qwen4_dense_kv_max_tokens(
     bits: int, *, tensor_units: bool, query_tokens: int
 ) -> int:
     """Longest cache prefill still reads through a dense copy of affine K/V."""
+    if tensor_units and query_tokens >= 8192:
+        return 524_288
     if not tensor_units and get_apple_gpu_generation() == 13:
         # M1 unpacks the same K/V groups for every query in the packed kernel.
         return 131_072 if query_tokens <= 64 else 262_144

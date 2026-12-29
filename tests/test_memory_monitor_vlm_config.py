@@ -221,6 +221,10 @@ def _qwen4_affine_config():
         (None, 16, 1024, 250_000, True),
         (None, 24, 8192, 524_289, True),
         (mx.bfloat16, 16, 1024, 262_145, False),
+        (mx.bfloat16, 16, 8191, 270_336, False),
+        (mx.bfloat16, 24, 8192, 524_289, False),
+        (mx.bfloat16, 16, 8192, 524_288, True),
+        (mx.bfloat16, 16, 8192, 524_289, False),
     ],
 )
 def test_qwen4_adapter_dense_copy_charge(monkeypatch, dtype, heads, query, length, copy):
