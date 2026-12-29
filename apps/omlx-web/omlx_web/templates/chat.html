@@ -2809,7 +2809,10 @@
     // Configure marked.js
     marked.use({
         breaks: true,
-        gfm: true
+        gfm: true,
+        tokenizer: {
+            del: src => src.startsWith('~~') ? false : undefined
+        }
     });
     marked.use(OmlxMarkdownMath);
 
