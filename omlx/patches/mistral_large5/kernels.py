@@ -997,6 +997,211 @@ def mxfp4_w2_weighted_sum(
     )[0]
 
 
+SHARED_READ_ROWS = 16
+
+MXFP4_SHARED_HEADER = """
+inline float ml5_fp4(uint q) {
+    const ushort bits = ushort(((q & 7u) << 9u) | ((q & 8u) << 12u));
+    return float(as_type<half>(bits) * half(16384));
+}
+
+inline float ml5_e8m0(uint e) {
+    return as_type<float>(e == 0u ? 0x400000u : (e == 255u ? 0x7fc00000u : e << 23u));
+}
+
+// R rows from first of an MXFP4 matrix times the K-wide inputs of NS slots, as mlx's
+// fp_qmv_fast computes each: sixteen values a lane, products summed in fours, then
+// scaled. Slot dst[t] reads row dst[t] / XDIV of x.
+template <int NS, int K, int XDIV, int R>
+inline void ml5_mxfp4_rows(
+    const device bfloat* x, const device uint* weight, const device uint8_t* scales,
+    uint first, uint lane, const thread uint* dst, thread float (&sums)[NS][R]) {
+    uint from[NS];
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        from[t] = dst[t] / uint(XDIV) * uint(K);
+        #pragma unroll
+        for (int j = 0; j < R; ++j) sums[t][j] = 0.f;
+    }
+    for (uint p = lane; p < uint(K / 16); p += 32u) {
+        float a[NS][16];
+        #pragma unroll
+        for (int t = 0; t < NS; ++t) {
+            #pragma unroll
+            for (uint k = 0; k < 16; ++k) a[t][k] = float(x[from[t] + p * 16u + k]);
+        }
+        #pragma unroll
+        for (uint j = 0; j < uint(R); ++j) {
+            const uint r = first + j;
+            const uint at = r * uint(K / 8) + 2u * p;
+            const float scale = ml5_e8m0(scales[r * uint(K / 32) + (p >> 1u)]);
+            float dot[NS];
+            #pragma unroll
+            for (int t = 0; t < NS; ++t) dot[t] = 0.f;
+            #pragma unroll
+            for (uint k = 0; k < 16; k += 4) {
+                const uint v = weight[at + (k >> 3u)] >> ((k & 7u) * 4u);
+                const float d0 = ml5_fp4(v), d1 = ml5_fp4(v >> 4u);
+                const float d2 = ml5_fp4(v >> 8u), d3 = ml5_fp4(v >> 12u);
+                #pragma unroll
+                for (int t = 0; t < NS; ++t)
+                    dot[t] += a[t][k] * d0 + a[t][k + 1] * d1
+                            + a[t][k + 2] * d2 + a[t][k + 3] * d3;
+            }
+            #pragma unroll
+            for (int t = 0; t < NS; ++t) sums[t][j] += dot[t] * scale;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        #pragma unroll
+        for (int j = 0; j < R; ++j) sums[t][j] = simd_sum(sums[t][j]);
+    }
+}
+
+// The projection and the tanh clamp both round to bf16 before the square.
+template <int NS, int K, int R>
+inline void ml5_shared_relu2(
+    const device bfloat* x, const device uint* weight, const device uint8_t* scales,
+    device bfloat* out, float limit, uint first, uint stride, uint row, uint lane,
+    const thread uint* dst) {
+    float sums[NS][R];
+    ml5_mxfp4_rows<NS, K, 10, R>(x, weight, scales, first, lane, dst, sums);
+    if (lane != 0u) return;
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        #pragma unroll
+        for (uint j = 0; j < uint(R); ++j) {
+            const float z = float(bfloat(sums[t][j]));
+            const float clamped = float(bfloat(limit * tanh(z / limit)));
+            const float relu = clamped > 0.f ? clamped : 0.f;
+            out[dst[t] * stride + row + j] = bfloat(relu * relu);
+        }
+    }
+}
+"""
+
+
+def mxfp4_shared_slots(group: int) -> str:
+    """Kernel source that runs CALL(NS) on the slots routed to one expert.
+
+    The first slot that routes to an expert computes it for every slot that does,
+    ``group`` at a time: CALL(NS) takes NS slots from dst. Other slots return. Steps of
+    over ``SHARED_READ_ROWS`` rows are not scanned.
+    """
+    rest = " else ".join(
+        f"if (n == {k}u) {{\n        CALL({k});\n    }}" for k in range(1, group)
+    )
+    return f"""
+    const uint count = uint(ids_shape[0]);
+    uint dst[{group}];
+    uint n = 1u;
+    dst[0] = slot;
+    if (count <= {SHARED_READ_ROWS * 10}u) {{
+        for (uint base = 0u; base < slot; base += 32u) {{
+            const uint other = base + lane;
+            if (simd_max(uint(other < slot && ids[other] == expert)) != 0u) return;
+        }}
+        for (uint base = (slot + 1u) & ~31u; base < count; base += 32u) {{
+            const uint other = base + lane;
+            bool hit = other > slot && other < count
+                && ids[min(other, count - 1u)] == expert;
+            for (uint peer = simd_max(hit ? other : 0u); peer != 0u;
+                 peer = simd_max(hit ? other : 0u)) {{
+                hit = hit && other != peer;
+                dst[n++] = peer;
+                if (n == {group}u) {{
+                    CALL({group});
+                    n = 0u;
+                }}
+            }}
+        }}
+    }}
+    {rest}
+"""
+
+
+_MXFP4_SHARED_SLOT = """
+    const uint lane = thread_position_in_grid.x & 31u;
+    const uint row = (thread_position_in_grid.x >> 5u) * 2u;
+    const uint slot = thread_position_in_grid.y;
+    const uint expert = ids[slot];
+    const uint first = expert * uint(N) + row;
+"""
+
+_MXFP4_SHARED_RELU2 = (
+    _MXFP4_SHARED_SLOT
+    + """
+    #define CALL(NS) ml5_shared_relu2<NS, K, 2>( \\
+        x, weight, scales, out, limit[0], first, uint(N), row, lane, dst)
+"""
+    + mxfp4_shared_slots(4)
+)
+
+_MXFP4_SHARED_DOWN = (
+    _MXFP4_SHARED_SLOT
+    + """
+    #define CALL(NS) { \\
+        float sums[NS][2]; \\
+        ml5_mxfp4_rows<NS, K, 1, 2>(x, weight, scales, first, lane, dst, sums); \\
+        if (lane == 0u) \\
+            for (int t = 0; t < NS; ++t) \\
+                for (uint j = 0; j < 2; ++j) \\
+                    out[dst[t] * uint(N) + row + j] = bfloat(sums[t][j]); \\
+    }
+"""
+    + mxfp4_shared_slots(4)
+)
+
+
+def mxfp4_shared_relu2(
+    x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
+) -> mx.array:
+    """Clamped ReLU2 of the ten routed up-projections of each row of ``x``.
+
+    An expert that several rows route to is read once. Returns ``[indices.size, N]``,
+    each value as ``mx.gather_qmm`` and the bf16 activation give it.
+    """
+    n = weight.shape[1]
+    kernel = _get_kernel(
+        "ml5_mxfp4_shared_relu2",
+        ["x", "weight", "scales", "ids", "limit"],
+        ["out"],
+        _MXFP4_SHARED_RELU2,
+        header=MXFP4_SHARED_HEADER,
+    )
+    return kernel(
+        inputs=[x, weight, scales, indices.reshape(-1), mx.array([limit])],
+        template=[("K", x.shape[-1]), ("N", n)],
+        grid=(n * 16, indices.size, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(indices.size, n)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+def mxfp4_shared_down(
+    h: mx.array, weight: mx.array, scales: mx.array, indices: mx.array
+) -> mx.array:
+    """Down-projections of ``mxfp4_shared_relu2``'s rows: ``[*indices.shape, N]``."""
+    n = weight.shape[1]
+    kernel = _get_kernel(
+        "ml5_mxfp4_shared_down",
+        ["x", "weight", "scales", "ids"],
+        ["out"],
+        _MXFP4_SHARED_DOWN,
+        header=MXFP4_SHARED_HEADER,
+    )
+    return kernel(
+        inputs=[h, weight, scales, indices.reshape(-1)],
+        template=[("K", h.shape[-1]), ("N", n)],
+        grid=(n * 16, indices.size, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(*indices.shape, n)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
 _AFFINE_HEAD_M1_U4 = """
     constexpr uint R = 2;
     constexpr uint P_END = K / 16;

@@ -544,6 +544,45 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert mx.allclose(actual, weighted, rtol=2e-2, atol=5e-2).item()
 
 
+@needs_metal
+def test_shared_expert_reads_match_stock_gather_qmm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    switch = SwitchClampedReLU2MLP(512, 1024, 41, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    switch.eval()
+    rng = np.random.default_rng(29)
+    x = mx.array(rng.standard_normal((16, 512), dtype=np.float32) * 3)
+    x = x.astype(mx.bfloat16)
+    routes = np.stack([rng.permutation(12)[:10] for _ in range(16)]).astype(np.uint32)
+    scores = mx.softmax(mx.array(rng.standard_normal((16, 10), np.float32)), axis=-1)
+    shapes = ((1, 1), (1, 2), (1, 4), (2, 3), (1, 7), (1, 16))
+
+    def run(batch, tokens):
+        n = batch * tokens
+        rows = x[:n].reshape(batch, tokens, 512)
+        ids = mx.array(routes[:n]).reshape(batch, tokens, 10)
+        weights = scores[:n].reshape(batch, tokens, 10)
+        outs = switch(rows, ids), switch(rows, ids, scores=weights, weighted_sum=True)
+        return [np.asarray(out.astype(mx.float32)).view(np.uint32) for out in outs]
+
+    with monkeypatch.context() as stock:
+        stock.setattr(mistral5_moe, "_can_share_reads", lambda *args: False)
+        expected = [run(*shape) for shape in shapes]
+
+    stock_calls = []
+    monkeypatch.setattr(
+        type(switch.w1), "__call__", lambda *args, **kwargs: stock_calls.append(args)
+    )
+    for shape, (slots, summed) in zip(shapes, expected):
+        actual_slots, actual_summed = run(*shape)
+        assert slots.any()
+        np.testing.assert_array_equal(actual_slots, slots)
+        np.testing.assert_array_equal(actual_summed, summed)
+    assert stock_calls == []
+
+
 @needs_nax
 @pytest.mark.parametrize("routed", ["mxfp4", "affine"])
 def test_a8_prefill_tags_the_backbone_and_keeps_short_rows_exact(routed) -> None:
