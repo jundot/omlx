@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, model_serializer, model_validator
 
-from .shared_models import IDPrefix, generate_id, get_unix_timestamp
+from .shared_models import IDPrefix, NanoPriority, generate_id, get_unix_timestamp
 
 
 # =============================================================================
@@ -97,6 +97,7 @@ class ResponsesRequest(BaseModel):
     """Request body for POST /v1/responses."""
 
     model: str
+    nano_priority: NanoPriority | None = None
     input: Optional[Union[str, List[InputItem]]] = None
     instructions: Optional[str] = None
     temperature: Optional[float] = None

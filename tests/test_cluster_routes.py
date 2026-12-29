@@ -18,6 +18,51 @@ def _client() -> TestClient:
     return TestClient(app)
 
 
+def test_nano_prefix_is_local_bounded_and_never_echoes_text(monkeypatch):
+    from mlx_lm import tokenizer_utils
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return messages[-1]["content"]
+
+        def encode(self, value, **kwargs):
+            return list(range(253)) + [ord(value[-1])]
+
+    def load(path, options):
+        assert path.as_posix() == "/models/nano"
+        assert options == {"trust_remote_code": False, "local_files_only": True}
+        return Tokenizer()
+
+    monkeypatch.setattr(tokenizer_utils, "load", load)
+    monkeypatch.setattr(routes, "_engine_pool", lambda: None)
+    monkeypatch.setattr(
+        routes,
+        "engine_pool_model_inventory",
+        lambda _: [{"model_path": "/models/nano"}],
+    )
+    layout = ModelLayout(
+        "/models/nano", 1, (1,) * 40, nano_head_bytes=1, supports_pipeline=True
+    )
+    monkeypatch.setattr(routes, "inspect_safetensors_layout", lambda _: layout)
+    body = dict(
+        model_path="/models/nano",
+        text="public document",
+        role="user",
+        max_tokens=500,
+        reasoning_effort="low",
+    )
+    url = "/admin/api/cluster/nano/prefix"
+    client = _client()
+    assert client.post(url, json=body).json() == {
+        "nano_prefix_tokens": 128,
+        "nano_prefix_sha256": "9b8c4a9931cff06aa99ea0b497bcca9234e0bd2b6ad402da1077892c4b70c97f",
+    }
+    assert client.post(url, json=dict(body, model_path="/other")).status_code == 404
+    bad = client.post(url, json=dict(body, max_tokens=True))
+    assert bad.status_code == 422
+    assert body["text"] not in bad.text
+
+
 def _plan(body: dict) -> dict:
     """Plan and sign the way activation does."""
 

@@ -2053,10 +2053,48 @@ def test_responses_request_sampling_params_reach_the_engine(
     assert {key: sent[key] for key in sampling} == sampling
 
 
+def test_nano_options_reserve_reply_and_reject_unsupported_requests(monkeypatch):
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    engine = MagicMock(spec=srv.DistributedBatchedEngine)
+    engine.deployment = SimpleNamespace(
+        execution=SimpleNamespace(nano_session=True, nano_priority=True),
+        assignments=(
+            SimpleNamespace(max_context_tokens=0),
+            SimpleNamespace(max_context_tokens=131072),
+        ),
+    )
+    request = srv.ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Hi"}],
+        nano_priority="interactive",
+    )
+    assert srv._nano_options(engine, request, 65536) == {
+        "nano_priority": "interactive",
+        "_nano_remaining": 128,
+    }
+    for overrides in [
+        {"temperature": 0.2},
+        {"thinking_budget": 8},
+        {"frequency_penalty": 1.0},
+        {"logit_bias": {"5": 1}},
+        {"chat_template_kwargs": {"thinking_budget": 12}},
+    ]:
+        with pytest.raises(InvalidRequestError):
+            srv._nano_options(engine, request.model_copy(update=overrides), 65536)
+    with pytest.raises(srv._ContextLengthExceededError):
+        srv._nano_options(engine, request.model_copy(update={"max_tokens": 129}), 65536)
+    engine.deployment.assignments[1].max_context_tokens = 8192
+    with pytest.raises(srv._ContextLengthExceededError):
+        srv._nano_options(engine, request, 8192)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("path", "field", "value"),
     [
+        ("/v1/chat/completions", "nano_priority", "interactive"),
+        ("/v1/completions", "nano_priority", "interactive"),
+        ("/v1/responses", "nano_priority", "interactive"),
         ("/v1/chat/completions", "min_p", 99),
         ("/v1/completions", "min_p", 99),
         ("/v1/completions", "repetition_penalty", -1),

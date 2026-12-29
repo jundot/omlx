@@ -18,8 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from ..exceptions import ModelBusyError, ModelNotFoundError, ModelUnavailableError
 from .autoconfigure import (
@@ -46,6 +46,7 @@ from .deployment import (
     validate_model_path_map,
     validate_ssh_target,
 )
+from .identity import get_node_identity
 from .launch import (
     DistributedLaunchError,
     DistributedTeardownError,
@@ -65,11 +66,16 @@ from .model_inventory import (
     merge_model_inventories,
     remote_model_inventory,
 )
+from .nano_prefix import NanoPrefixRequest, public_prefix
 from .performance import (
+    NANO_DEFAULTS,
+    ExecutionSettings,
     NodePerformanceProfile,
     execution_profile,
+    nano_values,
     tune_execution_settings,
 )
+from .performance import NANO_OPTIONS as NANO_OPTIONS
 from .planner import (
     LOCAL_NODE,
     ModelLayout,
@@ -85,9 +91,9 @@ from .planner import (
     tensor_split_from_dict,
     tensor_split_to_dict,
     with_mtp_head,
+    with_nano_session,
 )
 from .registry import get_cluster_registry, get_device_registry
-from .identity import get_node_identity
 from .replan import (
     hosts_from_deployment,
     nodes_from_deployment,
@@ -161,6 +167,28 @@ def _saved_model_settings(model_path: str) -> Any:
             return None
         return manager.get_settings(item["id"])
     return None
+
+
+@router.post("/nano/prefix")
+async def cluster_nano_prefix(request: Request) -> dict[str, int | str]:
+    """Only derive a digest from a local model already known to the admin."""
+    try:
+        # Do not echo prompt contents in FastAPI's validation errors.
+        data = NanoPrefixRequest.model_validate(await request.json())
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "Invalid Nano prefix settings") from None
+    inventory = engine_pool_model_inventory(_engine_pool())
+    if not any(item["model_path"] == data.model_path for item in inventory):
+        raise HTTPException(404, "Select a registered local Nano model")
+    path = Path(data.model_path).expanduser()
+    try:
+        layout = await asyncio.to_thread(inspect_safetensors_layout, path)
+        with_nano_session(layout, ("nano_prefix_tokens",))
+        return await asyncio.to_thread(public_prefix, path, data)
+    except (ValueError, OSError, RuntimeError, TypeError, KeyError, ImportError):
+        raise HTTPException(
+            422, "Check the local Nano tokenizer and provide 128 public tokens or more"
+        ) from None
 
 
 def _saved_lightning_mtp(model_path: str) -> bool | None:
@@ -296,7 +324,22 @@ class ClusterPlanNodeRequest(BaseModel):
     performance: dict[str, Any] | None = None
 
 
-class ClusterPlanRequest(BaseModel):
+class NanoOptions(BaseModel):
+    nano_streaming: StrictBool = False
+    nano_priority: StrictBool = False
+    nano_prediction: StrictBool = False
+    nano_draft_4bit: StrictBool = False
+    nano_input_residency: StrictBool = False
+    nano_cache_only: StrictBool = False
+    nano_reuse_first: StrictBool = False
+    nano_prefix_tokens: StrictInt = Field(default=0, ge=0, le=65_408, multiple_of=128)
+    nano_prefix_sha256: StrictStr = Field(default="", max_length=64)
+    nano_cache_mib: StrictInt = Field(default=384, ge=1, le=768)
+    nano_cache_ttl_s: StrictInt = Field(default=300, ge=1, le=3600)
+    nano_reserve_mib: StrictInt = Field(default=2048, ge=2048, le=8192)
+
+
+class ClusterPlanRequest(NanoOptions):
     """Estimated or downloaded model input for unequal-memory planning."""
 
     model_path: str | None = Field(default=None, max_length=4096)
@@ -355,7 +398,7 @@ def _validate_cluster_hosts(hosts: list[ClusterHostRequest]) -> None:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-class ClusterDeploymentRequest(BaseModel):
+class ClusterDeploymentRequest(NanoOptions):
     """User-approved activation request; the server recomputes the shard plan."""
 
     deployment_id: str | None = Field(default=None, max_length=128)
@@ -507,7 +550,17 @@ def _model_and_nodes(request: ClusterPlanRequest):
             total_weight_bytes=request.model_size_bytes,
             layer_count=request.layer_count,
         )
-    return model, _node_budgets(request.nodes)
+    try:
+        options = ExecutionSettings(**nano_values(request)).nano_options
+    except ValueError as exc:
+        raise PlanningError(str(exc)) from exc
+    if request.nano_prefix_tokens >= request.target_context_tokens:
+        raise PlanningError("Nano prefix must be shorter than the target context")
+    if options and (
+        len(request.nodes) != 2 or request.tensor_parallel_size != 1 or request.mtp
+    ):
+        raise PlanningError("Nano sessions need two pipeline ranks without Lightning MTP")
+    return with_nano_session(model, options), _node_budgets(request.nodes)
 
 
 # Exactly the fields the activation screen shows and a person agrees to. Not
@@ -554,6 +607,10 @@ def _placement_signature(plan: dict[str, Any]) -> str:
     path_map = plan.get("path_map")
     if path_map:
         rows = {"rows": rows, "path_map": path_map}
+    model = plan.get("model")
+    nano_options = model.get("nano_options") if isinstance(model, dict) else None
+    if nano_options:
+        rows = {"rows": rows, "nano_options": nano_options}
     payload = json.dumps(rows, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -720,7 +777,7 @@ def _create_cluster_plan(request: ClusterPlanRequest):
     return plan
 
 
-class ClusterAutoconfigureRequest(BaseModel):
+class ClusterAutoconfigureRequest(NanoOptions):
     """Everything one-click activation needs; the server decides the rest."""
 
     model_config = ConfigDict(extra="forbid")
@@ -985,6 +1042,9 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
         layer_count=request.layer_count,
         nodes=request.nodes,
         execution_profile=request.execution_profile,
+        mtp=bool(request.mtp),
+        target_context_tokens=request.target_context_tokens,
+        **nano_values(request),
     )
     try:
         model, nodes = _model_and_nodes(plan_request)
@@ -1405,6 +1465,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 request.ring_connections_per_ip if backend == "ring" else None
             ),
             "mtp": mtp,
+            **nano_values(request),
             "tensor_parallel_size": choice.tensor_parallel_size,
             "tensor_split": request.tensor_split,
             "nodes": [node.model_dump() for node in profiled_request_nodes],
@@ -1837,6 +1898,7 @@ def _execution_for_request(
             request.ring_connections_per_ip or requested.ring_connections_per_ip
         ),
         mtp=bool(getattr(request, "mtp", False)),
+        **nano_values(request),
     )
     return tune_execution_settings(
         requested,
@@ -1890,6 +1952,7 @@ def _create_deployment(
         path_map=request.path_map,
         mtp=request.mtp,
         tensor_split=request.tensor_split,
+        **nano_values(request),
     )
     plan = _create_cluster_plan(plan_request)
     execution = _execution_for_request(
@@ -2003,6 +2066,7 @@ def _performance_optimized_deployment(
     # a capped, Workstation-marked Mac came out of the probe holding almost its
     # whole ceiling.
     nodes = _node_budgets(request.nodes, profiles=profiles)
+    model = with_nano_session(model, deployment.execution.nano_options)
     # Keep the approved plan's Engram decision instead of rereading settings.
     engram_ssd_offload = any(item.ssd_weight_bytes for item in deployment.assignments)
     # And its tensor split, so tuning re-measures the shares the user approved.
@@ -2703,7 +2767,7 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
     return await _activate_and_report(request)
 
 
-class ClusterReplanRequest(BaseModel):
+class ClusterReplanRequest(NanoOptions):
     """One-action deactivate → re-plan → reload for a clustered model.
 
     With no ``approved_placement`` this is a dry run: it renders the plan the
@@ -2880,6 +2944,12 @@ async def replan_cluster_deployment(request: ClusterReplanRequest):
                 if request.mtp is not None
                 else current is not None and current.execution.mtp
             ),
+            **{
+                key: getattr(request, key)
+                if current is None or key in request.model_fields_set
+                else getattr(current.execution, key)
+                for key in NANO_DEFAULTS
+            },
             # Not consulted by planning; activation re-checks the real one
             # below. Preview callers do not have a signature yet.
             approved_placement=request.approved_placement or ("0" * 16),

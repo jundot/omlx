@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from .control_plane import RankControlPlane
@@ -40,7 +40,9 @@ from .memory_guard import (
     watch_rank_load,
 )
 from .mtp_sync import ClusterMtpSync
-from .performance import ExecutionSettings
+from .nano_residency import apply_input_residency
+from .nano_worker import NanoWorker, _available_bytes, configure_nano_tokenizer
+from .performance import NANO_DEFAULTS, ExecutionSettings, nano_values
 from .pipeline_compat import (
     install_pipeline_compatibility,
     pipeline_assignment_is_honored,
@@ -53,6 +55,9 @@ from .runtime_optimizations import (
     wait_for_pipeline_peers_on_host,
 )
 from .telemetry import install_server_telemetry
+
+if TYPE_CHECKING:
+    from ..patches.mistral_large5.pipeline import Model as NanoModel
 
 _EVENT_PREFIX = "OMLX_CLUSTER_EVENT:"
 # Bound for the Metal release in the SIGTERM/SIGINT handler before hard exit.
@@ -680,6 +685,7 @@ def _execution_settings(args: argparse.Namespace) -> ExecutionSettings:
         mtp=getattr(args, "mtp", False),
         mtp_depth=getattr(args, "mtp_depth", 0),
         mtp_fixed_depth=getattr(args, "mtp_fixed_depth", False),
+        **nano_values(args),
         ced_prefill=getattr(args, "ced_prefill", False),
         a8_prefill=getattr(args, "a8_prefill", False),
         a8_prefill_min_tokens=getattr(args, "a8_prefill_min_tokens", 128),
@@ -1179,6 +1185,39 @@ _MEASURED_WEIGHT_RELATIVE_TOLERANCE_PERCENT = 5
 _MEASURED_WEIGHT_ABSOLUTE_TOLERANCE_BYTES = 64 * 1024**2
 
 
+def _account_nano_draft_table(
+    model: NanoModel,
+    nano: NanoWorker,
+    assignment: PipelineAssignment,
+    before: int | None,
+    marker: RuntimeMarker,
+) -> int:
+    """Measure the packed replacement while retaining the original load budget."""
+    draft = nano.service._session.head
+    target_bytes = _measured_weight_bytes(model)
+    if (
+        draft is None
+        or before is None
+        or target_bytes is None
+        or draft.draft_source_bytes != 855_638_016
+        or draft.draft_table_bytes != 452_984_832
+        or target_bytes + draft.draft_source_bytes != before
+        or model.model.embed_tokens is not None
+        or before + nano.service.prediction_bytes
+        != assignment.fixed_weight_bytes + assignment.layer_weight_bytes
+    ):
+        raise RuntimeError("Unexpected Nano draft-only resident weights")
+    marker.update(
+        "loading",
+        nano_draft_embedding_bits=4,
+        nano_draft_embedding_bytes=draft.draft_table_bytes,
+        nano_draft_source_bytes=draft.draft_source_bytes,
+        nano_draft_bytes_saved=draft.draft_source_bytes - draft.draft_table_bytes,
+    )
+    # The caller adds the prediction head exactly once after the replacement.
+    return target_bytes + draft.draft_table_bytes
+
+
 def _validate_measured_weight_bytes(
     measured_weight_bytes: int | None,
     assignment: PipelineAssignment,
@@ -1422,6 +1461,13 @@ def run_worker(args: argparse.Namespace) -> int:
         decode_worker_contract(args.plan)
     )
     execution = _execution_settings(args)
+    if (execution.nano_draft_4bit or execution.nano_input_residency) and (
+        tensor_parallel_size != 1
+        or [(a.start_layer, a.end_layer) for a in assignments] != [(21, 40), (0, 21)]
+    ):
+        raise RuntimeError(
+            "The 4-bit table and input residency require a 21/19 Nano pipeline"
+        )
     init_backend = "jaccl" if args.backend.startswith("jaccl") else "ring"
     jaccl_lease = (
         acquire_jaccl_communicator_lease(
@@ -1484,6 +1530,7 @@ def run_worker(args: argparse.Namespace) -> int:
     )
 
     preserve_failure_marker = False
+    input_residency = 0
     try:
         # Register oMLX's model classes before MLX-LM resolves the
         # architecture. Several types oMLX serves — glm_moe_dsa, deepseek_v4,
@@ -1526,6 +1573,15 @@ def run_worker(args: argparse.Namespace) -> int:
         # after something has decided this rank may have the memory at all —
         # and it asks for the budget, not for everything Apple would allow.
         wired_limit = _apply_rank_wired_limit(load_budget)
+        input_residency = apply_input_residency(
+            mx,
+            assignment,
+            execution=execution,
+            world_size=world_size,
+            existing_limit=wired_limit,
+            load_budget=load_budget,
+            available=_available_bytes,
+        )
         marker.update(
             "loading",
             load_stage="loading_weights",
@@ -1533,7 +1589,8 @@ def run_worker(args: argparse.Namespace) -> int:
             memory_guard_tier=guard_tier,
             admission_ceiling_bytes=admission_ceiling,
             admission_budget_bytes=load_budget,
-            wired_limit_bytes=wired_limit,
+            wired_limit_bytes=wired_limit or input_residency,
+            nano_input_wired_limit_bytes=input_residency,
             planned_weight_bytes=assignment.planned_weight_bytes,
             capacity_bytes=assignment.capacity_bytes,
             reserve_bytes=assignment.reserve_bytes,
@@ -1573,6 +1630,8 @@ def run_worker(args: argparse.Namespace) -> int:
                 ),
             )
             set_assigned_stage(assignment.start_layer, assignment.end_layer)
+            if execution.nano_session:
+                mx.set_cache_limit(64 * 1024**2)
             provider = ModelProvider(
                 _server_arguments(
                     args,
@@ -1609,6 +1668,7 @@ def run_worker(args: argparse.Namespace) -> int:
                         },
                     ),
                     engram_ssd_offload=assignment.ssd_weight_bytes > 0,
+                    nano_session=execution.nano_session,
                     tensor_shard_options=_tensor_shard_options(execution, assignment),
                 ),
             ):
@@ -1631,6 +1691,31 @@ def run_worker(args: argparse.Namespace) -> int:
             # Doing it here as well would shard every projection twice.
             measured_weight_bytes = _measured_weight_bytes(provider.model)
             _validate_measured_weight_bytes(measured_weight_bytes, assignment)
+            nano = None
+            if execution.nano_session:
+                configure_nano_tokenizer(provider.tokenizer)
+                mx.synchronize()
+                mx.clear_cache()
+                with watch_rank_load(
+                    load_budget, rank=rank, node_id=assignment.node_id
+                ):
+                    nano = NanoWorker(
+                        provider.model,
+                        group,
+                        execution,
+                        assignments,
+                        args.model,
+                        guard_tier,
+                        marker,
+                    )
+                head = nano.service.prediction_bytes
+                if execution.nano_draft_4bit and rank == 0:
+                    measured_weight_bytes = _account_nano_draft_table(
+                        provider.model, nano, assignment, measured_weight_bytes, marker
+                    )
+                if head and measured_weight_bytes is not None:
+                    measured_weight_bytes += head
+                    _validate_measured_weight_bytes(measured_weight_bytes, assignment)
             mtp_sync = (
                 _arm_cluster_mtp(provider.model, group, rank, mx)
                 if execution.mtp
@@ -1736,23 +1821,30 @@ def run_worker(args: argparse.Namespace) -> int:
                         ssd_cache_persistent=bool(args.prompt_cache_ssd),
                         ssd_cache_max_bytes=execution.prompt_cache_ssd_max_bytes,
                         prefill_step_size=args.prefill_step_size,
-                        prefill_guard=build_guard(
+                        prefill_guard=None if nano else build_guard(
                             provider.model,
                             rank=rank,
                             node_id=getattr(assignment, "node_id", ""),
                             layer_count=(assignment.end_layer - assignment.start_layer),
                             tensor_parallel_size=assignment.tensor_parallel_size,
                             memory_guard_tier=guard_tier,
-                            # The attention peak is set by the prefill chunk, so the
-                            # guard has to size it from the step this server will
-                            # really use, not from mlx-lm's 2048 default.
-                            prefill_step_size=args.prefill_step_size,
+                            prefill_step_size=optimizations.get(
+                                "pipeline_prefill_overlap", {}
+                            ).get("guard_step_size", args.prefill_step_size),
                         ),
                         control_plane=control_plane,
                         on_generation_failed=partial(
                             _exit_on_generation_failure, marker, rank
                         ),
                     ) as telemetry,
+                    (
+                        nano.install(
+                            mlx_server, telemetry, mx, generation_stream,
+                            partial(_exit_on_generation_failure, marker, rank),
+                        )
+                        if nano
+                        else nullcontext()
+                    ),
                     _keep_rank_gpu_warm(mx, telemetry),
                     _bind_generation_thread_stream(
                         ResponseGenerator,
@@ -1798,6 +1890,8 @@ def run_worker(args: argparse.Namespace) -> int:
             )
         raise
     finally:
+        if input_residency:
+            _release_metal_memory("Nano input worker exit")
         marker.stop_heartbeat()
         if not preserve_failure_marker:
             marker.remove()
@@ -1882,6 +1976,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mtp", action="store_true")
     parser.add_argument("--mtp-depth", type=int, default=0)
     parser.add_argument("--mtp-fixed-depth", action="store_true")
+    for key, default in NANO_DEFAULTS.items():
+        flag = "--" + key.replace("_", "-")
+        if isinstance(default, bool):
+            parser.add_argument(flag, action="store_true")
+        else:
+            parser.add_argument(flag, type=type(default), default=default)
     parser.add_argument("--ced-prefill", action="store_true")
     parser.add_argument("--a8-prefill", action="store_true")
     parser.add_argument("--a8-prefill-min-tokens", type=int, default=128)

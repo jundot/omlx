@@ -207,6 +207,88 @@ def test_distributed_protocol_leaves_other_model_families_untouched(tmp_path):
     assert tokenizer._tool_call_start == "<tool_call>"
 
 
+def test_nano_worker_uses_checkpoint_reasoning_markers():
+    from omlx.cluster.nano_worker import configure_nano_tokenizer
+
+    tokenizer = object.__new__(TokenizerWrapper)
+    object.__setattr__(
+        tokenizer, "get_vocab", lambda: {"[THINK]": 91, "[/THINK]": 92}
+    )
+    configure_nano_tokenizer(tokenizer)
+    assert tokenizer.has_thinking
+    assert tokenizer.think_start == "[THINK]"
+    assert tokenizer.think_end == "[/THINK]"
+    assert tokenizer.rfind_think_start([1, 91, 2]) == 1
+    assert tokenizer.rfind_think_end([1, 91, 2, 92, 3]) == 3
+
+
+@pytest.mark.parametrize("inactive, external", [(12, 36), (36, 12)])
+def test_nano_available_never_adds_file_cache_twice(monkeypatch, inactive, external):
+    from omlx.cluster import nano_worker
+
+    monkeypatch.setattr(
+        nano_worker,
+        "get_macos_vm_stats",
+        lambda: dict(free=1, active=600, inactive=inactive, external=external),
+    )
+    assert nano_worker._available_bytes() == 37
+
+
+@pytest.mark.parametrize("legacy_reader", [False, True])
+def test_nano_response_flushes_decoder_and_cancels_on_stop(legacy_reader):
+    from omlx.cluster.nano_worker import NanoWorker
+
+    class Decoder:
+        def add_token(self, token):
+            assert token == 5
+            self.last_segment = "a"
+
+        def finalize(self):
+            self.last_segment = "b"
+
+    releases = []
+    ticket = SimpleNamespace(cancel=lambda: releases.append(True))
+    tokenizer = SimpleNamespace(eos_token_ids={7}, detokenizer=Decoder())
+    server = SimpleNamespace(
+        Response=mlx_server.Response,
+        _apply_stop_words=lambda reader, text, finish_reason: (text, finish_reason),
+    )
+    stops = (
+        SimpleNamespace(reader=object)
+        if legacy_reader
+        else SimpleNamespace(matcher=lambda: SimpleNamespace(advance=lambda t: False))
+    )
+    replies = list(
+        NanoWorker._responses(server, tokenizer, stops, ticket, iter([5, 7]), 8)
+    )
+    assert [(r.token, r.text, r.finish_reason) for r in replies] == [
+        (5, "a", None),
+        (7, "b", "stop"),
+    ]
+    assert releases == [True]
+
+
+def test_nano_response_rejects_failed_final_guard():
+    from omlx.cluster.nano_worker import NanoWorker
+
+    def tokens():
+        yield 5
+        raise MemoryError("final check")
+
+    releases = []
+    stream = NanoWorker._responses(
+        mlx_server,
+        SimpleNamespace(eos_token_ids={7}, detokenizer=SimpleNamespace(add_token=int)),
+        SimpleNamespace(matcher=lambda: SimpleNamespace(advance=lambda token: False)),
+        SimpleNamespace(cancel=lambda: releases.append(True)),
+        tokens(),
+        1,
+    )
+    with pytest.raises(MemoryError, match="final check"):
+        next(stream)
+    assert releases == [True]
+
+
 def test_eager_load_graph_is_visible_to_mlx_lm_generation_thread():
     """Regression for ``no Stream(gpu, N) in current thread`` on first prompt."""
 
@@ -592,6 +674,28 @@ def test_measured_weight_bytes_sums_resident_parameters():
         }
     )
     assert inference_worker._measured_weight_bytes(model) == 175
+
+
+def test_nano_draft_table_accounts_for_resident_bytes(monkeypatch):
+    source = 855_638_016
+    packed = 452_984_832
+    head = SimpleNamespace(draft_source_bytes=source, draft_table_bytes=packed)
+    service = SimpleNamespace(_session=SimpleNamespace(head=head), prediction_bytes=64)
+    nano = SimpleNamespace(service=service)
+    model = SimpleNamespace(model=SimpleNamespace(embed_tokens=None))
+    monkeypatch.setattr(inference_worker, "_measured_weight_bytes", lambda model: 800)
+    before = 800 + source
+    stage = replace(_assignment(), fixed_weight_bytes=before, layer_weight_bytes=64)
+    record = {}
+    marker = SimpleNamespace(update=lambda status, **fields: record.update(fields))
+    account = inference_worker._account_nano_draft_table
+    assert account(model, nano, stage, before, marker) == 800 + packed
+    assert record["nano_draft_bytes_saved"] == 384 * 1024**2
+    with pytest.raises(RuntimeError, match="draft-only"):
+        account(model, nano, stage, before + 1, marker)
+    model.model.embed_tokens = object()
+    with pytest.raises(RuntimeError, match="draft-only"):
+        account(model, nano, stage, before, marker)
 
 
 def test_measured_weight_bytes_degrades_to_none():

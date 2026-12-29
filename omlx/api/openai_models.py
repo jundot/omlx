@@ -18,6 +18,7 @@ from pydantic import AliasChoices, BaseModel, Field, field_validator, model_vali
 from omlx.api.shared_models import (
     BaseUsage,
     IDPrefix,
+    NanoPriority,
     generate_id,
     get_unix_timestamp,
 )
@@ -336,6 +337,7 @@ class ChatCompletionRequest(BaseModel):
     """Request for chat completion."""
 
     model: str
+    nano_priority: NanoPriority | None = None
     messages: List[Message]
     temperature: float | None = None
     top_p: float | None = None
@@ -531,6 +533,7 @@ class CompletionRequest(BaseModel):
     """Request for text completion."""
 
     model: str
+    nano_priority: NanoPriority | None = None
     prompt: Union[str, List[str]]
     temperature: float | None = None
     top_p: float | None = None

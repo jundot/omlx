@@ -17,11 +17,13 @@ class Model(nn.Module):
 
     bf16_only_prefixes = ("vision_tower.", "multi_modal_projector.")
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(
+        self, config: ModelConfig, *, pipeline_group: mx.distributed.Group | None = None
+    ) -> None:
         super().__init__()
         self.config = config
         self.model_type = config.model_type
-        self.language_model = LanguageModel(config.text_config)
+        self.language_model = LanguageModel(config.text_config, pipeline_group)
         if config.vision_config is not None:
             self.vision_tower: nn.Module | None = build_vision_tower(
                 config.vision_config

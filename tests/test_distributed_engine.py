@@ -385,6 +385,46 @@ def test_payloads_forward_repetition_context_size_when_requested():
     assert completion["repetition_context_size"] == 128
 
 
+def test_nano_payloads_keep_tools_and_limit_greedy_output():
+    base = _deployment()
+    deployment = replace(
+        base,
+        execution=replace(base.execution, nano_priority=True),
+        assignments=(
+            replace(base.assignments[0], start_layer=20, end_layer=40),
+            replace(base.assignments[1], end_layer=20),
+        ),
+    )
+    engine = DistributedBatchedEngine(deployment)
+    options = dict(
+        max_tokens=4096,
+        temperature=0.7,
+        top_p=0.9,
+        top_k=0,
+        min_p=0.0,
+        repetition_penalty=1.1,
+        presence_penalty=0.5,
+        stop=["done"],
+        stream=True,
+        kwargs={"nano_priority": "interactive", "_nano_remaining": 128, "seed": 42},
+    )
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    chat = engine._chat_payload(
+        messages=[{"role": "user", "content": "hi"}], tools=tools, **options
+    )
+    assert chat["tools"] == tools
+    for payload in (chat, engine._completion_payload(prompt="hi", **options)):
+        assert payload["nano_priority"] == "interactive"
+        assert "_nano_remaining" not in payload
+        assert "seed" not in payload
+        assert payload["max_tokens"] == 128
+        assert payload["temperature"] == 0
+        assert payload["repetition_penalty"] == 1
+        assert payload["presence_penalty"] == 0
+        assert payload["stop"] == ["done"]
+        assert payload["stream_options"] == {"include_usage": True}
+
+
 def test_payloads_omit_repetition_context_size_by_default():
     # The key must stay off the wire unless the client asked for it: ranks
     # running mlx-lm default the window to 20 tokens when it is absent.

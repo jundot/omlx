@@ -230,9 +230,10 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
+from .cluster.performance import NANO_MAX_CONTEXT
 from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
-from .engine.distributed import DistributedInferenceError
+from .engine.distributed import DistributedBatchedEngine, DistributedInferenceError
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
@@ -2360,6 +2361,59 @@ def _validate_sampling_params(request) -> None:
                 f"{name} must be {expected}, but is {value!r}.",
                 field=name,
             )
+
+
+def _nano_options(engine: BaseEngine, request, prompt_tokens: int) -> dict:
+    deployment = (
+        engine.deployment if isinstance(engine, DistributedBatchedEngine) else None
+    )
+    if request.nano_priority is not None and (
+        deployment is None or not deployment.execution.nano_priority
+    ):
+        raise InvalidRequestError(
+            "Enable priority on the Nano deployment first.", field="nano_priority"
+        )
+    if deployment is None or not deployment.execution.nano_session:
+        return {}
+    for name, neutral in (
+        ("temperature", 0),
+        ("repetition_penalty", 1),
+        ("presence_penalty", 0),
+        ("frequency_penalty", 0),
+        ("xtc_probability", 0),
+        ("ignore_eos", False),
+        ("logprobs", False),
+        ("top_logprobs", 0),
+        ("logit_bias", {}),
+        ("no_repeat_ngram_size", 0),
+    ):
+        if getattr(request, name, None) not in (None, neutral):
+            raise InvalidRequestError(
+                f"Greedy Nano sessions require {name}={neutral}.", field=name
+            )
+    if (
+        _resolve_thinking_budget(request, request.model) is not None
+        or (getattr(request, "chat_template_kwargs", None) or {}).get("thinking_budget")
+        is not None
+    ):
+        raise InvalidRequestError(
+            "Nano sessions do not support thinking budgets.", field="thinking_budget"
+        )
+    limit = min(
+        NANO_MAX_CONTEXT,
+        *(a.max_context_tokens or NANO_MAX_CONTEXT for a in deployment.assignments),
+    )
+    remaining = limit - prompt_tokens
+    key = "max_output_tokens" if isinstance(request, ResponsesRequest) else "max_tokens"
+    if remaining < (getattr(request, key) or 1):
+        raise _ContextLengthExceededError(
+            status_code=400,
+            detail=(
+                f"The Nano maximum context length is {limit} tokens including "
+                f"the answer. The prompt uses {prompt_tokens} tokens."
+            ),
+        )
+    return {"_nano_remaining": remaining, "nano_priority": request.nano_priority}
 
 
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
@@ -5105,6 +5159,9 @@ async def create_completion(
             prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
 
+        nano_options = _nano_options(
+            engine, request, max(map(len, prompt_token_ids_by_prompt), default=0)
+        )
         # Pre-flight prefill memory guard — see create_chat_completion for
         # the reason this must precede any StreamingResponse return.
         # Thread the client-provided X-Request-ID when present so the 400
@@ -5143,6 +5200,7 @@ async def create_completion(
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
                                 cache_kwargs=_cache_kwargs(http_request),
+                                nano_options=nano_options,
                                 compiled_grammar=compiled_grammar,
                                 logit_bias=logit_bias_kwargs.get("logit_bias"),
                             ),
@@ -5198,7 +5256,7 @@ async def create_completion(
                 req_xtc_threshold=getattr(request, "xtc_threshold", None),
             )
 
-            gen_kwargs = {}
+            gen_kwargs = nano_options
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
@@ -5742,6 +5800,7 @@ async def create_chat_completion(
         if repetition_context_size is not None:
             chat_kwargs["repetition_context_size"] = repetition_context_size
         chat_kwargs.update(_no_repeat_ngram_kwargs(request))
+        chat_kwargs.update(_nano_options(engine, request, num_prompt_tokens))
         chat_kwargs.update(_ignore_eos_kwargs(request))
         chat_kwargs.update(logit_bias_kwargs)
         chat_kwargs.update(_cache_kwargs(http_request))
@@ -6693,6 +6752,7 @@ async def stream_completion(
     response_id: str | None = None,
     inference_request_id: str | None = None,
     cache_kwargs: dict[str, bool] | None = None,
+    nano_options: dict | None = None,
     compiled_grammar=None,
     logit_bias: dict[int, float] | None = None,
 ) -> AsyncIterator[str]:
@@ -6732,7 +6792,7 @@ async def stream_completion(
         req_xtc_probability=getattr(request, "xtc_probability", None),
         req_xtc_threshold=getattr(request, "xtc_threshold", None),
     )
-    gen_kwargs = {}
+    gen_kwargs = nano_options or {}
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
@@ -8760,6 +8820,7 @@ async def create_anthropic_message(
         )
         validate_context_window(num_prompt_tokens, request.model)
 
+        chat_kwargs.update(_nano_options(engine, request, num_prompt_tokens))
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
 
@@ -9619,6 +9680,7 @@ async def create_response(
         chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
+        chat_kwargs.update(_nano_options(engine, request, num_prompt_tokens))
         # Pre-flight prefill memory guard — must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
         await _raise_if_llm_lease_abort_requested(lease)

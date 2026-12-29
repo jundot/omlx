@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, model_validator
 
-from omlx.api.shared_models import IDPrefix, generate_id
+from omlx.api.shared_models import IDPrefix, NanoPriority, generate_id
 
 # =============================================================================
 # Content Blocks
@@ -229,6 +229,7 @@ class MessagesRequest(BaseModel):
     """Request for Anthropic Messages API."""
 
     model: str
+    nano_priority: NanoPriority | None = None
     max_tokens: int = Field(gt=0)
     messages: list[AnthropicMessage]
     system: str | list[SystemContent] | None = None

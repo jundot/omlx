@@ -35,6 +35,7 @@ from omlx.cluster.launch import (
     probe_remote_system_host,
 )
 from omlx.cluster.models import CLUSTER_PROTOCOL_VERSION
+from omlx.cluster.performance import ExecutionSettings
 from omlx.cluster.planner import PipelineAssignment
 
 
@@ -1448,6 +1449,92 @@ def _parsed_plan(deployment: ClusterDeployment, tmp_path):
     args = build_parser().parse_args(worker_argv[3:])
     plan_hash, assignments, _profiles, _tp = decode_worker_contract(args.plan)
     return args, plan_hash, assignments
+
+
+def test_nano_memory_options_reach_worker_and_keep_old_launches_unchanged(tmp_path):
+    original = _deployment()
+    assert not any(arg.startswith("--nano-") for arg in _worker_argv(original, tmp_path))
+    assert "nano_cache_mib" not in original.execution.to_dict()
+    assert not {
+        "nano_input_residency", "nano_cache_only", "nano_reuse_first",
+    }.intersection(original.execution.to_dict())
+    settings = replace(
+        original.execution,
+        nano_prediction=True,
+        nano_draft_4bit=True,
+        nano_input_residency=True,
+        nano_cache_only=True,
+        nano_reuse_first=True,
+        nano_prefix_tokens=65_408,
+        nano_prefix_sha256="ab" * 32,
+        nano_cache_mib=512,
+        nano_cache_ttl_s=600,
+        nano_reserve_mib=3072,
+    )
+    deployment = replace(
+        original,
+        target_context_tokens=65_536,
+        execution=settings,
+        assignments=(
+            replace(original.assignments[0], start_layer=21, end_layer=40),
+            replace(original.assignments[1], end_layer=21),
+        ),
+    )
+    saved = ClusterDeployment.from_dict(deployment.to_dict())
+    args, _, _ = _parsed_plan(saved, tmp_path)
+    assert _execution_settings(args) == settings
+    with pytest.raises(ValueError, match="Nano pipeline"):
+        replace(
+            saved,
+            assignments=(
+                replace(saved.assignments[0], start_layer=20),
+                replace(saved.assignments[1], end_layer=20),
+            ),
+        )
+    with pytest.raises(ValueError, match="prefix"):
+        replace(saved, target_context_tokens=65_408)
+    with pytest.raises(ValueError, match="Nano pipeline"):
+        replace(
+            saved,
+            execution=replace(settings, nano_draft_4bit=False),
+            assignments=(
+                replace(saved.assignments[0], start_layer=20),
+                replace(saved.assignments[1], end_layer=20),
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"nano_draft_4bit": True},
+        {"nano_prediction": True, "nano_draft_4bit": 1},
+        {"nano_input_residency": True},
+        {"nano_cache_only": True},
+        {"nano_reuse_first": True},
+        {"nano_prediction": True, "nano_input_residency": 0},
+        {"nano_prediction": True, "nano_cache_only": "false"},
+        {"nano_prediction": True, "nano_reuse_first": 1},
+        {"nano_prefix_tokens": True},
+        {"nano_prefix_tokens": 127},
+        {"nano_prefix_tokens": 65_536},
+        {"nano_prefix_tokens": 0},
+        {"nano_prefix_sha256": ""},
+        {"nano_prefix_sha256": "A" * 64},
+        {"nano_prefix_sha256": "0" * 63},
+        {"nano_cache_mib": False},
+        {"nano_cache_mib": 769},
+        {"nano_cache_ttl_s": 0},
+        {"nano_cache_ttl_s": 3601},
+        {"nano_reserve_mib": 2047},
+        {"nano_reserve_mib": 8193},
+    ],
+)
+def test_nano_rejects_invalid_persisted_settings(override):
+    saved = {"nano_prefix_tokens": 128, "nano_prefix_sha256": "a" * 64}
+    assert ExecutionSettings.from_dict(saved).nano_session
+    with pytest.raises(ValueError):
+        ExecutionSettings.from_dict(saved | override)
 
 
 def test_prompt_cache_ssd_reaches_the_rank_and_scopes_its_directory(tmp_path):

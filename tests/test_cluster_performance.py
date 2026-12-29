@@ -681,6 +681,83 @@ def test_staggered_prompt_queues_and_flushes_every_real_chunk(monkeypatch):
     assert mlx_generate.PromptProcessingBatch.prompt is original_prompt
 
 
+@pytest.mark.parametrize("concurrency, guard_step", [(1, 128), (2, 512)])
+def test_nano_outer_prompt_step_sends_ordered_cache_only_chunks(
+    monkeypatch, concurrency, guard_step
+):
+    sent = []
+    monkeypatch.setattr(
+        mx.distributed, "send", lambda x, dst: sent.append((dst, x.tolist())) or x
+    )
+
+    class Nano:
+        model_type = "mistral_large5"
+        _omlx_supports_rank_zero_logits = True
+        _omlx_output_vocab_size = 32
+
+        def __init__(self):
+            self.model = _ValidatedPipeline()
+            self.model.pipeline_rank = 1
+            self.projections = []
+
+        def __call__(self, inputs, cache=None, skip_logits=False):
+            self.projections.append(not skip_logits)
+            return self.model(inputs, cache=cache)
+
+    model = Nano()
+    batch = SimpleNamespace(
+        model=model,
+        uids=[7],
+        tokens=[[9]],
+        prefill_step_size=512,
+        prompt_cache=[SimpleNamespace(state=mx.array([0]))],
+    )
+    tokens = list(range(257))
+    settings = replace(
+        execution_profile("interactive"),
+        prefill_step_size=512,
+        prompt_concurrency=concurrency,
+    )
+    with install_runtime_optimizations(
+        model, _WorkerGroup(), settings, batchable=True
+    ) as capabilities:
+        overlap = capabilities["pipeline_prefill_overlap"]
+        assert overlap.get("guard_step_size", settings.prefill_step_size) == guard_step
+        mlx_generate.PromptProcessingBatch.prompt(batch, [tokens])
+    assert batch.prefill_step_size == 512
+    assert sent == [(0, [tokens[:128]]), (0, [tokens[128:256]]), (0, [[256]])]
+    assert model.projections == [False, False, False]
+    assert batch.tokens == [[9, *tokens]]
+
+    with install_runtime_optimizations(
+        model, _WorkerGroup(), settings, batchable=False
+    ) as capabilities:
+        assert "guard_step_size" not in capabilities["pipeline_prefill_overlap"]
+
+
+def test_nano_prefill_disagreement_keeps_both_ranks_on_stock_prompt(monkeypatch):
+    emitted = []
+
+    def unanimous(votes, group):
+        emitted.append(votes)
+        return votes + votes
+
+    monkeypatch.setattr(mx.distributed, "all_sum", unanimous)
+    common = {"rank_zero_logits": True, "sampling": True}
+    prompts = ("nano_prompt", "prompt")
+    for prompt in prompts:
+        local = {prompt: True, **common}
+        assert _agree_across_ranks(_Group(), local) == local
+    assert [v.tolist() for v in emitted] == [[-1, 1, 1], [1, 1, 1]]
+
+    monkeypatch.setattr(
+        mx.distributed, "all_sum", lambda votes, group: emitted[0] + emitted[1]
+    )
+    for prompt in prompts:
+        result = _agree_across_ranks(_Group(), {prompt: True, **common})
+        assert result == {prompt: False, **common}
+
+
 def test_staggered_prompt_matches_stock_chunking_padding_and_cache_lifecycle(
     monkeypatch,
 ):

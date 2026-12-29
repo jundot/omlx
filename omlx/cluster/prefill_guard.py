@@ -93,6 +93,15 @@ def rank_monitor(
         if kv_override:
             kv_override = float(kv_override) / tp
 
+    fixed_state = 0
+    stage_cache = getattr(type(model), "_omlx_stage_cache_bytes", None)
+    if tp == 1 and callable(stage_cache) and len(model.layers) == stage_layers:
+        # A nested cache may store a different width in each component.
+        per_token, fixed = stage_cache(model, dtype_size)
+        if per_token > 0 and fixed >= 0:
+            kv_override = per_token
+            fixed_state = fixed
+
     monitor.set_model_info(
         num_layers=num_layers or stage_layers,
         num_kv_heads=kv_heads,
@@ -103,6 +112,8 @@ def rank_monitor(
         kv_bytes_per_token=kv_override,
         rotating_layer_specs=rotating,
     )
+    if fixed_state:
+        monitor.set_fixed_state_bytes(fixed_state)
     return monitor
 
 

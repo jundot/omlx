@@ -68,6 +68,7 @@ def _compact_candidates(config: ModelConfig) -> dict[str, int]:
 
 
 _VISION_WEIGHT_PREFIXES = ("vision_tower.", "multi_modal_projector.")
+_MTP_PREFIX = "language_model.mtp."
 
 
 def load(
@@ -91,15 +92,41 @@ def load(
         config.vision_config = None
 
     model = Model(config)
+    load_weights(
+        model,
+        model_path,
+        lazy=lazy,
+        mtp_requested=bool(load_mtp or is_mtp_active()),
+        load_vision=load_vision,
+    )
+    processor = load_processor(model_path, trust_remote_code=trust_remote_code)
+    return model, processor
 
+
+def load_weights(
+    model: Model,
+    model_path: Path,
+    *,
+    lazy: bool = False,
+    mtp_requested: bool = False,
+    load_vision: bool = False,
+    excluded_layers: tuple[int, ...] = (),
+    skip_lm_head: bool = False,
+) -> None:
+    """Load the selected text layers and optional heads from a converted checkpoint."""
+    config = model.config
     shards = sorted(model_path.glob("*.safetensors"))
     if not shards:
         raise FileNotFoundError(f"No safetensors shards found in {model_path}")
 
-    mtp_requested = bool(load_mtp or is_mtp_active())
     skipped = () if load_vision else _VISION_WEIGHT_PREFIXES
+    if skip_lm_head:
+        # The Nano input stage receives committed IDs from the output rank.
+        model.language_model.lm_head = None
+        skipped += ("language_model.lm_head.",)
     if not mtp_requested:
-        skipped += ("language_model.mtp.",)
+        skipped += (_MTP_PREFIX,)
+    skipped += tuple(f"language_model.model.layers.{i}." for i in excluded_layers)
     weights: dict[str, mx.array] = {}
     has_mtp_weights = False
     pending = (
@@ -124,13 +151,10 @@ def load(
         if (pending or packed) and weights.keys() & values.keys():
             raise ValueError("Duplicate tensor names across checkpoint shards")
         for key in values:
-            if key.startswith("language_model.mtp."):
-                if mtp_requested:
-                    has_mtp_weights = True
-                    weights[key] = values[key]
+            if key.startswith(skipped):
                 continue
-            if not load_vision and key.startswith(_VISION_WEIGHT_PREFIXES):
-                continue
+            if key.startswith(_MTP_PREFIX):
+                has_mtp_weights = True
             weights[key] = values[key]
         del values
         if pending:
@@ -164,6 +188,3 @@ def load(
         get_mtp_depth(),
         depth_fixed=is_mtp_depth_fixed(),
     )
-
-    processor = load_processor(model_path, trust_remote_code=trust_remote_code)
-    return model, processor

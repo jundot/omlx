@@ -68,6 +68,7 @@ function clusterWizard() {
         runtime: '/admin/api/cluster/runtime',
         deployments: '/admin/api/cluster/deployments',
         replan: '/admin/api/cluster/replan',
+        nanoPrefix: '/admin/api/cluster/nano/prefix',
         deployment: (id) =>
             `/admin/api/cluster/deployments/${encodeURIComponent(id)}`,
         deploymentLoad: (id) =>
@@ -75,6 +76,14 @@ function clusterWizard() {
         deploymentUnload: (id) =>
             `/admin/api/cluster/deployments/${encodeURIComponent(id)}/unload`,
     };
+
+    const NANO_CACHE_DEFAULTS = {
+        nano_prefix_tokens: 0, nano_prefix_sha256: '',
+        nano_cache_mib: 384, nano_cache_ttl_s: 300, nano_reserve_mib: 2048,
+    };
+    const NANO_PREDICTION_OPTIONS = [
+        'nano_draft_4bit', 'nano_input_residency', 'nano_cache_only', 'nano_reuse_first',
+    ];
 
     // exo-style data layer: one snapshot endpoint polled once per second
     // while the tab is visible; the UI is a pure function of the snapshot.
@@ -200,6 +209,9 @@ function clusterWizard() {
         // Continuous batching itself is automatic for batchable models; this
         // profile controls its target width and prompt/decode admission limits.
         executionProfile: 'balanced',
+        nanoOptions: {},
+        nanoPending: null,
+        nanoEditor: null,
         // Match the server default for new clusters. Existing deployments keep
         // their explicit choice when hydrated, and the SSD quota stays bounded.
         promptCacheSsd: true,
@@ -2490,6 +2502,10 @@ function clusterWizard() {
 
         async selectModel(model) {
             if (!model || this.planLoading) return;
+            if (model.model_path !== this.selectedModelPath) {
+                this.nanoOptions = {};
+                this.nanoEditor = null;
+            }
             this.selectedModelPath = model.model_path;
             const modelLimit = Math.max(
                 1,
@@ -2553,6 +2569,11 @@ function clusterWizard() {
             const parsed = Math.max(1, Number(value) || 32768);
             if (parsed === this.targetContextTokens || this.planLoading) return;
             this.targetContextTokens = parsed;
+            if (this.nanoOptions.nano_prefix_tokens >= parsed) {
+                // A shorter hash cannot be inferred from an approved longer one.
+                this.notify('warning', window.t('cluster.nano.context_changed'));
+                return this.clearNanoPrefix(false);
+            }
             if (this.selectedModelPath) this.runPlan();
         },
 
@@ -2809,6 +2830,7 @@ function clusterWizard() {
                         .filter((loc) => loc.node_id && loc.model_path)
                         .map((loc) => [loc.node_id, loc.model_path])),
                     execution_profile: this.executionProfile,
+                    ...this.nanoOptions,
                     prompt_cache_ssd: this.promptCacheSsd,
                     prompt_cache_ssd_max_bytes:
                         Math.max(1, Number(this.promptCacheSsdMaxGiB) || 20) * (1024 ** 3),
@@ -3312,6 +3334,172 @@ function clusterWizard() {
             }
         },
 
+        showNanoOptions(active) {
+            const deployment = this.configuredDeployment();
+            if (active) {
+                const saved = deployment?.execution || {};
+                return !!deployment && (
+                    /nemochonk|mistral[_-]?large5/i.test(deployment.model) ||
+                    saved.nano_streaming || saved.nano_priority || saved.nano_prediction ||
+                    saved.nano_prefix_tokens > 0
+                );
+            }
+            return !!this.selectedModelPath && (
+                this.plan?.model?.nano_head_bytes != null ||
+                /nemochonk|mistral[_-]?large5/i.test(this.selectedModelPath) ||
+                Object.keys(this.nanoOptions).length > 0
+            );
+        },
+
+        nanoChanges() {
+            const deployment = this.configuredDeployment();
+            return this.nanoPending?.id === deployment?.deployment_id &&
+                this.nanoPending?.model === deployment?.model
+                ? this.nanoPending?.changes || {} : {};
+        },
+
+        nanoValue(key, active) {
+            const value = active
+                ? this.nanoChanges()[key] ?? this.configuredDeployment()?.execution?.[key]
+                : this.nanoOptions[key];
+            return value ?? NANO_CACHE_DEFAULTS[key] ?? false;
+        },
+
+        nanoEnabled(key, active) {
+            return this.nanoValue(key, active) === true;
+        },
+
+        nanoOptionDisabled(key, active) {
+            return NANO_PREDICTION_OPTIONS.includes(key) && !this.nanoEnabled('nano_prediction', active);
+        },
+
+        setNanoOption(key, value, active) {
+            if (this.nanoOptionDisabled(key, active) || typeof value !== 'boolean') return;
+            const patch = { [key]: value };
+            if (key === 'nano_prediction' && !value) {
+                for (const option of NANO_PREDICTION_OPTIONS) patch[option] = false;
+            }
+            return this.stageNanoOptions(patch, active);
+        },
+
+        stageNanoOptions(patch, active) {
+            if (!active) {
+                if (this.planLoading) return;
+                this.nanoOptions = { ...this.nanoOptions, ...patch };
+                return this.runPlan();
+            }
+            const deployment = this.configuredDeployment();
+            if (!deployment || this.executionReplanBusy) return;
+            const changes = { ...this.nanoChanges(), ...patch };
+            for (const [key, value] of Object.entries(changes)) {
+                const saved = deployment.execution?.[key] ?? NANO_CACHE_DEFAULTS[key] ?? false;
+                if (value === saved) delete changes[key];
+            }
+            this.nanoPending = { id: deployment.deployment_id, model: deployment.model, changes };
+            this.executionReplan = null;
+        },
+
+        nanoCacheStatus(active) {
+            const tokens = this.nanoValue('nano_prefix_tokens', active);
+            if (!tokens) return window.t('cluster.common.off');
+            return window.t('cluster.nano.configured')
+                .replace('{tokens}', tokens.toLocaleString())
+                .replace('{mib}', this.nanoValue('nano_cache_mib', active))
+                .replace('{ttl}', this.nanoValue('nano_cache_ttl_s', active));
+        },
+
+        nanoPrefixLimit(active) {
+            const context = active
+                ? this.configuredDeployment()?.target_context_tokens || 8192
+                : this.targetContextTokens;
+            return Math.min(65408, Math.floor((context - 1) / 128) * 128);
+        },
+
+        nanoEditing(active) {
+            const editor = this.nanoEditor;
+            const deployment = this.configuredDeployment();
+            return editor?.active === active && (active
+                ? editor.id === deployment?.deployment_id && editor.model === deployment?.model
+                : editor.model === this.selectedModelPath);
+        },
+
+        editNanoPrefix(active) {
+            const deployment = this.configuredDeployment();
+            this.nanoEditor = {
+                active, id: deployment?.deployment_id,
+                model: active ? deployment?.model : this.selectedModelPath,
+                source: this.nanoValue('nano_prefix_tokens', active) ? 'saved' : 'text',
+                busy: false, error: false,
+            };
+            if (active) this.executionReplan = null;
+        },
+
+        clearNanoPrefix(active) {
+            this.nanoEditor = null;
+            return this.stageNanoOptions(NANO_CACHE_DEFAULTS, active);
+        },
+
+        async saveNanoPrefix(form, active) {
+            const editor = this.nanoEditor;
+            if (!this.nanoEditing(active) || editor.busy) return;
+            // The opening stays in this form. Only the admin tokenizer sees
+            // text. Plans, deployments and worker launch options get a digest.
+            const data = new FormData(form);
+            editor.busy = true;
+            editor.error = false;
+            try {
+                const integer = (name, min, max) => {
+                    const value = Number(data.get(name));
+                    if (!Number.isInteger(value) || value < min || value > max) throw new Error();
+                    return value;
+                };
+                const limits = {
+                    nano_cache_mib: integer('cache_mib', 1, 768),
+                    nano_cache_ttl_s: integer('cache_ttl_s', 1, 3600),
+                    nano_reserve_mib: integer('reserve_mib', 2048, 8192),
+                };
+                let tokens = this.nanoValue('nano_prefix_tokens', active);
+                let hash = this.nanoValue('nano_prefix_sha256', active);
+                if (editor.source === 'text') {
+                    const max = integer('max_tokens', 128, this.nanoPrefixLimit(active));
+                    const text = data.get('text');
+                    if (!text?.trim() || text.length > 524288) throw new Error();
+                    const local = this.selfDevice()?.node_id || 'coordinator';
+                    const localPath = active
+                        ? this.configuredDeployment()?.path_map?.[local]
+                        : this.selectedModel()?.locations?.find(loc => loc.node_id === local)?.model_path;
+                    const result = await this.apiFetch(CLUSTER_API.nanoPrefix, {
+                        method: 'POST', body: JSON.stringify({
+                            model_path: localPath || editor.model, text, max_tokens: max,
+                            role: data.get('role'), reasoning_effort: data.get('effort'),
+                        }),
+                    });
+                    tokens = result.nano_prefix_tokens;
+                    hash = result.nano_prefix_sha256;
+                    if (tokens > max) throw new Error();
+                } else if (editor.source === 'digest') {
+                    tokens = Number(data.get('tokens'));
+                    hash = data.get('sha256');
+                }
+                // A delayed response must never approve a different deployment.
+                if (this.nanoEditor !== editor || !this.nanoEditing(active)) return;
+                if (!Number.isInteger(tokens) || tokens < 128 || tokens % 128 ||
+                    tokens > this.nanoPrefixLimit(active) ||
+                    typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash) ||
+                    (active ? this.executionReplanBusy : this.planLoading)) throw new Error();
+                this.nanoEditor = null;
+                return this.stageNanoOptions({
+                    nano_prefix_tokens: tokens, nano_prefix_sha256: hash,
+                    ...limits,
+                }, active);
+            } catch {
+                // Validation errors can echo the request. Keep them out of the UI.
+                editor.error = true;
+            } finally {
+                editor.busy = false;
+            }
+        },
+
         executionReplanBody(profile) {
             const deployment = this.configuredDeployment();
             const execution = this.deploymentExecution(deployment) || {};
@@ -3319,6 +3507,7 @@ function clusterWizard() {
             const body = {
                 deployment_id: deployment.deployment_id,
                 execution_profile: profile,
+                ...this.nanoChanges(),
                 auto_tune: execution.auto_tune !== false,
                 sampling_rank_only: execution.sampling_rank_only !== false,
                 async_overlap: execution.async_overlap !== false,
@@ -3332,6 +3521,12 @@ function clusterWizard() {
             if (Number(execution.max_kv_size) > 0) {
                 body.max_kv_size = Number(execution.max_kv_size);
             }
+            if (NANO_PREDICTION_OPTIONS.some(key => key in body)) {
+                body.nano_prediction = this.nanoEnabled('nano_prediction', true);
+            }
+            if (Object.keys(NANO_CACHE_DEFAULTS).some(key => key in body)) {
+                for (const key of Object.keys(NANO_CACHE_DEFAULTS)) body[key] = this.nanoValue(key, true);
+            }
             if (Number(execution.ring_connections_per_ip) > 0) {
                 body.ring_connections_per_ip = Number(
                     execution.ring_connections_per_ip,
@@ -3342,7 +3537,7 @@ function clusterWizard() {
 
         async previewExecutionProfile(profile) {
             const current = this.deploymentExecution()?.profile || 'balanced';
-            if (profile === current) {
+            if (profile === current && !Object.keys(this.nanoChanges()).length) {
                 this.executionReplan = null;
                 return;
             }
@@ -3384,6 +3579,7 @@ function clusterWizard() {
                     }),
                 });
                 this.executionProfile = pending.profile;
+                this.nanoPending = null;
                 this.executionReplan = null;
                 this.notify(
                     'success',
@@ -3551,6 +3747,8 @@ function clusterWizard() {
                             deployment_id: deployment.deployment_id,
                             path_map: deployment.path_map || {},
                             model_path: deployment.model,
+                            ...Object.fromEntries(Object.entries(deployment.execution || {})
+                                .filter(([key]) => key.startsWith('nano_'))),
                             nodes,
                             hosts,
                             execution_profile: execution.profile || 'balanced',
@@ -3667,6 +3865,8 @@ function clusterWizard() {
 
         resetModelPicker() {
             this.selectedModelPath = '';
+            this.nanoOptions = {};
+            this.nanoEditor = null;
             this.modelSearch = '';
             this.modelOptions = [];
             this.modelsError = '';

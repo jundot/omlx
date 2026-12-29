@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from ..model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 
 ExecutionProfileName = Literal["interactive", "balanced", "throughput"]
+NANO_OPTIONS = ("nano_streaming", "nano_priority", "nano_prediction")
+NANO_PREDICTION_OPTIONS = ("nano_input_residency", "nano_cache_only", "nano_reuse_first")
+NANO_MAX_CONTEXT = 65_664
 
 _MAX_RATE = 1e18
 _MAX_LATENCY_SECONDS = 60.0
@@ -183,8 +187,69 @@ class ExecutionSettings:
     ced_prefill: bool = False
     a8_prefill: bool = False
     a8_prefill_min_tokens: int = 128
+    nano_streaming: bool = False
+    nano_priority: bool = False
+    nano_prediction: bool = False
+    nano_draft_4bit: bool = False
+    nano_prefix_tokens: int = 0
+    nano_prefix_sha256: str = ""
+    nano_cache_mib: int = 384
+    nano_cache_ttl_s: int = 300
+    nano_reserve_mib: int = 2048
+    nano_input_residency: bool = False
+    nano_cache_only: bool = False
+    nano_reuse_first: bool = False
+
+    @property
+    def nano_session(self) -> bool:
+        return bool(self.nano_prefix_tokens) or any(
+            getattr(self, key) for key in NANO_OPTIONS
+        )
+
+    @property
+    def nano_options(self) -> tuple[str, ...]:
+        """Bind the enabled settings to the placement the operator approves."""
+        options = [key for key in NANO_OPTIONS if getattr(self, key)]
+        if self.nano_draft_4bit:
+            options.append("nano_draft_4bit")
+        options.extend(key for key in NANO_PREDICTION_OPTIONS if getattr(self, key))
+        if self.nano_prefix_tokens:
+            options.extend(
+                f"{key}={getattr(self, key)}"
+                for key, default in NANO_DEFAULTS.items()
+                if not isinstance(default, bool)
+            )
+        return tuple(options)
 
     def __post_init__(self) -> None:
+        for key in (*NANO_OPTIONS, "nano_draft_4bit", *NANO_PREDICTION_OPTIONS):
+            if type(getattr(self, key)) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+        if self.nano_draft_4bit and not self.nano_prediction:
+            raise ValueError("The 4-bit draft table requires Nano prediction")
+        for key in NANO_PREDICTION_OPTIONS:
+            if getattr(self, key) and not self.nano_prediction:
+                raise ValueError(f"{key} requires Nano prediction")
+        for key, minimum, maximum in (
+            ("nano_prefix_tokens", 0, 65_408),
+            ("nano_cache_mib", 1, 768),
+            ("nano_cache_ttl_s", 1, 3600),
+            ("nano_reserve_mib", 2048, 8192),
+        ):
+            value = getattr(self, key)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
+        if self.nano_prefix_tokens % 128:
+            raise ValueError("nano_prefix_tokens must be a multiple of 128")
+        if self.nano_prefix_tokens:
+            if not isinstance(self.nano_prefix_sha256, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", self.nano_prefix_sha256
+            ):
+                raise ValueError("nano_prefix_sha256 must be a lowercase SHA-256 digest")
+        elif self.nano_prefix_sha256 != "":
+            raise ValueError("nano_prefix_sha256 requires a nonzero prefix length")
+        if self.nano_session and self.mtp:
+            raise ValueError("Nano sessions cannot use Lightning MTP")
         if self.profile not in {"interactive", "balanced", "throughput"}:
             raise ValueError("execution profile is invalid")
         for name in (
@@ -252,6 +317,7 @@ class ExecutionSettings:
             "ced_prefill": self.ced_prefill,
             "a8_prefill": self.a8_prefill,
             "a8_prefill_min_tokens": self.a8_prefill_min_tokens,
+            **nano_values(self),
         }
 
     @classmethod
@@ -265,7 +331,7 @@ class ExecutionSettings:
             raise ValueError("execution profile is invalid")
         defaults = execution_profile(profile)
         values = defaults.to_dict()
-        for key in values:
+        for key in values.keys() | NANO_DEFAULTS.keys():
             if key in payload:
                 values[key] = payload[key]
         try:
@@ -274,6 +340,25 @@ class ExecutionSettings:
             if isinstance(exc, ValueError):
                 raise
             raise ValueError("execution settings contain an invalid field") from exc
+
+
+NANO_DEFAULTS = {
+    field.name: field.default
+    for field in fields(ExecutionSettings)
+    if field.name.startswith("nano_")
+}
+
+
+def nano_values(source: object) -> dict[str, bool | int | str]:
+    """Send an active cache's exact limits, preserving legacy payloads otherwise."""
+    caching = bool(getattr(source, "nano_prefix_tokens", 0))
+    return {
+        key: getattr(source, key, default)
+        for key, default in NANO_DEFAULTS.items()
+        if key in NANO_OPTIONS
+        or (caching and not isinstance(default, bool))
+        or getattr(source, key, default) != default
+    }
 
 
 def execution_profile(
