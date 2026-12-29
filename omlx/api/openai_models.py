@@ -18,6 +18,7 @@ from pydantic import AliasChoices, BaseModel, Field, field_validator, model_vali
 from omlx.api.shared_models import (
     BaseUsage,
     IDPrefix,
+    MongrelKVRequestOptions,
     generate_id,
     get_unix_timestamp,
 )
@@ -398,6 +399,10 @@ class ChatCompletionRequest(BaseModel):
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
     logit_bias: dict[str, Any] | None = None
+    # MongrelKV opt-in sparse/hybrid KV page injection (requires --enable-mongrel-kv-dir)
+    mongrel_kv: Optional[MongrelKVRequestOptions] = None
+    mongrel_kv_page: Optional[str] = None
+    mongrel_kv_pos_offset: Optional[int] = Field(default=None, ge=0)
 
     @field_validator("stop", mode="before")
     @classmethod
@@ -566,6 +571,9 @@ class CompletionRequest(BaseModel):
     logprobs: Optional[int] = None
     echo: Optional[bool] = None
     logit_bias: dict[str, Any] | None = None
+    mongrel_kv: Optional[MongrelKVRequestOptions] = None
+    mongrel_kv_page: Optional[str] = None
+    mongrel_kv_pos_offset: Optional[int] = Field(default=None, ge=0)
 
     @field_validator("stop", mode="before")
     @classmethod

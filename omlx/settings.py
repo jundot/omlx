@@ -424,6 +424,9 @@ class CacheSettings:
     # RAM AND persisted to SSD immediately — RAM-speed resume for recent
     # sessions without losing SSD durability for old ones.
     hot_cache_write_through: bool = False
+    # Opt-in allowlisted directory for MongrelKV binary memory pages.
+    # None disables disk page loading (fail closed).
+    mongrel_kv_dir: str | None = None
     # Reuse Apple's AOT-compiled ANE programs across server restarts
     # (OMLX_QWEN35_ANE_COMPILE_CACHE=1). The native gate reads the env var
     # once, at the first ANE compile, so a change applies on restart.
@@ -518,7 +521,7 @@ class CacheSettings:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
-        return {
+        data: dict[str, Any] = {
             "enabled": self.enabled,
             "hot_cache_only": self.hot_cache_only,
             # Keep the legacy effective bool for older readers while the mode
@@ -539,6 +542,9 @@ class CacheSettings:
             "ane_compile_cache": self.ane_compile_cache,
             "initial_cache_blocks": self.initial_cache_blocks,
         }
+        if self.mongrel_kv_dir is not None:
+            data["mongrel_kv_dir"] = self.mongrel_kv_dir
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CacheSettings:
@@ -586,6 +592,7 @@ class CacheSettings:
             hot_cache_write_through=bool(
                 data.get("hot_cache_write_through", False)
             ),
+            mongrel_kv_dir=data.get("mongrel_kv_dir"),
             ane_compile_cache=bool(data.get("ane_compile_cache", False)),
             initial_cache_blocks=data.get("initial_cache_blocks", 256),
         )
@@ -1606,6 +1613,9 @@ class GlobalSettings:
             self.cache.initial_cache_blocks = args.initial_cache_blocks
         if getattr(args, "no_cache", False):
             self.cache.enabled = False
+        mongrel_kv_dir = getattr(args, "enable_mongrel_kv_dir", None)
+        if mongrel_kv_dir is not None:
+            self.cache.mongrel_kv_dir = mongrel_kv_dir
 
         # Auth settings
         if include_api_key and hasattr(args, "api_key") and args.api_key is not None:
@@ -2027,6 +2037,28 @@ class GlobalSettings:
                 f"Invalid initial_cache_blocks: "
                 f"{self.cache.initial_cache_blocks} (must be > 0)"
             )
+        if self.cache.mongrel_kv_dir is not None:
+            if (
+                not isinstance(self.cache.mongrel_kv_dir, str)
+                or not self.cache.mongrel_kv_dir.strip()
+            ):
+                errors.append("mongrel_kv_dir must be a non-empty directory path")
+            else:
+                try:
+                    mk_dir = (
+                        Path(self.cache.mongrel_kv_dir)
+                        .expanduser()
+                        .resolve(strict=True)
+                    )
+                except OSError:
+                    errors.append(
+                        f"mongrel_kv_dir does not exist: {self.cache.mongrel_kv_dir}"
+                    )
+                else:
+                    if not mk_dir.is_dir():
+                        errors.append(
+                            f"mongrel_kv_dir is not a directory: {self.cache.mongrel_kv_dir}"
+                        )
 
         # Sampling validation
         if (

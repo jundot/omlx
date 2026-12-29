@@ -5,7 +5,7 @@ import time
 import uuid
 from enum import Enum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class IDPrefix(str, Enum):
@@ -77,3 +77,20 @@ class BaseUsage(BaseModel):
             object.__setattr__(self, "input_tokens", self.prompt_tokens)
         if self.output_tokens == 0 and self.completion_tokens > 0:
             object.__setattr__(self, "output_tokens", self.completion_tokens)
+
+
+class MongrelKVRequestOptions(BaseModel):
+    """Per-request MongrelKV injection options accepted on OpenAI and Anthropic routes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page: str = Field(min_length=1)
+    pos_offset: int = Field(default=0, ge=0)
+    expected_crc32: int | str | None = None
+    expected_sha256: str | None = None
+    expected_system_prompt_sha256: str | None = None
+    expected_base_fingerprint: str | None = None
+    expected_tokenizer_fingerprint: str | None = None
+    expected_adapter_fingerprint: str | None = None
+    strict_bolt_geometry: bool = False
+    tenant_id: str | None = None

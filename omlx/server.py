@@ -261,6 +261,18 @@ from .model_settings import (
     specprefill_draft,
 )
 from .models.decision import DecisionContextLengthError, DecisionRequestError
+from .mongrelkv import (
+    describe_omlx_mongrelkv_capabilities,
+    enforce_mongrel_kv_thinking_disabled,
+    escape_untrusted_cache_salt,
+    extract_anthropic_system_prompt,
+    extract_chat_system_prompt,
+    messages_contain_multimodal_media,
+    normalize_mongrel_kv_request,
+    prepare_mongrelkv_injection,
+    reject_unsupported_mongrel_kv_fields,
+    validate_chat_system_messages,
+)
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.grammar import compile_answer_grammar
 from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
@@ -353,6 +365,7 @@ class ServerState:
     # Snapshot at init_server(). Settings may be edited while this process is
     # running, but routes, navigation, and Bonjour switch together on restart.
     distributed_inference_enabled: bool = False
+    mongrel_kv_hmac_key: bytes | None = None
 
 
 # Global server state instance
@@ -2320,6 +2333,85 @@ def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
     return {}
 
 
+def _resolve_engine_mlx_model(engine: object) -> object | None:
+    model = getattr(engine, "_model", None)
+    if model is not None:
+        return model
+    inner = getattr(getattr(engine, "_engine", None), "engine", None)
+    scheduler = getattr(inner, "scheduler", None)
+    return getattr(scheduler, "model", None) if scheduler is not None else None
+
+
+def _prepare_mongrel_kv_kwargs(
+    request: object,
+    engine: object,
+    *,
+    resolved_model: str,
+    messages: list[dict[str, object]] | None = None,
+    raw_messages: list[object] | None = None,
+    anthropic_system: object = None,
+    num_prompt_tokens: int | None = None,
+    enable_thinking: bool = False,
+    chat_template_kwargs: dict[str, object] | None = None,
+    thinking_type: str | None = None,
+    is_completions: bool = False,
+) -> dict[str, object]:
+    opts = normalize_mongrel_kv_request(
+        getattr(request, "mongrel_kv", None),
+        getattr(request, "mongrel_kv_page", None),
+        getattr(request, "mongrel_kv_pos_offset", None),
+    )
+    if opts is None:
+        return {}
+    if messages_contain_multimodal_media(raw_messages) or messages_contain_multimodal_media(
+        messages
+    ):
+        raise InvalidRequestError(
+            "MongrelKV injection is not supported with multimodal media inputs",
+            field="mongrel_kv",
+        )
+    if anthropic_system is None and raw_messages is not None:
+        validate_chat_system_messages(raw_messages)
+    enforce_mongrel_kv_thinking_disabled(
+        request,
+        enable_thinking=enable_thinking,
+        chat_template_kwargs=chat_template_kwargs,
+        thinking_type=thinking_type,
+        engine_enable_thinking=getattr(engine, "_enable_thinking", None),
+    )
+    model = _resolve_engine_mlx_model(engine)
+    if model is None:
+        raise InvalidRequestError(
+            "MongrelKV injection requires a loaded MLX language model",
+            field="mongrel_kv",
+        )
+    gs = _server_state.global_settings
+    cache_cfg = getattr(gs, "cache", None) if gs is not None else None
+    allowed_dir = getattr(cache_cfg, "mongrel_kv_dir", None)
+    effective_system_prompt: str | None = None
+    if anthropic_system is not None:
+        effective_system_prompt = extract_anthropic_system_prompt(anthropic_system)
+    elif messages is not None and extract_chat_system_prompt is not None:
+        effective_system_prompt = extract_chat_system_prompt(messages)
+    prepared = prepare_mongrelkv_injection(
+        opts,
+        allowed_dir=allowed_dir,
+        model=model,
+        model_key=resolved_model,
+        model_path=getattr(engine, "_model_name", None),
+        effective_system_prompt=effective_system_prompt,
+        num_prompt_tokens=num_prompt_tokens,
+        enable_thinking=False,
+        is_completions=is_completions,
+        hmac_key=_server_state.mongrel_kv_hmac_key,
+    )
+    return {
+        "mongrel_kv": prepared,
+        "bypass_prefix_cache": True,
+        "skip_cache_store": True,
+    }
+
+
 def get_model_settings_for_request(model_id: str | None):
     """Return settings for the requested API model name via ModelSettingsManager."""
     sm = _server_state.settings_manager
@@ -2677,6 +2769,7 @@ def init_server(
     scheduler_config=None,
     api_key: str | None = None,
     global_settings: object | None = None,
+    mongrel_kv_hmac_key: bytes | None = None,
 ):
     """
     Initialize server with model directories for multi-model serving.
@@ -2715,6 +2808,7 @@ def init_server(
     # Store API key
     _server_state.api_key = api_key
     _server_state.global_settings = global_settings
+    _server_state.mongrel_kv_hmac_key = mongrel_kv_hmac_key
     _server_state.bind_host = (
         global_settings.server.host if global_settings is not None else None
     )
@@ -4187,6 +4281,35 @@ async def _list_visible_models() -> list[ModelInfo]:
     return models
 
 
+@app.get("/v1/mongrelkv/capabilities", response_model=None)
+async def get_mongrelkv_capabilities(
+    model: Optional[str] = None,
+    _: bool = Depends(verify_inference_api_key),
+) -> JSONResponse:
+    """Report dynamic MongrelKV + Hybrid (MKKV/MHSP/CHSP) capabilities for loaded models."""
+    gs = _server_state.global_settings
+    cache_cfg = getattr(gs, "cache", None) if gs is not None else None
+    allowed_dir = getattr(cache_cfg, "mongrel_kv_dir", None)
+    enabled = bool(allowed_dir and str(allowed_dir).strip())
+    pool = _server_state.engine_pool
+    entries: dict[str, Any] = {}
+    if pool is not None:
+        loaded_engines = getattr(pool, "_engines", {}) or {}
+        for mid, entry in loaded_engines.items():
+            if model is not None and mid != model:
+                continue
+            eng = getattr(entry, "engine", entry)
+            mlx_model = _resolve_engine_mlx_model(eng)
+            entries[str(mid)] = describe_omlx_mongrelkv_capabilities(mlx_model).to_dict()
+    return JSONResponse(
+        content={
+            "enabled": enabled,
+            "hmac_required": _server_state.mongrel_kv_hmac_key is not None,
+            "models": entries,
+        }
+    )
+
+
 @app.get("/v1/models", response_model=None)
 async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONResponse:
     """List all available models with load status."""
@@ -4941,6 +5064,25 @@ async def create_completion(
 
         _validate_sampling_params(request)
 
+        mongrel_kv_kwargs: dict[str, object] = {}
+        if (
+            getattr(request, "mongrel_kv", None) is not None
+            or getattr(request, "mongrel_kv_page", None) is not None
+            or getattr(request, "mongrel_kv_pos_offset", None) is not None
+        ):
+            if len(prompts) != 1:
+                raise InvalidRequestError(
+                    "MongrelKV injection supports a single prompt per /v1/completions request",
+                    field="mongrel_kv",
+                )
+            mongrel_kv_kwargs = _prepare_mongrel_kv_kwargs(
+                request,
+                engine,
+                resolved_model=resolved_model,
+                num_prompt_tokens=len(prompt_token_ids_by_prompt[0]),
+                is_completions=True,
+            )
+
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
@@ -4959,7 +5101,10 @@ async def create_completion(
                                 resolved_model=resolved_model,
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
-                                cache_kwargs=_cache_kwargs(http_request),
+                                cache_kwargs={
+                                    **_cache_kwargs(http_request),
+                                    **mongrel_kv_kwargs,
+                                },
                                 compiled_grammar=compiled_grammar,
                                 logit_bias=logit_bias_kwargs.get("logit_bias"),
                             ),
@@ -5035,6 +5180,7 @@ async def create_completion(
                 gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(logit_bias_kwargs)
             gen_kwargs.update(_cache_kwargs(http_request))
+            gen_kwargs.update(mongrel_kv_kwargs)
             gen_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
             # First prompt's first-token timestamp only: later prompts start
@@ -5635,6 +5781,17 @@ async def create_chat_completion(
             messages,
             request_id=http_request.headers.get("x-request-id"),
             **chat_kwargs,
+        )
+        chat_kwargs.update(
+            _prepare_mongrel_kv_kwargs(
+                request,
+                engine,
+                resolved_model=resolved_model,
+                messages=messages,
+                raw_messages=request.messages,
+                num_prompt_tokens=num_prompt_tokens,
+                chat_template_kwargs=merged_ct_kwargs,
+            )
         )
 
         await _raise_if_llm_lease_abort_requested(lease)
@@ -8585,6 +8742,19 @@ async def create_anthropic_message(
             request_id=http_request.headers.get("x-request-id"),
             **chat_kwargs,
         )
+        chat_kwargs.update(
+            _prepare_mongrel_kv_kwargs(
+                request,
+                engine,
+                resolved_model=resolved_model,
+                messages=messages,
+                raw_messages=request.messages,
+                anthropic_system=request.system,
+                num_prompt_tokens=num_prompt_tokens,
+                chat_template_kwargs=merged_ct_kwargs,
+                thinking_type=getattr(getattr(request, "thinking", None), "type", None),
+            )
+        )
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         chat_kwargs["_request_id"] = inference_request_id
@@ -9095,6 +9265,9 @@ async def create_response(
 ):
     """Create a response (OpenAI Responses API)."""
     _reject_lone_surrogates(request)
+    reject_unsupported_mongrel_kv_fields(request, endpoint="/v1/responses")
+    if request.prompt_cache_key is not None:
+        request.prompt_cache_key = escape_untrusted_cache_salt(request.prompt_cache_key)
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -10544,6 +10717,18 @@ model and sampling defaults are managed via the admin page.
         default=None,
         help="API key for authentication (required for non-loopback binds)",
     )
+    parser.add_argument(
+        "--enable-mongrel-kv-dir",
+        type=str,
+        default=None,
+        help="Allowlisted directory for opt-in MongrelKV binary memory pages",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hmac-key",
+        type=str,
+        default=None,
+        help="Optional HMAC-SHA256 verification key for MongrelKV manifests",
+    )
 
     args = parser.parse_args()
 
@@ -10566,6 +10751,8 @@ model and sampling defaults are managed via the admin page.
         settings.server.host = args.host
     if args.api_key is not None:
         settings.auth.api_key = args.api_key
+    if args.enable_mongrel_kv_dir is not None:
+        settings.cache.mongrel_kv_dir = args.enable_mongrel_kv_dir
     errors = settings.validate()
     if errors:
         for error in errors:
@@ -10588,6 +10775,11 @@ model and sampling defaults are managed via the admin page.
         model_dirs=args.model_dir,
         api_key=settings.auth.api_key,
         global_settings=settings,
+        mongrel_kv_hmac_key=(
+            args.mongrel_kv_hmac_key.encode("utf-8")
+            if isinstance(args.mongrel_kv_hmac_key, str) and args.mongrel_kv_hmac_key
+            else None
+        ),
     )
 
     # Start server

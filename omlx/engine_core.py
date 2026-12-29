@@ -813,6 +813,7 @@ class EngineCore:
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
         adapter: str | None = None,
+        mongrel_kv: Any = None,
     ) -> str:
         """
         Add a request for processing.
@@ -839,6 +840,10 @@ class EngineCore:
         if sampling_params is None:
             sampling_params = SamplingParams()
 
+        if mongrel_kv is not None:
+            skip_cache_store = True
+            bypass_prefix_cache = True
+
         request = Request(
             request_id=request_id,
             prompt=prompt,
@@ -854,23 +859,28 @@ class EngineCore:
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=skip_cache_store,
             bypass_prefix_cache=bypass_prefix_cache,
+            mongrel_kv=mongrel_kv,
+            mongrel_kv_cache_salt=getattr(mongrel_kv, "cache_salt", None),
             preserve_reasoning=preserve_reasoning,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,
         )
-
-        # SpecPrefill: resolve per-request settings.
-        # The scheduler checks _specprefill_enabled to decide whether to score.
-        if specprefill is not None:
-            request._specprefill_enabled = specprefill
-        elif self.scheduler._specprefill_draft_model is not None:
-            request._specprefill_enabled = self.scheduler._specprefill_default_enabled
-        if specprefill_keep_pct is not None:
-            request._specprefill_keep_pct = specprefill_keep_pct
-        if specprefill_threshold is not None:
-            request._specprefill_threshold = specprefill_threshold
-        if specprefill_system_end is not None and specprefill_system_end > 0:
-            request.specprefill_system_end = specprefill_system_end
+        if mongrel_kv is not None:
+            request.packed_prefill_excluded = True
+            request._specprefill_enabled = False
+        else:
+            # SpecPrefill: resolve per-request settings.
+            # The scheduler checks _specprefill_enabled to decide whether to score.
+            if specprefill is not None:
+                request._specprefill_enabled = specprefill
+            elif self.scheduler._specprefill_draft_model is not None:
+                request._specprefill_enabled = self.scheduler._specprefill_default_enabled
+            if specprefill_keep_pct is not None:
+                request._specprefill_keep_pct = specprefill_keep_pct
+            if specprefill_threshold is not None:
+                request._specprefill_threshold = specprefill_threshold
+            if specprefill_system_end is not None and specprefill_system_end > 0:
+                request.specprefill_system_end = specprefill_system_end
         if generation_prompt_text:
             request.generation_prompt_text = generation_prompt_text
             request.generation_prompt_persists = bool(generation_prompt_persists)

@@ -240,6 +240,8 @@ class Request:
     requeue_media_end: int = 0
 
     skip_cache_store: bool = False
+    mongrel_kv: Any = None
+    mongrel_kv_cache_salt: Optional[str] = None
     # Emit per-chunk timing diagnostics for an internal throughput benchmark.
     # This is never set by ordinary API traffic.
     benchmark_trace: bool = False

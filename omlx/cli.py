@@ -76,6 +76,7 @@ def _has_cli_overrides(args) -> bool:
         "hot_cache_max_size",
         "hot_cache_write_through",
         "initial_cache_blocks",
+        "enable_mongrel_kv_dir",
         "mcp_config",
         "hf_endpoint",
         "hf_cache_enabled",
@@ -567,11 +568,17 @@ def serve_command(args):
         # Initialize server
         # Note: pinned_models and default_model are managed via admin page (model_settings.json)
         # Sampling parameters (max_tokens, temperature, etc.) are per-model settings
+        mongrel_kv_hmac_key = getattr(args, "mongrel_kv_hmac_key", None)
         init_server(
             model_dirs=[str(d) for d in model_dirs],
             scheduler_config=scheduler_config,
             api_key=settings.auth.api_key,
             global_settings=settings,
+            mongrel_kv_hmac_key=(
+                mongrel_kv_hmac_key.encode("utf-8")
+                if isinstance(mongrel_kv_hmac_key, str) and mongrel_kv_hmac_key
+                else None
+            ),
         )
         latest_transformers(settings.base_path).finish_boot()
 
@@ -1479,6 +1486,20 @@ Example directory structure:
         default=None,
         help="Number of cache blocks to pre-allocate at startup (default: 256). "
         "Higher values reduce dynamic allocation overhead for large contexts.",
+    )
+    serve_parser.add_argument(
+        "--enable-mongrel-kv-dir",
+        type=str,
+        default=None,
+        help="Allowlisted directory for opt-in MongrelKV binary memory pages "
+        "(.mkkv, MHSP, CHSP). Disabled by default.",
+    )
+    serve_parser.add_argument(
+        "--mongrel-kv-hmac-key",
+        type=str,
+        default=None,
+        help="Optional HMAC-SHA256 verification key for MongrelKV manifests "
+        "(kept in memory only; never saved to settings.json).",
     )
 
     # MCP options

@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, model_validator
 
-from omlx.api.shared_models import IDPrefix, generate_id
+from omlx.api.shared_models import IDPrefix, MongrelKVRequestOptions, generate_id
 
 # =============================================================================
 # Content Blocks
@@ -244,6 +244,10 @@ class MessagesRequest(BaseModel):
     output_config: OutputConfig | None = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: dict[str, Any] | None = None
+    # MongrelKV opt-in sparse/hybrid KV page injection (requires --enable-mongrel-kv-dir)
+    mongrel_kv: MongrelKVRequestOptions | None = None
+    mongrel_kv_page: str | None = None
+    mongrel_kv_pos_offset: int | None = Field(default=None, ge=0)
 
 
 # =============================================================================

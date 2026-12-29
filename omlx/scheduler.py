@@ -79,6 +79,11 @@ from .exceptions import (
 from .lora_adapters import AdapterError, set_adapter
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
+from .mongrelkv import (
+    MongrelKVError,
+    hydrate_omlx_prompt_cache,
+    validate_mongrelkv_model_compatibility,
+)
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -732,7 +737,11 @@ class _CacheKeys(NamedTuple):
 
 
 def _can_reuse_drafter_context(request: Request) -> bool:
-    return not request.bypass_prefix_cache and not request.vlm_extra_keys_for_cache
+    return (
+        not request.bypass_prefix_cache
+        and not request.vlm_extra_keys_for_cache
+        and request.mongrel_kv is None
+    )
 
 
 def _cache_keys(request: Request) -> _CacheKeys:
@@ -4920,7 +4929,8 @@ class Scheduler:
             _PrefillAbortedError: If prefill is interrupted by a pending abort.
             RuntimeError: If memory limit exceeded during prefill.
         """
-        _mtp_priming.activate_request(self.model, request.request_id)
+        if request.mongrel_kv is None:
+            _mtp_priming.activate_request(self.model, request.request_id)
         request.prefill_started_at = time.monotonic()
         n_tokens = len(tokens)
         if n_tokens <= 1:
@@ -4933,8 +4943,10 @@ class Scheduler:
             # BatchTurboQuantKVCache (via the monkey-patched merge), so the
             # one decode token quantizes against TQ history. An empty fresh
             # cache gets empty TQ layers; a restored cache preserves its data.
-            if self._turboquant_kv_bits is not None and self._turboquant_eligible(
-                cache
+            if (
+                request.mongrel_kv is None
+                and self._turboquant_kv_bits is not None
+                and self._turboquant_eligible(cache)
             ):
                 if existing_cache is None:
                     self._apply_turboquant_kv_empty(cache)
@@ -5499,8 +5511,10 @@ class Scheduler:
         # format is unchanged. _merge_caches() then builds a
         # BatchTurboQuantKVCache when this request is inserted. Gated to dense
         # KVCache models — chunked/rotating caches stay fp16.
-        if self._turboquant_kv_bits is not None and self._turboquant_eligible(
-            prompt_cache
+        if (
+            request.mongrel_kv is None
+            and self._turboquant_kv_bits is not None
+            and self._turboquant_eligible(prompt_cache)
         ):
             self._apply_turboquant_kv_convert(prompt_cache)
 
@@ -6517,6 +6531,8 @@ class Scheduler:
         model_kwargs: dict,
         first_chunk: bool = False,
     ) -> Optional[int]:
+        if request.mongrel_kv is not None:
+            return None
         drafter = _block_drafter_for(self.model)
         # The VLM adapter's _omlx_prefill is a bound method that forwards to
         # the same model; other prefill hooks cannot return layer captures.
@@ -6539,6 +6555,8 @@ class Scheduler:
         drafter context for them. Tokens alone cannot tell media apart, so
         media requests keep no context.
         """
+        if request.mongrel_kv is not None:
+            return
         drafter = _block_drafter_for(self.model)
         if drafter is None or not _can_reuse_drafter_context(request):
             return
@@ -6550,6 +6568,8 @@ class Scheduler:
     def _dflash_seed_prefill(
         self, request: "Request", output: Any, keep_from: int, position: int
     ) -> None:
+        if request.mongrel_kv is not None:
+            return
         drafter = _block_drafter_for(self.model)
         hidden = getattr(output, "hidden_states", None)
         if drafter is None or not hidden:
@@ -6559,6 +6579,9 @@ class Scheduler:
         drafter.seed_request(request.request_id, captured, position)
 
     def _dflash_bind_uid(self, request_id: str, uid: int) -> None:
+        request = self.requests.get(request_id)
+        if request is not None and request.mongrel_kv is not None:
+            return
         drafter = _block_drafter_for(self.model)
         if drafter is not None:
             drafter.bind_uid(request_id, uid)
@@ -7857,7 +7880,8 @@ class Scheduler:
         Raises:
             RuntimeError: If the hard memory limit is exceeded.
         """
-        _mtp_priming.activate_request(self.model, state.request.request_id)
+        if state.request.mongrel_kv is None:
+            _mtp_priming.activate_request(self.model, state.request.request_id)
         if state.tokens_remaining.shape[1] == 0:
             return True
         return Scheduler._run_prefill_chunks(
@@ -8075,7 +8099,7 @@ class Scheduler:
             unowned_pool_bytes=_unowned_pool,
         )
         for plan in plans:
-            if len(plans) > 1:
+            if len(plans) > 1 and plan.state.request.mongrel_kv is None:
                 # Tail snapshots attach MTP history from the active request.
                 _mtp_priming.activate_request(self.model, plan.state.request.request_id)
             Scheduler._finish_prefill_row(self, plan)
@@ -8169,7 +8193,8 @@ class Scheduler:
                 continue
             # The rest is the generation prompt, a few tokens. As a step of its
             # own it would first wait for decode to repay this chunk.
-            _mtp_priming.activate_request(self.model, state.request.request_id)
+            if state.request.mongrel_kv is None:
+                _mtp_priming.activate_request(self.model, state.request.request_id)
             try:
                 tail = Scheduler._plan_prefill_chunk(self, state)
             except (_PrefillEvictionNeeded, PrefillMemoryExceededError):
@@ -8348,7 +8373,11 @@ class Scheduler:
         self, request: "Request", prompt_cache: list[Any] | None
     ) -> None:
         """Mirror external prefill's post-prefill cache epilogue."""
-        if not prompt_cache or self._turboquant_kv_bits is None:
+        if (
+            not prompt_cache
+            or self._turboquant_kv_bits is None
+            or request.mongrel_kv is not None
+        ):
             return
         if not self._turboquant_eligible(prompt_cache):
             return
@@ -8384,7 +8413,11 @@ class Scheduler:
         # below, so the drafter's final forward sees the un-quantized cache. A
         # declined route (e.g. the single-in-flight drafter is busy) falls
         # through to BatchGenerator, matching short-prompt behaviour.
-        if self._vlm_mtp_drafter is not None and state.cache is not None:
+        if (
+            self._vlm_mtp_drafter is not None
+            and state.cache is not None
+            and request.mongrel_kv is None
+        ):
             vlm_mtp_uid = self._route_to_vlm_mtp(
                 request,
                 state.cache,
@@ -8435,7 +8468,8 @@ class Scheduler:
             uid = uids[0]
             try:
                 _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
-                _mtp_priming.bind_uid(self.model, request.request_id, uid)
+                if request.mongrel_kv is None:
+                    _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 if hasattr(self.model, "register_rope_delta"):
                     self.model.register_rope_delta(uid, request.rope_deltas)
@@ -8571,7 +8605,8 @@ class Scheduler:
         finish do not wait for a longer head chunk.
         Chunks shorter than the packable minimum run alone.
         """
-        _mtp_priming.activate_request(self.model, state.request.request_id)
+        if state.request.mongrel_kv is None:
+            _mtp_priming.activate_request(self.model, state.request.request_id)
         if state.tokens_remaining.shape[1] == 0:
             return []
         if state.request.packed_prefill_excluded:
@@ -8886,7 +8921,7 @@ class Scheduler:
             if not done[0]:
                 still_prefilling.append(request)
             else:
-                if packed:
+                if packed and request.mongrel_kv is None:
                     # The final tail snapshot reads the active priming slot.
                     _mtp_priming.activate_request(self.model, rid)
                 self._complete_chunked_prefill(
@@ -8897,7 +8932,8 @@ class Scheduler:
             for plan, finished in zip(plans[1:], done[1:]):
                 if finished:
                     companion = plan.state.request
-                    _mtp_priming.activate_request(self.model, companion.request_id)
+                    if companion.mongrel_kv is None:
+                        _mtp_priming.activate_request(self.model, companion.request_id)
                     self._complete_chunked_prefill(
                         companion, plan.state, scheduled, None
                     )
@@ -9329,6 +9365,8 @@ class Scheduler:
         total_tokens: int,
     ) -> None:
         """Capture the prefill state off the block grid as a tail snapshot."""
+        if request.mongrel_kv is not None:
+            return
         block_size = self.config.paged_cache_block_size
         if block_size <= 0 or total_tokens <= 0 or total_tokens % block_size == 0:
             return
@@ -12099,6 +12137,45 @@ class Scheduler:
         if request.request_id in self._prefix_cache_prepared:
             return
 
+        if request.mongrel_kv is not None:
+            if request.vlm_inputs_embeds is not None:
+                from .exceptions import InvalidRequestError
+
+                raise InvalidRequestError(
+                    "MongrelKV injection is not supported with multimodal media inputs",
+                    field="mongrel_kv",
+                )
+            request.bypass_prefix_cache = True
+            request.skip_cache_store = True
+            request.packed_prefill_excluded = True
+            request._specprefill_enabled = False
+            prompt_cache, remaining_tokens, cached_tokens, summary = (
+                hydrate_omlx_prompt_cache(
+                    self.model,
+                    request.prompt_token_ids,
+                    request.mongrel_kv,
+                )
+            )
+            request.prompt_cache = prompt_cache
+            request.remaining_tokens = remaining_tokens
+            request.cached_tokens = cached_tokens
+            request.block_table = None
+            request.shared_prefix_blocks = 0
+            request.pending_prefix_cache_tokens = None
+            self._prefix_cache_prepared.add(request.request_id)
+            logger.info(
+                "MongrelKV hydration for %s: format=%s tokens=%d pos_offset=%d "
+                "layers=%s untouched_swa=%d recurrent=%d",
+                request.request_id,
+                summary.format,
+                summary.n_tokens,
+                summary.pos_offset,
+                summary.populated_layers,
+                len(summary.untouched_swa_layers),
+                len(summary.recurrent_layers),
+            )
+            return
+
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
             prefix_hook(request.prompt_token_ids) if callable(prefix_hook) else 0
@@ -12452,6 +12529,27 @@ class Scheduler:
             raise InvalidRequestError(
                 "prompt must contain at least one token", field="prompt"
             )
+        if request.mongrel_kv is not None:
+            if request.vlm_inputs_embeds is not None:
+                from .exceptions import InvalidRequestError
+
+                raise InvalidRequestError(
+                    "MongrelKV injection is not supported with multimodal media inputs",
+                    field="mongrel_kv",
+                )
+            request.bypass_prefix_cache = True
+            request.skip_cache_store = True
+            request.packed_prefill_excluded = True
+            request._specprefill_enabled = False
+            try:
+                validate_mongrelkv_model_compatibility(
+                    self.model,
+                    request.mongrel_kv.loaded,
+                    pos_offset=request.mongrel_kv.pos_offset,
+                    num_prompt_tokens=request.num_prompt_tokens,
+                )
+            except MongrelKVError as exc:
+                raise InvalidRequestError(str(exc), field="mongrel_kv") from exc
         self._resolve_generation_prompt_start(request)
         self._resolve_system_prefix_end(request)
         if self.moe_offload_stats is not None:
@@ -13051,6 +13149,9 @@ class Scheduler:
         and only the new suffix is prefilled through the draft model.
         """
         if self._specprefill_draft_model is None:
+            return
+
+        if request.mongrel_kv is not None:
             return
 
         specprefill_enabled = getattr(request, "_specprefill_enabled", False)
@@ -14416,6 +14517,12 @@ class Scheduler:
         batch_vlm_status: bool | None = None
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
+        # Track MongrelKV: keep sparse/hybrid injected requests strictly solo
+        # and isolated from live running/prefilling/waiting standard rows.
+        batch_mongrel_kv_status: bool | None = None
+        active_has_mongrel_kv = any(
+            r.mongrel_kv is not None for r in self.running.values()
+        ) or any(r.mongrel_kv is not None for r in self.prefilling)
         pinned = next(iter(self.running.values()), None) or (
             self.prefilling[0] if self.prefilling else None
         )
@@ -14525,6 +14632,17 @@ class Scheduler:
                     break
 
             request = self.waiting[0]
+            request_is_mongrel_kv = request.mongrel_kv is not None
+            if active_has_mongrel_kv or (
+                request_is_mongrel_kv
+                and (len(scheduled) > 0 or self.running or self.prefilling)
+            ):
+                break
+            if batch_mongrel_kv_status is not None and (
+                batch_mongrel_kv_status != request_is_mongrel_kv
+                or request_is_mongrel_kv
+            ):
+                break
             if pinned is not None and request.adapter != pinned.adapter:
                 break
             self._clear_memory_admission_blocker(request.request_id)
@@ -14615,6 +14733,19 @@ class Scheduler:
 
             # Validate cache before using it
             if cache_to_use is not None and not self._validate_cache(cache_to_use):
+                if request.mongrel_kv is not None:
+                    self._release_paged_cache_for_request(request.request_id)
+                    self.requests.pop(request.request_id, None)
+                    self._clear_request_admission_bookkeeping(request.request_id)
+                    rejected_outputs.append(
+                        RequestOutput(
+                            request_id=request.request_id,
+                            finished=True,
+                            finish_reason="error",
+                            error="Hydrated MongrelKV prompt cache failed validation",
+                        )
+                    )
+                    continue
                 logger.debug(
                     f"Request {request.request_id}: invalid cache detected, "
                     f"proceeding without cache"
@@ -14664,6 +14795,24 @@ class Scheduler:
                     f"Deferring request {request.request_id} to next batch "
                     f"(VLM status mismatch: batch={batch_vlm_status}, request={request_is_vlm})"
                 )
+                break
+
+            request_is_mongrel_kv = request.mongrel_kv is not None
+            if active_has_mongrel_kv or (
+                request_is_mongrel_kv
+                and (len(scheduled) > 0 or self.running or self.prefilling)
+            ):
+                self.waiting.appendleft(request)
+                break
+            if batch_mongrel_kv_status is None:
+                batch_mongrel_kv_status = request_is_mongrel_kv
+                if request_is_mongrel_kv:
+                    active_has_mongrel_kv = True
+            elif (
+                batch_mongrel_kv_status != request_is_mongrel_kv
+                or request_is_mongrel_kv
+            ):
+                self.waiting.appendleft(request)
                 break
 
             # Check cache status homogeneity (kept for consistent prefill behavior)
@@ -15215,7 +15364,11 @@ class Scheduler:
             # sample the first bonus, and hand the request to a vlm_mtp
             # generator instead of BatchGenerator. Falls through on any
             # eligibility issue so other speculative paths stay intact.
-            if self._vlm_mtp_drafter is not None and cache_to_use is not None:
+            if (
+                self._vlm_mtp_drafter is not None
+                and cache_to_use is not None
+                and request.mongrel_kv is None
+            ):
                 vlm_mtp_uid = self._route_to_vlm_mtp(
                     request,
                     cache_to_use,
@@ -15265,7 +15418,8 @@ class Scheduler:
                 scores, request.prompt_logits = request.prompt_logits, None
                 _register_uid_rows(self.model, uids, [sampler], [per_row_lps], scores)
                 uid = uids[0]
-                _mtp_priming.bind_uid(self.model, request.request_id, uid)
+                if request.mongrel_kv is None:
+                    _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 self.request_id_to_uid[request.request_id] = uid
                 self.uid_to_request_id[uid] = request.request_id

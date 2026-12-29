@@ -1263,6 +1263,7 @@ class BatchedEngine(BaseEngine):
             adapter=kwargs.get("adapter", self._lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
+            mongrel_kv=kwargs.get("mongrel_kv"),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
@@ -1356,6 +1357,7 @@ class BatchedEngine(BaseEngine):
             adapter=kwargs.get("adapter", self._lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
+            mongrel_kv=kwargs.get("mongrel_kv"),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
