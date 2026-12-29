@@ -758,14 +758,11 @@ class DFlashDrafter:
         head_rows = self._head_rows_for([(item[0], item[1]) for item in items])
         in_flight = 0
         if len(items) == 1:
+            drafts = getattr(items[0][1], "drafts", None)
             in_flight = (
                 packed[1].cap
                 if packed
-                else (
-                    int(items[0][1].drafts.shape[0]) + 1
-                    if items[0][1].drafts is not None
-                    else 0
-                )
+                else (int(drafts.shape[0]) + 1 if drafts is not None else 0)
             )
         set_verify_qmm_armed(True)
         try:
