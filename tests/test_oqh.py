@@ -995,7 +995,9 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     decode, prefill = linear.kernels()
     monkeypatch.setattr(prefill, "nax", True)
     object.__setattr__(
-        linear, "_nax", lambda flat: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16)
+        linear,
+        "_nax",
+        lambda flat, rotated: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16),
     )
     x3, x4, x16 = (
         mx.random.normal((1, rows, 1024)).astype(mx.bfloat16) for rows in (3, 4, 16)

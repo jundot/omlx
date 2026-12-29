@@ -20,6 +20,7 @@ from . import codes, gemv
 ROWS = 16
 _STAGE_BYTES = 8 * 128 * 16
 _TG_BYTES = 32768 - 256
+_TARGET_TGS = 192
 
 ROT_FULL = r"""
     constexpr int KR = 512;
@@ -369,6 +370,17 @@ def _rotate_kernel(small: bool):
     return _KERNELS[key]
 
 
+def nsplit_for(n: int, k: int, kr: int) -> int:
+    """Balanced K-block split count targeting full GPU occupancy without excess scratch."""
+    nblk, nblk_k = n // 128, k // kr
+    want = min(nblk_k, max(1, (_TARGET_TGS + nblk - 1) // nblk))
+    if want == 1 or nblk_k % want == 0:
+        return want
+    lo, hi = max(2, want - 1), min(nblk_k, want + 2)
+    divisors = [s for s in range(lo, hi + 1) if nblk_k % s == 0]
+    return min(divisors, key=lambda s: abs(s - want)) if divisors else want
+
+
 class NaxRows:
     """``x [m <= 16, K] bf16 -> y [m, N] bf16`` through one trellis matrix or
     stacked sibling group on the tensor unit, using ``decode``'s tensors."""
@@ -377,6 +389,7 @@ class NaxRows:
         self.decode = decode
         self.small = decode.rot_in < 512
         self.xhs = decode.k + 8
+        self.nsplit = nsplit_for(decode.n, decode.k, decode.kr)
         self._starts = (0, *itertools.accumulate(decode.parts))[:-1]
 
     def _fused(self, m: int) -> bool:
@@ -409,7 +422,7 @@ class NaxRows:
         self, x: mx.array, rotated: tuple[mx.array, mx.array] | None = None
     ) -> list[mx.array]:
         d = self.decode
-        m, nblk, nsplit = x.shape[0], d.n // 128, d.nsplit
+        m, nblk, nsplit = x.shape[0], d.n // 128, self.nsplit
         fused = rotated is None and self._fused(m)
         inputs = (
             [x] if fused else list(rotated if rotated is not None else self.rotate(x))

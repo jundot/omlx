@@ -155,11 +155,7 @@ class TrellisLinear(_Tensors):
             if self._nax is None:
                 object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
             if flat.shape[0] <= step:
-                y = (
-                    self._nax(flat, self._nax_rotated(x, flat, self._nax))
-                    if isinstance(self._nax, nax_rows.NaxRows)
-                    else self._nax(flat)
-                )
+                y = self._nax(flat, self._nax_rotated(x, flat, self._nax))
             else:
                 y = mx.concatenate(
                     [
