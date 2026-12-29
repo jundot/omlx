@@ -350,6 +350,7 @@ class MistralLarge5Model(nn.Module):
 class LanguageModel(nn.Module):
     """Mistral Large 5 CausalLM with bundled sequential MTP speculative decoding."""
 
+    _omlx_mtp_row_exact_verify = True
     _omlx_mtp_max_verify_rows = 256
     _omlx_mtp_wide_copy_rows = 256
     _omlx_mtp_wide_after_one_window = True
@@ -438,7 +439,10 @@ class LanguageModel(nn.Module):
                 not self.training
                 and h.dtype == mx.float32
                 and h.ndim == 3
-                and h.shape[0] * h.shape[1] <= 10
+                and (
+                    h.shape[0] * h.shape[1] <= 10
+                    or qwen35_verify_qmm.is_row_exact_armed()
+                )
                 and h.shape[2] % 512 == 0
                 and type(head) is nn.QuantizedLinear
                 and head.mode == "affine"
@@ -657,7 +661,9 @@ class LanguageModel(nn.Module):
                 else:
                     cache[1] = state_hist[mx.arange(len(keeps)), ends - 1]
             else:
-                q, k, v, g, beta, init_state, conv_input, kernel_size, mask = entry
+                q, k, v, g, beta, init_state, conv_input, kernel_size, mask, serial = (
+                    entry
+                )
                 n = max(keeps)
                 if mask is not None:
                     mask = mask[:, :n]
@@ -672,6 +678,7 @@ class LanguageModel(nn.Module):
                     beta[:, :n],
                     state=init_state,
                     mask=mask,
+                    serial=serial,
                 )
                 cache[1] = state
             if uniform:
