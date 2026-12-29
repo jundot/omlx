@@ -679,6 +679,40 @@ def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch)
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
+@needs_metal
+def test_affine_experts_run_short_rows_grouped_with_stock_bits(tmp_path, monkeypatch):
+    mx.random.seed(5)
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 20
+    cfg.text_config.num_experts_per_tok = 10
+    cfg.text_config.moe_latent_size = 768
+    cfg.text_config.moe_intermediate_size = 4096
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    mlp = model.language_model.model.layers[2].mlp
+    quant = {"group_size": 64, "bits": 3, "mode": "affine"}
+    _save_offload_checkpoint(model, tmp_path, quant)
+    model.eval()
+    resident = mlp.switch_mlp
+    x = mx.random.normal((1, 8, 768)).astype(mx.bfloat16)
+    ids = ((mx.arange(80).reshape(1, 8, 10) * 7) % 10).astype(mx.uint32)
+    expected = {}
+    for n in (2, 3, 6):
+        h = resident.w1(mx.expand_dims(x[:, :n], (-2, -3)), ids[:, :n])
+        h = clamped_relu2(h, resident.clamp_scale)
+        expected[n] = resident.w2(h, ids[:, :n]).squeeze(-2)
+    mx.eval(expected)
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+
+    def stock_gather(*args, **kwargs):
+        pytest.fail("fell back to gather_qmm")
+
+    monkeypatch.setattr(mx, "gather_qmm", stock_gather)
+    for switch in (resident, mlp.switch_mlp):
+        for n, want in expected.items():
+            assert mx.array_equal(switch(x[:, :n], ids[:, :n]), want).item()
+
+
 @needs_nax
 def test_compact_switch_preserves_score_precision(
     monkeypatch: pytest.MonkeyPatch,
@@ -770,8 +804,8 @@ def test_nano_residency_preserves_admitted_bytes():
     assert _mistral_capacities(layout, 512, 256, 10) == [256] * 28
 
 
-def _save_offload_checkpoint(model, tmp_path):
-    quant = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+def _save_offload_checkpoint(model, tmp_path, quant=None):
+    quant = quant or {"group_size": 32, "bits": 4, "mode": "mxfp4"}
     nn.quantize(model.language_model.model.layers[2].mlp.switch_mlp, **quant)
     tensors = dict(tree_flatten(model.parameters()))
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)

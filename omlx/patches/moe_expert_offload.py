@@ -1058,23 +1058,22 @@ class OffloadSwitchGLU(nn.Module):
         if error:
             raise OSError(error, os.strerror(error))
 
-    def _gather_slots(self, x, slots):
+    def _project_rows(self, name, inputs, slots, per_row, order):
         c = self.cache
+        group, bits, _ = c.qparams[name]
+        return moe_verify_gather.gather_arrays(
+            *c.resident[name], group, bits, inputs, slots, per_row, order
+        )
+
+    def _gather_slots(self, x, slots):
         flat = slots.reshape(-1)
         order = moe_verify_gather.pair_order(flat)
-
-        def project(name, inputs, per_row):
-            group, bits, _ = c.qparams[name]
-            return moe_verify_gather.gather_arrays(
-                *c.resident[name], group, bits, inputs, flat, per_row, order
-            )
-
         rows = x.reshape(-1, x.shape[-1])
-        up = project("up_proj", rows, slots.shape[-1])
-        gate = project("gate_proj", rows, slots.shape[-1])
-        return project("down_proj", self.activation(up, gate), 1).reshape(
-            *slots.shape, -1
-        )
+        top_k = slots.shape[-1]
+        up = self._project_rows("up_proj", rows, flat, top_k, order)
+        gate = self._project_rows("gate_proj", rows, flat, top_k, order)
+        out = self._project_rows("down_proj", self.activation(up, gate), flat, 1, order)
+        return out.reshape(*slots.shape, -1)
 
     def _masked_gather(self, x, indices, slots):
         c = self.cache
@@ -1097,6 +1096,10 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
+        dtype = mlp.w1["scales"].dtype
+        self._grouped_rows = all(
+            moe_verify_gather.supported(mlp[name], dtype) for name in ("w1", "w2")
+        )
 
     def can_overlap(self, shape, top_k):
         """Check that the entire decode or verify block fits in resident slots."""
@@ -1164,6 +1167,20 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
 
     def _glu(self, x, slots, do_sort=False):
         w, scales, _ = self.cache.resident["w1"]
+        if (
+            not do_sort
+            and self._grouped_rows
+            and x.dtype == scales.dtype
+            and 1 < x.shape[0] * x.shape[1] <= moe_verify_gather.MAX_ROWS
+            and mx.default_device() == mx.gpu
+        ):
+            flat = slots.reshape(-1)
+            order = moe_verify_gather.pair_order(flat)
+            rows = x.reshape(-1, x.shape[-1])
+            h = self._project_rows("w1", rows, flat, slots.shape[-1], order)
+            h = clamped_relu2(h, self.clamp_scale)
+            out = self._project_rows("w2", h, flat, 1, order)
+            return out.reshape(*slots.shape, 1, -1)
         if not do_sort and _can_fuse_relu2(
             x, slots, w, scales, self.cache.qparams["w1"]
         ):
