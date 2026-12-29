@@ -4501,7 +4501,7 @@ def enable_qwen35_ane_prefill(
         raise ValueError(
             "ANE CPU down-projection fraction must be between 0.0 and 0.50"
         )
-    if not 0.0 <= ane_down_fraction <= 0.50:
+    if dual_ane and not 0.0 <= ane_down_fraction <= 0.50:
         raise ValueError(
             "ANE down-projection fraction must be between 0.0 and 0.50"
         )
