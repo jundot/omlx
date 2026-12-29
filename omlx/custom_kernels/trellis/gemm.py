@@ -544,7 +544,9 @@ QUANTIZE = r"""
         top = max(top, max(max(a.x, a.y), max(a.z, a.w)));
     }
     const float scale = max(float(simd_max(top)), 1e-8f) / 127.0f;
-    device char4* o = (device char4*)(q + at);
+    const int g = b * 8 + int(lane) / 4;
+    const size_t dst = size_t(m / BM) * BM * K + (g * BM + m % BM) * 64 + (lane % 4) * 16;
+    device char4* o = (device char4*)(q + dst);
     int sum = 0;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -570,7 +572,7 @@ GEMM_A8 = r"""
     const int y_row = int(threadgroup_position_in_grid.y) * BM;
     const int y_col = int(threadgroup_position_in_grid.x) * BN;
     const short2 sc = BaseNAXFrag::get_coord();
-    const device int8_t* xp = x + size_t(y_row + sc.y) * K + 4 * sc.x;
+    const device int8_t* xp = x + size_t(y_row) * K + sc.y * 64 + 4 * sc.x;
     const device int8_t* wp = w + size_t(y_col + 32 * sgid + sc.y) * K + 4 * sc.x;
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, false,
@@ -600,7 +602,7 @@ GEMM_A8 = r"""
                 for (int h = 0; h < 2; ++h) {
                     OMLX_NAX_UNROLL
                     for (int q = 0; q < 2; ++q) {
-                        const char4 v = as_type<char4>(((const device uint*)(xp + size_t(16 * h + 8 * q) * K + 64 * g))[t]);
+                        const char4 v = as_type<char4>(((const device uint*)(xp + (BM * g + 16 * h + 8 * q) * 64))[t]);
                         ct_a[4 * q] = v.x; ct_a[4 * q + 1] = v.y; ct_a[4 * q + 2] = v.z; ct_a[4 * q + 3] = v.w;
                     }
                     if (h == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
@@ -830,13 +832,13 @@ class DensePrefill:
         return self.nax and m >= A8_ROWS and self.k % 512 == 0 and self.code != "t6"
 
     def quantize(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
-        """Rotated int8 rows, padded to whole tiles, with a scale and a scaled
-        sum per 512 columns."""
+        """Rotated int8 rows packed in 32 x 64 tiles, with a scale and a scaled
+        sum per row per 512 columns."""
         xr = self.rotate(x, bm=_A8_BM)[0]
         mp, g = xr.shape[0], self.k // 512
         return _quantize_kernel()(
             inputs=[xr],
-            template=[("K", self.k)],
+            template=[("K", self.k), ("BM", _A8_BM)],
             grid=(32 * g, mp, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(mp, self.k), (mp, g), (mp, g)],
