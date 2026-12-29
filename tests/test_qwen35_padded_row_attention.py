@@ -393,18 +393,8 @@ def test_other_cache_access_realigns_first(patched, touch):
         assert mx.array_equal(a, b).item()
 
 
-@pytest.mark.parametrize(
-    "deferred_tail,lengths",
-    [(False, (37, 30)), (True, (37, 30)), (True, (33, 33))],
-)
-def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
-    monkeypatch, deferred_tail, lengths
-):
-    """turboquant_skip_last: affine8 layers next to the plain last layer."""
-    mod, _ = _fresh_seams(monkeypatch)
-    apply_batch_kv_capacity_patch()
-    apply_turboquant_attention_patch()
-    mod.apply_qwen35_padded_row_attention_patch()
+def _mixed_quantized_language():
+    """Small 4-layer model: row[1] is affine8 quantized, row[3] is plain."""
     language = q35.LanguageModel(
         TextConfig(
             model_type="qwen3_5",
@@ -432,6 +422,22 @@ def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
         )
     )
     mx.eval(language.parameters())
+    return language
+
+
+@pytest.mark.parametrize(
+    "deferred_tail,lengths",
+    [(False, (37, 30)), (True, (37, 30)), (True, (33, 33))],
+)
+def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
+    monkeypatch, deferred_tail, lengths
+):
+    """turboquant_skip_last: affine8 layers next to the plain last layer."""
+    mod, _ = _fresh_seams(monkeypatch)
+    apply_batch_kv_capacity_patch()
+    apply_turboquant_attention_patch()
+    mod.apply_qwen35_padded_row_attention_patch()
+    language = _mixed_quantized_language()
     rows = []
     for n in lengths:
         row = language.make_cache()  # recurrent, attention, recurrent, attention
@@ -474,6 +480,59 @@ def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
                     row,
                 )
         step = mx.random.randint(0, 100, (2, 1), key=mx.random.key(200 + cycle))
+        mx.eval(language.model(step, cache=cache))
+
+
+def test_mixed_quantized_deferred_realign_subtracts_the_common_tail(monkeypatch):
+    """Cycle 2 grows tails [4, 2, 10]: common 2, max 10 over _MAX_TAIL."""
+    mod, _ = _fresh_seams(monkeypatch)
+    apply_batch_kv_capacity_patch()
+    apply_turboquant_attention_patch()
+    mod.apply_qwen35_padded_row_attention_patch()
+    language = _mixed_quantized_language()
+    rows = []
+    for n in (37, 37, 37):
+        row = language.make_cache()  # recurrent, attention, recurrent, attention
+        row[1] = quantized_cache_class("affine8")(bits=8)
+        tokens = mx.random.randint(0, 100, (1, n), key=mx.random.key(n))
+        mx.eval(language.model(tokens, cache=row))
+        rows.append(row)
+    cache = bg._merge_row_caches(rows)
+    depth = 5
+    for cycle, accepted in enumerate(([5, 3, 0], [1, 5, 0])):
+        block = mx.random.randint(0, 100, (3, depth + 1), key=mx.random.key(cycle))
+        mx.eval(language.model(block, cache=cache))
+        references = []
+        for kept in accepted:
+            view = copy.deepcopy(cache)
+            for layer in (view[1], view[3]):
+                layer.trim(depth - kept)
+            references.append(view)
+        cache[3].__dict__["_omlx_tail_ok"] = True
+        # Select by type: reading ``keys`` on an instance realigns a deferred tail.
+        attention = [
+            c for c in fused_batch._cache_leaves(cache) if hasattr(type(c), "keys")
+        ]
+        with fused_batch._ragged_trim_rows(cache, accepted, depth):
+            cache_state._trim_append_caches(
+                attention, [a + 1 for a in accepted], depth + 1
+            )
+        # The next forward runs before any mixed-row alignment.
+        for width in (depth + 1, 1):
+            tokens = mx.random.randint(
+                0, 100, (3, width), key=mx.random.key(100 + cycle)
+            )
+            out = language.model(tokens, cache=copy.deepcopy(cache))
+            for row, view in enumerate(references):
+                ref = language.model(tokens, cache=copy.deepcopy(view))
+                assert mx.allclose(out[row], ref[row], atol=1e-4, rtol=1e-4).item(), (
+                    cycle,
+                    width,
+                    row,
+                )
+        if cycle == 1:
+            assert dr.tails(cache[3]) == [2, 0, 8]
+        step = mx.random.randint(0, 100, (3, 1), key=mx.random.key(200 + cycle))
         mx.eval(language.model(step, cache=cache))
 
 
