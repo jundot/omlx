@@ -4144,7 +4144,23 @@ async def _list_visible_models() -> list[ModelInfo]:
     if _server_state.engine_pool is not None:
         status = _server_state.engine_pool.get_status()
         model_types = {m["id"]: m.get("model_type") for m in status["models"]}
+        efforts_by_id = {m["id"]: m.get("reasoning_efforts") for m in status["models"]}
         settings_manager = _server_state.settings_manager
+
+        def output_tokens_for(model_id: str) -> int | None:
+            ms = get_model_settings_for_request(model_id)
+            if ms is not None and ms.max_tokens is not None:
+                return ms.max_tokens
+            return _server_state.sampling.max_tokens
+
+        def capability_fields(model_id: str, source_id: str) -> dict:
+            context = get_max_context_window(model_id)
+            return {
+                "max_model_len": context,
+                "context_length": context,
+                "max_output_tokens": output_tokens_for(model_id),
+                "supported_reasoning_levels": efforts_by_id.get(source_id),
+            }
 
         hide_helpers = bool(
             _server_state.global_settings is not None
@@ -4198,7 +4214,7 @@ async def _list_visible_models() -> list[ModelInfo]:
                     id=display_id,
                     owned_by="omlx",
                     model_type=m.get("model_type"),
-                    max_model_len=get_max_context_window(model_id),
+                    **capability_fields(model_id, model_id),
                 )
             )
             extra_ids = (
@@ -4212,7 +4228,7 @@ async def _list_visible_models() -> list[ModelInfo]:
                         id=extra_id,
                         owned_by="omlx",
                         model_type=m.get("model_type"),
-                        max_model_len=get_max_context_window(model_id),
+                        **capability_fields(model_id, model_id),
                     )
                 )
         # Both sets are needed by the exposed-profile and Claude tier-alias
@@ -4235,7 +4251,7 @@ async def _list_visible_models() -> list[ModelInfo]:
                         id=profile_model_id,
                         owned_by="omlx",
                         model_type=model_types.get(source_model_id),
-                        max_model_len=get_max_context_window(profile_model_id),
+                        **capability_fields(profile_model_id, source_model_id),
                     )
                 )
                 existing_ids.add(profile_model_id)

@@ -687,6 +687,13 @@ class ModelInfo(BaseModel):
     # effective context window from the listing without a separate call
     # to /v1/models/status (see #1308).
     max_model_len: int | None = None
+    # OpenRouter-style spellings of the same capabilities, for clients that
+    # read those instead of the vLLM extension: the effective context window,
+    # the longest reply the serving settings allow, and the reasoning effort
+    # levels the chat template accepts (null when it reads no effort at all).
+    context_length: int | None = None
+    max_output_tokens: int | None = None
+    supported_reasoning_levels: list[str] | None = None
     # Claude Desktop (Anthropic gateway mode) extensions. Only serialized on
     # derived Claude tier alias entries (see ClaudeTierModelInfo below);
     # excluded by default so standard entries omit tier-specific metadata.

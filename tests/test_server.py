@@ -1299,6 +1299,7 @@ class TestExposedProfileModels:
                         "engine_type": "vlm",
                         "model_type": "vlm",
                         "config_model_type": "gemma4",
+                        "reasoning_efforts": ["low", "high", "xhigh"],
                     }
                 ]
             }
@@ -1356,6 +1357,13 @@ class TestExposedProfileModels:
         assert "qwen-base:thinking" in model_ids
         profile_model = next(m for m in data if m["id"] == "qwen-base:thinking")
         assert profile_model["max_model_len"] == 4096
+        assert profile_model["context_length"] == 4096
+        # The lane inherits the source model's effort vocabulary, so clients
+        # can offer the levels the underlying template accepts.
+        assert profile_model["supported_reasoning_levels"] == ["low", "high", "xhigh"]
+        base_model = next(m for m in data if m["id"] == "qwen-base")
+        assert base_model["supported_reasoning_levels"] == ["low", "high", "xhigh"]
+        assert base_model["max_output_tokens"] is not None
 
     @pytest.mark.asyncio
     async def test_v1_models_status_includes_exposed_profile_capabilities(

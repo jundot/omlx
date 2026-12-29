@@ -240,29 +240,60 @@ class TestModelSettingsPreserveThinking:
     "template, levels",
     [
         ("{{ messages }}", None),
-        ("Reasoning: {{ reasoning_effort | default('medium') }}", []),
-        # Qwen3.8 raises on anything outside its three levels.
+        # Mentions the value only in a comment; probing renders the same
+        # prompt for every level, so no effort support is reported.
         (
-            "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
-            "{%- elif resolved_reasoning_effort == 'low' %}",
+            "{# reasoning_effort #}"
+            "{%- set e = reasoning_effort | default('high') -%}"
+            "user: Hello",
+            None,
+        ),
+        # Validates against an inline tuple and raises outside it (Qwen3.8,
+        # Qwen4).
+        (
+            "{%- if reasoning_effort is defined and reasoning_effort is not none "
+            "and reasoning_effort not in ('xhigh', 'medium', 'low') -%}"
+            "{{ raise_exception('bad effort') }}"
+            "{%- endif -%}user: Hello",
             ["low", "medium", "xhigh"],
         ),
-        # GLM-5.3 maps every other value to max; Hunyuan adds no_think.
+        # Validates against a list literal.
         (
-            "{%- set e = reasoning_effort if reasoning_effort in ['low', 'high'] %}",
+            "{%- if reasoning_effort is defined and reasoning_effort is not none "
+            "and reasoning_effort not in ['low', 'high'] -%}"
+            "{{ raise_exception('bad effort') }}"
+            "{%- endif -%}user: Hello",
             ["low", "high"],
         ),
+        # Validates against the keys of a level-to-strength map (Muse).
         (
-            "{%- if reasoning_effort not in ['high', 'low', 'no_think'] %}",
-            ["low", "high"],
-        ),
-        # Muse Spark Open checks the keys of a level-to-strength map.
-        (
-            "{%- set reasoning_effort_map = "
-            "{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
-            "{%- if not (reasoning_effort is string and "
-            "reasoning_effort in reasoning_effort_map) -%}",
+            "{%- set effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "{%- if reasoning_effort is defined and reasoning_effort is not none -%}"
+            "{%- if reasoning_effort not in effort_map -%}"
+            "{{ raise_exception('bad effort') }}"
+            "{%- endif -%}"
+            "strength: {{ effort_map[reasoning_effort] }}"
+            "{%- endif -%}user: Hello",
             ["low", "medium", "high", "xhigh"],
+        ),
+        # Buckets the value through an alias before comparing (Tiel).
+        (
+            "{%- set _effort = (reasoning_effort | string | lower) "
+            "if reasoning_effort is defined and reasoning_effort is not none "
+            "else 'medium' -%}"
+            "{%- if _effort not in ('low', 'medium', 'high', 'xhigh', 'max') -%}"
+            "{{ raise_exception('bad effort') }}"
+            "{%- endif -%}"
+            "effort: {{ _effort }}user: Hello",
+            ["low", "medium", "high", "xhigh", "max"],
+        ),
+        # Passes the value through verbatim; nothing raises, every level
+        # changes the rendered prompt (NemoChonk's settings marker).
+        (
+            "{%- if reasoning_effort is defined and reasoning_effort is not none -%}"
+            '[SETTINGS]{"reasoning_effort": "{{ reasoning_effort }}"}[/SETTINGS]'
+            "{%- endif -%}user: Hello",
+            ["low", "medium", "high", "xhigh", "max"],
         ),
     ],
 )
@@ -270,3 +301,18 @@ def test_detect_reasoning_effort_reads_the_accepted_levels(tmp_path, template, l
     tc = {"chat_template": template}
     (tmp_path / "tokenizer_config.json").write_text(json.dumps(tc))
     assert detect_reasoning_effort(tmp_path) == levels
+
+
+
+def test_detect_reasoning_effort_reads_the_tokenizer_compat_template(tmp_path):
+    """Qwen4-family checkpoints carry no root template; Splash renders the
+    tokenizer-compat shim's, so detection reads it too."""
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    (compat / "chat_template.jinja").write_text(
+        "{%- if reasoning_effort is defined and reasoning_effort is not none "
+        "and reasoning_effort not in ('xhigh', 'high', 'low') -%}"
+        "{{ raise_exception('bad effort') }}"
+        "{%- endif -%}user: Hello"
+    )
+    assert detect_reasoning_effort(tmp_path) == ["low", "high", "xhigh"]

@@ -1009,21 +1009,28 @@ def detect_model_type(model_path: Path) -> ModelType:
 
 
 def _read_chat_template_text(model_path: Path) -> str | None:
-    """Return the chat template from chat_template.jinja or tokenizer_config.json."""
-    jinja_path = model_path / "chat_template.jinja"
-    if jinja_path.exists():
-        with contextlib.suppress(OSError):
-            return jinja_path.read_text(encoding="utf-8")
+    """Return the chat template from chat_template.jinja or tokenizer_config.json.
 
-    tc_path = model_path / "tokenizer_config.json"
-    if tc_path.exists():
-        try:
-            with open(tc_path) as f:
-                template = json.load(f).get("chat_template")
-        except Exception:
-            return None
-        if isinstance(template, str):
-            return template
+    Splash serves Qwen4-family checkpoints through the tokenizer shim in
+    ``tokenizer-compat/`` (see engine/splash.py's _tokenizer_dir); when the
+    model root carries no template, that shim holds the one inference
+    actually renders.
+    """
+    for directory in (model_path, model_path / "tokenizer-compat"):
+        jinja_path = directory / "chat_template.jinja"
+        if jinja_path.exists():
+            with contextlib.suppress(OSError):
+                return jinja_path.read_text(encoding="utf-8")
+
+        tc_path = directory / "tokenizer_config.json"
+        if tc_path.exists():
+            try:
+                with open(tc_path) as f:
+                    template = json.load(f).get("chat_template")
+            except Exception:
+                continue
+            if isinstance(template, str):
+                return template
     return None
 
 
@@ -1201,15 +1208,6 @@ def detect_preserve_thinking(
 
 
 REASONING_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-# `reasoning_effort == 'low'` or `reasoning_effort (not) in ['low', 'high']`.
-_EFFORT_CHECK = re.compile(
-    r"reasoning_effort\s*(?:==|(?:not\s+)?in)\s*"
-    r"([\[(][^\])]*[\])]|'[^']*'|\"[^\"]*\")"
-)
-_QUOTED = re.compile(r"['\"]([^'\"]+)['\"]")
-# `reasoning_effort in levels` where the template sets `levels` to a literal.
-_EFFORT_NAME_CHECK = re.compile(r"reasoning_effort\s+(?:not\s+)?in\s+([A-Za-z_]\w*)")
-_DICT_KEY = re.compile(r"['\"]([^'\"]+)['\"]\s*:")
 
 
 def detect_reasoning_effort(
@@ -1217,27 +1215,35 @@ def detect_reasoning_effort(
 ) -> list[str] | None:
     """Return the effort levels the chat template accepts.
 
-    None means the template does not read ``reasoning_effort``. An empty list
-    means it reads the value but names none of the standard levels.
+    Probes the template by rendering it with each standard level: templates
+    spell their accepted vocabulary in incomparable ways — inline tuples,
+    aliased variables, level-to-strength maps, passthrough markers — but
+    every one of them either raises on a level it does not accept or renders
+    it. None means the template does not read ``reasoning_effort``, or reads
+    it without the level ever changing what it renders. An empty list means
+    it raises on every standard level.
     """
     if template_text is None:
         template_text = _read_chat_template_text(model_path)
     if not template_text or "reasoning_effort" not in template_text:
         return None
-    named = set()
-    for match in _EFFORT_CHECK.finditer(template_text):
-        named.update(_QUOTED.findall(match.group(1)))
-    for match in _EFFORT_NAME_CHECK.finditer(template_text):
-        literal = re.search(
-            rf"set\s+{match.group(1)}\s*=\s*(\{{[^}}]*\}}|\[[^\]]*\]|\([^)]*\))",
-            template_text,
-        )
-        if literal is not None:
-            text = literal.group(1)
-            # A dict literal names the accepted levels as its keys.
-            pattern = _DICT_KEY if text.startswith("{") else _QUOTED
-            named.update(pattern.findall(text))
-    return [level for level in REASONING_EFFORT_LEVELS if level in named]
+    accepted = []
+    renders = set()
+    for level in REASONING_EFFORT_LEVELS:
+        try:
+            rendered = _render_generation_prompt(template_text, reasoning_effort=level)
+        except Exception:
+            continue
+        accepted.append(level)
+        renders.add(rendered)
+    if not accepted:
+        return []
+    # A template that accepts every level but renders the same prompt for
+    # all of them mentions the value without acting on it; reporting no
+    # effort support keeps clients from offering levels that do nothing.
+    if len(accepted) == len(REASONING_EFFORT_LEVELS) and len(renders) == 1:
+        return None
+    return accepted
 
 
 def _safetensors_without_consolidated_copy(model_path: Path) -> list[Path]:
