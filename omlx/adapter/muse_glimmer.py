@@ -55,8 +55,6 @@ _MUSE_MARKERS = (
 
 MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_spark"})
 
-# The generation prompt ends at "<|start|>assistant"; the streaming
-# detokenizer may strip the leading space before "to=", so allow both.
 _MUSE_ANSWER_AFTER_HEADER = f"{_MUSE_START}assistant to=user{_MUSE_MESSAGE}"
 _MUSE_DIRECT_HEADERS = (f" to=user{_MUSE_MESSAGE}", f"to=user{_MUSE_MESSAGE}")
 _MUSE_THINKING_HEADERS = (f" to=self{_MUSE_MESSAGE}", f"to=self{_MUSE_MESSAGE}")
@@ -408,16 +406,27 @@ class MuseGlimmerOutputParserSession:
         )
 
 
-def compile_muse_glimmer_grammar(compiler, fmt: dict, *, max_whitespace_cnt: int):
+def _tool_calls(before: str, tools: list[dict]) -> dict:
+    headers = [f"{before}to={t['function']['name']}{_MUSE_MESSAGE}" for t in tools]
+    header = {
+        "type": "or",
+        "elements": [{"type": "const_string", "value": h} for h in headers],
+    }
+    return {"type": "sequence", "elements": [header, {"type": "any_text"}]}
+
+
+def compile_muse_glimmer_grammar(
+    compiler, fmt: dict, *, max_whitespace_cnt: int, tools: list[dict] | None = None
+):
     """Compile a constrained answer inside Muse Glimmer/Spark channel framing.
 
     Keeps the optional ``to=self`` reasoning channel open on every request
     alongside direct ``to=user`` answers: oMLX remaps ``off``/``none`` effort
     to ``low`` for templates without an off level, so masking ``to=self``
-    would block the model's reasoning header.
+    would block the model's reasoning header. A call to one of ``tools`` may
+    replace the answer.
     """
     if fmt["type"] == "json_schema":
-        # Allow bounded leading whitespace after <|message|> without mutating fmt.
         fmt = {
             "type": "sequence",
             "elements": [
@@ -425,8 +434,6 @@ def compile_muse_glimmer_grammar(compiler, fmt: dict, *, max_whitespace_cnt: int
                 {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
             ],
         }
-    # Leave end empty so either stop token (<|eot|> or <|end_of_text|>) closes
-    # the turn once the constrained payload completes.
     turns = [
         {"type": "tag", "begin": header, "content": fmt, "end": ""}
         for header in _MUSE_DIRECT_HEADERS
@@ -437,8 +444,11 @@ def compile_muse_glimmer_grammar(compiler, fmt: dict, *, max_whitespace_cnt: int
         "content": fmt,
         "end": "",
     }
+    if tools:
+        turns += [_tool_calls(" ", tools), _tool_calls("", tools)]
+        call_after = _tool_calls(f"{_MUSE_START}assistant ", tools)
+        answer_after = {"type": "or", "elements": [answer_after, call_after]}
     for header in _MUSE_THINKING_HEADERS:
-        # Exclude channel markers so reasoning stays inside one to=self block.
         thought = {
             "type": "tag",
             "begin": header,

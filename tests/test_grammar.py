@@ -1261,6 +1261,34 @@ class TestToolCallAlternative:
         assert not accepts(valid, tools=None)
         assert not accepts(call("other", '{"name":"other","args":{}}'))
 
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_muse_glimmer_declared_calls_replace_the_answer(
+        self, tool_compiler, thinking
+    ):
+        def accepts(text, tools=_TOOLS):
+            grammar = _compile_grammar_for_request(
+                _make_engine(grammar_compiler=tool_compiler),
+                structured_outputs={"json": _TOOL_SCHEMA},
+                tools=tools,
+                reasoning_parser="muse_glimmer",
+            )
+            thought = " to=self<|message|>Ok<|eom|><|start|>assistant"
+            return self._accepts(grammar, thought * thinking + text)
+
+        def call(name):
+            return (
+                f" to={name}<|message|><atem:function_calls>\n"
+                f'<atem:invoke name="{name}">\n</atem:invoke>\n'
+                "</atem:function_calls>"
+            )
+
+        assert accepts(call("check"))
+        assert accepts(f"{call('check')}<|eom|><|start|>assistant{call('check')}")
+        assert accepts(f" to=user<|message|>{_TOOL_FINAL}")
+        assert not accepts(" to=user<|message|>Checking.")
+        assert not accepts(call("check"), tools=None)
+        assert not accepts(call("other"))
+
     def test_schemaless_json_schema_adds_no_instruction(self):
         rf = {"type": "json_schema"}
         assert _json_instruction_for_request(None, None, response_format=rf) is None

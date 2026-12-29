@@ -6375,14 +6375,11 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
-    # Muse Glimmer/Spark emit channel headers after "<|start|>assistant".
     if reasoning_parser is None and engine.model_type in MUSE_GLIMMER_MODEL_TYPES:
         return "muse_glimmer"
     return reasoning_parser
 
 
-# Parsers that emit tool calls as separate channel messages instead of inline
-# inside the visible answer payload.
 _SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2", "muse_glimmer"})
 
 
@@ -6442,7 +6439,10 @@ def _compile_with_structural_tag(
         )
     if reasoning_parser == "muse_glimmer":
         return compile_muse_glimmer_grammar(
-            compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+            compiler,
+            fmt,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            tools=tools,
         )
     if reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
