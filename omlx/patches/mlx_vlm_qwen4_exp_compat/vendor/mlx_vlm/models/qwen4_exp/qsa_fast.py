@@ -1781,8 +1781,6 @@ def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
     """Use Qwen's exact FP32 top-k ABI or fail closed to argpartition."""
 
     global _NATIVE_QSA_TOPK_DISABLED, _NATIVE_QSA_TOPK_PROVEN
-    if _NATIVE_QSA_TOPK_DISABLED:
-        return None
     if (
         scores.ndim != 3
         or scores.shape[0] != 1
@@ -1796,6 +1794,8 @@ def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
         return None
     if scores.shape[2] >= qsa_prefill_select.MIN_BLOCKS:
         return qsa_prefill_select.topk_indices(scores)
+    if _NATIVE_QSA_TOPK_DISABLED:
+        return None
     try:
         from omlx.custom_kernels.sparse_index import fast
 
