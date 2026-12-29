@@ -94,6 +94,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var sourceRepoId: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
+    var modelAlias: String? = nil
     /// True for builtin virtual entries (e.g. the MarkItDown document
     /// converter) that have no real load/unload lifecycle.
     let virtual: Bool?
