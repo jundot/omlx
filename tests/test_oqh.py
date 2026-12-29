@@ -2772,6 +2772,9 @@ def test_job_rejects_zeroed_scales_for_nonzero_weights(monkeypatch):
     oneg = np.stack([quantize.negative_signs(f"test.out.{e}", 128) for e in range(2)])
     grams = mx.broadcast_to(mx.eye(128, dtype=mx.float32)[None], (2, 128, 128))
     factors = quantize.factor(grams, ineg)
+    unread = (*factors[:2], np.ones((2, 128), dtype=bool))
+    job = quantize.Job("t4", w, ineg, oneg, unread, lambda _: None)
+    assert not mx.any(job.scale).item()
     monkeypatch.setattr(
         quantize, "stored_basis", lambda w, *a, **kw: mx.zeros_like(w)
     )
