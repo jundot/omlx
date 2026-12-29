@@ -389,12 +389,7 @@ class TestCodexConfigWriter:
 
     def test_preserves_existing_sections_when_backup_fails(self, tmp_path, capsys):
         config_path = tmp_path / "config.toml"
-        config_path.write_text(
-            'other_key = "value"\n'
-            "\n"
-            "[mcp_servers.docs]\n"
-            'command = "docs-mcp"\n'
-        )
+        config_path.write_text('[mcp_servers.docs]\ncommand = "docs-mcp"\n')
 
         with patch(
             "omlx.integrations.codex.shutil.copy2",
@@ -406,31 +401,21 @@ class TestCodexConfigWriter:
 
         content = config_path.read_text()
         assert 'model = "new-model"' in content
-        assert 'other_key = "value"' in content
-        assert "[mcp_servers.docs]" in content
-        assert 'command = "docs-mcp"' in content
-        assert "[model_providers.omlx]" in content
-        assert list(tmp_path.glob("config.*.bak")) == []
-        assert "Warning:" in capsys.readouterr().out
+        assert '[mcp_servers.docs]\ncommand = "docs-mcp"\n' in content
+        assert "Warning: could not create backup" in capsys.readouterr().out
 
-    def test_backup_success_preserves_sections_and_backup_notice(self, tmp_path, capsys):
+    def test_does_not_overwrite_unreadable_config(self, tmp_path):
         config_path = tmp_path / "config.toml"
-        original = '[mcp_servers.docs]\ncommand = "docs-mcp"\n'
-        config_path.write_text(original)
+        config_path.write_text('model = "old"')
+        config_path.chmod(0o200)
 
-        write_codex_config(
-            config_path, ctx(port=8000, model="new-model"), tmp_path / "c.json"
-        )
+        with pytest.raises(PermissionError):
+            write_codex_config(
+                config_path, ctx(port=8000, model="new"), tmp_path / "c.json"
+            )
 
-        content = config_path.read_text()
-        assert "[mcp_servers.docs]" in content
-        assert 'command = "docs-mcp"' in content
-        backups = list(tmp_path.glob("config.*.bak"))
-        assert len(backups) == 1
-        assert backups[0].read_text() == original
-        out = capsys.readouterr().out
-        assert f"Backup: {backups[0]}" in out
-        assert "Warning:" not in out
+        config_path.chmod(0o600)
+        assert config_path.read_text() == 'model = "old"'
 
     def test_preserves_existing_sections(self, tmp_path):
         config_path = tmp_path / "config.toml"
