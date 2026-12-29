@@ -5847,11 +5847,6 @@ class Scheduler:
         base_cap, cap, margin = self._prefill_abort_description()
         if cap <= 0:
             return n_tokens
-        # Try the full chunk first in speed mode; allow shrinking after reclaim.
-        if self._prefill_speed_priority:
-            min_chunk = n_tokens
-        else:
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
         current = self._current_usage_bytes()
         if (
             current
@@ -5864,9 +5859,9 @@ class Scheduler:
 
         # Predicted to breach — reclaim transients and re-measure once.
         current = Scheduler._reclaim_settled_headroom(self)
-        if self._prefill_speed_priority:
-            # Allow smaller chunks when the full chunk exceeds the safety cap.
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
+        min_chunk = max(
+            1, min(self._prefill_min_chunk_tokens, n_tokens), minimum_tokens
+        )
         min_transient = self._admission_transient_bound(
             min_chunk, kv_len, gathered_core=gathered_core
         )
@@ -6122,6 +6117,16 @@ class Scheduler:
         # reach the Metal wall (the uncatchable async OOM).
         target = Scheduler._prefill_peak_target(self)
         soft_watermark = int(soft_base * self._prefill_safe_zone_ratio)
+
+        store = getattr(self, "_boundary_snapshot_store", None)
+        if store is not None and store.pending_bytes:
+            floor = self._admission_transient_bound(
+                min(min_chunk, requested), kv_len, gathered_core=gathered_core
+            )
+            needed = current + floor - self._prefill_abort_cap()
+            if needed > 0:
+                store.wait_for_release(needed, timeout=_POOL_RELEASE_WAIT_S)
+                current = self._current_usage_bytes()
 
         if per_token <= 0:
             # No usable predictor (e.g. model info unavailable). Fall back to
@@ -13766,6 +13771,14 @@ class Scheduler:
         """
         return bool(
             self._pending_async_removes or self._deferred_clear_at is not None
+        )
+
+    def route_preflight_store_timeout_s(self) -> float:
+        """Use the scheduler's store admission budget only during an async store."""
+        return (
+            self._STORE_CACHE_ADMISSION_STALL_TIMEOUT_S
+            if self._pending_async_removes
+            else 0.0
         )
 
     def route_preflight_usage_is_stale(self) -> bool:

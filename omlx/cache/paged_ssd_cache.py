@@ -981,7 +981,9 @@ _ST_DTYPE_TO_NP = {
 }
 
 
-def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
+def _extract_tensor_bytes(
+    arr: mx.array, *, destination: memoryview | None = None
+) -> tuple[bytes | memoryview, str, list[int]]:
     """Extract raw bytes from an mx.array.
 
     Materialize the array at this last-mile boundary before touching the
@@ -1006,14 +1008,20 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     if arr.dtype == mx.bfloat16:
         u16 = arr.view(mx.uint16)
         mx.eval(u16)
-        raw = bytes(memoryview(u16))
+        source = memoryview(u16)
     else:
-        raw = bytes(memoryview(arr))
-    return raw, dtype_str, shape
+        source = memoryview(arr)
+    if destination is None:
+        return bytes(source), dtype_str, shape
+    if source.nbytes and source.c_contiguous:
+        destination[:] = source.cast("B")
+    else:
+        destination[:] = source.tobytes()
+    return destination.toreadonly(), dtype_str, shape
 
 
 def _restore_tensor_from_bytes(
-    raw: bytes, dtype_str: str, shape: list[int]
+    raw: bytes | memoryview, dtype_str: str, shape: list[int]
 ) -> mx.array:
     """Restore an mx.array from raw bytes extracted by _extract_tensor_bytes.
 
@@ -1071,7 +1079,7 @@ def _unique_tmp_path(file_path: Path) -> Path:
 
 def _write_safetensors_no_mx(
     path: str,
-    tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+    tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
     metadata: dict[str, str] | None = None,
 ) -> int:
     """Write a safetensors file without any mx/Metal API calls.
