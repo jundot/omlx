@@ -13,6 +13,8 @@ header's recipient classifies the body:
   ``<think>``/``</think>`` markers (minimax/inkling pattern: the API layer
   extracts ``reasoning_content`` from the block).
 - ``to=user`` or no recipient — the visible answer.
+- ``to=commentary`` - a visible progress note; the chat template renders the
+  content of a tool-call turn back under this recipient.
 - any other recipient — a tool call carrying an ATEM ``<atem:invoke>``
   block; suppressed while streaming and parsed at finalize. Per the
   model's own tool-definition prompt, the payload "is not expected to be
@@ -78,6 +80,7 @@ class _MuseChannelSplitter:
         self._channel: str | None = None  # None = reading a header
         self._head = ""
         self._think_open = False
+        self._after_commentary = False
         self.stopped = False
 
     def _partial_suffix_len(self, text: str) -> int:
@@ -130,13 +133,17 @@ class _MuseChannelSplitter:
                     stream += "<think>"
                     visible += "<think>"
                     self._think_open = True
-            elif recipient is None or recipient == "user":
+            elif recipient is None or recipient in ("user", "commentary"):
                 if self._think_open:
                     # A text message after an unterminated thinking message
                     # still closes the visible thinking span.
                     stream += "</think>"
                     visible += "</think>"
                     self._think_open = False
+                if self._after_commentary:
+                    stream += "\n\n"
+                    visible += "\n\n"
+                self._after_commentary = recipient == "commentary"
                 self._channel = "text"
             else:
                 if self._think_open:
