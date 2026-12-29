@@ -142,6 +142,9 @@ final class ModelsScreenSortingTests: XCTestCase {
 
         XCTAssertEqual(vm.lastError, reloadError)
         XCTAssertGreaterThanOrEqual(ModelsReloadURLProtocol.modelListRequestCount, 3)
+
+        _ = try? await client.loadModel(id: "after")
+        XCTAssertEqual(ModelsReloadURLProtocol.loadTimeout, 600.0)
     }
 
     private func makeModel(
@@ -164,6 +167,7 @@ private final class ModelsReloadURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var reloadRequestCount = 0
     nonisolated(unsafe) static var modelListRequestCount = 0
     nonisolated(unsafe) static var reloadTimeout: TimeInterval?
+    nonisolated(unsafe) static var loadTimeout: TimeInterval?
     nonisolated(unsafe) static var modelListExpectation: XCTestExpectation?
 
     static func reset() {
@@ -172,6 +176,7 @@ private final class ModelsReloadURLProtocol: URLProtocol, @unchecked Sendable {
         reloadRequestCount = 0
         modelListRequestCount = 0
         reloadTimeout = nil
+        loadTimeout = nil
         modelListExpectation = nil
     }
 
@@ -191,6 +196,9 @@ private final class ModelsReloadURLProtocol: URLProtocol, @unchecked Sendable {
             body = status == 200
                 ? Data(#"{"status":"ok"}"#.utf8)
                 : Data(#"{"detail":"Engine pool not initialized"}"#.utf8)
+        case "/admin/api/models/after/load":
+            Self.loadTimeout = request.timeoutInterval
+            body = Data(#"{"status":"ok"}"#.utf8)
         case "/admin/api/models":
             Self.modelListRequestCount += 1
             Self.modelListExpectation?.fulfill()

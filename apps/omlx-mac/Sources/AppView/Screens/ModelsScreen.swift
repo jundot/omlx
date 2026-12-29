@@ -74,15 +74,12 @@ struct ModelsScreen: View {
                           defaultValue: "Reload models",
                           comment: "Button label that reloads the model inventory and per-model settings"),
                    role: .destructive) {
-                showingReloadConfirmation = false
                 Task { await vm.reload(client: services.client) }
             }
             Button(String(localized: "common.cancel",
                           defaultValue: "Cancel",
                           comment: "Generic cancel button"),
-                   role: .cancel) {
-                showingReloadConfirmation = false
-            }
+                   role: .cancel) {}
         } message: {
             Text(String(localized: "models.reload.confirm_message",
                         defaultValue: "All loaded models will be unloaded and requests in progress will be interrupted. Continue?",
