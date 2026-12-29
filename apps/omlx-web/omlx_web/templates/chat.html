@@ -7,6 +7,7 @@
 <script src="/admin/static/js/purify.min.js"></script>
 <script src="/admin/static/js/marked.umd.js"></script>
 <script src="/admin/static/js/marked-highlight.umd.js"></script>
+<script src="/admin/static/js/markdown_html.js"></script>
 <script src="/admin/static/js/markdown_math.js"></script>
 
 <!-- Code highlighting -->
@@ -2814,6 +2815,7 @@
             del: src => src.startsWith('~~') ? false : undefined
         }
     });
+    marked.use(OmlxMarkdownHtml);
     marked.use(OmlxMarkdownMath);
 
     if (typeof markedHighlight !== 'undefined') {
