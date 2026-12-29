@@ -251,24 +251,6 @@ class TestLifecycleCommand:
             "the restart may still finish"
         )
 
-    def test_app_bundle_restart_short_timeout_still_reads_the_reply(
-        self, monkeypatch, capsys
-    ):
-        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
-        monkeypatch.setattr(install, "is_homebrew", lambda: False)
-        monkeypatch.setattr(cli, "_open_macos_app", MagicMock())
-
-        def reply_after_1_5s(command, timeout=2.0):
-            if timeout < 1.5:
-                raise TimeoutError("timed out")
-            return {"ok": True, "state": "starting", "port": 8000}
-
-        monkeypatch.setattr(cli, "_send_app_control", reply_after_1_5s)
-
-        args = self._args("restart", timeout=1.0, no_wait=True)
-        assert cli.lifecycle_command(args) == 0
-        assert capsys.readouterr().out.strip() == "oMLX server restarted on port 8000"
-
     def test_homebrew_start_delegates_to_brew_services(self, monkeypatch):
         """Homebrew installs use the Homebrew service supervisor."""
         from omlx import cli

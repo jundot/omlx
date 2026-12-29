@@ -882,14 +882,13 @@ def _send_app_control_with_launch(command: str, timeout: float) -> dict:
 
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
-    reply_timeout = max(timeout, 2.0)
     _open_macos_app()
     while time.monotonic() < deadline:
         try:
-            return _send_app_control(command, timeout=reply_timeout)
+            return _send_app_control(command, timeout=timeout)
         except TimeoutError as exc:
             raise RuntimeError(
-                f"oMLX.app did not reply within {reply_timeout:g}s; "
+                f"oMLX.app did not reply within {timeout:g}s; "
                 f"the {command} may still finish"
             ) from exc
         except (FileNotFoundError, ConnectionRefusedError) as exc:
