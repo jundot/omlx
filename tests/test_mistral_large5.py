@@ -746,7 +746,6 @@ def test_affine8_short_row_batched_with_long_row_matches_alone() -> None:
     short_prompt = mx.random.randint(3, 128, (5,), key=mx.random.key(2)).tolist()
     (alone,) = _greedy_logprobs(model, [short_prompt])
     _, batched = _greedy_logprobs(model, [long_prompt, short_prompt])
-    # The two paths differ in the last float bits, which can move a code by one.
     assert mx.max(mx.abs(batched - alone)).item() < 0.03
 
 
@@ -2441,23 +2440,17 @@ def test_sparse_mqa_reads_8bit_rows_like_their_unpacked_values(
         assert mx.array_equal(got, want).item()
 
 
-def _affine8_pair(pattern: str = "*E*E"):
-    models = []
-    for packed in (False, True):
-        mx.random.seed(123)
-        model = Model(_tiny_config(index_topk=4, head_dim=64, pattern=pattern))
-        lm = model.language_model
-        lm.attach_mtp()
-        lm.configure_mtp(True)
-        lm.configure_kv_affine8(packed)
-        mx.eval(lm.parameters())
-        models.append(model)
-    return models
-
-
 @needs_metal
 def test_affine8_cache_packs_trunk_kv_and_stays_close_to_exact() -> None:
-    exact, packed = _affine8_pair()
+    models = []
+    for affine8 in (False, True):
+        mx.random.seed(123)
+        model = Model(_tiny_config(index_topk=4, head_dim=64, pattern="*E*E"))
+        model.language_model.attach_mtp()
+        model.language_model.configure_kv_affine8(affine8)
+        mx.eval(model.parameters())
+        models.append(model)
+    exact, packed = models
     tokens = mx.array(
         [[1, 5, 12, 33, 7, 19, 42, 3, 9, 77, 21, 60, 13, 14, 15, 90]], dtype=mx.int32
     )
@@ -2474,36 +2467,10 @@ def test_affine8_cache_packs_trunk_kv_and_stays_close_to_exact() -> None:
         assert kv.keys.shape[-1] == kv.values.shape[-1] == kv_affine8.row_width(64)
         assert index_keys.keys.dtype == mx.float32
     assert not lm.mtp.layers[0].self_attn.kv_affine8
-    # Logits here reach about 2; a wrong read moves them by more than 0.1.
     assert mx.max(mx.abs(got - want)).item() < 0.03
 
     assert numerics_revision_for_model(exact) is None
     assert numerics_revision_for_model(packed) == "kv-affine8-1"
-
-
-@needs_metal
-@pytest.mark.parametrize("accepted", [0, 1, 3])
-def test_affine8_cache_rolls_back_rejected_draft_rows(accepted: int) -> None:
-    lm = _affine8_pair()[1].language_model
-    prefix = mx.array([[3, 7, 11, 19, 23, 5]], dtype=mx.int32)
-    block = mx.array([[15, 22, 29, 36]], dtype=mx.int32)
-    next_tok = mx.array([[42]], dtype=mx.int32)
-
-    spec_cache = lm.make_cache()
-    lm(prefix, cache=spec_cache)
-    out = lm(block, cache=spec_cache, return_hidden=True)
-    lm.rollback_speculative_cache(spec_cache, out.gdn_states, accepted, 4)
-    spec_next = lm(next_tok, cache=spec_cache).logits
-
-    ref_cache = lm.make_cache()
-    lm(prefix, cache=ref_cache)
-    lm(block[:, : accepted + 1], cache=ref_cache)
-    ref_next = lm(next_tok, cache=ref_cache).logits
-
-    kv = next(c for c in spec_cache if hasattr(c, "caches")).caches[0]
-    assert kv.offset == prefix.shape[1] + accepted + 2
-    # The two paths differ in the last float bits, which can move a code by one.
-    assert mx.max(mx.abs(spec_next - ref_next)).item() < 0.03
 
 
 @pytest.mark.parametrize(

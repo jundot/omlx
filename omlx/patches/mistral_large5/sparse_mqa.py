@@ -213,7 +213,6 @@ class MistralLarge5Indexer(nn.Module):
 class MistralSparseMQAAttention(nn.Module):
     """NoPE Multi-Query Attention with optional DSA top-k sparse selection."""
 
-    # Set by LanguageModel.configure_kv_affine8: cache K/V as 8-bit rows.
     kv_affine8 = False
 
     def __init__(
@@ -281,18 +280,14 @@ class MistralSparseMQAAttention(nn.Module):
             values = kv_affine8.unpack(values, queries.dtype)
             packed = False
 
-        if q_len == 1:
+        if q_len == 1 and not packed:
             idx_1 = topk_idx[:, 0, :]
-            if packed:
-                k_sel = kv_affine8.gather(keys.squeeze(1), topk_idx, queries.dtype)
-                v_sel = kv_affine8.gather(values.squeeze(1), topk_idx, queries.dtype)
-            else:
-                k_sel = mx.take_along_axis(
-                    keys.squeeze(1), idx_1[:, :, None], axis=1
-                )[:, None, :, :]
-                v_sel = mx.take_along_axis(
-                    values.squeeze(1), idx_1[:, :, None], axis=1
-                )[:, None, :, :]
+            k_sel = mx.take_along_axis(keys.squeeze(1), idx_1[:, :, None], axis=1)[
+                :, None, :, :
+            ]
+            v_sel = mx.take_along_axis(values.squeeze(1), idx_1[:, :, None], axis=1)[
+                :, None, :, :
+            ]
             sel_mask = valid[:, None, :, :]
             return mx.fast.scaled_dot_product_attention(
                 queries, k_sel, v_sel, scale=self.scale, mask=sel_mask

@@ -68,8 +68,9 @@ Rows are packed as they are written and unpacked where they are read: the top-k
 rows a decode or verify step selects, or one layer's whole cache while a prompt
 chunk runs. The rows live in the layer's existing `KVCache`, so reserved
 capacity, block storage, restore and draft rollback are unchanged. The draft
-head's own cache is not packed. TurboQuant and Affine4 are not available for this
-model; selecting them leaves the native layout in place.
+head's own cache is not packed. The last sparse-attention layer is packed too:
+`turboquant_skip_last` has no effect here. TurboQuant and Affine4 are not available
+for this model; selecting them leaves the native layout in place.
 
 Cache blocks written in one layout are not read in the other. Turning the
 setting on or off reloads the engine and the first request of each conversation

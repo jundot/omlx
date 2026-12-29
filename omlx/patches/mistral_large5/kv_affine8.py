@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""8-bit rows for the sparse MQA K/V cache of Mistral Large 5.
-
-A cached key or value vector is stored as one uint8 row: its codes, then a
-float16 scale and a float16 offset for every 64 values. The rows live in the
-same ``KVCache`` arrays as the float vectors they replace, so the cache keeps
-its type and everything that reserves, slices, stores and trims it is
-unchanged. An attention layer tells the two apart by dtype.
-"""
+"""8-bit rows for the sparse MQA K/V cache of Mistral Large 5."""
 
 from __future__ import annotations
 
