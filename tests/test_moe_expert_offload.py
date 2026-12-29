@@ -333,6 +333,19 @@ class TestApplyAndForward:
         mx.eval(x)
         assert (len(results), len(waits)) == (2, 1)
 
+    def test_read_scope_serves_experts_outside_the_affine_kernel(self, tmp_path):
+        glu = SwitchGLU(512, 320, E)
+        glu.set_dtype(mx.bfloat16)
+        nn.quantize(glu, group_size=32, bits=4, mode="mxfp4")
+        _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+        model = _MiniMoE([glu])
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        ids = mx.array([[[7, 9]]], dtype=mx.uint32)
+        with moe_verify_gather.read_scope(True):
+            got = model.layers[0].experts.switch_glu(x, ids)
+        assert mx.array_equal(got, glu(x, ids)).item()
+
     def test_routes_beyond_the_slots_leave_the_cache_untouched(self, native_switch):
         switch, glu = native_switch
         cache = switch.cache

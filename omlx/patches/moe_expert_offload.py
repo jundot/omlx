@@ -878,6 +878,7 @@ class OffloadSwitchGLU(nn.Module):
         reads = moe_verify_gather.pending_reads.get()
         if (
             reads is not None
+            and self._verify_dtype is not None
             and x.dtype == self._verify_dtype
             and not c.warm
             and not do_sort
