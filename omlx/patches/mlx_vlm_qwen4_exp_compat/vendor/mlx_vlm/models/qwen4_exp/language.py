@@ -38,7 +38,7 @@ from omlx.patches import half_products, moe_verify_gather
 from omlx.patches import qwen35_deferred_realign as _deferred
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import live_rows, qwen4_gdn_packed_step, row_exact_gemv, row_exact_qmv
-from omlx.patches.mlx_lm_mtp import packed_rows
+from omlx.patches.mlx_lm_mtp import packed_rows, prompt_priming
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention_fits
 from omlx.patches.mlx_vlm_muse_glimmer_compat import span_attention
 from omlx.patches.module_cache import stacked_weights
@@ -6928,12 +6928,14 @@ class Qwen4ExpModel(nn.Module):
                 hidden_states, target_verify=target_verify, write=write
             )
 
-        if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
+        if (
+            gdn_sink is None
+            and not _MTP_ONE_ROW_STEP.get()
+            and prompt_priming.is_prompt_input(inputs_embeds, cache)
+        ):
             host_ref = getattr(self, "_omlx_mtp_prime_host", None)
             host = host_ref() if host_ref is not None else None
             if host is not None:
-                from omlx.patches.mlx_lm_mtp import prompt_priming
-
                 if prompt_priming.capture_eligible(host, cache):
                     prompt_priming.maybe_capture(
                         host,

@@ -52,6 +52,7 @@ from omlx.patches.mlx_lm_mtp import (
     draft_tree,
     fused_batch,
     packed_rows,
+    prompt_priming,
     qwen35_model,
 )
 from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy, StepCosts, StepPolicy
@@ -5972,6 +5973,46 @@ def _adapter(language):
     from omlx.models.vlm import VLMModelAdapter
 
     return VLMModelAdapter(SimpleNamespace(language_model=language))
+
+
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+def test_image_prefill_primes_each_prompt_pair_once(monkeypatch, family):
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", True)
+    model = _model(family)
+    host = model._language_model
+    cache = model.make_cache()
+    if family == "qwen_vlm":
+        # mlx-vlm re-enters the backbone with an extracted row for this cache.
+        cache[host.model.fa_idx] = vlm_cache.BatchKVCache([0])
+    ids = mx.array([[3, 10, 10, 4, 5, 6, 7, 8]])
+    embeds = host.model.embed_tokens(ids)
+    embeds[:, 1:3] = 0
+    prompt_priming.prepare_prefix_context(
+        model,
+        request_id="image",
+        prompt_tokens=ids[0].tolist(),
+        cached_tokens=0,
+        prefix_cache=None,
+    )
+    folded = []
+    forward = host.mtp_forward
+
+    def record(hidden, tokens, *args, **kwargs):
+        folded.extend(tokens[0].tolist())
+        return forward(hidden, tokens, *args, **kwargs)
+
+    monkeypatch.setattr(host, "mtp_forward", record)
+    for start in (0, 4):
+        model._omlx_prefill(
+            ids[:, start : start + 4],
+            cache=cache,
+            inputs_embeds=embeds[:, start : start + 4],
+        )
+    prompt_priming.bind_uid(model, "image", 1)
+    model(mx.array([[9]]), cache=cache, return_hidden=True)
+    primed = prompt_priming.take_primed(model, cache, mx.array([9]), uid=1)
+    assert folded == [10, 10, 4, 5, 6, 7, 8, 9]
+    assert primed[1] == 8
 
 
 @pytest.mark.parametrize("compact,delta", [(False, 0.0), (False, 7.0), (True, -3.0)])

@@ -449,7 +449,7 @@ def _patch_inner_model_capture(q35_lang: Any) -> None:
     delegate, so this single wrap covers external prefill, chunked prefill
     and the seam decode steps.
 
-    Skips: image/recursive calls (``inputs_embeds``), MTP verify and other
+    Skips: recursive calls, unowned embeddings, MTP verify and other
     capture forwards (any of ``capture_layer_ids`` / ``hidden_sink`` /
     ``gdn_sink``), unknown extra positional call shapes, and hosts without
     an MTP head (weakref unset). All real gating lives in
@@ -468,8 +468,8 @@ def _patch_inner_model_capture(q35_lang: Any) -> None:
             self, inputs, inputs_embeds, mask, cache, *args, **kwargs
         )
         if (
-            inputs_embeds is None
-            and cache is not None
+            cache is not None
+            and prompt_priming.is_prompt_input(inputs_embeds, cache)
             and not args
             and kwargs.get("capture_layer_ids") is None
             and kwargs.get("hidden_sink") is None

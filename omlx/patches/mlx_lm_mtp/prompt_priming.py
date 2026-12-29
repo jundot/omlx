@@ -424,6 +424,25 @@ class _OwnedPriming:
 _OWNED_ATTR = "_omlx_mtp_owned_priming"
 _DECODE_SCOPE = ContextVar("omlx_mtp_priming_decode", default=None)
 _PREFILL_SCOPE = ContextVar("omlx_mtp_priming_prefill", default=None)
+_EMBEDDED_PREFILL = ContextVar("omlx_mtp_embedded_prefill", default=None)
+
+
+@contextmanager
+def embedded_prefill(cache):
+    """Identify the outer cache of a scheduler-supplied multimodal chunk."""
+    token = _EMBEDDED_PREFILL.set(cache)
+    try:
+        yield
+    finally:
+        _EMBEDDED_PREFILL.reset(token)
+
+
+def is_prompt_input(inputs_embeds, cache) -> bool:
+    """Accept embedded inputs only on the prefill driver's own cache."""
+    # mlx-vlm re-enters Qwen with the same embeddings but an extracted row cache.
+    return inputs_embeds is None or (
+        cache is not None and cache is _EMBEDDED_PREFILL.get()
+    )
 
 
 def _owned(model, create=False):
