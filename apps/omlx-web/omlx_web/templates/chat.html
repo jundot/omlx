@@ -7632,19 +7632,23 @@
 
         const newContent = this.editContent.trim();
         const editImages = [...this.editImages];
+        const original = session.messages[index].content;
+        const editFiles = Array.isArray(original)
+            ? original.filter(p => p.type === 'file' && p.file?.file_data)
+            : [];
 
         // Remove all messages from this index onwards
         session.messages = session.messages.slice(0, index);
         this.messages = session.messages;
         this.scheduleEnhanceMessages();
 
-        // Build message content, preserving images
         let content;
-        if (editImages.length > 0) {
+        if (editImages.length > 0 || editFiles.length > 0) {
             content = [];
             for (const img of editImages) {
                 content.push({ type: 'image_url', image_url: { url: img } });
             }
+            content.push(...editFiles);
             content.push({ type: 'text', text: newContent });
         } else {
             content = newContent;
