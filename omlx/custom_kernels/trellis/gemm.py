@@ -561,7 +561,7 @@ QUANTIZE = r"""
 
 GEMM_A8 = r"""
     using namespace omlx_nax;
-    constexpr int BM = 32, BN = 128, G = K / 512;
+    constexpr int BN = 128, G = K / 512;
     threadgroup float Cs[BM * BN];
     threadgroup float xsr_t[BM];
     const uint lid = thread_position_in_threadgroup.x;
@@ -759,6 +759,7 @@ EXPAND_ROWS = 4096
 EXPAND_ROWS_SIMD = 1536
 _M3_GENERATION = 15
 A8_ROWS = 256
+_A8_BM = 32
 
 
 @functools.cache
@@ -831,7 +832,7 @@ class DensePrefill:
     def quantize(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
         """Rotated int8 rows, padded to whole tiles, with a scale and a scaled
         sum per 512 columns."""
-        xr = self.rotate(x)[0]
+        xr = self.rotate(x, bm=_A8_BM)[0]
         mp, g = xr.shape[0], self.k // 512
         return _quantize_kernel()(
             inputs=[xr],
@@ -856,8 +857,8 @@ class DensePrefill:
         )
         (y,) = _a8_kernel(self.code)(
             inputs=[w, *quantized, self.rs, self.osign],
-            template=[("N", self.n), ("K", self.k)],
-            grid=(self.n, mp // 32, 1),
+            template=[("N", self.n), ("K", self.k), ("BM", _A8_BM)],
+            grid=(self.n, mp // _A8_BM, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(mp, self.n)],
             output_dtypes=[mx.bfloat16],
@@ -869,10 +870,13 @@ class DensePrefill:
             return 32
         return 16 if m <= 16 else 32 if m <= 32 else 64
 
-    def rotate(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    def rotate(
+        self, x: mx.array, *, bm: int | None = None
+    ) -> tuple[mx.array, mx.array]:
         """``x~`` and its per-512-column sums, padded to whole row tiles."""
         m, ro = x.shape[0], self.rot_in
-        bm = self._bm(m)
+        if bm is None:
+            bm = self._bm(m)
         mp = (m + bm - 1) // bm * bm
         return rotate_kernel(ro < 512)(
             inputs=[x.view(mx.uint16), self.isign],

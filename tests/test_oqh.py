@@ -1015,6 +1015,17 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_a8_prefill_pads_to_int8_row_tiles():
+    prefill = _trellis_linear(np.random.default_rng(17), 128, 512).kernels()[1]
+    x = mx.random.normal((320, 512)).astype(mx.bfloat16)
+    packed = prefill.quantize(x[:265])
+    assert [a.shape for a in packed] == [(288, 512), (288, 1), (288, 1)]
+    assert prefill.rotate(x[:265])[0].shape == (320, 512)
+    full = prefill.a8(320, prefill.quantize(x))
+    assert mx.array_equal(prefill.a8(265, packed), full[:265])
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
 @pytest.mark.parametrize("code", ["t2", "t4", "t5"])
 def test_a8_prefill_multiplies_int8_rows_in_the_rotated_basis(code):
     rng = np.random.default_rng(17)
