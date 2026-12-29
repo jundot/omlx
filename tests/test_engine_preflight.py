@@ -1160,6 +1160,24 @@ class TestRejectionMessageNamesBindingCeiling:
         assert "oMLX itself uses 8.00 GB of that" in rej.message
         assert "lower hot_cache_max_size" in rej.message
 
+    def test_empty_hot_cache_is_not_blamed_in_rejection_message(self, monkeypatch):
+        """An empty hot cache (0 reserved) must not claim a 512 MiB hot-cache
+        deduction in the prefill rejection diagnostic (#7171)."""
+        sched = _make_scheduler()
+        self._arm_ceilings(
+            sched,
+            static=64 * 1024**3,
+            dynamic=32 * 1024**3,
+            metal_cap=48 * 1024**3,
+            tier="custom",
+            hot_cache_reserved=0,
+        )
+        sched._prefill_headroom_safety = 0.95
+        rej = self._force_rejection(sched, monkeypatch)
+        assert "hot cache" not in rej.message
+        assert "lower hot_cache_max_size" not in rej.message
+        assert "(dynamic ceiling 32.00 GB - safety margin 1.60 GB)" in rej.message
+
     def test_static_binding_falls_back_to_generic_advice(self, monkeypatch):
         sched = _make_scheduler()
         # Static is the smallest non-zero ceiling.

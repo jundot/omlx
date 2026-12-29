@@ -1997,7 +1997,9 @@ class TestMemoryLimitPropagation:
         assert bg._memory_hard_limit_bytes == expected_hard
         assert bg._memory_limit_bytes == expected_soft
 
-    def test_propagate_charges_only_slack_when_hot_cache_empty(self, mock_engine_pool):
+    def test_propagate_charges_nothing_when_hot_cache_empty(self, mock_engine_pool):
+        """An empty hot cache has no blocks to reclaim, so no headroom is
+        reserved from the prefill limit (#7171)."""
         budget = SimpleNamespace(total_bytes=0, max_bytes=6 * 1024**3)
         mock_engine_pool._scheduler_config = SimpleNamespace(hot_cache_budget=budget)
         enforcer = _make_enforcer(mock_engine_pool, ceiling=30 * 1024**3)
@@ -2011,7 +2013,21 @@ class TestMemoryLimitPropagation:
 
         enforcer._propagate_memory_limit()
 
-        assert scheduler._memory_hard_limit_bytes == int(29.5 * 1024**3)
+        assert scheduler._memory_hot_cache_reserved_bytes == 0
+        assert scheduler._memory_hard_limit_bytes == 30 * 1024**3
+
+    def test_hot_cache_reserved_bytes_occupied_keeps_slack(self, mock_engine_pool):
+        """Occupied hot cache still reserves used + 512 MiB slack, capped by
+        max_bytes (#1833, #4252)."""
+        gb = 1024**3
+        budget = SimpleNamespace(total_bytes=gb, max_bytes=6 * gb)
+        mock_engine_pool._scheduler_config = SimpleNamespace(hot_cache_budget=budget)
+        enforcer = _make_enforcer(mock_engine_pool, ceiling=30 * gb)
+        assert enforcer._hot_cache_reserved_bytes() == gb + 512 * 1024**2
+        budget.total_bytes = 6 * gb
+        assert enforcer._hot_cache_reserved_bytes() == 6 * gb
+        budget.total_bytes = 0
+        assert enforcer._hot_cache_reserved_bytes() == 0
 
     def test_propagate_scheduler_limit_clamps_to_one_byte(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=80 * 1024**3, max_bytes=80 * 1024**3)
@@ -2080,6 +2096,35 @@ class TestMemoryLimitPropagation:
         scheduler.paged_ssd_cache_manager.wait_for_pending_writes.assert_called_once()
         # Freed blocks must leave phys_footprint, not wait in malloc's cache.
         relief.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_release_hot_cache_for_prefill_empty_cache_is_noop(
+        self, mock_engine_pool
+    ):
+        """With 0 used hot cache there is no reservation to release, so an
+        empty cache must not trigger an eviction round (#7171)."""
+        gb = 1024**3
+        budget = SimpleNamespace(total_bytes=0, max_bytes=2 * gb)
+        mock_engine_pool._scheduler_config = SimpleNamespace(hot_cache_budget=budget)
+        enforcer = _make_enforcer(mock_engine_pool, ceiling=30 * gb)
+        enforcer._get_abort_limit_bytes = lambda: 30 * gb
+
+        scheduler = MagicMock(spec=[])
+        scheduler.batch_generator = None
+        engine = MagicMock(spec=[])
+        engine.scheduler = scheduler
+        mock_engine_pool._entries = {"model-a": _make_entry("model-a", engine=engine)}
+        enforcer._propagate_memory_limit()
+        assert scheduler._memory_hard_limit_bytes == 30 * gb
+
+        with (
+            patch.object(enforcer, "_release_hot_cache_blocks") as release,
+            patch.object(enforcer, "_propagate_memory_limit") as propagate,
+        ):
+            assert await enforcer.release_hot_cache_for_prefill(gb) == 0
+
+        release.assert_not_called()
+        propagate.assert_not_called()
 
     def test_propagate_with_guard_disabled(self, enforcer):
         """When the guard is disabled the field reflects it; hard limit is

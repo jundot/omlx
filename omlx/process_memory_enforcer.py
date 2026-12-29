@@ -1215,6 +1215,11 @@ class ProcessMemoryEnforcer:
         if max_bytes <= 0:
             return 0
         used = self._hot_cache_used_bytes()
+        # Slack exists to give occupied hot-cache blocks room to be released
+        # before a prefill (#1833, #4252). An empty cache has nothing to
+        # reclaim, so reserving it only shrinks the prefill limit (#7171).
+        if used <= 0:
+            return 0
         return min(max_bytes, used + _HOT_CACHE_RESERVATION_SLACK_BYTES)
 
     def _scheduler_limit_bytes(
