@@ -1,3 +1,4 @@
+import copy
 import math
 from typing import Any, Optional
 
@@ -23,11 +24,13 @@ from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.rope_utils import initialize_rope
 
 from omlx.affine4 import Affine4KVCache
+from omlx.custom_kernels import nax_skinny_qmm
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
 from omlx.patches.qwen35_deferred_realign import tails
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
-from omlx.patches.qwen35_verify_qmm import project
+from omlx.patches.qwen35_verify_qmm import is_row_exact_armed, project
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
 from .config import TextConfig
@@ -199,6 +202,31 @@ class CenteredRMSNorm(nn.Module):
         return _centered_rms_norm(x, self.weight, self.eps)
 
 
+class _TiledProjection(nn.Module):
+    def __init__(self, layer):
+        super().__init__()
+        arrays = nax_skinny_qmm.interleave_q4(layer.weight, layer.scales, layer.biases)
+        self.codes, self.scales, self.biases = arrays
+        # Keep only the module metadata. Other owners of a shared linear must
+        # still see the original tensors until their references are released.
+        layer = copy.copy(layer)
+        del layer.weight, layer.scales, layer.biases
+        self.freeze()
+
+        def restore(codes, scales, biases):
+            arrays = nax_skinny_qmm.restore_q4(codes, scales, biases)
+            layer.weight, layer.scales, layer.biases = arrays
+            return layer
+
+        self.restore = restore
+
+    def __call__(self, x):
+        rows = x.reshape(-1, x.shape[-1])
+        weights = (self.codes, self.scales, self.biases)
+        out = nax_skinny_qmm.interleaved_qmm(rows, weights)
+        return out.reshape(*x.shape[:-1], -1)
+
+
 class MLP(nn.Module):
     def __init__(self, args: TextConfig):
         super().__init__()
@@ -206,7 +234,49 @@ class MLP(nn.Module):
         self.up_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
 
+    _tiled_dtype = None
+
+    def _layout(self, tiled, dtype):
+        pending = []
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            layer = getattr(self, name)
+            if tiled and (
+                type(layer) is nn.QuantizedLinear
+                and layer.bits == 4
+                and layer.scales.shape[0] >= 512
+                and layer.scales.shape[0] % 64 == 0
+                and layer.weight.shape[1] >= 128
+                and layer.weight.shape[1] % 64 == 0
+                and nax_skinny_qmm.reads(layer, dtype, 128)
+            ):
+                layer = _TiledProjection(layer)
+            elif not tiled and isinstance(layer, _TiledProjection):
+                layer = layer.restore(layer.codes, layer.scales, layer.biases)
+            else:
+                continue
+            pending.append(layer.parameters())
+            setattr(self, name, layer)
+        # Finish one layer before the next can allocate another layout.
+        if pending:
+            mx.eval(pending)
+        self._tiled_dtype = dtype if tiled else None
+
     def __call__(self, x: mx.array) -> mx.array:
+        rows = x.size // x.shape[-1]
+        tiled = (
+            x.ndim == 3
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and not is_row_exact_armed()
+            and (
+                (self._tiled_dtype is not None and (rows in (1, 2) or 6 <= rows <= 32))
+                or (x.shape[0] > 1 and 17 <= rows <= 32 and is_verify_armed())
+            )
+            and is_nax_available()
+        )
+        if self._tiled_dtype is not None and (not tiled or self._tiled_dtype != x.dtype):
+            self._layout(False, x.dtype)
+        if tiled and self._tiled_dtype is None:
+            self._layout(True, x.dtype)
         gate, up = project(x, self.gate_proj, self.up_proj)
         return project(swiglu(gate, up), self.down_proj)[0]
 

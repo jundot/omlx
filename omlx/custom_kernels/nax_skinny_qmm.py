@@ -7,7 +7,10 @@ dequantized once per call. Its S simdgroups split K by quant group and reduce in
 threadgroup memory; each issues 16x32x16 ``matmul2d`` ops with x on the left and the
 dequantized weight rows as the transposed right operand.
 
-Two weight layouts:
+Three weight layouts:
+
+- Interleaved 4-bit group 128: each lane reads two output columns eight
+  rows apart in a single vector. The K fragments stay in MLX order.
 
 - MLX's (``packed=False``): 4-, 5-, 6- and 8-bit rows, 8 codes in ``bits`` bytes.
 - ``qwen35_packed_linear``'s tile layout (``packed=True``, 4-bit): codes
@@ -69,7 +72,10 @@ _SOURCE = """
         constexpr int BITS = decltype(bits)::value;
         constexpr int SPANS = decltype(spans)::value;   // 64-code steps per quant group
         constexpr bool ORDERED = SPANS == 2;
-        constexpr int WORDS = ORDERED ? 4 : (2 * BITS + 3) / 4;
+        // qmv_nax visits 128-column groups cyclically across eight simdgroups.
+        constexpr bool SHORT = PACKED && ORDERED && RF == 1;
+        constexpr int STEPS = SHORT ? 8 : 4;
+        constexpr int WORDS = ORDERED ? STEPS : (2 * BITS + 3) / 4;
         constexpr uint MASK = (1u << BITS) - 1u;
         // The lane's weight rows: columns 32 tile + 16 f + fm + 8 i.
         const device uchar* wrow[2][2];
@@ -80,7 +86,7 @@ _SOURCE = """
             OMLX_NAX_UNROLL
             for (int i = 0; i < 2; ++i) {
                 const int n = tile * 32 + 16 * f + fm + 8 * i;
-                if (PACKED) {
+                if (PACKED && !ORDERED) {
                     const ulong at = ulong(n / TILE_N) * GROUPS * TILE_N;
                     const int col = n % TILE_N;
                     wrow[f][i] = w + (at + col) * 32 + 8 * q4;
@@ -93,64 +99,85 @@ _SOURCE = """
                 }
             }
         }
-        const int first = ORDERED ? sg * (GROUPS / S) : sg;
-        const int end = ORDERED ? first + GROUPS / S : GROUPS;
-        for (int g = first; g < end; g += (ORDERED ? 1 : S)) {
+        const int first = SHORT ? sg * 2 : ORDERED ? sg * (GROUPS / S) : sg;
+        const int end = ORDERED && !SHORT ? first + GROUPS / S : GROUPS;
+        for (int g = first; g < end; g += (SHORT ? S * 2 : ORDERED ? 1 : S)) {
             uint wv[2][2][WORDS];
             float s[2][2];
             float b[2][2];
-            OMLX_NAX_UNROLL
-            for (int f = 0; f < 2; ++f) {
+            if (PACKED && ORDERED) {
                 OMLX_NAX_UNROLL
-                for (int i = 0; i < 2; ++i) {
-                    const device uchar* p = wrow[f][i] + (PACKED ? g * TILE_N * 32 : g * 8 * BITS);
-                    if (ORDERED) {
+                for (int f = 0; f < 2; ++f) {
+                    const device uint4* pairs = (const device uint4*)w;
+                    const ulong pos = (ulong(tile) * GROUPS + g) * 16 + f * 8 + fm;
+                    const device uint* row = (const device uint*)(pairs + pos * 4);
+                    if (SHORT) row += (q4 / 2) * 256 + 2 * (q4 % 2);
+                    OMLX_NAX_UNROLL
+                    for (int i = 0; i < 2; ++i) {
                         OMLX_NAX_UNROLL
-                        for (int j = 0; j < 4; ++j) {
-                            const int bit = (16 * j + fn) * BITS;
-                            const device uchar* col = p + bit / 8;
-                            uint v;
-                            if (BITS == 4) v = *(const device ushort*)col;
-                            else if (BITS == 8) v = *(const device uint*)col;
-                            else v = (uint(col[0]) | (uint(col[1]) << 8) | (uint(col[2]) << 16)) >> (bit & 7);
-                            wv[f][i][j] = v;
+                        for (int j = 0; j < STEPS; ++j) {
+                            const uint pair = SHORT ? row[(j % 4) * 4 + j / 4] : pairs[pos * 4 + q4][j];
+                            wv[f][i][j] = ushort(pair >> (16 * i));
                         }
-                    } else if (BITS == 4) {
-                        const uint2 v = *(const device uint2*)p;
-                        wv[f][i][0] = v.x;
-                        wv[f][i][1] = v.y;
-                    } else if (BITS == 8) {
-                        const uint4 v = *(const device uint4*)p;
-                        wv[f][i][0] = v.x;
-                        wv[f][i][1] = v.y;
-                        wv[f][i][2] = v.z;
-                        wv[f][i][3] = v.w;
-                    } else if (BITS == 6) {
-                        OMLX_NAX_UNROLL
-                        for (int h = 0; h < WORDS; ++h) wv[f][i][h] = ((const device uint*)p)[h];
-                    } else {
-                        // 5-bit: 10 bytes at an even offset.
-                        const device ushort* hp = (const device ushort*)p;
-                        OMLX_NAX_UNROLL
-                        for (int h = 0; h < WORDS; ++h) {
-                            const uint lo = hp[2 * h];
-                            const uint hi = (2 * h + 1 < BITS) ? uint(hp[2 * h + 1]) : 0u;
-                            wv[f][i][h] = lo | (hi << 16);
-                        }
+                        const int at = (tile * (GROUPS / 2) + g / 2) * 32 + 16 * f + 8 * i + fm;
+                        s[f][i] = float(sc[at]);
+                        b[f][i] = float(bi[at]);
                     }
-                    const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g / SPANS;
-                    s[f][i] = float(srow[f][i][at]);
-                    b[f][i] = float(brow[f][i][at]);
+                }
+            } else {
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f) {
+                    OMLX_NAX_UNROLL
+                    for (int i = 0; i < 2; ++i) {
+                        const device uchar* p = wrow[f][i] + (PACKED ? g * TILE_N * 32 : g * 8 * BITS);
+                        if (ORDERED) {
+                            OMLX_NAX_UNROLL
+                            for (int j = 0; j < 4; ++j) {
+                                const int bit = (16 * j + fn) * BITS;
+                                const device uchar* col = p + bit / 8;
+                                uint v;
+                                if (BITS == 4) v = *(const device ushort*)col;
+                                else if (BITS == 8) v = *(const device uint*)col;
+                                else v = (uint(col[0]) | (uint(col[1]) << 8) | (uint(col[2]) << 16)) >> (bit & 7);
+                                wv[f][i][j] = v;
+                            }
+                        } else if (BITS == 4) {
+                            const uint2 v = *(const device uint2*)p;
+                            wv[f][i][0] = v.x;
+                            wv[f][i][1] = v.y;
+                        } else if (BITS == 8) {
+                            const uint4 v = *(const device uint4*)p;
+                            wv[f][i][0] = v.x;
+                            wv[f][i][1] = v.y;
+                            wv[f][i][2] = v.z;
+                            wv[f][i][3] = v.w;
+                        } else if (BITS == 6) {
+                            OMLX_NAX_UNROLL
+                            for (int h = 0; h < WORDS; ++h) wv[f][i][h] = ((const device uint*)p)[h];
+                        } else {
+                            // 5-bit: 10 bytes at an even offset.
+                            const device ushort* hp = (const device ushort*)p;
+                            OMLX_NAX_UNROLL
+                            for (int h = 0; h < WORDS; ++h) {
+                                const uint lo = hp[2 * h];
+                                const uint hi = (2 * h + 1 < BITS) ? uint(hp[2 * h + 1]) : 0u;
+                                wv[f][i][h] = lo | (hi << 16);
+                            }
+                        }
+                        const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g / SPANS;
+                        s[f][i] = float(srow[f][i][at]);
+                        b[f][i] = float(brow[f][i][at]);
+                    }
                 }
             }
             OMLX_NAX_UNROLL
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < STEPS; ++j) {
                 Frag::dtype_frag_t<T> A[RF];
                 OMLX_NAX_UNROLL
                 for (int t = 0; t < RF; ++t) {
                     OMLX_NAX_UNROLL
                     for (int i = 0; i < 2; ++i) {
-                        const int col = ORDERED ? fn + 16 * j : 16 * q4 + 4 * j;
+                        const int col = SHORT ? 32 * q4 + 4 * j : ORDERED ? fn + 16 * j : 16 * q4 + 4 * j;
                         const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + col);
                         OMLX_NAX_UNROLL
                         for (int c = 0; c < 4; ++c) {
@@ -400,3 +427,203 @@ def _launch(x2, weights, K, shapes, layout, parts, row_frags, finish=()):
         output_shapes=[(M, columns) for columns, *_ in shapes],
         output_dtypes=[x2.dtype] * len(shapes),
     )
+
+
+_REORDER = """
+
+    const uint idx = thread_position_in_grid.x;
+    const uint g = idx % G;
+    const uint r = idx / G;
+    const uint n = (r / 8) * 16 + r % 8;
+    const uint row = n * G + g;
+    const uint tile = ((r / 16) * G + g) * 16 + r % 16;
+    if (REVERSE) {
+        const device uint4 *src = (const device uint4 *)x + tile * 4;
+        device ushort *dst = (device ushort *)y + row * 16;
+        ushort a[16], b[16];
+#pragma clang loop unroll(full)
+        for (int q = 0; q < 4; ++q) {
+            uint4 v = src[q];
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                a[4 * j + q] = ushort(v[j]);
+                b[4 * j + q] = ushort(v[j] >> 16);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 16; ++i) {
+            dst[i] = a[i];
+            dst[8 * G * 16 + i] = b[i];
+        }
+    } else {
+        const device ushort *src = (const device ushort *)x + row * 16;
+        device uint4 *dst = (device uint4 *)y + tile * 4;
+#pragma clang loop unroll(full)
+        for (int q = 0; q < 4; ++q) {
+            uint4 v;
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                v[j] = uint(src[4 * j + q]) | (uint(src[8 * G * 16 + 4 * j + q]) << 16);
+            }
+            dst[q] = v;
+        }
+    }
+"""
+
+
+@functools.cache
+def _reorder_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_reorder_q4",
+        input_names=["x"],
+        output_names=["y"],
+        source=_REORDER,
+    )
+
+
+def _reorder(weight, reverse):
+    n, words = weight.shape
+    return _reorder_kernel()(
+        inputs=[weight],
+        template=[("G", words // 8), ("REVERSE", reverse)],
+        grid=(n * words // 16, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[weight.shape],
+        output_dtypes=[weight.dtype],
+    )[0]
+
+
+def interleave_q4(weight, scales, biases):
+    """Pair output columns eight apart in each 32-column tile."""
+    n, words = weight.shape
+    tiled = _reorder(weight, False).reshape(n // 32, words // 8, 16, 4, 4)
+
+    def metadata(a):
+        return mx.contiguous(a.reshape(n // 32, 32, -1).transpose(0, 2, 1))
+
+    return tiled, metadata(scales), metadata(biases)
+
+
+def restore_q4(weight, scales, biases):
+    """Recover the original quantized buffers without dequantizing."""
+    n = weight.shape[0] * 32
+
+    def metadata(a):
+        return mx.contiguous(a.transpose(0, 2, 1)).reshape(n, -1)
+
+    return _reorder(weight.reshape(n, -1), True), metadata(scales), metadata(biases)
+
+
+# MLX uses 16 consecutive inputs per lane for qmv_fast and eight lanes per
+# output for qmv_wide. The different summation orders affect greedy ties.
+_TINY = """
+
+    const int lane = thread_index_in_simdgroup;
+    constexpr int LANES = M == 1 ? 32 : 8;
+    const int l = lane % LANES;
+    const int r = thread_position_in_grid.x / LANES;
+    const int tile = r / 16;
+    const int f = (r / 8) % 2;
+    const int n = tile * 32 + f * 16 + r % 8;
+    float out[M][2] = {};
+    for (int base = l * (M == 1 ? 16 : 128); base < K; base += M == 1 ? 512 : 1024) {
+        int group = (tile * (K / 128) + base / 128) * 32 + f * 16 + r % 8;
+        float scale[2], bias[2];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 2; i++) {
+            scale[i] = float(s[group + i * 8]);
+            bias[i] = float(b[group + i * 8]);
+        }
+        if (M == 1) {
+            const int off =
+                ((tile * (K / 64) + base / 64) * 16 + r % 16) * 16 + (base / 16) % 4;
+            float sum = 0, a[2] = {};
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; j++) {
+                uint codes = w[off + 4 * j];
+                const float4 v = float4(*(const device vec<T, 4> *)(x + base + 4 * j));
+                sum += v[0] + v[1] + v[2] + v[3];
+#pragma clang loop unroll(full)
+                for (int i = 0; i < 2; i++) {
+                    uint u = codes >> (i * 16);
+                    a[i] += v[0] * (u & 15u) + v[1] / 16.f * (u & 240u) +
+                            v[2] / 256.f * (u & 3840u) + v[3] / 4096.f * (u & 61440u);
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 2; i++)
+                out[0][i] += scale[i] * a[i] + sum * bias[i];
+        } else {
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 16; j++) {
+                const int off = ((tile * (K / 64) + base / 64 + j / 8) * 16 + r % 16) * 16 +
+                                (j / 2) % 4 + (j % 2) * 8;
+                uint lo = w[off], hi = w[off + 4];
+#pragma clang loop unroll(full)
+                for (int i = 0; i < 2; i++) {
+                    const uint u = ((lo >> (i * 16)) & 65535u) | ((hi >> (i * 16)) << 16);
+#pragma clang loop unroll(full)
+                    for (int t = 0; t < M; t++) {
+                        float partial = 0;
+#pragma clang loop unroll(full)
+                        for (int c = 0; c < 8; c++)
+                            partial += float(x[t * K + base + 8 * j + c]) *
+                                       (scale[i] * float((u >> (4 * c)) & 15u) + bias[i]);
+                        out[t][i] += partial;
+                    }
+                }
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int t = 0; t < M; t++) {
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 2; i++) {
+            float v = out[t][i];
+            if (M == 1)
+                v = simd_sum(v);
+            else {
+                v += simd_shuffle_down(v, 4);
+                v += simd_shuffle_down(v, 2);
+                v += simd_shuffle_down(v, 1);
+            }
+            if (l == 0)
+                y[t * N + n + i * 8] = T(v);
+        }
+    }
+"""
+
+
+@functools.cache
+def _tiny_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_interleaved_qmv",
+        input_names=["x", "w", "s", "b"],
+        output_names=["y"],
+        source=_TINY,
+    )
+
+
+def interleaved_qmm(x, weights):
+    """Multiply one, two or 6 to 32 rows against interleaved 4-bit affine group-128 weights."""
+    width = x.shape[-1]
+    columns = weights[0].shape[0] * 32
+    rows = x.shape[0]
+    if rows <= 2:
+        return _tiny_kernel()(
+            inputs=[x, *weights],
+            template=[("T", x.dtype), ("K", width), ("N", columns), ("M", rows)],
+            grid=(columns * (16 if rows == 1 else 4), 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, columns)],
+            output_dtypes=[x.dtype],
+        )[0]
+    return _launch(
+        x,
+        weights,
+        width,
+        ((columns, 4, 128),),
+        [("PACKED", 1), ("TILE_N", 32)],
+        8 if x.shape[0] <= 16 else ordered_parts(width, columns),
+        1 if x.shape[0] <= 16 else 2,
+    )[0]

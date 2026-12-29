@@ -11,6 +11,7 @@ contract (dict tool arguments, to=self reasoning, reasoning_strength).
 from __future__ import annotations
 
 import importlib
+import weakref
 from pathlib import Path
 
 import pytest
@@ -1549,3 +1550,28 @@ def test_image_prompt_keeps_the_text_prompt_tokens(
 
     assert text["input_ids"].tolist() == [[0, 4]]
     assert image["input_ids"].tolist() == [[0, 4, 1, 2, 3]]
+
+
+def test_batched_mlp_releases_original_codes_and_restores(applied, monkeypatch):
+    if not span_attention.available():
+        pytest.skip("needs NAX")
+    lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    args = _tiny_config().text_config
+    args.hidden_size = 1024
+    args.intermediate_size = 2048
+    mlp = lang.MLP(args)
+    mlp.set_dtype(mx.bfloat16)
+    lang.nn.quantize(mlp, group_size=128, bits=4)
+    inputs = mx.random.normal((2, 9, 1024)).astype(mx.bfloat16)
+    expected = mlp(inputs)
+    single = mlp(inputs[:1])
+    mx.eval(expected, single)
+    monkeypatch.setattr(lang, "is_verify_armed", lambda: True)
+    for _ in range(2):
+        original = weakref.ref(mlp.gate_proj)
+        actual = mlp(inputs)
+        assert mx.array_equal(expected, actual).item()
+        assert original() is None
+        assert mx.array_equal(single, mlp(inputs[:1])).item()
+        mlp(mx.zeros((1, 33, 1024), dtype=mx.bfloat16))
+        assert mx.array_equal(single, mlp(inputs[:1])).item()

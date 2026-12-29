@@ -317,3 +317,25 @@ def test_load_times_the_affine_projections_beside_other_modes(monkeypatch):
     model.layers = [coded, linear]
     vq.choose_routes(nn.Module(), model)
     assert timed == ["affine"]
+
+
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("K,N", [(6656, 19968), (19968, 6656)])
+def test_interleaved_verify_matches_stock(dtype, K, N):
+    weights = _weights(K, N, 4, dtype, seed=57, group_size=128)
+    packed = nsq.interleave_q4(*weights)
+    for rows in (1, 2, 6, 9, 16, 17, 18, 32):
+        x = _rows(rows, K, dtype, seed=rows)
+        stock = mx.quantized_matmul(x, *weights, transpose=True, group_size=128, bits=4)
+        actual = nsq.interleaved_qmm(x, packed)
+        assert mx.array_equal(actual, stock).item()
+
+
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_interleaved_round_trip(dtype):
+    weights = _weights(6656, 2048, 4, dtype, seed=77, group_size=128)
+    restored = nsq.restore_q4(*nsq.interleave_q4(*weights))
+    for expected, actual in zip(weights, restored):
+        assert mx.array_equal(expected, actual).item()
