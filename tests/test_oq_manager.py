@@ -18,6 +18,12 @@ from omlx.model_settings import ModelSettings, ModelSettingsManager
 from tests.test_oqh_targets import ling33_config
 
 
+def _write_quantized_config(source, destination):
+    dest = Path(destination)
+    dest.mkdir(parents=True)
+    (dest / "config.json").write_bytes((Path(source) / "config.json").read_bytes())
+
+
 @pytest.fixture
 def fp_model_dir(tmp_path):
     """One directory with a full-precision (quantizable) source model."""
@@ -453,7 +459,8 @@ class TestOQManagerAssistantCombine:
         assert manager._tasks == {}
 
     @pytest.mark.asyncio
-    async def test_run_invokes_combine_after_quantization(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_run_invokes_combine_after_quantization(self, tmp_path, monkeypatch, fails):
         root = tmp_path / "models"
         root.mkdir()
         base = self._write_gemma4_base(root)
@@ -462,16 +469,17 @@ class TestOQManagerAssistantCombine:
         manager = OQManager(model_dirs=[str(root)])
 
         def _fake_quantize(model_path, output_path, *args, **kwargs):
-            from pathlib import Path
-
-            Path(output_path).mkdir(parents=True)
+            _write_quantized_config(model_path, output_path)
 
         combine_calls = []
+
+        def combine(out, donor):
+            combine_calls.append((out, donor))
+            if fails:
+                raise RuntimeError("MTP merge failed")
+
         monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
-        monkeypatch.setattr(
-            "omlx.oq.combine_mtp_into_output",
-            lambda out, asst: combine_calls.append((out, asst)),
-        )
+        monkeypatch.setattr("omlx.oq.combine_mtp_into_output", combine)
 
         task = await manager.start_quantization(
             str(base),
@@ -480,8 +488,18 @@ class TestOQManagerAssistantCombine:
         )
         await manager._active_tasks[task.task_id]
 
+        if fails:
+            assert task.status is QuantStatus.FAILED
+            assert task.error == "MTP merge failed"
+            assert not Path(task.output_path).exists()
+            assert len(combine_calls) == 1
+            return
         assert task.status is QuantStatus.COMPLETED
-        assert combine_calls == [(task.output_path, str(assistant))]
+        [(staged, donor)] = combine_calls
+        assert donor == str(assistant)
+        assert Path(staged).name == task.output_name
+        assert not Path(staged).exists()
+        assert (Path(task.output_path) / "config.json").is_file()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fails", [False, True])
@@ -494,7 +512,7 @@ class TestOQManagerAssistantCombine:
         def _fake_quantize(model_path, output_path, *args, **kwargs):
             model = set()
             weights.append(weakref.ref(model))
-            Path(output_path).mkdir(parents=True)
+            _write_quantized_config(model_path, output_path)
             if fails:
                 raise RuntimeError("calibration failed")
 
@@ -528,9 +546,7 @@ class TestOQManagerAssistantCombine:
         manager = OQManager(model_dirs=[str(root)])
 
         def _fake_quantize(model_path, output_path, *args, **kwargs):
-            from pathlib import Path
-
-            Path(output_path).mkdir(parents=True)
+            _write_quantized_config(model_path, output_path)
 
         legacy_calls = []
         monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
@@ -547,7 +563,11 @@ class TestOQManagerAssistantCombine:
         await manager._active_tasks[task.task_id]
 
         assert task.status is QuantStatus.COMPLETED
-        assert legacy_calls == [(task.output_path, str(assistant))]
+        [(staged, donor)] = legacy_calls
+        assert donor == str(assistant)
+        assert Path(staged).name == task.output_name
+        assert not Path(staged).exists()
+        assert (Path(task.output_path) / "config.json").is_file()
 
 
 class TestOQManagerMtpDonorCombine:
@@ -682,9 +702,7 @@ class TestOQManagerMtpDonorCombine:
         manager = OQManager(model_dirs=[str(root)])
 
         def _fake_quantize(model_path, output_path, *args, **kwargs):
-            from pathlib import Path
-
-            Path(output_path).mkdir(parents=True)
+            _write_quantized_config(model_path, output_path)
 
         combine_calls = []
         monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
@@ -701,7 +719,11 @@ class TestOQManagerMtpDonorCombine:
         await manager._active_tasks[task.task_id]
 
         assert task.status is QuantStatus.COMPLETED
-        assert combine_calls == [(task.output_path, str(donor))]
+        [(staged, donor_arg)] = combine_calls
+        assert donor_arg == str(donor)
+        assert Path(staged).name == task.output_name
+        assert not Path(staged).exists()
+        assert (Path(task.output_path) / "config.json").is_file()
 
     @pytest.mark.asyncio
     async def test_list_models_includes_hidden_size(self, tmp_path):
@@ -815,24 +837,17 @@ async def test_start_rejects_output_dir_of_active_task(fp_model_dir, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_start_continues_an_unfinished_oqh_output(fp_model_dir, monkeypatch):
+async def test_non_ling_oqh_refuses_unverified_existing_shards(fp_model_dir):
     manager = OQManager(model_dirs=[str(fp_model_dir)])
-
-    async def _noop_run(task_id):
-        return None
-
-    monkeypatch.setattr(manager, "_run_quantization", _noop_run)
     source = str(fp_model_dir / "Llama-3B")
     out = fp_model_dir / "Llama-3B-oQ4h"
     out.mkdir()
-    (out / "model-00001-of-PLACEHOLDER.safetensors").write_bytes(b"")
-
-    task = await manager.start_quantization(source, 4, hadamard=True)
-    await manager._active_tasks[task.task_id]
-    assert task.output_path == str(out)
-    (out / "config.json").write_text("{}")
+    shard = out / "model-00001-of-PLACEHOLDER.safetensors"
+    shard.write_bytes(b"potentially stale data")
     with pytest.raises(ValueError, match="already exists"):
         await manager.start_quantization(source, 4, hadamard=True)
+    assert manager.get_tasks() == []
+    assert shard.read_bytes() == b"potentially stale data"
 
 
 @pytest.fixture
@@ -896,6 +911,44 @@ async def test_ling_oqh_refuses_unsupported_requests_before_queue(
     with pytest.raises(ValueError, match=error):
         await manager.start_quantization(str(ling_oq_source), level, hadamard=True, **options)
     assert manager.get_tasks() == []
+
+
+@pytest.mark.asyncio
+async def test_ling_oqh_start_route_rejects_2_7_without_starting_a_job(
+    ling_oq_source, tmp_path, monkeypatch
+):
+    from fastapi import HTTPException
+
+    manager = OQManager([str(ling_oq_source.parent)])
+    monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: SimpleNamespace(_entries={}))
+    monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: ModelSettingsManager(tmp_path))
+    before = set(ling_oq_source.parent.iterdir())
+    with pytest.raises(HTTPException, match="unsupported Ling oQh rate 2.7") as error:
+        await admin_routes.start_oq_quantization(admin_routes.OQStartRequest(
+            model_path=str(ling_oq_source), oq_level=2.7, hadamard=True
+        ))
+    assert error.value.status_code == 400
+    assert manager.get_tasks() == []
+    assert set(ling_oq_source.parent.iterdir()) == before
+
+
+@pytest.mark.asyncio
+async def test_queued_ling_oqh_job_rechecks_source_before_using_final_path(
+    ling_oq_source, monkeypatch
+):
+    writer_calls = []
+    monkeypatch.setattr(
+        "omlx.oq.quantize_oq_streaming", lambda *args, **kwargs: writer_calls.append(args)
+    )
+    manager = OQManager([str(ling_oq_source.parent)])
+    task = await manager.start_quantization(str(ling_oq_source), 3, hadamard=True)
+    (ling_oq_source / "config.json").write_text('{"model_type": "llama"}')
+    await manager._active_tasks[task.task_id]
+    assert task.status is QuantStatus.FAILED
+    assert "source configuration changed" in task.error
+    assert not writer_calls
+    assert not Path(task.output_path).exists()
 
 
 @pytest.mark.asyncio
@@ -967,28 +1020,41 @@ async def test_ling_oqh_refuses_nonjournal_or_sealed_outputs(ling_oq_source, mar
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hadamard", [False, True])
-async def test_non_ling_failure_preserves_output(fp_model_dir, monkeypatch, hadamard):
+async def test_non_ling_failure_is_not_discoverable_and_can_retry(
+    fp_model_dir, monkeypatch, hadamard
+):
     source = fp_model_dir / "Llama-3B"
     name = "Llama-3B-oQ4h" if hadamard else "Llama-3B-oQ4"
     output = fp_model_dir / name
-    partial = output / "model-00001-of-PLACEHOLDER.safetensors"
-    if hadamard:
-        output.mkdir()
-        partial.write_bytes(b"existing partial")
+    paths = []
 
-    def failed_quantize(_source, _output, *args, **kwargs):
-        if not hadamard:
-            output.mkdir()
-            partial.write_bytes(b"new partial")
-        raise RuntimeError("conversion failed")
+    def quantize(_source, destination, *args, **kwargs):
+        dest = Path(destination)
+        paths.append((dest, kwargs.get("ling_oqh_publish")))
+        dest.mkdir(parents=True)
+        (dest / "config.json").write_bytes((source / "config.json").read_bytes())
+        if len(paths) == 1:
+            (dest / "model-00001-of-PLACEHOLDER.safetensors").write_bytes(b"first attempt")
+            raise RuntimeError("conversion failed")
+        (dest / "model.safetensors").write_bytes(b"second attempt")
 
-    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", failed_quantize)
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
     manager = OQManager([str(fp_model_dir)])
     task = await manager.start_quantization(str(source), 4, hadamard=hadamard)
     await manager._active_tasks[task.task_id]
     assert task.status is QuantStatus.FAILED
     assert task.error == "conversion failed"
-    assert partial.read_bytes() == (b"existing partial" if hadamard else b"new partial")
+    assert not output.exists()
+    _, models = await manager.list_quantizable_models()
+    assert {m["name"] for m in models} == {source.name}
+
+    task = await manager.start_quantization(str(source), 4, hadamard=hadamard)
+    await manager._active_tasks[task.task_id]
+    assert task.status is QuantStatus.COMPLETED
+    assert (output / "model.safetensors").read_bytes() == b"second attempt"
+    assert not (output / "model-00001-of-PLACEHOLDER.safetensors").exists()
+    assert len({dest for dest, _ in paths}) == 2
+    assert all(not dest.exists() and callback is None for dest, callback in paths)
 
 
 @pytest.mark.asyncio
@@ -1043,6 +1109,8 @@ async def test_cancelling_ling_oqh_keeps_output_reserved_until_worker_exits(
         if timed_out:
             assert await cancel
             assert not worker.done()
+        assert task.status is not QuantStatus.CANCELLED
+        assert task.phase == "Cancelling..."
         assert not manager.remove_task(task.task_id)
         assert manager.is_quantizing
         with pytest.raises(ValueError, match="in progress|Another quantization"):
@@ -1058,6 +1126,125 @@ async def test_cancelling_ling_oqh_keeps_output_reserved_until_worker_exits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrapper_cancel", [False, True])
+async def test_cancel_non_ling_writer_drains_without_publishing_and_retries(
+    fp_model_dir, monkeypatch, wrapper_cancel
+):
+    source = fp_model_dir / "Llama-3B"
+    output = fp_model_dir / "Llama-3B-oQ4h"
+    started, finish = Event(), Event()
+    paths = []
+
+    def quantize(_source, destination, *args, **kwargs):
+        dest = Path(destination)
+        paths.append(dest)
+        dest.mkdir(parents=True)
+        (dest / "config.json").write_bytes((source / "config.json").read_bytes())
+        if len(paths) == 1:
+            started.set()
+            assert finish.wait(5)
+            # A writer may finish with no further progress/cancellation callback.
+            (dest / "model-00001-of-PLACEHOLDER.safetensors").write_bytes(b"stale")
+        else:
+            (dest / "model.safetensors").write_bytes(b"retry")
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
+    manager = OQManager([str(fp_model_dir)])
+    task = await manager.start_quantization(str(source), 4, hadamard=True)
+    worker = manager._active_tasks[task.task_id]
+    cancel = None
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        if wrapper_cancel:
+            worker.cancel()
+        else:
+            cancel = asyncio.create_task(manager.cancel_quantization(task.task_id))
+        await asyncio.sleep(0)
+        if wrapper_cancel:
+            worker.cancel()  # A second interruption must not cancel the executor future.
+            await asyncio.sleep(0)
+        assert task.status is not QuantStatus.CANCELLED
+        assert worker is manager._active_tasks[task.task_id] and not worker.done()
+        assert manager.is_quantizing and not manager.remove_task(task.task_id)
+        with pytest.raises(ValueError, match="in progress|Another quantization"):
+            await manager.start_quantization(str(source), 4, hadamard=True)
+        assert not output.exists()
+        _, models = await manager.list_quantizable_models()
+        assert {m["name"] for m in models} == {source.name}
+    finally:
+        finish.set()
+        await worker
+        if cancel is not None:
+            assert await cancel
+    assert task.status is QuantStatus.CANCELLED and task.completed_at > 0
+    assert not manager.is_quantizing
+    assert not output.exists()
+    task = await manager.start_quantization(str(source), 4, hadamard=True)
+    await manager._active_tasks[task.task_id]
+    assert task.status is QuantStatus.COMPLETED
+    assert (output / "model.safetensors").read_bytes() == b"retry"
+    assert all(not path.exists() for path in paths)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", ["empty", "dangling-symlink"])
+async def test_non_ling_publish_refuses_output_created_during_conversion(
+    fp_model_dir, monkeypatch, existing
+):
+    source = fp_model_dir / "Llama-3B"
+    output = fp_model_dir / "Llama-3B-oQ4"
+    missing = fp_model_dir / "absent"
+
+    def quantize(model_path, destination, *args, **kwargs):
+        if existing == "empty":
+            output.mkdir()
+        else:
+            output.symlink_to(missing)
+        dest = Path(destination)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "config.json").write_bytes((Path(model_path) / "config.json").read_bytes())
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
+    manager = OQManager([str(fp_model_dir)])
+    task = await manager.start_quantization(str(source), 4)
+    await manager._active_tasks[task.task_id]
+    assert task.status is QuantStatus.FAILED
+    if existing == "empty":
+        assert output.is_dir() and not list(output.iterdir())
+    else:
+        assert output.readlink() == missing
+        assert not missing.exists()
+    assert {p.name for p in fp_model_dir.iterdir()} == {source.name, output.name}
+
+
+@pytest.mark.asyncio
+async def test_prestart_cancellation_releases_admission(fp_model_dir, monkeypatch):
+    manager = OQManager([str(fp_model_dir)])
+    source = fp_model_dir / "Llama-3B"
+    writes = []
+
+    def quantize(model_path, output_path, *args, **kwargs):
+        writes.append(output_path)
+        _write_quantized_config(model_path, output_path)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
+    task = await manager.start_quantization(str(source), 4)
+    runner = manager._active_tasks[task.task_id]
+    runner.cancel()  # start_quantization hasn't yielded to the scheduled task.
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+    assert task.status is QuantStatus.CANCELLED
+    assert not writes
+    assert manager.remove_task(task.task_id)
+    assert not manager.is_quantizing
+
+    retry = await manager.start_quantization(str(source), 4)
+    await manager._active_tasks[retry.task_id]
+    assert retry.status is QuantStatus.COMPLETED
+    assert len(writes) == 1
+
+
+@pytest.mark.asyncio
 async def test_start_route_passes_trust_remote_code_and_search_helpers(
     fp_model_dir, tmp_path, monkeypatch
 ):
@@ -1066,7 +1253,7 @@ async def test_start_route_passes_trust_remote_code_and_search_helpers(
 
     def _fake_quantize(model_path, output_path, *args, **kwargs):
         calls.append(kwargs)
-        Path(output_path).mkdir(parents=True)
+        _write_quantized_config(model_path, output_path)
 
     monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
     manager = OQManager(model_dirs=[str(fp_model_dir)])
@@ -1320,7 +1507,7 @@ async def test_v41_preserve_ngram_table_names_output_and_reaches_export(
 
     def _fake_quantize(model_path, output_path, *args, **kwargs):
         calls.append(kwargs)
-        Path(output_path).mkdir(parents=True)
+        _write_quantized_config(model_path, output_path)
 
     monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
     manager = OQManager(model_dirs=[str(tmp_path)])
@@ -1344,7 +1531,7 @@ async def test_qwen4_preserve_ngram_table_reaches_export(tmp_path, monkeypatch):
 
     def _fake_quantize(model_path, output_path, *args, **kwargs):
         calls.append(kwargs)
-        Path(output_path).mkdir(parents=True)
+        _write_quantized_config(model_path, output_path)
 
     monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
     manager = OQManager(model_dirs=[str(tmp_path)])

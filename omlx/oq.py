@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
 import numpy as np
-from safetensors import SafetensorError, safe_open
+from safetensors import safe_open
 
 try:
     import mlx.core as mx
@@ -48,7 +48,6 @@ try:
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
     from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
-    from omlx.patches.bailing_hybrid import dspark as ling_dspark
     from omlx.patches.ernie5_5 import oq as ernie5_5_oq
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
@@ -86,8 +85,7 @@ from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
 from omlx.patches.bailing_moe_v3_vl import (
     apply_ling_vl_patch,
-    has_ling_dspark_head_wise_gate,
-    ling_dspark_weights,
+    find_ling_dspark_bundle,
     with_nextn_default,
 )
 
@@ -3303,14 +3301,16 @@ class _TrackedTensor:
 _FP8_WEIGHT_DTYPES = frozenset(("F8_E4M3", "F8_E5M2", "I8"))
 
 
-def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype):
+def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype, *, block_size=None):
     """Block-scaled dequant of a single FP8/I8 weight+scale pair to BF16."""
     if weight_raw.ndim == 3 and scale_raw.ndim == 3:
         # Fused expert stacks (Hy4-flash experts.gate_up_proj) carry one scale
         # grid per expert; dequantize one expert at a time.
         return mx.stack(
             [
-                _block_dequant_fp8(weight_raw[e], scale_raw[e], w_dtype, s_dtype)
+                _block_dequant_fp8(
+                    weight_raw[e], scale_raw[e], w_dtype, s_dtype, block_size=block_size
+                )
                 for e in range(weight_raw.shape[0])
             ]
         )
@@ -3330,7 +3330,9 @@ def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype):
         scale = scale_raw
 
     if w_dtype in ("F8_E4M3", "F8_E5M2"):
-        weight = mx.from_fp8(weight_raw, dtype=mx.bfloat16)
+        weight = mx.from_fp8(
+            weight_raw, dtype=mx.float32 if block_size is not None else mx.bfloat16
+        )
     else:
         weight = weight_raw.astype(mx.bfloat16)
 
@@ -3347,14 +3349,22 @@ def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype):
                 return block
         return None
 
-    bs_row = _infer_block(m, sm)
-    bs_col = _infer_block(n, sn)
+    if block_size is None:
+        bs_row = _infer_block(m, sm)
+        bs_col = _infer_block(n, sn)
+    else:
+        bs_row, bs_col = block_size
+        if (sm, sn) != ((m + bs_row - 1) // bs_row, (n + bs_col - 1) // bs_col):
+            raise ValueError(
+                f"scale shape {scale.shape} does not match declared FP8 block "
+                f"{block_size} for weight shape {weight.shape}"
+            )
     if bs_row is None or bs_col is None:
         raise ValueError(
             f"weight shape ({m},{n}) not divisible by scale shape ({sm},{sn})"
         )
 
-    if bs_row > 1:
+    if bs_row > 1 or (block_size is not None and n % bs_col):
         target_m = sm * bs_row
         target_n = sn * bs_col
         pad_bottom = max(0, target_m - m)
@@ -3372,6 +3382,8 @@ def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype):
         weight = (weight * scale[:, :, None]).reshape(m, n)
 
     weight = weight.astype(mx.bfloat16)
+    if block_size is not None:
+        weight = mx.contiguous(weight)
     mx.eval(weight)
     return weight
 
@@ -5555,13 +5567,6 @@ def _copy_model_sidecars(
                 _copy_sidecar_tree(codec, output / name)
 
 
-_LING_DSPARK_FILES = (
-    "config.json",
-    "draft_model.safetensors.index.json",
-    "draft_model.safetensors",
-)
-
-
 def _nested_bundled_draft(source: Path) -> Path | tuple[Path, ...] | None:
     try:
         config = json.loads((source / "config.json").read_text())
@@ -5570,74 +5575,10 @@ def _nested_bundled_draft(source: Path) -> Path | tuple[Path, ...] | None:
     if not isinstance(config, dict) or config.get("model_type") != LING_VL_MODEL_TYPE:
         return minimax_dspark.bundled_dspark_path(source)
 
-    draft = source / "dspark"
-    files = tuple(draft / name for name in _LING_DSPARK_FILES)
-    if draft.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files):
-        return None
-    if ling_dspark_weights(source, config) is None:
-        return None
-    return files if _ling_draft_matches(files, config["text_config"]) else None
-
-
-def _ling_draft_matches(files: tuple[Path, ...], target_text: dict) -> bool:
-    cfg_path, index_path, weights = files
-    try:
-        bundle = json.loads(cfg_path.read_text())
-        if not has_ling_dspark_head_wise_gate(bundle):
-            return False
-        draft = bundle["dspark_config"]
-        # These are the loader's additional MLA constraints, beyond discovery.
-        required = {
-            "attention_type": "mla",
-            "num_hidden_layers": 3,
-            "swa_window_size": ling_dspark._WINDOW,
-            "markov_head_type": "vanilla",
-            "confidence_head_with_markov": True,
-            "layer_group_size": 1,
-            "first_k_dense_replace": 0,
-            "num_nextn_predict_layers": 0,
-        }
-        if (
-            "quantization_config" not in draft
-            or any(draft.get(k) != v for k, v in required.items())
-        ):
-            return False
-        apply_bailing_hybrid_patch()
-        args = sys.modules["mlx_lm.models.bailing_hybrid"].ModelArgs.from_dict(
-            {**bundle["text_config"], **draft, "index_compress_ratio": 1}
-        )
-        mask, rank = draft["mask_token_id"], draft["markov_rank"]
-        if (
-            args.hidden_size != target_text["hidden_size"]
-            or args.vocab_size != target_text["vocab_size"]
-            or type(mask) is not int
-            or not 0 <= mask < args.vocab_size
-            or type(rank) is not int
-            or rank <= 0
-        ):
-            return False
-        index = json.loads(index_path.read_text())
-        mapping = index["weight_map"]
-        if not isinstance(mapping, dict) or not 0 < args.num_experts <= len(mapping):
-            return False
-        shapes = ling_dspark._shapes(args, rank)
-        if mapping != dict.fromkeys(shapes, weights.name):
-            return False
-        # Slice metadata does not materialize the draft tensor payloads.
-        total_size = 0
-        with safe_open(weights, framework="np") as shard:
-            if set(shard.keys()) != shapes.keys():
-                return False
-            for name, shape in shapes.items():
-                tensor = shard.get_slice(name)
-                is_bias = name.endswith(".expert_bias")
-                dtype = "F32" if is_bias else "BF16"
-                if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != dtype:
-                    return False
-                total_size += math.prod(shape) * (4 if is_bias else 2)
-        return index["metadata"]["total_size"] == total_size
-    except (AttributeError, KeyError, OSError, SafetensorError, TypeError, ValueError):
-        return False
+    # Unlike local runtime discovery (which supports HF snapshot links), an
+    # exporter must not copy weights or metadata linked out of the bundle.
+    bundle = find_ling_dspark_bundle(source, config, follow_symlinks=False)
+    return bundle.files if bundle is not None else None
 
 
 def _copy_bundled_drafts(source: Path, output: Path) -> None:
@@ -5881,6 +5822,17 @@ class _LazyTensorIndex:
         config: dict | None = None,
     ):
         self._allow_mxfp8_scale_inv_passthrough = allow_mxfp8_scale_inv_passthrough
+        self._fp8_block_size = None
+        if config:
+            for section in (config, config.get("text_config")):
+                encoding = section.get("quantization_config") if isinstance(section, dict) else None
+                if not isinstance(encoding, dict) or encoding.get("quant_method") != "fp8":
+                    continue
+                block = encoding.get("weight_block_size")
+                if (isinstance(block, (list, tuple)) and len(block) == 2
+                        and all(type(size) is int and size > 0 for size in block)):
+                    self._fp8_block_size = tuple(block)
+                    break
         self._u8_mxfp4 = bool(
             config
             and (
@@ -6191,7 +6143,15 @@ class _LazyTensorIndex:
                 mode="nvfp4",
             ).astype(mx.bfloat16)
         else:
-            weight = _block_dequant_fp8(weight_raw, scale_raw, w_meta[5], s_meta[5])
+            block_size = (
+                self._fp8_block_size
+                if sk.endswith("_scale_inv") and w_meta[5] in ("F8_E4M3", "F8_E5M2")
+                and s_meta[5] in ("F32", "BF16", "F16")
+                else None
+            )
+            weight = _block_dequant_fp8(
+                weight_raw, scale_raw, w_meta[5], s_meta[5], block_size=block_size
+            )
         del weight_raw, scale_raw
         mx.clear_cache()
         return weight
@@ -7725,7 +7685,8 @@ def quantize_oq_streaming(
             other tensors retain original precision. Conversion needs original
             BF16/block-FP8 and Metal; loading needs a compatible Ling oQh v2
             reader. Resume against the same untouched output and original input;
-            the calibration panel is rebuilt, not cached.
+            the calibration panel is rebuilt; imatrix cache paths and strict
+            cache mode are not supported.
         search_helpers: Node ids of paired CUDA helpers that share the oQh
             trellis search with this Mac. Empty searches on this Mac only.
         ling_oqh_bank_rates: Optional Ling 3.3 oQh overrides keyed by integer
@@ -7759,6 +7720,8 @@ def quantize_oq_streaming(
             or preserve_ngram_table
         ):
             raise ValueError("Ling oQh requires native original-weight streaming and explicit routed rates")
+        if imatrix_cache_path or imatrix_strict:
+            raise ValueError("Ling oQh does not use an imatrix cache")
         return ling_oq.quantize(
             source, output, config, preserve_mtp=preserve_mtp,
             samples=imatrix_num_samples, length=imatrix_seq_length,
@@ -9078,16 +9041,16 @@ def _load_builtin_calibration(
         for key in _OQE_CODE_MULTILINGUAL_KEYS:
             texts.extend(all_data.get(key, []))
     elif dataset == "code_multilingual":
-        code = json.loads(
-            (Path(__file__).parent / "oqe_calibration_data.json").read_text(
-                encoding="utf-8"
-            )
-        )["code"]
         prose = [t for key in _OQ_MULTILINGUAL_KEYS for t in all_data.get(key, [])]
         code_rows = round(num_samples * _SENS_CODE_ROW_SHARE)
         if num_samples > 0 and code_rows == 0:
             # Zero means unlimited to _calibration_rows, not an empty slice.
             return _calibration_rows(tokenizer, prose, num_samples, seq_length)
+        code = json.loads(
+            (Path(__file__).parent / "oqe_calibration_data.json").read_text(
+                encoding="utf-8"
+            )
+        )["code"]
         return mx.concatenate(
             [
                 _calibration_rows(tokenizer, code, code_rows, seq_length),

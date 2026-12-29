@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 import unittest
 from unittest.mock import patch
 
@@ -9,17 +11,21 @@ from omlx.oqh import format as fmt
 from omlx.oqh import targets
 
 
-@pytest.mark.parametrize("rate,code", [(2, "t2"), (2.5, "t2p5"), (3, "t3"),
-                                      (3.5, "t3p5"), (4, "t4"), (5, "t5"), (6, "t6")])
+@pytest.mark.parametrize(
+    "rate,code",
+    [(2, "t2"), (2.5, "t2p5"), (3.5, "t3p5"), (4, "t4"), (5, "t5"), (6, "t6")],
+)
 def test_uniform_ling_plan_prices_all_native_codes(rate, code):
     shapes = ling33_shapes()
     plan = targets.ling33_plan(ling33_config(), shapes, rate=rate)
     assert plan["tensors"] == dict.fromkeys(shapes, {"kind": "trellis", "code": code})
     # Same scale/sign overhead at every rate; verify the full model budget.
     payload = 547_608_330_240 * int(2 * rate) // 16 + 961_513_472
-    assert plan["groups"]["routed"] == {"budget": payload, "bytes": payload, "units": 68}
-    if rate == 3:
-        assert plan == targets.ling33_t3_plan(ling33_config(), shapes)
+    assert plan["groups"]["routed"] == {
+        "budget": payload,
+        "bytes": payload,
+        "units": 68,
+    }
 
 
 def test_ling_plan_allows_only_one_supported_rate_per_routed_bank():
@@ -27,8 +33,17 @@ def test_ling_plan_allows_only_one_supported_rate_per_routed_bank():
     both = targets.ling33_plan(cfg, shapes, rate=3, bank_rates={4: 2.5, 71: 6})
     for path, spec in both["tensors"].items():
         assert spec["code"] == {4: "t2p5", 71: "t6"}.get(int(path.split(".")[2]), "t3")
-    for value in ({3: 2}, {72: 3}, {4: 2.7}, {4: "t3"}, {4: True}, {4: float("nan")},
-                  {"4": 2}, {"model.layers.4.mlp.switch_mlp.down_proj": 2}, [(4, 2)]):
+    for value in (
+        {3: 2},
+        {72: 3},
+        {4: 2.7},
+        {4: "t3"},
+        {4: True},
+        {4: float("nan")},
+        {"4": 2},
+        {"model.layers.4.mlp.switch_mlp.down_proj": 2},
+        [(4, 2)],
+    ):
         with pytest.raises(ValueError, match="(rate|bank)"):
             targets.ling33_plan(cfg, shapes, bank_rates=value)
 
@@ -70,7 +85,11 @@ class TestLing33Targets(unittest.TestCase):
         for projection, shape, rotation in (
             ("gate_proj", (512, 1280, 4096), ("layers.4.post", 4096)),
             ("up_proj", (512, 1280, 4096), ("layers.4.post", 4096)),
-            ("down_proj", (512, 4096, 1280), ("layers.4.mlp.switch_mlp.down_proj", 256)),
+            (
+                "down_proj",
+                (512, 4096, 1280),
+                ("layers.4.mlp.switch_mlp.down_proj", 256),
+            ),
         ):
             path = base + projection
             self.assertTrue(scheme.is_target(path + ".weight", shape))
@@ -88,7 +107,9 @@ class TestLing33Targets(unittest.TestCase):
             self.assertFalse(scheme.is_target(path), path)
         self.assertFalse(scheme.interleaved_gate_up)
         self.assertIsNone(scheme.group_size(4))
-        with patch.object(fmt, "TRELLIS_TYPES", fmt.TRELLIS_TYPES | {config["model_type"]}):
+        with patch.object(
+            fmt, "TRELLIS_TYPES", fmt.TRELLIS_TYPES | {config["model_type"]}
+        ):
             self.assertFalse(targets.supports(config))
             self.assertTrue(targets.supports({"model_type": "qwen3_5_moe"}))
         config["text_config"]["num_nextn_predict_layers"] = 1
@@ -99,18 +120,31 @@ class TestLing33Targets(unittest.TestCase):
         plan = targets.ling33_t3_plan(
             ling33_config(), {**shapes, "model.layers.4.attention.q_proj": (4096, 4096)}
         )
-        self.assertEqual(plan["tensors"], dict.fromkeys(shapes, {"kind": "trellis", "code": "t3"}))
-        self.assertEqual(plan["groups"], {"routed": {
-            "budget": 206_314_637_312, "bytes": 206_314_637_312, "units": 68,
-        }})
+        self.assertEqual(plan, targets.ling33_plan(ling33_config(), shapes, rate=3))
+        self.assertEqual(
+            plan["tensors"], dict.fromkeys(shapes, {"kind": "trellis", "code": "t3"})
+        )
+        self.assertEqual(
+            plan["groups"],
+            {
+                "routed": {
+                    "budget": 206_314_637_312,
+                    "bytes": 206_314_637_312,
+                    "units": 68,
+                }
+            },
+        )
         base = "model.layers.4.mlp.switch_mlp."
         bank = {p: s for p, s in shapes.items() if p.startswith(base)}
         self.assertEqual(targets.whole_units(set(bank) - {base + "up_proj"}), set())
         outputs = targets.trellis_outputs(bank)
-        self.assertEqual(outputs, [
-            (base + "gate_up_proj", (512, 2560, 4096), True),
-            (base + "down_proj", (512, 4096, 1280), False),
-        ])
+        self.assertEqual(
+            outputs,
+            [
+                (base + "gate_up_proj", (512, 2560, 4096), True),
+                (base + "down_proj", (512, 4096, 1280), False),
+            ],
+        )
         for (_, shape, shared), words_per_row, nbytes in zip(
             outputs,
             (384, 120),

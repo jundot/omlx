@@ -2,16 +2,16 @@
 
 import importlib
 import json
+from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
 
 from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch, dspark
+from omlx.patches.bailing_moe_v3_vl import ling_dspark_shapes
 
 
-def _fixture(tmp_path):
-    apply_bailing_hybrid_patch()
-    bailing = importlib.import_module("mlx_lm.models.bailing_hybrid")
+def _bundle(tmp_path):
     text = dict(
         model_type="bailing_hybrid",
         hidden_size=32,
@@ -42,6 +42,10 @@ def _fixture(tmp_path):
         gated_attention_proj_granularity_type="head_wise",
         router_dtype="fp32",
     )
+    return text, _draft_weights(tmp_path, text)
+
+
+def _draft_weights(tmp_path, text):
     draft = dict(
         architectures=["LingV3ForCausalLMDSparkMLA"],
         attention_type="mla",
@@ -69,12 +73,12 @@ def _fixture(tmp_path):
         dspark_config=draft,
     )
     (tmp_path / "config.json").write_text(json.dumps(config))
-    args = bailing.ModelArgs.from_dict({**text, **draft})
+    args = SimpleNamespace(**{**text, **draft})
     weights = {
         name: (mx.random.normal(shape) * 0.05).astype(
             mx.float32 if name.endswith("expert_bias") else mx.bfloat16
         )
-        for name, shape in dspark._shapes(args, draft["markov_rank"]).items()
+        for name, shape in ling_dspark_shapes(args, draft["markov_rank"]).items()
     }
     filename = "draft_model.safetensors"
     index = {
@@ -82,6 +86,13 @@ def _fixture(tmp_path):
         "weight_map": dict.fromkeys(weights, filename),
     }
     (tmp_path / f"{filename}.index.json").write_text(json.dumps(index))
+    return weights
+
+
+def _fixture(tmp_path):
+    text, weights = _bundle(tmp_path)
+    apply_bailing_hybrid_patch()
+    bailing = importlib.import_module("mlx_lm.models.bailing_hybrid")
     target = bailing.Model(bailing.ModelArgs.from_dict(text))
     target.set_dtype(mx.bfloat16)
     return target, weights
@@ -141,4 +152,17 @@ def test_rejects_wrong_expert_precision(tmp_path):
     weights[key] = weights[key].astype(mx.float16)
     mx.save_safetensors(str(tmp_path / "draft_model.safetensors"), weights)
     with pytest.raises(ValueError, match=key):
+        dspark.load_drafter(tmp_path, target)
+
+
+def test_draft_override_cannot_hide_incompatible_target_gate(tmp_path):
+    target, weights = _fixture(tmp_path)
+    mx.save_safetensors(str(tmp_path / "draft_model.safetensors"), weights)
+    path = tmp_path / "config.json"
+    bundle = json.loads(path.read_text())
+    gate = "gated_attention_proj_granularity_type"
+    bundle["text_config"][gate] = "element_wise"
+    bundle["dspark_config"][gate] = "head_wise"
+    path.write_text(json.dumps(bundle))
+    with pytest.raises(ValueError, match="head_wise"):
         dspark.load_drafter(tmp_path, target)

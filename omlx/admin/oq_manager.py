@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import stat
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -109,7 +110,9 @@ class QuantTask:
     hadamard: bool = False
     search_helpers: tuple[str, ...] = ()
     trust_remote_code: bool = False
-    _ling_oqh_published: bool = field(default=False, init=False, repr=False)
+    _ling_oqh: bool = field(default=False, init=False, repr=False)
+    _published: bool = field(default=False, init=False, repr=False)
+    _working_output: Path | None = field(default=None, init=False, repr=False)
 
     @property
     def variant(self) -> str:
@@ -204,22 +207,37 @@ def _is_ling_oqh_source(config: dict) -> bool:
     return True
 
 
-def _can_resume_oqh(output: Path, *, ling_oqh: bool) -> bool:
+def _can_resume_ling_oqh(output: Path) -> bool:
     try:
-        out_stat = output.lstat()
-        if not stat.S_ISDIR(out_stat.st_mode) or os.path.lexists(output / "config.json"):
-            return False
-        journal = output / _LING_OQH_JOURNAL
-        if ling_oqh:
-            # The writer verifies the journal and shard receipts under its lock.
-            return (
-                out_stat.st_uid == os.getuid()
-                and not out_stat.st_mode & 0o022
-                and stat.S_ISREG(journal.lstat().st_mode)
-            )
-        return not os.path.lexists(journal) and oqh_format.is_unfinished_build(output)
+        info = output.lstat()
+        # The writer verifies journal identity and shard receipts under its lock.
+        return (
+            stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.getuid()
+            and not info.st_mode & 0o022
+            and not os.path.lexists(output / "config.json")
+            and not os.path.lexists(output / "params.json")
+            and stat.S_ISREG((output / _LING_OQH_JOURNAL).lstat().st_mode)
+        )
     except OSError:
         return False
+
+
+def _publish_new_output(staged: Path, output: Path) -> None:
+    # mkdir is exclusive even for an empty directory or a dangling symlink.
+    # Replace only this empty reservation, never an existing model directory.
+    output.mkdir(mode=0o700)
+    reservation = output.lstat()
+    try:
+        staged.rename(output)
+    except OSError:
+        try:
+            current = output.lstat()
+            if os.path.samestat(reservation, current):
+                output.rmdir()
+        except OSError:
+            logger.warning("Could not release empty oQ output reservation: %s", output)
+        raise
 
 
 class OQManager:
@@ -544,7 +562,7 @@ class OQManager:
         output_path = self._output_dir / output_name
 
         if os.path.lexists(output_path) and not (
-            hadamard and _can_resume_oqh(output_path, ling_oqh=ling_oqh)
+            ling_oqh and _can_resume_ling_oqh(output_path)
         ):
             raise ValueError(
                 f"Output directory already exists: {output_path}. "
@@ -615,11 +633,11 @@ class OQManager:
             search_helpers=search_helpers,
             trust_remote_code=trust_remote_code,
         )
+        task._ling_oqh = ling_oqh
         self._tasks[task_id] = task
-
-        self._active_tasks[task_id] = asyncio.create_task(
-            self._run_quantization(task_id)
-        )
+        runner = asyncio.create_task(self._run_quantization(task_id))
+        self._active_tasks[task_id] = runner
+        runner.add_done_callback(lambda done: self._retire_cancelled_runner(task_id, done))
 
         logger.info(
             f"oQ quantization queued: {model_name} -> "
@@ -628,27 +646,39 @@ class OQManager:
         )
         return task
 
-    async def cancel_quantization(self, task_id: str) -> bool:
-        """Cancel an active quantization task."""
+    def _request_cancel(self, task: QuantTask) -> bool:
         with self._publication_lock:
-            task = self._tasks.get(task_id)
-            if (
-                task is None
-                or task.status not in _ACTIVE_STATUSES
-                or task._ling_oqh_published
-            ):
+            if task.status not in _ACTIVE_STATUSES or task._published:
                 return False
+            self._cancelled.add(task.task_id)
+            task.phase = "Cancelling..."
+            task.progress_detail = ""
+            task.progress_meta = {}
+        return True
 
-            self._cancelled.add(task_id)
-            task.status = QuantStatus.CANCELLED
+    def _finish_cancellation(self, task: QuantTask) -> None:
+        task.status = QuantStatus.CANCELLED
+        task.phase = "Cancelled"
+        task.completed_at = time.time()
+        logger.info("oQ quantization cancelled: %s (task_id=%s)", task.model_name, task.task_id)
+
+    def _retire_cancelled_runner(self, task_id: str, runner: asyncio.Task) -> None:
+        # A task cancelled before its first instruction never runs its finally.
+        if runner.cancelled() and self._active_tasks.get(task_id) is runner:
+            self._finish_cancellation(self._tasks[task_id])
+            self._cancelled.discard(task_id)
+            self._active_tasks.pop(task_id)
+
+    async def cancel_quantization(self, task_id: str) -> bool:
+        """Request cancellation, which becomes terminal only after the worker exits."""
+        task = self._tasks.get(task_id)
+        if task is None or not self._request_cancel(task):
+            return False
 
         progress_task = self._progress_tasks.pop(task_id, None)
         if progress_task and not progress_task.done():
             progress_task.cancel()
-
         active_task = self._active_tasks.get(task_id)
-        # Cancelling the asyncio wrapper cannot stop the writer thread.
-        # Keep its reservation until the worker observes cancellation.
         if active_task and not active_task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(active_task), timeout=30.0)
@@ -657,9 +687,6 @@ class OQManager:
                     "oQ cancellation requested; writer still draining (task_id=%s)",
                     task_id,
                 )
-                return True
-
-        logger.info(f"oQ quantization cancelled: {task.model_name} (task_id={task_id})")
         return True
 
     def remove_task(self, task_id: str) -> bool:
@@ -685,171 +712,204 @@ class OQManager:
         )
 
     async def shutdown(self) -> None:
-        """Cancel all active tasks."""
-        for task_id in list(self._active_tasks):
-            await self.cancel_quantization(task_id)
+        """Request cancellation for running and queued tasks before waiting."""
+        await asyncio.gather(*(
+            self.cancel_quantization(task_id) for task_id in self._active_tasks
+        ))
+
+    def _run_writer(self, task: QuantTask) -> None:
+        """Own the output until quantization and any MTP merge have exited."""
+        from ..oq import quantize_oq_streaming
+
+        task_id = task.task_id
+        output = Path(task.output_path)
+
+        def check_cancel() -> None:
+            if task_id in self._cancelled:
+                raise _QuantCancelled(f"Task {task_id} cancelled")
+
+        def progress(phase: str, pct: float, detail: str = "", meta: dict | None = None) -> None:
+            with self._publication_lock:
+                check_cancel()
+                base_phase = phase.split("|", 1)[0]
+                if base_phase.startswith("quantizing") or base_phase == "refine":
+                    task.status = QuantStatus.QUANTIZING
+                elif base_phase == "saving":
+                    task.status = QuantStatus.SAVING
+                else:
+                    task.status = QuantStatus.LOADING
+                task.phase = self._phase_label(phase, task.oq_level, task.variant)
+                task.progress_detail = detail or ""
+                task.progress_meta = meta or {}
+                task.progress = pct
+                task._last_progress_callback_at = time.time()
+
+        def publish(commit: Callable[[], None]) -> None:
+            with self._publication_lock:
+                check_cancel()
+                commit()
+                task._published = True
+
+        def convert(destination: Path, **options) -> None:
+            check_cancel()
+            task._working_output = destination
+            quantize_oq_streaming(
+                task.model_path,
+                str(destination),
+                task.oq_level,
+                task.group_size,
+                progress,
+                task.text_only,
+                None,  # target_bpw
+                None,  # hard_cap_bpw
+                task.sensitivity_model_path,
+                task.dtype,
+                task.preserve_mtp,
+                task.auto_proxy_sensitivity,
+                trust_remote_code=task.trust_remote_code,
+                enhanced=task.enhanced,
+                imatrix_cache_path=task.imatrix_cache_path,
+                imatrix_reuse_cache=task.imatrix_reuse_cache,
+                imatrix_strict=task.imatrix_strict,
+                imatrix_num_samples=task.imatrix_num_samples,
+                imatrix_seq_length=task.imatrix_seq_length,
+                preserve_ngram_table=task.preserve_ngram_table,
+                hadamard=task.hadamard,
+                search_helpers=task.search_helpers,
+                **options,
+            )
+            if task.mtp_assistant_model_path:
+                from ..oq import combine_mtp_into_output
+
+                progress("saving", 97.0, "Merging MTP head...")
+                combine_mtp_into_output(str(destination), task.mtp_assistant_model_path)
+
+        if task.hadamard:
+            config = source_config(Path(task.model_path))
+            is_ling = config.get("model_type") == LING_VL_MODEL_TYPE
+            if is_ling != task._ling_oqh or (is_ling and not _is_ling_oqh_source(config)):
+                raise ValueError("oQh source configuration changed after submission")
+        if task._ling_oqh:
+            # Only validated Ling jobs have resumable output in the model root.
+            convert(output, ling_oqh_publish=publish)
+            check_cancel()
+            if not task._published:
+                raise RuntimeError("Ling oQh writer did not publish its config")
+            return
+
+        # Legacy placeholder shards have no source/settings identity. Do not
+        # resume them or expose config/sidecars while writing or merging.
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(output):
+            raise FileExistsError(f"Output directory already exists: {output}")
+        with tempfile.TemporaryDirectory(prefix=".oq-build-", dir=output.parent) as staging:
+            staged = Path(staging) / output.name
+            convert(staged)
+            check_cancel()
+            if not _has_source_config(staged):
+                raise RuntimeError("oQ writer did not produce a model config")
+            publish(lambda: _publish_new_output(staged, output))
 
     async def _run_quantization(self, task_id: str) -> None:
         """Execute the quantization pipeline in background."""
         task = self._tasks[task_id]
         try:
             async with self._quant_sem:
-                if task_id in self._cancelled:
-                    return
-
-                # Ensure GPU is clean before starting (previous task may have been cancelled)
-                # Metal command buffers need full sync + cache clear after cancellation
-                if HAS_MLX:
-                    for _ in range(3):
-                        try:
-                            mx.synchronize()
-                            mx.clear_cache()
-                            break
-                        except Exception:
-                            await asyncio.sleep(1.0)
-
-                # Phase 1: Loading
-                task.status = QuantStatus.LOADING
-                task.started_at = time.time()
-                task.phase = "Loading model..."
-                task.progress = 5.0
-
-                def _progress_cb(
-                    phase: str,
-                    pct: float,
-                    detail: str = "",
-                    meta: dict | None = None,
-                ) -> None:
+                try:
                     if task_id in self._cancelled:
-                        raise _QuantCancelled(f"Task {task_id} cancelled")
-                    base_phase = phase.split("|", 1)[0]
-                    if base_phase.startswith("quantizing") or base_phase == "refine":
-                        task.status = QuantStatus.QUANTIZING
-                    elif base_phase == "saving":
-                        task.status = QuantStatus.SAVING
-                    else:
-                        task.status = QuantStatus.LOADING
-                    task.phase = self._phase_label(phase, task.oq_level, task.variant)
-                    task.progress_detail = detail or ""
-                    task.progress_meta = meta or {}
-                    task.progress = pct
-                    task._last_progress_callback_at = time.time()
-
-                def _publish_ling_config(link: Callable[[], None]) -> None:
-                    with self._publication_lock:
-                        if task_id in self._cancelled:
-                            raise _QuantCancelled(f"Task {task_id} cancelled")
-                        link()
-                        task._ling_oqh_published = True
-
-                # Start time-based progress estimation
-                self._progress_tasks[task_id] = asyncio.create_task(
-                    self._estimate_progress(task_id)
-                )
-
-                from ..oq import quantize_oq_streaming
-
-                await asyncio.to_thread(
-                    quantize_oq_streaming,
-                    task.model_path,
-                    task.output_path,
-                    task.oq_level,
-                    task.group_size,
-                    _progress_cb,
-                    task.text_only,
-                    None,  # target_bpw
-                    None,  # hard_cap_bpw
-                    task.sensitivity_model_path,
-                    task.dtype,
-                    task.preserve_mtp,
-                    task.auto_proxy_sensitivity,
-                    trust_remote_code=task.trust_remote_code,
-                    enhanced=task.enhanced,
-                    imatrix_cache_path=task.imatrix_cache_path,
-                    imatrix_reuse_cache=task.imatrix_reuse_cache,
-                    imatrix_strict=task.imatrix_strict,
-                    imatrix_num_samples=task.imatrix_num_samples,
-                    imatrix_seq_length=task.imatrix_seq_length,
-                    preserve_ngram_table=task.preserve_ngram_table,
-                    hadamard=task.hadamard,
-                    search_helpers=task.search_helpers,
-                    ling_oqh_publish=_publish_ling_config,
-                )
-
-                if task_id in self._cancelled:
-                    return
-
-                if task.mtp_assistant_model_path:
-                    from ..oq import combine_mtp_into_output
-
-                    _progress_cb("saving", 97.0, "Merging MTP head...")
-                    await asyncio.to_thread(
-                        combine_mtp_into_output,
-                        task.output_path,
-                        task.mtp_assistant_model_path,
-                    )
-
-                if task_id in self._cancelled:
-                    return
-
-                # Complete
-                task.status = QuantStatus.COMPLETED
-                task.progress = 100.0
-                task.phase = "Completed"
-                task.progress_detail = ""
-                task.progress_meta = {}
-                task.completed_at = time.time()
-                task.output_size = _dir_size(Path(task.output_path))
-
-                elapsed = task.completed_at - task.started_at
-                logger.info(
-                    f"oQ quantization completed: {task.output_name} "
-                    f"({elapsed:.0f}s, {_format_size(task.output_size)})"
-                )
-
-                if self._on_complete:
-                    try:
-                        result = self._on_complete()
-                        if asyncio.iscoroutine(result):
-                            await result
-                    except Exception:
-                        logger.exception("on_complete callback failed")
-
-        except asyncio.CancelledError:
-            if task.status not in (QuantStatus.CANCELLED, QuantStatus.FAILED):
-                task.status = QuantStatus.CANCELLED
-        except _QuantCancelled:
-            if task.status != QuantStatus.CANCELLED:
-                task.status = QuantStatus.CANCELLED
-        except Exception as e:
-            if task_id not in self._cancelled:
-                task.status = QuantStatus.FAILED
-                task.error = str(e)
-                task.completed_at = time.time()
-                logger.exception(f"oQ quantization failed: {task.model_name} -> {e}")
-        finally:
-            pt = self._progress_tasks.pop(task_id, None)
-            if pt and not pt.done():
-                pt.cancel()
-            if task_id in self._cancelled:
-                task.status = QuantStatus.CANCELLED
-            try:
-                if task.started_at:
-                    # asyncio: a resumed task holds the failed future until it yields
-                    await asyncio.sleep(0)
-                    gc.collect()
+                        return
                     if HAS_MLX:
+                        for _ in range(3):
+                            try:
+                                mx.synchronize()
+                                mx.clear_cache()
+                                break
+                            except Exception:
+                                await asyncio.sleep(1.0)
+                    if task_id in self._cancelled:
+                        return
+
+                    task.status = QuantStatus.LOADING
+                    task.started_at = time.time()
+                    task.phase = "Loading model..."
+                    task.progress = 5.0
+                    self._progress_tasks[task_id] = asyncio.create_task(
+                        self._estimate_progress(task_id)
+                    )
+                    worker = asyncio.get_running_loop().run_in_executor(None, self._run_writer, task)
+                    try:
+                        # Shield the actual executor future, not an asyncio Task
+                        # that a caller or loop shutdown can independently cancel.
+                        while True:
+                            try:
+                                await asyncio.shield(worker)
+                                break
+                            except asyncio.CancelledError:
+                                self._request_cancel(task)
+                                if worker.done():
+                                    worker.result()
+                                    break
+                    finally:
+                        worker = None  # Drop any exception traceback before memory cleanup.
+
+                    task.output_size = _dir_size(Path(task.output_path))
+                    task.status = QuantStatus.COMPLETED
+                    task.progress = 100.0
+                    task.phase = "Completed"
+                    task.progress_detail = ""
+                    task.progress_meta = {}
+                    task.completed_at = time.time()
+
+                    elapsed = task.completed_at - task.started_at
+                    logger.info(
+                        f"oQ quantization completed: {task.output_name} "
+                        f"({elapsed:.0f}s, {_format_size(task.output_size)})"
+                    )
+                    if self._on_complete:
                         try:
-                            mx.synchronize()
-                            mx.clear_cache()
+                            result = self._on_complete()
+                            if asyncio.iscoroutine(result):
+                                await result
                         except Exception:
-                            logger.warning(
-                                "oQ quantization memory cleanup failed", exc_info=True
-                            )
-                    release_free_malloc_memory()
-            finally:
-                self._cancelled.discard(task_id)
-                self._active_tasks.pop(task_id, None)
+                            logger.exception("on_complete callback failed")
+                except asyncio.CancelledError:
+                    self._request_cancel(task)
+                except _QuantCancelled:
+                    self._request_cancel(task)
+                except Exception as e:
+                    if task_id not in self._cancelled:
+                        task.status = QuantStatus.FAILED
+                        task.error = str(e)
+                        task.completed_at = time.time()
+                        logger.exception(f"oQ quantization failed: {task.model_name} -> {e}")
+                finally:
+                    pt = self._progress_tasks.pop(task_id, None)
+                    if pt and not pt.done():
+                        pt.cancel()
+                    task._working_output = None
+                    if task.started_at:
+                        # Yield so asyncio releases the failed future's traceback.
+                        try:
+                            await asyncio.sleep(0)
+                        except asyncio.CancelledError:
+                            pass  # The writer is already drained; still clean MLX.
+                        gc.collect()
+                        if HAS_MLX:
+                            try:
+                                mx.synchronize()
+                                mx.clear_cache()
+                            except Exception:
+                                logger.warning(
+                                    "oQ quantization memory cleanup failed", exc_info=True
+                                )
+                        release_free_malloc_memory()
+        except asyncio.CancelledError:
+            self._request_cancel(task)  # Cancelled while waiting for the semaphore.
+        finally:
+            if task_id in self._cancelled:
+                self._finish_cancellation(task)
+            self._cancelled.discard(task_id)
+            self._active_tasks.pop(task_id, None)
 
     async def _estimate_progress(self, task_id: str) -> None:
         """Estimate progress by time during quantize phase (30-90%)."""
@@ -864,6 +924,8 @@ class OQManager:
         try:
             while task_id not in self._cancelled and task.status in _ACTIVE_STATUSES:
                 await asyncio.sleep(2)
+                if task_id in self._cancelled:
+                    break
                 elapsed = time.time() - start
                 if time.time() - getattr(task, "_last_progress_callback_at", 0.0) < 5:
                     continue
@@ -874,8 +936,8 @@ class OQManager:
                     task.progress = max(task.progress, 30.0 + fraction * 60.0)
                 elif task.status == QuantStatus.SAVING:
                     # During save, poll output dir size
-                    output = Path(task.output_path)
-                    if output.exists() and task.source_size > 0:
+                    output = task._working_output
+                    if output is not None and output.exists() and task.source_size > 0:
                         current = _dir_size(output)
                         # Estimate output as source * (oq_level / 16)
                         expected = task.source_size * task.oq_level / 16

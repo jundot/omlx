@@ -204,7 +204,7 @@ class ClampedSwiGLU(nn.Module):
 
 
 def _verify_linear(linear, x):
-    if isinstance(linear, nn.QuantizedLinear):
+    if isinstance(linear, nn.QuantizedLinear) and mx.default_device() == mx.gpu:
         return row_exact_qmv.quantized_linear(linear, x)
     if type(linear) is nn.Linear and "bias" not in linear:
         y = row_exact_gemv.linear(linear.weight, x)

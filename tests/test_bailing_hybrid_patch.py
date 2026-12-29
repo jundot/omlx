@@ -985,7 +985,7 @@ def test_dspark_restores_recurrent_and_indexed_cache(accepted):
     block = mx.array([[17, 19, 23, 29, 31, 37]])
     for cache in (verified, reference):
         mx.eval(model(prompt, cache=cache))
-    mx.eval(model(block, cache=verified, n_confirmed=1))
+    mx.eval(model.model(block, cache=verified, n_confirmed=1, dspark_features=[]))
     assert model.mtp_partial_rollback(verified, accepted, 5)
     mx.eval(model(block[:, : accepted + 1], cache=reference))
     offset = prompt.shape[1] + 1 + accepted

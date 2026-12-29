@@ -18,7 +18,6 @@ from omlx import oq
 from omlx.oq import quantize_oq_streaming
 from omlx.oqh import format as oqh_format
 from omlx.oqh.loading import require_native
-from omlx.patches.bailing_hybrid import dspark
 from omlx.patches.bailing_moe_v3_vl import vlm
 from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
 from omlx.patches.bailing_moe_v3_vl.vlm import Processor
@@ -27,6 +26,7 @@ from omlx.utils.model_loading import (
     lightning_mtp_supported,
     maybe_apply_pre_load_patches,
 )
+from tests.test_bailing_hybrid_dspark import _draft_weights
 from tests.test_bailing_hybrid_patch import _checkpoint_weights, _minimal_config
 
 IMAGE, VISION_START, VISION_END = 120, 121, 122
@@ -166,11 +166,11 @@ def test_ling33_trellis_rejects_invalid_kernel_dimensions(field, value):
 
 
 def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
-    monkeypatch, tmp_path
+    tmp_path,
 ):
     config = _ling33_config()
     config["text_config"].update(
-        num_hidden_layers=72, layer_group_size=([1] * 7 + [0]) * 9
+        num_hidden_layers=72, layer_group_size=([1] * 7 + [0]) * 9, num_shared_experts=1
     )
     mx.random.seed(713)
     model = Model(ModelArgs.from_dict(config))
@@ -184,16 +184,23 @@ def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
     prompt = mx.arange(13)[None]
     block = mx.array([[31, 32, 33]])
     cache = model.make_cache()
-    mx.eval(model(prompt, cache=cache))
+    mx.eval(model(prompt[:, :-1], cache=cache))
+    mx.eval(model(prompt[:, -1:], cache=cache))
     serial = [
         model(row, cache=cache, position_ids=mx.full((3, 1, 1), 10 + i))
         for i, row in enumerate(mx.split(block, 3, axis=1))
     ]
-    monkeypatch.setattr(dspark, "load_drafter", lambda path, target: object())
+    assert model.make_mtp_cache() == []
+    weights = _draft_weights(tmp_path, config["text_config"])
+    mx.save_safetensors(str(tmp_path / "draft_model.safetensors"), weights)
     model.attach_dspark(tmp_path)
     cache = model.make_cache()
+    mx.eval(model(prompt[:, :-1], cache=cache))
     with prompt_priming.suppress_capture():
-        mx.eval(model(prompt, cache=cache))
+        _, last = model(prompt[:, -1:], cache=cache, return_hidden=True)
+    draft_cache, offset = model.mtp_take_primed(cache, block[:, 0])
+    assert offset == 12
+    mx.eval(model.dspark_forward(last, block[:, :1], draft_cache, draft_length=2))
     logits, taps = model(
         block,
         cache=cache,
@@ -205,6 +212,12 @@ def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
     assert mx.array_equal(logits, mx.concatenate(serial, axis=1))
     assert model.mtp_partial_rollback(cache, 1, 2)
     assert cache[-1].offset == 15
+    mx.eval(model.dspark_forward(taps[:, :2], block[:, 2:], draft_cache, draft_length=2))
+    assert [c.offset for c in draft_cache] == [15, 15, 15]
+    resumed, _ = model(
+        block[:, 2:], cache=cache, position_ids=mx.full((3, 1, 1), 12), return_hidden=True
+    )
+    assert mx.array_equal(resumed, serial[-1])
 
 
 def test_ling33_oqe_captures_the_untied_head_without_mtp(tmp_path, monkeypatch):
@@ -330,7 +343,8 @@ def test_ling33_indexed_prefill_rounds_after_normalizing_across_tiles(dtype):
     assert mx.all(actual[0, :, :, 0] == expected)
 
 
-def test_ling33_verify_uses_one_pool_and_each_rows_original_prefix(monkeypatch):
+@pytest.mark.parametrize("prefix", [10, 15])
+def test_ling33_verify_uses_one_pool_and_each_rows_original_prefix(monkeypatch, prefix):
     mx.random.seed(117)
     model = Model(ModelArgs.from_dict(_ling33_config()))
     layer = model.layers[-1]
@@ -339,13 +353,14 @@ def test_ling33_verify_uses_one_pool_and_each_rows_original_prefix(monkeypatch):
     attn.w_vc = mx.random.normal(attn.w_vc.shape) * 0.1
     model.set_dtype(mx.bfloat16)
     model.eval()
-    x = mx.random.normal((1, 21, 64)).astype(mx.bfloat16)
+    end = prefix + 6
+    x = mx.random.normal((1, end, 64)).astype(mx.bfloat16)
     grouped, serial = (model.make_cache()[-1] for _ in range(2))
     for cache in (serial, grouped):
-        mask = create_attention_mask(x[:, :15], return_array=True)
-        mx.eval(layer(x[:, :15], mask, cache))
+        mask = create_attention_mask(x[:, :prefix], return_array=True)
+        mx.eval(layer(x[:, :prefix], mask, cache))
     expected = mx.concatenate(
-        [layer(row, cache=serial) for row in mx.split(x[:, 15:], 6, axis=1)], axis=1
+        [layer(row, cache=serial) for row in mx.split(x[:, prefix:], 6, axis=1)], axis=1
     )
     sizes = []
     pool = bailing_hybrid.CSAIndexer._pool
@@ -355,12 +370,14 @@ def test_ling33_verify_uses_one_pool_and_each_rows_original_prefix(monkeypatch):
         return pool(self, features, start)
 
     monkeypatch.setattr(bailing_hybrid.CSAIndexer, "_pool", record)
-    actual = layer(x[:, 15:], cache=grouped, n_confirmed=1, verify=True)
+    mask = create_attention_mask(x[:, prefix:], grouped, return_array=True)
+    actual = layer(x[:, prefix:], mask, grouped, n_confirmed=1, verify=True)
     assert mx.array_equal(actual, expected)
-    assert sizes == [21]
-    assert grouped.offset == serial.offset == 21
-    assert mx.array_equal(grouped.keys[:, :, :21], serial.keys[:, :, :21])
-    assert mx.array_equal(grouped.values[:, :, :21], serial.values[:, :, :21])
+    # Blocks crossing the dense/sparse boundary switch to per-row decode.
+    assert sizes == ([12, 13, 14, 15, 16] if prefix == 10 else [end])
+    assert grouped.offset == serial.offset == end
+    assert mx.array_equal(grouped.keys[:, :, :end], serial.keys[:, :, :end])
+    assert mx.array_equal(grouped.values[:, :, :end], serial.values[:, :, :end])
 
 
 def test_ling33_indexer_excludes_low_scoring_group_but_not_partial_tail():
@@ -530,6 +547,8 @@ def test_text_prompt_matches_ling_text_model():
     )
     ids = mx.array([[3, 5, 7, 9, 11]])
     expected = text(ids)
+    assert model.args.num_nextn_predict_layers == 1
+    assert not model._omlx_dspark_decode_enabled
 
     features = model.get_input_embeddings(ids)
     positions = mx.broadcast_to(mx.arange(5)[None, None], (3, 1, 5))

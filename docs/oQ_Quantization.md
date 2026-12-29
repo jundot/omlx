@@ -142,6 +142,13 @@ oQ works with models that mlx-lm or mlx-vlm can load. The source must be the ori
 - **DeepSeek V4:** no float16 output.
 - **Muse Spark Open:** uses mlx-lm's layout and keeps the LM head in BF16. NVFP4 experts stay as they are at oQ4 and above.
 - **Inkling 2 with a DSpark drafter:** the drafter is always kept.
+- **Ling 3.3 Flash:** For oQh v2, start from the original BF16 or block-scaled FP8 checkpoint. Choose level 2, 2.5, 3, 3.5, 4, 5, or 6. The level sets the routed expert precision, not the average bits per weight. Levels 2.7 and 8 are not supported for Ling oQh.
+
+### Ling 3.3 Flash
+
+Ling oQh keeps the vision tower. If calibration reaches an expert fewer than four times, increase the calibration sample count and start a new conversion in a fresh directory. To resume an interrupted conversion, use the same source, converter, settings, and output directory. The writer checks the saved shards before continuing.
+
+For optional Lightning MTP, place the matching BF16 DSpark bundle in `dspark/` under the model directory. It needs `config.json`, `draft_model.safetensors`, and `draft_model.safetensors.index.json`. Enable Lightning MTP and reload the model. Ordinary generation does not require a draft.
 
 ## Benchmarks
 

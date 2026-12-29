@@ -8115,6 +8115,7 @@ def ling33_draft_source(tmp_path):
     draft_config = {
         "dspark_bundle_format": "namespaced_safetensors",
         "dspark_bundle_version": 1,
+        "quantization_config": {"quant_method": "fp8"},  # The target, not the draft.
         "text_config": {
             **text_config,
             "gated_attention_proj_granularity_type": "head_wise",
@@ -8147,11 +8148,11 @@ def ling33_draft_source(tmp_path):
 
 
 def _write_ling33_draft_weights(path, args):
-    from omlx.patches.bailing_hybrid.dspark import _shapes
+    from omlx.patches.bailing_moe_v3_vl import ling_dspark_shapes
 
     header = {}
     size = 0
-    for name, shape in _shapes(args, args.markov_rank).items():
+    for name, shape in ling_dspark_shapes(args, args.markov_rank).items():
         is_bias = name.endswith(".expert_bias")
         dtype = "F32" if is_bias else "BF16"
         end = size + (4 if is_bias else 2) * int(np.prod(shape))
@@ -8169,7 +8170,63 @@ def test_ling33_keeps_bundled_draft(ling33_draft_source):
     assert not keeps_bundled_draft(ling33_draft_source, text_only=True)
 
 
-def test_ling33_missing_quantization_config_is_not_preserved(ling33_draft_source):
+@pytest.mark.parametrize(
+    "case",
+    ["wrong_window", "wrong_total_size", "short_index", "wrong_shape", "wrong_dtype"],
+)
+def test_ling33_discovery_requires_bundle_agreement(
+    ling33_draft_source, tmp_path, monkeypatch, case
+):
+    from omlx.oq import _copy_bundled_drafts
+    from omlx.patches.bailing_hybrid.dspark import load_drafter
+    from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
+
+    source = ling33_draft_source
+    target = json.loads((source / "config.json").read_text())
+    draft = source / "dspark"
+    if case == "wrong_window":
+        path = draft / "config.json"
+        bundle = json.loads(path.read_text())
+        bundle["dspark_config"]["swa_window_size"] = 1024
+        path.write_text(json.dumps(bundle))
+    elif case in {"wrong_total_size", "short_index"}:
+        path = draft / "draft_model.safetensors.index.json"
+        bundle = json.loads(path.read_text())
+        if case == "wrong_total_size":
+            bundle["metadata"]["total_size"] += 2
+        else:
+            del bundle["weight_map"]["dspark.target_norm.weight"]
+        path.write_text(json.dumps(bundle))
+    else:
+        path = draft / "draft_model.safetensors"
+        data = path.read_bytes()
+        (size,) = struct.unpack_from("<Q", data)
+        header = json.loads(data[8 : 8 + size])
+        tensor = header["dspark.target_proj.weight"]
+        if case == "wrong_shape":
+            tensor["shape"].reverse()  # Valid shard, same byte count.
+        else:
+            tensor["dtype"] = "F16"  # Same width is not actual BF16.
+        encoded = json.dumps(header).encode()
+        path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data[8 + size:])
+
+    assert ling_dspark_weights(source, target) is None
+    output = tmp_path / "output"
+    output.mkdir()
+    _copy_bundled_drafts(source, output)
+    assert not list(output.iterdir())
+
+    def not_loaded(*args, **kwargs):
+        pytest.fail("rejected draft must not materialize tensors")
+
+    monkeypatch.setattr(mx, "load", not_loaded)
+    model = SimpleNamespace(args=SimpleNamespace(**target["text_config"]))
+    with pytest.raises(ValueError):
+        load_drafter(draft, model)
+
+
+@pytest.mark.parametrize("quantized", [False, True], ids=["missing", "quantized"])
+def test_ling33_rejects_non_bf16_metadata(ling33_draft_source, quantized):
     from omlx.oq import _nested_bundled_draft
     from omlx.patches.bailing_hybrid.dspark import load_drafter
     from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
@@ -8178,7 +8235,10 @@ def test_ling33_missing_quantization_config_is_not_preserved(ling33_draft_source
     target = json.loads((source / "config.json").read_text())
     config_path = source / "dspark" / "config.json"
     config = json.loads(config_path.read_text())
-    del config["dspark_config"]["quantization_config"]
+    if quantized:
+        config["dspark_config"]["quantization_config"] = {"bits": 4}
+    else:
+        del config["dspark_config"]["quantization_config"]
     config_path.write_text(json.dumps(config))
 
     assert ling_dspark_weights(source, target) is None
@@ -8190,6 +8250,7 @@ def test_ling33_missing_quantization_config_is_not_preserved(ling33_draft_source
 
 def test_ling33_copies_only_bundled_draft_files(ling33_draft_source, tmp_path):
     from omlx.oq import _copy_bundled_drafts
+    from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
     from omlx.patches.bailing_hybrid.dspark import load_drafter
     from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
 
@@ -8209,6 +8270,7 @@ def test_ling33_copies_only_bundled_draft_files(ling33_draft_source, tmp_path):
     assert ling_dspark_weights(output, target_config) == (
         output / "dspark" / "draft_model.safetensors"
     )
+    apply_bailing_hybrid_patch()
     bailing = sys.modules["mlx_lm.models.bailing_hybrid"]
     args = bailing.ModelArgs.from_dict(
         {
@@ -8231,7 +8293,7 @@ def test_ling33_copies_only_bundled_draft_files(ling33_draft_source, tmp_path):
     "case", ["missing", "root_only", "draft_only", "element_wise", "override"]
 )
 def test_ling33_rejects_invalid_gate_config(ling33_draft_source, tmp_path, case):
-    from omlx.oq import _copy_bundled_drafts, _ling_draft_matches, keeps_bundled_draft
+    from omlx.oq import _copy_bundled_drafts, keeps_bundled_draft
     from omlx.patches.bailing_hybrid.dspark import load_drafter
     from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
 
@@ -8255,12 +8317,6 @@ def test_ling33_rejects_invalid_gate_config(ling33_draft_source, tmp_path, case)
     output = tmp_path / "output"
     output.mkdir()
     assert ling_dspark_weights(source, target) is None
-    files = (
-        config_path,
-        config_path.with_name("draft_model.safetensors.index.json"),
-        config_path.with_name("draft_model.safetensors"),
-    )
-    assert not _ling_draft_matches(files, target["text_config"])
     assert not keeps_bundled_draft(source)
     _copy_bundled_drafts(source, output)
     assert not list(output.iterdir())
@@ -8272,7 +8328,7 @@ def test_ling33_rejects_invalid_gate_config(ling33_draft_source, tmp_path, case)
 @pytest.mark.parametrize(
     "case",
     [
-        "missing", "nonregular", "empty_weights", "symlink_weights", "symlink_config",
+        "no_draft", "missing", "nonregular", "empty_weights", "symlink_weights", "symlink_config",
         "symlink_index", "symlink_directory", "malformed", "external_shard",
         "wrong_taps", "wrong_window", "wrong_vocab", "missing_args", "truncated_weights",
         "short_index",
@@ -8281,13 +8337,16 @@ def test_ling33_rejects_invalid_gate_config(ling33_draft_source, tmp_path, case)
 )
 def test_ling33_skips_unsafe_or_incompatible_draft(ling33_draft_source, tmp_path, case):
     from omlx.oq import _copy_bundled_drafts, keeps_bundled_draft
+    from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
 
     source = ling33_draft_source
     draft = source / "dspark"
     config = draft / "config.json"
     weights = draft / "draft_model.safetensors"
     index = draft / "draft_model.safetensors.index.json"
-    if case == "missing":
+    if case == "no_draft":
+        draft.rename(tmp_path / "outside")
+    elif case == "missing":
         index.unlink()
     elif case == "nonregular":
         config.unlink()
@@ -8339,6 +8398,10 @@ def test_ling33_skips_unsafe_or_incompatible_draft(ling33_draft_source, tmp_path
     output = tmp_path / "output"
     output.mkdir()
 
+    target_config = json.loads((source / "config.json").read_text())
+    # Runtime may resolve locally cached HF snapshot links; exports never copy them.
+    found = ling_dspark_weights(source, target_config)
+    assert found == (weights if case.startswith("symlink_") else None)
     assert not keeps_bundled_draft(source)
     _copy_bundled_drafts(source, output)
     assert list(output.iterdir()) == []

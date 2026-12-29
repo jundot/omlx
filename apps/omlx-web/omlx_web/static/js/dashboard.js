@@ -8862,18 +8862,11 @@
             },
 
             oqAvailableLevels() {
-                if (this.oqSelectedModelType() === 'deepseek_v41') return [2, 2.5, 2.7, 3, 4];
-                if (this.oqSelectedModelType() === 'bailing_moe_v3_vl' && this.oqPrecision === 'oqh') {
-                    return [2, 2.5, 3, 3.5, 4, 5, 6];
-                }
-                return [2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8];
+                return this.oqSelectedModelType() === 'deepseek_v41'
+                    ? [2, 2.5, 2.7, 3, 4] : [2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8];
             },
 
             oqApplyModelPolicy() {
-                if (this.oqSelectedModelType() === 'bailing_moe_v3_vl' && this.oqPrecision === 'oqh') {
-                    if (!this.oqAvailableLevels().includes(this.oqLevel)) this.oqLevel = 4;
-                    return;
-                }
                 if (this.oqSelectedModelType() !== 'deepseek_v41') return;
                 if (!this.oqAvailableLevels().includes(this.oqLevel)) this.oqLevel = 4;
                 this.oqDtype = 'bfloat16';
@@ -8888,9 +8881,6 @@
             oqSelectedModelSupportsOqh() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 if (!model?.oqh_supported) return false;
-                // Ling's source eligibility is independent of its current rate;
-                // choosing oQh normalizes an unsupported rate in the model policy.
-                if (model.model_type === 'bailing_moe_v3_vl') return true;
                 return model.oqh_max_level == null || this.oqLevel < model.oqh_max_level;
             },
 

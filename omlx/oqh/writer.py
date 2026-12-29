@@ -180,22 +180,16 @@ class OqhWriter:
         span=None,
     ):
         code = self.specs[key_path]["code"]
-        n_exp, n, k = w.shape
+        n_exp, _, k = w.shape
         first, total = span or (0, n_exp)
         key = self.scheme.rotation(key_path, k)[0]
         ineg = quantize.negative_signs(key, k)
         if key not in factors:
             factors[key] = quantize.factor(grams.reshape(-1, k, k), ineg)
-        oneg = np.stack(
-            [
-                quantize.negative_signs(f"{path}.{e}", n)
-                for e in range(first, first + n_exp)
-            ]
-        )
         done = functools.partial(
             self._emit, path, code, experts, shared_isign, total, first
         )
-        self.engine.jobs.append(quantize.Job(code, w, ineg, oneg, factors[key], done))
+        self.engine.add(path, code, w, ineg, factors[key], done, first=first)
 
     def _dense(self, gram, items) -> None:
         factors = {}

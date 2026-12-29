@@ -660,7 +660,10 @@ def ling33_plan(config: dict, shapes: dict[str, tuple[int, ...]], *,
         or "quantization" in config
     ):
         raise ValueError("expected a Ling 3.3 Flash source config")
-    selected = ling33_bank_codes(rate, bank_rates)
+    return _ling33_plan(shapes, ling33_bank_codes(rate, bank_rates))
+
+
+def _ling33_plan(shapes, selected):
     banks: dict[int, dict] = {}
     tensors = {}
     for path, expected in _LING33_SHAPES.items():
