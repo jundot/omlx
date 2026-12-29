@@ -888,6 +888,7 @@ class ModelSettingsManager:
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
+        self._startup_profiles: dict[str, dict] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
 
@@ -1193,6 +1194,35 @@ class ModelSettingsManager:
             self._settings.update(added)
             return InitialSettingsResult(list(added), [])
 
+    def select_startup_profiles(
+        self, selections: list[str], available_models: list[str]
+    ) -> None:
+        """Resolve process-local profile snapshots without applying them to disk."""
+        profiles = {}
+        with self._lock:
+            for selection in selections:
+                model_id, _, name = selection.partition("=")
+                if not model_id or not name:
+                    raise ValueError("--model-profile expects MODEL=PROFILE")
+                if model_id not in available_models:
+                    raise ValueError(f"Unknown model for --model-profile: {model_id}")
+                if model_id in profiles:
+                    raise ValueError(f"Duplicate --model-profile for {model_id}")
+                profile = self._profiles.get(model_id, {}).get(name)
+                if profile is None:
+                    raise ValueError(f"Unknown profile '{name}' for {model_id}")
+                self._runtime_settings_with_profile_locked(model_id, profile)
+                profiles[model_id] = copy.deepcopy(profile)
+            self._startup_profiles = profiles
+
+    def startup_settings(self, model_id: str) -> Optional[ModelSettings]:
+        """Return the transient engine overlay selected at startup, if any."""
+        with self._lock:
+            profile = self._startup_profiles.get(model_id)
+            if profile is None:
+                return None
+            return self._runtime_settings_with_profile_locked(model_id, profile)
+
     def get_settings_for_request(
         self,
         model_id: str,
@@ -1205,8 +1235,8 @@ class ModelSettingsManager:
         construction fields are handled separately by
         get_exposed_profile_runtime_settings_for_request(), which may trigger
         a transient engine variant reload without mutating persisted settings.
-        Any other name falls back to the settings of the already-resolved
-        physical model.
+        Otherwise the resolved model uses its startup profile, if selected,
+        or its saved settings.
         """
         with self._lock:
             candidates = [model_id]
@@ -1218,7 +1248,8 @@ class ModelSettingsManager:
                     base_model_id, profile = profile_match
                     return self._settings_with_profile_locked(base_model_id, profile)
 
-        return self.get_settings(resolved_model_id or model_id)
+        source = resolved_model_id or model_id
+        return self.startup_settings(source) or self.get_settings(source)
 
     def set_settings(self, model_id: str, settings: ModelSettings) -> None:
         """Set settings for a specific model.

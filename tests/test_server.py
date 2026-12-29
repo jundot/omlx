@@ -762,6 +762,8 @@ class TestGetSamplingParams:
         profile = srv._profile_kwargs(engine, "model-a:p", "model-a")
         assert profile == ({"adapter": "y"} if adapters else {})
         assert srv._profile_kwargs(engine, "model-a", "model-a") == {}
+        manager.select_startup_profiles(["model-a=p"], ["model-a"])
+        assert srv._profile_kwargs(engine, "model-a", "model-a") == profile
 
 
 class TestExceptionHandlers:

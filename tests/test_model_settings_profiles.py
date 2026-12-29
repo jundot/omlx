@@ -92,6 +92,29 @@ class TestProfilesCRUD:
         with pytest.raises(InvalidProfileNameError):
             mgr.save_profile("m", "Has Space", "x", None, {})
 
+    def test_startup_profile_is_transient_and_explicit_profiles_win(self, mgr):
+        mgr.set_settings("m", ModelSettings(temperature=0.7, qwen4_ple_ssd_offload=True))
+        mgr.save_profile("m", "fast", "Fast", None, {"mtp_enabled": True, "temperature": 0.1})
+        mgr.save_profile("m", "other", "Other", None, {"temperature": 0.4}, expose_as_model=True)
+        before = mgr.settings_file.read_bytes(), mgr.profiles_file.read_bytes()
+        mgr.select_startup_profiles(["m=fast"], ["m"])
+        assert mgr.get_settings_for_request("alias", "m").temperature == 0.1
+        assert mgr.startup_settings("m").mtp_enabled is True
+        assert mgr.startup_settings("m").qwen4_ple_ssd_offload is True
+        explicit = next(iter(mgr.get_exposed_profile_model_ids()))
+        assert mgr.get_settings_for_request(explicit).temperature == 0.4
+        assert mgr.get_settings("m").temperature == 0.7
+        assert before == (mgr.settings_file.read_bytes(), mgr.profiles_file.read_bytes())
+        restarted = ModelSettingsManager(mgr.base_path)
+        assert restarted.get_settings_for_request("m").temperature == 0.7
+
+    @pytest.mark.parametrize("bad", ["bad", "m=", "unknown=p", "m=none", "m=p"])
+    def test_invalid_startup_selection_is_atomic(self, mgr, bad):
+        mgr.save_profile("m", "p", "P", None, {"temperature": 0.1})
+        with pytest.raises(ValueError):
+            mgr.select_startup_profiles(["m=p", bad], ["m"])
+        assert mgr.startup_settings("m") is None
+
     def test_get_profile_returns_none_for_missing(self, mgr):
         assert mgr.get_profile("m", "nope") is None
 

@@ -1884,6 +1884,24 @@ class TestEnginePoolAsync:
         assert pool.get_entry("model-a").load_failed is False
 
     @pytest.mark.asyncio
+    async def test_startup_profile_is_used_for_initial_load(
+        self, pool_with_mock_engines, tmp_path
+    ):
+        pool = pool_with_mock_engines
+        manager = ModelSettingsManager(tmp_path)
+        manager.save_profile("model-a", "fast", "Fast", None, {"mtp_enabled": True})
+        manager.select_startup_profiles(["model-a=fast"], ["model-a"])
+        pool._settings_manager = manager
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        with patch("omlx.engine_pool.BatchedEngine", return_value=engine):
+            await pool.get_engine("model-a")
+        assert pool.get_entry("model-a").runtime_settings_signature == (
+            pool._engine_runtime_signature("model-a", ModelSettings(mtp_enabled=True))
+        )
+        assert not manager.get_settings("model-a").mtp_enabled
+
+    @pytest.mark.asyncio
     async def test_runtime_settings_signature_reload(self, pool_with_mock_engines):
         """A profile runtime variant with engine fields reloads the base engine."""
         from omlx.model_settings import ModelSettings

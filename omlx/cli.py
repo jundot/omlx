@@ -572,6 +572,7 @@ def serve_command(args):
             scheduler_config=scheduler_config,
             api_key=settings.auth.api_key,
             global_settings=settings,
+            model_profiles=getattr(args, "model_profile", None),
         )
         latest_transformers(settings.base_path).finish_boot()
 
@@ -1363,6 +1364,12 @@ Example directory structure:
         type=str,
         default=None,
         help="Directory containing model subdirectories (default: ~/.omlx/models)",
+    )
+    serve_parser.add_argument(
+        "--model-profile",
+        action="append",
+        metavar="MODEL=PROFILE",
+        help="Use a saved profile for this serve process only. Repeat for other models.",
     )
     # Server options
     serve_parser.add_argument(

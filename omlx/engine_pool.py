@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
     from .cluster.registry import ClusterRegistry
-    from .model_settings import ModelSettingsManager
 
 import mlx.core as mx
 
@@ -86,6 +85,7 @@ from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     InitialSettingsResult,
     ModelSettings,
+    ModelSettingsManager,
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
@@ -3091,6 +3091,10 @@ class EnginePool:
             InsufficientMemoryError: If can't free enough memory (all pinned)
             ModelLoadingError: If model is already being loaded
         """
+        if runtime_settings is None and isinstance(
+            self._settings_manager, ModelSettingsManager
+        ):
+            runtime_settings = self._settings_manager.startup_settings(model_id)
         entry = self._entries.get(model_id)
         if force_lm and entry is not None and not self._has_mlx_lm_path(entry):
             # The VLM engine is the only text engine for these families.

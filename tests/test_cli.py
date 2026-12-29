@@ -126,6 +126,16 @@ class TestCLIHelp:
         assert "port" in stdout_lower
         assert "model-dir" in stdout_lower
 
+    def test_serve_profile_flags_are_process_local(self, monkeypatch):
+        monkeypatch.setattr(sys, "argv", [
+            "omlx", "serve", "--model-profile", "a=fast", "--model-profile", "b=small"
+        ])
+        with patch.object(cli, "serve_command") as serve:
+            cli.main()
+        args = serve.call_args.args[0]
+        assert args.model_profile == ["a=fast", "b=small"]
+        assert not cli._has_cli_overrides(args)
+
     def test_lifecycle_commands_in_main_help(self):
         """Test start/stop/restart lifecycle commands are exposed."""
         result = subprocess.run(

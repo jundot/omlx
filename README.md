@@ -403,6 +403,10 @@ omlx serve --model-dir ~/models
 # Choose a memory guard tier at startup
 omlx serve --model-dir ~/models --memory-guard safe
 
+# Use a saved profile by its internal name for this process only.
+# Repeat once per physical model ID. Explicit profile requests take precedence.
+omlx serve --model-profile Qwen4=performance --model-profile other=compact
+
 # Set a custom memory guard ceiling in GB
 omlx serve --model-dir ~/models --memory-guard-gb 48
 
