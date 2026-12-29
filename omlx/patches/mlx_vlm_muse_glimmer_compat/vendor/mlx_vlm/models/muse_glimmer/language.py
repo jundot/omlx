@@ -265,19 +265,44 @@ class Attention(nn.Module):
         queries, keys, values, gate = project(
             x, self.q_proj, self.k_proj, self.v_proj, self.gate_proj
         )
-        queries = queries.reshape(batch, length, self.n_heads, self.head_dim)
-        keys = keys.reshape(batch, length, self.n_kv_heads, self.head_dim)
         values = values.reshape(batch, length, self.n_kv_heads, self.head_dim)
-
-        queries = _rescale(self.qk_norm(queries), self.qk_scale_factor)
-        queries = queries.transpose(0, 2, 1, 3)
-        keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
-
-        if self.use_rope:
-            offset = cache.offset if cache is not None else 0
-            queries = self.rope(queries, offset=offset)
-            keys = self.rope(keys, offset=offset)
+        offset = cache.offset if self.use_rope and cache is not None else 0
+        if (
+            batch > 1
+            and 1 < length <= _MAX_VERIFY_ROWS
+            and self.head_dim == 128
+            and queries.dtype in (mx.bfloat16, mx.float16)
+            and is_verify_armed()
+            and span_attention.available()
+            and (
+                not self.use_rope
+                or (
+                    isinstance(offset, mx.array)
+                    and offset.shape == (batch,)
+                    and offset.dtype == mx.int32
+                )
+            )
+        ):
+            queries, keys = norm_kernels.queries_keys(
+                queries,
+                keys,
+                (self.n_heads, self.n_kv_heads),
+                self.qk_norm.eps,
+                self.qk_scale_factor,
+                offset if self.use_rope else None,
+                self.rope_base,
+            )
+            keys = keys.reshape(batch, length, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        else:
+            queries = queries.reshape(batch, length, self.n_heads, self.head_dim)
+            keys = keys.reshape(batch, length, self.n_kv_heads, self.head_dim)
+            queries = _rescale(self.qk_norm(queries), self.qk_scale_factor)
+            queries = queries.transpose(0, 2, 1, 3)
+            keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
+            if self.use_rope:
+                queries = self.rope(queries, offset=offset)
+                keys = self.rope(keys, offset=offset)
 
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)

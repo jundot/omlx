@@ -1215,6 +1215,51 @@ def test_span_attention_reads_the_keys_of_each_packed_rows_request(
     assert mx.allclose(gated, want, rtol=2**-5, atol=0)
 
 
+@pytest.mark.parametrize("layer", [0, 1])
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
+def test_batched_verify_qk_exact(applied, monkeypatch, layer, dtype_name):
+    from types import SimpleNamespace
+
+    if not span_attention.available():
+        pytest.skip("needs NAX")
+    lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    args = _tiny_config().text_config
+    args.head_dim = 128
+    args.num_attention_heads = 32
+    args.layer_rope_theta = [500000.0, 0]
+    args.qk_scale_factor = 3.87
+    dtype = getattr(mx, dtype_name)
+    mx.random.seed(22)
+    attention = lang.Attention(args, layer)
+    attention.set_dtype(dtype)
+    x = mx.random.normal((3, 9, args.hidden_size)).astype(dtype)
+    cache = SimpleNamespace(
+        offset=mx.array([34, 151, 64000]), update_and_fetch=lambda k, v: (k, v)
+    )
+    seen = []
+
+    def capture(q, k, v, **kwargs):
+        seen.append((q, k))
+        return q
+
+    monkeypatch.setattr(lang, "_attention_sdpa", capture)
+    monkeypatch.setattr(lang, "is_verify_armed", lambda: False)
+    attention(x, cache=cache)
+    calls = []
+    fused = norm_kernels.queries_keys
+
+    def record(*args):
+        calls.append(args[0].shape)
+        return fused(*args)
+
+    monkeypatch.setattr(norm_kernels, "queries_keys", record)
+    monkeypatch.setattr(lang, "is_verify_armed", lambda: True)
+    attention(x, cache=cache)
+    assert calls == [(3, 9, 4096)]
+    for actual, expected in zip(seen[1], seen[0], strict=True):
+        assert mx.array_equal(actual, expected).item()
+
+
 @pytest.mark.parametrize("theta", [500000.0, 0])
 def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
     if mx.default_device() != mx.gpu:
