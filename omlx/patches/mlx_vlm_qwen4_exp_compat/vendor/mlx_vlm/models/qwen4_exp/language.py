@@ -42,6 +42,8 @@ from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention_fits
 from omlx.patches.mlx_vlm_muse_glimmer_compat import span_attention
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.moe_expert_offload import OffloadSwitchGLU
+from omlx.patches import qwen35_gdn_prework as prework
 from omlx.patches.qwen35_gdn_prework import _decode_quantized_linears_fused
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
@@ -6677,6 +6679,86 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return _hc_write(hyper_input, branch, injection_weights)
 
 
+class _VerifyFront:
+    __slots__ = ("rows", "pre", "caches", "hidden", "write")
+
+    def __init__(self, rows, pre, caches, hidden, write):
+        self.rows, self.pre, self.caches = rows, pre, caches
+        self.hidden, self.write = hidden, write
+
+    def resumes(self, cache, rows) -> bool:
+        if rows != self.rows or len(cache) <= len(self.pre):
+            return False
+        for real, pre in zip(cache, self.pre):
+            transaction = getattr(real, "_speculation", None)
+            if (
+                type(real) is not ArraysCache
+                or transaction is None
+                or transaction["length"] != rows
+                or transaction["records"]
+                or len(real.cache) != len(pre)
+                or any(a is not b for a, b in zip(real.cache, pre))
+            ):
+                return False
+        return True
+
+    def install(self, cache) -> None:
+        for real, own in zip(cache, self.caches):
+            real._speculation["records"] = own._speculation["records"]
+            real.cache = own.cache
+            snapshot = getattr(own, "_qwen4_exp_ple_speculative_state", None)
+            if snapshot is not None:
+                real._qwen4_exp_ple_speculative_state = snapshot
+
+
+_VERIFY_FRONT: ContextVar[Optional[_VerifyFront]] = ContextVar(
+    "qwen4_verify_front", default=None
+)
+
+
+def _lazy_committed_states(cache, keep: mx.array) -> Optional[list]:
+    # Invariant: each state has the bits of the host commit of ``keep`` rows.
+    transaction = getattr(cache, "_speculation", None)
+    if (
+        type(cache) is not ArraysCache
+        or transaction is None
+        or cache.lengths is not None
+        or cache.left_padding is not None
+    ):
+        return None
+    states = []
+    for index, value in enumerate(cache.cache):
+        record = transaction["records"].get(index)
+        if record is None or value is None or value.shape[0] != 1:
+            return None
+        if record[0] == "window":
+            _, source, width = record
+            states.append(mx.take(source, keep + mx.arange(width), axis=1))
+        elif record[0] == "deferred":
+            resolve = record[4]
+            if (
+                not isinstance(resolve, partial)
+                or resolve.func is not prework._qwen4_state_after
+                or resolve.keywords
+            ):
+                return None
+            (
+                proj, conv_state, conv_w, q_scale, a_log, dt_bias, start, final,
+                _, _, hk, hv, dk, dv, live,
+            ) = resolve.args
+            if live:
+                return None
+            states.append(
+                prework.qwen4_verify_state_after_batch(
+                    proj, conv_state, conv_w, q_scale, a_log, dt_bias, start,
+                    final, keep, hk, hv, dk, dv,
+                )
+            )
+        else:
+            return None
+    return states
+
+
 _DRAFT_FEATURES = {
     "qwen4_moe_text": "attention_input",
     "qwen4_exp_text": "stream_mean",
@@ -6767,7 +6849,23 @@ class Qwen4ExpModel(nn.Module):
         layout = packed_rows.current()
         if layout is not None:
             hidden_states = layout.pack(hidden_states)[None]
+        first = 0
+        front = _VERIFY_FRONT.get()
+        if (
+            front is not None
+            and target_verify
+            and layout is None
+            and defer_write
+            and not capture
+            and ssm_mask is None
+            and front.resumes(cache, hidden_states.shape[1])
+        ):
+            front.install(cache)
+            hidden_states, write = front.hidden, front.write
+            first = len(front.caches)
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            if index < first:
+                continue
             if layer.is_linear:
                 layer_mask = ssm_mask
             else:
@@ -6860,6 +6958,57 @@ class Qwen4ExpModel(nn.Module):
         ):
             hidden_sink.append(mixed)
         return mixed
+
+
+def _run_verify_front(model, inputs, cache, accepted) -> Optional[_VerifyFront]:
+    # Invariant: layers before the first attention layer hold only recurrent state.
+    count, rows = model.fa_idx, inputs.shape[1]
+    if (
+        not count
+        or rows < 2
+        or inputs.shape[0] != 1
+        or not hc_fused.write_enabled()
+        or packed_rows.current() is not None
+        or any(
+            hasattr(model.layers[index]["ple"].ple_embedding.ngram_embedding, "gather_host")
+            for index in model._ple_layer_ids
+            if index < count
+        )
+        # Offloaded experts are read inside the verify's own read scope.
+        or any(
+            isinstance(getattr(layer.mlp, "switch_mlp", None), OffloadSwitchGLU)
+            for layer in model.layers[:count]
+        )
+    ):
+        return None
+    keep = accepted.astype(mx.int32) + 1
+    pre, caches = [], []
+    for layer, real in zip(model.layers[:count], cache):
+        states = _lazy_committed_states(real, keep) if layer.is_linear else None
+        if states is None:
+            return None
+        own = ArraysCache(len(states))
+        own.cache = list(states)
+        own.start_speculation(rows)
+        pre.append(states)
+        caches.append(own)
+    hidden = mx.tile(model.embed_tokens(inputs), (1, 1, model.args.hc_count))
+    write = None
+    for layer, own in zip(model.layers, caches):
+        hidden, *write = layer(
+            hidden,
+            inputs,
+            mask=None,
+            cache=own,
+            position_ids=None,
+            gdn_sink=[],
+            target_verify=True,
+            write=write,
+            defer_write=True,
+        )
+        write = tuple(write)
+        mx.async_eval(hidden, *write)
+    return _VerifyFront(rows, pre, caches, hidden, write)
 
 
 class Qwen4ExpMTPModule(nn.Module):
@@ -7118,6 +7267,26 @@ class LanguageModel(Qwen3_5LanguageModel):
         finally:
             if step is not None:
                 _MTP_ONE_ROW_STEP.reset(step)
+
+    def mtp_verify_front(self, inputs, cache, accepted):
+        """Queue the next verify's leading layers on lazily committed states."""
+        with half_products.scope(inputs.shape[-1]):
+            return _run_verify_front(self.model, inputs, cache, accepted)
+
+    @staticmethod
+    def mtp_adopt_front(front, cache) -> None:
+        """Point the committed ``cache`` at the (equal) arrays ``front`` started from."""
+        for real, pre in zip(cache, front.pre):
+            real.cache = list(pre)
+
+    @staticmethod
+    def mtp_resume_front(front):
+        """Context token under which the next forward resumes after ``front``."""
+        return _VERIFY_FRONT.set(front)
+
+    @staticmethod
+    def mtp_clear_front(token) -> None:
+        _VERIFY_FRONT.reset(token)
 
     def ple_gathers_ahead(self) -> bool:
         """True when an SSD-backed PLE table gathers rows one prefill chunk ahead."""
