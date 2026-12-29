@@ -244,6 +244,9 @@ class Engine:
     def pending_tiles(self) -> int:
         return sum(j.tiles for j in self.jobs)
 
+    def pending_bytes(self) -> int:
+        return sum(4 * j.e * j.k * (j.n + j.k) for j in self.jobs)
+
     def step(self) -> None:
         by_code: dict[str, list[Job]] = {}
         for job in self.jobs:

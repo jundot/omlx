@@ -2416,6 +2416,7 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
         return emit(self, path, code, experts, shared_isign, total, first, tensors)
 
     monkeypatch.setattr(oq, "_OQE_REFINE_EXPERT_BYTES", 1)
+    monkeypatch.setattr(writer, "_MAX_PENDING_BYTES", 1)
     monkeypatch.setattr(quantize, "factor", record_factor)
     monkeypatch.setattr(oq._OQGramCollector, "switch_gram", record_gram)
     monkeypatch.setattr(writer.OqhWriter, "_emit", record_emit)
