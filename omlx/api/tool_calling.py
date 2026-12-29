@@ -2317,15 +2317,17 @@ def _parse_tool_calls_impl(
     # Remove thinking tags if present (reasoning models)
     if leading_thinking_only(tokenizer):
         # Only a leading block is thinking; later tags are answer text.
-        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1]
-    elif "<think>" in cleaned_text:
-        cleaned_text = mask_call_think_tags(
-            cleaned_text, tokenizer, tools, thinking_removed=True
-        )
+        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
+    else:
+        if "<think>" in cleaned_text:
+            cleaned_text = mask_call_think_tags(
+                cleaned_text, tokenizer, tools, thinking_removed=True
+            )
         cleaned_text = re.sub(
             r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
-        ).replace(_MASKED_LT, "<")
-    cleaned_text = cleaned_text.strip()
+        ).strip()
+        if _MASK_CHAR not in text:
+            cleaned_text = cleaned_text.replace(_MASKED_LT, "<")
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
@@ -3074,6 +3076,7 @@ class ToolCallStreamSegment:
 
     kind: str
     text: str
+    start: int = 0
 
 
 class ToolCallStreamFilter:
@@ -3206,6 +3209,7 @@ class ToolCallStreamFilter:
         self._completed_envelope_overflowed = False
         self._capture_ordered_segments = bool(capture_ordered_segments)
         self._ordered_segments: List[ToolCallStreamSegment] = []
+        self._fed_len = 0
         # IFM groups are parsed together at EOF. Hold from the first opener
         # so failed parsing can return the exact suffix in its original order,
         # including prose between groups, without repeating streamed content.
@@ -3351,7 +3355,11 @@ class ToolCallStreamFilter:
         self._completed_envelope_bytes += len(completed)
         if self._capture_ordered_segments:
             self._ordered_segments.append(
-                ToolCallStreamSegment("envelope", completed)
+                ToolCallStreamSegment(
+                    "envelope",
+                    completed,
+                    self._fed_len - len(self._buffer) - len(completed),
+                )
             )
 
     def _clear_pending_envelope(self) -> None:
@@ -4107,6 +4115,7 @@ class ToolCallStreamFilter:
         if not self.active:
             return text
 
+        self._fed_len += len(text)
         out: List[str] = []
         # Prose fast path: no marker can begin, so skip the scan below.
         if (
@@ -4211,8 +4220,8 @@ class ToolCallStreamFilter:
                 )
                 if self._pending_start_marker == _XML_FUNCTION_OPEN:
                     self._after_naked_function = True
-                self._record_completed_envelope(completed)
                 self._buffer = self._buffer[end_idx + len(self._suppressing_until) :]
+                self._record_completed_envelope(completed)
                 self._suppressing_until = None
                 self._clear_pending_envelope()
                 continue
@@ -4322,10 +4331,28 @@ class ToolCallStreamFilter:
         return recovered + buf
 
 
-_THINK_TAG_RE = re.compile(r"<(/?)think>")
+_THINK_TAG_RE = re.compile(r"<(/?)(think(?::opensource)?)>")
+_THINK_OPEN_RE = re.compile(r"<think(?::opensource)?>")
+_THINK_CLOSE_RE = re.compile(r"</think(?::opensource)?>")
 _INNER_CALL_HEAD_RE = re.compile(r"\s*<(?:function|invoke)\b")
 # A private-use character stays valid inside a JSON string.
-_MASKED_LT = "<\ue000"
+_MASK_CHAR = "\ue000"
+_MASKED_LT = f"<{_MASK_CHAR}"
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>|</?think>", re.DOTALL)
+
+
+def _tagged_names_and_untagged_text(call: ToolCall) -> tuple[list[str], str]:
+    arguments = call.function.arguments
+    tagged_names: list[str] = []
+    json.loads(
+        arguments,
+        object_pairs_hook=lambda pairs: tagged_names.extend(
+            name for name, _ in pairs if _MASKED_LT in name
+        ),
+    )
+    text = _THINK_BLOCK_RE.sub("", arguments.replace(_MASKED_LT, "<"))
+    # Parsers strip a value, so a removed block can change its outer whitespace.
+    return tagged_names, re.sub(r"(?:\\[nrt]|\s)+", "", text)
 
 
 def mask_call_think_tags(
@@ -4340,20 +4367,25 @@ def mask_call_think_tags(
 
     Stops at the first call that can be read another way.
     """
-    if not tools or not _THINK_TAG_RE.search(text):
+    if (
+        not tools
+        or _MASK_CHAR in text
+        or "mm:think>" in text
+        or not _THINK_TAG_RE.search(text)
+    ):
         return text
     calls = ToolCallStreamFilter(tokenizer, tools=tools)
     first_open = text.find("<think>")
-    last_close = text.rfind("</think>")
+    last_close = max((m.start() for m in _THINK_CLOSE_RE.finditer(text)), default=-1)
     cache: dict[Any, Any] = {}
     parts: list[str] = []
     copied = pos = 0
     first_call = len(text)
     while found := calls._find_start_envelope(text, pos, cache):
         index, consume_len, close = found
-        thought = text.find("<think>", pos, index)
-        if 0 <= thought < last_close:
-            pos = text.find("</think>", thought) + len("</think>")
+        thought = _THINK_OPEN_RE.search(text, pos, index)
+        if thought and thought.start() < last_close:
+            pos = _THINK_CLOSE_RE.search(text, thought.end()).end()
             continue
         start = index + consume_len
         span: tuple[int, int] | None
@@ -4371,6 +4403,8 @@ def mask_call_think_tags(
         tags = list(_THINK_TAG_RE.finditer(text, index, pos))
         if not tags:
             continue
+        if any(match[2] != "think" for match in tags):
+            break
         if tags[0][1] and not (thinking_removed or 0 <= first_open < index):
             break
         depth = 0
@@ -4388,10 +4422,18 @@ def mask_call_think_tags(
             call.function.arguments.count(_MASKED_LT) for call in parsed or ()
         ):
             break
+        _, plain = parse_tool_calls(
+            _THINK_BLOCK_RE.sub("", text[index:pos]), tokenizer, tools
+        )
+        if [_tagged_names_and_untagged_text(call) for call in plain or ()] != [
+            _tagged_names_and_untagged_text(call) for call in parsed or ()
+        ]:
+            break
         parts += text[copied:index], masked
         copied = pos
     masked = "".join(parts) + text[copied:]
-    rest = re.sub(r"<think>.*?</think>", "", masked[first_call:], flags=re.DOTALL)
+    rest = normalize_think_tags(masked[first_call:])
+    rest = re.sub(r"<think>.*?</think>", "", rest, flags=re.DOTALL)
     # An unpaired close tag may end reasoning that holds the first call.
     return text if "</think>" in rest else masked
 
@@ -4406,17 +4448,20 @@ def extract_thinking_outside_calls(
     leading_only: bool = False,
 ) -> tuple[str, str]:
     """Run ``extract_thinking`` but keep think tags inside tool-call arguments."""
+    masked = text
     if not leading_only:
-        text = normalize_think_tags(text)
-        if start_in_thinking and not text.lstrip().startswith("<think>"):
+        opened = normalize_think_tags(text).lstrip().startswith("<think>")
+        if start_in_thinking and not opened:
             text = "<think>" + text
-        text = mask_call_think_tags(text, tokenizer, tools, truncated=truncated)
+        masked = mask_call_think_tags(text, tokenizer, tools, truncated=truncated)
     thinking, content = extract_thinking(
-        text,
+        masked,
         truncated=truncated,
         start_in_thinking=start_in_thinking,
         leading_only=leading_only,
     )
+    if _MASK_CHAR in text:
+        return thinking, content
     return thinking.replace(_MASKED_LT, "<"), content.replace(_MASKED_LT, "<")
 
 

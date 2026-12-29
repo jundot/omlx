@@ -4969,13 +4969,28 @@ async def test_qwen_length_cut_call_reports_length(api, raw, calls):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
-@pytest.mark.parametrize("value", ["a <think>b</think> c", "split('</think>')"])
-async def test_think_tags_in_closed_call_reach_arguments_once(api, value):
-    raw = f"<think>Plan.</think>{_RECOVERY_CALL.replace('hello', value)}"
-    events = await _recovery_stream(raw, api)
+@pytest.mark.parametrize(
+    "plan,values,contents",
+    [
+        ("Plan.", ["a <think>b</think> c"], ["a <think>b</think> c"]),
+        ("Plan.", ["split('</think>')"], ["split('</think>')"]),
+        ("Plan.", ["", "<think></think>"], ["", "<think></think>"]),
+        (_RECOVERY_CALL, ["hel<think>x</think>lo"], ["hel<think>x</think>lo"]),
+        ("Plan.", ["a<think:opensource>b</think:opensource>c"], ["ac"]),
+        ("Plan.", ["a <\ue000 b"], ["a <\ue000 b"]),
+    ],
+    ids=["pair", "lone_close", "same_text", "quoted_call", "variant", "mask_char"],
+)
+async def test_think_tags_in_closed_call_reach_arguments_once(
+    api, plan, values, contents
+):
+    calls = "".join(_RECOVERY_CALL.replace("hello", value) for value in values)
+    events = await _recovery_stream(f"<think>{plan}</think>{calls}", api)
 
-    calls = _recovery_calls(events, api)
-    assert [json.loads(call["arguments"]) for call in calls] == [{"content": value}]
+    assert [
+        json.loads(call["arguments"])["content"]
+        for call in _recovery_calls(events, api)
+    ] == contents
 
 
 _CUT_CALL = "<tool_call><function=write><parameter=content>hello"

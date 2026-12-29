@@ -7294,16 +7294,7 @@ async def stream_chat_completion(
                             yield event
                             continue
 
-                        # The live parser cuts think tags out of arguments.
-                        if segment.kind != "envelope" or (
-                            segment.text not in accumulated_text
-                            and mask_call_think_tags(
-                                accumulated_text,
-                                engine.tokenizer,
-                                kwargs.get("tools"),
-                            )
-                            != accumulated_text
-                        ):
+                        if segment.kind != "envelope":
                             stream_tool_sequence_safe = False
                             continue
                         _, completed_calls, _ = parse_qwen_tool_calls(
@@ -7323,6 +7314,21 @@ async def stream_chat_completion(
                             stream_tool_sequence_safe = False
                             continue
                         if not stream_tool_sequence_safe:
+                            continue
+                        # The live parser cuts think tags out of arguments.
+                        end = segment.start + len(segment.text)
+                        raw_start = thinking_parser.input_offset(segment.start)
+                        raw_end = thinking_parser.input_offset(end - 1) + 1
+                        raw = accumulated_text[raw_start:raw_end]
+                        if raw != segment.text and raw != mask_call_think_tags(
+                            raw,
+                            engine.tokenizer,
+                            kwargs.get("tools"),
+                            thinking_removed=(
+                                accumulated_text.find("<think>", 0, raw_start) >= 0
+                            ),
+                        ):
+                            stream_tool_sequence_safe = False
                             continue
                         for tc in completed_calls:
                             index = len(streamed_tool_calls)

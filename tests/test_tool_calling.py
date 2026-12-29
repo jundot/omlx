@@ -5489,6 +5489,53 @@ def test_think_tags_in_ambiguous_calls_stay_reasoning(
     assert [json.loads(c.function.arguments)["content"] for c in calls] == contents
 
 
+def test_think_block_between_parameters_stays_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = SimpleNamespace(has_tool_calling=False)
+    raw = (
+        f"{_WRITE_OPEN}a</parameter><think>b</think>"
+        "<parameter=path>c</parameter></function></tool_call>"
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == "b"
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a", "path": "c"}
+    ]
+
+
+def test_think_tags_split_over_two_arguments_stay_in_both(final_qwen_parser):
+    tok, tools = final_qwen_parser
+    raw = (
+        f"{_WRITE_OPEN}a <think> b</parameter>"
+        "<parameter=path>c </think> d</parameter></function></tool_call>"
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == ""
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a <think> b", "path": "c </think> d"}
+    ]
+
+
+def test_think_block_before_gemma4_argument_name_stays_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.gemma4")
+    raw = (
+        '<|tool_call>call:write{<think>b</think>content:<|"|>a<|"|>,'
+        'path:{<think>c</think>name:<|"|>d<|"|>}}<tool_call|>'
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == "b\nc"
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a", "path": {"name": "d"}}
+    ]
+
+
 _JSON_CALL = '<tool_call>{"name": "write", "arguments": {}}</tool_call>'
 _BROKEN_JSON_CALL = _JSON_CALL.replace("}}", "}]")
 
