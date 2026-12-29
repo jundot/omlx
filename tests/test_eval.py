@@ -3,7 +3,6 @@
 
 import asyncio
 import os
-import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,10 +16,14 @@ from omlx.eval.hellaswag import HellaSwagBenchmark
 from omlx.eval.humaneval import _execute_with_tests as humaneval_execute
 from omlx.eval.jmmlu import JMMLUBenchmark
 from omlx.eval.kmmlu import KMMLUBenchmark
-from omlx.eval.livecodebench import LiveCodeBenchBenchmark, _extract_code
+from omlx.eval.livecodebench import (
+    LiveCodeBenchBenchmark,
+    _execute_code,
+    _extract_code,
+)
 from omlx.eval.mbpp import _execute_with_tests as mbpp_execute
 from omlx.eval.mmlu import MMLUBenchmark, _parse_choices
-from omlx.eval.sandbox import limited_python_command
+from omlx.eval.sandbox import run_limited_python
 from omlx.eval.truthfulqa import TruthfulQABenchmark
 
 
@@ -340,14 +343,19 @@ class TestLiveCodeBench:
             "if __name__ == '__main__':\n"
             "    print(resource.getrlimit(resource.RLIMIT_CPU)[0], sys.stdin.read())\n"
         )
-        result = subprocess.run(
-            limited_python_command(str(script), 1 << 30, 7),
-            input="x",
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        result = run_limited_python(str(script), 1 << 30, 7, timeout=30, input="x")
         assert result.stdout.split() == ["7", "x"], result.stderr
+
+    def test_sandbox_caps_output_size(self, tmp_path):
+        script = tmp_path / "s.py"
+        script.write_text("while True:\n    print('x' * 80)\n")
+        limit = 32 * 1024 * 1024
+        result = run_limited_python(str(script), limit, 15, timeout=10)
+        assert result.returncode != 0
+        assert len(result.stdout) == limit
+
+    def test_sandbox_normalizes_newlines(self):
+        assert _execute_code(r"print('a\r\nb')") == ("a\nb\n", True, "")
 
 
 @pytest.fixture
@@ -375,6 +383,51 @@ def test_code_graders_do_not_inherit_stdin(unusable_stdin):
         "def add(a, b):\n    return a + b", ["assert add(1, 2) == 3"], ""
     )
     assert passed is True, error
+
+
+@pytest.mark.parametrize(
+    ("module_name", "run"),
+    [
+        (
+            "omlx.eval.humaneval",
+            lambda code: humaneval_execute(
+                code,
+                "def check(candidate):\n    assert candidate() == 64",
+                "candidate",
+            ),
+        ),
+        (
+            "omlx.eval.mbpp",
+            lambda code: mbpp_execute(code, ["assert candidate() == 64"], ""),
+        ),
+        (
+            "omlx.eval.livecodebench",
+            lambda code: _execute_code(code, "64\n")[1:],
+        ),
+    ],
+)
+def test_code_graders_enforce_memory_limit(module_name, run, monkeypatch):
+    monkeypatch.setattr(f"{module_name}.EXEC_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
+    monkeypatch.setattr(f"{module_name}.EXEC_TIMEOUT_SECONDS", 1)
+    code = (
+        "def check_mem():\n"
+        "    data = bytearray(64 * 1024 * 1024)\n"
+        "    for i in range(0, len(data), 4096):\n"
+        "        data[i] = 1\n"
+        "    return 64\n"
+        "\n"
+        "def candidate():\n"
+        "    return 64\n"
+        "\n"
+        "check_mem()\n"
+    )
+    for tail, shape in (
+        ("", "immediate exit"),
+        ("while True:\n    pass\n", "busy loop"),
+    ):
+        passed, error = run(code + tail)
+        assert passed is False, (shape, error)
+        assert error.startswith("Memory limit exceeded (32 MiB)\n"), (shape, error)
 
 
 # --- HumanEval Tests ---

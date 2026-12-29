@@ -1793,7 +1793,7 @@
   "bench.config.single_request": "单请求测试",
   "bench.config.generation_hint": "生成长度：128 Token（固定）",
   "bench.config.ane_aligned_prompt": "ANE 对齐提示词（+1 Token）",
-  "bench.config.ane_aligned_prompt_hint": "运行 PP4097/8193 等，使预填充包含正好 2,048 Token 的块。这些诊断结果保留在本地。",
+  "bench.config.ane_aligned_prompt_hint": "用于查看已启用 ANE 加速的模型的最高预填充速度。每个单请求测试增加 1 个 Token，使 PP4096 以 PP4097 运行，并填满两个完整的 2,048 Token ANE 块。",
   "bench.config.batch_tests": "连续批处理测试",
   "bench.config.batch_hint": "批处理测试使用 PP1024 / TG128",
   "bench.config.run_button": "运行基准测试",

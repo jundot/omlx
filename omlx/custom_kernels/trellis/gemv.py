@@ -374,6 +374,11 @@ _PART_OUTPUT = {
 }
 
 
+def part_output(parts: int, row: str, total: str) -> str:
+    """Metal output pointer expression for ``parts`` (2..4) stacked sibling matrices."""
+    return _PART_OUTPUT[parts].replace("prow + mt", row).replace("RT", total)
+
+
 def replace_once(source: str, old: str, new: str) -> str:
     """``source`` with ``new`` in place of ``old``, which must occur exactly once."""
     count = source.count(old)
@@ -505,7 +510,7 @@ class DenseDecode:
             threadgroup=(256, 1, 1),
             output_shapes=[(rows * self.n + 2 * floats,)],
             output_dtypes=[mx.bfloat16],
-            init_value=0 if floats else None,
+            init_value=0 if floats or live_rows.active(rows) else None,
         )
         lead = x.shape[:-1]
         return [

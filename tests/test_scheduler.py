@@ -38,9 +38,11 @@ from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
-from omlx.lora_adapters import MultiLoRALinear
+from omlx.lora_adapters import AdapterSwitch
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -2402,6 +2404,30 @@ class TestSchedulerQueryMethods:
         # A second step must not re-fire the retired request.
         scheduler.step()
         assert len(calls) == 1
+
+    def test_kept_turn_cache_is_released_after_ten_idle_minutes(
+        self, mock_model, mock_tokenizer, monkeypatch
+    ):
+        now = 1000.0
+        monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: now)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        request = Request(
+            request_id="turn", prompt="Hello", sampling_params=SamplingParams()
+        )
+        live = KVCache()
+        live.update_and_fetch(mx.zeros((1, 1, 2, 4)), mx.zeros((1, 1, 2, 4)))
+        scheduler._keep_turn_cache({"turn"}, request, [1, 2], [{}], [live])
+
+        now += 599
+        assert scheduler.has_requests() is False
+        scheduler.step()
+        assert scheduler.holds_kept_turn_cache is True
+
+        now += 1
+        assert scheduler.has_requests() is True
+        scheduler.step()
+        assert scheduler.holds_kept_turn_cache is False
+        assert scheduler.has_requests() is False
 
     def test_get_num_waiting(self, mock_model, mock_tokenizer):
         """Test get_num_waiting() returns correct count."""
@@ -4817,6 +4843,79 @@ class TestSchedulerRotatingBlockAlignment:
             scheduler._cleanup_finished({"r"})
 
         assert ",".join(order) == expected
+
+    def test_async_store_cache_worker_releases_buffer_lock_between_blocks(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        ssd_manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=16 * 1024 * 1024,
+            hot_cache_max_bytes=16 * 1024 * 1024,
+        )
+        paged_manager = PagedCacheManager(
+            block_size=4,
+            max_blocks=16,
+            initial_blocks=16,
+            model_name="test-model",
+        )
+        scheduler.paged_cache_manager = paged_manager
+        scheduler.block_aware_cache = BlockAwarePrefixCache(
+            model=mock_model,
+            paged_cache_manager=paged_manager,
+            paged_ssd_cache_manager=ssd_manager,
+        )
+        keys = mx.ones((1, 2, 8, 16), dtype=mx.bfloat16)
+        values = mx.ones((1, 2, 8, 16), dtype=mx.bfloat16)
+        mx.eval(keys, values)
+        cache_to_store = [
+            {
+                "state": (keys, values),
+                "meta_state": (),
+                "cache_type": "KVCache",
+                "class_name": "KVCache",
+            }
+        ]
+
+        entered_put = threading.Event()
+        release_put = threading.Event()
+        original_put = ssd_manager._hot_cache_put
+
+        def gated_put(block_hash: bytes, entry: dict) -> None:
+            if not entered_put.is_set():
+                entered_put.set()
+                assert release_put.wait(timeout=5.0)
+            original_put(block_hash, entry)
+
+        try:
+            with patch.object(ssd_manager, "_hot_cache_put", side_effect=gated_put):
+                worker = threading.Thread(
+                    target=scheduler._async_store_cache_worker,
+                    args=(
+                        "req-lock-scope",
+                        [1, 2, 3, 4, 5, 6, 7, 8],
+                        cache_to_store,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+                worker.start()
+                assert entered_put.wait(timeout=5.0)
+                acquired = metal_sync._mx_buffer_access_lock.acquire(blocking=False)
+                if acquired:
+                    metal_sync._mx_buffer_access_lock.release()
+                release_put.set()
+                worker.join(timeout=5.0)
+
+            assert not worker.is_alive()
+            assert acquired is True
+            assert ssd_manager.get_stats().saves == 2
+        finally:
+            ssd_manager.close()
 
     def test_cleanup_finished_skips_clear_cache_when_no_finished(
         self, mock_model, mock_tokenizer
@@ -9998,10 +10097,12 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
 class _AdapterMarkerModel(nn.Module):
     def __init__(self):
         super().__init__()
+        self.projection = nn.Identity()
+
+    def adapter_switch(self):
         one = mx.ones((1, 1))
-        self.projection = MultiLoRALinear(
-            nn.Identity(), {"tone": (one, one), "style": (one, 3 * one)}
-        )
+        pairs = {"tone": (one, one), "style": (one, 3 * one)}
+        return AdapterSwitch(self, list(pairs), [(self, "projection", pairs)], [])
 
     def make_cache(self):
         return [KVCache()]
@@ -10030,7 +10131,7 @@ class TestSchedulerAdapterGrouping:
         def make(**config):
             model = _AdapterMarkerModel()
             scheduler = Scheduler(model, mock_tokenizer, SchedulerConfig(**config))
-            scheduler._lora_wrappers = [model.projection]
+            scheduler._lora_switch = model.adapter_switch()
             schedulers.append(scheduler)
             return scheduler
 
@@ -10066,7 +10167,7 @@ class TestSchedulerAdapterGrouping:
         scheduled, _ = scheduler._schedule_waiting()
         assert [r.request_id for r in scheduled] == ["a", "b"]
         assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
-        assert scheduler.model.projection.active == "tone"
+        assert scheduler.model.projection(mx.ones((1, 1))).item() == 2
 
     def test_unloaded_adapter_only_rejects_its_own_request(self, make_scheduler):
         scheduler = make_scheduler()

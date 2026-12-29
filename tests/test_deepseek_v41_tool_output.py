@@ -23,12 +23,15 @@ CALL = (
 )
 
 
-def replay(text, split, prefilled=False, finish_reason=None):
+TOOLS = [{"type": "function", "function": {"name": "get"}}]
+
+
+def replay(text, split, prefilled=False, finish_reason=None, tools=TOOLS):
     chunks = [text[:split], text[split:]]
     tokenizer = Tokenizer(dict(enumerate(chunks)))
     factory = detect_output_parser("v41", tokenizer, {"model_type": "deepseek_v41"})
     assert factory.kind == "deepseek_v41"
-    session = factory.create_session(tokenizer)
+    session = factory.create_session_with_tools(tokenizer, tools)
     if prefilled:
         session.notify_prefilled_thought()
     output = []
@@ -74,6 +77,30 @@ def test_incomplete_or_invalid_envelope_does_not_stop(text):
         assert visible == text, split
         assert not any(stops), split
         assert not final.tool_calls
+
+
+@pytest.mark.parametrize("opener", ["<｜DSML｜ invoke>", Tokenizer.tool_call_start])
+def test_repeated_openers_are_recovered_only_when_the_reply_ends_there(opener):
+    call = CALL.replace("\n", f"\n{opener}\n{opener}\n", 1)
+    call = call.replace("서울", "<think>서울")
+    for split in range(len(call) + 1):
+        visible, _, final = replay(call + "\n", split, finish_reason="stop")
+        assert visible == "", split
+        assert final.finish_reason == "tool_calls"
+        assert [json.loads(c["arguments"]) for c in final.tool_calls] == [
+            {"city": "<think>서울"}
+        ]
+        for text, reason, tools in (
+            (call + "\nDone.", "stop", TOOLS),
+            (call, "length", TOOLS),
+            (call, "stop", None),
+            (call.replace('string="true"', 'string="bad"'), "stop", TOOLS),
+        ):
+            visible, stops, final = replay(
+                text, split, finish_reason=reason, tools=tools
+            )
+            assert visible == text, split
+            assert not any(stops) and not final.tool_calls, split
 
 
 def test_http_extraction_does_not_promote_reasoning_calls():

@@ -1793,7 +1793,7 @@
   "bench.config.single_request": "Test a richiesta singola",
   "bench.config.generation_hint": "Lunghezza della generazione: 128 token (fissa)",
   "bench.config.ane_aligned_prompt": "Prompt allineati ad ANE (+1 token)",
-  "bench.config.ane_aligned_prompt_hint": "Esegue PP4097/8193/ecc. affinché il prefill contenga blocchi esatti da 2048 token. Questi risultati diagnostici restano in locale.",
+  "bench.config.ane_aligned_prompt_hint": "Mostra la velocità massima di prefill dei modelli con l'accelerazione ANE attiva. Aggiunge un token a ogni test a richiesta singola, così PP4096 viene eseguito come PP4097 e riempie due blocchi ANE interi da 2048 token.",
   "bench.config.batch_tests": "Test di batching continuo",
   "bench.config.batch_hint": "I test batch usano PP1024 / TG128",
   "bench.config.run_button": "Esegui benchmark",

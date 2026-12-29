@@ -147,6 +147,7 @@ def _custom_kernel_build_kwargs() -> dict:
                     f"{quant}/mxfp8_qmv.cpp",
                     f"{quant}/oq_a8.cpp",
                     f"{quant}/row_reads.cpp",
+                    f"{quant}/tensor_bytes.cpp",
                     f"{quant}/ane/ane_hybrid.mm",
                 ],
                 include_dirs=[quant, shared],

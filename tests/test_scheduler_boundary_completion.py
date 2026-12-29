@@ -947,6 +947,7 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     try:
         _run_through_scheduler(scheduler, document, len(document) - 1, "store")
         assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        scheduler._kept_turn_cache = None
         cached = Request(
             request_id="cached",
             prompt=document[:12] + [30, 31],

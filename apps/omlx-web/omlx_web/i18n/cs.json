@@ -1793,7 +1793,7 @@
   "bench.config.single_request": "Testy jednotlivých požadavků",
   "bench.config.generation_hint": "Délka generování: 128 tokenů (pevná)",
   "bench.config.ane_aligned_prompt": "Prompty zarovnané na ANE (+1 token)",
-  "bench.config.ane_aligned_prompt_hint": "Upraví velikost na PP4097/8193/... aby prefill obsahoval přesné bloky po 2 048 tokenech. Tyto diagnostické výsledky se nezveřejňují.",
+  "bench.config.ane_aligned_prompt_hint": "Ukazuje nejvyšší rychlost prefillu u modelů se zapnutou akcelerací ANE. Ke každému testu jednoho požadavku přidá jeden token, takže PP4096 běží jako PP4097 a zaplní dva celé ANE bloky po 2 048 tokenech.",
   "bench.config.batch_tests": "Testy Continuous Batching",
   "bench.config.batch_hint": "Paralelní testy používají PP1024 / TG128",
   "bench.config.run_button": "Spustit benchmark",
