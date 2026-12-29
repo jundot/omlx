@@ -6210,6 +6210,19 @@ class Scheduler:
 
         # The minimum chunk must not enlarge a short tail or boundary slice.
         n = min(requested, n)
+        default_step = self.config.prefill_step_size
+        if n < default_step < requested:
+            default_step_charge = self._predicted_chunk_transient(
+                default_step, kv_len, gathered_core=gathered_core
+            )
+            tracker = self._prefill_transient_tracker
+            measured_width = tracker.last_n_tokens_for(gathered_core)
+            if measured_width > default_step:
+                default_step_charge = max(
+                    default_step_charge, tracker.last_delta_bytes_for(gathered_core)
+                )
+            if measured_width > 0 and current + default_step_charge <= target:
+                n = default_step
 
         n = self._snap_chunk_size(n, requested)
 

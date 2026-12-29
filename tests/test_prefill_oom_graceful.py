@@ -169,6 +169,7 @@ def _throttle_ctx(
         _PREFILL_TRANSIENT_SAFETY=Scheduler._PREFILL_TRANSIENT_SAFETY,
         _last_mlx_active_memory_bytes=0,
         _pool_release=None,
+        config=SimpleNamespace(prefill_step_size=2048),
     )
     # Bind the real helper methods so the stand-in behaves like a Scheduler.
     ns._snap_chunk_size = Scheduler._snap_chunk_size.__get__(ns, Scheduler)
@@ -219,7 +220,7 @@ def test_adaptive_throttle_probe_neither_pauses_nor_notifies():
     ns._fake_current = 50 * _GB
     request = SimpleNamespace(prefill_eviction_retries=0)
     ns.requests = {"r": request}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -238,7 +239,7 @@ def test_adaptive_throttle_requests_eviction_before_shrinking():
     ns._fake_current = 50 * _GB
     request = SimpleNamespace(prefill_eviction_retries=0)
     ns.requests = {"r": request}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -313,6 +314,36 @@ def test_throttle_shrinks_big_chunk_from_low_baseline():
     assert n >= ns._prefill_min_chunk_tokens
     # The chosen chunk's predicted peak must fit under the sizing target.
     assert current + _per_token(bpt) * n <= target + _per_token(bpt)
+
+
+@pytest.mark.parametrize("current_gb", [30, 35])
+def test_wide_chunk_is_not_cut_below_a_default_step_that_fits(current_gb):
+    hard = 40 * _GB
+    current = current_gb * _GB
+    headroom = int(hard * Scheduler._PREFILL_HEADROOM_SAFETY) - current
+    bpt = headroom / 2560 / Scheduler._PREFILL_TRANSIENT_SAFETY
+    ns = _throttle_ctx(current=current, hard=hard, samples_bpt=bpt)
+    ns._fake_current = current
+    assert _call(ns, 8192, kv_len=5000) == 2048
+
+
+@pytest.mark.parametrize(("over", "expected"), [(0, 2048), (1, 1024)])
+def test_default_step_after_a_wide_chunk_is_charged_its_whole_growth(over, expected):
+    ns = _throttle_ctx(current=0, hard=40 * _GB)
+    ns._fake_current = 30 * _GB
+    headroom = Scheduler._prefill_peak_target(ns) - ns._fake_current
+    ns._prefill_transient_tracker.update(4096, headroom + over)
+    assert _call(ns, 4096) == expected
+
+
+def test_first_wide_chunk_of_a_model_keeps_the_tier():
+    ns = _throttle_ctx(current=0, hard=40 * _GB)
+    ns._fake_current = 30 * _GB
+    headroom = Scheduler._prefill_peak_target(ns) - ns._fake_current
+    ns._predicted_chunk_transient = lambda n, *_, **__: headroom * n // 2560
+    assert _call(ns, 4096) == 1024
+    ns._prefill_transient_tracker.update(1024, 1)
+    assert _call(ns, 4096) == 2048
 
 
 def test_throttle_floors_at_min_chunk_when_over_ceiling():
@@ -732,11 +763,10 @@ def test_flat_overhead_throttle_keeps_the_chunk_its_prediction_fits():
     assert 4096 <= fits < 8192
     assert _call(ns, 8192, gathered_core=True) == fits
 
-    # A model sized by its EWMA keeps the tier at the same usage.
     per_token = (target - ns._fake_current) / 4096 / Scheduler._PREFILL_TRANSIENT_SAFETY
     generic = _throttle_ctx(current=0, hard=hard, samples_bpt=per_token)
     generic._fake_current = ns._fake_current
-    assert _call(generic, 8192) <= Scheduler._PREFILL_STEP_TIERS[0]
+    assert _call(generic, 8192) == generic.config.prefill_step_size
 
 
 def test_qwen4_released_overhead_does_not_shrink_chunks_to_the_floor():
@@ -873,7 +903,7 @@ def test_adaptive_throttle_charges_recently_reclaimed_footprint():
     ns._prefill_headroom_safety = 110.23 / 119.17
     ns._fake_current = 97.23 * _GB
     ns.requests = {}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -2807,7 +2837,7 @@ def _pause_ctx(releasable, running=()):
     request = SimpleNamespace(prefill_eviction_retries=0, prefill_offload_pauses=0)
     ns.requests = {"r": request}
     ns.running = {rid: object() for rid in running}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns.moe_offload_releasable = lambda: releasable[0]
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
