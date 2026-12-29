@@ -91,6 +91,8 @@ DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. *
 - **The link matters more.** The checks warn below 5 GbE. **Auto** measures the link and what each layer sends, uses fewer layers on a slow link, and keeps a prompt on this Mac when the transfer alone would take longer than prefilling here.
 - **A direct Ethernet cable** to the helper is used when it is faster than the network both machines share. It needs no addresses (the helper is reached at its IPv6 link-local address), but discovery and pairing run on the shared network, so the helper stays on it too.
 
+The CUDA helper supports oQh v2 trellis-coded routed experts for Inkling 2 Small (`inkling2`). The Mac helper does not load oQh checkpoints.
+
 Setup:
 
 1. On the machine with the NVIDIA GPU, start the helper with Docker. The Cluster tab shows the commands for Linux, Windows and DGX Spark under **Add a PC with an NVIDIA GPU**; building from source is described in the helper's README.

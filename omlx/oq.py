@@ -11144,11 +11144,12 @@ def _iter_streamed_layer_blocks(
         mode = _load_streamed_block_weights(block, items, layer_idx)
         del items
         mx.eval(block.parameters())
+        mlp_name = type(getattr(block, "mlp", None)).__name__
         is_moe = bool(
             getattr(
                 block,
                 "is_moe_layer",
-                "SparseMoeBlock" in type(getattr(block, "mlp", None)).__name__,
+                "SparseMoeBlock" in mlp_name or mlp_name == "Inkling2MoE",
             )
         )
         logger.debug(

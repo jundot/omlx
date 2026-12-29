@@ -11637,6 +11637,16 @@ class TestInkling2OQ:
                 streamed[key].in_sum2, entry.in_sum2, rtol=1e-5, atol=1e-6
             )
 
+    def test_streamed_layer_moe_flag_recognizes_inkling2(self, inkling2_source):
+        config = json.loads((inkling2_source / "config.json").read_text())
+        layers = oq._iter_streamed_layer_blocks(inkling2_source, config)
+        try:
+            _, block, is_moe = next(layers)
+            assert type(block.mlp).__name__ == "Inkling2MoE"
+            assert is_moe is True
+        finally:
+            layers.close()
+
     def test_streamed_sensitivity_matches_resident(self, inkling2_source, monkeypatch):
         tokens = mx.array(
             np.random.default_rng(2).integers(1, 120, (2, 12)), mx.int32

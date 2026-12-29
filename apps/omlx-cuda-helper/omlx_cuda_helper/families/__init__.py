@@ -27,7 +27,7 @@ FAMILIES: dict[str, Family] = {
     "glm5_next": Family(1, "omlx_cuda_helper.families.glm5_next", (1, 2), streams=True),
     "deepseek_v41": Family(1, "omlx_cuda_helper.families.deepseek_v41", oqh=(1, 2)),
     "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5", (1, 2), streams=True),
-    "inkling2": Family(1, "omlx_cuda_helper.families.inkling2"),
+    "inkling2": Family(1, "omlx_cuda_helper.families.inkling2", (2,)),
     "muse_glimmer": Family(1, "omlx_cuda_helper.families.muse_glimmer", streams=True),
 }
 
