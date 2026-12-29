@@ -47,8 +47,8 @@ _STATS_EPS = 1e-6
 # Below the token floor the fallbacks are cheap and 2-pass blocks get too few tokens.
 _FUSED_MULTIROW_MAX_Q_ROWS = 4
 _FUSED_MULTIROW_MIN_TOKENS = 2048
-PACKED_DECODE_BITS = (2.5, 3, 3.5, 6)
-# mlx-vlm uses 32 simdgroups for single-pass decode, then these block counts.
+_PACKED_DECODE_BITS = (2.5, 3, 3.5, 6)
+# mlx-vlm: decode_attention splits the KV into these block counts by token count.
 _DECODE_SPLITS = ((2048, 32), (8192, 64), (32768, 128), (65536, 256))
 _MAX_DECODE_BLOCKS = 512
 
@@ -77,8 +77,7 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
 
     def unpack(bits, prefix, codebook, misaligned):
         if elems_per_lane * bits == 12:
-            # Two adjacent lanes share three bytes. Each lane needs exactly
-            # two bytes, starting at bit 0 or 4, even at the end of a head.
+            # Invariant: a 12-bit lane spans exactly two bytes, from bit 0 or 4.
             word = f"({prefix}b[0] | ({prefix}b[1] << 8))"
             return f"uint codes_{prefix} = {word} >> {prefix}_bit_off;\n" + "\n".join(
                 f"{prefix}_el[{i}] = {codebook}[(codes_{prefix} >> {i * bits}) & {(1 << bits) - 1}u];"
@@ -229,7 +228,7 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
 def _fused_multirow_mse_attention(
     real_cache, queries, keys_state, values_state, scale, total, starts=None
 ):
-    """Run MTP verify or left-padded decode through the fused multi-row kernel.
+    """Run MTP verify attention through the fused multi-row kernel.
 
     Rows run in groups of ``_FUSED_MULTIROW_MAX_Q_ROWS``, each over the same
     packed buffers with its own causal end, so a wide verify window never
@@ -887,7 +886,7 @@ def _padded_mse_attention(real_cache, queries, keys, values, scale, starts):
     out = _mma_mse_attention(real_cache, queries, keys, values, scale, starts=starts)
     if out is not None or queries.shape[2] != 1:
         return out
-    if real_cache.bits not in PACKED_DECODE_BITS:
+    if real_cache.bits not in _PACKED_DECODE_BITS:
         return None
     from ..turboquant_kv import _state_length
 
@@ -1045,7 +1044,7 @@ def apply_turboquant_attention_patch() -> bool:
     ) -> mx.array:
         from mlx_vlm.turboquant import TurboQuantKVCache as _TQCache
 
-        from ..turboquant_kv import BatchTurboQuantKVCache, _decode_padding, _state_length
+        from ..turboquant_kv import BatchTurboQuantKVCache, _state_length
 
         # Detect underlying TQ cache (may be wrapped by proxy objects)
         real_cache = cache
@@ -1094,9 +1093,7 @@ def apply_turboquant_attention_patch() -> bool:
                 if result is not None:
                     return result
             if queries.shape[-2] == 1 and type(real_cache) is BatchTurboQuantKVCache:
-                # Keep the singleton reduction order across joins and leaves.
-                # Only a known padding mask can be replaced by row starts.
-                starts = _decode_padding(mask)
+                starts = real_cache.decode_padding(mask)
                 if mask is None and queries.shape[0] == 1:
                     starts = mx.zeros((1,), dtype=mx.int32)
                 if starts is not None:
