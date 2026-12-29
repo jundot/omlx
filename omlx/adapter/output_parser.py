@@ -1573,6 +1573,11 @@ def detect_output_parser(
             create_session=lambda session_tokenizer: DeepSeekV41OutputParserSession(
                 session_tokenizer, model_path=session_model_path
             ),
+            create_session_with_tools=lambda session_tokenizer, tools: (
+                DeepSeekV41OutputParserSession(
+                    session_tokenizer, model_path=session_model_path, tools=tools
+                )
+            ),
             stop_token_ids=set(),
             protocol_marker_texts=("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
         )

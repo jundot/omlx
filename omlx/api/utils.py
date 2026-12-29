@@ -39,6 +39,7 @@ _NATIVE_REASONING_MODEL_TYPES = {
     "hy_v4_vl",
     "hy_v4_flash",
     "mistral_large5",
+    "nemochonk",
 }
 
 

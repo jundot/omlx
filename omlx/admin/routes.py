@@ -317,9 +317,9 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
-    fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
     causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
     dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
+    fused_down = dual_ane and bool(settings.get("qwen35_ane_prefill_fused_down"))
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
     gdn = settings.get("qwen35_ane_prefill_gdn", True)
@@ -2532,7 +2532,7 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
-    if model_type == "mistral_large5":
+    if model_type in ("mistral_large5", "nemochonk"):
         return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"

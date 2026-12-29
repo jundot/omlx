@@ -1031,6 +1031,26 @@ async def test_qwen_ane_prefill_allows_fused_down_at_half_fraction():
 
 
 @pytest.mark.asyncio
+async def test_qwen_ane_prefill_ignores_fused_down_limits_on_single_ane():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen3_5"
+    settings = ModelSettings()
+
+    await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            qwen35_ane_prefill_fused_down=True,
+            qwen35_ane_prefill_dual_ane=False,
+            qwen35_ane_prefill_cpu_enabled=True,
+        ),
+    )
+
+    assert settings.qwen35_ane_prefill_fused_down is True
+    assert settings.qwen35_ane_prefill_dual_ane is False
+
+
+@pytest.mark.asyncio
 async def test_qwen_ane_prefill_rejects_other_model_families():
     pool, entry = _failed_pool()
     entry.config_model_type = "gemma4"

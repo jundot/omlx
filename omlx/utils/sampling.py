@@ -530,6 +530,22 @@ def make_no_repeat_ngram_processor(
     return no_repeat_ngram_processor
 
 
+def make_presence_penalty_processor(
+    penalty: float, prompt_length: int
+) -> Callable[[mx.array, mx.array], mx.array]:
+    """Lower every token generated so far once, leaving out the prompt."""
+
+    def presence_penalty_processor(tokens: mx.array, logits: mx.array) -> mx.array:
+        output = tokens[prompt_length:]
+        if len(output) == 0:
+            return logits
+        seen = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
+        seen[output] = True
+        return mx.where(seen, logits - penalty, logits)
+
+    return presence_penalty_processor
+
+
 def make_logit_bias_processor(
     logit_bias: dict[int, float],
 ) -> Callable[[mx.array, mx.array], mx.array]:

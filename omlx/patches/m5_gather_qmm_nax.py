@@ -2356,8 +2356,7 @@ def sorted_gather_qmm_swiglu_oai(
 
 
 _SPLIT_AFFINE_PLAN = Plan(_SCHED_SEG, 64, 64, 0, 0)
-# Retain the existing gather for affine 4-bit g128, which regressed on short runs.
-_SPLIT_AFFINE_GROUPS = {2: (64,), 3: (64,), 4: (32, 64), 8: (32, 64, 128)}
+_SPLIT_AFFINE_GROUPS = {2: (64,), 3: (64,), 4: (32, 64, 128), 8: (32, 64, 128)}
 
 
 def _check_split_affine(key):
