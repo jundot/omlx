@@ -131,6 +131,7 @@ def draft(batch, jobs):
         else:
             layer.prepare(right_padding=padding)
     positions = mx.array(sizes)[:, None, None] - 1
+    narrow = bg._draft_candidates_kwargs(batch.model)
     if head_prenorm or head_clone:
         # HC heads return raw recurrent hidden separately from projected logits.
         all_logits, raw_hidden = batch.model.mtp_forward(
@@ -142,7 +143,7 @@ def draft(batch, jobs):
         head = host.mtp(hidden, tokens, host.model.embed_tokens, cache)
         selected = mx.take_along_axis(head, positions, axis=1)
         if getattr(host, "_omlx_mtp_head_hidden_normed", False):
-            logits = host._project_mtp_draft_logits(selected)
+            logits = host._project_mtp_draft_logits(selected, **narrow)
         elif host.args.tie_word_embeddings:
             logits = host.model.embed_tokens.as_linear(selected)
         else:
@@ -166,7 +167,7 @@ def draft(batch, jobs):
         acceptance.append(accept_lp)
         if index + 1 < depth:
             logits, selected = batch.model.mtp_forward(
-                selected, token[:, None], chain_cache, return_hidden=True
+                selected, token[:, None], chain_cache, return_hidden=True, **narrow
             )
     result = mx.stack(drafted, axis=1)
     mx.async_eval(result)

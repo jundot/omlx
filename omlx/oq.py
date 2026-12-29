@@ -38,7 +38,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
-    from mlx_vlm.models import kolibri1
+    from mlx_vlm.models import kolibri1, lfm3
 
     from omlx import oq_sensitivity
     from omlx.oqh import format as oqh_format
@@ -5041,6 +5041,8 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "lfm3":
+        return lfm3.Model(lfm3.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "kolibri1":
         return kolibri1.Model(kolibri1.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":
@@ -7311,34 +7313,35 @@ def _refine_affine_codes(weight, packed, scales, biases, hessian, bits, group_si
     in_dim = int(weight.shape[-1])
     w3 = weight.reshape(-1, *weight.shape[-2:]) if weight.ndim == 3 else weight[None]
     n_exp, n_rows = int(w3.shape[0]), int(w3.shape[1])
-    codes = _unpack_affine_codes(packed, bits, group_size, in_dim)
-    codes = codes.reshape(n_exp, n_rows, in_dim)
+    packed3 = packed.reshape(n_exp, n_rows, -1)
     s_all = scales.astype(mx.float32).reshape(n_exp, n_rows, -1)
     b_all = biases.astype(mx.float32).reshape(n_exp, n_rows, -1)
     rows = max(1, _OQE_REFINE_CHUNK_ELEMS // (n_exp * in_dim))
+    one = mx.ones((1, 1, 1), mx.float32)
     out = []
     before = after = 0.0
     for r0 in range(0, n_rows, rows):
         r1 = min(n_rows, r0 + rows)
         q, b0, b1 = _refine_code_block(
             w3[:, r0:r1].astype(mx.float32),
-            codes[:, r0:r1],
+            _unpack_affine_codes(packed3[:, r0:r1], bits, group_size, in_dim),
             s_all[:, r0:r1],
             b_all[:, r0:r1],
             hessian,
             bits,
             group_size,
         )
-        mx.eval(q)
-        out.append(q)
+        part = _pack_affine_codes(
+            q.reshape(-1, in_dim), one, mx.zeros_like(one), group_size, bits
+        )
+        part = part.reshape(n_exp, r1 - r0, -1)
+        mx.eval(part)
+        out.append(part)
         before += b0
         after += b1
     if not (math.isfinite(after) and after <= before):
         return None
-    codes = mx.concatenate(out, axis=1).reshape(-1, in_dim)
-    one = mx.ones((1, 1, 1), mx.float32)
-    new_packed = _pack_affine_codes(codes, one, mx.zeros_like(one), group_size, bits)
-    new_packed = new_packed.reshape(*lead, -1)
+    new_packed = mx.concatenate(out, axis=1).reshape(*lead, -1)
     mx.eval(new_packed)
     return new_packed, before, after
 
@@ -7723,7 +7726,8 @@ def quantize_oq_streaming(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if decision_kind(source, config) == "d3":
+    kind = decision_kind(source, config)
+    if kind == "d3":
         if text_only:
             raise ValueError(
                 "Decision 3.0 reads images with its vision tower; text-only "
@@ -7732,6 +7736,8 @@ def quantize_oq_streaming(
         d3_config = json.loads((source / D3_DECISION_CONFIG).read_text())
         if d3_config.get("attention_mode") == "noncausal_full_attention":
             config["_oq_noncausal_attention"] = True
+    elif kind == "nemotron":
+        config["_oq_noncausal_attention"] = True
     static_sensitivity_map = _normalize_sensitivity_map_override(
         config, sensitivity_map_override
     )
@@ -12157,8 +12163,6 @@ class _OQRefineWriter:
         self.quantization = quantization
         self.pending: dict[str, dict[str, mx.array]] = {}
         self.last_layer: dict[str, int] = {}
-        self._read_name: str | None = None
-        self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
             if not key.endswith(".scales"):
                 continue
@@ -12181,12 +12185,9 @@ class _OQRefineWriter:
         return int(cfg["bits"]), int(cfg["group_size"])
 
     def read(self, base: str):
-        shard = self.weight_map[f"{base}.weight"]
-        if self._read_name != shard:
-            self._read_tensors = mx.load(str(self.output / shard))
-            self._read_name = shard
+        tensors = mx.load(str(self.output / self.weight_map[f"{base}.weight"]))
         parts = ("weight", "scales", "biases")
-        return tuple(self._read_tensors[f"{base}.{part}"] for part in parts)
+        return tuple(tensors[f"{base}.{part}"] for part in parts)
 
     def write(self, base: str, packed) -> None:
         shard = self.weight_map[f"{base}.weight"]
@@ -12209,8 +12210,6 @@ class _OQRefineWriter:
         pending = self.pending.pop(shard, None)
         if not pending:
             return
-        if self._read_name == shard:
-            self._read_name, self._read_tensors = None, {}
         path = self.output / shard
         tensors = mx.load(str(path))
         tensors.update(pending)
@@ -12441,11 +12440,15 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
     norm = getattr(core, "norm", None)
     if norm is None:
         return
+    _refine_normed_head(name, norm, module, hidden_states, writer, stats)
+
+
+def _refine_normed_head(name, norm, head, hidden_states, writer, stats) -> None:
     collector = _OQGramCollector()
     for hidden in hidden_states:
         collector.begin_forward()
-        collector.collect_dense(name, module, norm(hidden))
-    _refine_captured(collector, {name: module}, writer, stats)
+        collector.collect_dense(name, head, norm(hidden))
+    _refine_captured(collector, {name: head}, writer, stats)
 
 
 def _refine_slots(
@@ -12472,6 +12475,11 @@ def _refine_slots(
         collector.begin_forward()
         held[id(block)] = (collector, complete)
         return
+    engram = getattr(block, "engram_layer", None)
+    if engram is not None:
+        _release_weights(engram.multi_head_embedding)
+        mx.synchronize()
+        mx.clear_cache()
     if complete:
         writer.process(collector, modules, stats)
     else:
@@ -12705,8 +12713,19 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         del block, run_slots
         progress(layer_idx + 1, total_layers)
 
-    if is_qwen4_exp and stats["skipped_layers"] == 0:
+    if stats["skipped_layers"] > 0:
+        return
+    if is_qwen4_exp:
         _refine_streamed_qwen4_exp_final(source, config, working, writer, stats)
+        return
+    base = _stream_text_layer_prefix(config).removesuffix("model.layers.")
+    head_name = f"{base}lm_head"
+    plain = slot_states is None and not isinstance(position_ids, dict)
+    if plain and writer.spec(head_name) is not None:
+        parts = _streamed_output_head(source, config).parts
+        _refine_normed_head(
+            head_name, parts["norm"], parts["head"], working, writer, stats
+        )
 
 
 def _refine_oqe_output(

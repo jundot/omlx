@@ -326,6 +326,46 @@ def test_throttle_floors_at_min_chunk_when_over_ceiling():
     assert _call(ns, 2048, kv_len=5000) == 32
 
 
+def _with_pending_snapshot(ns, *, needed_above=0):
+    mib = 1024**2
+    ns._current_usage_bytes = lambda: ns._fake_current
+
+    def finish(needed, *, timeout):
+        assert needed_above < needed <= 78 * mib
+        assert timeout == sched_mod._POOL_RELEASE_WAIT_S
+        ns._fake_current -= 78 * mib
+
+    ns._boundary_snapshot_store = SimpleNamespace(
+        pending_bytes=78 * mib, wait_for_release=finish
+    )
+
+
+def test_pending_snapshot_releases_before_chunk_sizing():
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    ns._fake_current = Scheduler._prefill_peak_target(ns) + 20 * 1024**2
+    _with_pending_snapshot(ns, needed_above=20 * 1024**2)
+    n = _call(ns, 255, kv_len=260096)
+    assert n == _guard_call(ns, n, kv_len=260096) == 255
+
+
+def test_pending_snapshot_wait_prices_only_the_remaining_tail():
+    ns = _throttle_ctx(current=0, hard=10 * _GB, samples_bpt=8 * 1024**2)
+    ns._fake_current = ns._prefill_abort_cap() - 16 * 1024**2
+    _with_pending_snapshot(ns)
+    n = _call(ns, 2, kv_len=260734)
+    assert n == _guard_call(ns, n, kv_len=260734) == 2
+
+
+def test_pending_snapshot_wait_charges_the_observed_floor():
+    mib = 1024**2
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    ns._fake_current = Scheduler._prefill_peak_target(ns) - 70 * mib
+    ns._admission_transient_bound = lambda *a, **kw: 100 * mib
+    _with_pending_snapshot(ns, needed_above=29 * mib)
+    n = _call(ns, 255)
+    assert n == _guard_call(ns, n) == 255
+
+
 def test_throttle_emits_one_info_notice_per_request(caplog):
     """A throttled prefill has to be visible at the default log level.
 
@@ -524,6 +564,19 @@ def test_guard_recovers_after_reclaim_frees_memory():
     ns._fake_current = 41 * _GB
     n = _guard_call(ns, 512, kv_len=5000)
     assert n >= ns._prefill_min_chunk_tokens
+
+
+def test_guard_prices_only_the_remaining_tail_after_reclaim():
+    mib = 1024**2
+    current = 9 * _GB - 16 * mib
+    ns = _throttle_ctx(
+        current=current,
+        hard=10 * _GB,
+        samples_bpt=8 * mib,
+        reclaim_to=9 * _GB - 128 * mib,
+    )
+    ns._fake_current = current
+    assert _guard_call(ns, 2, kv_len=260734) == 2
 
 
 # --------------------------------------------------------------------------

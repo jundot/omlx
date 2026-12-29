@@ -21,7 +21,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..exceptions import ModelBusyError, ModelNotFoundError, ModelUnavailableError
+from ..exceptions import (
+    InsufficientMemoryError,
+    ModelBusyError,
+    ModelNotFoundError,
+    ModelTooLargeError,
+    ModelUnavailableError,
+)
 from .autoconfigure import (
     STRATEGIES,
     THUNDERBOLT_BRIDGE_FIX,
@@ -2648,6 +2654,8 @@ async def _activate_and_report(
                 logger.exception(
                     "Could not restore the cluster registry for %s", model_id
                 )
+            if isinstance(exc, (ModelTooLargeError, InsufficientMemoryError)):
+                raise
             if isinstance(exc, Exception):
                 raise DistributedLaunchError(
                     f"Cluster readiness check failed: {exc}"
@@ -2667,6 +2675,8 @@ async def _activate_and_report(
         ) from exc
     except DistributedLaunchError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (OSError, PlanningError, ValueError) as exc:
@@ -3129,6 +3139,8 @@ async def load_cluster_deployment(deployment_id: str):
         ) from exc
     except (DistributedLaunchError, ModelUnavailableError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {

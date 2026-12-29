@@ -3,8 +3,9 @@
 
 Splash (https://github.com/incoai/splash) runs Qwen3.8-27B,
 Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next,
-Flint, Inkling-2-Mini, Qwen4-35B-A3B and Muse-Glimmer-1.5-30B on its own
-Metal engine with DFlash2 speculative decoding.
+Flint, Inkling-2-Mini, Qwen4-35B-A3B, Muse-Glimmer-1.5-30B and
+NemoChonk-Nano-95B-A7B on its own Metal engine with DFlash2 speculative
+decoding.
 It is a separate program, so this engine does not load weights in-process.
 ``start()`` stages the oMLX model folder as an entry of a private Hugging Face
 cache, launches ``splash serve --offline`` for it on a loopback port and
@@ -44,7 +45,7 @@ import httpx
 from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
-from ..exceptions import InvalidRequestError
+from ..exceptions import InvalidRequestError, RequestAbortedError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
 from ..oqh.format import TRELLIS_VERSION, is_oqh_config
@@ -185,6 +186,9 @@ _QWEN4_CONTEXT = 1048576
 _MUSE_FAMILY = "Muse-Glimmer-1.5-30B"
 _MUSE_CONTEXT = 1048576
 _MUSE_TEXT_TYPE = "muse_glimmer_text"
+_NEMOCHONK_FAMILY = "NemoChonk-Nano-95B-A7B"
+_NEMOCHONK_CONTEXT = 1048576
+_NEMOCHONK_DRAFT_TARGET_LAYERS = 72
 SPLASH_INSTALL_HINT = (
     "Splash is not installed: brew install incoai/tap/splash (M3 or later), "
     "or splash-m1 for M1/M2 Macs (https://github.com/paperniuk/splash/releases)"
@@ -291,6 +295,18 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "num_key_value_heads": 2,
         "head_dim": 128,
     },
+    _NEMOCHONK_FAMILY: {
+        "model_type": "nemochonk",
+        "max_position_embeddings": _NEMOCHONK_CONTEXT,
+        "hidden_size": 3072,
+        "num_hidden_layers": 40,
+        "vocab_size": 262144,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 1,
+        "head_dim": 256,
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+    },
 }
 # The first Splash release that serves each family, where later than 1.3.0.
 _FAMILY_VERSIONS = {
@@ -300,17 +316,19 @@ _FAMILY_VERSIONS = {
     _INKLING2_FAMILY: (1, 7, 3),
     _QWEN4_FAMILY: (1, 7, 6),
     _MUSE_FAMILY: (1, 9, 0),
+    _NEMOCHONK_FAMILY: (1, 9, 3),
 }
 _MLX_FAMILY_VERSIONS = {"Flint": (1, 7, 1)}
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
-_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next"})
+_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _NEMOCHONK_FAMILY})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset(
-    {"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY, _MUSE_FAMILY}
+    {"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY, _MUSE_FAMILY, _NEMOCHONK_FAMILY}
 )
-_OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY})
+_OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY, _NEMOCHONK_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
+EXPERT_STREAM_FAMILIES = frozenset({_NEMOCHONK_FAMILY})
 _OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
@@ -328,6 +346,7 @@ SPLASH_DRAFT_REPOS = {
     _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
     _QWEN4_FAMILY: "incoai/Qwen4-35B-A3B-DFlash2",
     _MUSE_FAMILY: "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    _NEMOCHONK_FAMILY: "tlwu/NemoChonk-Nano-95B-A7B-DFlash2",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.
@@ -711,6 +730,8 @@ def _is_splash_draft(draft: dict, text: dict) -> bool:
         target_layers = _INKLING2_LAYER_VISITS
     elif splash_family({"text_config": text}) == _QWEN4_FAMILY:
         target_layers = None
+    elif text.get("model_type") == "nemochonk":
+        target_layers = _NEMOCHONK_DRAFT_TARGET_LAYERS
     return (
         "DFlash2DraftModel" in architectures
         and draft.get("hidden_size") == text.get("hidden_size")
@@ -745,6 +766,8 @@ class SplashTarget:
             return _QWEN4_CONTEXT
         if self.family == _MUSE_FAMILY:
             return _MUSE_CONTEXT
+        if self.family == _NEMOCHONK_FAMILY:
+            return _NEMOCHONK_CONTEXT
         return SPLASH_NATIVE_CONTEXT
 
     @property
@@ -946,12 +969,14 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
+    index_dim = text.get("index_head_dim")
+    index = layers * (index_dim + 4) if index_dim else 0
     if kv_format == "bf16":
-        return values * 2
+        return values * 2 + index
     # int8 pages carry one 1-byte scale per 64 values.
     if kv_format == "int8":
-        return values + values // 64
-    return values // 2 + values // 16
+        return values + values // 64 + index
+    return values // 2 + values // 16 + index
 
 
 def splash_memory_estimate(
@@ -1214,6 +1239,7 @@ class _LiveRequest:
     last_token_at: float | None = None
     generated_tokens: int = 0
     decode_marks: DecodeMarks = ()
+    abort_reason: str | None = None
 
     def add_progress(self, progress: dict[str, Any]) -> None:
         self.prompt_tokens = int(progress.get("total", self.prompt_tokens))
@@ -1658,12 +1684,7 @@ class SplashEngine(BaseEngine):
         await asyncio.to_thread(stage_model, self._path, self._repo_id, self._hub_dir)
         port = _free_port()
         self._base_url = f"http://127.0.0.1:{port}"
-        self._client = httpx.AsyncClient(
-            base_url=self._base_url,
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            trust_env=False,
-        )
+        self._client = self._new_client()
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
             self._options.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1685,9 +1706,26 @@ class SplashEngine(BaseEngine):
             await self._wait_until_ready()
             await self._refresh_status()
             self._status_task = asyncio.create_task(self._poll_status())
-        except BaseException:
+        except BaseException as error:
             await self.stop()
-            raise
+            if f"--max-context {self._options.max_context} exceeds" not in str(error):
+                raise
+            logger.warning(
+                "Splash: the memory budget cannot hold the %d-token context of "
+                "%s; letting Splash fit the context to the budget",
+                self._options.max_context,
+                self._model_id,
+            )
+            self._options = replace(self._options, max_context=None)
+            await self.start()
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self._base_url,
+            headers={"Authorization": f"Bearer {self._api_key}"},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            trust_env=False,
+        )
 
     async def _refresh_status(self) -> None:
         """Keep the last /status snapshot for the synchronous getters."""
@@ -1814,6 +1852,19 @@ class SplashEngine(BaseEngine):
             body["cache_salt"] = uuid.uuid4().hex
         return body
 
+    async def abort_all_requests(
+        self, *, reason: str | None = None, error_code: str | None = None
+    ) -> int:
+        """End the proxied requests; Splash cancels one when its connection closes."""
+        if reason is None or self._client is None:
+            return 0
+        aborted = len(self._live)
+        for live in self._live.values():
+            live.abort_reason = reason
+        client, self._client = self._client, self._new_client()
+        await client.aclose()
+        return aborted
+
     async def _stream(
         self,
         body: dict[str, Any],
@@ -1850,6 +1901,10 @@ class SplashEngine(BaseEngine):
                         f"Splash returned HTTP {response.status_code}: {detail[:500]}"
                     )
                 async for chunk in self._chunks(response):
+                    if live.abort_reason is not None:
+                        raise RequestAbortedError(
+                            live.abort_reason, request_id=request_id
+                        )
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
@@ -1883,6 +1938,10 @@ class SplashEngine(BaseEngine):
                             generated_at=now,
                         )
             yield self._final_output(state)
+        except httpx.HTTPError as e:
+            if live.abort_reason is None:
+                raise
+            raise RequestAbortedError(live.abort_reason, request_id=request_id) from e
         finally:
             self._live.pop(request_id, None)
             tracker.remove(request_id)
@@ -2179,13 +2238,17 @@ class SplashEngine(BaseEngine):
 
         Splash keeps its weights in Metal buffers that the process footprint
         may not charge in full. The Metal memory Splash reports covers them;
-        before the first status snapshot, the weights' size on disk stands in.
+        before the first status snapshot, the weights' size on disk stands in,
+        up to the budget: a model that streams from the SSD can be larger.
         """
         pids = self._group_pids()
         if not pids:
             return 0
         footprint = sum(get_phys_footprint(pid) for pid in pids)
-        floor = self._reported_memory("current_bytes") or self._weights_bytes()
+        floor = self._reported_memory("current_bytes")
+        if not floor:
+            floor = self._weights_bytes()
+            floor = min(floor, self._options.max_memory_bytes or floor)
         return max(footprint, floor)
 
     def _count_tokens(self, text: str) -> int:

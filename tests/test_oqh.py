@@ -999,7 +999,9 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     decode, prefill = linear.kernels()
     monkeypatch.setattr(prefill, "nax", True)
     object.__setattr__(
-        linear, "_nax", lambda flat: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16)
+        linear,
+        "_nax",
+        lambda flat, rotated: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16),
     )
     x3, x4, x16 = (
         mx.random.normal((1, rows, 1024)).astype(mx.bfloat16) for rows in (3, 4, 16)
@@ -2813,3 +2815,53 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+
+def test_job_rejects_zeroed_scales_for_nonzero_weights(monkeypatch):
+    w = mx.ones((2, 128, 128), dtype=mx.float32) * 0.02
+    ineg = quantize.negative_signs("test.in", 128)
+    oneg = np.stack([quantize.negative_signs(f"test.out.{e}", 128) for e in range(2)])
+    grams = mx.broadcast_to(mx.eye(128, dtype=mx.float32)[None], (2, 128, 128))
+    factors = quantize.factor(grams, ineg)
+    unread = (*factors[:2], np.ones((2, 128), dtype=bool))
+    job = quantize.Job("t4", w, ineg, oneg, unread, lambda _: None)
+    assert not mx.any(job.scale).item()
+    monkeypatch.setattr(
+        quantize, "stored_basis", lambda w, *a, **kw: mx.zeros_like(w)
+    )
+    with pytest.raises(RuntimeError, match="collapsed to all-zero scales"):
+        quantize.Job("t4", w, ineg, oneg, factors, lambda _: None)
+
+
+def test_mixed_code_siblings_stack_by_code_and_share_nax_rotation():
+    rng = np.random.default_rng(17)
+    k = 6656
+    isign = _sign_bits(rng, k)
+    specs = [("q", "t4", 256), ("k", "t4", 128), ("v", "t4", 128), ("g", "t3", 256)]
+    mod = nn.Module()
+    for name, code, n in specs:
+        t, _ = _trellis_matrix(rng, code, n, k, isign)
+        setattr(
+            mod,
+            name,
+            TrellisLinear(name, {f"{name}.{p}": mx.array(v) for p, v in t.items()}),
+        )
+    xs = [mx.random.normal((1, rows, k)).astype(mx.bfloat16) for rows in (1, 8)]
+    want = [[getattr(mod, name)(x) for name, _, _ in specs] for x in xs]
+    mx.eval(want)
+    install(mod)
+    assert len({id(getattr(mod, name)._group[0]) for name in ("q", "k", "v")}) == 1
+    assert mod.g._group is None
+    assert len({getattr(mod, name)._input_key for name, _, _ in specs}) == 1
+    for x, expected in zip(xs, want):
+        for (name, _, _), y in zip(specs, expected):
+            assert _rel(getattr(mod, name)(x), y) < 1e-2
+    with exact_rows():
+        rows = [
+            mx.concatenate(
+                [getattr(mod, name)(xs[1][:, i : i + 1]) for i in range(8)], axis=1
+            )
+            for name, _, _ in specs
+        ]
+        for (name, _, _), y in zip(specs, rows):
+            assert mx.array_equal(getattr(mod, name)(xs[1]), y)

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx.utils import tree_map
@@ -1104,6 +1105,24 @@ def test_windows_past_the_budget_match_single_rows(monkeypatch, key_len):
     with live_rows.window(mx.array([live]), rows):
         partial = attention(x, cache=caches[2], **verify)
     assert mx.array_equal(partial[:, :live], alone[:, :live]).item()
+
+
+@pytest.mark.parametrize("rows", [2, 4, 15])
+def test_a_few_prompt_rows_past_the_budget_attend_like_single_rows(rows):
+    key_len = 4099
+    config, attention, caches = _attention_and_caches(key_len, heads=16)
+    nn.quantize(attention, bits=8, class_predicate=lambda _, m: isinstance(m, nn.Linear))
+    x = mx.random.normal((1, rows, config.hidden_size)).astype(mx.bfloat16)
+    positions = mx.arange(key_len, key_len + rows)[None]
+    alone = mx.concatenate(
+        [
+            attention(x[:, i : i + 1], cache=caches[0], position_ids=positions[:, i, None])
+            for i in range(rows)
+        ],
+        axis=1,
+    )
+    together = attention(x, mask="causal", cache=caches[1], position_ids=positions)
+    assert mx.array_equal(together, alone).item()
 
 
 @pytest.mark.parametrize("blocks, part", [(2048, 12288), (50001, 12288), (1024, 512)])
