@@ -1437,14 +1437,12 @@ def apply_moe_expert_offload(
     staging_sizes = Counter()
     trellis = trellis_offload.is_trellis(config)
     if kind == "mistral_large5":
-        # Prefill waits on expert reads inside the GDP block, either expert format.
         lm = model.language_model
         for layer in lm.model.layers:
             if isinstance(layer.self_attn, MistralGDPAttention):
                 layer.self_attn.offloaded_prefill = True
         if mtp_resident:
-            # That handoff is illegal inside MTP's captured verify graph and only
-            # runs above 8 rows, so a streamed backbone caps its verify window.
+            # mlx: async_eval is illegal inside the captured verify graph.
             lm._omlx_mtp_row_exact_verify = True
             lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
             lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)

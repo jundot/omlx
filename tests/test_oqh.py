@@ -1826,7 +1826,6 @@ def test_trellis_mistral_expert_offload(tmp_path):
     model.language_model = nn.Module()
     model.language_model.model = nn.Module()
     model.language_model.model.layers = [layer]
-    # The verify cap reads the depth a real LanguageModel sets in __init__.
     model.language_model._omlx_mtp_depth = 3
     ref = loaded()
 
@@ -1839,12 +1838,8 @@ def test_trellis_mistral_expert_offload(tmp_path):
     off = layer.mlp.switch_mlp
     assert off.offloaded
     assert off.cache.capacity == count // 2
-    # A streamed backbone has to cap the MTP verify window at the row count the
-    # GDP async handoff skips; a wider one captures it inside the verify graph.
     assert model.language_model._omlx_mtp_max_verify_rows == 8
     assert model.language_model._omlx_mtp_row_exact_verify is True
-    # Mistral's read/attention overlap and its shared cross-chunk prefill both
-    # reach for these once `offloaded` is true; the paged path declines both.
     assert off.can_overlap((1, 8, 1, hidden), top_k) is False
     assert not hasattr(off, "prefill")
     assert sum(v.nbytes for _, v in tree_flatten(off.parameters())) == (
@@ -1861,6 +1856,18 @@ def test_trellis_mistral_expert_offload(tmp_path):
     want = _non_gated_outputs(x, w1, w2)[mx.arange(rows)[:, None], ids]
     assert _rel(off(x, ids), want) < 0.02
     assert moe_offload_stats(model)["misses"] > 0
+
+    affine = SwitchClampedReLU2MLP(hidden, inter, count, 16.0)
+    nn.quantize(affine, group_size=64, bits=4)
+    other = base.replace("layers.0", "layers.1")
+    weights.update({f"{other}.{k}": v for k, v in tree_flatten(affine.parameters())})
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config = json.loads((tmp_path / "config.json").read_text())
+    config["text_config"].update(num_hidden_layers=2, ffn_layer_types=["moe", "moe"])
+    config["quantization"] = {"bits": 4, "group_size": 64, "mode": "affine"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    ok, reason = moe_offload_compatibility(tmp_path)
+    assert not ok and "Missing trellis experts" in reason
 
 
 def test_trellis_paged_prefill_reads_the_next_group_ahead(tmp_path, monkeypatch):

@@ -554,8 +554,6 @@ class TrellisExperts(nn.Module):
         return getattr(self, "cache", None) is not None
 
     def can_overlap(self, shape, top_k) -> bool:
-        """Mistral's overlap issues a layer's reads before its attention; the paged
-        block issues them one expert group ahead inside the call instead."""
         return False
 
     def kernels(self, top_k: int) -> moe.MoEBlock:

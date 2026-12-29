@@ -210,6 +210,8 @@ def oqh_switch_layout(raw, store):
             sizes[prefix] = trellis_offload.expert_bytes(
                 raw, prefix, count, hidden, intermediate, store.spec
             )
+        elif raw["model_type"] == "mistral_large5":
+            raise ValueError(f"Missing trellis experts: {prefix}")
         else:
             quantized.append(prefix)
     if quantized:

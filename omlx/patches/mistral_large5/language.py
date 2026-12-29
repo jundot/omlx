@@ -271,8 +271,6 @@ class MistralLarge5Model(nn.Module):
             mx.expand_dims(h, axis=-2),
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
-        # The wide prefill shares one expert sweep across chunks through the
-        # offload wrapper's prefill(); the trellis paged block has no such path.
         if expert_batch_step and all(
             hasattr(layer.mlp.switch_mlp, "prefill")
             for layer in self.layers

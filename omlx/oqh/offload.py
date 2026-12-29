@@ -38,9 +38,7 @@ def expert_bytes(config, prefix, count, hidden, inter, spec):
     entries = config[CONFIG_KEY].get("tensors") or {}
     if not isinstance(entries, dict):
         raise ValueError("Invalid trellis tensor metadata")
-    # A non-gated expert stores w1 alone in gate_up_proj.
-    gated = getattr(scheme_for(config), "gated_experts", True)
-    gate_rows = 2 * inter if gated else inter
+    gate_rows = 2 * inter if scheme_for(config).gated_experts else inter
     code = None
     size = 0
     for proj, fields in PAGED_FIELDS.items():
@@ -104,7 +102,6 @@ def switch_geometry(config):
             raise ValueError("Invalid trellis layer count")
         indices = [i for i, t in enumerate(types) if t == "sparse"]
     elif kind == "mistral_large5":
-        # The experts run in the latent space; ffn_layer_types picks the layers.
         hidden = text["moe_latent_size"]
         types = text.get("ffn_layer_types")
         if not isinstance(types, list) or len(types) != layers:
