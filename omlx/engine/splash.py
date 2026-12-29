@@ -1822,14 +1822,11 @@ class SplashEngine(BaseEngine):
         self, *, reason: str | None = None, error_code: str | None = None
     ) -> int:
         """End the proxied requests; Splash cancels one when its connection closes."""
-        # The memory guard gives no reason; a cancel frees little Splash memory.
         if reason is None or self._client is None:
             return 0
         aborted = len(self._live)
         for live in self._live.values():
             live.abort_reason = reason
-        # A request still waiting for its response headers has no response to
-        # close, so close the whole client.
         client, self._client = self._client, self._new_client()
         await client.aclose()
         return aborted
