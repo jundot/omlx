@@ -354,6 +354,7 @@
                 trust_remote_code: false,
                 embedding_audio_enabled: false,
                 embedding_audio_max_seconds: null,
+                max_concurrent_requests: null,
             },
             savingModelSettings: false,
             settingsApply: { open: false, mode: 'optimal', phase: 'input', recipeText: '', result: null, candidates: null, error: '' },
@@ -2371,6 +2372,7 @@
                     max_tool_result_tokens: s.max_tool_result_tokens || null,
                     reasoning_parser: s.reasoning_parser || '',
                     ttl_seconds: s.ttl_seconds ?? null,
+                    max_concurrent_requests: s.max_concurrent_requests ?? null,
                     enableIndexCache: !!(s.index_cache_freq),
                     index_cache_freq: s.index_cache_freq || null,
                     turboquant_kv_enabled: !isDiffusion && !model?.is_paroquant
@@ -3685,6 +3687,7 @@
                     force_sampling: ms.force_sampling,
                     reasoning_parser: ms.reasoning_parser || null,
                     ttl_seconds: ms.ttl_seconds || null,
+                    max_concurrent_requests: ms.max_concurrent_requests || null,
                     index_cache_freq: ms.enableIndexCache
                         ? (ms.index_cache_freq || 4)
                         : 0,

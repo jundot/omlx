@@ -1366,6 +1366,8 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL（秒）",
   "modal.model_settings.ttl_seconds_hint": "模型空闲达到此时长后自动卸载。",
+  "modal.model_settings.max_concurrent_requests": "最大并发请求数",
+  "modal.model_settings.max_concurrent_requests_hint": "此模型同时处理的请求数，其余请求排队等候。留空 = 使用全局上限。",
   "modal.model_settings.ttl_pinned": "已固定",
   "modal.model_settings.ttl_no_ttl": "无 TTL",
   "modal.model_settings.ttl_global_fallback": "全局默认：{seconds}秒",

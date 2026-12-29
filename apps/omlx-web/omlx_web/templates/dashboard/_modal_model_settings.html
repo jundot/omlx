@@ -418,6 +418,16 @@
                                    :class="selectedModel?.pinned ? 'bg-neutral-100 text-neutral-400 cursor-not-allowed' : ''"
                                    class="{{ ms_field_short }}">
                         </label>
+                        <label class="{{ ms_row }}" x-show="['llm', 'vlm'].includes(selectedModel?.model_type) && effectiveExternalEngine() !== 'splash'" x-cloak>
+                            <span class="min-w-0">
+                                <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.max_concurrent_requests') }}</span>
+                                <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.max_concurrent_requests_hint') }}</span>
+                            </span>
+                            <input type="number" x-model.number="modelSettings.max_concurrent_requests"
+                                   :placeholder="globalSettings.scheduler.max_concurrent_requests"
+                                   min="1" step="1"
+                                   class="{{ ms_field_short }}">
+                        </label>
 
                         <!-- Enable Thinking -->
                         <div class="px-4 py-3.5 space-y-3"

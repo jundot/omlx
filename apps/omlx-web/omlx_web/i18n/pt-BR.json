@@ -1366,6 +1366,8 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL (Segundos)",
   "modal.model_settings.ttl_seconds_hint": "Descarrega o modelo automaticamente depois que ele fica ocioso por esse tempo.",
+  "modal.model_settings.max_concurrent_requests": "Máx. de solicitações simultâneas",
+  "modal.model_settings.max_concurrent_requests_hint": "Quantas solicitações este modelo atende ao mesmo tempo. As demais aguardam a vez. Vazio = limite global.",
   "modal.model_settings.ttl_pinned": "Fixado",
   "modal.model_settings.ttl_no_ttl": "Sem TTL",
   "modal.model_settings.ttl_global_fallback": "Padrão global: {seconds}s",

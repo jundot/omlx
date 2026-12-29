@@ -2161,6 +2161,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     previous_speed_priority = _pin_speed_priority(engine_pool)
     previous_decode_fairness = _pin_prefill_first(engine_pool)
     previous_concurrency: int | None = None
+    model_limit_lifted = False
     lifted_concurrency: int | None = None
 
     try:
@@ -2574,6 +2575,12 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             previous_concurrency = await _lift_concurrency_for_batch(
                 engine_pool, lifted_concurrency
             )
+            own_limit = getattr(model_settings, "max_concurrent_requests", None)
+            if own_limit is not None and own_limit < lifted_concurrency:
+                await engine_pool.apply_model_concurrency_limit(
+                    request.model_id, lifted_concurrency
+                )
+                model_limit_lifted = True
 
         for batch_size in (
             request.batch_sizes if (batch_core is not None or chat is not None) else []
@@ -2776,6 +2783,10 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         await asyncio.shield(
             _restore_concurrency(engine_pool, previous_concurrency, lifted_concurrency)
         )
+        if model_limit_lifted:
+            await asyncio.shield(
+                engine_pool.apply_model_concurrency_limit(request.model_id)
+            )
 
 
 async def _run_external_benchmark(run: BenchmarkRun) -> None:

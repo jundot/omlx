@@ -1366,6 +1366,8 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL (초)",
   "modal.model_settings.ttl_seconds_hint": "이 시간 동안 사용되지 않으면 모델을 자동으로 언로드합니다.",
+  "modal.model_settings.max_concurrent_requests": "최대 동시 요청 수",
+  "modal.model_settings.max_concurrent_requests_hint": "이 모델이 동시에 처리하는 요청 수입니다. 나머지는 순서를 기다립니다. 비워 두면 전역 한도를 사용합니다.",
   "modal.model_settings.ttl_pinned": "고정됨",
   "modal.model_settings.ttl_no_ttl": "TTL 없음",
   "modal.model_settings.ttl_global_fallback": "전역 기본값: {seconds}초",

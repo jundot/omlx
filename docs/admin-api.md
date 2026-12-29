@@ -67,6 +67,8 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 | `GET`, `POST /admin/api/models/{model_id}/profiles`, `PUT`, `DELETE .../profiles/{name}`, `POST .../profiles/{name}/apply` | Per-model profiles |
 | `GET`, `POST /admin/api/profile-templates`, `PUT`, `DELETE .../{name}` | Global profile templates |
 
+`max_concurrent_requests` in a model's settings limits how many requests that model works on at once, and overrides the global limit for it. `null` (the default) uses the global limit. A change applies to a loaded model right away, and requests that are already generating finish normally. Splash models use the Splash setting instead.
+
 `POST /v1/models/{model_id}/load` and `/unload` do the same as the admin load and unload, and accept the main key or a sub key. They also accept a model alias, but not an exposed profile, which runs on its base model's engine.
 
 In `GET /admin/api/models` and `GET /v1/models/status`, `source_repo_id` is the Hugging Face repo id (`org/repo`) of a model found in the Hub cache or in an `<org>/<repo>` folder under a model directory, and `null` for a flat local folder.
