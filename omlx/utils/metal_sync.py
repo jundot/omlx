@@ -100,6 +100,7 @@ _RESIDUAL_WINDOW_S = 10.0
 _FRESH_RESULT_S = 2.0
 _residuals: deque[tuple[float, int]] = deque()
 _last_unreleased: tuple[float, int] = (0.0, 0)
+_last_unreleased_floor: tuple[float, int] = (0.0, 0)
 _residual_lock = threading.Lock()
 _torch_mps_bytes = 0
 
@@ -120,16 +121,30 @@ def unreleased_graphics_bytes(mlx_bytes: int, *, fresh: bool = True) -> int:
     anything above it is pending driver release.
 
     ``fresh=False`` marks a cached, possibly stale MLX sample (the enforcer
-    thread must not call MLX): it reuses the last fresh result instead of
-    deriving one from mismatched readings.
+    thread must not call MLX): it reuses the last fresh result, bounded by
+    what still remains above that sample's settled graphics floor so bytes
+    the driver has already returned are not subtracted twice.
     """
-    global _last_unreleased
+    global _last_unreleased, _last_unreleased_floor
     now = time.monotonic()
     if not fresh:
         with _residual_lock:
             at, value = _last_unreleased
-        return value if now - at <= _FRESH_RESULT_S else 0
-    graphics = get_graphics_footprint()
+            floor_at, floor = _last_unreleased_floor
+        if value <= 0 or now - at > _FRESH_RESULT_S:
+            return 0
+        if floor_at != at:
+            return value
+        graphics = int(get_graphics_footprint())
+        if graphics <= 0:
+            return value
+        remaining = min(value, max(0, graphics - floor))
+        if remaining < value:
+            with _residual_lock:
+                if _last_unreleased == (at, value):
+                    _last_unreleased = (at, remaining)
+        return remaining
+    graphics = int(get_graphics_footprint())
     if graphics <= 0:
         return 0
     residual = graphics - max(0, int(mlx_bytes)) - _torch_mps_bytes
@@ -140,6 +155,7 @@ def unreleased_graphics_bytes(mlx_bytes: int, *, fresh: bool = True) -> int:
         settled = max(0, min(value for _, value in _residuals))
         unreleased = max(0, residual - settled)
         _last_unreleased = (now, unreleased)
+        _last_unreleased_floor = (now, graphics - unreleased)
     return unreleased
 
 

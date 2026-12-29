@@ -279,6 +279,35 @@ def test_current_usage_counts_a_kept_turn_until_its_store_releases_it():
         assert scheduler._current_usage_bytes() == 6 * gb
 
 
+def test_route_preflight_usage_does_not_double_subtract_settled_metal_lag():
+    gb = 1024**3
+    other = 512 * 1024**2
+    scheduler = _make_scheduler()
+    now = [100.0]
+    phys = [40 * gb]
+    graphics = [30 * gb + other]
+    cache = [8 * gb]
+    with (
+        patch("omlx.utils.metal_sync.time.monotonic", side_effect=lambda: now[0]),
+        patch("omlx.scheduler.mx.get_active_memory", return_value=22 * gb),
+        patch("omlx.scheduler.mx.get_cache_memory", side_effect=lambda: cache[0]),
+        patch("omlx.scheduler.get_phys_footprint", side_effect=lambda: phys[0]),
+        patch(
+            "omlx.utils.metal_sync.get_graphics_footprint",
+            side_effect=lambda: graphics[0],
+        ),
+    ):
+        assert scheduler._current_usage_bytes() == 40 * gb
+        now[0] += 0.1
+        cache[0] = 0
+        assert scheduler._current_usage_bytes() == 32 * gb
+        now[0] += 0.2
+        phys[0] = 32 * gb
+        graphics[0] = 22 * gb + other
+        assert scheduler._current_usage_bytes(refresh_mlx_active=False) == 32 * gb
+        assert scheduler._current_usage_bytes(refresh_mlx_active=True) == 32 * gb
+
+
 def test_current_usage_falls_back_to_local_hot_cache_counter():
     scheduler = _make_scheduler()
 
