@@ -4095,6 +4095,20 @@ class VLMBatchedEngine(BaseEngine):
         """
         model = self._vlm_model
         model_type = self.model_type or ""
+        if model_type == "mistral_large5":
+            image_sizes = extra_model_inputs["image_sizes"]
+            features = list(cached_per_image)
+            for i, cached in enumerate(cached_per_image):
+                if cached is None:
+                    [features[i]] = model.encode_images(
+                        pixel_values[i : i + 1], image_sizes[i : i + 1]
+                    )
+                    self._vision_cache.put(per_hashes[i], self._model_name, features[i])
+            combined = mx.concatenate(features, axis=0)
+            if self._vision_features_match_image_tokens(combined, image_token_count):
+                return combined
+            return None
+
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
             model_type not in _PER_IMAGE_VISION_MODELS
