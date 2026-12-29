@@ -8358,8 +8358,15 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
 
 
 @router.post("/api/hot-cache/clear")
-async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
+async def clear_hot_cache(
+    model_id: str | None = None,
+    is_admin: bool = Depends(require_admin),
+):
     """Clear the in-memory hot cache and release the buffers it held.
+
+    With ``model_id``, only that loaded model's hot cache is cleared, so a
+    client can give back one model's room without dropping the prefixes other
+    models reuse. Orphaned managers are then left to the global clear.
 
     Dropping hot cache entries releases Python references, but MLX may keep
     now-unused buffers in its allocator pool. Reclaim through the scheduler's
@@ -8372,12 +8379,19 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
     from ..scheduler import _sync_and_clear_cache
     from ..utils.proc_memory import get_phys_footprint
 
+    engine_records = list(_iter_loaded_engine_records())
+    if model_id is not None:
+        engine_records = [r for r in engine_records if r[0] == model_id]
+        if not engine_records:
+            raise HTTPException(
+                status_code=404, detail=f"Model '{model_id}' is not loaded"
+            )
     footprint_before = get_phys_footprint()
     total_cleared = 0
     distributed_ranks = 0
     distributed_failures = []
     reclaim_targets = []
-    for model_id, scheduler, core in _iter_loaded_engine_records():
+    for record_id, scheduler, core in engine_records:
         distributed_clear = getattr(core, "clear_prompt_caches", None)
         if not callable(distributed_clear):
             continue
@@ -8388,11 +8402,13 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
         except Exception as exc:
             logger.warning(
                 "Failed to clear distributed hot cache for model '%s': %s",
-                model_id,
+                record_id,
                 exc,
             )
-            distributed_failures.append(f"{model_id}: {exc}")
-    for model_id, scheduler, core in _iter_loaded_scheduler_records():
+            distributed_failures.append(f"{record_id}: {exc}")
+    for record_id, scheduler, core in engine_records:
+        if scheduler is None:
+            continue
         ssd_manager = getattr(scheduler, "paged_ssd_cache_manager", None)
         if ssd_manager is not None and hasattr(ssd_manager, "clear_hot_cache"):
             try:
@@ -8400,7 +8416,7 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
             except Exception as exc:
                 logger.warning(
                     "Failed to clear hot cache for model '%s': %s",
-                    model_id,
+                    record_id,
                     exc,
                 )
         rate_tracker = getattr(scheduler, "_cache_rate_tracker", None)
@@ -8409,7 +8425,7 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
         executor = getattr(core, "_mlx_executor", None)
         if executor is not None:
             reclaim_targets.append(
-                (model_id, executor, getattr(scheduler, "_stream", None))
+                (record_id, executor, getattr(scheduler, "_stream", None))
             )
 
     # Also clear managers orphaned by an abnormal teardown: they hold live
@@ -8417,7 +8433,7 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
     # above cannot reach them. The shared budget still references them.
     pool = _get_engine_pool()
     budget = getattr(getattr(pool, "_scheduler_config", None), "hot_cache_budget", None)
-    if budget is not None and hasattr(budget, "clear_all_owners"):
+    if model_id is None and budget is not None and hasattr(budget, "clear_all_owners"):
         try:
             total_cleared += budget.clear_all_owners()
         except Exception as exc:
@@ -8431,7 +8447,7 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
     gc.collect()
     loop = asyncio.get_running_loop()
     if reclaim_targets:
-        for model_id, executor, stream in reclaim_targets:
+        for record_id, executor, stream in reclaim_targets:
             try:
                 await loop.run_in_executor(executor, _sync_and_clear_cache, stream)
             except RuntimeError as exc:
@@ -8440,7 +8456,7 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
                     logger.warning(
                         "Metal command buffer error while reclaiming MLX "
                         "buffers for model '%s': %s",
-                        model_id,
+                        record_id,
                         exc,
                     )
                     continue
@@ -8449,7 +8465,7 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
                 logger.warning(
                     "Engine executor unavailable while reclaiming MLX buffers "
                     "for model '%s': %s",
-                    model_id,
+                    record_id,
                     exc,
                 )
                 await loop.run_in_executor(get_mlx_executor(), _sync_and_clear_cache)
