@@ -12,6 +12,7 @@ import math
 import random
 import sys
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -6071,7 +6072,7 @@ def _model(family):
                 dict(TINY_CONFIG, num_hidden_layers=2, max_position_embeddings=256)
             )
         )
-    if family == "qwen4":
+    if family in ("qwen4", "qwen4_affine4_head"):
         from test_mlx_vlm_qwen4_exp_compat import (
             _make_bound_qwen4_language_model,
             _tiny_config,
@@ -6080,6 +6081,14 @@ def _model(family):
         config = _tiny_config()
         config.text_config.layer_types = ["linear_attention", "qwen_sparse_attention"]
         language, owner = _make_bound_qwen4_language_model(config)
+        if family == "qwen4_affine4_head":
+            rope = dict(
+                config.text_config.rope_parameters, mrope_section=[11, 11, 10]
+            )
+            owner.mtp = type(owner.mtp)(
+                replace(config.text_config, head_dim=64, rope_parameters=rope)
+            )
+            owner.mtp.kv_bits = 4
         model = _adapter(language)
         model._mtp_owner = owner
         return model
@@ -7067,7 +7076,7 @@ def test_batched_head_matches_row_caches_across_depth_changes(size, family, stoc
         mlx_lm_mtp.set_mtp_active(active)
 
 
-@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4", "qwen4_affine4_head"])
 def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
     active = mlx_lm_mtp.is_mtp_active()
     mlx_lm_mtp.set_mtp_active(True)

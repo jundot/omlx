@@ -152,6 +152,7 @@ class Qwen4ExpMTPRuntime:
 
     enabled: bool = False
     checkpoint_prefix: str | None = None
+    head_kv_bits: int | None = None
 
 
 _MTP_RUNTIME = Qwen4ExpMTPRuntime()
@@ -171,6 +172,7 @@ def configure_mtp_runtime(
     model_path: str | Path,
     *,
     enabled: bool,
+    head_kv_bits: int | None = None,
 ) -> Qwen4ExpMTPRuntime:
     """Detect and bind an embedded Qwen4 Lightning MTP checkpoint head."""
     global _MTP_RUNTIME
@@ -184,6 +186,7 @@ def configure_mtp_runtime(
     _MTP_RUNTIME = Qwen4ExpMTPRuntime(
         enabled=bool(enabled and checkpoint_prefix),
         checkpoint_prefix=checkpoint_prefix,
+        head_kv_bits=head_kv_bits,
     )
     return _MTP_RUNTIME
 
@@ -1804,6 +1807,7 @@ class BatchQSAKVCache:
 class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     """Uniformly quantized QSA cache that retains float indexer state."""
 
+    _omlx_mtp_batched_head_cache = True
     preserve_auxiliary_kv_state = True
     step = 8192
     geometric_growth = True
@@ -6863,6 +6867,7 @@ class Qwen4ExpMTPModule(nn.Module):
 
     def __init__(self, args: TextConfig):
         super().__init__()
+        self.kv_bits = _MTP_RUNTIME.head_kv_bits
         self.hidden_size = args.hidden_size
         self.hc_count = args.hc_count
         hc_hidden_size = self.hc_count * self.hidden_size
@@ -7179,7 +7184,11 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     def make_mtp_cache(self):
         mtp = self.get_mtp_module()
-        return [QSAKVCache() for _ in mtp.layers] if mtp is not None else []
+        if mtp is None:
+            return []
+        if mtp.kv_bits is None:
+            return [QSAKVCache() for _ in mtp.layers]
+        return [QSAQuantizedKVCache(bits=mtp.kv_bits) for _ in mtp.layers]
 
     def _omlx_mtp_sampled_multi_row(self, rows: int, cache) -> bool:
         if rows < _SAMPLED_MULTI_ROW_FROM:

@@ -1073,6 +1073,12 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            mtp_head_kv_bits=(
+                int(model_settings.turboquant_kv_bits)
+                if getattr(model_settings, "turboquant_kv_enabled", False)
+                and model_settings.turboquant_kv_scheme in ("affine4", "affine8")
+                else None
+            ),
         )
 
     if for_vlm and model_type == "glm5_next":
