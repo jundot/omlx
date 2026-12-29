@@ -110,6 +110,123 @@ struct TileLoader<DownQ, G, false> {
 } // namespace omlx_gqmm
 """
 
+_COLUMN_LOADER = r"""
+namespace omlx_gqmm {
+
+// Column-major bank (see column_down): a live column's 1536 codes are one row of
+// 192 words, and the scale bytes are stored by 32-column group.
+struct ColQ {
+  using WT = Fp4Q<32>::WT;
+  STEEL_CONST int kGroup = 32;
+  STEEL_CONST int kBits = 4;
+  const device uint* scales;
+  const device uint* segments;
+  uint base;
+  uint scale_base;
+  uint last;
+
+  METAL_FUNC void advance(const size_t) thread {}
+};
+
+// A loader thread owns eight consecutive rows of kVPT / 8 adjacent tile columns:
+// one word of each column holds the eight rows' codes, and two words hold their
+// scale bytes, so each row's values are stored as one run. Scale bytes are at
+// most 240 (column_down.supported), which keeps 2^14 * 2^(e - 127) a plain
+// exponent.
+template <typename G>
+struct TileLoader<ColQ, G, false> {
+  using FP = Fp4Q<32>;
+  using WT = FP::WT;
+  STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
+  STEEL_CONST int kCols = G::kVPT / 8;
+  static_assert(G::kVPT == 16 || G::kVPT == 32 || G::kVPT == 64, "loader geometry");
+
+  const device uint* src;
+  ColQ q;
+  const short row;
+  const short col;
+  uint data[kCols];
+  uint scale[2];
+
+  METAL_FUNC TileLoader(
+      const device uint8_t* w, const int, thread const ColQ& bank,
+      const uint lid, const int) thread
+      : q(bank),
+        row(short(((lid % G::kLT) % 8) * 8)),
+        col(short(((lid % G::kLT) / 8) * kCols)) {
+    src = (const device uint*)w + q.base + uint(row >> 3);
+    q.scale_base += uint(row >> 2);
+  }
+
+  METAL_FUNC void fetch(const int kb) thread {
+    const uint k = uint(kb * G::kBK + col);
+    const uint at = q.scale_base + (k >> 5u) * 384u;
+    scale[0] = q.scales[at];
+    scale[1] = q.scales[at + 1u];
+    const uint entry = q.segments[k >> 4u];
+    const uint mask = entry >> 16u;
+    STEEL_PRAGMA_UNROLL
+    for (short c = 0; c < kCols; ++c) {
+      const uint bit = (k & 15u) + uint(c);
+      // A dead column past the expert's last live one must still read in bounds.
+      const uint rank =
+          min((entry & 65535u) + popcount(mask & ((1u << bit) - 1u)), q.last);
+      const uint word = src[rank * 192u];
+      data[c] = ((mask >> bit) & 1u) != 0u ? word : 0u;
+    }
+  }
+
+  METAL_FUNC void store(threadgroup WT* Ws) const thread {
+    threadgroup WT* dst = Ws + row * kBKP + col;
+    // Fp4Q::dq_word of each column's word, every row with its own scale.
+    constexpr uint kValue = 0x0E000E00u;
+    constexpr uint kSign = 0x80008000u;
+    float ps[8];
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 8; ++j) {
+      const uint e = (scale[j >> 2] >> uint((j & 3) * 8)) & 255u;
+      ps[j] = as_type<float>((e + 14u) << 23u);
+    }
+    vec<WT, kCols> v[8];
+    STEEL_PRAGMA_UNROLL
+    for (short c = 0; c < kCols; ++c) {
+      const uint w = data[c];
+      const half2 h0 = as_type<half2>(((w << 9) & kValue) | ((w << 12) & kSign));
+      const half2 h1 = as_type<half2>(((w << 5) & kValue) | ((w << 8) & kSign));
+      const half2 h2 = as_type<half2>(((w << 1) & kValue) | ((w << 4) & kSign));
+      const half2 h3 = as_type<half2>(((w >> 3) & kValue) | (w & kSign));
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < 2; ++i) {
+        v[i * 4][c] = static_cast<WT>(ps[i * 4] * float(h0[i]));
+        v[i * 4 + 1][c] = static_cast<WT>(ps[i * 4 + 1] * float(h1[i]));
+        v[i * 4 + 2][c] = static_cast<WT>(ps[i * 4 + 2] * float(h2[i]));
+        v[i * 4 + 3][c] = static_cast<WT>(ps[i * 4 + 3] * float(h3[i]));
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 8; ++j) {
+      *(threadgroup vec<WT, kCols>*)(dst + j * kBKP) = v[j];
+    }
+  }
+
+  METAL_FUNC void zero(threadgroup WT* Ws) const thread {
+    threadgroup WT* dst = Ws + row * kBKP + col;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 8; ++j) {
+      STEEL_PRAGMA_UNROLL
+      for (short c = 0; c < kCols; ++c) dst[j * kBKP + c] = WT(0);
+    }
+  }
+};
+
+} // namespace omlx_gqmm
+"""
+
+_COLUMN_INIT = r"""const uint start = uint(offsets[desc.y]);
+    Q q{(const device uint*)scales, segments + desc.y * 448u,
+        start * 192u + uint(y_col) / 8u, desc.y * 86016u + uint(y_col) / 4u,
+        uint(offsets[desc.y + 1u]) - start - 1u};"""
+
 _INIT = r"""const uint start = uint(offsets[desc.y]);
     const uint stride = (uint(offsets[desc.y + 1u]) - start) / 8u;
     Q q{omlx_gqmm::Fp4Q<32>{scales}, segments + desc.y * 448u,
@@ -129,12 +246,20 @@ def _header() -> str:
 
 
 @cache
-def _kernel():
+def _kernel(columns: bool = False):
     mlx_src = nax._read_mlx_headers(nax._MLX_MM_HEADERS)
     if mlx_src is None:
         raise RuntimeError("MLX NAX headers unavailable for compact down")
+    name, loader, bank, init = "ml5_compact_nax_down", "", "DownQ", _INIT
+    if columns:
+        name, loader, bank, init = (
+            "ml5_column_nax_down",
+            _COLUMN_LOADER,
+            "ColQ",
+            _COLUMN_INIT,
+        )
     return mx.fast.metal_kernel(
-        name="ml5_compact_nax_down",
+        name=name,
         input_names=[
             "x",
             "w",
@@ -146,8 +271,8 @@ def _kernel():
             "params",
         ],
         output_names=["y"],
-        header=mlx_src + _header(),
-        source=nax._mm_source("using Q = omlx_gqmm::DownQ;", _INIT, mapped=False),
+        header=mlx_src + _header() + loader,
+        source=nax._mm_source(f"using Q = omlx_gqmm::{bank};", init, mapped=False),
     )
 
 
@@ -158,11 +283,14 @@ def project_down(
     s2: mx.array,
     offsets: mx.array,
     segments: mx.array,
+    columns: bool = False,
 ) -> mx.array:
     """Project sorted BF16 [M,1,7168] in original K order to [M,1,1536].
 
     The router supplies contiguous runs of valid uint32 IDs and zero dead
     activations. The other four arrays come from pack_experts, without ranks.
+    With ``columns`` the bank is column-major (see ``column_down``); the weight
+    tiles, and so the outputs, are the same.
     """
     rows, experts = idx.size, offsets.size - 1
     plan = nax._plan(rows, experts, _K, _N)
@@ -186,7 +314,7 @@ def project_down(
     if plan.gx:
         gx = plan.gx
         gy = ((max_tiles + gx - 1) // gx) * cols
-    return _kernel()(
+    return _kernel(columns)(
         inputs=[
             h,
             w2,

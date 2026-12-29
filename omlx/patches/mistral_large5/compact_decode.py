@@ -5,6 +5,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from .column_down import sparse_down
+
 _HEADER = r"""
 inline float fp4(uint q) {
     // Place E2M1 in binary16, then compensate for the exponent bias.
@@ -152,12 +154,18 @@ def _kernels():
 
 
 def decode(
-    x: mx.array, indices: mx.array, tensors: tuple[mx.array, ...], cap: int
+    x: mx.array,
+    indices: mx.array,
+    tensors: tuple[mx.array, ...],
+    cap: int,
+    columns: bool = False,
 ) -> mx.array:
     """Return unweighted BF16 [batch, tokens, 10, 1536] for up to 204 token rows.
 
     The router supplies valid expert IDs. The packer supplies the six tensors
     through segments and the maximum padded width, excluding the rank map.
+    With ``columns`` the down-projection bank is column-major and only the
+    columns of non-zero activations are read (see ``column_down``).
     """
     batch, tokens, dim = x.shape
     if (
@@ -179,6 +187,8 @@ def decode(
         output_shapes=[(indices.size, cap)],
         output_dtypes=[mx.bfloat16],
     )
+    if columns:
+        return sparse_down(act, w2, s2, indices, offsets, segments)
     (out,) = down(
         inputs=[act, w2, s2, offsets, segments, indices],
         grid=(1536 * 8, indices.size, 1),

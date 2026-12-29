@@ -5,6 +5,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from .column_down import column_scales, pack_columns
+
 MIN_SAVING = 0.10
 
 _MASK = """
@@ -145,6 +147,7 @@ def pack_experts(
     s2: mx.array,
     *,
     min_saving: float = 0.05,
+    columns: bool = False,
 ) -> (
     tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, int]
     | None
@@ -153,6 +156,8 @@ def pack_experts(
 
     Offsets count padded W1 rows. Ranks are local to each expert. Each 16-column
     segment stores its presence mask above the rank of its first live column.
+    With ``columns`` the down-projection and its scales come back column-major
+    (see ``column_down``).
     """
     arrays = (w1, s1, w2, s2)
     if not all(isinstance(a, mx.array) and a.ndim == 3 for a in arrays):
@@ -196,6 +201,8 @@ def pack_experts(
     mx.eval(masks, prefix, offsets, low, high, total, scale1, scale2)
     if scale1.item() == 255 or scale2.item() == 255 or low.item() == 0:
         return None
+    # The column-major prefill loader needs exponent bytes of at most 240.
+    columns = columns and scale2.item() <= 240
     rows = int(total.item())
     cap = int(high.item())
     if not packed_saving(experts, rows, min_saving):
@@ -217,13 +224,17 @@ def pack_experts(
         output_dtypes=[mx.uint32, mx.uint8],
         stream=mx.gpu,
     )
-    (packed_w2,) = down(
-        inputs=[w2, sources, offsets],
-        grid=(cap // 8, 384, experts),
-        threadgroup=(32, 4, 1),
-        output_shapes=[(rows * 192,)],
-        output_dtypes=[mx.uint32],
-        stream=mx.gpu,
-    )
-    mx.eval(packed_w1, packed_s1, packed_w2, segments, ranks)
+    if columns:
+        packed_w2 = pack_columns(w2, sources)
+        s2 = column_scales(s2)
+    else:
+        (packed_w2,) = down(
+            inputs=[w2, sources, offsets],
+            grid=(cap // 8, 384, experts),
+            threadgroup=(32, 4, 1),
+            output_shapes=[(rows * 192,)],
+            output_dtypes=[mx.uint32],
+            stream=mx.gpu,
+        )
+    mx.eval(packed_w1, packed_s1, packed_w2, s2, segments, ranks)
     return packed_w1, packed_s1, packed_w2, s2, offsets, segments, ranks, cap
