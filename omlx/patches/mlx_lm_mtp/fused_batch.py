@@ -347,13 +347,17 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
     return True
 
 
-def _predraft_rows(drafter, rows, captured, host_arr, counts, anchors) -> bool:
+def _predraft_rows(
+    drafter, rows, captured, host_arr, counts, anchors
+) -> tuple[bool, float]:
     mx.async_eval(host_arr)
+    t0 = time.perf_counter()
     items = [
         (row, state, bg._slice_captured(captured, index), counts[index], anchors[index])
         for index, (_, row, state) in enumerate(rows)
     ]
-    return bool(drafter.predraft_batch(items))
+    predrafted = bool(drafter.predraft_batch(items))
+    return predrafted, (time.perf_counter() - t0) * 1000
 
 
 def _copies_if_every_row_copies(drafter, jobs):
@@ -378,19 +382,23 @@ def _settle_drafts(drafter, jobs, counts, predrafted, vocab):
         if predrafted:
             drafter.discard_predraft()
         return
+    t0 = time.perf_counter()
     copies = _copies_if_every_row_copies(drafter, jobs)
     kept = [int(job[2][0].shape[1]) if job[2] else 0 for job in jobs]
     if predrafted and kept == counts and not copies:
         drafter.adopt_predraft_batch([job[1] for job in jobs], kept)
-        return
-    if predrafted:
-        drafter.discard_predraft()
-    if not copies:
-        drafter.draft(jobs)
-        return
-    for (row, state, captured, _, _), copied in zip(jobs, copies):
-        drafter.extend_context(state, captured)
-        bg._draft_from_copy(row, state, copied, vocab)
+    else:
+        if predrafted:
+            drafter.discard_predraft()
+        if not copies:
+            drafter.draft(jobs)
+        else:
+            for (row, state, captured, _, _), copied in zip(jobs, copies):
+                drafter.extend_context(state, captured)
+                bg._draft_from_copy(row, state, copied, vocab)
+    share = (time.perf_counter() - t0) * 1000 / len(jobs)
+    for _, state, *_ in jobs:
+        state.stats.mtp_head_ms += share
 
 
 def _write_unread_index_rows(caches) -> None:
@@ -446,6 +454,7 @@ def _advance_packed(batch, batch_state, total) -> None:
         [state.draft_accept_lps for state in states],
     )
     mx.async_eval(packet)
+    t0 = time.perf_counter()
     predrafted = drafter.predraft_batch(
         [
             (row, state, None, packet[i, :1] + 1, anchors[i])
@@ -453,9 +462,14 @@ def _advance_packed(batch, batch_state, total) -> None:
         ],
         packed=(mx.concatenate(captured, axis=-1), layout),
     )
+    predraft_ms = (time.perf_counter() - t0) * 1000
     _write_unread_index_rows(cache)
     lines = packet.tolist()
-    verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
+    verify_ms = ((time.perf_counter() - started) * 1000 - predraft_ms) / len(rows)
+    if predraft_ms:
+        predraft_share = predraft_ms / len(rows)
+        for state in states:
+            state.stats.mtp_head_ms += predraft_share
     batch_state.shared_rows = [
         (line[1] - 1, conf) for line, conf in zip(lines, confidences)
     ]
@@ -561,6 +575,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     greedy_results = None
     stochastic_results = None
     batch_predrafted = False
+    predraft_ms = 0.0
     can_batch_predraft = (
         drafter is not None
         and captured is not None
@@ -584,7 +599,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
         host_arr = mx.concatenate([accepted, targets, drafts], axis=1)
         if can_batch_predraft:
-            batch_predrafted = _predraft_rows(
+            batch_predrafted, predraft_ms = _predraft_rows(
                 drafter,
                 rows,
                 captured,
@@ -611,7 +626,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 ),
                 host_arr[:, 2 * depth + 1 : 2 * depth + 2],
             )
-            batch_predrafted = _predraft_rows(
+            batch_predrafted, predraft_ms = _predraft_rows(
                 drafter, rows, captured, host_arr, m_arr + 1, anchors
             )
         stochastic_results = host_arr.tolist()
@@ -632,7 +647,11 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         ]
     else:
         mx.eval(logits, hidden)
-    verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
+    verify_ms = ((time.perf_counter() - started) * 1000 - predraft_ms) / len(rows)
+    if predraft_ms:
+        predraft_share = predraft_ms / len(rows)
+        for _, _, state in rows:
+            state.stats.mtp_head_ms += predraft_share
     vector_rollback = isinstance(gdn, SpeculativeCacheTransaction) or (
         whole_batch
         and gdn is not None
