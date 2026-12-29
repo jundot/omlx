@@ -2285,18 +2285,25 @@ def test_later_additional_tools_keep_the_rendered_prefix(
     assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
 
 
-def test_answer_grammar_knows_the_tools_added_later(responses_prompt, monkeypatch):
+@pytest.mark.parametrize(
+    ("turn", "names"),
+    [
+        ([], ["load"]),
+        ([_additional_tools(_lookup_tool("weather"))], ["load", "weather"]),
+    ],
+)
+def test_answer_grammar_knows_the_tools_added_later(responses_prompt, monkeypatch, turn, names):
     compile_grammar = MagicMock(return_value=None)
     monkeypatch.setattr(srv, "_compile_grammar_for_request", compile_grammar)
 
     responses_prompt(
-        [*_ADDITIONAL_TOOLS_TURN, _additional_tools(_lookup_tool("weather"))],
+        [*_ADDITIONAL_TOOLS_TURN, *turn],
         tools=[_lookup_tool("load")],
         text_format={"type": "json_object"},
     )
 
     tools = compile_grammar.call_args.kwargs["tools"]
-    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+    assert [tool["function"]["name"] for tool in tools] == names
 
 
 def test_first_tools_arriving_late_join_the_tool_list(responses_prompt):

@@ -1028,7 +1028,9 @@ class TestToolCallAlternative:
 
     @pytest.mark.parametrize("thinking", [False, True])
     def test_inkling2_declared_calls_replace_the_answer(self, tool_compiler, thinking):
-        def accepts(text, tools=_TOOLS):
+        _READ = {"type": "function", "function": {"name": "read"}}
+
+        def accepts(text, tools=[*_TOOLS, _READ]):
             grammar = _compile_grammar_for_request(
                 _make_engine(grammar_compiler=tool_compiler),
                 structured_outputs={"json": _TOOL_SCHEMA},
@@ -1050,6 +1052,7 @@ class TestToolCallAlternative:
         free_text = "<|message_model|><|content_text|>Checking.<|end_message|>"
         assert accepts(answer) and accepts(valid) and accepts(valid * 2)
         assert accepts(valid + free_text)
+        assert accepts(call("read", "{}"))
         assert not accepts(free_text)
         assert not accepts(valid, tools=None)
         assert not accepts(call("other", '{"name":"other","args":{}}'))
