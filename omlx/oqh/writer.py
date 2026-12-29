@@ -70,6 +70,8 @@ class OqhWriter:
         progress,
         search=None,
         resume=False,
+        *,
+        seal=None,
     ):
         self.refine = refine
         self.scheme = scheme
@@ -79,6 +81,7 @@ class OqhWriter:
         self.shapes = shapes
         self.shard_index = shard_index
         self.progress = progress
+        self.seal = seal
         self.entries: dict[str, dict] = {}
         self.done: set[str] = set()
         self.engine = quantize.Engine(search)
@@ -315,6 +318,8 @@ class OqhWriter:
         mx.save_safetensors(
             str(self.output / shard), self._out, metadata={"format": "mlx"}
         )
+        if self.seal is not None:
+            self.seal(self.output / shard)
         for key in self._out:
             self.weight_map[key] = shard
         self._out = {}

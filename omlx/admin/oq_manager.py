@@ -7,15 +7,18 @@ as hf_downloader.py (DownloadTask / HFDownloader).
 
 import asyncio
 import enum
+import fcntl
 import gc
 import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import tempfile
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -31,6 +34,7 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from .. import __version__
 from ..model_discovery import (
     _decode_hf_cache_model_id,
     _has_vision_subconfig,
@@ -240,6 +244,227 @@ def _publish_new_output(staged: Path, output: Path) -> None:
         raise
 
 
+_CHECKPOINT_SHARD = re.compile(r"model-[0-9]{5,}-of-PLACEHOLDER\.safetensors")
+
+
+def _can_retry_legacy_oqh(output: Path) -> bool:
+    if (
+        output.is_symlink() or not output.is_dir()
+        or os.path.lexists(output / "config.json")
+        or os.path.lexists(output / "params.json")
+        or any(output.glob(".ling-*"))
+    ):
+        return False
+    for shard in output.glob("model-*-of-PLACEHOLDER.safetensors"):
+        if not _CHECKPOINT_SHARD.fullmatch(shard.name):
+            continue
+        try:
+            with os.fdopen(os.open(shard, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                info = os.fstat(f.fileno())
+                if stat.S_ISREG(info.st_mode):
+                    size = int.from_bytes(f.read(8), "little")
+                    if 2 <= size <= info.st_size - 8 and f.read(1) == b"{":
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _input_stamp(info: os.stat_result) -> tuple:
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Expected a regular oQ input file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _file_digest(
+    path: Path, stamp: tuple, check_cancel: Callable[[], None], *, copy_to: Path | None = None,
+) -> str:
+    flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if copy_to else 0)
+    with (
+        os.fdopen(os.open(path, flags), "rb") as f,
+        copy_to.open("xb") if copy_to else nullcontext() as copy,
+    ):
+        if _input_stamp(os.fstat(f.fileno())) == stamp:
+            digest = hashlib.sha256()
+            while block := f.read(4 << 20):
+                check_cancel()
+                digest.update(block)
+                if copy is not None:
+                    copy.write(block)
+            if _input_stamp(path.stat()) == stamp:
+                return digest.hexdigest()
+    raise RuntimeError(f"oQ input changed while reading {path}")
+
+
+class _OqhCheckpoint:
+    def __init__(self, task: QuantTask, output: Path, check_cancel: Callable[[], None]):
+        self.task = task
+        self.output = output
+        self.check_cancel = check_cancel
+        self.inputs = None
+        self.cache_stamp = None
+        self.fd = None
+        self.receipts: dict[str, str] = {}
+        self.root: Path | None = None
+
+    def _snapshot(self) -> dict[str, tuple]:
+        def onerror(error: OSError):
+            raise error
+
+        corpora = Path(__file__).resolve().parents[1]
+        files = {
+            str(path): _input_stamp(path.stat()) for path in corpora.glob("oq*_calibration_data.json")
+        }
+        for name in (self.task.model_path, self.task.sensitivity_model_path,
+                     self.task.mtp_assistant_model_path):
+            if not name:
+                continue
+            root = Path(name).resolve(strict=True)
+            if not root.is_dir() or self.output.parent.resolve().is_relative_to(root):
+                raise OSError(f"Cannot identify checkpoint inputs at {root}")
+            for base, dirs, entries in os.walk(root, onerror=onerror):
+                if any((Path(base) / directory).is_symlink() for directory in dirs):
+                    raise OSError(f"Cannot identify checkpoint directory links under {base}")
+                for entry in entries:
+                    path = Path(base) / entry
+                    files[str(path)] = _input_stamp(path.stat())
+        return files
+
+    def __enter__(self):
+        try:
+            self.inputs = self._snapshot()
+            self.digests = {path: _file_digest(Path(path), stamp, self.check_cancel)
+                            for path, stamp in self.inputs.items()}
+        except OSError as error:
+            self.inputs = None
+            logger.info("oQh checkpointing unavailable: %s", error)
+        return self
+
+    def check_inputs(self) -> None:
+        if self.inputs is not None and self._snapshot() != self.inputs:
+            raise RuntimeError("oQh inputs changed during conversion")
+        if self.cache_stamp is not None:
+            cache = Path(self.task.imatrix_cache_path)
+            if _input_stamp(cache.stat()) != self.cache_stamp:
+                raise RuntimeError("oQh imatrix changed during conversion")
+
+    def open(self, staged: Path, first: int, quantization: dict, plan: dict,
+             shapes: dict, streamed: bool) -> Callable[[Path], None] | None:
+        if self.inputs is None:
+            return None
+        self.check_inputs()
+        task = self.task
+        cache = Path(task.imatrix_cache_path)
+        cache_digest = None
+        if cache.is_file():
+            self.cache_stamp = _input_stamp(cache.stat())
+            cache_digest = _file_digest(cache, self.cache_stamp, self.check_cancel)
+        identity = hashlib.sha256(json.dumps([
+            1, __version__, mx.__version__, str(self.output.resolve()),
+            self.inputs, self.digests, cache_digest, first, quantization, plan, shapes, streamed,
+            task.model_path, task.oq_level, task.group_size, task.text_only,
+            task.sensitivity_model_path, task.dtype, task.preserve_mtp,
+            task.auto_proxy_sensitivity, task.imatrix_cache_path, task.imatrix_reuse_cache,
+            task.imatrix_strict, task.imatrix_num_samples, task.imatrix_seq_length,
+            task.mtp_assistant_model_path, task.preserve_ngram_table, task.search_helpers,
+        ], sort_keys=True).encode()).hexdigest()
+        root = self.output.parent / f".oq-checkpoints-{identity}"
+        installing = False
+        try:
+            root.mkdir(mode=0o700, exist_ok=True)
+            self.fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(self.fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise OSError("Checkpoint directory is not private")
+            journal = root / "receipts.json"
+            if not any(root.iterdir()):
+                self.root = root
+                self._write_receipts()
+                parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(parent_fd)
+                finally:
+                    os.close(parent_fd)
+                return self.save
+            with os.fdopen(os.open(journal, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+                _input_stamp(os.fstat(f.fileno()))
+                manifest = json.load(f)
+            if not isinstance(manifest, dict) or manifest.get("identity") != identity:
+                raise ValueError("Checkpoint identity did not match")
+            receipts = manifest.get("shards")
+            if not isinstance(receipts, dict) or any(
+                not _CHECKPOINT_SHARD.fullmatch(name)
+                or int(name.split("-")[1]) <= first
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                for name, digest in receipts.items()
+            ):
+                raise ValueError("Invalid oQh checkpoint receipts")
+            if {p.name for p in root.iterdir()} != {*receipts, journal.name}:
+                raise ValueError("Unidentified files in oQh checkpoint")
+            if sorted(int(name.split("-")[1]) for name in receipts) != list(
+                range(first + 1, first + len(receipts) + 1)
+            ):
+                raise ValueError("Invalid oQh checkpoint shard sequence")
+            with tempfile.TemporaryDirectory(dir=staged) as transfer:
+                for name, digest in receipts.items():
+                    source = root / name
+                    actual = _file_digest(
+                        source, _input_stamp(source.lstat()), self.check_cancel,
+                        copy_to=Path(transfer) / name,
+                    )
+                    if actual != digest:
+                        raise ValueError(f"oQh checkpoint digest mismatch: {name}")
+                installing = True
+                for name in receipts:
+                    os.link(Path(transfer) / name, staged / name)
+            self.receipts = receipts
+            self.root = root
+            return self.save
+        except (OSError, ValueError) as error:
+            if installing:
+                raise RuntimeError("Could not stage verified oQh shards") from error
+            logger.warning("Starting oQh fresh; checkpoint %s not reusable: %s", root, error)
+            self.root = None
+            return None
+
+    def _write_receipts(self) -> None:
+        root = self.root
+        identity = root.name.removeprefix(".oq-checkpoints-")
+        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as f:
+            json.dump({"identity": identity, "shards": self.receipts}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, root / "receipts.json")
+        os.fsync(self.fd)
+
+    def save(self, shard: Path) -> None:
+        self.check_inputs()
+        if not os.path.samestat(os.fstat(self.fd), self.root.lstat()):
+            raise RuntimeError("oQh checkpoint directory changed")
+        digest = _file_digest(shard, _input_stamp(shard.stat()), self.check_cancel)
+        with shard.open("rb+") as f:
+            os.fsync(f.fileno())
+        os.link(shard, self.root / shard.name)
+        self.receipts[shard.name] = digest
+        self._write_receipts()
+
+    def __exit__(self, *_):
+        try:
+            if self.task._published and self.root is not None:
+                if not os.path.samestat(os.fstat(self.fd), self.root.lstat()):
+                    raise OSError("oQh checkpoint directory changed")
+                for name in self.receipts:
+                    (self.root / name).unlink()
+                (self.root / "receipts.json").unlink()
+                self.root.rmdir()
+        except OSError:
+            logger.warning("Could not remove the completed oQh checkpoint %s", self.root)
+        finally:
+            if self.fd is not None:
+                os.close(self.fd)
+
+
 class OQManager:
     """Manages oQ quantization tasks with async execution and progress tracking.
 
@@ -274,7 +499,7 @@ class OQManager:
         def _scan() -> tuple[list[dict], list[dict]]:
             from ..model_discovery import (
                 _is_readable_dir,
-                _iter_readable_entries,
+                _iter_model_container_entries,
                 _resolve_hf_cache_entry,
             )
             from ..oq import estimate_memory, keeps_bundled_draft, validate_quantizable
@@ -293,7 +518,7 @@ class OQManager:
                 # Hidden entries (.Trashes, .Spotlight-V100, ...) can be
                 # unreadable without Full Disk Access; skip them like
                 # discover_models does so one entry can't fail the whole scan.
-                for subdir in _iter_readable_entries(model_dir, "model directory"):
+                for subdir in _iter_model_container_entries(model_dir, "model directory"):
                     if not _is_readable_dir(
                         subdir, "model entry"
                     ) or subdir.name.startswith("."):
@@ -313,7 +538,7 @@ class OQManager:
                                 )
                             )
                         else:
-                            for child in _iter_readable_entries(subdir, "model group"):
+                            for child in _iter_model_container_entries(subdir, "model group"):
                                 if child.name.startswith("."):
                                     continue
                                 if _is_readable_dir(
@@ -561,6 +786,11 @@ class OQManager:
             output_name += "-mtp"
         output_path = self._output_dir / output_name
 
+        if hadamard and not ling_oqh and _can_retry_legacy_oqh(output_path):
+            logger.info("Leaving unverified oQh shards untouched at %s", output_path)
+            output_name += "-retry"
+            output_path = self._output_dir / output_name
+
         if os.path.lexists(output_path) and not (
             ling_oqh and _can_resume_ling_oqh(output_path)
         ):
@@ -647,6 +877,8 @@ class OQManager:
         return task
 
     def _request_cancel(self, task: QuantTask) -> bool:
+        if task.status not in _ACTIVE_STATUSES:
+            return False
         with self._publication_lock:
             if task.status not in _ACTIVE_STATUSES or task._published:
                 return False
@@ -670,15 +902,25 @@ class OQManager:
             self._active_tasks.pop(task_id)
 
     async def cancel_quantization(self, task_id: str) -> bool:
-        """Request cancellation, which becomes terminal only after the worker exits."""
+        """Cancel a queued task immediately or wait for its writer to drain."""
         task = self._tasks.get(task_id)
-        if task is None or not self._request_cancel(task):
+        if task is None:
             return False
 
+        # The runner leaves PENDING before submitting an executor, without yielding.
+        active_task = self._active_tasks.get(task_id)
+        if task.status is QuantStatus.PENDING:
+            if active_task is not None:
+                active_task.cancel()
+                self._active_tasks.pop(task_id)
+            self._finish_cancellation(task)
+            return True
+
+        if not self._request_cancel(task):
+            return False
         progress_task = self._progress_tasks.pop(task_id, None)
         if progress_task and not progress_task.done():
             progress_task.cancel()
-        active_task = self._active_tasks.get(task_id)
         if active_task and not active_task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(active_task), timeout=30.0)
@@ -804,11 +1046,19 @@ class OQManager:
             raise FileExistsError(f"Output directory already exists: {output}")
         with tempfile.TemporaryDirectory(prefix=".oq-build-", dir=output.parent) as staging:
             staged = Path(staging) / output.name
-            convert(staged)
-            check_cancel()
-            if not _has_source_config(staged):
-                raise RuntimeError("oQ writer did not produce a model config")
-            publish(lambda: _publish_new_output(staged, output))
+            with (
+                _OqhCheckpoint(task, output, check_cancel)
+                if task.hadamard and not task.trust_remote_code else nullcontext()
+            ) as checkpoint:
+                if checkpoint is None:
+                    convert(staged)
+                else:
+                    convert(staged, oqh_checkpoint=checkpoint.open)
+                    checkpoint.check_inputs()
+                check_cancel()
+                if not _has_source_config(staged):
+                    raise RuntimeError("oQ writer did not produce a model config")
+                publish(lambda: _publish_new_output(staged, output))
 
     async def _run_quantization(self, task_id: str) -> None:
         """Execute the quantization pipeline in background."""

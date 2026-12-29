@@ -349,6 +349,13 @@ class Model(bailing_hybrid.Model):
                     raise ValueError(
                         f"Invalid Ling oQh v2 tensor {key}: expected {dtype} {shape}"
                     )
+                if suffix == "tq_rscale" and not mx.all(
+                    mx.isfinite(tensor) & (tensor >= 0)
+                ).item():
+                    raise ValueError(
+                        f"Invalid Ling oQh v2 tensor {key}: "
+                        "row scales must be finite and nonnegative"
+                    )
         unexpected = sorted(
             key
             for key in weights

@@ -3,12 +3,14 @@
 
 import asyncio
 import json
+import os
 import shutil
 import weakref
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
+import mlx.core as mx
 import pytest
 
 import omlx.admin.routes as admin_routes
@@ -1058,6 +1060,109 @@ async def test_non_ling_failure_is_not_discoverable_and_can_retry(
 
 
 @pytest.mark.asyncio
+async def test_non_ling_legacy_retry_leaves_unidentified_shards_untouched(
+    fp_model_dir, monkeypatch
+):
+    source = fp_model_dir / "Llama-3B"
+    historical = fp_model_dir / "Llama-3B-oQ4h"
+    historical.mkdir()
+    shard = historical / "model-00001-of-PLACEHOLDER.safetensors"
+    mx.save_safetensors(str(shard), {"unverified.weight": mx.zeros((4,))})
+    original = shard.read_bytes()
+
+    def quantize(src, destination, *args, **kwargs):
+        assert not Path(destination).exists()
+        _write_quantized_config(src, destination)
+        (Path(destination) / "model.safetensors").write_bytes(b"fresh output")
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
+    manager = OQManager([str(fp_model_dir)])
+    task = await manager.start_quantization(str(source), 4, hadamard=True)
+    await manager._active_tasks[task.task_id]
+    assert task.status is QuantStatus.COMPLETED
+    assert Path(task.output_path) != historical
+    assert (Path(task.output_path) / "model.safetensors").read_bytes() == b"fresh output"
+    assert list(historical.iterdir()) == [shard]
+    assert shard.read_bytes() == original
+    with pytest.raises(ValueError, match="already exists"):
+        await manager.start_quantization(str(source), 4, hadamard=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "source", "settings", "shard"])
+async def test_non_ling_oqh_retry_reuses_only_proven_trellis_shards(
+    fp_model_dir, monkeypatch, change
+):
+    from omlx import oq
+
+    source = fp_model_dir / "Llama-3B"
+    config = {"model_type": "qwen3_5"}
+    (source / "config.json").write_text(json.dumps(config))
+    target = "model.layers.0.self_attn.q_proj"
+    shapes = {
+        "tq_words": ((256, 24), mx.uint32),
+        "tq_isign": ((1, 8), mx.uint32),
+        "tq_osign": ((2, 4), mx.uint32),
+        "tq_rscale": ((256,), mx.float32),
+    }
+    seen = []
+
+    def walk(_source, _config, writer, *_args, **_kwargs):
+        seen.append(set(writer.done))
+        if target not in writer.done:
+            writer.done.add(target)
+            writer._out.update({
+                f"{target}.{part}": mx.ones(shape, dtype=dtype)
+                for part, (shape, dtype) in shapes.items()
+            })
+            writer._flush_oqh()
+        if len(seen) == 1:
+            raise InterruptedError("interrupted after sealing a trellis shard")
+
+    def quantize(src, destination, *args, **kwargs):
+        dest = Path(destination)
+        dest.mkdir()
+        checkpoint = {"checkpoint": kwargs["oqh_checkpoint"]} if "oqh_checkpoint" in kwargs else {}
+        oq._write_oqh_output(
+            Path(src), dest, config, {}, {}, {"tensors": {target: {"code": "t3"}}},
+            {target: (256, 256)}, 1, streamed=False, trust_remote_code=False,
+            progress_callback=None, search=None, resume=False, **checkpoint,
+        )
+        (dest / "config.json").write_text(json.dumps(config))
+
+    monkeypatch.setattr(oq, "_refine_oqe_resident", walk)
+    monkeypatch.setattr(oq, "quantize_oq_streaming", quantize)
+    manager = OQManager([str(fp_model_dir)])
+    task = await manager.start_quantization(str(source), 4, hadamard=True)
+    await manager._active_tasks[task.task_id]
+    assert task.status is QuantStatus.FAILED
+    assert task.error == "interrupted after sealing a trellis shard"
+    assert not Path(task.output_path).exists()
+    assert [p["name"] for p in (await manager.list_quantizable_models())[1]] == [source.name]
+
+    [checkpoint] = fp_model_dir.glob(".oq-checkpoints-*/*.safetensors")
+    options = {}
+    if change == "source":
+        weights = source / "model.safetensors"
+        info = weights.stat()
+        weights.write_bytes(b"\x01" * info.st_size)
+        os.utime(weights, ns=(info.st_atime_ns, info.st_mtime_ns))
+    elif change == "settings":
+        options["imatrix_seq_length"] = 256
+    elif change == "shard":
+        checkpoint.write_bytes(b"corrupt checkpoint")
+
+    manager = OQManager([str(fp_model_dir)])
+    retry = await manager.start_quantization(str(source), 4, hadamard=True, **options)
+    await manager._active_tasks[retry.task_id]
+    assert retry.status is QuantStatus.COMPLETED, retry.error
+    assert seen == [set(), {target} if change is None else set()]
+    assert checkpoint.exists() is (change is not None)
+    published = Path(retry.output_path) / "model-00002-of-PLACEHOLDER.safetensors"
+    assert mx.load(str(published))[f"{target}.tq_words"].sum().item() == 256 * 24
+
+
+@pytest.mark.asyncio
 async def test_non_ling_oqh_cannot_claim_a_ling_journal(fp_model_dir):
     manager = OQManager([str(fp_model_dir)])
     out = fp_model_dir / "Llama-3B-oQ4h"
@@ -1215,6 +1320,87 @@ async def test_non_ling_publish_refuses_output_created_during_conversion(
         assert output.readlink() == missing
         assert not missing.exists()
     assert {p.name for p in fp_model_dir.iterdir()} == {source.name, output.name}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_queued_cancellation_retires_without_waiting_for_writer(
+    fp_model_dir, monkeypatch, waiting
+):
+    source = str(fp_model_dir / "Llama-3B")
+    entered, release = Event(), Event()
+    levels = []
+
+    def quantize(src, destination, level, *args, **kwargs):
+        levels.append(level)
+        if level == 3:
+            entered.set()
+            assert release.wait(5)
+        _write_quantized_config(src, destination)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
+    manager = OQManager([str(fp_model_dir)])
+    active = await manager.start_quantization(source, 3)
+    writer = manager._active_tasks[active.task_id]
+    assert await asyncio.to_thread(entered.wait, 5)
+    queued = await manager.start_quantization(source, 4)
+    runner = manager._active_tasks[queued.task_id]
+    retry_runner = None
+    try:
+        if waiting:
+            await asyncio.sleep(0)
+        async with asyncio.timeout(0.5):
+            assert await manager.cancel_quantization(queued.task_id)
+        assert queued.status is QuantStatus.CANCELLED
+        assert queued.started_at == 0 and queued.completed_at > 0
+        assert manager.remove_task(queued.task_id)
+        assert not writer.done() and not manager.remove_task(active.task_id)
+        retry = await manager.start_quantization(source, 4)
+        retry_runner = manager._active_tasks[retry.task_id]
+        assert levels == [3]
+    finally:
+        release.set()
+        await asyncio.gather(writer, runner, return_exceptions=True)
+        if retry_runner is not None:
+            await retry_runner
+    assert retry.status is QuantStatus.COMPLETED
+    assert levels == [3, 4]
+
+
+@pytest.mark.asyncio
+async def test_queued_cancel_does_not_wait_for_another_tasks_publication(
+    fp_model_dir, monkeypatch
+):
+    entered, release, expired = Event(), Event(), Event()
+    source = str(fp_model_dir / "Llama-3B")
+    commit = oq_manager._publish_new_output
+
+    def publish(staged, output):
+        entered.set()
+        if not release.wait(1):
+            expired.set()
+        commit(staged, output)
+
+    monkeypatch.setattr(oq_manager, "_publish_new_output", publish)
+    monkeypatch.setattr(
+        "omlx.oq.quantize_oq_streaming",
+        lambda src, dst, *args, **kwargs: _write_quantized_config(src, dst),
+    )
+    manager = OQManager([str(fp_model_dir)])
+    task = await manager.start_quantization(source, 3)
+    writer = manager._active_tasks[task.task_id]
+    queued = await manager.start_quantization(source, 4)
+    runner = manager._active_tasks[queued.task_id]
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert await manager.cancel_quantization(queued.task_id)
+        await asyncio.sleep(0)
+        assert not expired.is_set()
+        assert queued.status is QuantStatus.CANCELLED
+        assert not writer.done()
+    finally:
+        release.set()
+        await asyncio.gather(writer, runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio

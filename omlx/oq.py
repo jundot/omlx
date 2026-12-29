@@ -7601,6 +7601,7 @@ def quantize_oq_streaming(
     *,
     ling_oqh_bank_rates: dict[int, float] | None = None,
     ling_oqh_publish: Callable[[Callable[[], None]], None] | None = None,
+    oqh_checkpoint: Callable[..., Callable[[Path], None] | None] | None = None,
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7694,6 +7695,8 @@ def quantize_oq_streaming(
             banks use oq_level. Omit this with oq_level=3 for the fixed t3 recipe.
         ling_oqh_publish: Optional wrapper for the Ling oQh config link, invoked
             after verification to arbitrate publication against cancellation.
+        oqh_checkpoint: Optional non-Ling checkpoint opener that restores
+            verified trellis shards and returns a callback to seal new shards.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -8724,6 +8727,7 @@ def quantize_oq_streaming(
                 progress_callback=cb,
                 search=search,
                 resume=resume,
+                checkpoint=oqh_checkpoint,
             )
         out_shard_idx = oqh_report.pop("shards")
 
@@ -12965,6 +12969,7 @@ def _write_oqh_output(
     progress_callback,
     search,
     resume,
+    checkpoint=None,
 ) -> dict:
     """The oQh tensors of a build, from the original weights and their input Grams.
 
@@ -12990,6 +12995,9 @@ def _write_oqh_output(
             ),
         )
 
+    seal = None if checkpoint is None else checkpoint(
+        output, shard_index, quantization, plan, shapes, streamed,
+    )
     writer = OqhWriter(
         _OQRefineWriter(output, weight_map, quantization),
         plan,
@@ -12998,7 +13006,8 @@ def _write_oqh_output(
         shard_index,
         encoded,
         search,
-        resume,
+        resume or seal is not None,
+        seal=seal,
     )
     stats = {
         "tensors": 0,

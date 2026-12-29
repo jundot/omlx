@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import re
 import struct
 
 import mlx.core as mx
@@ -17,8 +18,9 @@ from omlx.models.vlm import VLMModelAdapter
 from omlx import oq
 from omlx.oq import quantize_oq_streaming
 from omlx.oqh import format as oqh_format
-from omlx.oqh.loading import require_native
-from omlx.patches.bailing_moe_v3_vl import vlm
+from omlx.oqh.loading import install_load_hook, require_native
+from omlx.patches.bailing_moe_v3_vl import apply_ling_vl_patch, vlm
+from omlx.patches.bailing_moe_v3_vl import model as ling_model
 from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
 from omlx.patches.bailing_moe_v3_vl.vlm import Processor
 from omlx.patches.mlx_lm_mtp import prompt_priming, set_mtp_active
@@ -86,16 +88,19 @@ def _ling33_config():
     return config
 
 
-def _ling33_trellis_config():
+def _ling33_trellis_config(layer_group_size=None):
     config = _ling33_config()
+    if layer_group_size is None:
+        layer_group_size = ([1] * 7 + [0]) * 9
+    routed_layer = len(layer_group_size) - 1
     config["text_config"].update(
-        num_hidden_layers=72,
-        layer_group_size=([1] * 7 + [0]) * 9,
-        first_k_dense_replace=71,
+        num_hidden_layers=len(layer_group_size),
+        layer_group_size=layer_group_size,
+        first_k_dense_replace=routed_layer,
         hidden_size=128,
         moe_intermediate_size=384,
     )
-    prefix = "model.layers.71.mlp.switch_mlp"
+    prefix = f"model.layers.{routed_layer}.mlp.switch_mlp"
     config[oqh_format.CONFIG_KEY] = {
         "version": oqh_format.TRELLIS_VERSION,
         "tensors": {
@@ -107,8 +112,6 @@ def _ling33_trellis_config():
 
 
 def test_ling33_trellis_direct_load_requires_declared_banks():
-    from omlx.oqh.loading import install_load_hook
-
     install_load_hook()
     config, _ = _ling33_trellis_config()
     model = Model(ModelArgs.from_dict(config))
@@ -125,35 +128,95 @@ def test_ling33_trellis_checkpoint_is_admitted():
     require_native(config)
 
 
-@pytest.mark.parametrize("code,words", [("t2", 8), ("t2p5", 10), ("t3", 12), ("t3p5", 14), ("t4", 16), ("t5", 20), ("t6", 24)])
-def test_ling33_trellis_rejects_wrong_down_input_rotation_shape(code, words):
-    config, prefix = _ling33_trellis_config()
-    for spec in config[oqh_format.CONFIG_KEY]["tensors"].values():
-        spec["code"] = code
-    model = Model(ModelArgs.from_dict(config))
+def _ling33_trellis_bank(prefix, words):
     gate_up, down = f"{prefix}.gate_up_proj", f"{prefix}.down_proj"
-    signs = f"{down}.tq_isign"
-    weights = {
+    return {
         f"{gate_up}.tq_words": mx.zeros((2, 768, words), mx.uint32),
         f"{gate_up}.tq_rscale": mx.ones((2, 768), mx.float32),
         f"{gate_up}.tq_isign": mx.zeros((1, 4), mx.uint32),
         f"{gate_up}.tq_osign": mx.zeros((2, 6, 4), mx.uint32),
         f"{down}.tq_words": mx.zeros((2, 128, words * 3), mx.uint32),
         f"{down}.tq_rscale": mx.ones((2, 128), mx.float32),
-        signs: mx.zeros((2, 3, 4), mx.uint32),
+        f"{down}.tq_isign": mx.zeros((2, 3, 4), mx.uint32),
         f"{down}.tq_osign": mx.zeros((2, 1, 4), mx.uint32),
     }
+
+
+@pytest.mark.parametrize("code,words", [("t2", 8), ("t2p5", 10), ("t3", 12), ("t3p5", 14), ("t4", 16), ("t5", 20), ("t6", 24)])
+def test_ling33_trellis_rejects_wrong_down_input_rotation_shape(code, words):
+    config, prefix = _ling33_trellis_config()
+    for spec in config[oqh_format.CONFIG_KEY]["tensors"].values():
+        spec["code"] = code
+    model = Model(ModelArgs.from_dict(config))
+    signs = f"{prefix}.down_proj.tq_isign"
+    weights = _ling33_trellis_bank(prefix, words)
     assert model.sanitize(weights.copy())[signs].shape == (2, 3, 4)
     weights[signs] = weights[signs].reshape(2, 1, 12)
     with pytest.raises(ValueError, match=r"down_proj\.tq_isign"):
         model.sanitize(weights)
-    from omlx.oqh.loading import install_load_hook
-
     install_load_hook()
     original = model.model.layers[71].mlp.switch_mlp
     with pytest.raises(ValueError, match=r"down_proj\.tq_isign"):
         model.load_weights(list(weights.items()), strict=True)
     assert model.model.layers[71].mlp.switch_mlp is original
+
+
+@pytest.mark.parametrize("loader", ["direct", "disk"])
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+@pytest.mark.parametrize(
+    "scale", [0.0, float("nan"), float("inf"), -float("inf"), -0.25],
+    ids=["zero", "nan", "posinf", "neginf", "negative"],
+)
+def test_ling33_trellis_row_scale_admission(
+    tmp_path, monkeypatch, loader, projection, scale
+):
+    config, prefix = _ling33_trellis_config(layer_group_size=[0])
+    monkeypatch.setattr(ling_model, "is_ling_dspark_target", lambda _: True)
+    install_load_hook()
+    model = Model(ModelArgs.from_dict(config))
+    original_bank = model.model.layers[0].mlp.switch_mlp
+    original_head = model.lm_head.weight
+    weights = {
+        key: mx.zeros_like(value)
+        for key, value in tree_flatten(model.parameters())
+        if not key.startswith(f"{prefix}.")
+    }
+    weights.update(_ling33_trellis_bank(prefix, words=12))
+    key = f"{prefix}.{projection}.tq_rscale"
+    weights[key][-1, -1] = scale
+    if loader == "disk":
+        apply_ling_vl_patch()
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+        load_weights_calls = []
+        load_weights = Model.load_weights
+
+        def track_load_weights(self, *args, **kwargs):
+            load_weights_calls.append(self)
+            return load_weights(self, *args, **kwargs)
+
+        monkeypatch.setattr(Model, "load_weights", track_load_weights)
+
+        def load():
+            return load_model(tmp_path, strict=True)[0]
+
+    else:
+
+        def load():
+            model.load_weights(list(weights.items()), strict=True)
+            return model
+
+    if scale == 0.0:
+        loaded = dict(tree_flatten(load().parameters()))
+        assert mx.array_equal(loaded[key], weights[key]).item()
+    else:
+        with pytest.raises(ValueError, match=re.escape(key)):
+            load()
+        if loader == "disk":
+            assert not load_weights_calls
+        else:
+            assert model.model.layers[0].mlp.switch_mlp is original_bank
+            assert model.lm_head.weight is original_head
 
 
 @pytest.mark.parametrize("field,value", [("num_experts", 1024), ("moe_intermediate_size", 192)])

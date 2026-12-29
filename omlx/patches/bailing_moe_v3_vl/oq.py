@@ -412,7 +412,19 @@ class _Build:
             file = self.output / _JOURNAL
             if created:
                 self.state = {"identity": self.identity, "sealed": [], "pending": None}
-                self._journal()
+                try:
+                    self._atomic(file, [_bytes(self.state)], bootstrap=True)
+                except BaseException as error:
+                    # Release only our empty reservation. If a journal was
+                    # linked or any other file is present, leave it intact.
+                    try:
+                        self._check_root()
+                        self.output.rmdir()
+                    except (OSError, ValueError) as cleanup:
+                        error.add_note(
+                            f"Could not release Ling output directory: {cleanup}"
+                        )
+                    raise
             else:
                 _require(
                     not os.path.lexists(self.output / "config.json"),
@@ -450,37 +462,79 @@ class _Build:
             path.unlink()
             self._sync()
 
+    def _unlink_owned_metadata(self, name, staged):
+        # Compare the entry to the still-open file. Links legitimately change
+        # ctime, but a replaced or edited file is not ours to remove.
+        self._check_root()
+        try:
+            actual = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        _require(_stamp(actual)[:-1] == _stamp(staged)[:-1], f"changed metadata: {name}")
+        os.unlink(name, dir_fd=self.fd)
+
     def _atomic(
-        self, target, chunks, *, replace=False, before_publish=None, publish=None
+        self,
+        target,
+        chunks,
+        *,
+        replace=False,
+        before_publish=None,
+        publish=None,
+        bootstrap=False,
     ):
         tmp = self.output / _META_TMP
         with tmp.open("xb") as f:
-            for chunk in chunks:
-                f.write(chunk)
-            f.flush()
-            os.fsync(f.fileno())
-            if before_publish is not None:
-                staged = _stamp(os.fstat(f.fileno()))
-        self._sync()
-        if replace:
-            os.replace(tmp, target)
-        else:
-            if before_publish is not None:
-                before_publish(staged)
-            if publish is None:
-                os.link(tmp, target)
+            staged = os.fstat(f.fileno())
+            try:
+                for chunk in chunks:
+                    f.write(chunk)
+                f.flush()
+                staged = os.fstat(f.fileno())
+                os.fsync(f.fileno())
+                self._sync()
+            except BaseException as error:
+                if bootstrap:
+                    try:
+                        self._unlink_owned_metadata(tmp.name, staged)
+                    except (OSError, ValueError) as cleanup:
+                        error.add_note(f"Could not remove initial Ling metadata: {cleanup}")
+                raise
+            if replace:
+                os.replace(tmp, target)
             else:
-                publish(lambda: os.link(tmp, target))
-            if target.parent != self.output:
-                fd = os.open(
-                    target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                )
+                if before_publish is not None:
+                    before_publish(_stamp(staged))
+                if publish is None:
+                    os.link(tmp, target)
+                else:
+                    publish(lambda: os.link(tmp, target))
+                if target.parent != self.output:
+                    fd = os.open(
+                        target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    )
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                self._unlink_owned_metadata(tmp.name, staged)
+            try:
+                self._sync()
+            except (OSError, ValueError) as error:
+                if before_publish is None:
+                    raise
+                # A failed final sync is not a sealed checkpoint. Undo only
+                # our config link and leave the verified journal for retry.
                 try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            tmp.unlink()
-        self._sync()
+                    _require(
+                        not os.path.lexists(tmp),
+                        "metadata staging name was occupied during publication",
+                    )
+                    self._unlink_owned_metadata(target.name, staged)
+                    self._sync()
+                except (OSError, ValueError) as cleanup:
+                    error.add_note(f"Could not durably roll back Ling config: {cleanup}")
+                raise
 
     def _journal(self):
         self._atomic(self.output / _JOURNAL, [_bytes(self.state)], replace=True)
@@ -1063,7 +1117,7 @@ def quantize(
     # classes with decoded original weights (no proxy or remote model code).
     clean = copy.deepcopy(config)
     for section in (clean, clean["text_config"]):
-        for key in ("quantization_config", "auto_map"):
+        for key in ("quantization_config", "auto_map", "model_file"):
             section.pop(key, None)
     args = ling.ModelArgs.from_dict(clean)
     original = ling.Model(args)

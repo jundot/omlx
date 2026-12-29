@@ -249,6 +249,235 @@ async def test_ling_cancellation_follows_config_publication(
         assert completed == [output]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listing", ["catalog", "admin"])
+@pytest.mark.parametrize("direct", [False, True], ids=["parent-root", "direct-root"])
+async def test_unpublished_ling_does_not_discover_its_nested_draft(
+    tmp_path, listing, direct
+):
+    from omlx.admin.oq_manager import OQManager
+    from omlx.model_discovery import discover_models
+
+    output = tmp_path / "ling-output"
+    standalone = tmp_path / "standalone-draft"
+    standalone.mkdir()
+    (standalone / "config.json").write_text(json.dumps({"model_type": "dspark"}))
+    weights = standalone / "draft_model.safetensors"
+    mx.save_safetensors(str(weights), {"probe": mx.ones((1,), mx.float32)})
+    assets = {
+        f"dspark/{file.name}": (file, ling._fingerprint(file)[0])
+        for file in standalone.iterdir()
+    }
+    layout = {"w": ("F32", (1,))}
+    config = ling33_config()
+    config[fmt.CONFIG_KEY] = {"version": fmt.TRELLIS_VERSION, "tensors": {}}
+
+    def cancel():
+        raise InterruptedError("cancel before publishing config")
+
+    async def paths(root):
+        if listing == "catalog":
+            return {Path(m.model_path) for m in discover_models(root).values()}
+        sources, all_models = await OQManager([str(root)]).list_quantizable_models()
+        return {Path(m["path"]) for m in sources + all_models}
+
+    with ling._Build(output, {}, [layout], assets) as build:
+        build.write({"w": mx.ones((1,), mx.float32)})
+        with pytest.raises(InterruptedError, match="cancel before publishing"):
+            build.finish(config, assets, guard=cancel)
+    assert (output / "dspark" / "config.json").is_file()
+    assert not (output / "config.json").exists()
+    root = output if direct else tmp_path
+    expected = set() if direct else {standalone}
+    assert await paths(root) == expected
+
+    with ling._Build(output, {}, [layout], assets) as build:
+        build.finish(config, assets)
+    assert await paths(tmp_path) == {output, standalone}
+
+
+def test_ling_output_reloads_without_source_model_file(tiny_ling_conversion):
+    from mlx_lm.utils import load_model
+
+    _, output, _ = tiny_ling_conversion
+    source = output.with_name("source")
+    source_config = source / "config.json"
+    config = json.loads(source_config.read_bytes())
+    for section in (config, config["text_config"]):
+        section["model_file"] = "not_present.py"
+    source_bytes = json.dumps(config).encode()
+    source_config.write_bytes(source_bytes)
+
+    def convert():
+        oq.quantize_oq_streaming(
+            str(source),
+            str(output),
+            3,
+            hadamard=True,
+            imatrix_num_samples=4,
+            imatrix_seq_length=2,
+        )
+
+    with pytest.raises(InterruptedError, match="durable shard"):
+        convert()
+    convert()
+
+    class TinyReader(nn.Module):
+        def __init__(self, _):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.word_embeddings = nn.Embedding(2, 2)
+
+    # Only substitute the small architecture; keep the real loader, strict
+    # weight checks and the default refusal to run external model code.
+    args = SimpleNamespace(from_dict=lambda _: None)
+    loaded, sealed = load_model(
+        output, strict=True, get_model_classes=lambda **_: (TinyReader, args)
+    )
+    assert loaded.model.word_embeddings.weight.tolist() == [[1.0, 1.0], [1.0, 1.0]]
+    assert "model_file" not in sealed
+    assert "model_file" not in sealed["text_config"]
+    assert source_config.read_bytes() == source_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["first", "final"])
+async def test_ling_retry_after_directory_sync_failure(
+    tiny_ling_conversion, monkeypatch, stage
+):
+    from omlx.admin.oq_manager import OQManager, QuantStatus
+
+    _, output, _ = tiny_ling_conversion
+    source = output.with_name("source")
+    completed = []
+    manager = OQManager(
+        [str(source.parent)], on_complete=lambda: completed.append(output)
+    )
+    real_sync = ling._Build._sync
+    fault = OSError(f"{stage} directory fsync failed")
+    failed = None
+    journal = output / ling._JOURNAL
+    config = output / "config.json"
+    walked = []
+
+    def sync(build):
+        nonlocal failed
+        if failed is None and (stage == "first" or config.exists()):
+            if stage == "first":
+                assert (output / ling._META_TMP).is_file()
+                assert not journal.exists()
+                failed = {}
+            else:
+                assert not (output / ling._META_TMP).exists()
+                failed = {
+                    path: path.read_bytes()
+                    for path in [journal, *output.glob("*.safetensors")]
+                }
+            raise fault
+        real_sync(build)
+
+    def walk(dp, layer, args, calib, inventory, build, guard, progress):
+        walked.append(True)
+        guard()
+        key = "model.word_embeddings.weight"
+        build.write({key: dp.pop(key)})
+
+    async def submit():
+        task = await manager.start_quantization(
+            str(source),
+            3,
+            hadamard=True,
+            imatrix_num_samples=4,
+            imatrix_seq_length=2,
+        )
+        await manager._active_tasks[task.task_id]
+        return task
+
+    monkeypatch.setattr(ling._Build, "_sync", sync)
+    monkeypatch.setattr(ling, "_walk", walk)
+    failure = await submit()
+    assert failure.status is QuantStatus.FAILED
+    assert failure.error == str(fault)
+    assert failed is not None
+    assert completed == []
+    assert not config.exists()
+    assert all(path.read_bytes() == data for path, data in failed.items())
+    retried = await submit()
+    assert retried.status is QuantStatus.COMPLETED, retried.error
+    assert config.is_file()
+    assert len(walked) == 1
+    assert completed == [output]
+
+
+@pytest.mark.parametrize("change", ["extra", "replace", "edit"])
+def test_first_directory_sync_cleanup_preserves_foreign_file(
+    tmp_path, monkeypatch, change
+):
+    output = tmp_path / "out"
+    stage = output / ling._META_TMP
+    foreign = output / "unrelated" if change == "extra" else stage
+    layout = {"w": ("F32", (1,))}
+
+    def sync(build):
+        assert stage.is_file()
+        if change == "replace":
+            stage.unlink()
+        foreign.write_bytes(b"do not delete")
+        raise OSError("initial directory fsync failed")
+
+    with monkeypatch.context() as context:
+        context.setattr(ling._Build, "_sync", sync)
+        with (
+            pytest.raises(OSError, match="initial directory fsync failed"),
+            ling._Build(output, {}, [layout]),
+        ):
+            pytest.fail("writer unexpectedly opened the output")
+    assert foreign.read_bytes() == b"do not delete"
+    assert set(output.iterdir()) == {foreign}
+    with (
+        pytest.raises((OSError, ValueError)),
+        ling._Build(output, {}, [layout]),
+    ):
+        pytest.fail("writer unexpectedly adopted foreign output")
+    assert foreign.read_bytes() == b"do not delete"
+
+
+@pytest.mark.parametrize("change", ["config", "new-stage"])
+def test_final_sync_failure_does_not_remove_foreign_metadata(
+    tmp_path, monkeypatch, change
+):
+    output = tmp_path / "out"
+    config = output / "config.json"
+    stage = output / ling._META_TMP
+    foreign = config if change == "config" else stage
+    layout = {"w": ("F32", (1,))}
+    fault = OSError("final directory fsync failed")
+
+    with ling._Build(output, {}, [layout]) as build:
+        build.write({"w": mx.ones((1,), mx.float32)})
+        real_sync = build._sync
+
+        def sync():
+            if config.exists():
+                if change == "config":
+                    config.unlink()
+                foreign.write_bytes(b"foreign data")
+                raise fault
+            real_sync()
+
+        monkeypatch.setattr(build, "_sync", sync)
+        with pytest.raises(OSError) as error:
+            build.finish({}, {})
+        assert error.value is fault
+    assert foreign.read_bytes() == b"foreign data"
+    with (
+        pytest.raises(ValueError, match="complete"),
+        ling._Build(output, {}, [layout]),
+    ):
+        pytest.fail("writer unexpectedly adopted conflicting metadata")
+    assert foreign.read_bytes() == b"foreign data"
+
+
 @pytest.mark.parametrize("environment", [None, "0", "1"])
 def test_ling_tf32_is_local_and_pinned(tiny_ling_conversion, monkeypatch, environment):
     convert, output, _ = tiny_ling_conversion
