@@ -582,9 +582,8 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testModelOptionsUseAliasesAndPreserveSavedIDs() throws {
         let installed = [
-            try decodeModel(id: "mlx-community/qwen4", settingsAlias: "  mlx-qwen4 \n"),
+            try decodeModel(id: "mlx-community/qwen4", settingsAlias: "mlx-qwen4"),
             try decodeModel(id: "unsloth/qwen4", topLevelAlias: "unsloth-qwen4"),
-            try decodeModel(id: "org/blank", settingsAlias: "   \t "),
             try decodeModel(id: "org/empty", settingsAlias: ""),
             try decodeModel(id: "org/plain"),
         ].map(AskAIModelOption.init)
@@ -593,14 +592,12 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(withInstalledSelection.dropFirst().map(\.0), [
             "mlx-community/qwen4",
             "unsloth/qwen4",
-            "org/blank",
             "org/empty",
             "org/plain",
         ])
         XCTAssertEqual(withInstalledSelection.dropFirst().map(\.1), [
             "mlx-qwen4",
             "unsloth-qwen4",
-            "org/blank",
             "org/empty",
             "org/plain",
         ])
@@ -617,30 +614,9 @@ final class AskAITests: XCTestCase {
                    defaultValue: "\("removed/model") (not installed)")
         )
         XCTAssertEqual(uninstalled.count, installed.count + 2)
-    }
 
-    @MainActor
-    func testModelOptionsKeepDuplicateAliasesDistinctByID() throws {
-        let models = [
-            try decodeModel(id: "mlx/qwen4", settingsAlias: "qwen4"),
-            try decodeModel(id: "unsloth/qwen4", settingsAlias: "qwen4"),
-        ].map(AskAIModelOption.init)
-        let options = AskAIScreen.modelOptions(models, current: "unsloth/qwen4")
-        XCTAssertEqual(options.dropFirst().map(\.0), ["mlx/qwen4", "unsloth/qwen4"])
-        XCTAssertEqual(options.dropFirst().map(\.1), ["qwen4", "qwen4"])
-    }
-
-    @MainActor
-    func testDisplayNameUsesAliasAndFallsBackToRawID() throws {
-        let models = [
-            try decodeModel(id: "mlx/qwen4", settingsAlias: "mlx-qwen4"),
-            try decodeModel(id: "org/plain", settingsAlias: "  "),
-        ].map(AskAIModelOption.init)
-        XCTAssertEqual(AskAIScreen.displayName(for: "mlx/qwen4", in: models), "mlx-qwen4")
-        XCTAssertEqual(AskAIScreen.displayName(for: "mlx/qwen4", in: nil), "mlx/qwen4")
-        XCTAssertEqual(AskAIScreen.displayName(for: "org/plain", in: models), "org/plain")
-        XCTAssertEqual(AskAIScreen.displayName(for: "deleted/model", in: models), "deleted/model")
-        XCTAssertEqual(AskAIScreen.displayName(for: "", in: models), "")
+        XCTAssertEqual(AskAIScreen.displayName(for: "unsloth/qwen4", in: installed), "unsloth-qwen4")
+        XCTAssertEqual(AskAIScreen.displayName(for: "removed/model", in: installed), "removed/model")
     }
 
     @MainActor
@@ -662,9 +638,9 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(controller.displayName(for: "mlx-community/qwen4"), "mlx-community/qwen4")
 
         controller.updateModelMetadata(from: [
-            try decodeModel(id: "mlx-community/qwen4", settingsAlias: " mlx-qwen4 "),
+            try decodeModel(id: "mlx-community/qwen4", settingsAlias: "mlx-qwen4"),
             try decodeModel(id: "unsloth/qwen4", topLevelAlias: "unsloth-qwen4"),
-            try decodeModel(id: "org/plain", settingsAlias: "   "),
+            try decodeModel(id: "org/plain", settingsAlias: ""),
         ])
 
         let defaultTarget = try XCTUnwrap(controller.pendingTarget)

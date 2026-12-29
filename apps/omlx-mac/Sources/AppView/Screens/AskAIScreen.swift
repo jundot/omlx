@@ -156,9 +156,6 @@ struct AskAIScreen: View {
         do {
             guard let endpoint = services.askAI.currentEndpoint() else { throw OMLXClientError.invalidURL }
             let all = try await services.askAI.listModels(on: endpoint)
-            if services.askAI.currentEndpoint() == endpoint {
-                services.askAI.updateModelMetadata(from: all, endpoint: endpoint)
-            }
             gpuPowerLimitSupported = all.first?.gpuPowerLimitSupported
             models = all.filter { Self.isChatModel(type: $0.modelType, virtual: $0.virtual) }.map(AskAIModelOption.init)
             voiceModels = all.filter { $0.realtimeVoice == true && $0.virtual != true }.map(AskAIModelOption.init)

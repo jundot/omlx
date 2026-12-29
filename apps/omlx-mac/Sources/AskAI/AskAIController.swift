@@ -35,7 +35,7 @@ final class AskAIController {
     /// panel controller.
     private(set) var panelWidth = CGFloat(AskAIPrefs.defaultPanelWidth)
     private(set) var maxPanelHeight: CGFloat = 600
-    private(set) var modelAliases: [String: String] = [:]
+    private var modelNames: [String: String] = [:]
 
     @ObservationIgnored let inputFocus = AskAIInputFocus()
     @ObservationIgnored private let hotKey = GlobalHotKey()
@@ -323,33 +323,21 @@ final class AskAIController {
     }
 
     func displayName(for modelID: String) -> String {
-        modelAliases[modelID] ?? modelID
+        modelNames[modelID] ?? modelID
     }
 
-    func updateModelMetadata(from models: [ModelDTO], endpoint: AskAIEndpoint? = nil) {
-        if let endpoint {
-            modelMetadataSource = endpoint
-        }
+    func updateModelMetadata(from models: [ModelDTO]) {
         modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
                                 uniquingKeysWith: { first, _ in first })
-        let aliases = Dictionary(
-            models.compactMap { model in
-                model.displayAlias.map { (model.id, $0) }
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
-        if modelAliases != aliases {
-            modelAliases = aliases
-        }
+        modelNames = Dictionary(models.map { ($0.id, $0.apiModelName) },
+                                uniquingKeysWith: { first, _ in first })
     }
 
     private func dropModelMetadataIfServerChanged() {
         let current = currentEndpoint()
         guard current != modelMetadataSource else { return }
         modelTypes = [:]
-        if !modelAliases.isEmpty {
-            modelAliases = [:]
-        }
+        modelNames = [:]
         modelMetadataSource = current
     }
 
@@ -411,7 +399,8 @@ final class AskAIController {
         guard let endpoint = currentEndpoint(),
               let models = try? await listModels(on: endpoint) else { return }
         guard currentEndpoint() == endpoint else { return }
-        updateModelMetadata(from: models, endpoint: endpoint)
+        modelMetadataSource = endpoint
+        updateModelMetadata(from: models)
     }
 
     private static func unknownPresetNotice(_ command: String) -> Notice {
