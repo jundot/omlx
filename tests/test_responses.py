@@ -832,6 +832,37 @@ class TestConvertResponsesTools:
         result = convert_responses_tools(tools)
         assert [t["function"]["name"] for t in result] == ["fn_a"]
 
+    def test_namespace_tool_expands_nested_function_member(self):
+        aliases = {}
+        tools = [
+            ResponsesTool(
+                type="namespace",
+                name="mcp__stock",
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_stock",
+                            "description": "Look up stock.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"item": {"type": "string"}},
+                            },
+                        },
+                    },
+                    {"type": "custom", "function": {"name": "ignored"}},
+                ],
+            )
+        ]
+        result = convert_responses_tools(tools, aliases)
+        assert result is not None
+        assert [t["function"]["name"] for t in result] == ["mcp__stock__lookup_stock"]
+        assert result[0]["function"]["description"] == "Look up stock."
+        assert result[0]["function"]["parameters"]["properties"] == {
+            "item": {"type": "string"}
+        }
+        assert aliases == {"mcp__stock__lookup_stock": ("mcp__stock", "lookup_stock")}
+
 
 # =============================================================================
 # InputItem Validation Tests

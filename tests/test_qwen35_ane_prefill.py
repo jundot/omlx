@@ -2533,6 +2533,33 @@ def test_enable_rejects_unsafe_fixed_shape_settings(
         )
 
 
+def test_single_ane_keeps_mlp_fraction_when_fused_down_is_requested(monkeypatch):
+    monkeypatch.setattr(fast, "ane_available", lambda: True)
+    monkeypatch.setattr(fast, "has_symbol", lambda name: False)
+    monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
+    compiled = []
+
+    def compile_pair(mlp, config):
+        compiled.append((config.fraction, config.ane_down_fraction, config.fused_down))
+        return object()
+
+    monkeypatch.setattr(ane_patch, "_compile_pair", compile_pair)
+    model = _Model(1)
+    count = ane_patch.enable_qwen35_ane_prefill(
+        model,
+        dual_ane=False,
+        fused_down=True,
+        ane_down_fraction=0.53,
+        install_dispatch=False,
+    )
+    assert count == 1
+    assert compiled == [(0.53, 0.0, False)]
+    with pytest.raises(ValueError, match="ANE down-projection fraction"):
+        ane_patch.enable_qwen35_ane_prefill(
+            model, dual_ane=True, fused_down=True, ane_down_fraction=0.53
+        )
+
+
 def test_enable_uses_ane_on_nax_gpu_when_model_setting_enabled(monkeypatch):
     monkeypatch.setattr(fast, "ane_available", lambda: True)
     monkeypatch.setattr(fast, "has_symbol", lambda name: False)

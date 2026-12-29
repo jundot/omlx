@@ -177,6 +177,7 @@ def configure_qwen4_exp_runtime(
     mode: str | None = None,
     *,
     mtp_enabled: bool = False,
+    mtp_head_kv_bits: int | None = None,
 ) -> str:
     """Select PLE storage and optional Lightning MTP before construction."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -186,7 +187,9 @@ def configure_qwen4_exp_runtime(
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
-    mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
+    mtp_runtime = configure_mtp_runtime(
+        model_path, enabled=mtp_enabled, head_kv_bits=mtp_head_kv_bits
+    )
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(

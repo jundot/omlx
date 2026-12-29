@@ -111,6 +111,12 @@
             box-shadow: 0 20px 40px -10px rgb(var(--palette-black) / 0.1);
         }
 
+        /* WebKit applies page zoom twice to the placeholder width, so a zoomed
+           textarea overflows and shows scrollbars over its text. */
+        textarea::placeholder {
+            max-width: 100%;
+        }
+
         /* Input focus ring */
         input:focus, select:focus, textarea:focus {
             outline: none;

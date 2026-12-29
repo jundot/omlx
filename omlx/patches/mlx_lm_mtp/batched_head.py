@@ -49,7 +49,10 @@ def eligible(batch, rows):
             and not 0 < bg._tokens_to_commit_boundary(row) <= state.drafts.shape[0] + 1
             and state.controller is None
             and state.head_clone == states[0].head_clone
-            and bg._proc_list(row) is None
+            and bg._live_processors(
+                bg._proc_list(row), state.drafts.shape[0] + 1 + state.depth
+            )
+            is None
             and (
                 same
                 or (
@@ -128,6 +131,7 @@ def draft(batch, jobs):
         else:
             layer.prepare(right_padding=padding)
     positions = mx.array(sizes)[:, None, None] - 1
+    narrow = bg._draft_candidates_kwargs(batch.model)
     if head_prenorm or head_clone:
         # HC heads return raw recurrent hidden separately from projected logits.
         all_logits, raw_hidden = batch.model.mtp_forward(
@@ -135,23 +139,18 @@ def draft(batch, jobs):
         )
         selected = mx.take_along_axis(raw_hidden, positions, axis=1)
         logits = mx.take_along_axis(all_logits, positions, axis=1)
-    elif getattr(host, "_omlx_mtp_head_hidden_normed", False):
-        head = host.mtp(host.model.embed_tokens(tokens), hidden, cache=cache)
-        selected = mx.take_along_axis(head, positions, axis=1)
-        logits = host._project_mtp_draft_logits(selected)
     else:
         head = host.mtp(hidden, tokens, host.model.embed_tokens, cache)
         selected = mx.take_along_axis(head, positions, axis=1)
-        logits = (
-            host.model.embed_tokens.as_linear(selected)
-            if host.args.tie_word_embeddings
-            else host.lm_head(selected)
-        )
+        if getattr(host, "_omlx_mtp_head_hidden_normed", False):
+            logits = host._project_mtp_draft_logits(selected, **narrow)
+        elif host.args.tie_word_embeddings:
+            logits = host.model.embed_tokens.as_linear(selected)
+        else:
+            logits = host.lm_head(selected)
     for layer in cache:
         layer.finalize()
-    chain_cache = (
-        bg._clone_mtp_head_cache(cache) if head_clone and depth > 1 else cache
-    )
+    chain_cache = bg._clone_mtp_head_cache(cache) if head_clone and depth > 1 else cache
     samplers = [bg._resolve_draft_sampler(row, state) for row, state, *_ in jobs]
     greedy = all(bg._is_greedy(row) for row, *_ in jobs)
     drafted, probabilities, acceptance = [], [], []
@@ -168,7 +167,7 @@ def draft(batch, jobs):
         acceptance.append(accept_lp)
         if index + 1 < depth:
             logits, selected = batch.model.mtp_forward(
-                selected, token[:, None], chain_cache, return_hidden=True
+                selected, token[:, None], chain_cache, return_hidden=True, **narrow
             )
     result = mx.stack(drafted, axis=1)
     mx.async_eval(result)

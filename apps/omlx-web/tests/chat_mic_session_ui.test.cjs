@@ -92,6 +92,7 @@ function loadChatApp() {
         alert: message => { throw Error(message); },
         console,
         marked: {use() {}},
+        OmlxMarkdownHtml: {},
         OmlxMarkdownMath: {},
         fetch: async () => { throw Error('unexpected fetch'); },
         setInterval: () => 1,
