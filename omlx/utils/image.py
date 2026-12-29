@@ -17,7 +17,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image, ImageChops, ImageOps
+from PIL import Image, ImageOps
 
 from ..exceptions import InvalidRequestError
 from ..settings import get_settings
@@ -240,9 +240,10 @@ def flatten_transparency(image: Image.Image) -> Image.Image:
     """Composite a transparent image onto white; return any other unchanged."""
     if "A" not in image.getbands() and "transparency" not in image.info:
         return image
-    rgba = image.convert("RGBA")
-    flat = rgba.convert("RGB")
-    flat.paste("white", mask=ImageChops.invert(rgba.getchannel("A")))
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    flat = Image.new("RGB", rgba.size, "white")
+    flat.paste(rgba, mask=rgba)
+    flat.info = rgba.info
     return flat
 
 

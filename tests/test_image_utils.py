@@ -13,6 +13,7 @@ from PIL import Image
 
 from omlx.exceptions import InvalidRequestError
 from omlx.utils.image import (
+    clear_image_decode_cache,
     compute_image_hash,
     compute_per_image_hashes,
     extract_images_from_messages,
@@ -70,10 +71,9 @@ class TestLoadImage:
     @pytest.mark.parametrize("mode", ["RGBA", "LA", "P"])
     @pytest.mark.parametrize("max_side", [0, 32])
     def test_transparent_pixels_become_white(self, monkeypatch, mode, max_side):
-        """Black text on a transparent background stays readable."""
-        from omlx.utils import image as module
-
-        monkeypatch.setattr(module, "get_max_image_side_length", lambda: max_side)
+        monkeypatch.setattr(
+            "omlx.utils.image.get_max_image_side_length", lambda: max_side
+        )
         if mode == "P":
             img = Image.new("P", (64, 64), 0)
             img.putpalette([0, 0, 0, 0, 0, 0])
@@ -86,7 +86,7 @@ class TestLoadImage:
 
         loaded = load_image(f"data:image/png;base64,{_image_to_base64(img)}")
 
-        module.clear_image_decode_cache()
+        clear_image_decode_cache()
         assert loaded.getpixel((0, 0)) == (0, 0, 0)
         assert loaded.getpixel((loaded.width - 1, 0)) == (255, 255, 255)
 
@@ -957,7 +957,6 @@ class TestImageSizeAndDownscaling:
 
     @staticmethod
     def _reference_decode(img_bytes, max_side):
-        """Orient and convert at full size, then resize."""
         from PIL import ImageOps
 
         rgb = ImageOps.exif_transpose(Image.open(io.BytesIO(img_bytes)))
