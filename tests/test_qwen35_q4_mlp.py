@@ -1160,3 +1160,85 @@ def test_muse_glimmer_q4_attention_patch_with_cache_and_mask(monkeypatch):
     assert calls["count"] == 5
     _assert_muse_qmm_close(patched_out, orig_out)
     assert cache_a.offset == cache_b.offset
+
+
+def test_q8_lm_attention_routes_batched_rows_below_2048_min_tokens(monkeypatch):
+    import mlx_lm.models.qwen3_5 as qwen35
+
+    args = qwen35.TextModelArgs(
+        model_type="qwen3_5",
+        hidden_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=4096,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_conv_kernel_dim=4,
+        rope_parameters={
+            "type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 1.0,
+        },
+    )
+
+    attn = qwen35.Attention(args)
+    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        linear = getattr(attn, name)
+        linear.set_dtype(mx.bfloat16)
+        setattr(
+            attn,
+            name,
+            nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8),
+        )
+
+    calls = []
+
+    def spy_backend(linear, x):
+        calls.append(x.shape)
+        return linear(x)
+
+    orig_attn_call = qwen35.Attention.__call__
+    orig_lm_patched = q4patch._LM_LINEAR_PATCHED
+    saved_attrs = {
+        attr: (getattr(qwen35.Attention, attr), True)
+        if hasattr(qwen35.Attention, attr)
+        else (None, False)
+        for attr in (
+            "_omlx_q4_lm_attention_patched",
+            "_omlx_q4_lm_attention_original_call",
+            "_omlx_q4_lm_attention_wrapper",
+        )
+    }
+    for attr in saved_attrs:
+        if hasattr(qwen35.Attention, attr):
+            delattr(qwen35.Attention, attr)
+
+    monkeypatch.setattr(q4patch, "_has_native_qmm", lambda: True)
+    monkeypatch.setattr(q4patch, "_PREFILL_LINEAR_BACKEND", spy_backend)
+    try:
+        q4patch._LM_LINEAR_PATCHED = False
+        assert q4patch.apply_qwen35_q4_lm_prefill_linear_patch() is True
+
+        batched = mx.random.normal((4, 32, 256)).astype(mx.bfloat16)
+        out = attn(batched)
+        mx.eval(out)
+        assert len(calls) == 4
+
+        calls.clear()
+        decode = mx.random.normal((128, 1, 256)).astype(mx.bfloat16)
+        out = attn(decode)
+        mx.eval(out)
+        assert calls == []
+    finally:
+        qwen35.Attention.__call__ = orig_attn_call
+        q4patch._LM_LINEAR_PATCHED = orig_lm_patched
+        for attr, (value, existed) in saved_attrs.items():
+            if existed:
+                setattr(qwen35.Attention, attr, value)
+            elif hasattr(qwen35.Attention, attr):
+                delattr(qwen35.Attention, attr)

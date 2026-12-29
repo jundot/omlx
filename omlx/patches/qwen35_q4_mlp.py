@@ -101,10 +101,10 @@ def _try_backend(linear: Any, x: mx.array) -> mx.array | None:
 
 
 def _q8_backend_candidate(linear: Any, x: mx.array) -> bool:
-    """8-bit prefill rows the A8 backend may take below the A16 tile's floor."""
     return (
         x.ndim == 3
-        and x.shape[-2] >= _Q8_BACKEND_MIN_ROWS
+        and x.shape[-2] > 1
+        and (x.size // x.shape[-1]) >= _Q8_BACKEND_MIN_ROWS
         and _PREFILL_LINEAR_BACKEND is not None
         and getattr(linear, "bits", None) == 8
     )
@@ -370,6 +370,13 @@ def apply_qwen35_q4_mlp_patch() -> bool:
         min_tokens,
         q8_min_tokens,
     )
+    patched |= _patch_class(
+        "mlx_lm.models.qwen3_next",
+        "Qwen3NextMLP",
+        variant,
+        min_tokens,
+        q8_min_tokens,
+    )
     _PATCHED = patched
     if patched:
         logger.info(
@@ -593,7 +600,8 @@ def apply_qwen35_q4_lm_prefill_linear_patch() -> bool:
             if (
                 attn_module is None
                 or x.ndim != 3
-                or x.shape[-2] < min_tokens
+                or x.shape[-2] <= 1
+                or (x.size // x.shape[-1]) < min(min_tokens, _Q8_BACKEND_MIN_ROWS)
                 or not all(
                     should_route(linear, x) or serves_q8_a8(linear, x)
                     for linear in (self.q_proj, self.k_proj, self.v_proj)
@@ -676,14 +684,15 @@ def apply_qwen35_q4_lm_prefill_linear_patch() -> bool:
 
         def patched_gdn(self, inputs, mask=None, cache=None, n_confirmed: int = 0):
             # n_confirmed is the Native-MTP draft/verify split (patches/mlx_lm_mtp).
-            # Verify forwards are always far below min_tokens, so this wrapper
-            # never routes them; forward the kwarg to the underlying (MTP-patched)
-            # __call__ only when set, so stock GatedDeltaNet stays compatible.
+            # Verify forwards stay on the underlying MTP-patched __call__.
             if (
                 gated_delta_update is None
                 or normalize_qk is None
                 or inputs.ndim != 3
-                or inputs.shape[-2] < min_tokens
+                or inputs.shape[-2] <= 1
+                or (inputs.size // inputs.shape[-1])
+                < min(min_tokens, _Q8_BACKEND_MIN_ROWS)
+                or (n_confirmed and inputs.shape[-2] < min_tokens)
                 or self.sharding_group is not None
             ):
                 if n_confirmed:
