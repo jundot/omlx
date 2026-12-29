@@ -1886,6 +1886,30 @@ class TestMuseGlimmerOutputParserSession:
 
         assert stream == visible == "Checking.\n\nDone."
 
+    def test_atem_example_in_commentary_not_parsed(self):
+        token_map = {
+            1: " to=commentary",
+            2: "<|message|>",
+            3: (
+                "I could call it like "
+                '<atem:function_calls><atem:invoke name="fake">'
+                '<atem:parameter name="a">1</atem:parameter>'
+                "</atem:invoke></atem:function_calls> but I will answer."
+            ),
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=user",
+            7: "<|message|>",
+            8: "No tool needed.",
+            9: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        _, _, stopped, final = self._run(session, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+
+        assert stopped
+        assert final.tool_calls == []
+
     def test_atem_example_in_reasoning_not_parsed(self):
         token_map = {
             1: " to=self",

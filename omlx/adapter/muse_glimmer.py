@@ -298,9 +298,9 @@ def _extract_tool_calls(
 ) -> list[dict[str, str]]:
     """Extract ATEM tool calls from tool-channel message bodies.
 
-    Only bodies whose header recipient is neither ``self`` nor ``user`` are
-    scanned, so ATEM examples the model may quote inside reasoning are never
-    parsed as calls. The first generated message has no leading
+    Only tool-channel bodies are scanned, so ATEM examples the model may quote
+    inside reasoning or commentary are never parsed as calls. The first
+    generated message has no leading
     ``<|start|>assistant`` (the generation prompt supplied it), so one is
     prepended before matching. The header regex allows ``\\s*`` rather than
     ``\\s+`` because the streaming detokenizer strips the leading space off
@@ -329,7 +329,7 @@ def _extract_tool_calls(
     )
     for match in message_re.finditer(search_text):
         recipient, body = match.group(1), match.group(2)
-        if recipient in ("self", "user"):
+        if recipient in ("self", "user", "commentary"):
             continue
         for invoke in _INVOKE_RE.finditer(body):
             name = _normalize_tool_name(invoke.group(1), schemas)
