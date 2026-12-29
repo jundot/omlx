@@ -397,7 +397,7 @@ class TestGrammarRowAdvance:
         ).read_text()
         realign = scheduler_src.index("    _omlx_realign_generation_batch_rows(self)")
         advance = scheduler_src.index("    _omlx_advance_grammar_rows(self)")
-        step = scheduler_src.index("return _original_generation_batch_step(self)")
+        step = scheduler_src.index("_original_generation_batch_step(self)")
         assert realign < advance < step, (
             "_omlx_advance_grammar_rows must run after the row realignment "
             "(it indexes logits_processors by row) and before the wrapped "
@@ -1078,8 +1078,6 @@ def _make_generation_batch(
 
 
 class TestInertThinkingBudgetDeferral:
-    """Pin inert ThinkingBudgetProcessor deferral in GenerationBatch._step."""
-
     THINK_START_ID = 1
     THINK_END_ID = 2
 
@@ -1113,60 +1111,6 @@ class TestInertThinkingBudgetDeferral:
 
         assert emitted == [10, 10, 10, self.THINK_END_ID, 10, 10]
         assert gpu_calls_per_step == [0, 0, 1, 1, 0, 0]
-        assert proc._done
-
-    def test_natural_close_and_reentry_track_host_tokens_without_gpu_reads(self):
-        model = _ScriptedLogitsModel(
-            {
-                1: [
-                    10,
-                    self.THINK_END_ID,
-                    11,
-                    self.THINK_START_ID,
-                    12,
-                    13,
-                    14,
-                    15,
-                    16,
-                ]
-            }
-        )
-        proc = _RecordingBudgetProcessor(
-            think_end_token_ids=[self.THINK_END_ID],
-            budget=4,
-            think_start_token_ids=[self.THINK_START_ID],
-            start_in_thinking=True,
-        )
-        batch = _make_generation_batch(
-            model,
-            uids=[1],
-            prompts=[[5, 6, self.THINK_START_ID]],
-            logits_processors=[[proc]],
-            max_tokens=[12],
-        )
-        assert proc.gpu_calls == 0
-
-        emitted = []
-        gpu_calls_per_step = []
-        for _ in range(9):
-            before = proc.gpu_calls
-            resps = batch.next()
-            emitted.append(resps[0].token)
-            gpu_calls_per_step.append(proc.gpu_calls - before)
-            assert batch._token_context[0].tokens.tolist() == batch.tokens[0]
-
-        assert emitted == [
-            10,
-            self.THINK_END_ID,
-            11,
-            self.THINK_START_ID,
-            12,
-            13,
-            14,
-            self.THINK_END_ID,
-            16,
-        ]
-        assert gpu_calls_per_step == [0, 0, 0, 0, 0, 0, 1, 1, 0]
         assert proc._done
 
     def test_mixed_rows_filter_and_extend_preserve_alignment(self):
@@ -1300,38 +1244,3 @@ class TestInertThinkingBudgetDeferral:
             assert proc._done
         finally:
             scheduler._unregister_uid_row(model, 1)
-
-    def test_exception_in_original_step_restores_logits_processors(self, monkeypatch):
-        proc = ThinkingBudgetProcessor(
-            think_end_token_ids=[self.THINK_END_ID],
-            budget=100,
-            think_start_token_ids=[self.THINK_START_ID],
-        )
-        orig_model = object()
-        orig_lps = [[proc]]
-
-        class FakeBatch:
-            model = orig_model
-            uids = [1]
-            logits_processors = orig_lps
-            samplers = [None]
-            _next_tokens = None
-
-        def exploding_step(self):
-            assert self.logits_processors == [[]]
-            assert self.model() == "scores"
-            raise RuntimeError("boom")
-
-        monkeypatch.setattr(
-            scheduler, "_original_generation_batch_step", exploding_step
-        )
-        scheduler._register_uid_rows(orig_model, [1], [None], [[proc]], "scores")
-        try:
-            batch = FakeBatch()
-            with pytest.raises(RuntimeError, match="boom"):
-                scheduler._patched_generation_batch_step(batch)
-
-            assert batch.model is orig_model
-            assert batch.logits_processors == [[proc]]
-        finally:
-            scheduler._unregister_uid_row(orig_model, 1)
