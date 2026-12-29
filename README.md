@@ -445,8 +445,6 @@ The default SSD cache limit, `auto`, uses 50% of the sum of free disk space and 
 
 **Hot Cache Only** keeps cached vision features in memory and disables reads and writes in the `vision_features` SSD cache. Files saved before enabling this setting stay on disk.
 
-Each server shares a 10 GiB vision feature SSD budget across its vision models. Set `--vision-ssd-cache-max-size 2GB` for a different limit, or set it to `0` to delete existing vision feature files from SSD and use RAM only. Set `--vision-ssd-cache-ttl-seconds 86400` to expire SSD entries after 24 hours without reuse. The server prunes expired files when it opens the vision cache and while a vision model using the SSD cache is loaded. The default idle timeout, `0`, disables expiration by time. Both settings are available under Cache in the web admin. Changes to these two settings alone apply to running models without unloading them. The KV cache is unaffected by either setting.
-
 Most settings can also be configured from the web admin panel at `/admin`. Settings are persisted to `~/.omlx/settings.json`, and CLI flags take precedence.
 Set the main API key before changing the server host to a LAN address or `0.0.0.0`, or save both settings together. oMLX refuses to start on any non-loopback address without a main API key. "Disable all authentication" (`skip_api_key_verification`) turns off both inference and admin authentication, so it stays restricted to loopback-only binds.
 

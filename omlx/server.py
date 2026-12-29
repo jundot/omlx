@@ -230,8 +230,6 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
-from .cache.vision_feature_cache import configure_vision_ssd_directory
-from .config import parse_size
 from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
@@ -2899,18 +2897,6 @@ def init_server(
                 logger.warning(f"Model directory created (empty): {md}")
         except OSError as e:
             logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
-
-    if global_settings is not None:
-        cache = global_settings.cache
-        if parse_size(cache.vision_ssd_cache_max_size) == 0:
-            try:
-                configure_vision_ssd_directory(
-                    cache.get_ssd_cache_dir(global_settings.base_path) / "vision_features",
-                    0,
-                    cache.vision_ssd_cache_ttl_seconds,
-                )
-            except OSError as exc:
-                logger.warning("Unable to clear disabled vision SSD cache: %s", exc)
 
     # Create engine pool. The pool consults enforcer.get_final_ceiling()
     # for pre-load admission — wired up later in startup once the enforcer

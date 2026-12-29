@@ -1101,33 +1101,6 @@ def _unique_tmp_path(file_path: Path) -> Path:
     )
 
 
-def _safetensors_header(
-    tensors_raw: dict[str, tuple[bytes, str, list[int]]],
-    metadata: dict[str, str] | None,
-) -> tuple[bytes, int]:
-    offset = 0
-    header_tensors = {}
-
-    for name, (raw, dtype_str, shape) in tensors_raw.items():
-        header_tensors[name] = {
-            "dtype": dtype_str,
-            "shape": shape,
-            "data_offsets": [offset, offset + len(raw)],
-        }
-        offset += len(raw)
-
-    header_dict = dict(header_tensors)
-    if metadata:
-        header_dict["__metadata__"] = metadata
-
-    header_json = json.dumps(header_dict, separators=(",", ":")).encode("utf-8")
-    # Safetensors spec: header must be 8-byte aligned
-    pad = (8 - len(header_json) % 8) % 8
-    header_json += b" " * pad
-
-    return header_json, 8 + len(header_json) + offset
-
-
 def _write_safetensors_no_mx(
     path: str,
     tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
@@ -1151,12 +1124,33 @@ def _write_safetensors_no_mx(
     Returns:
         Total file size in bytes.
     """
-    header_json, file_size = _safetensors_header(tensors_raw, metadata)
+    offset = 0
+    header_tensors = {}
+    all_data = []
+
+    for name, (raw, dtype_str, shape) in tensors_raw.items():
+        header_tensors[name] = {
+            "dtype": dtype_str,
+            "shape": shape,
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        all_data.append(raw)
+        offset += len(raw)
+
+    header_dict = dict(header_tensors)
+    if metadata:
+        header_dict["__metadata__"] = metadata
+
+    header_json = json.dumps(header_dict, separators=(",", ":")).encode("utf-8")
+    # Safetensors spec: header must be 8-byte aligned
+    pad = (8 - len(header_json) % 8) % 8
+    header_json += b" " * pad
+
     with open(path, "wb") as f:
         f.write(struct.pack("<Q", len(header_json)))
         f.write(header_json)
-        for raw, _, _ in tensors_raw.values():
-            f.write(raw)
+        for d in all_data:
+            f.write(d)
         # Durable before any caller renames this file into place (all four
         # call sites across paged_ssd_cache.py and boundary_snapshot_store.py
         # write to a *_tmp.safetensors path and rename/replace it into the
@@ -1167,7 +1161,7 @@ def _write_safetensors_no_mx(
         f.flush()
         os.fsync(f.fileno())
 
-    return file_size
+    return 8 + len(header_json) + offset
 
 
 def parse_size(size_str: str) -> int:
