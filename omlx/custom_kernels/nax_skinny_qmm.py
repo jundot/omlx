@@ -13,10 +13,10 @@ Two weight layouts:
 - ``qwen35_packed_linear``'s tile layout (``packed=True``, 4-bit): codes
   [tile][group][column][32 B], scales/biases [tile][group / 4][column][4].
 
-Inside a 64-wide group, K is permuted (identically for x and w) so a lane's 16 codes of a
+For group 64, K is permuted (identically for x and w) so a lane's 16 codes of a
 weight row are one contiguous ``2 * bits``-byte load. Dequantization matches stock MLX:
 fp32 ``scale * q + bias``, rounded once to the activation dtype; float32 accumulation.
-The K split depends only on the shape, so a row gets the same bits at every row count.
+Group 128 follows the contiguous K partitions and 16-column steps of MLX NAX qmm.
 
 A few output columns make few such threadgroups. ``row_frags`` then tiles the rows too, and
 ``parts`` splits K further, so the launch still fills the GPU.
@@ -54,7 +54,7 @@ _SOURCE = """
     for (int t = 0; t < RF; ++t) {
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            xrow[t][i] = x + ulong(min(m0 + 16 * t + fm + 8 * i, M - 1)) * K + 16 * q4;
+            xrow[t][i] = x + ulong(min(m0 + 16 * t + fm + 8 * i, M - 1)) * K;
         }
     }
 
@@ -68,7 +68,8 @@ _SOURCE = """
     auto walk = [&](auto bits, auto spans, const device uchar* w, const device T* sc, const device T* bi) {
         constexpr int BITS = decltype(bits)::value;
         constexpr int SPANS = decltype(spans)::value;   // 64-code steps per quant group
-        constexpr int WORDS = (2 * BITS + 3) / 4;   // uint32 words per lane per group
+        constexpr bool ORDERED = SPANS == 2;
+        constexpr int WORDS = ORDERED ? 4 : (2 * BITS + 3) / 4;
         constexpr uint MASK = (1u << BITS) - 1u;
         // The lane's weight rows: columns 32 tile + 16 f + fm + 8 i.
         const device uchar* wrow[2][2];
@@ -86,13 +87,15 @@ _SOURCE = """
                     srow[f][i] = sc + at + col * 4;
                     brow[f][i] = bi + at + col * 4;
                 } else {
-                    wrow[f][i] = w + ulong(n) * (K / 8 * BITS) + 2 * BITS * q4;
+                    wrow[f][i] = w + ulong(n) * (K / 8 * BITS) + (ORDERED ? 0 : 2 * BITS * q4);
                     srow[f][i] = sc + ulong(n) * (GROUPS / SPANS);
                     brow[f][i] = bi + ulong(n) * (GROUPS / SPANS);
                 }
             }
         }
-        for (int g = sg; g < GROUPS; g += S) {
+        const int first = ORDERED ? sg * (GROUPS / S) : sg;
+        const int end = ORDERED ? first + GROUPS / S : GROUPS;
+        for (int g = first; g < end; g += (ORDERED ? 1 : S)) {
             uint wv[2][2][WORDS];
             float s[2][2];
             float b[2][2];
@@ -101,7 +104,18 @@ _SOURCE = """
                 OMLX_NAX_UNROLL
                 for (int i = 0; i < 2; ++i) {
                     const device uchar* p = wrow[f][i] + (PACKED ? g * TILE_N * 32 : g * 8 * BITS);
-                    if (BITS == 4) {
+                    if (ORDERED) {
+                        OMLX_NAX_UNROLL
+                        for (int j = 0; j < 4; ++j) {
+                            const int bit = (16 * j + fn) * BITS;
+                            const device uchar* col = p + bit / 8;
+                            uint v;
+                            if (BITS == 4) v = *(const device ushort*)col;
+                            else if (BITS == 8) v = *(const device uint*)col;
+                            else v = (uint(col[0]) | (uint(col[1]) << 8) | (uint(col[2]) << 16)) >> (bit & 7);
+                            wv[f][i][j] = v;
+                        }
+                    } else if (BITS == 4) {
                         const uint2 v = *(const device uint2*)p;
                         wv[f][i][0] = v.x;
                         wv[f][i][1] = v.y;
@@ -136,7 +150,8 @@ _SOURCE = """
                 for (int t = 0; t < RF; ++t) {
                     OMLX_NAX_UNROLL
                     for (int i = 0; i < 2; ++i) {
-                        const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + 4 * j);
+                        const int col = ORDERED ? fn + 16 * j : 16 * q4 + 4 * j;
+                        const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + col);
                         OMLX_NAX_UNROLL
                         for (int c = 0; c < 4; ++c) {
                             A[t][4 * i + c] = xv[c];
@@ -150,8 +165,7 @@ _SOURCE = """
                     for (int i = 0; i < 2; ++i) {
                         OMLX_NAX_UNROLL
                         for (int c = 0; c < 4; ++c) {
-                            // Code 4 j + c of the lane's 16 starts at bit BITS * (4 j + c).
-                            const int bit = BITS * (4 * j + c);
+                            const int bit = ORDERED ? 32 * j + BITS * c : BITS * (4 * j + c);
                             const int word = bit >> 5;
                             const int sh = bit & 31;
                             uint v = wv[f][i][word] >> sh;
@@ -307,6 +321,19 @@ def reads(linear, dtype) -> bool:
     )
 
 
+@functools.cache
+def ordered_parts(K: int, N: int) -> int:
+    """Match MLX qmm_nax_k_partitions for one tile of rows. A different split
+    rounds the partial sums differently before the output cast.
+    """
+    cores = get_gpu_core_count()
+    budget = min(256, 6 * cores * max(K, 2048) // 2048) if cores else 256
+    for parts in (4, 2):
+        if N // 64 * parts <= budget and K % (128 * parts) == 0 and K >= 256 * parts:
+            return parts
+    return 1
+
+
 def skinny_qmm(
     x2: mx.array,
     w: mx.array,
@@ -327,7 +354,10 @@ def skinny_qmm(
     ``finish`` names a kernel that stores its Metal expression of the output ``v``.
     """
     layout = [("PACKED", int(packed)), ("TILE_N", tile_n)]
-    shapes = ((N, bits, 64 if packed else K // scales.shape[1]),)
+    group = 64 if packed else K // scales.shape[1]
+    shapes = ((N, bits, group),)
+    if group == 128:
+        parts = ordered_parts(K, N)
     return _launch(
         x2, [w, scales, biases], K, shapes, layout, parts, row_frags, finish
     )[0]

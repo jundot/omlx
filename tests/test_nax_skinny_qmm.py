@@ -51,6 +51,20 @@ def test_matches_reference_at_every_row_count(bits, dtype, group_size):
         assert mx.array_equal(part, full[:M]).item(), M
 
 
+@needs_nax
+@pytest.mark.parametrize("bits", nsq.BITS)
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_group_128_batched_verify_matches_stock(bits, dtype):
+    K, N = 1024, 2048
+    w, scales, biases = _weights(K, N, bits, dtype, seed=31, group_size=128)
+    x = _rows(18, K, dtype, seed=32)
+    stock = mx.quantized_matmul(
+        x.reshape(2, 9, K), w, scales, biases, transpose=True, group_size=128, bits=bits
+    )
+    actual = nsq.skinny_qmm(x, w, scales, biases, K, N, bits=bits)
+    assert mx.array_equal(actual.reshape(2, 9, N), stock).item()
+
+
 def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     monkeypatch.setattr(vq, "is_nax_available", lambda: True)
     bf16 = mx.bfloat16
@@ -61,10 +75,18 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     # 9..16 rows replace mma only; narrower outputs keep stock's exact-code path.
     assert not vq.skinny_eligible(16, 4096, 1024, 4, 64, bf16)
     assert vq.skinny_eligible(17, 4096, 1024, 4, 64, bf16)
-    assert vq._verify_route(17, 6656, 19968, 4, 128, bf16) == "skinny"
-    assert vq._verify_route(32, 6656, 19968, 4, 128, bf16) == "skinny"
+    for rows in range(9, 17):
+        assert vq._verify_route(rows, 512, 4096, 4, 128, bf16) == "mma"
+        assert vq._verify_route(rows, 512, 4096, 4, 64, bf16) == "skinny"
+    for rows in (17, 18, 27, 32):
+        assert vq._verify_route(rows, 6656, 256, 4, 128, bf16) == "skinny"
+        assert vq._verify_route(rows, 6656, 4096, 4, 128, bf16) == "skinny"
+        assert vq._verify_route(rows, 19968, 6656, 4, 128, bf16) is None
+        assert vq._verify_route(rows, 6656, 19968, 4, 128, bf16) is None
+    assert not vq.skinny_eligible(33, 6656, 4096, 4, 128, bf16)
     assert not vq.skinny_eligible(33, 6656, 19968, 4, 128, bf16)
     for args in (
+        (18, 1152, 1056, 4, 128, bf16),
         (17, 4096, 512, 4, 64, bf16),
         (17, 6144, 5120, 3, 64, bf16),
         (17, 6144, 5120, 5, 32, bf16),

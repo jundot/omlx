@@ -80,7 +80,7 @@ import logging
 import sys
 import threading
 import time
-from functools import wraps
+from functools import cache, wraps
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -1726,24 +1726,40 @@ def _m1_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     return None
 
 
+@cache
+def _ordered_skinny(K, N, bits, dtype):
+    return (
+        K <= 8192
+        and K % 256 == 0
+        and N % 64 == 0
+        and (N >= 1024 or (K > 4096 and N >= 256))
+        and bits in nax_skinny_qmm.BITS
+        and dtype in (mx.bfloat16, mx.float16)
+        and nax_skinny_qmm.ordered_parts(K, N) > 1
+    )
+
+
 def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
     """NAX skinny kernel (``nax_skinny_qmm``) for a 9..48-row verify projection.
 
     It rounds each dequantized weight to the row dtype like ``mma`` and stock's
-    multi-row qmm, so it replaces only those: stock from 17 rows, ``mma`` at 9..16.
-    Other 9..16-row calls keep stock's exact-code path, which rounds less. Outputs
-    under 1024 columns are not faster.
+    multi-row qmm, so it replaces only those: stock from 17 rows,
+    and group-64 ``mma`` at 9..16. Group 128 needs the NAX qmm layout
+    to match the reduction order. Only split-K projections save a launch.
     """
-    max_rows = 32 if int(group_size) == 128 else nax_skinny_qmm.MAX_ROWS
-    if not nax_skinny_qmm.MIN_ROWS <= int(M) <= max_rows:
+    if int(group_size) == 128:
+        if not _NAX_MMA_MAX_ROWS < M <= 32:
+            return False
+        return _ordered_skinny(K, N, bits, dtype) and is_nax_available()
+    if not nax_skinny_qmm.MIN_ROWS <= int(M) <= nax_skinny_qmm.MAX_ROWS:
         return False
     import mlx.core as mx
 
     if not (
         int(bits) in nax_skinny_qmm.BITS
-        and int(group_size) in (64, 128)
+        and int(group_size) == 64
         and dtype in (mx.bfloat16, mx.float16)
-        and int(K) % int(group_size) == 0
+        and int(K) % 64 == 0
         and int(N) % 32 == 0
         and int(N) >= 1024
         and is_nax_available()
