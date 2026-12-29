@@ -68,6 +68,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jinja2 import TemplateError
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -115,6 +116,7 @@ from .api.embedding_utils import (
     truncate_embedding,
 )
 from .api.grammar import (
+    JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
     compile_qwen4_grammar,
     with_tool_call_alternative,
@@ -5673,11 +5675,16 @@ async def create_chat_completion(
             engine, response_format, structured_outputs
         )
         tools_for_template = _resolve_template_tools(request, engine, resolved_model)
+        reasoning_mode = None
         if native_response_format is None and (
             structured_outputs is not None or response_format
         ):
             await engine.start()
             reasoning_parser = _grammar_reasoning_parser(engine, reasoning_parser)
+            if reasoning_parser is None and not is_partial:
+                reasoning_parser, reasoning_mode = _template_grammar_reasoning(
+                    engine, merged_ct_kwargs
+                )
         compiled_grammar = (
             None
             if native_response_format is not None
@@ -5690,6 +5697,7 @@ async def create_chat_completion(
                 ),
                 reasoning_parser=reasoning_parser,
                 tools=tools_for_template,
+                reasoning_mode=reasoning_mode,
             )
         )
         # Fall back to prompt injection when grammar is not compiled. The degrade
@@ -6424,6 +6432,64 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
     return reasoning_parser
 
 
+_TEMPLATE_GRAMMAR_PARSERS = {
+    model_type: parser
+    for parser, model_types in (
+        ("qwen_3", "qwen3 qwen3_moe qwen3_next qwen3_vl qwen3_vl_moe"),
+        ("qwen_3_5", "qwen3_5 qwen3_5_text qwen3_5_moe qwen3_5_moe_text"),
+        ("glm_4_7", "glm4_moe glm4_moe_lite glm_moe_dsa glm5_next glm5_next_text"),
+        ("deepseek_r1", "deepseek_v3"),
+        ("deepseek_v3_2", "deepseek_v32"),
+        ("deepseek_v4", "deepseek_v4"),
+        ("deepseek_v4_1", "deepseek_v41"),
+        ("minimax", "minimax_m2"),
+        ("minimax_m3", "minimax_m3 minimax_m3_vl"),
+        ("kimi", "kimi_k25"),
+        ("gemma_4", "gemma4 gemma4_text gemma4_unified"),
+    )
+    for model_type in model_types.split()
+}
+
+
+def _template_grammar_reasoning(
+    engine, chat_template_kwargs: dict
+) -> tuple[str | None, str | None]:
+    parser = _TEMPLATE_GRAMMAR_PARSERS.get(engine.model_type)
+    if parser is None:
+        return None, None
+    if parser == "minimax_m3":
+        # mlx-lm reports <think> as M3's opener, so its prompt cannot be probed.
+        if _minimax_m3_reasoning_mode(chat_template_kwargs) == "disabled":
+            return None, None
+        return parser, None
+
+    def render(ct_kwargs: dict):
+        # Tools do not change how a prompt ends after a user message.
+        return _render_chat_prompt_for_thinking_detection(
+            engine,
+            [{"role": "user", "content": "hi"}],
+            {"chat_template_kwargs": ct_kwargs},
+        )
+
+    try:
+        prompt, token_ids = render(chat_template_kwargs)
+        text = prompt if token_ids is None else engine.tokenizer.decode(token_ids)
+        if prompt_opens_thinking(engine.tokenizer, text, token_ids)[0]:
+            return parser, "enabled"
+        # The scheduler budgets a block the model opens only for Gemma 4's parser.
+        if parser != "gemma_4":
+            return None, None
+        # The model opens the block itself if turning thinking off changes this.
+        off_kwargs = {**chat_template_kwargs, "enable_thinking": False}
+        off_kwargs.pop("thinking_mode", None)
+        if render(off_kwargs) != (prompt, token_ids):
+            return parser, "auto"
+    except (AssertionError, TemplateError) as exc:
+        # The request's own render raises the same error and reports it as 400.
+        logger.debug("Could not detect the template thinking state: %s", exc)
+    return None, None
+
+
 _SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2", "muse_glimmer"})
 
 
@@ -6442,6 +6508,7 @@ def _compile_with_structural_tag(
     fmt: dict,
     reasoning_parser: str,
     chat_template_kwargs: dict | None,
+    reasoning_mode: str | None = None,
     *,
     tools=None,
 ):
@@ -6488,7 +6555,9 @@ def _compile_with_structural_tag(
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
             tools=tools,
         )
-    if reasoning_parser == "minimax_m3":
+    if reasoning_mode is not None:
+        reasoning = reasoning_mode
+    elif reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
     else:
         reasoning = ct_kwargs.get("enable_thinking") is not False
@@ -6496,7 +6565,11 @@ def _compile_with_structural_tag(
     tag_dict = tag.model_dump()
     _allow_reasoning_opener(tag_dict)
     if fmt["type"] == "json_schema":
-        fmt = {**fmt, "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT}
+        fmt = {
+            **fmt,
+            "json_schema": fmt["json_schema"] or JSON_CONTAINER_SCHEMA,
+            "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        }
     if reasoning_parser == "harmony":
         _end_harmony_final_on_stop(tag_dict)
     # Compiling the tag without the user grammar would leave the answer
@@ -6619,6 +6692,7 @@ def _compile_grammar_for_request(
     chat_template_kwargs=None,
     reasoning_parser=None,
     tools=None,
+    reasoning_mode: str | None = None,
 ):
     """Compile a grammar from structured_outputs or response_format.
 
@@ -6681,6 +6755,7 @@ def _compile_grammar_for_request(
                 fmt,
                 reasoning_parser,
                 chat_template_kwargs,
+                reasoning_mode,
                 tools=tools,
             )
         return _compile_bare_grammar(compiler, fmt)
@@ -9525,6 +9600,11 @@ async def create_response(
                     reasoning_parser = _grammar_reasoning_parser(
                         engine, reasoning_parser
                     )
+                    reasoning_mode = None
+                    if reasoning_parser is None:
+                        reasoning_parser, reasoning_mode = _template_grammar_reasoning(
+                            engine, merged_ct_kwargs
+                        )
                     rf = ResponseFormat(**response_format)
                     compiled_grammar = _compile_grammar_for_request(
                         engine,
@@ -9532,6 +9612,7 @@ async def create_response(
                         chat_template_kwargs=merged_ct_kwargs or None,
                         reasoning_parser=reasoning_parser,
                         tools=callable_tools or tools_for_template,
+                        reasoning_mode=reasoning_mode,
                     )
                     if compiled_grammar is None:
                         response_format_warning = _response_format_warning_header(rf)
