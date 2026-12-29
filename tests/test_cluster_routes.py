@@ -150,6 +150,9 @@ def _install_ready_pool(
     # established. Do not let their synthetic ``studio.local`` host escape to
     # the real SSH liveness probe; peer-loss behavior has dedicated coverage.
     monkeypatch.setattr(routes, "check_peers", lambda *args, **kwargs: ())
+    monkeypatch.setattr(
+        routes, "remove_deployment_snapshots", lambda deployment, *, local_only: []
+    )
     pool.verified_teardowns = []
     monkeypatch.setattr(
         routes,
@@ -1465,7 +1468,7 @@ def test_autoconfigure_carries_the_probed_peer_interpreter_to_probe_and_activati
 def test_forget_cluster_with_unreachable_peer(monkeypatch, local_only):
     from omlx.cluster.launch import DistributedTeardownError
 
-    deployment = SimpleNamespace(model="org/model", deployment_id="offline")
+    deployment = SimpleNamespace(model="org/model", deployment_id="offline", hosts=())
     removed = []
     prepared = []
 
@@ -1532,6 +1535,69 @@ def test_forget_cluster_preserves_setup_when_local_stop_fails(monkeypatch):
     assert removed == []
 
 
+@pytest.mark.parametrize("local_only", [False, True])
+def test_only_removing_a_setup_frees_its_prompt_snapshots(
+    tmp_path, monkeypatch, local_only
+):
+    from omlx.cluster import launch
+    from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+    from omlx.cluster.planner import PipelineAssignment
+    from omlx.cluster.registry import configure_cluster_registry
+    from omlx.exceptions import ModelNotFoundError
+
+    class Pool:
+        def resolve_cluster_model_id(self, model):
+            raise ModelNotFoundError(model, [])
+
+    contacted = []
+
+    def unreachable(ssh_target, remote_command, **kwargs):
+        contacted.append(ssh_target)
+        raise launch.DistributedLaunchError("No route to host")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(routes, "_engine_pool", lambda: Pool())
+    monkeypatch.setattr(routes, "stop_deployment_processes", lambda *a, **k: {})
+    monkeypatch.setattr(launch, "_run_cluster_ssh", unreachable)
+    registry = configure_cluster_registry(tmp_path / "base")
+    snapshots = {}
+    for name in ("removed", "other"):
+        registry.upsert(
+            ClusterDeployment(
+                deployment_id=name,
+                model=f"org/{name}",
+                backend="ring",
+                hosts=(
+                    ClusterHost("local", "127.0.0.1", ("10.0.0.1",)),
+                    ClusterHost("studio", "user@studio.local", ("10.0.0.2",)),
+                ),
+                assignments=(
+                    PipelineAssignment("local", 0, 3, 8, 5, 1, 1, 16),
+                    PipelineAssignment("studio", 1, 0, 3, 3, 1, 1, 8),
+                ),
+                plan_hash="c" * 64,
+            )
+        )
+        snapshots[name] = (
+            tmp_path / ".omlx/cluster/runtime/prompt-cache-ssd" / name / "snapshot"
+        )
+        snapshots[name].parent.mkdir(parents=True)
+        snapshots[name].write_bytes(b"kv")
+
+    unloaded = _client().post("/admin/api/cluster/deployments/removed/unload")
+    assert unloaded.status_code == 200
+    assert snapshots["removed"].exists()
+
+    suffix = "?local_only=true" if local_only else ""
+    removed = _client().delete("/admin/api/cluster/deployments/removed" + suffix)
+
+    assert removed.status_code == 200
+    assert removed.json()["snapshots_kept_on"] == ["studio"]
+    assert contacted == ([] if local_only else ["user@studio.local"])
+    assert not snapshots["removed"].parent.exists()
+    assert snapshots["other"].read_bytes() == b"kv"
+
+
 @pytest.mark.parametrize("node_id", ["peer-a", None, "self"])
 def test_forget_member_preserves_other_pairings_or_leaves_cluster(monkeypatch, node_id):
     from omlx.cluster import pairing_routes
@@ -1550,6 +1616,7 @@ def test_forget_member_preserves_other_pairings_or_leaves_cluster(monkeypatch, n
     async def stop(deployment_id, *, local_only):
         assert local_only
         stopped.append(deployment_id)
+        return {"snapshots_kept_on": ["peer-a", deployment_id]}
 
     manager = SimpleNamespace(
         node_id="self",
@@ -1570,9 +1637,11 @@ def test_forget_member_preserves_other_pairings_or_leaves_cluster(monkeypatch, n
     if node_id == "peer-a":
         assert peers == {"peer-b"}
         assert stopped == ["uses-a"]
+        assert response.json()["snapshots_kept_on"] == ["peer-a", "uses-a"]
     else:
         assert peers == set()
         assert stopped == ["uses-a", "uses-b"]
+        assert response.json()["snapshots_kept_on"] == ["peer-a", "uses-a", "uses-b"]
 
 
 @pytest.mark.parametrize("status", [409, 503])
