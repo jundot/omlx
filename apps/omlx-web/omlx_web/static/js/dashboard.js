@@ -189,7 +189,7 @@
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
-                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
+                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_mode: 'shared', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
@@ -354,6 +354,8 @@
                 trust_remote_code: false,
                 embedding_audio_enabled: false,
                 embedding_audio_max_seconds: null,
+                hot_cache_max_size: null,
+                keep_hot_cache_on_unload: false,
             },
             savingModelSettings: false,
             settingsApply: { open: false, mode: 'optimal', phase: 'input', recipeText: '', result: null, candidates: null, error: '' },
@@ -494,6 +496,7 @@
             showClearAlltimeConfirm: false,
             showClearSsdCacheConfirm: false,
             showClearHotCacheConfirm: false,
+            confirmClearHotCacheModel: null,
             _statsRefreshTimer: null,
 
             // Log viewer state
@@ -1548,6 +1551,7 @@
                             hot_cache_max_size: this.normalizeHotCacheMaxSize(
                                 this.globalSettings.cache.hot_cache_max_size
                             ),
+                            hot_cache_mode: this.globalSettings.cache.hot_cache_mode,
                             initial_cache_blocks: this.globalSettings.cache.initial_cache_blocks,
                             hot_cache_only: this.globalSettings.cache.hot_cache_only,
                             hot_cache_write_through: this.globalSettings.cache.hot_cache_write_through,
@@ -2442,6 +2446,8 @@
                     trust_remote_code: s.trust_remote_code || false,
                     embedding_audio_enabled: s.embedding_audio_enabled || false,
                     embedding_audio_max_seconds: s.embedding_audio_max_seconds ?? null,
+                    hot_cache_max_size: s.hot_cache_max_size ?? null,
+                    keep_hot_cache_on_unload: s.keep_hot_cache_on_unload || false,
                 };
             },
 
@@ -3685,6 +3691,8 @@
                     force_sampling: ms.force_sampling,
                     reasoning_parser: ms.reasoning_parser || null,
                     ttl_seconds: ms.ttl_seconds || null,
+                    hot_cache_max_size: ms.hot_cache_max_size,
+                    keep_hot_cache_on_unload: !!ms.keep_hot_cache_on_unload,
                     index_cache_freq: ms.enableIndexCache
                         ? (ms.index_cache_freq || 4)
                         : 0,
@@ -5368,15 +5376,17 @@
                 }
             },
 
-            async clearHotCache() {
+            async clearHotCache(modelId = null) {
+                const query = modelId === null ? '' : `?model_id=${encodeURIComponent(modelId)}`;
                 try {
-                    const resp = await fetch('/admin/api/hot-cache/clear', { method: 'POST' });
+                    const resp = await fetch(`/admin/api/hot-cache/clear${query}`, { method: 'POST' });
                     if (!resp.ok) console.error('Hot cache clear failed:', resp.status);
-                    this.showClearHotCacheConfirm = false;
                     await this.loadStats();
                 } catch (err) {
                     console.error('Failed to clear hot cache:', err);
+                } finally {
                     this.showClearHotCacheConfirm = false;
+                    this.confirmClearHotCacheModel = null;
                 }
             },
 
@@ -5503,10 +5513,20 @@
                 return 'bg-red-400';
             },
 
+            hotCachePercentOf(row) {
+                if (!row.hot_cache_max_bytes) return 0;
+                return Math.min(100, (row.hot_cache_size_bytes / row.hot_cache_max_bytes) * 100);
+            },
+
+            get modelHotCacheRows() {
+                const rc = this.stats.runtime_cache;
+                if (rc?.mode !== 'per_model') return [];
+                return rc.models.filter(m => m.hot_cache_max_bytes > 0 || m.hot_cache_size_bytes > 0);
+            },
+
             get runtimeHotCachePercent() {
                 const rc = this.stats.runtime_cache;
-                if (!rc || !rc.hot_cache_max_bytes) return 0;
-                return Math.min(100, (rc.hot_cache_size_bytes / rc.hot_cache_max_bytes) * 100);
+                return rc ? this.hotCachePercentOf(rc) : 0;
             },
 
             get runtimeSsdCachePercent() {
@@ -7681,6 +7701,17 @@
                 const normalized = String(value ?? '').trim();
                 if (!normalized || normalized.toLowerCase() === 'auto') return '0';
                 return normalized;
+            },
+
+            hotCacheSizeToGB(value) {
+                const match = /^(\d+(?:\.\d+)?)\s*(GB|MB|TB)?$/i.exec(value ?? '');
+                if (!match) return null;
+                const gbPerUnit = { TB: 1024, GB: 1, MB: 1 / 1024 };
+                return Number(match[1]) * gbPerUnit[(match[2] || 'GB').toUpperCase()];
+            },
+
+            updateModelHotCacheFromInput(gbValue) {
+                this.modelSettings.hot_cache_max_size = gbValue === '' ? null : `${gbValue}GB`;
             },
 
             parseHotCacheToPercent(hotCacheStr, totalBytes) {

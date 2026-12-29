@@ -812,6 +812,7 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
         await vm.save(.alias, client: client)
         await vm.save(.modelType, client: client)
+        await vm.save(.hotCacheMaxGb, client: client)
 
         XCTAssertNil(vm.lastError)
     }
@@ -1078,6 +1079,13 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertTrue(vm.showsA8Prefill)
         vm.prefillHelperNodeID = ""
         XCTAssertFalse(vm.showsA8Prefill)
+    }
+
+    func testHotCacheLimitConvertsServerSizesToGigabytes() {
+        XCTAssertEqual(ModelSettingsScreenVM.hotCacheGigabytes(nil), "")
+        XCTAssertEqual(ModelSettingsScreenVM.hotCacheGigabytes("0"), "0")
+        XCTAssertEqual(ModelSettingsScreenVM.hotCacheGigabytes("8GB"), "8")
+        XCTAssertEqual(ModelSettingsScreenVM.hotCacheGigabytes("1536MB"), "1.5")
     }
 
     func testLoadDefaultsStagesGenerationFieldsOnly() {

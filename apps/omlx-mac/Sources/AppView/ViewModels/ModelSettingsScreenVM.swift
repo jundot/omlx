@@ -44,6 +44,7 @@ final class ModelSettingsScreenVM {
         case thinkingBudgetEnabled, thinkingBudgetTokens
         case limitToolResults, toolResultLimitTokens
         case limitGpuPower, gpuPowerLimitWatts
+        case hotCacheMaxGb, keepHotCacheOnUnload
         case forceSampling, isPinned, isFavorite
         case trustRemoteCode, externalEngine
         case embeddingAudioEnabled, embeddingAudioMaxSeconds
@@ -217,6 +218,11 @@ final class ModelSettingsScreenVM {
     var repetitionPenalty: String = ""
     var presencePenalty: String = ""
     var ttlSeconds: String = ""
+    /// Empty = the global limit, 0 = off.
+    var hotCacheMaxGb: String = ""
+    var keepHotCacheOnUnload: Bool = false
+    private(set) var defaultHotCacheMaxGb: String = ""
+    private(set) var hotCacheIsPerModel: Bool = false
 
     // Advanced
     var enableThinking: Bool = true
@@ -538,6 +544,17 @@ final class ModelSettingsScreenVM {
                comment: "Error shown when the MoE resident expert percent is outside 5-95")
     }
 
+    /// Server size strings ("8GB", "512MB") as the GB text the field edits.
+    static func hotCacheGigabytes(_ size: String?) -> String {
+        guard let size = size?.trimmingCharacters(in: .whitespaces).uppercased(), !size.isEmpty else { return "" }
+        let gigabytesPerUnit: [(String, Double)] = [("TB", 1024), ("GB", 1), ("MB", 1.0 / 1024)]
+        for (unit, factor) in gigabytesPerUnit where size.hasSuffix(unit) {
+            guard let value = Double(size.dropLast(unit.count)) else { return "" }
+            return formatPct(value * factor)
+        }
+        return size
+    }
+
     var loopcdSupported: Bool { model?.configModelType == "inkling2_loop" }
 
     var embeddingAudioSupported: Bool { model?.embeddingAudioSupported == true }
@@ -557,6 +574,8 @@ final class ModelSettingsScreenVM {
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
             return true
         case .limitToolResults, .toolResultLimitTokens:
+            return true
+        case .hotCacheMaxGb, .keepHotCacheOnUnload:
             return true
         case .limitGpuPower, .gpuPowerLimitWatts:
             return false
@@ -694,7 +713,7 @@ final class ModelSettingsScreenVM {
             let models = try await client.listModels().models
             let profiles = try await client.listModelProfiles(id: modelID).profiles
             let templates = try await client.listProfileTemplates().templates
-            let defaults = try await client.getGlobalSettings().sampling
+            let globalSettings = try await client.getGlobalSettings()
             // Optional: a server without the endpoint lists no adapters.
             let adapters = (try? await client.listLoRAAdapters(id: modelID))?.adapters ?? []
             guard sequence > appliedLoadSequence else { return }
@@ -719,6 +738,8 @@ final class ModelSettingsScreenVM {
                 self.repetitionPenalty = s?.repetitionPenalty.map { String($0) } ?? ""
                 self.presencePenalty = s?.presencePenalty.map { String($0) } ?? ""
                 self.ttlSeconds = s?.ttlSeconds.map(String.init) ?? ""
+                self.hotCacheMaxGb = Self.hotCacheGigabytes(s?.hotCacheMaxSize)
+                self.keepHotCacheOnUnload = s?.keepHotCacheOnUnload ?? false
                 self.enableThinking = s?.enableThinking ?? true
                 self.qwen4PleSsdOffloadForced =
                     m.qwen4PleSsdOffloadForced ?? false
@@ -826,7 +847,9 @@ final class ModelSettingsScreenVM {
             }
             self.profiles = profiles
             self.templates = templates
-            self.serverDefaultSampling = defaults
+            self.serverDefaultSampling = globalSettings.sampling
+            self.hotCacheIsPerModel = globalSettings.cache?.hotCacheMode == "per_model"
+            self.defaultHotCacheMaxGb = Self.hotCacheGigabytes(globalSettings.cache?.hotCacheMaxSize)
             self.loraAdapters = adapters
             // Resolve display scope from the source_template of the active
             // model profile (if any) — so applying the "Balanced" preset
@@ -939,6 +962,19 @@ final class ModelSettingsScreenVM {
         case .gpuPowerLimitWatts:
             guard limitGpuPower, let n = validGpuPowerLimitWatts else { return }
             patch.gpuPowerLimitW = n
+        case .hotCacheMaxGb:
+            let text = hotCacheMaxGb.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty {
+                patch.hotCacheMaxSize = .some(nil)
+            } else if let gigabytes = Double(text), gigabytes >= 0, gigabytes.isFinite {
+                patch.hotCacheMaxSize = "\(text)GB"
+            } else {
+                lastError = String(localized: "settings.memory.hot_cache_limit.error",
+                                   defaultValue: "Hot Cache Limit must be 0 or more GB, or empty.",
+                                   comment: "Error when the per-model hot cache limit is not a valid number")
+                return
+            }
+        case .keepHotCacheOnUnload:    patch.keepHotCacheOnUnload = keepHotCacheOnUnload
         case .forceSampling:           patch.forceSampling = forceSampling
         case .isPinned:                patch.isPinned = isPinned
         case .isFavorite:              patch.isFavorite = isFavorite
@@ -1693,6 +1729,11 @@ final class ModelSettingsScreenVM {
                                     comment: "Short name of Qwen INT8 activation prefill in the Acceleration row value"))
             }
         case .memory:
+            if hotCacheIsPerModel && keepHotCacheOnUnload {
+                items.append(String(localized: "settings.memory.keep_hot_cache.label",
+                                    defaultValue: "Keep Hot Cache When Unloaded",
+                                    comment: "Row label for the toggle that keeps a model's hot cache after it unloads"))
+            }
             if ssdNgramOffloadSupported && ssdNgramOffload {
                 items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
                                     defaultValue: "SSD N-gram Offload",

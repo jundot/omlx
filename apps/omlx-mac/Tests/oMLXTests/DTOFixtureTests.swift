@@ -135,6 +135,24 @@ final class DTOFixtureTests: XCTestCase {
         // active_models is the structure Status renders; nested fields can
         // be nil but the wrapper must always decode.
         XCTAssertNotNil(stats.activeModels)
+        XCTAssertEqual(stats.runtimeCache?.modelHotCaches, [])
+    }
+
+    func testRuntimeCacheListsModelHotCachesOnlyInPerModelMode() throws {
+        func cache(mode: String) throws -> StatsDTO.RuntimeCacheDTO {
+            let json = """
+            {"mode":"\(mode)","total_num_files":0,"total_size_bytes":0,"models":[
+              {"id":"a","state":"loaded","hot_cache_max_bytes":100,"hot_cache_size_bytes":25,
+               "hot_cache_entries":3,"hot_cache_evictions":1},
+              {"id":"off","state":"loaded","hot_cache_max_bytes":0,"hot_cache_size_bytes":0},
+              {"id":"b","state":"kept","hot_cache_max_bytes":0,"hot_cache_size_bytes":10}]}
+            """
+            return try Self.makeDecoder().decode(StatsDTO.RuntimeCacheDTO.self, from: Data(json.utf8))
+        }
+
+        XCTAssertEqual(try cache(mode: "shared").modelHotCaches.map(\.id), [])
+        XCTAssertEqual(try cache(mode: "per_model").modelHotCaches.map(\.id), ["a", "b"])
+        XCTAssertEqual(try cache(mode: "per_model").modelHotCaches.first?.hotCacheEvictions, 1)
     }
 
     // MARK: - Server info

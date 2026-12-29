@@ -22,6 +22,7 @@ final class PerformanceScreenVM {
     var cacheEnabled: Bool = true
     var hotCacheOnly: Bool = false
     var hotCacheMaxSize: String = ""
+    var hotCacheMode: String = "shared"
     var ssdCacheDir: String = ""
     private(set) var ssdCacheUnavailable: Bool = false
     var ssdCacheMaxSize: String = ""
@@ -42,6 +43,7 @@ final class PerformanceScreenVM {
     private(set) var loadedCacheEnabled: Bool = true
     private(set) var loadedHotCacheOnly: Bool = false
     private(set) var loadedHotCacheMaxSize: String = ""
+    private(set) var loadedHotCacheMode: String = "shared"
     private(set) var loadedSsdCacheDir: String = ""
     private(set) var loadedSsdCacheMaxSize: String = ""
     private(set) var loadedInitialCacheBlocks: Int? = nil
@@ -75,6 +77,7 @@ final class PerformanceScreenVM {
             || cacheEnabled != loadedCacheEnabled
             || hotCacheOnly != loadedHotCacheOnly
             || canonicalHotCacheMaxSize(hotCacheMaxSize) != loadedHotCacheMaxSize
+            || hotCacheMode != loadedHotCacheMode
             || trim(ssdCacheDir) != loadedSsdCacheDir
             || trim(ssdCacheMaxSize) != loadedSsdCacheMaxSize
             || parsedInitialCacheBlocks != loadedInitialCacheBlocks
@@ -99,6 +102,7 @@ final class PerformanceScreenVM {
             cacheEnabled: cacheEnabled,
             hotCacheOnly: hotCacheOnly,
             hotCacheMaxSize: hotCacheMaxSize,
+            hotCacheMode: hotCacheMode,
             ssdCacheMaxSize: ssdCacheMaxSize,
             initialCacheBlocksText: initialCacheBlocksText,
             lastError: lastError
@@ -121,6 +125,7 @@ final class PerformanceScreenVM {
                 self.cacheEnabled = previous.cacheEnabled
                 self.hotCacheOnly = previous.hotCacheOnly
                 self.hotCacheMaxSize = previous.hotCacheMaxSize
+                self.hotCacheMode = previous.hotCacheMode
                 self.ssdCacheMaxSize = previous.ssdCacheMaxSize
                 self.initialCacheBlocksText = previous.initialCacheBlocksText
                 self.lastError = previous.lastError
@@ -153,6 +158,7 @@ final class PerformanceScreenVM {
                 self.hotCacheOnly = cache.hotCacheOnly ?? false
                 let hotCacheMaxSize = canonicalHotCacheMaxSize(cache.hotCacheMaxSize ?? "")
                 self.hotCacheMaxSize = hotCacheMaxSize
+                self.hotCacheMode = cache.hotCacheMode ?? "shared"
                 self.ssdCacheMaxSize = cache.ssdCacheMaxSize ?? ""
                 self.initialCacheBlocksText = cache.initialCacheBlocks.map { String($0) } ?? ""
             }
@@ -222,6 +228,8 @@ final class PerformanceScreenVM {
                 let hotCacheMaxSize = canonicalHotCacheMaxSize(cache.hotCacheMaxSize ?? "")
                 self.hotCacheMaxSize = hotCacheMaxSize
                 self.loadedHotCacheMaxSize = hotCacheMaxSize
+                self.hotCacheMode = cache.hotCacheMode ?? "shared"
+                self.loadedHotCacheMode = self.hotCacheMode
                 self.ssdCacheDir = cache.ssdCacheDir ?? ""
                 self.loadedSsdCacheDir = cache.ssdCacheDir ?? ""
                 self.ssdCacheUnavailable = cache.ssdCacheUnavailable ?? false
@@ -336,6 +344,7 @@ final class PerformanceScreenVM {
         if hotCacheOnly != loadedHotCacheOnly { patch.hotCacheOnly = hotCacheOnly }
         let hcm = canonicalHotCacheMaxSize(hotCacheMaxSize)
         if hcm != loadedHotCacheMaxSize { patch.hotCacheMaxSize = hcm }
+        if hotCacheMode != loadedHotCacheMode { patch.hotCacheMode = hotCacheMode }
         let scd = trim(ssdCacheDir)
         if scd != loadedSsdCacheDir { patch.ssdCacheDir = scd }
         let scm = trim(ssdCacheMaxSize)
@@ -368,6 +377,7 @@ final class PerformanceScreenVM {
             self.loadedCacheEnabled = cacheEnabled
             self.loadedHotCacheOnly = hotCacheOnly
             self.loadedHotCacheMaxSize = hcm
+            self.loadedHotCacheMode = hotCacheMode
             self.loadedSsdCacheDir = scd
             self.loadedSsdCacheMaxSize = scm
             if let n = initBlocks { self.loadedInitialCacheBlocks = n }

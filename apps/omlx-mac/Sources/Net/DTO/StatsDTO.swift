@@ -64,6 +64,27 @@ struct StatsDTO: Codable, Equatable, Sendable {
         let hotCacheMaxBytes: Int64?
         let hotCacheSizeBytes: Int64?
         let hotCacheEntries: Int?
+        /// "shared" or "per_model".
+        var mode: String? = nil
+        var models: [ModelCacheDTO]? = nil
+
+        /// Models with their own hot cache. Empty in shared mode.
+        var modelHotCaches: [ModelCacheDTO] {
+            guard mode == "per_model" else { return [] }
+            return (models ?? []).filter {
+                ($0.hotCacheMaxBytes ?? 0) > 0 || ($0.hotCacheSizeBytes ?? 0) > 0
+            }
+        }
+    }
+
+    struct ModelCacheDTO: Codable, Equatable, Sendable, Identifiable {
+        let id: String
+        /// "kept" when the model is unloaded and its hot cache stays.
+        let state: String?
+        let hotCacheMaxBytes: Int64?
+        let hotCacheSizeBytes: Int64?
+        let hotCacheEntries: Int?
+        let hotCacheEvictions: Int?
     }
 }
 

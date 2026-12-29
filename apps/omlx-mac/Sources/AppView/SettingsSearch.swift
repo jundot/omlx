@@ -113,6 +113,7 @@ enum SettingsSearch {
         add(.performance, ["performance.section.cache"], [
             ("performance.cache.enabled", "KV prefix caching"),
             ("performance.cache.hot_only", "RAM memory SSD spillover"),
+            ("performance.cache.hot_mode", "RAM memory shared per model"),
             ("performance.cache.hot_size", "RAM memory limit"),
             ("performance.cache.ssd_dir", "disk directory folder path"),
             ("performance.cache.ssd_size", "disk storage limit"),

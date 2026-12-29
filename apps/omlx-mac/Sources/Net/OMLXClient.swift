@@ -151,8 +151,10 @@ final class OMLXClient: ObservableObject {
     }
 
     @discardableResult
-    func clearHotCache() async throws -> ClearHotCacheResponse {
-        try await postEmpty(AdminAPI.hotCacheClear)
+    func clearHotCache(modelID: String? = nil) async throws -> ClearHotCacheResponse {
+        try await request("POST", path: AdminAPI.hotCacheClear,
+                          query: modelID.map { [URLQueryItem(name: "model_id", value: $0)] } ?? [],
+                          body: nil)
     }
 
     func getLogs(lines: Int = 200, file: String? = nil) async throws -> LogsDTO {

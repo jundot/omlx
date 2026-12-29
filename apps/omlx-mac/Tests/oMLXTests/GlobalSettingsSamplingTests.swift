@@ -223,11 +223,13 @@ final class GlobalSettingsSamplingTests: XCTestCase {
     func testPatchEncodesHotCacheMaxSizeAsSnakeCaseFlatKey() throws {
         var patch = GlobalSettingsPatch()
         patch.hotCacheMaxSize = "8GB"
+        patch.hotCacheMode = "per_model"
 
         let data = try encoder.encode(patch)
         let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
 
         XCTAssertEqual(json["hot_cache_max_size"] as? String, "8GB")
+        XCTAssertEqual(json["hot_cache_mode"] as? String, "per_model")
     }
 
     func testPatchDistinguishesIdleTimeoutOmittedNullAndValue() throws {
