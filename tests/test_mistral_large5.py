@@ -2562,6 +2562,102 @@ def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:
         assert r2.cached_tokens == 2099
 
 
+class _SpaceTok:
+    eos_token_id = 2
+    eos_token_ids = {2}
+
+    def encode(self, text: str, **kw):
+        del kw
+        return [int(x) for x in text.split()]
+
+    def decode(self, ids, **kw):
+        del kw
+        return " ".join(str(i) for i in ids)
+
+
+def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: bool):
+    sched = Scheduler(
+        VLMModelAdapter(model),
+        _SpaceTok(),
+        SchedulerConfig(
+            paged_cache_block_size=256,
+            max_num_seqs=2,
+            paged_ssd_cache_dir=cache_dir,
+            hot_cache_only=True,
+            hot_cache_max_size=256 * 1024 * 1024,
+            completion_batch_size=2,
+            prefill_step_size=512,
+        ),
+    )
+    rebuilds = []
+    rebuild = sched.block_aware_cache.reconstruct_cache
+    sched.block_aware_cache.reconstruct_cache = lambda table, **kw: (
+        rebuilds.append(table.num_tokens) or rebuild(table, **kw)
+    )
+    prompts = [
+        [10 + (i % 100) for i in range(700)],
+        [90 - (i % 70) for i in range(650)],
+    ]
+    reply_tokens = [4, 9]
+    turns = []
+    try:
+        for n, group in enumerate(rounds):
+            if not keep:
+                sched._kept_turn_cache = None
+            requests = [
+                Request(
+                    request_id=f"round-{n}-conversation-{c}",
+                    prompt=" ".join(str(t) for t in prompts[c]),
+                    prompt_token_ids=list(prompts[c]),
+                    sampling_params=SamplingParams(
+                        max_tokens=reply_tokens[c], temperature=0.0
+                    ),
+                )
+                for c in group
+            ]
+            for request in requests:
+                sched.add_request(request)
+            while (
+                any(not request.is_finished() for request in requests)
+                or sched._pending_async_removes
+            ):
+                sched.step()
+            for c, request in zip(group, requests):
+                turns.append((c, request.cached_tokens, list(request.output_token_ids)))
+                prompts[c] += list(request.output_token_ids) + [50 + n, 51, 52, 53]
+    finally:
+        sched.shutdown()
+    return turns, rebuilds
+
+
+@pytest.mark.parametrize(
+    ("rounds", "kept_turns"),
+    [
+        ([[0], [0], [0]], 2),
+        ([[0], [0], [1], [0]], 1),
+        ([[0, 1], [0, 1], [1], [1, 0], [0, 1], [1, 0]], None),
+    ],
+)
+def test_scheduler_hands_a_finished_turn_its_cache_on_the_next_turn(
+    tmp_path, rounds, kept_turns
+) -> None:
+    mx.random.seed(7)
+    model = Model(_tiny_config(with_vision=False, index_topk=8))
+    model.language_model.attach_mtp()
+    model.language_model.configure_mtp(True)
+    mx.eval(model.parameters())
+
+    from_blocks, block_rebuilds = _run_rounds(
+        model, str(tmp_path / "blocks"), rounds, keep=False
+    )
+    kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
+
+    assert sum(cached > 0 for _, cached, _ in from_blocks) == len(block_rebuilds)
+    assert kept == from_blocks
+    saved = len(block_rebuilds) - len(kept_rebuilds)
+    assert saved == kept_turns if kept_turns is not None else saved > 0
+
+
 def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
     tok = _TemplateTok()
     eng = VLMBatchedEngine.__new__(VLMBatchedEngine)
