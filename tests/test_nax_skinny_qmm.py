@@ -325,7 +325,7 @@ def test_load_times_the_affine_projections_beside_other_modes(monkeypatch):
 def test_interleaved_verify_matches_stock(dtype, K, N):
     weights = _weights(K, N, 4, dtype, seed=57, group_size=128)
     packed = nsq.interleave_q4(*weights)
-    for rows in (1, 2, 6, 9, 16, 17, 18, 32):
+    for rows in (1, 2, 6, 9, 16, 17, 18, 32, 33, 64, 65, 148):
         x = _rows(rows, K, dtype, seed=rows)
         stock = mx.quantized_matmul(x, *weights, transpose=True, group_size=128, bits=4)
         actual = nsq.interleaved_qmm(x, packed)

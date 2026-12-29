@@ -102,7 +102,8 @@ _SOURCE = """
         const int first = SHORT ? sg * 2 : ORDERED ? sg * (GROUPS / S) : sg;
         const int end = ORDERED && !SHORT ? first + GROUPS / S : GROUPS;
         for (int g = first; g < end; g += (SHORT ? S * 2 : ORDERED ? 1 : S)) {
-            uint wv[2][2][WORDS];
+            using Word = metal::conditional_t<PACKED && ORDERED, ushort, uint>;
+            Word wv[2][2][WORDS];
             float s[2][2];
             float b[2][2];
             if (PACKED && ORDERED) {
@@ -119,9 +120,9 @@ _SOURCE = """
                             const uint pair = SHORT ? row[(j % 4) * 4 + j / 4] : pairs[pos * 4 + q4][j];
                             wv[f][i][j] = ushort(pair >> (16 * i));
                         }
-                        const int at = (tile * (GROUPS / 2) + g / 2) * 32 + 16 * f + 8 * i + fm;
-                        s[f][i] = float(sc[at]);
-                        b[f][i] = float(bi[at]);
+                        const int at = (tile * (GROUPS / 2) + g / 2) * 16 + f * 8 + fm;
+                        s[f][i] = float(((const device vec<T, 2>*)sc)[at][i]);
+                        b[f][i] = float(((const device vec<T, 2>*)bi)[at][i]);
                     }
                 }
             } else {
@@ -199,7 +200,7 @@ _SOURCE = """
                             if (sh + BITS > 32) {
                                 v |= wv[f][i][word + 1] << (32 - sh);
                             }
-                            const float q = float(v & MASK);
+                            const float q = PACKED && ORDERED ? float(ushort(v & MASK)) : float(v & MASK);
                             B[f][4 * i + c] = static_cast<T>(fma(s[f][i], q, b[f][i]));
                         }
                     }
@@ -349,14 +350,15 @@ def reads(linear, dtype, group_size=64) -> bool:
 
 
 @functools.cache
-def ordered_parts(K: int, N: int) -> int:
-    """Match MLX qmm_nax_k_partitions for one tile of rows. A different split
+def ordered_parts(K: int, N: int, rows: int = 32) -> int:
+    """Match MLX qmm_nax_k_partitions for the full launch. A different split
     rounds the partial sums differently before the output cast.
     """
     cores = get_gpu_core_count()
     budget = min(256, 6 * cores * max(K, 2048) // 2048) if cores else 256
+    tiles = N // 64 * -(-rows // 64)
     for parts in (4, 2):
-        if N // 64 * parts <= budget and K % (128 * parts) == 0 and K >= 256 * parts:
+        if tiles * parts <= budget and K % (128 * parts) == 0 and K >= 256 * parts:
             return parts
     return 1
 
@@ -499,7 +501,7 @@ def interleave_q4(weight, scales, biases):
     tiled = _reorder(weight, False).reshape(n // 32, words // 8, 16, 4, 4)
 
     def metadata(a):
-        return mx.contiguous(a.reshape(n // 32, 32, -1).transpose(0, 2, 1))
+        return mx.contiguous(a.reshape(n // 32, 2, 2, 8, -1).transpose(0, 4, 1, 3, 2))
 
     return tiled, metadata(scales), metadata(biases)
 
@@ -509,7 +511,7 @@ def restore_q4(weight, scales, biases):
     n = weight.shape[0] * 32
 
     def metadata(a):
-        return mx.contiguous(a.transpose(0, 2, 1)).reshape(n, -1)
+        return mx.contiguous(a.transpose(0, 2, 4, 3, 1)).reshape(n, -1)
 
     return _reorder(weight.reshape(n, -1), True), metadata(scales), metadata(biases)
 
@@ -527,12 +529,12 @@ _TINY = """
     const int n = tile * 32 + f * 16 + r % 8;
     float out[M][2] = {};
     for (int base = l * (M == 1 ? 16 : 128); base < K; base += M == 1 ? 512 : 1024) {
-        int group = (tile * (K / 128) + base / 128) * 32 + f * 16 + r % 8;
+        int group = (tile * (K / 128) + base / 128) * 32 + 2 * (r % 16);
         float scale[2], bias[2];
 #pragma clang loop unroll(full)
         for (int i = 0; i < 2; i++) {
-            scale[i] = float(s[group + i * 8]);
-            bias[i] = float(b[group + i * 8]);
+            scale[i] = float(s[group + i]);
+            bias[i] = float(b[group + i]);
         }
         if (M == 1) {
             const int off =
@@ -605,7 +607,7 @@ def _tiny_kernel():
 
 
 def interleaved_qmm(x, weights):
-    """Multiply one, two or 6 to 32 rows against interleaved 4-bit affine group-128 weights."""
+    """Multiply one, two or at least six rows against interleaved 4-bit affine group-128 weights."""
     width = x.shape[-1]
     columns = weights[0].shape[0] * 32
     rows = x.shape[0]
@@ -624,6 +626,6 @@ def interleaved_qmm(x, weights):
         width,
         ((columns, 4, 128),),
         [("PACKED", 1), ("TILE_N", 32)],
-        8 if x.shape[0] <= 16 else ordered_parts(width, columns),
-        1 if x.shape[0] <= 16 else 2,
+        8 if rows <= 16 else ordered_parts(width, columns, rows),
+        1 if rows <= 16 else 2,
     )[0]

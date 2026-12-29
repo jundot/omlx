@@ -1272,7 +1272,8 @@ def test_span_attention_reads_the_keys_of_each_packed_rows_request(
 
 @pytest.mark.parametrize("layer", [0, 1])
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
-def test_batched_verify_qk_exact(applied, monkeypatch, layer, dtype_name):
+@pytest.mark.parametrize("batch", [1, 3])
+def test_batched_verify_qk_exact(applied, monkeypatch, layer, dtype_name, batch):
     from types import SimpleNamespace
 
     if not span_attention.available():
@@ -1287,9 +1288,9 @@ def test_batched_verify_qk_exact(applied, monkeypatch, layer, dtype_name):
     mx.random.seed(22)
     attention = lang.Attention(args, layer)
     attention.set_dtype(dtype)
-    x = mx.random.normal((3, 9, args.hidden_size)).astype(dtype)
+    x = mx.random.normal((batch, 9, args.hidden_size)).astype(dtype)
     cache = SimpleNamespace(
-        offset=mx.array([34, 151, 64000]), update_and_fetch=lambda k, v: (k, v)
+        offset=mx.array([34, 151, 64000])[:batch], update_and_fetch=lambda k, v: (k, v)
     )
     seen = []
 
@@ -1310,7 +1311,7 @@ def test_batched_verify_qk_exact(applied, monkeypatch, layer, dtype_name):
     monkeypatch.setattr(norm_kernels, "queries_keys", record)
     monkeypatch.setattr(lang, "is_verify_armed", lambda: True)
     attention(x, cache=cache)
-    assert calls == [(3, 9, 4096)]
+    assert calls == [(batch, 9, 4096)]
     for actual, expected in zip(seen[1], seen[0], strict=True):
         assert mx.array_equal(actual, expected).item()
 
@@ -1573,5 +1574,9 @@ def test_batched_mlp_releases_original_codes_and_restores(applied, monkeypatch):
         assert mx.array_equal(expected, actual).item()
         assert original() is None
         assert mx.array_equal(single, mlp(inputs[:1])).item()
-        mlp(mx.zeros((1, 33, 1024), dtype=mx.bfloat16))
+        tiled = weakref.ref(mlp.gate_proj)
+        mlp(mx.zeros((1, 148, 1024), dtype=mx.bfloat16))
+        assert mlp.gate_proj is tiled()
+        mlp(mx.zeros((1, 3, 1024), dtype=mx.bfloat16))
+        assert isinstance(mlp.gate_proj, lang.nn.QuantizedLinear)
         assert mx.array_equal(single, mlp(inputs[:1])).item()

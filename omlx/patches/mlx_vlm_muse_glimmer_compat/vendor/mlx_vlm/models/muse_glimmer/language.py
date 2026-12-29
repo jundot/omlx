@@ -268,7 +268,7 @@ class MLP(nn.Module):
             and x.dtype in (mx.bfloat16, mx.float16)
             and not is_row_exact_armed()
             and (
-                (self._tiled_dtype is not None and (rows in (1, 2) or 6 <= rows <= 32))
+                (self._tiled_dtype is not None and (rows in (1, 2) or rows >= 6))
                 or (x.shape[0] > 1 and 17 <= rows <= 32 and is_verify_armed())
             )
             and is_nax_available()
@@ -340,8 +340,7 @@ class Attention(nn.Module):
         values = values.transpose(0, 2, 1, 3)
         offset = cache.offset if self.use_rope and cache is not None else 0
         if (
-            batch > 1
-            and 1 < length <= _MAX_VERIFY_ROWS
+            1 < length <= _MAX_VERIFY_ROWS
             and self.head_dim == 128
             and queries.dtype in (mx.bfloat16, mx.float16)
             and is_verify_armed()
