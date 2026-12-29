@@ -279,6 +279,7 @@ class MockDecisionEngineImpl(DecisionEngine):
     def __init__(self, model_name: str = "test-clef-model"):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
+        self._kind: str | None = "clef"
         self.encode_error: Exception | None = None
         self.encoded: List[Dict[str, Any]] = []
 
@@ -2249,12 +2250,42 @@ class TestSystemOneEndpoint:
         assert answers["team"]["probabilities"] == {"billing": 0.7311, "tech": 0.2689}
         assert mock_engine_pool.release_calls == ["test-model"]
 
+    @pytest.mark.parametrize("mode", ["separate", "isolated"])
+    def test_systemone_mode_only_allowed_for_pplx(
+        self, client, mock_decision_engine, mock_llm_engine, mock_engine_pool, mode
+    ):
+        expected_detail = (
+            "The 'mode' option is only supported by Perplexity Decider models."
+        )
+        response = client.post("/v1/systemone", json={**self._BODY, "mode": mode})
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == expected_detail
+        assert mock_engine_pool.release_calls == ["test-clef-model"]
+
+        mock_engine_pool.release_calls.clear()
+        TestDecisionsEndpoint._letter_chat(mock_llm_engine)
+        response = client.post(
+            "/v1/systemone",
+            json={**self._BODY, "model": "test-model", "mode": mode},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == expected_detail
+        assert mock_engine_pool.release_calls == []
+
+        mock_decision_engine._kind = "pplx"
+        response = client.post("/v1/systemone", json={**self._BODY, "mode": mode})
+        assert response.status_code == 200
+        (call,) = mock_decision_engine.encoded
+        assert call["request"]["mode"] == mode
+
     @pytest.mark.parametrize(
         "change",
         [
             {"state": None},
             {"questions": {}},
             {"questions": {"q": {"type": "rank"}}},
+            {"questions": {"q": {"type": "locate", "instructions": "find it"}}},
+            {"mode": "invalid"},
         ],
     )
     def test_systemone_schema_validation(self, client, change):

@@ -12,6 +12,7 @@ import pytest
 from PIL import Image
 
 from omlx.exceptions import InvalidRequestError
+from omlx.utils import image as image_module
 from omlx.utils.image import (
     clear_image_decode_cache,
     compute_image_hash,
@@ -694,6 +695,210 @@ class TestLoadImageDecodeCache:
         warm = load_image(uri)
         assert cold.mode == warm.mode == "RGB"
         assert cold.tobytes() == warm.tobytes()
+
+    def test_downscale_area_preserves_wide_aspect_and_isolates_cache_key(
+        self, monkeypatch
+    ):
+        """downscale_mode='area' caps pixel area without clipping wide aspect ratios."""
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 2048)
+        wide = Image.new("RGB", (2560, 512), color=(10, 20, 30))
+        uri = "data:image/png;base64," + _image_to_base64(wide)
+        real_open = Image.open
+        calls = {"n": 0}
+
+        def counting_open(*args, **kwargs):
+            calls["n"] += 1
+            return real_open(*args, **kwargs)
+
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            scaled = load_image(uri)
+            area = load_image(uri, downscale_mode="area")
+            area_hit = load_image(uri, downscale_mode="area")
+            scaled_hit = load_image(uri)
+
+        assert scaled.size == (2048, 410)
+        assert area.size == (2560, 512)
+        assert area_hit.size == (2560, 512)
+        assert scaled_hit.size == (2048, 410)
+        assert calls["n"] == 2
+
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 32)
+        over_area = Image.new("RGB", (128, 64), color=(10, 20, 30))
+        over_uri = "data:image/png;base64," + _image_to_base64(over_area)
+        side_small = load_image(over_uri)
+        area_small = load_image(over_uri, downscale_mode="area")
+        assert side_small.size == (32, 16)
+        assert area_small.size == (44, 22)
+        assert area_small.width * area_small.height <= 32 * 32
+
+        strip_uri = "data:image/png;base64," + _image_to_base64(
+            Image.new("RGB", (10000, 1), color=(10, 20, 30))
+        )
+        strip = load_image(strip_uri, downscale_mode="area")
+        assert strip.size == (1024, 1)
+        assert strip.width * strip.height <= 32 * 32
+
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 256)
+        sq_uri = "data:image/png;base64," + _image_to_base64(
+            Image.new("RGB", (260, 260), color=(10, 20, 30))
+        )
+        clear_image_decode_cache()
+        calls["n"] = 0
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            area_sq = load_image(sq_uri, downscale_mode="area")
+            side_sq = load_image(sq_uri)
+        assert area_sq.size == side_sq.size == (256, 256)
+        assert calls["n"] == 2
+        clear_image_decode_cache()
+        calls["n"] = 0
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            side_first = load_image(sq_uri)
+            area_second = load_image(sq_uri, downscale_mode="area")
+        assert side_first.size == area_second.size == (256, 256)
+        assert calls["n"] == 2
+
+    def test_downscale_area_shares_cache_for_small_images(self, monkeypatch):
+        """Images smaller than max_image_side_length share one cache entry."""
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 2048)
+        uri = "data:image/png;base64," + _image_to_base64(_unique_image(6))
+        real_open = Image.open
+        calls = {"n": 0}
+
+        def counting_open(*args, **kwargs):
+            calls["n"] += 1
+            return real_open(*args, **kwargs)
+
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            first_side = load_image(uri)
+            second_area = load_image(uri, downscale_mode="area")
+        assert calls["n"] == 1
+        assert first_side.tobytes() == second_area.tobytes()
+
+        clear_image_decode_cache()
+        calls["n"] = 0
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            first_area = load_image(uri, downscale_mode="area")
+            second_side = load_image(uri)
+        assert calls["n"] == 1
+        assert first_area.tobytes() == second_side.tobytes()
+
+    def test_downscale_area_flattens_transparency_onto_white(self, monkeypatch):
+        """downscale_mode='area' matches white alpha flattening."""
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 64)
+        rgba = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        uri = "data:image/png;base64," + _image_to_base64(rgba)
+        loaded = load_image(uri, downscale_mode="area")
+        assert loaded.mode == "RGB"
+        assert loaded.size == (32, 32)
+        assert loaded.getpixel((0, 0)) == (255, 255, 255)
+
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 32)
+        big_rgba_uri = "data:image/png;base64," + _image_to_base64(
+            Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        )
+        down_rgba = load_image(big_rgba_uri, downscale_mode="area")
+        assert down_rgba.mode == "RGB"
+        assert down_rgba.size == (32, 32)
+        assert down_rgba.getpixel((0, 0)) == (255, 255, 255)
+
+    def test_downscale_area_applies_exif_and_enforces_max_pixels(self, monkeypatch):
+        """downscale_mode='area' keeps EXIF orientation and 1x MAX_IMAGE_PIXELS."""
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 64)
+        src = Image.new("RGB", (32, 16), (40, 80, 120))
+        exif = src.getexif()
+        exif[274] = 6  # Rotate 90 degrees clockwise
+        buf = io.BytesIO()
+        src.save(buf, format="JPEG", exif=exif.tobytes())
+        exif_uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        oriented = load_image(exif_uri, downscale_mode="area")
+        assert oriented.size == (16, 32)
+
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 32)
+        big_src = Image.new("RGB", (64, 32), (40, 80, 120))
+        big_exif = big_src.getexif()
+        big_exif[274] = 6
+        big_buf = io.BytesIO()
+        big_src.save(big_buf, format="JPEG", exif=big_exif.tobytes())
+        big_b64 = base64.b64encode(big_buf.getvalue()).decode()
+        big_exif_uri = "data:image/jpeg;base64," + big_b64
+        down_exif = load_image(big_exif_uri, downscale_mode="area")
+        assert down_exif.size == (22, 44)
+        assert down_exif.width * down_exif.height <= 32 * 32
+
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 800)
+        png_uri = "data:image/png;base64," + _image_to_base64(
+            Image.new("RGB", (32, 32), (10, 20, 30))
+        )
+        with (
+            pytest.warns(Image.DecompressionBombWarning),
+            pytest.raises(InvalidRequestError, match="decompression bomb"),
+        ):
+            load_image(png_uri, downscale_mode="area")
+
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1024)
+        assert load_image(png_uri, downscale_mode="area").size == (32, 32)
+        clear_image_decode_cache()
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", None)
+        assert load_image(png_uri, downscale_mode="area").size == (32, 32)
+
+    def test_downscale_area_shares_cache_key_when_max_side_disabled(self, monkeypatch):
+        """When max_image_side_length is 0, area and default share one cache entry."""
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 0)
+        src = _unique_image(7)
+        uri = "data:image/png;base64," + _image_to_base64(src)
+        real_open = Image.open
+        calls = {"n": 0}
+
+        def counting_open(*args, **kwargs):
+            calls["n"] += 1
+            return real_open(*args, **kwargs)
+
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            default = load_image(uri)
+            area = load_image(uri, downscale_mode="area")
+
+        assert calls["n"] == 1
+        assert default.tobytes() == area.tobytes()
+
+    def test_oversized_area_decode_skips_cache_without_evicting(self, monkeypatch):
+        """An :area image above the per-entry cap must not evict cached entries."""
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 32)
+        small = Image.new("RGB", (40, 16), (20, 40, 60))
+        small_bytes = 4 * 40 * 16 + 16 * struct.calcsize("P")
+        monkeypatch.setattr(
+            image_module, "_RAW_IMAGE_DECODE_CACHE_MAX_ENTRY_BYTES", small_bytes
+        )
+        small_uri = "data:image/png;base64," + _image_to_base64(small)
+        big_uri = "data:image/png;base64," + _image_to_base64(
+            Image.new("RGB", (64, 16), (10, 20, 30))
+        )
+        real_open = Image.open
+        calls = {"n": 0}
+
+        def counting_open(*args, **kwargs):
+            calls["n"] += 1
+            return real_open(*args, **kwargs)
+
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            fit_1 = load_image(small_uri, downscale_mode="area")
+            fit_2 = load_image(small_uri, downscale_mode="area")
+            big1 = load_image(big_uri, downscale_mode="area")
+            big2 = load_image(big_uri, downscale_mode="area")
+            load_image(small_uri, downscale_mode="area")
+
+        assert fit_1.size == fit_2.size == (40, 16)
+        assert big1.size == big2.size == (64, 16)
+        assert calls["n"] == 3
+
+        # When max_image_side_length is 0, area shares the default digest key and
+        # uses the full cache budget rather than the area-only entry cap.
+        clear_image_decode_cache()
+        monkeypatch.setattr("omlx.utils.image.get_max_image_side_length", lambda: 0)
+        calls["n"] = 0
+        with patch("omlx.utils.image.Image.open", side_effect=counting_open):
+            load_image(big_uri, downscale_mode="area")
+            load_image(big_uri, downscale_mode="area")
+        assert calls["n"] == 1
 
 
 class TestDecodeCacheFollowup:

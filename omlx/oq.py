@@ -77,6 +77,7 @@ from omlx.model_discovery import (
     MLX_LM_TEXT_ONLY_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     _has_vision_subconfig,
+    classify_pplx_checkpoint,
     decision_kind,
 )
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
@@ -4230,8 +4231,17 @@ def estimate_bpw_and_size(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if text_only and decision_kind(source, config) == "d3":
-        raise ValueError("Decision 3.0 requires its vision encoder")
+    kind = decision_kind(source, config)
+    if (
+        kind is None
+        and classify_pplx_checkpoint(source, config, warn=False) == "unsupported"
+    ):
+        raise ValueError(
+            "Unsupported Perplexity Decider checkpoint; cannot quantize with oQ"
+        )
+    if text_only and kind in {"d3", "pplx"}:
+        name = "Decision 3.0" if kind == "d3" else "Perplexity Decider"
+        raise ValueError(f"{name} requires its vision encoder")
     if text_only and config.get("model_type") == LING_VL_MODEL_TYPE:
         raise ValueError("oQ has no text-only output for Ling 3.2 Flash")
 
@@ -7732,14 +7742,22 @@ def quantize_oq_streaming(
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
     kind = decision_kind(source, config)
-    if kind == "d3":
+    if (
+        kind is None
+        and classify_pplx_checkpoint(source, config, warn=False) == "unsupported"
+    ):
+        raise ValueError(
+            "Unsupported Perplexity Decider checkpoint; cannot quantize with oQ"
+        )
+    if kind in {"d3", "pplx"}:
         if text_only:
+            name = "Decision 3.0" if kind == "d3" else "Perplexity Decider"
             raise ValueError(
-                "Decision 3.0 reads images with its vision tower; text-only "
+                f"{name} reads images with its vision tower; text-only "
                 "output is not supported"
             )
-        d3_config = json.loads((source / D3_DECISION_CONFIG).read_text())
-        if d3_config.get("attention_mode") == "noncausal_full_attention":
+        dec_config = json.loads((source / D3_DECISION_CONFIG).read_text())
+        if dec_config.get("attention_mode") == "noncausal_full_attention":
             config["_oq_noncausal_attention"] = True
     elif kind == "nemotron":
         config["_oq_noncausal_attention"] = True

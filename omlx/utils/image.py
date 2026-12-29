@@ -15,7 +15,7 @@ import math
 import struct
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from PIL import Image, ImageOps
 
@@ -177,6 +177,7 @@ def validate_image_data_uri(value: str, *, field: str = "image") -> str:
 # decodes and only decode genuinely new images. Bounded by total decoded
 # pixel bytes so the cache cannot grow without limit.
 _IMAGE_DECODE_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB
+_RAW_IMAGE_DECODE_CACHE_MAX_ENTRY_BYTES = 64 * 1024 * 1024  # 64 MiB
 
 _image_decode_cache: "OrderedDict[str, Image.Image]" = OrderedDict()
 _image_decode_cache_bytes = 0
@@ -213,7 +214,12 @@ def _cached_image(key: str) -> Image.Image | None:
         return hit
 
 
-def load_image(url_or_base64: str, *, field: str = "image_url") -> Image.Image:
+def load_image(
+    url_or_base64: str,
+    *,
+    field: str = "image_url",
+    downscale_mode: Literal["side", "area"] = "side",
+) -> Image.Image:
     """
     Load an image from a base64 data URI.
 
@@ -225,6 +231,13 @@ def load_image(url_or_base64: str, *, field: str = "image_url") -> Image.Image:
 
     Args:
         url_or_base64: Image base64 data URI string
+        field: Request field name used in error messages
+        downscale_mode: ``"side"`` (default) caps the longest side at
+            ``max_image_side_length``. ``"area"`` caps total pixel area at
+            ``max_image_side_length ** 2`` (preserving aspect ratio when
+            ``max_image_side_length > 0``) while keeping payload size, strict
+            1x ``MAX_IMAGE_PIXELS``, EXIF, white alpha flattening, and a
+            64 MiB cache entry cap for ``:area`` entries.
 
     Returns:
         PIL Image object
@@ -233,7 +246,7 @@ def load_image(url_or_base64: str, *, field: str = "image_url") -> Image.Image:
         InvalidRequestError: If the input is not a valid image data URI
     """
     img_bytes = _decode_base64_data_uri(url_or_base64, field=field)
-    return _load_image_bytes(img_bytes, field=field)
+    return _load_image_bytes(img_bytes, field=field, downscale_mode=downscale_mode)
 
 
 def flatten_transparency(image: Image.Image) -> Image.Image:
@@ -247,25 +260,37 @@ def flatten_transparency(image: Image.Image) -> Image.Image:
     return flat
 
 
-def _decode_downscaled(image: Image.Image) -> Image.Image:
-    """Decode an opened image to RGB, downscaled to the max side length.
+def _decode_downscaled(
+    image: Image.Image, *, max_side: int = 0, max_pixels: int = 0
+) -> Image.Image:
+    """Decode an opened image to RGB, optionally downscaled by side or pixel area.
 
     Downscaling happens before EXIF orientation and RGB conversion so that
-    large images are not held as several full-size copies. The bounding box
-    is square, so orienting after the resize gives the same size.
+    large images are not held as several full-size copies. Both bounding rules
+    are rotation-invariant, so orienting after the resize gives the same size.
     """
-    max_side = get_max_image_side_length()
+    target: tuple[int, int] | None = None
     if max_side > 0 and (image.width > max_side or image.height > max_side):
         scale = max_side / max(image.width, image.height)
+        target = (
+            max(1, math.floor(image.width * scale)),
+            max(1, math.floor(image.height * scale)),
+        )
+        thumb_box = (max_side, max_side)
+    elif max_pixels > 0 and image.width * image.height > max_pixels:
+        target_w = max(1, math.isqrt(max_pixels * image.width // image.height))
+        target_h = max(1, math.isqrt(max_pixels * image.height // image.width))
+        if target_w * target_h > max_pixels:
+            if target_w >= target_h:
+                target_w = max(1, max_pixels // target_h)
+            else:
+                target_h = max(1, max_pixels // target_w)
+        target = (target_w, target_h)
+        thumb_box = target
+    if target is not None:
         # Decoder-assisted downscaling (JPEG DCT scaling). It never goes
         # below the requested size; formats without support ignore it.
-        image.draft(
-            None,
-            (
-                max(1, math.floor(image.width * scale)),
-                max(1, math.floor(image.height * scale)),
-            ),
-        )
+        image.draft(None, target)
         image = flatten_transparency(image)
         # Resize only in modes where it filters the way RGB conversion
         # followed by resizing would. Pillow resizes "1" and "P" with
@@ -275,16 +300,21 @@ def _decode_downscaled(image: Image.Image) -> Image.Image:
         elif image.mode not in ("L", "RGB"):
             image = image.convert("RGB")
         resample = getattr(Image, "Resampling", Image).LANCZOS
-        image.thumbnail((max_side, max_side), resample=resample)
+        image.thumbnail(thumb_box, resample=resample)
     # Apply EXIF orientation (phone photos etc.) before returning.
     # Matches mlx-vlm's load_image which calls ImageOps.exif_transpose().
     oriented = ImageOps.exif_transpose(image)
     # Ensure RGB format (RGBA/P/L etc. cause broadcast errors in vision processors)
-    return flatten_transparency(oriented).convert("RGB")
+    flat = flatten_transparency(oriented)
+    return flat if flat.mode == "RGB" else flat.convert("RGB")
 
 
 def _load_image_bytes(
-    img_bytes: bytes, *, field: str, generation: int | None = None
+    img_bytes: bytes,
+    *,
+    field: str,
+    generation: int | None = None,
+    downscale_mode: Literal["side", "area"] = "side",
 ) -> Image.Image:
     max_bytes = get_max_image_bytes()
     if max_bytes > 0 and len(img_bytes) > max_bytes:
@@ -293,16 +323,41 @@ def _load_image_bytes(
             field=field,
         )
 
-    key = hashlib.sha256(img_bytes).hexdigest()
+    digest = hashlib.sha256(img_bytes).hexdigest()
+    area_mode = downscale_mode == "area"
+    configured_max_side = get_max_image_side_length()
+    max_side = 0 if area_mode else configured_max_side
+    max_pixels = (
+        configured_max_side * configured_max_side
+        if (area_mode and configured_max_side > 0)
+        else 0
+    )
+    use_area_key = area_mode and configured_max_side > 0
+    lookup_key = f"{digest}:area" if use_area_key else digest
     with _image_decode_cache_lock:
         if generation is None:
             generation = _image_decode_cache_generation
-    hit = _cached_image(key)
+    hit = _cached_image(lookup_key)
     if hit is not None:
         return hit
+    if use_area_key:
+        shared_hit = _cached_image(digest)
+        if shared_hit is not None and max(shared_hit.size) < configured_max_side:
+            return shared_hit
 
     try:
-        rgb = _decode_downscaled(Image.open(io.BytesIO(img_bytes)))
+        with Image.open(io.BytesIO(img_bytes)) as opened:
+            orig_max_side = max(opened.width, opened.height)
+            if (
+                area_mode
+                and Image.MAX_IMAGE_PIXELS is not None
+                and opened.width * opened.height > Image.MAX_IMAGE_PIXELS
+            ):
+                raise Image.DecompressionBombError(
+                    f"Image size ({opened.width * opened.height} pixels) exceeds "
+                    f"limit of {Image.MAX_IMAGE_PIXELS} pixels."
+                )
+            rgb = _decode_downscaled(opened, max_side=max_side, max_pixels=max_pixels)
     except Image.DecompressionBombError as exc:
         raise InvalidRequestError(
             f"{field} exceeds maximum allowed image resolution (decompression bomb detected).",
@@ -315,17 +370,27 @@ def _load_image_bytes(
         ) from exc
 
     nbytes = _decoded_pixel_bytes(rgb)
-    if nbytes <= _IMAGE_DECODE_CACHE_MAX_BYTES:
+    store_key = (
+        f"{digest}:area"
+        if (use_area_key and orig_max_side >= configured_max_side)
+        else digest
+    )
+    max_entry_bytes = (
+        min(_RAW_IMAGE_DECODE_CACHE_MAX_ENTRY_BYTES, _IMAGE_DECODE_CACHE_MAX_BYTES)
+        if store_key != digest
+        else _IMAGE_DECODE_CACHE_MAX_BYTES
+    )
+    if nbytes <= max_entry_bytes:
         global _image_decode_cache_bytes
         with _image_decode_cache_lock:
             if generation != _image_decode_cache_generation:
                 return rgb
             # Another thread may have decoded the same key while we were
             # decoding; reconcile accounting before inserting.
-            stale = _image_decode_cache.pop(key, None)
+            stale = _image_decode_cache.pop(store_key, None)
             if stale is not None:
                 _image_decode_cache_bytes -= _decoded_pixel_bytes(stale)
-            _image_decode_cache[key] = rgb
+            _image_decode_cache[store_key] = rgb
             _image_decode_cache_bytes += nbytes
             while (
                 _image_decode_cache_bytes > _IMAGE_DECODE_CACHE_MAX_BYTES

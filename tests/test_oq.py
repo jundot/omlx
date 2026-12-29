@@ -35,6 +35,7 @@ try:
     from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
 
     from omlx import oq_sensitivity
+    from omlx.model_discovery import PPLX_EXPECTED_PROTOCOL
     from omlx.patches import m5_gather_qmm, m5_gather_qmm_nax
     from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
     from omlx.patches.flint_decode import apply_flint_decode_patch
@@ -6366,6 +6367,70 @@ class TestQuantizeOqStreamingPassthroughDtypes:
 
         assert seen == [True]
         for name in ("decision.json", "decision_template.jinja"):
+            assert (out / name).read_bytes() == (src / name).read_bytes()
+        config = json.loads((out / "config.json").read_text())
+        assert "_oq_noncausal_attention" not in config
+
+    def test_pplx_copies_joint_config_and_sets_noncausal_attention(
+        self, tmp_path, monkeypatch
+    ):
+        src = self._d3_source(tmp_path)
+        (src / "decision_config.json").write_text(
+            json.dumps(
+                {
+                    "format_version": 2,
+                    "attention_mode": "noncausal_full_attention",
+                    "model_type": "qwen3_5",
+                }
+            )
+        )
+        (src / "joint_config.json").write_text(json.dumps(dict(PPLX_EXPECTED_PROTOCOL)))
+        config_data = json.loads((src / "config.json").read_text(encoding="utf-8"))
+        config_data["model_type"] = "qwen3_5_moe"
+        (src / "config.json").write_text(json.dumps(config_data), encoding="utf-8")
+        with pytest.raises(ValueError, match="Unsupported Perplexity Decider"):
+            oq.estimate_bpw_and_size(str(src), oq_level=4)
+        with pytest.raises(ValueError, match="Unsupported Perplexity Decider"):
+            quantize_oq_streaming(str(src), str(tmp_path / "moe_out"), oq_level=4)
+
+        config_data["model_type"] = "qwen3_5"
+        (src / "config.json").write_text(json.dumps(config_data), encoding="utf-8")
+
+        with pytest.raises(
+            ValueError, match="Perplexity Decider requires its vision encoder"
+        ):
+            oq.estimate_bpw_and_size(str(src), oq_level=4, text_only=True)
+
+        with pytest.raises(
+            ValueError, match="Perplexity Decider reads images with its vision tower"
+        ):
+            quantize_oq_streaming(
+                str(src), str(tmp_path / "bad_out"), oq_level=4, text_only=True
+            )
+
+        monkeypatch.setattr(oq, "_build_model_sanitizer", lambda *a, **kw: None)
+        monkeypatch.setattr(oq, "_build_non_quantizable_set", lambda config: set())
+
+        seen_noncausal = []
+        orig_norm = oq._normalize_sensitivity_map_override
+
+        def spy_norm(cfg, override):
+            seen_noncausal.append(cfg.get("_oq_noncausal_attention"))
+            return orig_norm(cfg, override)
+
+        monkeypatch.setattr(oq, "_normalize_sensitivity_map_override", spy_norm)
+        out = tmp_path / "out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4)
+
+        assert seen_noncausal == [True]
+        index = json.loads((out / "model.safetensors.index.json").read_text())
+        assert set(index["weight_map"].values()) == {"model.safetensors"}
+        assert "weight" not in index["weight_map"]
+        for name in (
+            "readout.safetensors",
+            "decision_config.json",
+            "joint_config.json",
+        ):
             assert (out / name).read_bytes() == (src / name).read_bytes()
         config = json.loads((out / "config.json").read_text())
         assert "_oq_noncausal_attention" not in config

@@ -196,7 +196,7 @@ def choice_confidence(probs: list[float]) -> float:
     if len(probs) == 1:
         return 1.0
     uniform = 1.0 / len(probs)
-    return max(0.0, (max(probs) - uniform) / (1.0 - uniform))
+    return max(0.0, min(1.0, (max(probs) - uniform) / (1.0 - uniform)))
 
 
 def score_confidence(probs: list[float]) -> float:
