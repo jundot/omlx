@@ -3307,6 +3307,7 @@ class VLMBatchedEngine(BaseEngine):
             none_attrs=(
                 "_engine",
                 "_vlm_model",
+                "_lora_switch",
                 "_processor",
                 "_adapter",
                 "_tokenizer",

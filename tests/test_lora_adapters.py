@@ -21,11 +21,15 @@ from omlx.patches import mlx_vlm_glm5_next_compat  # noqa: E402
 from omlx.patches.hy_v4.language import set_dspark_verify_armed  # noqa: E402
 from omlx.patches.inkling2.model import Inkling2Attention, TextArgs  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
+from omlx.patches.mlx_vlm_minimax_m3_compat import (  # noqa: E402
+    apply_mlx_vlm_minimax_m3_compat_patch,
+)
 from tests import (  # noqa: E402
     test_hy_v4,
     test_inkling_vlm_mtp,
     test_mistral_large5,
     test_mlx_vlm_glm5_next_compat,
+    test_mlx_vlm_minimax_m3_compat,
     test_mlx_vlm_qwen4_exp_compat,
     test_raon1_mini_patch,
 )
@@ -164,6 +168,18 @@ def test_adapter_set_switches_adapters_and_leaves_out_a_refused_one(tmp_path):
         assert numerics_revision_for_model(model) == revision
     with pytest.raises(AdapterError, match="not loaded"):
         switch.select(bad)
+
+
+def test_adapter_set_keeps_the_projections_the_load_replaced(tmp_path):
+    adapter = str(_write(tmp_path / "one", "peft", _factors()))
+    model = _Model()
+    switch, _ = apply_adapter_set(model, [None, adapter])
+    mlp = model.layers[0].mlp
+    packed = mlp.down_proj = nn.Linear(HIDDEN, DIMS, bias=False)
+    switch.select(adapter)
+    assert mlp.down_proj.base is packed
+    switch.select(None)
+    assert mlp.down_proj is packed
 
 
 def test_refused_adapter_leaves_the_model_unchanged(tmp_path):
@@ -443,7 +459,6 @@ def _glm_quantized():
         4,
         class_predicate=lambda _, m: type(m) is nn.Linear and m.weight.shape[1] == 32,
     )
-    # The model merges gate with up, and q with the other attention inputs.
     return model, [
         ("layers.0.mlp.gate_proj", 32, 64),
         ("layers.0.self_attn.q_proj", 32, 64),
@@ -456,7 +471,6 @@ def _inkling():
 
 
 def _inkling_segment():
-    # Two adapters that change different projections of one compiled graph.
     targets = [
         (f"layers.0.self_attn.{name}.linear", 128, 64) for name in ("k_proj", "v_proj")
     ]
@@ -623,7 +637,6 @@ def test_switching_adapters_reaches_the_hy4_verify_stack(tmp_path):
 
 def test_base_requests_run_the_original_modules(tmp_path):
     model = test_hy_v4._quantized_model("flash", 4).language_model
-    # The compressed indexer reads this projection's weight, which a wrapper lacks.
     names = [
         "layers.1.engram_layer.key_projs.1",
         "layers.1.self_attn.o_proj",
@@ -644,3 +657,22 @@ def test_base_requests_run_the_original_modules(tmp_path):
             assert isinstance(current[name], LoRALinear) == (selected == adapter)
     assert all(current[name] is module for name, module in modules.items())
     assert numerics_revision_for_model(model) is not None
+
+
+def test_base_requests_get_the_fused_minimax_projections_back(tmp_path):
+    apply_mlx_vlm_minimax_m3_compat_patch()
+    from mlx_vlm.models.minimax_m3_vl.language import LanguageModel
+
+    config = test_mlx_vlm_minimax_m3_compat._tiny_text_config(pack_shared_expert=False)
+    model = LanguageModel(config)
+    model.set_dtype(mx.bfloat16)
+    attn = model.layers[0].self_attn
+    nn.quantize(attn, 32, 4)
+    factors = {"layers.0.self_attn.q_proj": (mx.ones((RANK, 64)), mx.ones((64, RANK)))}
+    adapter = str(_write(tmp_path / "one", "peft", factors))
+    switch, _ = apply_adapter_set(model, [None, adapter])
+    for selected in (None, adapter, None):
+        switch.select(selected)
+        attn._input_projections(mx.ones((1, 1, 64), mx.bfloat16))
+    fused = attn.__dict__["_omlx_fused_projections"]
+    assert [group.names for group in fused] == [("q_proj", "k_proj", "v_proj")]

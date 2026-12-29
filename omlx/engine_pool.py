@@ -1607,7 +1607,6 @@ class EnginePool:
             entry is None
             or manager is None
             or entry.engine_type not in ("batched", "vlm")
-            # These generate outside the scheduler, which selects the adapter.
             or self._entry_is_diffusion_model(entry)
             or entry.config_model_type in REALTIME_VOICE_MODEL_TYPES
             or entry.model_format == "gguf"
@@ -2777,7 +2776,6 @@ class EnginePool:
         self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
     ) -> None:
         base = self._settings_manager.get_settings(model_id)
-        # The base can move to another loaded adapter without a reload.
         engine.lora_default = base.lora_adapter or None
         settings = runtime_settings or base
         reason = engine.lora_errors.get(settings.lora_adapter)

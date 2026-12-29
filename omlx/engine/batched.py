@@ -943,6 +943,7 @@ class BatchedEngine(BaseEngine):
             none_attrs=(
                 "_engine",
                 "_model",
+                "_lora_switch",
                 "_tokenizer",
                 "_prefix_tokens",
                 "_grammar_compiler",

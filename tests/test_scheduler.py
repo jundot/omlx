@@ -40,7 +40,7 @@ from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
-from omlx.lora_adapters import AdapterSwitch, LoRALinear
+from omlx.lora_adapters import AdapterSwitch
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -10001,13 +10001,9 @@ class _AdapterMarkerModel(nn.Module):
         self.projection = nn.Identity()
 
     def adapter_switch(self):
-        base, one = self.projection, mx.ones((1, 1))
-        wrapped = {
-            "tone": LoRALinear(base, one, one),
-            "style": LoRALinear(base, one, 3 * one),
-        }
-        linears = [(self, "projection", base, wrapped)]
-        return AdapterSwitch(self, list(wrapped), linears, [])
+        one = mx.ones((1, 1))
+        pairs = {"tone": (one, one), "style": (one, 3 * one)}
+        return AdapterSwitch(self, list(pairs), [(self, "projection", pairs)], [])
 
     def make_cache(self):
         return [KVCache()]

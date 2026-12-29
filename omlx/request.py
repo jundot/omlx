@@ -297,16 +297,11 @@ class Request:
         self,
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
         """Segmented VLM cache key ranges for per-image-turn keying."""
-        ranges = self.vlm_cache_key_ranges
-        lora = self.lora_cache_keys
-        if lora is None:
-            return [(start, (image,)) for start, image in ranges] if ranges else None
-        if not ranges and self.vlm_image_hash:
-            ranges = [(self.vlm_cache_key_start, self.vlm_image_hash)]
-        if not ranges:
+        if not self.vlm_cache_key_ranges:
             return None
-        # The adapter changes KV from the first token, an image only from its own.
-        return [(0, lora), *((start, (*lora, image)) for start, image in ranges)]
+        lora = self.lora_cache_keys or ()
+        ranges = [(start, (*lora, image)) for start, image in self.vlm_cache_key_ranges]
+        return [(0, lora), *ranges] if lora else ranges
 
     # Metadata
     finish_reason: Optional[str] = None

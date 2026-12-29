@@ -666,7 +666,6 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     return len(plan) + len(sidecars)
 
 
-# What Kimi K3 in mlx-vlm and mlx-lm builds from its projections on first use.
 _KIMI_STATE = ("_step", "_attn_res_w_eff", "_mlp_res_w_eff", "_output_res_w_eff")
 
 
@@ -679,46 +678,45 @@ class AdapterSwitch:
 
     A base request runs the original modules and an adapter request the modules
     ``apply_adapter`` would install, so no request pays for another's adapter.
-    Until the first ``select`` every targeted projection stays wrapped, which
-    keeps the load-time fusions and packers off it.
+    The first ``select`` wraps the projections the load-time packers left, so a
+    base request keeps their speed.
     """
 
     def __init__(
         self,
         model: nn.Module,
         paths: list[str],
-        linears: list[tuple[nn.Module, str, nn.Module, dict[str, nn.Module]]],
+        updates: list[tuple[nn.Module, str, dict[str, tuple[mx.array, mx.array]]]],
         segments: list[tuple[nn.Module, str, dict[str, nn.Module]]],
     ):
         self.paths = paths
-        self._linears = linears
+        self._updates = updates
+        self._linears: list[tuple[nn.Module, str, nn.Module, dict]] = []
         self._segments = segments
         self._model = model
         self._selected: str | None = ""
-        targets = {id(base) for _, _, base, _ in linears}
-        targets.update(id(attn) for attn, *_ in segments)
-        # Modules that keep a compiled graph or a merged copy of a projection.
+        self._derived: list[nn.Module] = []
+        self._released: list[tuple[nn.Module, type]] = []
+
+    def __len__(self) -> int:
+        return len(self._updates) + len(self._segments)
+
+    def _wrap_loaded_projections(self) -> None:
+        targets = {id(attn) for attn, *_ in self._segments}
+        for layer, name, pairs in self._updates:
+            base = _target(layer, name)
+            targets.add(id(base))
+            wrapped = {path: LoRALinear(base, a, b) for path, (a, b) in pairs.items()}
+            self._linears.append((layer, name, base, wrapped))
         self._derived = [
             module
-            for module in model.modules()
+            for module in self._model.modules()
             if (
                 hasattr(module, "reset_projection_state")
                 or any(_holds(module, name) for name in _KIMI_STATE)
             )
             and any(id(child) in targets for child in module.modules())
         ]
-        for layer, name, _, wrapped in linears:
-            self._install(layer, name, next(iter(wrapped.values())))
-        for attn, name, wrapped in segments:
-            setattr(attn, name, next(iter(wrapped.values())))
-        self._released = oqh_runtime.release_wrapped(model)
-
-    def __len__(self) -> int:
-        return len(self._linears) + len(self._segments)
-
-    @staticmethod
-    def _install(layer: nn.Module, name: str, module: nn.Module) -> None:
-        layer.update_modules(tree_unflatten([(name, module)]))
 
     def select(self, adapter: str | None) -> None:
         """Run ``adapter`` from the next forward on; None: the base model."""
@@ -726,10 +724,13 @@ class AdapterSwitch:
             return
         if adapter is not None and adapter not in self.paths:
             raise AdapterError(f"LoRA adapter {adapter} is not loaded in this model")
+        if self._selected == "":
+            self._wrap_loaded_projections()
         for module, fused in self._released:
             module.__class__ = fused
         for layer, name, base, wrapped in self._linears:
-            self._install(layer, name, wrapped.get(adapter, base))
+            module = wrapped.get(adapter, base)
+            layer.update_modules(tree_unflatten([(name, module)]))
         for attn, name, wrapped in self._segments:
             setattr(attn, name, wrapped.get(adapter))
         self._released = oqh_runtime.release_wrapped(self._model)
@@ -753,7 +754,7 @@ def apply_adapter_set(
     errors: dict[str, str] = {}
     signatures: list[tuple[str, str]] = []
     owners: list[nn.Module] = []
-    linears: dict[tuple[int, str], tuple[nn.Module, str, nn.Module, dict]] = {}
+    updates: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
     segments: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
     for path in filter(None, paths):
         try:
@@ -762,9 +763,9 @@ def apply_adapter_set(
         except AdapterError as e:
             errors[path] = str(e)
             continue
-        for layer, name, base, a, b in plan:
-            entry = linears.setdefault((id(layer), name), (layer, name, base, {}))
-            entry[3][path] = LoRALinear(base, a, b)
+        for layer, name, _, a, b in plan:
+            entry = updates.setdefault((id(layer), name), (layer, name, {}))
+            entry[2][path] = (a, b)
             if name != "lm_head":
                 owners.append(layer)
         for _, attn, segment, a, b in sidecars:
@@ -777,12 +778,11 @@ def apply_adapter_set(
 
     signature = hashlib.blake2b(json.dumps(signatures).encode(), digest_size=8)
     for owner in owners:
-        # Plain attribute: read by the SSD cache numerics revision.
         object.__setattr__(owner, "_omlx_lora_signature", signature.hexdigest())
     switch = AdapterSwitch(
         model,
         [path for path, _ in signatures],
-        list(linears.values()),
+        list(updates.values()),
         list(segments.values()),
     )
     return switch, errors

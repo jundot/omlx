@@ -497,19 +497,13 @@ class TestRequestOutput:
         assert len(output.tool_calls) == 2
 
 
-@pytest.mark.parametrize(
-    "images",
-    [
-        {"vlm_image_hash": "a", "vlm_cache_key_start": 8},
-        {
-            "vlm_image_hash": "a",
-            "vlm_cache_key_start": 8,
-            "vlm_cache_key_ranges": [(8, "a")],
-        },
-    ],
-    ids=["whole-request", "per-turn"],
-)
-def test_adapter_keys_the_cache_of_an_image_request(images):
+def test_adapter_keys_the_cache_of_an_image_request():
+    images = {
+        "vlm_image_hash": "a",
+        "vlm_cache_key_start": 8,
+        "vlm_cache_key_ranges": [(8, "a")],
+    }
+
     def keys(adapter, block_end):
         request = Request("r", [1] * 16, SamplingParams(), adapter=adapter, **images)
         return resolve_block_extra_keys(
