@@ -1319,11 +1319,33 @@ def test_record_chunk_transient_keeps_partial_context_sample():
         request_id="req-context",
         loop_label="unit",
         requested_step=2048,
+        throttled=True,
     )
 
     assert tracker.samples == 1
     assert tracker.last_n_tokens == 512
     assert tracker.last_delta_bytes == partial_delta
+
+
+def test_cut_short_chunk_prices_only_its_own_width():
+    mib = 1024**2
+
+    def predicted(samples, width):
+        ns = _throttle_ctx(current=17 * _GB, hard=22 * _GB)
+        for n, step, delta in samples:
+            Scheduler._record_chunk_transient(
+                ns, n, 0, delta, request_id="r", loop_label="t", requested_step=step
+            )
+        cost = ns._predicted_chunk_transient(width, 0)
+        return cost / mib / Scheduler._PREFILL_TRANSIENT_SAFETY
+
+    tail = (79, 2048, 1378 * mib)
+    assert predicted([tail], 2048) == pytest.approx(1378)
+    assert predicted([tail, (2048, 2048, 2048 * mib)], 2048) == pytest.approx(2048)
+    wide = (1800, 2048, 3000 * mib)
+    assert predicted([wide, (99, 2048, 20 * mib)], 1800) == pytest.approx(3000)
+    contended = (512, 512, 400 * mib)
+    assert predicted([contended, wide], 1800) == pytest.approx(3000)
 
 
 def test_chunk_backpressure_holds_mlx_at_the_peak_target(monkeypatch):
@@ -1606,6 +1628,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         loop_label="chunked_step",
         kv_len=0,
         requested_step=2,
+        throttled=False,
         gathered_core=expected_gathered,
         unowned_pool_bytes=0,
     )
@@ -2122,6 +2145,7 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
         SchedulerConfig(prefill_step_size=64, paged_cache_block_size=0),
     )
     ns._prefill_min_chunk_tokens = 32
+    ns._prefill_step_size_for_progress = lambda _done, rest: min(64, rest)
     # Contended chunked prefill below soft keeps its pool between chunks.
     ns._should_clear_after_chunk = lambda *_: False
     mib = 1024**2

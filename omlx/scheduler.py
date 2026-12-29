@@ -5180,11 +5180,11 @@ class Scheduler:
                     )
                 n_to_process = max(n_to_process, atomic_prefix)
 
+            span = n_to_process
             cache_tokens = base_size + processed_tokens
             gathered_core = _chunk_route(n_to_process, cache_tokens)
             try:
                 if not atomic_prefix:
-                    span = n_to_process
                     needed = self._current_usage_bytes() + self._predicted_chunk_transient(
                         span, cache_tokens, gathered_core=gathered_core
                     )
@@ -5233,6 +5233,7 @@ class Scheduler:
 
             # Keep token and embedding slices aligned at the final prefill chunk.
             n_to_process = min(n_to_process, remaining)
+            throttled = n_to_process < span
             if getattr(request, "benchmark_trace", False):
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
@@ -5381,6 +5382,7 @@ class Scheduler:
                 loop_label="external",
                 kv_len=base_size + processed_tokens,
                 requested_step=prefill_step_size,
+                throttled=throttled,
                 gathered_core=gathered_core,
                 unowned_pool_bytes=Scheduler._unowned_pool_bytes(
                     self,
@@ -5629,8 +5631,8 @@ class Scheduler:
             # gathered sample.
             ewma = tracker.bytes_per_token_for(gathered_core)
             recent_reclaim = tracker.recent_reclaim_bytes
-            if ewma > 0:
-                per_token = max(per_token, ewma)
+            scaled = tracker.scaled_tokens_for(gathered_core, n_tokens) / n_tokens
+            per_token = max(per_token, ewma * scaled)
             last_n_tokens = tracker.last_n_tokens_for(gathered_core)
             last_delta_bytes = tracker.last_delta_bytes_for(gathered_core)
             # Charge an EWMA outlier only while its own prefill runs. Once
@@ -5642,8 +5644,7 @@ class Scheduler:
                     last_delta_bytes = 0
             if last_n_tokens > 0 and last_delta_bytes > 0:
                 measured = last_delta_bytes / last_n_tokens
-                if measured > 0:
-                    per_token = max(per_token, measured)
+                per_token = max(per_token, measured * scaled)
         base_prediction = per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
         reallocation_prediction = (
             static_per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
@@ -6918,6 +6919,7 @@ class Scheduler:
         loop_label: str,
         kv_len: int = 0,
         requested_step: int | None = None,
+        throttled: bool = False,
         gathered_core: bool = False,
         unowned_pool_bytes: int = 0,
     ) -> None:
@@ -7004,11 +7006,8 @@ class Scheduler:
                 delta,
             )
             return
-        if (
-            getattr(self, "_prefill_speed_priority", False)
-            and requested_step is not None
-            and n_tokens < requested_step
-        ):
+        partial = requested_step is not None and n_tokens < requested_step
+        if getattr(self, "_prefill_speed_priority", False) and partial:
             logger.debug(
                 "[throttle:%s] measure rid=%s n=%d delta=%.2fMB "
                 "(skipped: speed partial < requested_step=%d)",
@@ -7021,8 +7020,9 @@ class Scheduler:
             return
         if (
             unowned_pool_bytes > 0
-            and delta / n_tokens
+            and delta
             < self._prefill_transient_tracker.bytes_per_token_for(gathered_core)
+            * self._prefill_transient_tracker.scaled_tokens_for(gathered_core, n_tokens)
         ):
             return
         self._prefill_transient_tracker.update(
@@ -7031,6 +7031,7 @@ class Scheduler:
             floor_sample=n_tokens <= min_chunk,
             gathered_core=gathered_core,
             request_id=request_id,
+            cut_short=partial and not throttled,
         )
         logger.debug(
             "[throttle:%s] measure rid=%s n=%d kv_len=%d transient=%.2fMB unowned_pool=%.2fMB per_token=%.1fKB ewma=%.1fKB observed_max=%.1fMB samples=%d",
@@ -8148,6 +8149,7 @@ class Scheduler:
             loop_label="chunked_step",
             kv_len=kv_len,
             requested_step=head.requested_step,
+            throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
             unowned_pool_bytes=_unowned_pool,
         )
