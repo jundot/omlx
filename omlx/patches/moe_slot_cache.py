@@ -54,6 +54,7 @@ class SlotCache:
         self.free = list(range(self.capacity))
         self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
         self.hits = self.misses = 0
+        self.bank_generation = 0
         self.fetched_bytes = 0
         self.warm = False
         self._ahead: dict[int, list] = {}
@@ -168,6 +169,7 @@ class SlotCache:
                 self.slot_of[e] = slot
                 self.map[e] = slot
                 self.misses += 1
+                self.bank_generation += 1
                 self.fetched_bytes += sum(plan.nbytes for _, plan, _ in raws)
                 pending.pop(e, None)
                 del raws

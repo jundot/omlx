@@ -493,6 +493,8 @@ class _ExpertSlots:
         self.slot_of = {}
         self.free = list(range(self.capacity))
         self.hits = self.misses = 0
+        self.bank_generation = 0
+        self._block_caches = []
         self.fetched_bytes = 0
         # Experts whose reads a prefill started early: expert -> the same
         # ``(proj, slabs, futures)`` shape ``ensure_ids`` builds.
@@ -583,6 +585,26 @@ class _ExpertSlots:
                     return False
         return True
 
+    def register_block_cache(self, block):
+        # A cached MoEBlock holds views of the bank arrays; a resize must drop
+        # it before allocating the replacement bank.
+        self._block_caches.append(weakref.ref(block))
+
+    def _drop_block_caches(self):
+        for ref in self._block_caches:
+            block = ref()
+            if block is not None:
+                block.drop_blocks()
+
+    def _patch_block_caches(self, slot):
+        # An in-place install keeps the bank arrays, so cached blocks patch
+        # their derived copies instead; installs that replace arrays bump
+        # ``bank_generation``.
+        for ref in self._block_caches:
+            block = ref()
+            if block is not None:
+                block.patch_slot(slot)
+
     def _score(self, needed):
         self._clock += 1
         now, decay = self._clock, math.log(2.0) / EVICTION_HALF_LIFE
@@ -668,6 +690,7 @@ class _ExpertSlots:
             keep.sort(key=recent.__getitem__)
         else:
             keep = order
+        self._drop_block_caches()
         # A bank whose slots are already 0..n-1 needs no gather: every kept
         # expert sits in the slot it keeps. That is the restore path, and the
         # copy covers the whole bank, so skipping the gather holds the
@@ -702,6 +725,7 @@ class _ExpertSlots:
         mx.eval(*(array for _, _, array in replacements))
         for lin, field, array in replacements:
             setattr(lin, field, array)
+        self.bank_generation += 1
         self.capacity = capacity
         if not in_place:
             self.slot_of = {expert: slot for slot, expert in enumerate(keep)}
@@ -835,6 +859,7 @@ class _ExpertSlots:
                     raise
                 self.slot_of[expert] = slot
                 self.misses += 1
+                self.bank_generation += 1
                 self.fetched_bytes += nbytes
                 # Completed futures own their payloads; release them before refill.
                 del pending[expert]
@@ -911,6 +936,7 @@ class _ExpertSlots:
         for expert, slot, nbytes in done:
             self.slot_of[expert] = slot
             self.misses += 1
+            self._patch_block_caches(slot)
             self.fetched_bytes += nbytes
         installed = {expert for expert, _, _ in done}
         for expert, slot in placed:
