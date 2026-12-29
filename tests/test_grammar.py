@@ -1284,6 +1284,9 @@ class TestToolCallAlternative:
 
         assert accepts(call("check"))
         assert accepts(f"{call('check')}<|eom|><|start|>assistant{call('check')}")
+        note = " to=commentary<|message|>Checking.<|eom|><|start|>assistant"
+        assert accepts(note + call("check"))
+        assert not accepts(f"{note} to=user<|message|>{_TOOL_FINAL}")
         assert accepts(f" to=user<|message|>{_TOOL_FINAL}")
         assert not accepts(" to=user<|message|>Checking.")
         assert not accepts(call("check"), tools=None)

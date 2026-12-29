@@ -406,12 +406,29 @@ class MuseGlimmerOutputParserSession:
         )
 
 
-def _tool_calls(before: str, tools: list[dict]) -> dict:
-    headers = [f"{before}to={t['function']['name']}{_MUSE_MESSAGE}" for t in tools]
-    header = {
-        "type": "or",
-        "elements": [{"type": "const_string", "value": h} for h in headers],
+def _channel(header: str) -> dict:
+    return {
+        "type": "tag",
+        "begin": header,
+        "content": {"type": "any_text", "excludes": list(_MUSE_MARKERS)},
+        "end": _MUSE_EOM,
     }
+
+
+def _tool_calls(before: str, tools: list[dict]) -> dict:
+    def call(before: str) -> dict:
+        headers = [f"{before}to={t['function']['name']}{_MUSE_MESSAGE}" for t in tools]
+        return {
+            "type": "or",
+            "elements": [{"type": "const_string", "value": h} for h in headers],
+        }
+
+    note = _channel(f"{before}to=commentary{_MUSE_MESSAGE}")
+    noted_call = {
+        "type": "sequence",
+        "elements": [note, call(f"{_MUSE_START}assistant ")],
+    }
+    header = {"type": "or", "elements": [call(before), noted_call]}
     return {"type": "sequence", "elements": [header, {"type": "any_text"}]}
 
 
@@ -424,7 +441,7 @@ def compile_muse_glimmer_grammar(
     alongside direct ``to=user`` answers: oMLX remaps ``off``/``none`` effort
     to ``low`` for templates without an off level, so masking ``to=self``
     would block the model's reasoning header. A call to one of ``tools`` may
-    replace the answer.
+    replace the answer, with an optional ``to=commentary`` note before it.
     """
     if fmt["type"] == "json_schema":
         fmt = {
@@ -449,13 +466,7 @@ def compile_muse_glimmer_grammar(
         call_after = _tool_calls(f"{_MUSE_START}assistant ", tools)
         answer_after = {"type": "or", "elements": [answer_after, call_after]}
     for header in _MUSE_THINKING_HEADERS:
-        thought = {
-            "type": "tag",
-            "begin": header,
-            "content": {"type": "any_text", "excludes": list(_MUSE_MARKERS)},
-            "end": _MUSE_EOM,
-        }
-        turns.append({"type": "sequence", "elements": [thought, answer_after]})
+        turns.append({"type": "sequence", "elements": [_channel(header), answer_after]})
     compiled = compiler.compile_structural_tag(
         {"type": "structural_tag", "format": {"type": "or", "elements": turns}}
     )
