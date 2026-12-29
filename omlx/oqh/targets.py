@@ -218,7 +218,9 @@ _SCHEMES = {
     "mistral_large5": Scheme(
         _MISTRAL_LARGE5_ROLES, tensor_parallel=False, max_level=3.5, gated_experts=False
     ),
-    "muse_glimmer": Scheme(_MUSE_GLIMMER_ROLES, tensor_parallel=False, group_scales=True),
+    "muse_glimmer": Scheme(
+        _MUSE_GLIMMER_ROLES, tensor_parallel=False, group_scales=True
+    ),
     "qwen3_5": QWEN,
     "qwen3_5_moe": QWEN,
     "qwen4_exp": QWEN4_EXP,
