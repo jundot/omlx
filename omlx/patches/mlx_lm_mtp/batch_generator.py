@@ -3738,14 +3738,7 @@ def _chain_next_drafts(
         else None
     )
     n = committed.shape[0]
-    narrow = (
-        _draft_candidates_kwargs(model)
-        if coarse is None
-        and draft_procs is None
-        # A sizer that reads draft confidence needs rows that sum over the vocabulary.
-        and not getattr(state.depth_sizer, "reads", False)
-        else {}
-    )
+    narrow = _draft_candidates_kwargs(model) if draft_procs is None else {}
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
             hidden_rows,
@@ -5008,37 +5001,10 @@ def _min_p_eligible(sampler, vocab: int) -> bool:
     )
 
 
-_TAKES_CANDIDATES: dict[type, bool] = {}
-
-
-def _takes_candidates(kind: type) -> bool:
-    """Whether ``kind.mtp_forward`` accepts, or passes on, ``candidates``."""
-    known = _TAKES_CANDIDATES.get(kind)
-    if known is None:
-        try:
-            params = inspect.signature(kind.mtp_forward).parameters.values()
-        except (AttributeError, TypeError, ValueError):
-            params = ()
-        known = _TAKES_CANDIDATES[kind] = any(
-            p.name == "candidates" or p.kind is p.VAR_KEYWORD for p in params
-        )
-    return known
-
-
 def _draft_candidates_kwargs(model) -> dict:
-    """``candidates=True`` for a head that can score only its likeliest rows.
-
-    For a draft drawn from the head's logits as they are: any draft
-    distribution keeps the output exact, and one that lacks a likely token
-    only costs acceptance. Not where a processor may move mass to any token.
-    """
-    lang = _mtp_language_model(model)
-    forward = getattr(type(lang), "mtp_forward", None)
-    if not getattr(forward, "_omlx_draft_candidates", False) or not _takes_candidates(
-        type(model)
-    ):
-        return {}
-    return {"candidates": True}
+    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
+    narrows = getattr(forward, "_omlx_draft_candidates", False)
+    return {"candidates": True} if narrows else {}
 
 
 def _min_p_support(samplers, logits):

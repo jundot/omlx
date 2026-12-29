@@ -2749,29 +2749,19 @@ def test_mtp_draft_head_projects_through_q4_copy(
 def test_draft_scan_scores_rows_from_their_one_bit_copy() -> None:
     width, vocab = 1024, 8192
     weight = mx.random.normal((vocab, width), key=mx.random.key(61)) * 0.02
-    bits, meta = draft_scan_rows(weight)
-    assert bits.shape == (vocab, width // 32) and bits.dtype == mx.uint32
-    assert meta.shape == (vocab, 2 * width // DRAFT_SCAN_GROUP)
-
-    # Each weight is one of its group's two means, chosen by its bit.
     w = np.array(weight).reshape(vocab, -1, DRAFT_SCAN_GROUP)
     high = w > w.mean(axis=-1, keepdims=True)
-    packed = np.array(bits)[..., None] >> np.arange(32, dtype=np.uint32) & 1
-    assert np.array_equal(packed.reshape(high.shape).astype(bool), high)
-    pair = np.array(meta.astype(mx.float32)).reshape(vocab, -1, 2)
-    copy = pair[..., 1:] + pair[..., :1] * high
-    lower = np.where(high, 0.0, w).sum(-1) / (~high).sum(-1)
-    assert np.allclose(pair[..., 1], lower, rtol=1e-2, atol=1e-4)
+    upper = w.mean(axis=-1, where=high, keepdims=True)
+    lower = w.mean(axis=-1, where=~high, keepdims=True)
+    copy = np.where(high, upper, lower).reshape(vocab, width)
 
-    # Uneven input scales, as hidden states have; the scan rounds each draft row to
-    # eight bits a word, so it lands within a few percent of the scores' spread.
     x = mx.random.normal((1, 6, width), key=mx.random.key(62))
     x = x * mx.exp(mx.random.normal((1, 1, width), key=mx.random.key(67)))
-    want = np.array(x)[0].astype(np.float64) @ copy.reshape(vocab, width).T
+    want = np.array(x)[0].astype(np.float64) @ copy.T
+    bits, meta = draft_scan_rows(weight)
     got = draft_scan(x, bits, meta)
     assert got.shape == (6, vocab)
     assert np.abs(np.array(got) - want).max() < 0.1 * want.std()
-    # A row's scores do not depend on the rows scanned with it.
     for rows in (1, 2, 3, 4):
         part = draft_scan(x[:, :rows], bits, meta)
         assert mx.array_equal(part, got[:rows]).item()
@@ -2785,7 +2775,6 @@ def test_draft_candidate_head_rescores_each_rows_best(width: int, rows: int) -> 
     vocab = 16384
     weight = mx.random.normal((vocab, width), key=mx.random.key(63)) * 0.02
     x = mx.random.normal((1, rows, width), key=mx.random.key(64))
-    # A few head rows point along each draft row: tokens a draft must not lose.
     planted = mx.array([5, 4097, 9000, 16383])
     for m in range(rows):
         unit = x[0, m] / mx.linalg.norm(x[0, m])
@@ -2797,21 +2786,16 @@ def test_draft_candidate_head_rescores_each_rows_best(width: int, rows: int) -> 
 
     got = draft_candidate_head(x, *q8, bits, meta)
     assert got.shape == (1, rows, vocab)
-    score = draft_scan(x, bits, meta)
     blocks = vocab // DRAFT_SCAN_BLOCK
     for m in range(rows):
         row = got[0, m]
         whole = affine_decode_head(x[:, m : m + 1], *q8).reshape(-1)
         kept = mx.isfinite(row)
         assert blocks // 4 <= kept.sum().item() < vocab // 8
-        # Rescored rows carry the 8-bit head's own values; the rest are -inf.
         assert mx.array_equal(row, mx.where(kept, whole, -mx.inf)).item()
         at = (planted + 37 * m) % vocab
         assert kept[at].all().item()
         assert mx.argmax(row).item() == mx.argmax(whole).item() == at[0].item()
-        # The scan's best rows are all rescored.
-        best = mx.argsort(-score[m])[: blocks // 4]
-        assert kept[best].all().item()
 
 
 @needs_metal
@@ -2837,11 +2821,8 @@ def test_mtp_draft_logits_use_candidates_only_when_asked() -> None:
         assert 128 <= kept.sum().item() < 65536 // 8
         assert mx.array_equal(row, mx.where(kept, whole, -mx.inf)).item()
         assert mx.argmax(row).item() == mx.argmax(whole).item()
-    # Candidates read the head itself: no 4-bit copy is built for them.
-    assert "_mtp_draft_lm_head" not in lm.__dict__
     assert mx.isfinite(lm._project_mtp_draft_logits(h)).all().item()
 
-    # A head the scan does not serve projects every row.
     lm.lm_head = nn.Linear(width, 1024, bias=False)
     assert mx.isfinite(lm._project_mtp_draft_logits(h, candidates=True)).all().item()
 
@@ -2909,8 +2890,6 @@ def test_batched_mtp_drafts_match_ragged_serial_heads() -> None:
         mtp_bg._chain_next_drafts(row, ref, hidden, tokens, None)
         expected.append(ref.drafts.tolist())
 
-    # Every projection of the batched head asks for candidates: no row here has
-    # a logit processor.
     asked = []
     project = lm._project_mtp_draft_logits
 

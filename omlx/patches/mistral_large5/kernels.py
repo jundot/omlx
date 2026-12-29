@@ -1289,22 +1289,10 @@ def affine_q4_decode_head(
     )[0]
 
 
-# A draft step only needs the few tokens the draft head rates highest, and exact
-# sampling holds for any draft distribution. So a draft scores the vocabulary with a
-# one-bit copy of the head, and the head's own rows are read only for the rows that
-# scan ranks highest; every other token gets -inf. The scan keeps, per group of
-# DRAFT_SCAN_GROUP inputs, one bit a weight (above the group's mean or not) and the
-# means of the two halves. Against one-bit weights a dot product is a sum of the
-# inputs a word's bits select, which popcounts give from bit planes of the inputs.
 DRAFT_SCAN_GROUP = 128
 DRAFT_SCAN_BLOCK = 128
-DRAFT_CANDIDATES = 512
-DRAFT_SCAN_MAX_ROWS = 8
-# Draft rows one scan pass holds in registers; more run as further passes.
-_DRAFT_SCAN_PASS = 4
 
-# Per draft row and 32-input word: eight bit planes of round(x / step) + 128, with
-# step the word's largest magnitude over 127, then the step and the word's sum.
+# Invariant: one 32-input word is 10 uints, eight bit planes then step and sum.
 _DRAFT_SCAN_PLANES = """
     const uint p = thread_position_in_grid.x;
     const uint m = thread_position_in_grid.y;
@@ -1328,8 +1316,6 @@ _DRAFT_SCAN_PLANES = """
     out[o + 9] = as_type<uint>(total);
 """
 
-# M draft rows against R head rows a thread group: the head's bits are read once
-# for all M, and each draft row's arithmetic is the same whatever M is.
 _DRAFT_SCAN = """
     constexpr uint R = 4;
     const uint tid = thread_position_in_grid.x;
@@ -1378,8 +1364,6 @@ _DRAFT_SCAN = """
     }
 """
 
-# ml5_affine_head_m1_u4 for each draft row m and the head rows whose scan score for
-# that draft row reaches cut[m].
 _AFFINE_HEAD_GATED = """
     constexpr uint R = 2;
     constexpr uint P_END = K / 16;
@@ -1457,18 +1441,7 @@ def draft_scan_rows(weight: mx.array) -> tuple[mx.array, mx.array]:
     bits = mx.sum(
         mx.where(high.reshape(rows, width // 32, 32), place, zero), axis=-1
     )
-    return bits.astype(mx.uint32), meta.astype(mx.bfloat16)
-
-
-def draft_scan_supported(vocab: int, width: int) -> bool:
-    """Whether ``draft_candidate_head`` serves a head of this shape."""
-    return (
-        width % DRAFT_SCAN_GROUP == 0
-        and width % 512 == 0
-        and width <= 32768
-        and vocab % DRAFT_SCAN_BLOCK == 0
-        and vocab // DRAFT_SCAN_BLOCK >= 64
-    )
+    return bits, meta.astype(mx.bfloat16)
 
 
 def draft_scan(x: mx.array, bits: mx.array, meta: mx.array) -> mx.array:
@@ -1479,13 +1452,6 @@ def draft_scan(x: mx.array, bits: mx.array, meta: mx.array) -> mx.array:
     a few percent of the scores' spread.
     """
     rows, width, vocab = x.shape[1], x.shape[2], bits.shape[0]
-    if rows > _DRAFT_SCAN_PASS:
-        return mx.concatenate(
-            [
-                draft_scan(x[:, start : start + _DRAFT_SCAN_PASS], bits, meta)
-                for start in range(0, rows, _DRAFT_SCAN_PASS)
-            ]
-        )
     planes = _get_kernel("ml5_draft_scan_planes", ["x"], ["out"], _DRAFT_SCAN_PLANES)(
         inputs=[x],
         template=[("K", width)],
@@ -1517,19 +1483,17 @@ def draft_candidate_head(
 ) -> mx.array:
     """MTP draft rows through the 8-bit head, for each row's best scan rows only.
 
-    ``x`` is ``[1, M, K]`` FP32, M up to ``DRAFT_SCAN_MAX_ROWS``. Returns
-    ``[1, M, vocab]``: what ``affine_decode_head`` gives one row at a time for every
-    head row whose scan score reaches that draft row's cut, -inf for the rest. The
-    cut is the ``DRAFT_CANDIDATES``-th largest maximum over blocks of
-    ``DRAFT_SCAN_BLOCK`` head rows (a quarter of the blocks in a small vocabulary),
-    so at least that many rows pass, the scan's own best among them.
+    ``x`` is ``[1, M, K]`` FP32. Returns ``[1, M, vocab]``: what
+    ``affine_decode_head`` gives one row at a time for every head row whose scan
+    score reaches that draft row's cut, -inf for the rest. The cut is the upper
+    quartile of the maxima over blocks of ``DRAFT_SCAN_BLOCK`` head rows, so at
+    least a quarter as many rows as blocks pass, the scan's own best among them.
     """
     rows, vocab = x.shape[1], weight.shape[0]
     score = draft_scan(x, bits, meta)
     blocks = vocab // DRAFT_SCAN_BLOCK
-    rank = min(DRAFT_CANDIDATES, blocks // 4)
     peaks = mx.max(score.reshape(rows, blocks, DRAFT_SCAN_BLOCK), axis=-1)
-    cut = mx.sort(peaks, axis=-1)[:, blocks - rank]
+    cut = mx.sort(peaks, axis=-1)[:, blocks - blocks // 4]
     kernel = _get_kernel(
         "ml5_affine_head_gated",
         ["x", "weight", "scales", "biases", "score", "cut"],

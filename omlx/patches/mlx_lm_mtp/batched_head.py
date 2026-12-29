@@ -131,13 +131,7 @@ def draft(batch, jobs):
         else:
             layer.prepare(right_padding=padding)
     positions = mx.array(sizes)[:, None, None] - 1
-    # No row has a live processor here (see eligible), so each draft is drawn
-    # from the head's logits as they are.
-    narrow = (
-        {}
-        if any(getattr(state.depth_sizer, "reads", False) for state in states)
-        else bg._draft_candidates_kwargs(batch.model)
-    )
+    narrow = bg._draft_candidates_kwargs(batch.model)
     if head_prenorm or head_clone:
         # HC heads return raw recurrent hidden separately from projected logits.
         all_logits, raw_hidden = batch.model.mtp_forward(
