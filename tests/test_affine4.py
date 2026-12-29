@@ -772,7 +772,6 @@ def test_affine8_packed_verify_without_tensor_ops(monkeypatch, hidden):
     shape = (2, 2, 545, 128)
     cache.update_and_fetch(random(shape, seed=1), random(shape, seed=2))
     q = random((5, 32, 1, 128), mx.bfloat16, 3)
-    # Rows in one tile can follow different paths through the same KV bank.
     spans = mx.array(
         [
             [17, 544, 1, 2 if hidden else 0],
@@ -807,6 +806,37 @@ def test_affine8_simd_falls_back_on_unknown_lane_layout(monkeypatch):
     monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
     monkeypatch.setattr(affine4, "_simd_lanes_as_assumed", lambda: False)
     close(cache.attention(q, scale=0.1), ref)
+
+
+@pytest.mark.parametrize(
+    "requests,tokens,packed", [(1, 512, False), (1, 513, True), (3, 200, False)]
+)
+def test_affine8_without_tensor_ops_packs_rows_past_the_lazy_unpack(
+    monkeypatch, requests, tokens, packed
+):
+    if not mx.metal.is_available() or not affine4._simd_lanes_as_assumed():
+        pytest.skip("Requires the 8x8 simdgroup matrix layout")
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {"a failed launch": False})
+    monkeypatch.setattr(affine4, "_MPP_ATTENTION_SOURCE", "undefined_symbol;")
+    monkeypatch.setattr(affine4, "is_nax_available", lambda: False)
+    uncached = affine4._mpp_attention_kernel.__wrapped__
+    monkeypatch.setattr(affine4, "_mpp_attention_kernel", uncached)
+    unpacked = []
+    dequantize = Affine8Codec.dequantize_rotated
+
+    def recording(*args):
+        unpacked.append(1)
+        return dequantize(*args)
+
+    cache = BatchAffine8KVCache([0] * requests)
+    shape = (requests, 2, tokens, 128)
+    cache.update_and_fetch(random(shape), random(shape, seed=1))
+    q = random((requests, 32, 1, 128), mx.bfloat16, 2)
+    want = dense(cache, q)
+    monkeypatch.setattr(Affine8Codec, "dequantize_rotated", recording)
+    close(cache.attention(q, scale=128**-0.5), want, 4e-3, 4e-3)
+    assert bool(unpacked) != packed
+    assert cache.attends_rows() == packed
 
 
 def test_first_native_compile_failure_uses_portable_attention(monkeypatch):

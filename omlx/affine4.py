@@ -993,11 +993,6 @@ _MPP_ROWS_SOURCE = r"""
 """
 
 
-# For Metal compilers that cannot lower the TensorOps kernels. Two simdgroups
-# share a query tile. Each walks its own keys in 32-token steps, computes
-# K @ Q.T and V.T @ P.T, then writes a separate split for the usual reduction.
-# The K fragment holds dimensions 64*(f//8)+16*(k//2)+2*(f%8)+k%2.
-# Permuting Q the same way lets each lane fetch the codes in four-word loads.
 _SIMD_HEADER = r"""
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -1013,7 +1008,6 @@ inline uint4 load4(const device uint *p, int group, long stride) {
 
 @cache
 def _simd_lanes_as_assumed() -> bool:
-    """Check which two entries of an 8x8 tile each lane owns on this GPU."""
     try:
         probe = mx.fast.metal_kernel(
             name="affine8_simd_matrix_layout",
@@ -1458,6 +1452,19 @@ def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
     return holds
 
 
+def _takes_simd(cache) -> bool:
+    codec = cache.key_codec
+    return (
+        isinstance(codec, Affine8Codec)
+        and codec.dim == 128
+        and _simd_lanes_as_assumed()
+    )
+
+
+def _unpacks_lazily(keys: int, dim: int) -> bool:
+    return 2 * keys * dim * mx.float32.size <= _MAX_LAZY_UNPACKED_BYTES
+
+
 def _native_attention(
     cache,
     queries: mx.array,
@@ -1515,9 +1522,12 @@ def _native_attention(
     ):
         return None
     if simd and (
-        not isinstance(cache.key_codec, Affine8Codec)
-        or dim != 128
-        or not (hasattr(mx, "metal") and mx.metal.is_available())
+        not _takes_simd(cache)
+        or (
+            spans is None
+            and query_length <= 4
+            and _unpacks_lazily(keys_state.norms.size, dim)
+        )
     ):
         return None
     repeats = query_heads // kv_heads
@@ -1594,9 +1604,6 @@ def _native_attention(
             return candidate()
 
     if simd:
-        if not _simd_lanes_as_assumed():
-            return None
-        # Up to 1024 simdgroups with at least 64 tokens each, paired per group.
         blocks = 2 * max(1, min(tokens // 128, 512 // (batch * kv_heads * chunks)))
     elif rows_kernel:
         blocks = min(
@@ -2149,7 +2156,7 @@ class Affine4KVCache(TurboQuantKVCache):
         output = _native_attention(
             self, queries, keys_state, values_state, scale, mask, sinks
         )
-        if output is None and isinstance(self.key_codec, Affine8Codec):
+        if output is None:
             output = _native_attention(
                 self, queries, keys_state, values_state, scale, mask, sinks, simd=True
             )
@@ -2231,10 +2238,18 @@ class Affine4KVCache(TurboQuantKVCache):
         mx.eval(output)
         return output
 
-    @staticmethod
-    def attends_rows() -> bool:
-        """Whether the native kernels run here. Without them, rows cost more than a block."""
-        return False not in _NATIVE_LAUNCHABLE.values()
+    def attends_rows(self) -> bool:
+        """Whether a packed kernel runs here. Without one, rows cost more than a block."""
+        failed = [key for key, runs in _NATIVE_LAUNCHABLE.items() if not runs]
+        if not failed:
+            return True
+        if not _takes_simd(self) or any(key[-1] is True for key in failed):
+            return False
+        requests, heads = self.keys.norms.shape[:2]
+        end = max(self._ends())
+        return end >= _MIN_NATIVE_TOKENS and not _unpacks_lazily(
+            requests * heads * end, self.key_codec.dim
+        )
 
     def _ends(self) -> list[int]:
         return [self.offset]
@@ -2271,7 +2286,7 @@ class Affine4KVCache(TurboQuantKVCache):
         """Attend ``(rows, heads, 1, width)`` queries of a packed step to their spans."""
         args = (self, queries, self._unwrap(keys), self._unwrap(values), scale, None)
         output = _native_attention(*args, spans=spans)
-        if output is None and isinstance(self.key_codec, Affine8Codec):
+        if output is None:
             output = _native_attention(*args, spans=spans, simd=True)
         if output is not None:
             return output
