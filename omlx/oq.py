@@ -7603,9 +7603,10 @@ def quantize_oq_streaming(
             other model_type, and an explicit stream_calibration=True on an
             unsupported layout raises a ValueError up front instead of
             failing deep in the sourcer.
-            Inkling 2 never builds a proxy: its packed source is calibrated
-            resident and needs that much live memory, and the DSpark draft
-            is copied with the config's mtp_config whatever preserve_mtp says.
+            Inkling 2 Small streams its packed source weights, carries
+            AttnRes state between layers, and does not build a calibration
+            proxy. The DSpark draft is copied with the config's mtp_config
+            whatever preserve_mtp says.
         preserve_ngram_table: Write the qwen4_exp N-gram PLE table
             (``ple_embedding.ngram_embedding`` shard tensors) unquantized, in
             the checkpoint dtype, instead of at the selected oQ level. The
@@ -10002,6 +10003,9 @@ class _ImatrixCaptureWrapper(nn.Module):
                 module = object.__getattribute__(self, "_module")
             except AttributeError:
                 raise exc
+            if key == "mode" and type(module).__name__ == "ExpertProj":
+                # The fused verify kernel reads weights directly, bypassing this wrapper.
+                return "imatrix_capture"
             return getattr(module, key)
 
     # Parents may read parameters by key (``"global_scale" in proj``), so key
@@ -10099,6 +10103,17 @@ class OQImatrixCollector:
                 # unfused path so every input-channel statistic is observed.
                 self._saved_attributes.append((module, "fuse_in", module.fuse_in))
                 module.fuse_in = False
+            if type(module).__name__ == "Inkling2Layer":
+                for compiled, eager in (
+                    ("_pre_compiled", "_pre"),
+                    ("_pre_exact", "_pre"),
+                    ("_post_compiled", "_post"),
+                    ("_post_exact", "_post"),
+                ):
+                    self._saved_attributes.append(
+                        (module, compiled, getattr(module, compiled))
+                    )
+                    setattr(module, compiled, getattr(module, eager))
             if not name or not self._is_capture_module(module):
                 continue
             if f"{name_prefix}{name}" in self._skip:
@@ -10840,12 +10855,16 @@ def _ling_mxfp4_routed_source(config: dict) -> bool:
 
 
 def _stream_text_layer_prefix(config: dict) -> str:
-    return "model.layers." if _is_ling_stream(config) else _STREAM_TEXT_LAYER_PREFIX
+    if _is_ling_stream(config) or inkling2_layout.is_inkling2(config):
+        return "model.layers."
+    return _STREAM_TEXT_LAYER_PREFIX
 
 
 def _stream_embed_key(config: dict) -> str:
     if _is_ling_stream(config):
         return "model.word_embeddings.weight"
+    if inkling2_layout.is_inkling2(config):
+        return "model.embed.weight"
     return _STREAM_EMBED_KEY
 
 
@@ -10859,7 +10878,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint", "inkling2"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10881,15 +10900,22 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
     )
     is_qwen3_5 = _is_qwen3_5_stream(config)
     is_ling = _is_ling_stream(config)
+    is_inkling2 = inkling2_layout.is_inkling2(config)
     maybe_apply_pre_load_patches(
         str(model_path),
-        for_vlm=_is_vlm_load(config) if is_qwen3_5 or is_ling else True,
+        for_vlm=_is_vlm_load(config)
+        if is_qwen3_5 or is_ling or is_inkling2
+        else True,
         model_settings=settings,
     )
     if is_qwen3_5:
         return _qwen3_5_stream_text_args(config)
     if is_ling:
         return _ling_stream_text_args(config)
+    if is_inkling2:
+        from omlx.patches.inkling2.model import Inkling2Layer, TextArgs
+
+        return TextArgs.from_dict(inkling2_layout.text_config(config)), Inkling2Layer
     if _stream_source_model_type(config) == "flint":
         from mlx_vlm.models.flint.config import ModelConfig
         from mlx_vlm.models.flint.language import DecoderLayer
@@ -10963,6 +10989,7 @@ def _streamed_layer_items(
     layer_idx: int,
     skip_key=None,
     prefix: str = _STREAM_TEXT_LAYER_PREFIX,
+    packed_experts: bool = False,
 ) -> list:
     """Pop every tensor of one text layer, keyed relative to the bare block.
 
@@ -10987,7 +11014,25 @@ def _streamed_layer_items(
                 dropped,
             )
         keys = kept
-    return [(k[len(prefix) :], dp.pop(k)) for k in keys]
+    items = []
+    for key in keys:
+        name = key[len(prefix) :]
+        if (
+            packed_experts
+            and name.startswith("mlp.experts.")
+            and name.endswith(".weight")
+            and dp.source_quant_info(key) is not None
+        ):
+            weight, scales = dp.pop_packed(key)
+            items.extend(
+                (
+                    (name, weight),
+                    (f"{name.rsplit('.', 1)[0]}.scales", scales),
+                )
+            )
+        else:
+            items.append((name, dp.pop(key)))
+    return items
 
 
 def _load_streamed_block_weights(block, items, layer_idx: int) -> str:
@@ -11026,6 +11071,19 @@ def _load_streamed_block_weights(block, items, layer_idx: int) -> str:
         return "lenient"
 
 
+def _inkling2_stream_quantization(config: dict, plan, layer_idx: int) -> dict | None:
+    configured = config.get("quantization") or config.get("quantization_config")
+    quantization = dict(configured) if isinstance(configured, dict) else {}
+    for projection in ("w13", "w2"):
+        name = f"model.layers.{layer_idx}.mlp.experts.{projection}"
+        source = plan.source_quant_info(f"{name}.weight")
+        if source is not None:
+            quantization[name] = {
+                key: source[key] for key in ("mode", "bits", "group_size")
+            }
+    return quantization or None
+
+
 def _iter_streamed_layer_blocks(
     source, config: dict, *, trust_remote_code: bool = False, reverse: bool = False
 ):
@@ -11053,12 +11111,28 @@ def _iter_streamed_layer_blocks(
     )
     order = range(args.num_hidden_layers)
     for layer_idx in reversed(order) if reverse else order:
+        quantization = (
+            _inkling2_stream_quantization(config, dp, layer_idx)
+            if inkling2_layout.is_inkling2(config)
+            else None
+        )
         items = _streamed_layer_items(
-            dp, layer_idx, skip_key=skip_key, prefix=_stream_text_layer_prefix(config)
+            dp,
+            layer_idx,
+            skip_key=skip_key,
+            prefix=_stream_text_layer_prefix(config),
+            packed_experts=inkling2_layout.is_inkling2(config),
         )
         if _is_muse_spark(config):
             items = muse_spark_layout.calibration_items(items, layer_idx, config)
-        block = layer_cls(args, layer_idx)
+        if inkling2_layout.is_inkling2(config):
+            from omlx.patches.inkling2.model import _expert_specs
+
+            block = layer_cls(
+                args, layer_idx, *_expert_specs(args, quantization, layer_idx)
+            )
+        else:
+            block = layer_cls(args, layer_idx)
         # Freshly constructed modules default to training mode; loaded models
         # run in eval mode. Layer implementations may branch on the flag
         # (Qwen3.5-family GDN picks its fused kernel with
@@ -11089,12 +11163,25 @@ def _streamed_embed_weight(source, config: dict):
     """Source the token embedding table (bf16 on disk)."""
     dp = _streamed_source_plan(source, config)
     weight = dp.pop(_stream_embed_key(config))
+    if inkling2_layout.is_inkling2(config):
+        text = inkling2_layout.text_config(config)
+        norm_weight = dp.pop("model.embed_norm.weight")
+        norm = nn.RMSNorm(
+            int(text["hidden_size"]),
+            eps=float(text.get("rms_norm_eps") or 1e-6),
+        )
+        norm.weight = norm_weight
+        mx.eval(weight, norm.parameters())
+        return weight, norm
     mx.eval(weight)
     return weight
 
 
 def _streamed_embed(embed_weight, calib_data, config: dict):
     """Embed calibration tokens the way the text model does."""
+    if inkling2_layout.is_inkling2(config):
+        weight, norm = embed_weight
+        return norm(weight[calib_data])
     embedded = embed_weight[calib_data]
     if _stream_source_model_type(config) in ("muse_spark", "muse_glimmer"):
         eps = float((config.get("text_config") or {}).get("rms_norm_eps", 1e-5))
@@ -11456,6 +11543,36 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     return 1 if len(collector.entries) > before else 0
 
 
+def _collect_streamed_inkling2_lm_head(
+    source, config, collector, working, states
+) -> int:
+    from omlx.patches.inkling2.model import AttnResQuery
+
+    plan = _streamed_source_plan(source, config)
+    text = inkling2_layout.text_config(config)
+    hidden_size = int(text["hidden_size"])
+    eps = float(text.get("rms_norm_eps") or 1e-6)
+    final_input = AttnResQuery(hidden_size)
+    final_input.query = plan.pop("model.final_input.query")
+    norm = nn.RMSNorm(hidden_size, eps=eps)
+    norm.weight = plan.pop("model.norm.weight")
+    head = nn.Linear(hidden_size, 1, bias=False)
+    final_input.eval()
+    norm.eval()
+    head.eval()
+    mx.eval(final_input.parameters(), norm.parameters(), head.parameters())
+    before = len(collector.entries)
+    for hidden, state in zip(working, states):
+        partial = mx.fast.rms_norm(hidden.astype(mx.float32), None, eps)
+        head_input = final_input(state["blocks"], partial)[:, :, 0]
+        collector.collect_dense(
+            "lm_head", head, norm(head_input).astype(hidden.dtype)
+        )
+    del final_input, norm, head
+    mx.clear_cache()
+    return 1 if len(collector.entries) > before else 0
+
+
 def _collect_streamed_glm5_next_mtp(
     source, config, collector, calib_data, working, ranges
 ) -> int:
@@ -11608,6 +11725,10 @@ def _streamed_walk_plan(source, config: dict, calib_data):
     is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     is_glm5_next = _stream_source_model_type(config) == "glm5_next"
     is_hy_v4 = _is_hy_v4_config(config)
+    is_inkling2 = inkling2_layout.is_inkling2(config)
+    inkling2_args = (
+        _streamed_text_args(source, config)[0] if is_inkling2 else None
+    )
 
     def embed_rows(weight, lo: int, hi: int):
         rows = _streamed_embed(weight, calib_data[lo:hi], config)
@@ -11641,6 +11762,15 @@ def _streamed_walk_plan(source, config: dict, calib_data):
 
         def slot_state(lo: int, hi: int):
             return _hy_v4_slot_state(hy_state, lo, hi)
+
+    elif is_inkling2:
+        position_ids = {"kind": _INKLING2_LAYER_STATE_KIND}
+
+        def slot_state(lo: int, hi: int):
+            return {
+                "kind": _INKLING2_LAYER_STATE_KIND,
+                **inkling2_layout.walk_state_from_args(inkling2_args),
+            }
 
     else:
         if is_glm5_next:
@@ -11828,7 +11958,7 @@ def _collect_imatrix_streaming(
             mask = layer_mask(layer_idx, block)
             try:
                 for slot in range(len(working)):
-                    out, _ = _forward_layer_result(
+                    out, aux = _forward_layer_result(
                         block,
                         working[slot],
                         mask,
@@ -11846,6 +11976,8 @@ def _collect_imatrix_streaming(
                             "position_ids) family failed; refusing to "
                             "continue with a partial imatrix"
                         )
+                    if inkling2_layout.is_inkling2(config):
+                        _commit_layer_forward_aux(slot_states[slot], layer_idx, aux)
                     mx.eval(out)
                     working[slot] = out
             finally:
@@ -11897,7 +12029,13 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if (
+        if inkling2_layout.is_inkling2(config):
+            head_entries = _collect_streamed_inkling2_lm_head(
+                source, config, collector, working, slot_states
+            )
+            if round_index == 0:
+                installed += head_entries
+        elif (
             is_qwen4_exp
             or is_glm5_next
             or is_hy_v4
@@ -12624,12 +12762,19 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
     model_type = _stream_source_model_type(config)
     is_qwen4_exp = is_qwen4_exp_model_type(model_type)
     is_glm5_next = model_type == "glm5_next"
+    is_inkling2 = inkling2_layout.is_inkling2(config)
     if is_qwen4_exp:
         _qwen4_exp_apply_compat_patch()
-    embed_weight = _streamed_embed_weight(source, config)
-    embedded = _streamed_embed(embed_weight, calib, config)
-    del embed_weight
-    mx.eval(embedded)
+    if is_inkling2:
+        embed_rows, inkling_slot_state, inkling_layer_mask = _streamed_walk_plan(
+            source, config, calib
+        )
+        embed_weight = _streamed_embed_weight(source, config)
+    else:
+        embed_weight = _streamed_embed_weight(source, config)
+        embedded = _streamed_embed(embed_weight, calib, config)
+        del embed_weight
+        mx.eval(embedded)
     q4_masks = q4_position_ids = None
     hy_masks = hy_state = None
     if is_qwen4_exp:
@@ -12643,6 +12788,8 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
     elif is_glm5_next:
         embedded, mask = _streamed_glm5_next_state(config, embedded)
         position_ids = {"kind": _GLM5_NEXT_LAYER_STATE_KIND}
+    elif is_inkling2:
+        mask = position_ids = None
     elif model_type == "flint":
         mask = None
         position_ids = {"kind": _FLINT_LAYER_STATE_KIND}
@@ -12655,15 +12802,20 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             noncausal=_noncausal_attention(config),
         )[1:]
         mask = masks[0]
-    mx.eval(embedded)
+    if not is_inkling2:
+        mx.eval(embedded)
     plan = _oqe_calibration_batch_plan(
         config, requested_samples=int(calib.shape[0]), seq_length=int(calib.shape[1])
     )
     ranges = _stream_round_micro_ranges(
         0, int(calib.shape[0]), max(1, int(plan["micro_batch_size"]))
     )
-    working = [embedded[lo:hi] for lo, hi in ranges]
-    del embedded
+    if is_inkling2:
+        working = [embed_rows(embed_weight, lo, hi) for lo, hi in ranges]
+        del embed_weight
+    else:
+        working = [embedded[lo:hi] for lo, hi in ranges]
+        del embedded
     slot_states = None
     if is_qwen4_exp:
         slot_states = [
@@ -12672,6 +12824,8 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         ]
     elif hy_state is not None:
         slot_states = [_hy_v4_slot_state(hy_state, lo, hi) for lo, hi in ranges]
+    elif is_inkling2:
+        slot_states = [inkling_slot_state(lo, hi) for lo, hi in ranges]
     text_config = config.get("text_config") or config
     total_layers = int(text_config.get("num_hidden_layers") or 0)
     sliding_masks = {}
@@ -12684,6 +12838,8 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             layer_mask = hy_masks[layer_idx]
         elif is_glm5_next:
             layer_mask = None if bool(getattr(block, "is_linear", False)) else mask
+        elif is_inkling2:
+            layer_mask = inkling_layer_mask(layer_idx, block)
         else:
             layer_mask = _streamed_block_mask(block, mask, calib[:1], sliding_masks)
 
@@ -12693,16 +12849,19 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             complete = True
             for slot in range(len(working)):
                 collector.begin_forward()
-                out, _ = _forward_layer_result(
+                state = slot_states[slot] if slot_states is not None else position_ids
+                out, aux = _forward_layer_result(
                     block,
                     working[slot],
                     layer_mask,
-                    slot_states[slot] if slot_states is not None else position_ids,
+                    state,
                     layer_idx=layer_idx,
                 )
                 if out is None:
                     complete = False
                     continue
+                if is_inkling2:
+                    _commit_layer_forward_aux(state, layer_idx, aux)
                 mx.eval(out)
                 working[slot] = out
             return complete
@@ -13446,8 +13605,57 @@ def _stream_final_norm_eps(config: dict) -> float:
     return float(text.get("rms_norm_eps") or default)
 
 
+def _inkling2_block_count(args, layers: int) -> int:
+    return sum(
+        layer % args.n_layers_per_attn_res_block == 0 for layer in range(layers)
+    )
+
+
+def _streamed_inkling2_output_head(source, config: dict) -> nn.Module:
+    from omlx.patches.inkling2.model import AttnResQuery, TextArgs
+
+    plan = _streamed_source_plan(source, config)
+    text = inkling2_layout.text_config(config)
+    args = TextArgs.from_dict(text)
+    hidden_size = args.hidden_size
+    final_input = AttnResQuery(hidden_size)
+    final_input.query = plan.pop("model.final_input.query")
+    norm = nn.RMSNorm(hidden_size, eps=args.rms_norm_eps)
+    norm.weight = plan.pop("model.norm.weight")
+    head_weight = plan.pop("lm_head.weight")
+    head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
+    head.weight = head_weight
+    final_blocks = _inkling2_block_count(args, args.num_hidden_layers)
+    softcap = float(text.get("final_logit_softcapping") or 0)
+    final_input.eval()
+    norm.eval()
+    head.eval()
+    mx.eval(final_input.parameters(), norm.parameters(), head.parameters())
+
+    def tail(carry):
+        hidden = carry[..., :hidden_size]
+        blocks = [
+            carry[..., (i + 1) * hidden_size : (i + 2) * hidden_size]
+            for i in range(final_blocks)
+        ]
+        partial = mx.fast.rms_norm(
+            hidden.astype(mx.float32), None, args.rms_norm_eps
+        )
+        mixed = final_input(blocks, partial)[:, :, 0]
+        logits = head(norm(mixed).astype(hidden.dtype)).astype(mx.float32)
+        if softcap > 0:
+            logits = mx.tanh(logits / softcap) * softcap
+        return logits
+
+    return _StreamedHead(
+        {"final_input": final_input, "norm": norm, "head": head}, tail
+    )
+
+
 def _streamed_output_head(source, config: dict) -> nn.Module:
     model_type = _stream_source_model_type(config)
+    if inkling2_layout.is_inkling2(config):
+        return _streamed_inkling2_output_head(source, config)
     if is_qwen4_exp_model_type(model_type):
         mixer, head = _streamed_qwen4_exp_final_modules(source, config)
         return _StreamedHead(
@@ -13518,17 +13726,44 @@ def _measure_sensitivity_streaming(
     if calib_data is None:
         return {}
     embed_rows, slot_state, layer_mask = _streamed_walk_plan(source, config, calib_data)
+    is_inkling2 = inkling2_layout.is_inkling2(config)
+    if is_inkling2:
+        from omlx.patches.inkling2.model import TextArgs
+
+        inkling2_args = TextArgs.from_dict(inkling2_layout.text_config(config))
+        if inkling2_args.loop_config:
+            raise ValueError(
+                "streamed Inkling 2 sensitivity does not support loop_config"
+            )
     rows = range(int(calib_data.shape[0]))
     embed_weight = _streamed_embed_weight(source, config)
     inputs = [embed_rows(embed_weight, row, row + 1) for row in rows]
     del embed_weight
-    states = [slot_state(row, row + 1) for row in rows]
+    states = None if is_inkling2 else [slot_state(row, row + 1) for row in rows]
     routed = _sensitivity_routes(config, oq_level, hadamard)
 
     def runner(layer_idx: int, block):
         mask = layer_mask(layer_idx, block)
 
         def run(row: int, x):
+            if is_inkling2:
+                hidden_size = inkling2_args.hidden_size
+                block_count = _inkling2_block_count(inkling2_args, layer_idx)
+                hidden = x[..., :hidden_size]
+                blocks = [
+                    x[..., (i + 1) * hidden_size : (i + 2) * hidden_size]
+                    for i in range(block_count)
+                ]
+                state = {"kind": _INKLING2_LAYER_STATE_KIND, "blocks": blocks}
+                out, aux = _forward_layer_result(
+                    block, hidden, mask, state, layer_idx=layer_idx
+                )
+                if out is None:
+                    raise RuntimeError(
+                        f"streamed Inkling 2 sensitivity layer {layer_idx} "
+                        "returned no output"
+                    )
+                return mx.concatenate([out, *aux["blocks"]], axis=-1)
             out, _ = _forward_layer_result(
                 block, x, mask, states[row], layer_idx=layer_idx
             )

@@ -24,6 +24,7 @@ _SUPPORTED_TYPES = frozenset(
         "glm_moe_dsa",
         "glm5_next",
         "minicpmv4_7",
+        "inkling2",
         "inkling2_loop",
         "mistral_large5",
         "bailing_hybrid",
@@ -95,7 +96,13 @@ def _inspect(path, signature):
         count = int(text.get("num_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
-    elif kind in ("glm_moe_dsa", "deepseek_v4", "glm5_next", "inkling2_loop"):
+    elif kind in (
+        "glm_moe_dsa",
+        "deepseek_v4",
+        "glm5_next",
+        "inkling2",
+        "inkling2_loop",
+    ):
         count = int(text.get("n_routed_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
@@ -107,7 +114,7 @@ def _inspect(path, signature):
     intermediate = int(
         text.get(
             "intermediate_size"
-            if kind in ("olmoe", "inkling2_loop")
+            if kind in ("olmoe", "inkling2", "inkling2_loop")
             else "moe_intermediate_size"
         )
         or 0
@@ -150,7 +157,7 @@ def _inspect(path, signature):
         elif kind in ("flint", "glm5_next"):
             parent = f"language_model.model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
-        elif kind == "inkling2_loop":
+        elif kind in ("inkling2", "inkling2_loop"):
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".experts"
         else:
@@ -195,7 +202,7 @@ def oqh_switch_layout(raw, store):
     if not isinstance(entries, dict) or not entries:
         raise ValueError("Invalid trellis tensor metadata")
     sizes, quantized = {}, []
-    first = "w13" if raw["model_type"] == "inkling2_loop" else "gate_proj"
+    first = "w13" if raw["model_type"] in ("inkling2", "inkling2_loop") else "gate_proj"
     for prefix in paths:
         if first == "gate_proj" and not (
             store.has(f"{prefix}.gate_up_proj.tq_words")
@@ -230,7 +237,7 @@ def _quantized_sizes(store, raw, count, hidden, intermediate, paths):
     if not isinstance(quant, dict):
         raise ValueError("Expert offload requires an MLX quantized checkpoint.")
     sizes = {}
-    if kind == "inkling2_loop":
+    if kind in ("inkling2", "inkling2_loop"):
         projs = (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
     elif kind == "mistral_large5":
         projs = (("w1", intermediate, hidden), ("w2", hidden, intermediate))
@@ -262,7 +269,10 @@ def _quantized_sizes(store, raw, count, hidden, intermediate, paths):
             if mode == "affine":
                 valid = bits in (2, 3, 4, 5, 6, 8)
             elif mode == "nvfp4":
-                valid = kind == "inkling2_loop" and (bits, group) == (4, 16)
+                valid = kind in ("inkling2", "inkling2_loop") and (
+                    bits,
+                    group,
+                ) == (4, 16)
             else:
                 valid = (bits, group) == {"mxfp4": (4, 32), "mxfp8": (8, 32)}.get(mode)
             if not valid:

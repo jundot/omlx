@@ -71,6 +71,7 @@ TRELLIS_TYPES = frozenset(
         "hy_v4_vl",
         "hy_v4_flash",
         "ernie5_5_moe",
+        "inkling2",
         "inkling2_loop",
         "lfm3",
         "mistral_large5",
