@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Detached live MTP counters. No MLX imports, coercion or eligibility queries."""
 import math
+import sys
 import time
 import weakref
+from collections import deque
 from itertools import count
 
 _COUNTS = ("cycles", "accepts", "rejects", "init_emits", "draft_emits",
@@ -14,6 +16,36 @@ _POLICY = ("cur", "max_depth", "depth_limit", "remaining", "decisions", "standar
 _OBSERVERS = weakref.WeakKeyDictionary()
 _PROCESS_EPOCH = time.monotonic_ns()
 _OBSERVER_EPOCHS = count(1)
+_PROCESSOR_FIELDS = ("_budget", "_thinking_tokens", "_in_thinking", "_forcing", "_done", "_waiting_utf8")
+
+
+def _attributes(value):
+    # Read stored fields only: Request.max_tokens and other properties are not called.
+    try:
+        values = object.__getattribute__(value, "__dict__")
+    except (AttributeError, TypeError):
+        return {}
+    return values if type(values) is dict else {}
+
+
+def _request_processors(request, generation):
+    values, rows = _attributes(request), _attributes(generation)
+    uid, uids, processors = values.get("batch_uid"), rows.get("uids"), rows.get("logits_processors")
+    if (type(uid) is int and type(uids) in (list, tuple)
+            and all(type(value) is int for value in uids)):
+        matches = [i for i, value in enumerate(uids) if value == uid]
+        if matches:
+            if (len(matches) != 1 or type(processors) not in (list, tuple)
+                    or len(processors) != len(uids)):
+                return "unavailable", None
+            row = processors[matches[0]]
+            return ("attached", row) if type(row) in (list, tuple) else ("unavailable", None)
+    saved = values.get("requeue_row_state")
+    if type(saved) is tuple and len(saved) == 3 and type(saved[1]) in (list, tuple):
+        return "saved_requeue", saved[1]
+    if uid is None and saved is None:
+        return "not_attached", None
+    return "unavailable", None
 
 
 def observer_for(core):
@@ -72,11 +104,116 @@ class MTPObserver:
         self._aggregate_epoch = 0
         self._signature = ()
         self._continuity = continuity
+        self._controls_previous = []
+        self._controls_epoch = 0
 
     def snapshot_scheduler(self, scheduler):
         generator = getattr(scheduler, "batch_generator", None)
         generation = getattr(generator, "_generation_batch", None)
-        return self.snapshot_generation(generation)
+        snapshot = self.snapshot_generation(generation)
+        controls = self._snapshot_request_controls(scheduler, generation)
+        if controls is None:
+            return snapshot
+        if snapshot is None:
+            snapshot = {"sample_monotonic_seconds": time.monotonic(),
+                "process_epoch": _PROCESS_EPOCH, "observer_epoch": self._observer_epoch,
+                "scope": "resolved_request_controls_without_live_mtp_segments"}
+        snapshot["request_controls"] = controls
+        return snapshot
+
+    def _snapshot_request_controls(self, scheduler, generation):
+        values = _attributes(scheduler)
+        if not any(key in values for key in ("running", "prefilling", "waiting")):
+            return None
+        running, prefilling, waiting = (values.get(key) for key in ("running", "prefilling", "waiting"))
+        containers = (deque, list, tuple)
+        active = (list(running.values()) + list(prefilling)
+            if type(running) is dict and type(prefilling) in containers else None)
+        waiting = list(waiting) if type(waiting) in containers else None
+        module = sys.modules.get("omlx.api.thinking")
+        budget_type = _attributes(module).get("ThinkingBudgetProcessor")
+        budget_type = budget_type if isinstance(budget_type, type) else None
+        observed, retained = [], []
+        continuity = self._continuity and active is not None and waiting is not None
+        changed = False
+
+        def group(requests, is_waiting):
+            nonlocal continuity, changed
+            if requests is None:
+                return {"available": False}
+            unique = []
+            for request in requests:
+                if not any(request is other for other in unique):
+                    unique.append(request)
+            sampling, states = {}, {}
+            attachments = dict.fromkeys(("attached", "saved_requeue", "no_budget_processor",
+                "not_attached_waiting", "unavailable"), 0)
+            unavailable_sampling = unavailable_states = 0
+            for request in unique:
+                params = _attributes(_attributes(request).get("sampling_params"))
+                budget, limit = params.get("thinking_budget"), params.get("max_tokens")
+                if ("thinking_budget" in params and (budget is None or type(budget) is int and budget >= 0)
+                        and type(limit) is int and limit >= 0):
+                    key = (budget, limit)
+                    sampling[key] = sampling.get(key, 0) + 1
+                else:
+                    unavailable_sampling += 1
+                location, processors = _request_processors(request, generation)
+                if processors is None:
+                    category = "not_attached_waiting" if is_waiting and location == "not_attached" else "unavailable"
+                    attachments[category] += 1
+                    if category == "unavailable":
+                        continuity = False
+                    continue
+                if not processors:
+                    attachments["no_budget_processor"] += 1
+                    continue
+                if budget_type is None:
+                    attachments["unavailable"] += 1
+                    continuity = False
+                    continue
+                actual = [processor for processor in processors if type(processor) is budget_type]
+                attachments[location if actual else "no_budget_processor"] += 1
+                for processor in actual:
+                    if any(processor is other for other in observed):
+                        continue
+                    observed.append(processor)
+                    fields = _attributes(processor)
+                    state = tuple(fields.get(key) for key in _PROCESSOR_FIELDS)
+                    if not (all(type(v) is int and v >= 0 for v in state[:2])
+                            and all(type(v) is bool for v in state[2:])):
+                        unavailable_states += 1
+                        continuity = False
+                        continue
+                    states[state] = states.get(state, 0) + 1
+                    old = next((old for ref, old in self._controls_previous if ref() is processor), None)
+                    if (old is None or state[0] != old[0] or state[1] < old[1]
+                            or state[2] and (not old[2] or old[4] and not state[4])):
+                        changed = True
+                    try:
+                        retained.append((weakref.ref(processor), state))
+                    except TypeError:
+                        continuity = False
+            return {"available": True, "request_count": len(unique),
+                "resolved_sampling": [{"thinking_budget": b, "max_tokens": m, "count": count}
+                    for (b, m), count in sorted(sampling.items(), key=lambda item:
+                        (item[0][0] is not None, item[0][0] or 0, item[0][1]))],
+                "unavailable_sampling_count": unavailable_sampling,
+                "processor_requests": attachments,
+                "processor_states": [dict(zip(("budget", "thinking_tokens", "in_thinking",
+                    "forcing", "done", "waiting_utf8"), state), count=count)
+                    for state, count in sorted(states.items())],
+                "unavailable_processor_states": unavailable_states}
+
+        active_snapshot, waiting_snapshot = group(active, False), group(waiting, True)
+        if changed or len(retained) != len(self._controls_previous):
+            self._controls_epoch += 1
+        self._controls_previous = retained
+        return {"active": active_snapshot, "waiting": waiting_snapshot,
+            "processor_set_epoch": self._controls_epoch,
+            "processor_epoch_continuity_available": continuity,
+            "thinking_activation": "unavailable_not_retained",
+            "scope": "current_resolved_sampling_and_observed_processors_not_defaults_or_lifetime_totals"}
 
     def snapshot_generation(self, generation):
         if generation is None:

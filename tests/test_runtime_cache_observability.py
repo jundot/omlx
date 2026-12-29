@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the admin runtime cache observability builder (#2396)."""
 
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from omlx.admin import routes as admin_routes
+from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.settings import GlobalSettings
 
 
@@ -449,3 +451,180 @@ class TestRuntimeMTPTelemetry(unittest.TestCase):
         result, collector = self.call_stats(model="alias", include_mtp=True)
         collector.assert_awaited_once_with(model_filter="canonical")
         self.assertEqual(result["runtime_mtp"], {"engines": [], "unavailable_engines": 0})
+
+
+class TestRuntimeRequestControls(unittest.TestCase):
+    def request(self, budget=4096, max_tokens=262144, uid=None):
+        return SimpleNamespace(
+            sampling_params=SimpleNamespace(thinking_budget=budget, max_tokens=max_tokens),
+            batch_uid=uid, requeue_row_state=None, needs_think_prefix=False,
+            prompt="private prompt", output_text="private output", request_id="private-id")
+
+    def scheduler(self, active=(), waiting=(), generation=None, prefilling=()):
+        return SimpleNamespace(running={i: r for i, r in enumerate(active)},
+            waiting=deque(waiting), prefilling=deque(prefilling),
+            batch_generator=SimpleNamespace(_generation_batch=generation))
+
+    def processor(self, budget=4096, count=12):
+        value = ThinkingBudgetProcessor([42], budget, think_start_token_ids=[41])
+        value._thinking_tokens = count
+        return value
+
+    def generation(self, uids, rows):
+        return SimpleNamespace(uids=uids, logits_processors=rows)
+
+    def controls(self, scheduler, observer=None):
+        return (observer or MTPObserver()).snapshot_scheduler(scheduler)["request_controls"]
+
+    def test_resolved_limits_preserve_large_zero_unset_and_queue_separation(self):
+        active = self.request(uid=31)
+        large = self.request(32768, 65536, uid=32)
+        zero = self.request(0, 512)
+        unset = self.request(None, 256)
+        scheduler = self.scheduler([active, large], [zero, unset], prefilling=[active])
+        result = self.controls(scheduler)
+        self.assertEqual(result["active"]["request_count"], 2)
+        self.assertEqual(result["waiting"]["request_count"], 2)
+        self.assertEqual(result["active"]["resolved_sampling"], [
+            {"thinking_budget": 4096, "max_tokens": 262144, "count": 1},
+            {"thinking_budget": 32768, "max_tokens": 65536, "count": 1}])
+        self.assertEqual(result["waiting"]["resolved_sampling"], [
+            {"thinking_budget": None, "max_tokens": 256, "count": 1},
+            {"thinking_budget": 0, "max_tokens": 512, "count": 1}])
+        self.assertEqual(result["thinking_activation"], "unavailable_not_retained")
+
+    def test_actual_processor_state_is_detached_without_private_fields(self):
+        processor = self.processor()
+        processor.snapshot_state = lambda: self.fail("must not copy token state")
+        scheduler = self.scheduler([self.request(uid=31)],
+            generation=self.generation([31], [[processor]]))
+        result = self.controls(scheduler)
+        state = result["active"]["processor_states"][0]
+        self.assertEqual(state, {"budget": 4096, "thinking_tokens": 12,
+            "in_thinking": True, "forcing": False, "done": False,
+            "waiting_utf8": False, "count": 1})
+        processor._thinking_tokens = 13
+        self.assertEqual(state["thinking_tokens"], 12)
+        encoded = json.dumps(result)
+        for forbidden in ("private", "request_id", "uid", "token_ids", "force_sequence"):
+            self.assertNotIn(forbidden, encoded)
+
+    def test_empty_row_is_distinct_from_unavailable_and_not_disabled(self):
+        scheduler = self.scheduler([self.request(uid=31), self.request(uid=32)],
+            [self.request()], generation=self.generation([31], [[]]))
+        result = self.controls(scheduler)
+        self.assertEqual(result["active"]["processor_requests"], {
+            "attached": 0, "saved_requeue": 0, "no_budget_processor": 1,
+            "not_attached_waiting": 0, "unavailable": 1})
+        self.assertEqual(result["waiting"]["processor_requests"]["not_attached_waiting"], 1)
+        self.assertEqual(result["thinking_activation"], "unavailable_not_retained")
+
+    def test_processor_rows_follow_uid_mapping_and_reject_misaligned_lists(self):
+        low, high = self.processor(4096, 12), self.processor(32768, 20)
+        scheduler = self.scheduler([self.request(uid=31)],
+            generation=self.generation([32, 31], [[high], [low]]))
+        result = self.controls(scheduler)
+        self.assertEqual(result["active"]["processor_states"][0]["budget"], 4096)
+        scheduler.batch_generator._generation_batch.logits_processors.pop()
+        result = self.controls(scheduler)
+        self.assertEqual(result["active"]["processor_requests"]["unavailable"], 1)
+        self.assertEqual(result["active"]["processor_states"], [])
+
+    def test_waiting_requeue_state_is_separate_from_generation_attachment(self):
+        request = self.request()
+        request.requeue_row_state = (object(), [self.processor()], object())
+        result = self.controls(self.scheduler(waiting=[request]))
+        self.assertEqual(result["waiting"]["processor_requests"]["saved_requeue"], 1)
+        self.assertEqual(result["waiting"]["processor_requests"]["attached"], 0)
+        self.assertEqual(result["waiting"]["processor_states"][0]["thinking_tokens"], 12)
+
+    def test_malformed_waiting_row_is_unavailable_not_unattached(self):
+        request = self.request(uid=31)
+        result = self.controls(self.scheduler(waiting=[request],
+            generation=self.generation([31], [])))
+        self.assertEqual(result["waiting"]["processor_requests"]["unavailable"], 1)
+        self.assertEqual(result["waiting"]["processor_requests"]["not_attached_waiting"], 0)
+        self.assertFalse(result["processor_epoch_continuity_available"])
+
+    def test_budget_like_object_is_not_mistaken_for_actual_processor(self):
+        fake = SimpleNamespace(**self.processor().__dict__)
+        result = self.controls(self.scheduler([self.request(uid=31)],
+            generation=self.generation([31], [[fake]])))
+        self.assertEqual(result["active"]["processor_requests"]["no_budget_processor"], 1)
+        self.assertEqual(result["active"]["processor_states"], [])
+
+    def test_counter_decrease_and_reentry_start_new_processor_set_epoch(self):
+        observer = MTPObserver()
+        processor = self.processor()
+        scheduler = self.scheduler([self.request(uid=31)],
+            generation=self.generation([31], [[processor]]))
+        first = self.controls(scheduler, observer)["processor_set_epoch"]
+        processor._thinking_tokens = 15
+        self.assertEqual(self.controls(scheduler, observer)["processor_set_epoch"], first)
+        processor._thinking_tokens = 0
+        reset = self.controls(scheduler, observer)["processor_set_epoch"]
+        self.assertGreater(reset, first)
+        processor._done, processor._in_thinking = True, False
+        ended = self.controls(scheduler, observer)["processor_set_epoch"]
+        processor._done, processor._in_thinking = False, True
+        self.assertGreater(self.controls(scheduler, observer)["processor_set_epoch"], ended)
+
+    def test_replacement_and_removal_start_new_epochs_without_identifiers(self):
+        observer = MTPObserver()
+        scheduler = self.scheduler([self.request(uid=31)],
+            generation=self.generation([31], [[self.processor()]]))
+        first = self.controls(scheduler, observer)["processor_set_epoch"]
+        scheduler.batch_generator._generation_batch.logits_processors = [[self.processor()]]
+        second = self.controls(scheduler, observer)["processor_set_epoch"]
+        self.assertGreater(second, first)
+        scheduler.batch_generator._generation_batch.logits_processors = [[]]
+        self.assertGreater(self.controls(scheduler, observer)["processor_set_epoch"], second)
+
+    def test_nonprimitive_fields_are_unavailable_without_coercion_or_calls(self):
+        class Forbidden:
+            def __int__(self):
+                raise AssertionError("must not coerce")
+            def __float__(self):
+                raise AssertionError("must not coerce")
+            def item(self):
+                raise AssertionError("must not evaluate")
+        request = self.request(uid=31)
+        request.sampling_params.thinking_budget = Forbidden()
+        processor = self.processor()
+        processor._budget = Forbidden()
+        result = self.controls(self.scheduler([request],
+            generation=self.generation([31], [[processor]])))
+        self.assertEqual(result["active"]["unavailable_sampling_count"], 1)
+        self.assertEqual(result["active"]["unavailable_processor_states"], 1)
+        self.assertEqual(result["active"]["processor_states"], [])
+
+    def test_empty_known_queues_and_unknown_containers_are_not_confused(self):
+        self.assertEqual(self.controls(self.scheduler())["active"]["request_count"], 0)
+        scheduler = self.scheduler()
+        scheduler.running = object()
+        result = self.controls(scheduler)
+        self.assertFalse(result["active"]["available"])
+        self.assertTrue(result["waiting"]["available"])
+
+    def test_collector_returns_controls_without_mtp_on_owning_executor(self):
+        class Core:
+            pass
+        scheduler = self.scheduler(waiting=[self.request(32768, 65536)])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            owner = executor.submit(threading.get_ident).result()
+            class Scheduler:
+                running = property(lambda self: self.fail())
+                @property
+                def batch_generator(self):
+                    assert threading.get_ident() == owner
+                    return scheduler.batch_generator
+            wrapped = Scheduler()
+            wrapped.__dict__.update(scheduler.__dict__)
+            core = Core()
+            core._mlx_executor = executor
+            with patch.object(admin_routes, "_iter_loaded_scheduler_records",
+                    return_value=iter([("private-model", wrapped, core)])):
+                result = asyncio.run(admin_routes._build_runtime_mtp_observability())
+        self.assertEqual(result["engines"][0]["request_controls"]["waiting"]["resolved_sampling"],
+            [{"thinking_budget": 32768, "max_tokens": 65536, "count": 1}])
+        self.assertNotIn("private", json.dumps(result))
