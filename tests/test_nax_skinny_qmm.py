@@ -339,3 +339,23 @@ def test_interleaved_round_trip(dtype):
     restored = nsq.restore_q4(*nsq.interleave_q4(*weights))
     for expected, actual in zip(weights, restored):
         assert mx.array_equal(expected, actual).item()
+
+
+@needs_nax
+def test_prefill_shares_only_narrow_group_64_keys_and_values(monkeypatch):
+    monkeypatch.setattr(nsq, "gpu_cores", lambda: 20)
+    dtype = mx.bfloat16
+    layers = []
+    for seed, (columns, bits, group) in enumerate(
+        [(2048, 4, 128), (256, 5, 64), (256, 6, 64), (2048, 4, 128)]
+    ):
+        layer = nn.QuantizedLinear(1024, columns, bias=False, group_size=group, bits=bits)
+        layer.weight, layer.scales, layer.biases = _weights(
+            1024, columns, bits, dtype, seed, group
+        )
+        layers.append(layer)
+    x = _rows(148, 1024, dtype, seed=7)
+    expected = nsq.multiply(x, layers[1:3])
+    actual = vq.project(x[None], *layers)[1:3]
+    for result, reference in zip(actual, expected, strict=True):
+        assert mx.array_equal(result[0], reference).item()

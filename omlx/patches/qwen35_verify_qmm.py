@@ -1960,7 +1960,7 @@ def _sharing_a_tensor_launch(linears, rows: int, dtype) -> list[int]:
         shared = narrow
     else:
         shared = []
-    if shared and linears[0].group_size == 128:
+    if shared and linears[shared[0]].group_size == 128:
         if not _NAX_MMA_MAX_ROWS < rows <= 32:
             return []
         width = linears[0].scales.shape[1] * 128
