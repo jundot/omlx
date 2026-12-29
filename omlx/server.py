@@ -271,6 +271,7 @@ from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
 from .utils import gpu_power, macos_say
+from .utils.model_loading import dflash_batched_supported, dflash_draft_for
 from .utils.network import is_loopback_bind
 from .utils.tokenizer import resolve_vocab_size
 
@@ -4230,6 +4231,7 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
 
 def _resolve_model_status_settings(
     ms: ModelSettings | None,
+    model: dict,
     global_sampling: SamplingDefaults,
     ocr_defaults: dict | None,
 ) -> tuple[dict[str, object], dict[str, str]]:
@@ -4246,7 +4248,7 @@ def _resolve_model_status_settings(
     else:
         _set("max_tool_result_tokens", None, "default")
 
-    specprefill_enabled = bool(getattr(ms, "specprefill_enabled", False))
+    specprefill_enabled = specprefill_draft(ms) is not None
     _set(
         "specprefill_enabled",
         specprefill_enabled,
@@ -4302,7 +4304,12 @@ def _resolve_model_status_settings(
     mtp_enabled = bool(getattr(ms, "mtp_enabled", False))
     _set("mtp_enabled", mtp_enabled, "model" if mtp_enabled else "default")
 
-    dflash_enabled = bool(getattr(ms, "dflash_enabled", False))
+    dflash_enabled = (
+        dflash_batched_supported(
+            model.get("config_model_type"), model.get("engine_type")
+        )
+        and dflash_draft_for(ms, model.get("model_path")) is not None
+    )
     _set("dflash_enabled", dflash_enabled, "model" if dflash_enabled else "default")
 
     return effective, sources
@@ -4340,15 +4347,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         ms = None
         if _server_state.settings_manager:
             sm = _server_state.settings_manager
-            runtime = (
-                sm.get_exposed_profile_runtime_settings_for_request(model_id)
-                if source_model_id != model_id
-                and hasattr(sm, "get_exposed_profile_runtime_settings_for_request")
-                else None
-            )
-            if runtime is not None:
-                ms = runtime[1]
-            elif hasattr(sm, "get_settings_for_request"):
+            if hasattr(sm, "get_settings_for_request"):
                 ms = sm.get_settings_for_request(
                     model_id,
                     resolved_model_id=source_model_id,
@@ -4371,8 +4370,15 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             m["is_hidden"] = False
         ocr_defaults = _get_ocr_defaults(source_model_id)
         m["max_tokens"] = _resolve_max_tokens(None, ms, ocr_defaults)
+        if source_model_id != model_id:
+            try:
+                _, ms = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+            except ValueError:
+                m["settings"] = None
+                m["settings_sources"] = None
+                continue
         m["settings"], m["settings_sources"] = _resolve_model_status_settings(
-            ms, _server_state.sampling, ocr_defaults
+            ms, m, _server_state.sampling, ocr_defaults
         )
     return status
 

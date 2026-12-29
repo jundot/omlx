@@ -2762,8 +2762,6 @@ def test_completions_grammar_reaches_the_engine(
 
 
 class TestModelsStatusSettings:
-    """Tests for effective per-model settings exposed by GET /v1/models/status."""
-
     @pytest.fixture(autouse=True)
     def setup_server_state(self):
         state = ServerState()
@@ -2882,6 +2880,7 @@ class TestModelsStatusSettings:
                 force_sampling=True,
                 max_tool_result_tokens=4096,
                 specprefill_enabled=True,
+                specprefill_draft_model="draft",
                 specprefill_keep_pct=0.35,
                 chat_template_kwargs={"reasoning_effort": "medium"},
                 forced_ct_kwargs=["reasoning_effort"],
@@ -2903,6 +2902,7 @@ class TestModelsStatusSettings:
                 "turboquant_kv_bits": 4,
                 "mtp_enabled": False,
                 "dflash_enabled": True,
+                "dflash_draft_model": "draft",
             },
             expose_as_model=True,
         )
@@ -3179,7 +3179,11 @@ class TestModelsStatusSettings:
         )
         manager.set_settings(
             "specprefill-default",
-            ModelSettings(specprefill_enabled=True, specprefill_keep_pct=None),
+            ModelSettings(
+                specprefill_enabled=True,
+                specprefill_draft_model="draft",
+                specprefill_keep_pct=None,
+            ),
         )
         self._state.engine_pool = self._make_pool(
             tmp_path,
@@ -3209,6 +3213,54 @@ class TestModelsStatusSettings:
         assert sp_default["settings_sources"]["specprefill_enabled"] == "model"
         assert sp_default["settings"]["specprefill_keep_pct"] == DEFAULT_KEEP_RATE
         assert sp_default["settings_sources"]["specprefill_keep_pct"] == "default"
+
+    def test_features_without_a_draft_are_reported_off(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "no-draft", ModelSettings(dflash_enabled=True, specprefill_enabled=True)
+        )
+        manager.set_settings(
+            "unsupported",
+            ModelSettings(dflash_enabled=True, dflash_draft_model="draft"),
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "no-draft"),
+                self._entry(tmp_path, "unsupported", config_model_type="llama"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        assert models["no-draft"]["settings"]["dflash_enabled"] is False
+        assert models["no-draft"]["settings"]["specprefill_enabled"] is False
+        assert models["no-draft"]["settings"]["specprefill_keep_pct"] is None
+        assert models["unsupported"]["settings"]["dflash_enabled"] is False
+
+    def test_conflicting_profile_keeps_other_models_available(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("base", ModelSettings(mtp_enabled=True, max_tokens=512))
+        manager.save_profile(
+            model_id="base",
+            name="fast",
+            display_name="Fast",
+            description=None,
+            settings={"dflash_enabled": True},
+            expose_as_model=True,
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path, [self._entry(tmp_path, "base")]
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        assert models["base:fast"]["settings"] is None
+        assert models["base:fast"]["settings_sources"] is None
+        assert models["base:fast"]["max_tokens"] == 512
+        assert models["base"]["settings"]["mtp_enabled"] is True
 
     def test_markitdown_and_missing_settings_manager(self, tmp_path):
         gs = GlobalSettings()
