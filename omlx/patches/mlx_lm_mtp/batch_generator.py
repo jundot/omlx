@@ -3675,9 +3675,6 @@ def _chain_next_drafts(
 ) -> None:
     """Rebuild committed MTP-head history and draft the next chain.
 
-    ``row`` (lazy, shape (1,)) drafts from that row of the fold instead of the
-    last one; the coarse head and depth 1 only.
-
     ``hidden_rows`` is the trunk hidden at the positions of the n tokens
     *preceding* each committed token — (1, n, H) pre-norm for Qwen (the
     final trunk norm is applied here), or the model's native 4D raw hidden
@@ -5396,8 +5393,8 @@ def _lazy_cycle_ready(gen_batch, state, gdn_states, k) -> bool:
     return (
         1 <= k <= _context_copy.MAX_COPY
         and gdn_states is not None
-        and state.depth_sizer is None
-        and _next_draft_depth(state) == 1
+        and state.controller is None
+        and state.depth == 1
         and callable(getattr(_mtp_language_model(model), "mtp_verify_front", None))
         and _drafts_before_commit(model)
         and _coarse_draft_head(model) is not None
@@ -5905,7 +5902,7 @@ def _run_verify_cycle_chain(
             return
         # --- MTP-head history + next draft chain (async-dispatched) ---
         t0 = time.perf_counter()
-        if draft_jobs is None and not state.head_clone:
+        if draft_jobs is None and lazy is None and not state.head_clone:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
         committed = mx.array(committed_ids, dtype=mx.uint32)

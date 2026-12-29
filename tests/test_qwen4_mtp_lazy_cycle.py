@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MTP verify fronts: the next verify's leading layers, started on a lazy accept
-count, leave the same bits as the verify that waits for the host."""
-
 import importlib
 
 import mlx.core as mx
@@ -9,7 +6,10 @@ import mlx.nn as nn
 import pytest
 from mlx.utils import tree_map
 from mlx_vlm.speculative.cache_state import start_speculative_cache
+from test_mlx_lm_mtp_patch import _adapter, generate
 
+import omlx.patches.mlx_lm_mtp as mlx_lm_mtp
+from omlx.patches.mlx_lm_mtp import batch_generator as bg
 from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
 from omlx.patches.qwen35_gdn_prework import apply_qwen35_gdn_prework_patch
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
@@ -163,7 +163,6 @@ def test_front_equals_the_verify_after_the_host_commit(
         set_verify_qmm_armed(False)
     assert front is not None and len(front.caches) == 3
     model.rollback_speculative_cache(cache, transaction, accepted, rows)
-    # The lazily selected states are the host commit's.
     assert _same(_arrays(cache), committed)
     model.mtp_adopt_front(front, cache)
     assert _same(_arrays(cache), committed)
@@ -194,7 +193,6 @@ def test_a_front_is_ignored_when_the_cache_moved_on(model):
     _verify(model, mx.array([[17, 23]]), cache)
     front = model.mtp_verify_front(mx.array([[50, 61]]), cache, mx.array([1]))
     model.rollback_speculative_cache(cache, transaction, 1, 2)
-    # Not adopted: the caches hold other (here equal-valued) arrays.
     start_speculative_cache(cache, 2)
     assert not front.resumes(cache, 2)
     model.mtp_adopt_front(front, cache)
@@ -210,3 +208,58 @@ def test_offloaded_experts_get_no_front(model, monkeypatch):
     switch = type(model.model.layers[0].mlp.switch_mlp)
     monkeypatch.setattr(language, "OffloadSwitchGLU", switch)
     assert model.mtp_verify_front(mx.array([[50, 61]]), cache, mx.array([1])) is None
+
+
+@pytest.mark.parametrize("depth, fixed", [(1, True), (2, False)])
+def test_only_fixed_depth_one_resumes_fronts_and_keeps_greedy_output(
+    model, monkeypatch, depth, fixed
+):
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", True)
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_DEPTH", depth)
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_DEPTH_FIXED", fixed)
+    monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 1)
+
+    class Owner:
+        mtp = language.Qwen4ExpMTPModule(model.args)
+
+    owner = Owner()
+    owner.mtp.update(tree_map(lambda x: x.astype(mx.bfloat16), owner.mtp.parameters()))
+    owner.mtp.eval()
+    model.bind_mtp_owner(owner)
+    adapter = _adapter(model)
+    prompt = [5, 9, 11, 20, 7, 33, 41, 2, 90, 13]
+    model._omlx_mtp_decode_enabled = False
+    expected = generate(adapter, [prompt], [40])[0][0]
+    model._omlx_mtp_decode_enabled = True
+
+    script = [(t + (i % 3 == 0)) % 128 for i, t in enumerate(expected)] + [0] * 8
+    draft_next = bg._chain_next_drafts
+
+    def scripted(batch, state, hidden, committed, *args, row=None, **kwargs):
+        draft_next(batch, state, hidden, committed, *args, row=row, **kwargs)
+        kept = row if row is not None else committed.shape[0] - 1
+        first = batch._num_tokens[0] + 1 + kept
+        width = state.drafts.shape[0]
+        state.drafts = mx.take(
+            mx.array(script, dtype=mx.uint32), first + mx.arange(width)
+        )
+
+    resumed, uncommitted = [], []
+    install = language._VerifyFront.install
+    cycle = bg._run_verify_cycle_chain
+
+    def traced(batch, state, **kwargs):
+        cycle(batch, state, **kwargs)
+        uncommitted.append(state.mtp_cache[0].offset - state.hist_offset)
+
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", traced)
+    monkeypatch.setattr(bg, "_chain_next_drafts", scripted)
+    monkeypatch.setattr(
+        language._VerifyFront,
+        "install",
+        lambda front, cache: resumed.append(front) or install(front, cache),
+    )
+    assert generate(adapter, [prompt], [40])[0][0] == expected
+    assert bool(resumed) == fixed
+    if fixed:
+        assert set(uncommitted) == {0}
