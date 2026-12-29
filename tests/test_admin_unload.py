@@ -54,7 +54,7 @@ async def test_active_model_unload_returns_accepted_until_quiescent():
         "message": "Aborting active requests before unloading model-a",
     }
     pool.request_unload.assert_awaited_once_with(
-        "model-a", reason="manual admin unload", keep_cache=False
+        "model-a", reason="manual admin unload", keep_cache=None
     )
 
 
@@ -115,7 +115,7 @@ async def test_public_unload_of_active_model_aborts_requests_first():
         "message": "Aborting active requests before unloading model-a",
     }
     pool.request_unload.assert_awaited_once_with(
-        "model-a", reason="manual unload", keep_cache=False
+        "model-a", reason="manual unload", keep_cache=None
     )
     pool._unload_engine.assert_not_called()
 

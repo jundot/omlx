@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .config import parse_size
 from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
@@ -734,6 +735,13 @@ class ModelSettings:
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
 
+    # In-memory hot cache limit of this model, e.g. "4GB", when hot_cache_mode is
+    # "per_model". None uses the global limit; "0" turns its hot cache off.
+    hot_cache_max_size: str | None = None
+    # Keep the hot cache in memory when the model unloads, so its next load
+    # resumes from it. Applies when hot_cache_mode is "per_model".
+    keep_hot_cache_on_unload: bool = False
+
     # Metadata
     display_name: Optional[str] = None
     description: Optional[str] = None
@@ -745,6 +753,10 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
+        if self.hot_cache_max_size is not None and (
+            parse_size(self.hot_cache_max_size) < 0
+        ):
+            raise ValueError("hot_cache_max_size must be '0' or a positive size")
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping

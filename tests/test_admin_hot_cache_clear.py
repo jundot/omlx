@@ -28,6 +28,7 @@ def _pool(models, entries=None):
     pool = MagicMock(spec=[])
     pool.get_status = MagicMock(return_value={"models": models})
     pool._entries = entries or {}
+    pool.drop_kept_cache = MagicMock(return_value=None)
     return pool
 
 

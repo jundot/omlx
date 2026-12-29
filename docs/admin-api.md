@@ -70,7 +70,11 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 
 `POST /v1/models/{model_id}/load` and `/unload` do the same as the admin load and unload, and accept the main key or a sub key. They also accept a model alias, but not an exposed profile, which runs on its base model's engine.
 
-Both unload endpoints accept `?keep_cache=true`. The weights are unloaded, but the model's prefix cache is kept and reattached when the same model loads again with the same cache settings, so its first request after the reload does not re-prefill the shared prefix. The kept hot cache stays in the shared hot cache budget and is evicted with every other entry. Drop it with `POST /admin/api/hot-cache/clear?model_id=`.
+Both unload endpoints accept `?keep_cache=true`. The weights are unloaded, but the model's prefix cache is kept and reattached when the same model loads again with the same cache settings, so its first request after the reload does not re-prefill the shared prefix. In shared mode the kept hot cache stays in the shared hot cache budget and is evicted with every other entry. Drop it with `POST /admin/api/hot-cache/clear?model_id=`.
+
+Without `keep_cache`, every unload follows the model's `keep_hot_cache_on_unload` setting, which applies when `hot_cache_mode` is `per_model`. `?keep_cache=false` drops the cache of that one unload.
+
+`hot_cache_mode` in `POST /admin/api/global-settings` is `shared` (default) or `per_model`. Changing it unloads all models. In `per_model` mode each model has its own hot cache, `hot_cache_max_size` is the default limit, and a model's own `hot_cache_max_size` (`null` for the default, `"0"` for off) replaces it without a reload. The memory guard still counts all hot caches together, and under memory pressure it frees the caches of unloaded models first. `runtime_cache` in `GET /admin/api/stats` returns the `mode`, and its `models` include unloaded models whose cache was kept, with `state` `kept`. `GET /admin/api/models` returns the kept size as `kept_hot_cache_bytes`.
 
 In `GET /admin/api/models` and `GET /v1/models/status`, `source_repo_id` is the Hugging Face repo id (`org/repo`) of a model found in the Hub cache or in an `<org>/<repo>` folder under a model directory, and `null` for a flat local folder.
 

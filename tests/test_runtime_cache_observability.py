@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from omlx.admin import routes as admin_routes
+from omlx.cache.stats import PagedSSDCacheStats
 from omlx.settings import GlobalSettings
 
 
@@ -14,6 +15,7 @@ def _global_settings(tmp_path):
         base_path=tmp_path,
         cache=SimpleNamespace(
             ssd_cache_max_size="auto",
+            hot_cache_mode="shared",
             get_ssd_cache_dir=lambda base_path: cache_dir,
             is_ssd_cache_dir_unavailable=lambda: False,
             get_ssd_cache_max_size_bytes=lambda base_path: 0,
@@ -28,6 +30,9 @@ class _Pool:
 
     def get_status(self):
         return {"models": [{"id": self._model_id, "loaded": True}]}
+
+    def kept_cache_managers(self):
+        return {}
 
 
 def _build(pool, tmp_path):
@@ -220,7 +225,7 @@ def test_unavailable_ssd_cache_dir_reports_ssd_cache_off(tmp_path):
     settings.cache.ssd_cache_dir = str(not_a_dir / "cache")
     settings.ensure_directories()
 
-    pool = SimpleNamespace(get_status=lambda: {"models": []})
+    pool = SimpleNamespace(get_status=lambda: {"models": []}, kept_cache_managers=dict)
     with patch.object(admin_routes, "_get_engine_pool", return_value=pool):
         payload = admin_routes._build_runtime_cache_observability(settings)
 
@@ -228,3 +233,50 @@ def test_unavailable_ssd_cache_dir_reports_ssd_cache_off(tmp_path):
     assert payload["response_state_dir"] == ""
     # The auto limit would otherwise follow the free space of a parent disk.
     assert payload["disk_max_bytes"] == 0
+
+
+def test_per_model_mode_reports_each_budget_and_kept_caches(tmp_path):
+    class Engine:
+        scheduler = None
+
+        def get_runtime_cache_stats(self):
+            return {
+                "ssd_cache": {
+                    "hot_cache_max_bytes": 2048,
+                    "hot_cache_size_bytes": 512,
+                    "hot_cache_entries": 2,
+                    "hot_cache_evictions": 7,
+                }
+            }
+
+    def kept(size):
+        stats = PagedSSDCacheStats(
+            hot_cache_max_bytes=1024,
+            hot_cache_size_bytes=size,
+            hot_cache_entries=3,
+            hot_cache_evictions=1,
+        )
+        return SimpleNamespace(get_stats=lambda: stats)
+
+    pool = _Pool(Engine())
+    pool.kept_cache_managers = lambda: {"model-b": kept(300), "emptied": kept(0)}
+    settings = _global_settings(tmp_path)
+    settings.cache.hot_cache_mode = "per_model"
+    with patch.object(admin_routes, "_get_engine_pool", return_value=pool):
+        payload = admin_routes._build_runtime_cache_observability(settings)
+
+    assert payload["mode"] == "per_model"
+    columns = (
+        "id",
+        "state",
+        "hot_cache_size_bytes",
+        "hot_cache_max_bytes",
+        "hot_cache_entries",
+        "hot_cache_evictions",
+    )
+    assert [tuple(m[c] for c in columns) for m in payload["models"]] == [
+        ("model-a", "loaded", 512, 2048, 2, 7),
+        ("model-b", "kept", 300, 1024, 3, 1),
+    ]
+    assert payload["hot_cache_size_bytes"] == 812
+    assert payload["hot_cache_max_bytes"] == 3072

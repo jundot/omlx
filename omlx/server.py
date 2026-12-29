@@ -4505,12 +4505,13 @@ def _resolve_configured_alias(model_id: str) -> str:
 @app.post("/v1/models/{model_id:path}/unload")
 async def unload_model(
     model_id: str,
-    keep_cache: bool = False,
+    keep_cache: bool | None = None,
     _: bool = Depends(verify_api_key),
 ):
     """Manually unload a model from memory.
 
-    ``keep_cache=true`` keeps the model's prefix cache for its next load.
+    ``keep_cache=true`` keeps the model's prefix cache for its next load, and
+    ``false`` drops it. The default is the model's own setting.
     """
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")

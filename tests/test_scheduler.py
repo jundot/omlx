@@ -2933,8 +2933,7 @@ class TestSchedulerReset:
         kept = []
         config = SchedulerConfig(
             model_name="m",
-            paged_ssd_cache_keeper=lambda name, mgr, key: kept.append((name, mgr, key))
-            or True,
+            paged_ssd_cache_keeper=lambda mgr, key: kept.append((mgr, key)) or True,
         )
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         manager = MagicMock()
@@ -2943,7 +2942,7 @@ class TestSchedulerReset:
 
         scheduler.shutdown()
 
-        assert kept == [("m", manager, ("dir", True, 256, 2))]
+        assert kept == [(manager, ("dir", True, 256, 2))]
         manager.close.assert_not_called()
         assert scheduler.paged_ssd_cache_manager is None
 
@@ -2952,13 +2951,12 @@ class TestSchedulerReset:
     ):
         kept = {}
 
-        def keeper(name, manager, key):
-            kept[name] = (key, manager)
+        def keeper(manager, key):
+            kept[key] = manager
             return True
 
-        def taker(name, key):
-            entry = kept.pop(name, None)
-            return entry[1] if entry and entry[0] == key else None
+        def taker(key):
+            return kept.pop(key, None)
 
         def config():
             return SchedulerConfig(

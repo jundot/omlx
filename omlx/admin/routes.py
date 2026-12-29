@@ -115,6 +115,7 @@ from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
+from ..settings import HotCacheMode
 from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
@@ -577,6 +578,15 @@ class ModelSettingsRequest(BaseModel):
     skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+    hot_cache_max_size: str | None = None  # None = global limit, "0" = off, "4GB"
+    keep_hot_cache_on_unload: bool | None = None
+
+    @field_validator("hot_cache_max_size")
+    @classmethod
+    def validate_hot_cache_max_size(cls, value: str | None) -> str | None:
+        if value is not None:
+            _parse_hot_cache_max_size(value)
+        return value
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -888,6 +898,7 @@ class GlobalSettingsRequest(BaseModel):
     gdn_ssd_pending_max_size: str | None = None
     gdn_sidecar_precision: str | None = None
     hot_cache_max_size: str | None = None  # "0" = disabled, "8GB", etc.
+    hot_cache_mode: HotCacheMode | None = None
     initial_cache_blocks: int | None = None  # Starting blocks (requires restart)
 
     # MCP settings
@@ -1767,16 +1778,20 @@ async def _apply_cache_settings_runtime(
         pool._scheduler_config.hot_cache_max_size = (
             global_settings.cache.get_hot_cache_max_size_bytes()
         )
-    if hasattr(pool, "configure_hot_cache_budget"):
-        pool.configure_hot_cache_budget()
+    pool._scheduler_config.hot_cache_mode = global_settings.cache.hot_cache_mode
 
-    # Unload all loaded models so they use new config when reloaded
-    loaded_models = pool.get_loaded_model_ids()
-    for model_id in loaded_models:
-        try:
-            await pool._unload_engine(model_id)
-        except Exception as e:
-            logger.warning(f"Error unloading {model_id}: {e}")
+    # Unload all loaded models so they use new config when reloaded. Their hot
+    # caches stay counted in the old budget until they are gone, and the lock
+    # keeps a new load from starting on it.
+    async with pool._lock:
+        loaded_models = pool.get_loaded_model_ids()
+        for model_id in loaded_models:
+            try:
+                await pool._unload_engine(model_id)
+            except Exception as e:
+                logger.warning(f"Error unloading {model_id}: {e}")
+        await asyncio.to_thread(pool.close_kept_caches)
+        pool.configure_hot_cache_budget()
 
     return True, f"Cache settings updated. Unloaded {len(loaded_models)} models."
 
@@ -2837,6 +2852,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "mtp_compatible": mtp_compat_ok,
             "mtp_compatibility_reason": mtp_compat_reason,
             "drafter_error": model_info.get("drafter_error"),
+            "kept_hot_cache_bytes": model_info.get("kept_hot_cache_bytes", 0),
             "moe_expert_offload_supported": moe_offload_supported,
             "moe_offload_allows_mtp": (
                 (model_info.get("config_model_type") or "").replace("-", "_").lower()
@@ -2965,12 +2981,13 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
 @router.post("/api/models/{model_id}/unload")
 async def unload_model(
     model_id: str,
-    keep_cache: bool = False,
+    keep_cache: bool | None = None,
     is_admin: bool = Depends(require_admin),
 ):
     """Manually unload a model from memory.
 
-    ``keep_cache=true`` keeps the model's prefix cache for its next load.
+    ``keep_cache=true`` keeps the model's prefix cache for its next load, and
+    ``false`` drops it. The default is the model's own setting.
     """
     engine_pool = _get_engine_pool()
     if engine_pool is None:
@@ -3869,6 +3886,13 @@ async def update_model_settings(
         current_settings.embedding_audio_max_seconds = (
             request.embedding_audio_max_seconds
         )
+    if "hot_cache_max_size" in sent:
+        current_settings.hot_cache_max_size = request.hot_cache_max_size
+    stops_keeping_cache = False
+    if "keep_hot_cache_on_unload" in sent:
+        keep = bool(request.keep_hot_cache_on_unload)
+        stops_keeping_cache = current_settings.keep_hot_cache_on_unload and not keep
+        current_settings.keep_hot_cache_on_unload = keep
 
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(current_settings)
@@ -3911,6 +3935,13 @@ async def update_model_settings(
 
     settings_manager.set_settings(model_id, current_settings)
 
+    if "hot_cache_max_size" in sent:
+        # Lowering the limit evicts blocks, which may wait for the SSD writer.
+        await asyncio.to_thread(
+            engine_pool.apply_model_hot_cache_limit, model_id, current_settings
+        )
+    if stops_keeping_cache:
+        await asyncio.to_thread(engine_pool.close_kept_caches, {model_id})
     if request.is_pinned is not None:
         entry.is_pinned = request.is_pinned
     if request.is_default is not None and server_state:
@@ -5401,6 +5432,7 @@ def _global_settings_response(global_settings):
             "gdn_ssd_pending_max_size": global_settings.cache.gdn_ssd_pending_max_size,
             "gdn_sidecar_precision": global_settings.cache.gdn_sidecar_state_dtype,
             "hot_cache_max_size": global_settings.cache.hot_cache_max_size,
+            "hot_cache_mode": global_settings.cache.hot_cache_mode,
             "initial_cache_blocks": global_settings.cache.initial_cache_blocks,
         },
         "mcp": {
@@ -6157,6 +6189,9 @@ async def update_global_settings(
         if request.hot_cache_max_size != global_settings.cache.hot_cache_max_size:
             global_settings.cache.hot_cache_max_size = request.hot_cache_max_size
             cache_changed = True
+    if request.hot_cache_mode not in (None, global_settings.cache.hot_cache_mode):
+        global_settings.cache.hot_cache_mode = request.hot_cache_mode
+        cache_changed = True
     if request.initial_cache_blocks is not None:
         if (
             request.initial_cache_blocks
@@ -7360,6 +7395,7 @@ def _build_runtime_cache_observability(
             "base_path": "",
             "ssd_cache_dir": "",
             "response_state_dir": "",
+            "mode": "shared",
             "models": [],
             "total_num_files": 0,
             "total_size_bytes": 0,
@@ -7388,6 +7424,7 @@ def _build_runtime_cache_observability(
         "response_state_dir": (
             "" if ssd_cache_unavailable else str(cache_dir / "response-state")
         ),
+        "mode": cache_cfg.hot_cache_mode,
         "models": [],
         "total_num_files": 0,
         "total_size_bytes": 0,
@@ -7577,6 +7614,7 @@ def _build_runtime_cache_observability(
 
         model_payload = {
             "id": model_id,
+            "state": "loaded",
             "block_size": block_size,
             "indexed_blocks": indexed_blocks_value,
             "indexed_blocks_display": (
@@ -7644,13 +7682,32 @@ def _build_runtime_cache_observability(
         if isinstance(block_size, int) and block_size > 0:
             block_sizes.add(block_size)
 
+    for model_id, manager in engine_pool.kept_cache_managers().items():
+        if model_filter and model_id != model_filter:
+            continue
+        kept_stats = manager.get_stats()
+        if kept_stats.hot_cache_size_bytes == 0:
+            continue
+        # The SSD columns count loaded models only, as they did before the unload.
+        payload["models"].append(
+            {
+                "id": model_id,
+                "state": "kept",
+                "max_size_bytes": kept_stats.max_size_bytes,
+                "hot_cache_max_bytes": kept_stats.hot_cache_max_bytes,
+                "hot_cache_size_bytes": kept_stats.hot_cache_size_bytes,
+                "hot_cache_entries": kept_stats.hot_cache_entries,
+                "hot_cache_evictions": kept_stats.hot_cache_evictions,
+            }
+        )
+
     payload["total_num_files"] += len(ssd_files)
     payload["total_size_bytes"] += sum(ssd_files.values())
     payload["effective_block_sizes"] = sorted(block_sizes)
 
-    # Aggregate hot-cache and disk-max across models. Hot cache max is a single
-    # process-wide budget shared by all loaded model managers, so keep the
-    # largest reported cap instead of summing per-model rows. Disk max also
+    # Aggregate hot-cache and disk-max across models. In shared mode hot cache
+    # max is a single process-wide budget, so keep the largest reported cap. In
+    # per_model mode every row has its own budget, so sum them. Disk max also
     # keeps the config fallback via max() because a single SSD cache directory
     # is shared — the effective cap is the largest configured limit, not a
     # per-model sum.
@@ -7661,7 +7718,10 @@ def _build_runtime_cache_observability(
     for m in payload["models"]:
         hot_cache_size_total += m.get("hot_cache_size_bytes", 0)
         hot_cache_entries_total += m.get("hot_cache_entries", 0)
-        hot_cache_max = max(hot_cache_max, m.get("hot_cache_max_bytes", 0))
+        if payload["mode"] == "per_model":
+            hot_cache_max += m["hot_cache_max_bytes"]
+        else:
+            hot_cache_max = max(hot_cache_max, m.get("hot_cache_max_bytes", 0))
         disk_max = max(disk_max, m.get("max_size_bytes", 0))
     payload["hot_cache_max_bytes"] = hot_cache_max
     payload["hot_cache_size_bytes"] = hot_cache_size_total
@@ -8294,6 +8354,11 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
                     exc,
                 )
 
+    pool = _get_engine_pool()
+    if pool is not None:
+        for manager in pool.kept_cache_managers().values():
+            total_deleted += manager.clear()
+
     # Phase 2: remove any remaining files on disk (covers unloaded models)
     global_settings = _get_global_settings()
     if global_settings is not None:
@@ -8394,8 +8459,8 @@ async def clear_hot_cache(
         if not engine_records:
             pool = _get_engine_pool()
             dropped = (
-                pool.drop_kept_cache(model_id)
-                if pool is not None and hasattr(pool, "drop_kept_cache")
+                await asyncio.to_thread(pool.drop_kept_cache, model_id)
+                if pool is not None
                 else None
             )
             if dropped is None:
