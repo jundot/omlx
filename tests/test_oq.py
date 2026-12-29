@@ -3533,6 +3533,32 @@ class TestQuantizeChunked:
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
+    def test_code_refinement_memory_follows_the_row_chunks(self, monkeypatch):
+        mx.random.seed(4)
+        w = mx.random.normal((2, 1024, 512)).astype(mx.bfloat16)
+        x = mx.random.normal((2, 1024, 512))
+        hessian = _shrunk_gram(x.swapaxes(-1, -2) @ x)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=6)
+        mx.eval(w, packed, scales, biases)
+
+        def refine(elems):
+            monkeypatch.setattr(oq, "_OQE_REFINE_CHUNK_ELEMS", elems)
+            baseline = mx.get_active_memory()
+            mx.reset_peak_memory()
+            refined, _, _ = _refine_affine_codes(
+                w, packed, scales, biases, hessian, 6, 64
+            )
+            peak = mx.get_peak_memory() - baseline
+            return _unpack_affine_codes(refined, 6, 64, 512), peak
+
+        whole, whole_peak = refine(w.size)
+        chunked, chunked_peak = refine(w.size // 16)
+        assert mx.mean((chunked == whole).astype(mx.float32)).item() > 0.999
+        assert chunked_peak < whole_peak / 4
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
     def test_gram_collector_keeps_large_correlated_channels_positive(self):
         rng = np.random.default_rng(0)
         x = rng.standard_normal((8192, 256)).astype(np.float32)
@@ -3758,11 +3784,13 @@ class TestQuantizeChunked:
             lambda _b, _p, _i, run_slots, _w, _s: run_slots(MagicMock()),
         )
         monkeypatch.setattr(mx, "eval", lambda *a, **kw: None)
+        writer = MagicMock()
+        writer.spec.return_value = None
 
         oq._refine_oqe_streamed(
             "/fake/source",
             {"model_type": "llama", "num_hidden_layers": 2},
-            MagicMock(),
+            writer,
             {"skipped_layers": 0},
             trust_remote_code=False,
             progress=lambda *a: None,
@@ -10613,9 +10641,7 @@ class TestStreamedCalibration:
         streamed = build("streamed", True)
         assert resident.keys() == streamed.keys()
         for key, want in resident.items():
-            # The streamed walk does not refine an untied lm_head.
-            if not key.startswith("language_model.lm_head."):
-                assert mx.array_equal(streamed[key], want), key
+            assert mx.array_equal(streamed[key], want), key
 
     def test_muse_glimmer_collection_matches_resident(self, tmp_path, monkeypatch):
         source = tmp_path / "source"
@@ -10703,8 +10729,7 @@ class TestStreamedCalibration:
         assert resident_report["refine"]["skipped_layers"] == 0
         assert resident.keys() == streamed.keys()
         for key, want in resident.items():
-            if not key.startswith("language_model.lm_head."):
-                assert mx.array_equal(streamed[key], want), key
+            assert mx.array_equal(streamed[key], want), key
 
     def test_resident_refine_walk_releases_finished_layers(self, tmp_path, monkeypatch):
         monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 16)
