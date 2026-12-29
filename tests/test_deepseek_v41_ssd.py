@@ -95,8 +95,9 @@ def test_legacy_anchor_and_invalid_metadata():
         (4, True, False, "skip"),
     ],
 )
+@pytest.mark.parametrize("staged_provider", [False, True])
 def test_real_ssd_reopen_full_and_partial_prefix(
-    tmp_path, block_size, engram, extend_prefix, decoder_replay
+    tmp_path, block_size, engram, extend_prefix, decoder_replay, staged_provider
 ):
     """With "skip", every boundary but the last skips its decoder tail, so
     partial prefixes restore the replay slots and replay them."""
@@ -194,6 +195,9 @@ def test_real_ssd_reopen_full_and_partial_prefix(
             snapshots = {
                 end: value for end, value in snapshots.items() if end > 2 * block_size
             }
+        if staged_provider:
+            staged_counts = sorted(snapshots)
+            snapshots = _BoundarySnapshotProvider(store, "probe", staged_counts, {})
         table = prefix.store_cache(
             request_id,
             tokens,
@@ -204,6 +208,9 @@ def test_real_ssd_reopen_full_and_partial_prefix(
         )
         assert table is not None
         assert table.num_tokens == 12
+        if staged_provider:
+            assert all(not store._file_path("probe", tc).exists() for tc in staged_counts)
+            assert all(not store.has("probe", tc) for tc in staged_counts)
         _wait_empty(lambda: ssd._pending_write_hashes)
         ssd.close()
         del prefix, snapshots, full, state

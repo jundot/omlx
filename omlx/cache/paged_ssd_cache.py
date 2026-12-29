@@ -1421,6 +1421,17 @@ class PagedSSDCacheIndex:
                 if self._directory is not None:
                     self._directory.touch(block_hash)
 
+    def forget(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
+        """Remove a block from this index without changing its directory."""
+        with self._lock:
+            if block_hash not in self._index:
+                return None
+            metadata = self._index.pop(block_hash)
+            del self._lru[block_hash]
+            self._drop_child(metadata.parent_hash)
+            self._total_size -= metadata.file_size
+            return metadata
+
     def get_lru_entries(self, count: int) -> list[PagedSSDBlockMetadata]:
         """
         Get least recently used entries.
@@ -1438,15 +1449,27 @@ class PagedSSDCacheIndex:
                     result.append(self._index[block_hash])
             return result
 
-    def lru_leaf(self, keep: tuple[bytes, ...] = ()) -> PagedSSDBlockMetadata | None:
+    def lru_leaf(
+        self, keep: tuple[bytes, ...] = (), *, unviewed: bool = False
+    ) -> PagedSSDBlockMetadata | None:
         """Least recently used block that no indexed block continues.
 
         A prefix match starts at the root and stops at the first miss, so a
         chain is evicted from its tail. A block in ``keep`` is never returned.
         """
         with self._lock:
+            views = list(self._views) if unviewed else []
+            if unviewed and len(views) == 1 and views[0].count == self.count:
+                return None
             for block_hash in self._lru:
-                if block_hash not in keep and block_hash not in self._children:
+                if (
+                    block_hash not in keep
+                    and block_hash not in self._children
+                    and (
+                        not unviewed
+                        or not any(view.contains(block_hash) for view in views)
+                    )
+                ):
                     return self._index[block_hash]
             return None
 
@@ -5328,17 +5351,17 @@ class PagedSSDCacheManager(CacheManager):
                 pending = self._pending_write_buffers.pop(block_hash, None)
                 self._pending_write_hashes.discard(block_hash)
 
-            metadata = self._index.remove(block_hash)
+            metadata = self._index.forget(block_hash)
             if pending is not None or metadata is not None:
                 removed = True
             if pending is not None and metadata is not None:
                 # The cancelled write leaves only an older file, if any.
                 try:
-                    metadata.file_size = metadata.file_path.stat().st_size
+                    actual_size = metadata.file_path.stat().st_size
                 except OSError:
-                    metadata = None
-            if metadata is not None:
-                self._directory_index.add(metadata)
+                    self._directory_index.remove(block_hash)
+                else:
+                    self._directory_index.update_file_size(block_hash, actual_size)
 
             return removed
 
@@ -5439,13 +5462,14 @@ class PagedSSDCacheManager(CacheManager):
         max_count: int | None = None,
         keep: tuple[bytes, ...] = (),
     ) -> list[tuple[Any, Any]]:
-        """Remove globally oldest tracked main or sidecar files.
+        """Remove tracked main or sidecar files until the size target is met.
 
-        Main blocks of every model and GDN sidecars share a single
-        deterministic LRU walk.  Equal timestamps are resolved in the fixed
-        order block, sidecar, then by the index's stable key ordering.  This
-        keeps the configured SSD limit safe while avoiding a second, competing
-        budget for GDN history.
+        Blocks that no open manager can serve are evicted before blocks a
+        manager can read.  Otherwise main blocks of every model and GDN
+        sidecars share a single deterministic LRU walk.  Equal timestamps
+        are resolved in the fixed order block, sidecar, then by the index's
+        stable key ordering.  This keeps the configured SSD limit safe while
+        avoiding a second, competing budget for GDN history.
         """
         evicted: list[tuple[Any, Any]] = []
 
@@ -5453,8 +5477,12 @@ class PagedSSDCacheManager(CacheManager):
             if max_count is not None and len(evicted) >= max_count:
                 break
 
-            block = self._directory_index.lru_leaf(keep)
-            sidecar = self._gdn_sidecar_index.lru_entry(keep)
+            block = self._directory_index.lru_leaf(keep, unviewed=True)
+            if block is None:
+                block = self._directory_index.lru_leaf(keep)
+                sidecar = self._gdn_sidecar_index.lru_entry(keep)
+            else:
+                sidecar = None
             if block is None and sidecar is None:
                 break
 
@@ -5489,6 +5517,14 @@ class PagedSSDCacheManager(CacheManager):
         actual size avoids cache oscillation around the configured limit.
         """
         effective_max = self._get_effective_max_size()
+        if (
+            self._auto_size or effective_max < self._max_size
+        ) and self._tracked_ssd_size() + estimated_new_size > effective_max:
+            # The disk sample behind this limit can be 30 s old: measure again
+            # before it evicts anything.
+            with self._lock:
+                self._disk_usage_cache = None
+            effective_max = self._get_effective_max_size()
 
         # Warn when disk pressure shrinks effective limit well below configured
         # (throttled to once per 60s to avoid log spam)
