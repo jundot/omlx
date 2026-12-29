@@ -794,6 +794,9 @@ class MiniMaxMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=bias)
         self.act_fn = MiniMaxSwiGLUOAI(alpha, limit, beta)
 
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_omlx_fused_projections", None)
+
     def __call__(self, x):
         projected = _project(self, ("gate_proj", "up_proj"), x, rows_linear)
         act = self.act_fn(projected["up_proj"], projected["gate_proj"])
@@ -1273,6 +1276,9 @@ class MiniMaxAttention(nn.Module):
             >= (self.sparse_topk_blocks - 1) * self.sparse_block_size,
         )
         return out.transpose(1, 0, 2)[None]
+
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_omlx_fused_projections", None)
 
     def _input_projections(self, x: mx.array) -> dict:
         names = _INPUT_PROJECTIONS if self.has_sparse_index else _INPUT_PROJECTIONS[:3]

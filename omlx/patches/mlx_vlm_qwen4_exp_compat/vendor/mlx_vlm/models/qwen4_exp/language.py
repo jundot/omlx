@@ -4303,6 +4303,11 @@ class Qwen4ExpGatedResidual(nn.Module):
                 hc_hidden_size, self.hc_count, bias=False
             )
 
+    def reset_projection_state(self) -> None:
+        """Drop the compiled decode path; its trace holds the old projections."""
+        if hasattr(self, "_compiled_forward"):
+            self._compiled_forward = mx.compile(self._forward)
+
     def __call__(
         self, hyper_input: mx.array, target_verify: bool = False, write=None
     ):

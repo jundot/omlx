@@ -42,7 +42,7 @@ from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
-from omlx.lora_adapters import MultiLoRALinear
+from omlx.lora_adapters import AdapterSwitch
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -10097,10 +10097,12 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
 class _AdapterMarkerModel(nn.Module):
     def __init__(self):
         super().__init__()
+        self.projection = nn.Identity()
+
+    def adapter_switch(self):
         one = mx.ones((1, 1))
-        self.projection = MultiLoRALinear(
-            nn.Identity(), {"tone": (one, one), "style": (one, 3 * one)}
-        )
+        pairs = {"tone": (one, one), "style": (one, 3 * one)}
+        return AdapterSwitch(self, list(pairs), [(self, "projection", pairs)], [])
 
     def make_cache(self):
         return [KVCache()]
@@ -10129,7 +10131,7 @@ class TestSchedulerAdapterGrouping:
         def make(**config):
             model = _AdapterMarkerModel()
             scheduler = Scheduler(model, mock_tokenizer, SchedulerConfig(**config))
-            scheduler._lora_wrappers = [model.projection]
+            scheduler._lora_switch = model.adapter_switch()
             schedulers.append(scheduler)
             return scheduler
 
@@ -10165,7 +10167,7 @@ class TestSchedulerAdapterGrouping:
         scheduled, _ = scheduler._schedule_waiting()
         assert [r.request_id for r in scheduled] == ["a", "b"]
         assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
-        assert scheduler.model.projection.active == "tone"
+        assert scheduler.model.projection(mx.ones((1, 1))).item() == 2
 
     def test_unloaded_adapter_only_rejects_its_own_request(self, make_scheduler):
         scheduler = make_scheduler()
