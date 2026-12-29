@@ -58,7 +58,11 @@ from omlx.engine.splash import (
     stage_model,
 )
 from omlx.engine_pool import EngineEntry, EnginePool
-from omlx.exceptions import InvalidRequestError, ModelLoadingError
+from omlx.exceptions import (
+    InvalidRequestError,
+    ModelLoadingError,
+    RequestAbortedError,
+)
 from omlx.model_discovery import discover_models
 from omlx.model_settings import ModelSettings
 from omlx.prefill_progress import get_prefill_tracker
@@ -2443,6 +2447,29 @@ class TestEnginePool:
         stop.assert_awaited_once()
         assert budgets[1:] == [budgets[0] + 7 * (108527616 + 8192 * 89)]
         assert pool._current_model_memory == budgets[1]
+
+    async def test_unload_ends_running_request(self, tmp_path):
+        received = asyncio.Event()
+
+        async def never_answer(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            received.set()
+            await reader.read()
+            writer.close()
+
+        server = await asyncio.start_server(never_answer, "127.0.0.1", 0)
+        pool, entry = _pool(tmp_path)
+        engine = entry.engine = _engine(tmp_path)
+        engine._base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        engine._client = engine._new_client()
+        request = asyncio.create_task(engine.generate("hi"))
+        await asyncio.wait_for(received.wait(), timeout=5)
+
+        await pool.request_unload(entry.model_id)
+
+        with pytest.raises(RequestAbortedError, match="is being unloaded"):
+            await asyncio.wait_for(request, timeout=5)
+        server.close()
 
     def test_runtime_signature_reloads_on_engine_change_only(self, tmp_path):
         pool, entry = _pool(tmp_path)
