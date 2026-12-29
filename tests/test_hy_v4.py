@@ -984,6 +984,19 @@ def test_text_decode_leaves_no_unread_position_history():
     assert graph.getvalue().count("SliceUpdate") <= 1
 
 
+@pytest.mark.parametrize("config", [_hy4_config, _flash_config])
+def test_short_context_leaves_no_unread_index_history(config):
+    lm = _model(config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    index = cache[0].caches[1]
+    for array in (index.keys, index.values):
+        graph = io.StringIO()
+        mx.export_to_dot(graph, array)
+        assert graph.getvalue().count("SliceUpdate") <= 1
+
+
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
     from mlx_vlm.utils import load_model
