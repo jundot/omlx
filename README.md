@@ -443,6 +443,7 @@ With TLS enabled, `--host` and `--tls-port` (default `8443`) serve HTTPS, and pl
 
 The default SSD cache limit, `auto`, uses 50% of the sum of free disk space and existing SSD cache files, including GDN sidecars. The budget is refreshed during use and does not shrink simply because the cache grows or the server restarts. Other disk usage can change the budget. Set `--paged-ssd-cache-max-size 20GB` for a fixed limit.
 
+**Hot Cache Only** keeps cached vision features in memory and disables reads and writes in the `vision_features` SSD cache. Files saved before enabling this setting stay on disk.
 
 Each server shares a 10 GiB vision feature SSD budget across its vision models. Set `--vision-ssd-cache-max-size 2GB` for a different limit, or set it to `0` to delete existing vision feature files from SSD and use RAM only. Set `--vision-ssd-cache-ttl-seconds 86400` to expire SSD entries after 24 hours without reuse. The server prunes expired files when it opens the vision cache and while a vision model using the SSD cache is loaded. The default idle timeout, `0`, disables expiration by time. Both settings are available under Cache in the web admin. Changes to these two settings alone apply to running models without unloading them. The KV cache is unaffected by either setting.
 

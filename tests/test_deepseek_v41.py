@@ -1064,7 +1064,7 @@ async def _run_vlm_engine(tmp_path, mode):
 
     from omlx.engine.vlm import VLMBatchedEngine
     from omlx.patches.deepseek_v41.convert import convert
-    from omlx.scheduler import SchedulerConfig
+    from omlx.settings import CacheSettings, GlobalSettings
 
     source, _ = write_checkpoint(tmp_path)
     target = tmp_path / "mlx"
@@ -1128,6 +1128,12 @@ async def _run_vlm_engine(tmp_path, mode):
     assert bool(list((cache_dir / "vision_features").rglob("*.safetensors"))) == (
         mode == "ssd"
     )
+
+    vision_cache_dir = tmp_path / "cache" / "vision_features"
+    if hot_cache_only:
+        assert not vision_cache_dir.exists()
+    else:
+        assert len(list(vision_cache_dir.rglob("*.safetensors"))) == 1
 
 
 def raw_safetensors(path, tensors):

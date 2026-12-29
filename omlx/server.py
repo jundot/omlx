@@ -40,6 +40,7 @@ The server provides:
 
 import argparse
 import asyncio
+import copy
 import importlib
 import importlib.util
 import inspect
@@ -261,6 +262,7 @@ from .exceptions import (
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
+    merge_chat_template_kwargs,
     merge_chat_template_request_kwargs,
     specprefill_draft,
 )
@@ -274,6 +276,7 @@ from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
 from .settings import create_model_dir
 from .utils import gpu_power, macos_say
+from .utils.model_loading import dflash_batched_supported, dflash_draft_for
 from .utils.network import is_loopback_bind
 from .utils.tokenizer import resolve_vocab_size
 
@@ -336,7 +339,6 @@ class ServerState:
     engine_pool: Optional[EnginePool] = None
     default_model: Optional[str] = None
     mcp_manager: Optional[object] = None
-    mcp_executor: Optional[object] = None
     sampling: SamplingDefaults = field(default_factory=SamplingDefaults)
     api_key: Optional[str] = None
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
@@ -2037,6 +2039,72 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
     return engine
 
 
+def _resolve_baseline_sampling(
+    model_settings: ModelSettings | None,
+    global_sampling: SamplingDefaults,
+    ocr_defaults: dict | None,
+) -> tuple[dict[str, float | int | bool], dict[str, str]]:
+    effective: dict[str, float | int | bool] = {}
+    sources: dict[str, str] = {}
+
+    def _set(key: str, value: float | int | bool, source: str) -> None:
+        effective[key] = value
+        sources[key] = source
+
+    model_force = bool(getattr(model_settings, "force_sampling", False))
+    global_force = bool(global_sampling.force_sampling)
+    force = global_force or model_force
+    _set(
+        "force_sampling",
+        force,
+        "model" if model_force else ("global" if global_force else "default"),
+    )
+
+    temp = getattr(model_settings, "temperature", None)
+    if temp is not None:
+        _set("temperature", temp, "model")
+    elif ocr_defaults and "temperature" in ocr_defaults:
+        _set("temperature", ocr_defaults["temperature"], "ocr_default")
+    else:
+        _set("temperature", global_sampling.temperature, "global")
+
+    top_p = getattr(model_settings, "top_p", None)
+    if top_p is not None:
+        _set("top_p", top_p, "model")
+    else:
+        _set("top_p", global_sampling.top_p, "global")
+
+    top_k = getattr(model_settings, "top_k", None)
+    if top_k is not None:
+        _set("top_k", top_k, "model")
+    elif not force and ocr_defaults and "top_k" in ocr_defaults:
+        _set("top_k", ocr_defaults["top_k"], "ocr_default")
+    else:
+        _set("top_k", global_sampling.top_k, "global")
+
+    min_p = getattr(model_settings, "min_p", None)
+    if min_p is not None:
+        _set("min_p", min_p, "model")
+    else:
+        _set("min_p", 0.0, "default")
+
+    rep_penalty = getattr(model_settings, "repetition_penalty", None)
+    if rep_penalty is not None:
+        _set("repetition_penalty", rep_penalty, "model")
+    elif ocr_defaults and "repetition_penalty" in ocr_defaults:
+        _set("repetition_penalty", ocr_defaults["repetition_penalty"], "ocr_default")
+    else:
+        _set("repetition_penalty", global_sampling.repetition_penalty, "global")
+
+    presence_penalty = getattr(model_settings, "presence_penalty", None)
+    if presence_penalty is not None:
+        _set("presence_penalty", presence_penalty, "model")
+    else:
+        _set("presence_penalty", 0.0, "default")
+
+    return effective, sources
+
+
 def _resolve_max_tokens(
     req_max_tokens: int | None,
     model_settings: ModelSettings | None,
@@ -2090,83 +2158,37 @@ def get_sampling_params(
     if ocr_defaults is None and model_id:
         ocr_defaults = _get_ocr_defaults(model_id)
 
-    # Check force at any level
-    force = global_sampling.force_sampling or (
-        model_settings and model_settings.force_sampling
+    baseline, _ = _resolve_baseline_sampling(
+        model_settings, global_sampling, ocr_defaults
     )
+    force = bool(baseline["force_sampling"])
 
-    if force:
-        # Forced mode: use model settings if available, else global
-        if model_settings and model_settings.temperature is not None:
-            temperature = model_settings.temperature
-        elif ocr_defaults and "temperature" in ocr_defaults:
-            temperature = ocr_defaults["temperature"]
-        else:
-            temperature = global_sampling.temperature
-
-        if model_settings and model_settings.top_p is not None:
-            top_p = model_settings.top_p
-        else:
-            top_p = global_sampling.top_p
-
-        if model_settings and model_settings.top_k is not None:
-            top_k = model_settings.top_k
-        else:
-            top_k = global_sampling.top_k
-    else:
-        # Normal mode: priority request > model > ocr_defaults > global
-        if req_temperature is not None:
-            temperature = req_temperature
-        elif model_settings and model_settings.temperature is not None:
-            temperature = model_settings.temperature
-        elif ocr_defaults and "temperature" in ocr_defaults:
-            temperature = ocr_defaults["temperature"]
-        else:
-            temperature = global_sampling.temperature
-
-        if req_top_p is not None:
-            top_p = req_top_p
-        elif model_settings and model_settings.top_p is not None:
-            top_p = model_settings.top_p
-        else:
-            top_p = global_sampling.top_p
-
-        if req_top_k is not None:
-            top_k = req_top_k
-        elif model_settings and model_settings.top_k is not None:
-            top_k = model_settings.top_k
-        elif ocr_defaults and "top_k" in ocr_defaults:
-            top_k = ocr_defaults["top_k"]
-        else:
-            top_k = global_sampling.top_k
-
-    # Repetition penalty: request > model settings > ocr_defaults > global (1.0)
-    if req_repetition_penalty is not None:
-        repetition_penalty = req_repetition_penalty
-    elif model_settings and model_settings.repetition_penalty is not None:
-        repetition_penalty = model_settings.repetition_penalty
-    elif ocr_defaults and "repetition_penalty" in ocr_defaults:
-        repetition_penalty = ocr_defaults["repetition_penalty"]
-    else:
-        repetition_penalty = getattr(global_sampling, "repetition_penalty", 1.0)
-
-    # Min P: request > model settings > default (0.0)
-    if req_min_p is not None:
-        min_p = req_min_p
-    elif model_settings and getattr(model_settings, "min_p", None) is not None:
-        min_p = model_settings.min_p
-    else:
-        min_p = 0.0
-
-    # Presence penalty: request > model settings > default (0.0)
-    if req_presence_penalty is not None:
-        presence_penalty = req_presence_penalty
-    elif (
-        model_settings and getattr(model_settings, "presence_penalty", None) is not None
-    ):
-        presence_penalty = model_settings.presence_penalty
-    else:
-        presence_penalty = 0.0
+    temperature = (
+        req_temperature
+        if not force and req_temperature is not None
+        else float(baseline["temperature"])
+    )
+    top_p = (
+        req_top_p
+        if not force and req_top_p is not None
+        else float(baseline["top_p"])
+    )
+    top_k = (
+        req_top_k
+        if not force and req_top_k is not None
+        else int(baseline["top_k"])
+    )
+    repetition_penalty = (
+        req_repetition_penalty
+        if req_repetition_penalty is not None
+        else float(baseline["repetition_penalty"])
+    )
+    min_p = req_min_p if req_min_p is not None else float(baseline["min_p"])
+    presence_penalty = (
+        req_presence_penalty
+        if req_presence_penalty is not None
+        else float(baseline["presence_penalty"])
+    )
 
     # Frequency penalty: request > model settings > default (0.0)
     if req_frequency_penalty is not None:
@@ -4275,6 +4297,92 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
     )
 
 
+def _resolve_model_status_settings(
+    ms: ModelSettings | None,
+    model: dict,
+    global_sampling: SamplingDefaults,
+    ocr_defaults: dict | None,
+) -> tuple[dict[str, object], dict[str, str]]:
+    baseline, sources = _resolve_baseline_sampling(ms, global_sampling, ocr_defaults)
+    effective: dict[str, object] = dict(baseline)
+
+    def _set(key: str, value: object, source: str) -> None:
+        effective[key] = value
+        sources[key] = source
+
+    max_tool_tokens = getattr(ms, "max_tool_result_tokens", None)
+    if max_tool_tokens is not None and max_tool_tokens > 0:
+        _set("max_tool_result_tokens", max_tool_tokens, "model")
+    else:
+        _set("max_tool_result_tokens", None, "default")
+
+    specprefill_enabled = specprefill_draft(ms) is not None
+    _set(
+        "specprefill_enabled",
+        specprefill_enabled,
+        "model" if specprefill_enabled else "default",
+    )
+    if specprefill_enabled:
+        keep_pct = getattr(ms, "specprefill_keep_pct", None)
+        if keep_pct:
+            _set("specprefill_keep_pct", keep_pct, "model")
+        else:
+            _set("specprefill_keep_pct", DEFAULT_KEEP_RATE, "default")
+    else:
+        _set("specprefill_keep_pct", None, "default")
+
+    merged_ct = merge_chat_template_kwargs(ms) if isinstance(ms, ModelSettings) else {}
+    raw_ct_kwargs = getattr(ms, "chat_template_kwargs", None)
+    if raw_ct_kwargs:
+        ct_kwargs = copy.deepcopy(raw_ct_kwargs)
+        for key in ("enable_thinking", "preserve_thinking"):
+            if key in ct_kwargs and key in merged_ct:
+                ct_kwargs[key] = merged_ct[key]
+        _set("chat_template_kwargs", ct_kwargs, "model")
+    else:
+        _set("chat_template_kwargs", None, "default")
+
+    forced_ct = getattr(ms, "forced_ct_kwargs", None)
+    if forced_ct:
+        _set("forced_ct_kwargs", list(forced_ct), "model")
+    else:
+        _set("forced_ct_kwargs", None, "default")
+
+    effective_thinking = merged_ct.get("enable_thinking")
+    if effective_thinking is not None:
+        _set("enable_thinking", bool(effective_thinking), "model")
+    else:
+        _set("enable_thinking", None, "default")
+
+    tq_enabled = bool(getattr(ms, "turboquant_kv_enabled", False))
+    _set(
+        "turboquant_kv_enabled",
+        tq_enabled,
+        "model" if tq_enabled else "default",
+    )
+    if tq_enabled:
+        tq_bits = getattr(ms, "turboquant_kv_bits", None)
+        if tq_bits is not None:
+            _set("turboquant_kv_bits", tq_bits, "model")
+        else:
+            _set("turboquant_kv_bits", 4.0, "default")
+    else:
+        _set("turboquant_kv_bits", None, "default")
+
+    mtp_enabled = bool(getattr(ms, "mtp_enabled", False))
+    _set("mtp_enabled", mtp_enabled, "model" if mtp_enabled else "default")
+
+    dflash_enabled = (
+        dflash_batched_supported(
+            model.get("config_model_type"), model.get("engine_type")
+        )
+        and dflash_draft_for(ms, model.get("model_path")) is not None
+    )
+    _set("dflash_enabled", dflash_enabled, "model" if dflash_enabled else "default")
+
+    return effective, sources
+
+
 @app.get("/v1/models/status")
 async def list_models_status(_: bool = Depends(verify_api_key)):
     """
@@ -4295,6 +4403,8 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             m["max_tokens"] = None
             m["is_favorite"] = False
             m["is_hidden"] = False
+            m["settings"] = None
+            m["settings_sources"] = None
             continue
 
         m["max_context_window"] = get_max_context_window(model_id)
@@ -4326,8 +4436,17 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
-        m["max_tokens"] = _resolve_max_tokens(
-            None, ms, _get_ocr_defaults(source_model_id)
+        ocr_defaults = _get_ocr_defaults(source_model_id)
+        m["max_tokens"] = _resolve_max_tokens(None, ms, ocr_defaults)
+        if source_model_id != model_id:
+            try:
+                _, ms = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+            except ValueError:
+                m["settings"] = None
+                m["settings_sources"] = None
+                continue
+        m["settings"], m["settings_sources"] = _resolve_model_status_settings(
+            ms, m, _server_state.sampling, ocr_defaults
         )
     return status
 
@@ -6282,7 +6401,12 @@ def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | 
 
 
 def _compile_with_structural_tag(
-    compiler, fmt: dict, reasoning_parser: str, chat_template_kwargs: dict | None
+    compiler,
+    fmt: dict,
+    reasoning_parser: str,
+    chat_template_kwargs: dict | None,
+    *,
+    tools=None,
 ):
     """Compile a grammar wrapped in an xgrammar builtin structural tag.
 
@@ -6310,7 +6434,11 @@ def _compile_with_structural_tag(
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
-            compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+            compiler,
+            fmt,
+            ct_kwargs,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            tools=tools,
         )
     if reasoning_parser == "mistral_large5":
         return compile_mistral5_grammar(
@@ -6509,6 +6637,7 @@ def _compile_grammar_for_request(
                 fmt,
                 reasoning_parser,
                 chat_template_kwargs,
+                tools=tools,
             )
         return _compile_bare_grammar(compiler, fmt)
     except Exception as e:
@@ -9358,7 +9487,7 @@ async def create_response(
                         response_format=rf,
                         chat_template_kwargs=merged_ct_kwargs or None,
                         reasoning_parser=reasoning_parser,
-                        tools=tools_for_template,
+                        tools=callable_tools or tools_for_template,
                     )
                     if compiled_grammar is None:
                         response_format_warning = _response_format_warning_header(rf)
@@ -10224,10 +10353,6 @@ async def stream_responses_api(
         tool_failure,
         finish_reason=last_output.finish_reason if last_output else "stop",
     )
-    if recovered_content:
-        # The parser strips the prose before the marker, so rebuild the final
-        # text from the raw answer to match the streamed deltas.
-        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
     if not tool_calls and not tool_failure:
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev
@@ -10561,13 +10686,11 @@ async def delete_response(
 async def init_mcp(config_path: str):
     """Initialize MCP manager from config file."""
     try:
-        from omlx.mcp import MCPClientManager, ToolExecutor, load_mcp_config
+        from omlx.mcp import MCPClientManager, load_mcp_config
 
         config = load_mcp_config(config_path)
         _server_state.mcp_manager = MCPClientManager(config)
         await _server_state.mcp_manager.start()
-
-        _server_state.mcp_executor = ToolExecutor(_server_state.mcp_manager)
 
         logger.info(
             f"MCP initialized with {len(_server_state.mcp_manager.get_all_tools())} tools"

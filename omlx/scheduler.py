@@ -157,6 +157,7 @@ from .utils.proc_memory import (
 from .utils.sampling import (
     make_logit_bias_processor,
     make_no_repeat_ngram_processor,
+    make_presence_penalty_processor,
     seed_request_stream,
     select_logprobs,
 )
@@ -2619,7 +2620,8 @@ class _BoundarySnapshotProvider:
         if snap is not None:
             return snap
         if self._store is not None:
-            return self._store.load(self._request_id, tc)
+            with _mx_buffer_access_lock:
+                return self._store.load(self._request_id, tc)
         return None
 
     def keys(self):
@@ -3505,10 +3507,6 @@ class Scheduler:
           work); correctness no longer depends on its cross-thread
           mx.synchronize, whose "no Stream" RuntimeError it tolerantly
           swallows.
-        - All mx-buffer access here is held under _mx_buffer_access_lock,
-          serializing the bf16 view+eval and the buffer-protocol reads
-          against inference-thread _sync_and_clear_cache (which also takes
-          that lock), so mx.clear_cache cannot reclaim a buffer mid-read.
         - batch_generator.remove(uid) is deferred until this worker
           completes (handled by _drain_pending_async_removes).
 
@@ -3518,41 +3516,37 @@ class Scheduler:
         self._store_cache_thread_id = threading.get_ident()
         block_table = None
         try:
-            # Hold _mx_buffer_access_lock across the worker's mx-buffer
-            # access. store_cache eventually drives _extract_tensor_bytes,
-            # which reads raw bytes via the buffer protocol; serializing
-            # against inference-thread mx.clear_cache / mx.synchronize calls
-            # prevents a SIGABRT when those reclaim the underlying Metal
-            # buffer pool mid-read (#1106).
-            with _mx_buffer_access_lock:
-                with self._phase_timer("store_cache_worker_sync"):
-                    _safe_sync_stream(self._stream)
-                store_tail_terminal = getattr(
-                    intermediate_snapshots, "tail_terminal_token_count", None
-                ) == len(token_sequence_to_store)
-                block_table = self.block_aware_cache.store_cache(
+            with (
+                _mx_buffer_access_lock,
+                self._phase_timer("store_cache_worker_sync"),
+            ):
+                _safe_sync_stream(self._stream)
+            store_tail_terminal = getattr(
+                intermediate_snapshots, "tail_terminal_token_count", None
+            ) == len(token_sequence_to_store)
+            block_table = self.block_aware_cache.store_cache(
+                request_id,
+                token_sequence_to_store,
+                cache_to_store,
+                model_cache_config=model_cache_config,
+                boundary_snapshots=intermediate_snapshots,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+                hot_cache_write_back=hot_cache_write_back,
+                cache_token_start=cache_token_start,
+                _store_tail_terminal=store_tail_terminal,
+            )
+            if system_store is not None:
+                # Invariant: shared blocks stay pinned until release_for_eviction.
+                self._store_system_prefix(
                     request_id,
-                    token_sequence_to_store,
-                    cache_to_store,
-                    model_cache_config=model_cache_config,
-                    boundary_snapshots=intermediate_snapshots,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                    hot_cache_write_back=hot_cache_write_back,
-                    cache_token_start=cache_token_start,
-                    _store_tail_terminal=store_tail_terminal,
+                    system_store,
+                    extra_keys,
+                    extra_key_token_start,
+                    extra_key_ranges,
+                    hot_cache_write_back,
                 )
-                if system_store is not None:
-                    # Before the release below, so the shared blocks stay pinned.
-                    self._store_system_prefix(
-                        request_id,
-                        system_store,
-                        extra_keys,
-                        extra_key_token_start,
-                        extra_key_ranges,
-                        hot_cache_write_back,
-                    )
         finally:
             if self.paged_cache_manager is not None:
                 block_table = (
@@ -4282,11 +4276,6 @@ class Scheduler:
             repetition_penalty=(
                 sampling_params.repetition_penalty
                 if sampling_params.repetition_penalty != 1.0
-                else None
-            ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
                 else None
             ),
             frequency_penalty=(
@@ -5854,11 +5843,6 @@ class Scheduler:
         base_cap, cap, margin = self._prefill_abort_description()
         if cap <= 0:
             return n_tokens
-        # Try the full chunk first in speed mode; allow shrinking after reclaim.
-        if self._prefill_speed_priority:
-            min_chunk = n_tokens
-        else:
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
         current = self._current_usage_bytes()
         if (
             current
@@ -5871,9 +5855,9 @@ class Scheduler:
 
         # Predicted to breach — reclaim transients and re-measure once.
         current = Scheduler._reclaim_settled_headroom(self)
-        if self._prefill_speed_priority:
-            # Allow smaller chunks when the full chunk exceeds the safety cap.
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
+        min_chunk = max(
+            1, min(self._prefill_min_chunk_tokens, n_tokens), minimum_tokens
+        )
         min_transient = self._admission_transient_bound(
             min_chunk, kv_len, gathered_core=gathered_core
         )
@@ -6129,6 +6113,16 @@ class Scheduler:
         # reach the Metal wall (the uncatchable async OOM).
         target = Scheduler._prefill_peak_target(self)
         soft_watermark = int(soft_base * self._prefill_safe_zone_ratio)
+
+        store = getattr(self, "_boundary_snapshot_store", None)
+        if store is not None and store.pending_bytes:
+            floor = self._admission_transient_bound(
+                min(min_chunk, requested), kv_len, gathered_core=gathered_core
+            )
+            needed = current + floor - self._prefill_abort_cap()
+            if needed > 0:
+                store.wait_for_release(needed, timeout=_POOL_RELEASE_WAIT_S)
+                current = self._current_usage_bytes()
 
         if per_token <= 0:
             # No usable predictor (e.g. model info unavailable). Fall back to
@@ -6779,11 +6773,6 @@ class Scheduler:
     _SHORT_PROMPT_POOL_BYTES = 2 * 1024**3
 
     def _clear_pool_before_store(self) -> None:
-        """Clear a large pool under pressure before a cache store starts.
-
-        The store worker holds _mx_buffer_access_lock for the whole store, so
-        any pool clear requested during the store waits until it ends.
-        """
         if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
             return
         pooled = int(mx.get_cache_memory())
@@ -9398,11 +9387,6 @@ class Scheduler:
                 if sampling_params.repetition_penalty != 1.0
                 else None
             ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
-                else None
-            ),
             frequency_penalty=(
                 sampling_params.frequency_penalty
                 if sampling_params.frequency_penalty != 0.0
@@ -9414,6 +9398,13 @@ class Scheduler:
                 else {}
             ),
         )
+        if sampling_params.presence_penalty:
+            logits_processors.append(
+                make_presence_penalty_processor(
+                    sampling_params.presence_penalty,
+                    len(getattr(request, "prompt_token_ids", None) or ()),
+                )
+            )
         if sampling_params.no_repeat_ngram_size:
             logits_processors.append(
                 make_no_repeat_ngram_processor(
@@ -13773,6 +13764,14 @@ class Scheduler:
             self._pending_async_removes or self._deferred_clear_at is not None
         )
 
+    def route_preflight_store_timeout_s(self) -> float:
+        """Use the scheduler's store admission budget only during an async store."""
+        return (
+            self._STORE_CACHE_ADMISSION_STALL_TIMEOUT_S
+            if self._pending_async_removes
+            else 0.0
+        )
+
     def route_preflight_usage_is_stale(self) -> bool:
         """Return whether the cached MLX sample predates this preflight.
 
@@ -16908,20 +16907,19 @@ class Scheduler:
         tail_terminal = getattr(snapshots, "tail_terminal_token_count", None)
         table = None
         try:
-            with _mx_buffer_access_lock:
-                table = self.block_aware_cache.store_cache(
-                    store_id,
-                    tokens,
-                    cache_to_store,
-                    model_cache_config=model_cache_config,
-                    boundary_snapshots=snapshots,
-                    extra_keys=request.vlm_extra_keys_for_cache,
-                    extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                    extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
-                    hot_cache_write_back=hot_cache_write_back,
-                    _store_tail_terminal=tail_terminal == len(tokens),
-                    should_stop=should_stop,
-                )
+            table = self.block_aware_cache.store_cache(
+                store_id,
+                tokens,
+                cache_to_store,
+                model_cache_config=model_cache_config,
+                boundary_snapshots=snapshots,
+                extra_keys=request.vlm_extra_keys_for_cache,
+                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                hot_cache_write_back=hot_cache_write_back,
+                _store_tail_terminal=tail_terminal == len(tokens),
+                should_stop=should_stop,
+            )
             return table.num_tokens if table else 0
         finally:
             if self.paged_cache_manager is not None:
@@ -18341,109 +18339,6 @@ class Scheduler:
         # All KV cache data is on paged SSD, so no GPU memory pressure from PagedCache
         pass
 
-    def _evict_blocks_permanently(self, bytes_to_free: int) -> int:
-        """
-        Evict LRU blocks permanently (metadata cleanup).
-
-        In paged SSD-only mode, blocks don't store data in GPU memory.
-        This method just removes block metadata to free up slots.
-
-        Args:
-            bytes_to_free: Target bytes to free (used for estimation).
-
-        Returns:
-            Number of bytes freed (estimated).
-        """
-        if self.paged_cache_manager is None or self.memory_monitor is None:
-            return 0
-
-        # Estimate how many blocks to evict
-        block_size = self.config.paged_cache_block_size
-        num_blocks_to_evict = self.memory_monitor.estimate_blocks_to_free(
-            bytes_to_free, block_size
-        )
-
-        # Get evictable blocks in LRU order
-        evictable = self.paged_cache_manager.get_evictable_blocks(num_blocks_to_evict)
-
-        if not evictable:
-            logger.debug("No evictable blocks found for permanent eviction")
-            return 0
-
-        freed = 0
-        evicted_count = 0
-
-        for block in evictable:
-            # In paged SSD-only mode, just clear metadata (data is on paged SSD)
-            if self.paged_cache_manager.evict_block_permanently(block.block_id):
-                freed += self.memory_monitor.estimate_block_memory(block_size)
-                evicted_count += 1
-
-            if freed >= bytes_to_free:
-                break
-
-        if evicted_count > 0:
-            logger.info(
-                f"Evicted {evicted_count} blocks permanently "
-                f"(~{self._format_bytes(freed)} estimated)"
-            )
-
-        return freed
-
-    def _evict_blocks_to_cold(self, bytes_to_free: int) -> int:
-        """
-        Evict LRU blocks (with paged SSD cache configured).
-
-        In paged SSD-only mode, data is already on paged SSD, so this just evicts
-        block metadata from the index. The data remains on paged SSD and can
-        be re-discovered if the same token sequence is requested.
-
-        Args:
-            bytes_to_free: Target bytes to free (used for estimation).
-
-        Returns:
-            Number of bytes freed (estimated).
-        """
-        if self.paged_cache_manager is None or self.paged_ssd_cache_manager is None:
-            return 0
-
-        if self.memory_monitor is None:
-            return 0
-
-        # Estimate how many blocks to evict
-        block_size = self.config.paged_cache_block_size
-        num_blocks_to_evict = self.memory_monitor.estimate_blocks_to_free(
-            bytes_to_free, block_size
-        )
-
-        # Get evictable blocks in LRU order
-        evictable = self.paged_cache_manager.get_evictable_blocks(num_blocks_to_evict)
-
-        if not evictable:
-            logger.debug("No evictable blocks found")
-            return 0
-
-        evicted_count = 0
-
-        for block in evictable:
-            # In paged SSD-only mode, data is already on paged SSD
-            # Just evict the block metadata
-            if self.paged_cache_manager.evict_block_permanently(block.block_id):
-                evicted_count += 1
-
-        # Estimate bytes freed based on block count
-        estimated_freed = evicted_count * self.memory_monitor.estimate_block_memory(
-            block_size
-        )
-
-        if evicted_count > 0:
-            logger.info(
-                f"Evicted {evicted_count} blocks from index "
-                f"(data preserved on paged SSD, ~{self._format_bytes(estimated_freed)} metadata freed)"
-            )
-
-        return estimated_freed
-
     def _restore_block_from_cold(self, block_id: int, block_hash: bytes) -> bool:
         """
         Restore a block from cold storage (deprecated in paged SSD-only mode).
@@ -18481,39 +18376,6 @@ class Scheduler:
             f"Block {block_id} verified on paged SSD (hash={block_hash.hex()[:16]}...)"
         )
         return True
-
-    def restore_cold_blocks_for_request(self, request_id: str) -> int:
-        """
-        Verify all blocks needed for a request exist on paged SSD.
-
-        In paged SSD-only mode, blocks don't store cache_data. This method
-        just verifies that blocks exist on paged SSD.
-
-        Args:
-            request_id: Request ID.
-
-        Returns:
-            Number of blocks verified on paged SSD.
-        """
-        if self.paged_cache_manager is None or self.paged_ssd_cache_manager is None:
-            return 0
-
-        if self.block_aware_cache is None:
-            return 0
-
-        # Get block table for request
-        block_table = self.paged_cache_manager.request_tables.get(request_id)
-        if block_table is None:
-            return 0
-
-        verified = 0
-        for block_id in block_table.block_ids:
-            block = self.paged_cache_manager.blocks[block_id]
-            if block.block_hash is not None:
-                if self._restore_block_from_cold(block_id, block.block_hash):
-                    verified += 1
-
-        return verified
 
     def _collect_cache_counters(self) -> dict[str, int] | None:
         if self.block_aware_cache is None:
