@@ -65,7 +65,9 @@ def _extract_code(response: str) -> str:
 
 
 # Starter signatures use typing names such as `List`.
-_FUNCTIONAL_PREAMBLE = "from typing import *\nimport json\n"
+_FUNCTIONAL_PREAMBLE = (
+    "from typing import *\nimport json\nfrom math import isclose as _isclose\n"
+)
 
 
 def _entry_point(starter_code: str) -> str:
@@ -74,7 +76,11 @@ def _entry_point(starter_code: str) -> str:
 
 
 def _functional_script(code: str, item: dict) -> str:
-    """Wrap a functional solution in a self-checking script."""
+    """Wrap a functional solution in a self-checking script.
+
+    Float references are rounded to five decimals, so they compare within 1e-5.
+    Every other reference is exact.
+    """
     cases = json.dumps(list(zip(item["inputs"][:3], item["outputs"][:3])))
     return (
         f"{_FUNCTIONAL_PREAMBLE}\n{code}\n\n"
@@ -84,7 +90,11 @@ def _functional_script(code: str, item: dict) -> str:
         f"    _got = _solution.{_entry_point(item['starter_code'])}(*_args)\n"
         "    if isinstance(_got, tuple):\n"
         "        _got = list(_got)\n"
-        "    assert _got == json.loads(_expected)\n"
+        "    _want = json.loads(_expected)\n"
+        "    if isinstance(_want, float):\n"
+        "        assert _isclose(_got, _want, abs_tol=1e-5)\n"
+        "    else:\n"
+        "        assert _got == _want\n"
     )
 
 
@@ -130,6 +140,67 @@ def _execute_code(code: str, stdin_input: str = "") -> tuple[str, bool, str]:
             pass
 
 
+def _check_takahashi_quest(input_text: str, expected: str, actual: str) -> bool:
+    """abc333_e accepts any pickup sequence achieving K_min.
+
+    Simulates the printed 0/1 actions over the event list and requires the
+    simulated peak inventory to equal the claimed K, which must equal the
+    reference K_min.
+    """
+    actual_lines = actual.strip().split("\n")
+    expected_lines = expected.strip().split("\n")
+    if not expected_lines:
+        return False
+    if expected_lines[0].strip() == "-1":
+        return len(actual_lines) == 1 and actual_lines[0].strip() == "-1"
+    if len(actual_lines) != 2:
+        return False
+    try:
+        k_claim = int(actual_lines[0].strip())
+        k_min = int(expected_lines[0].strip())
+    except ValueError:
+        return False
+    if k_claim != k_min:
+        return False
+
+    tokens = input_text.split()
+    try:
+        n = int(tokens[0])
+        events = [(int(tokens[1 + 2 * i]), int(tokens[2 + 2 * i])) for i in range(n)]
+        bits = [int(b) for b in actual_lines[1].split()]
+    except (ValueError, IndexError):
+        return False
+    finds = sum(1 for t, _ in events if t == 1)
+    if len(bits) != finds or any(b not in (0, 1) for b in bits):
+        return False
+
+    held: dict[int, int] = {}
+    peak = 0
+    bit_i = 0
+    for t, x in events:
+        if t == 1:
+            if bits[bit_i]:
+                held[x] = held.get(x, 0) + 1
+            bit_i += 1
+        else:
+            if held.get(x, 0) <= 0:
+                return False
+            held[x] -= 1
+        peak = max(peak, sum(held.values()))
+    return peak == k_claim
+
+
+# Problems whose public tests accept answers other than the reference
+# output. Each checker takes (stdin, expected stdout, actual stdout).
+_SPECIAL_CHECKERS = {
+    "abc333_e": _check_takahashi_quest,
+}
+
+# Self-declared interactive problems have no static stdin to replay; a
+# correct interactive solution can never pass, so they are ungradable here.
+_INTERACTIVE_MARKER = "This is an interactive problem"
+
+
 class LiveCodeBenchBenchmark(BaseBenchmark):
     """LiveCodeBench: code generation with sandboxed execution."""
 
@@ -145,7 +216,11 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
         items = load_jsonl(DATA_DIR / "livecodebench.jsonl")
 
         normalized = []
+        interactive_excluded = 0
         for i, item in enumerate(items):
+            if _INTERACTIVE_MARKER in item.get("question_content", "")[:200]:
+                interactive_excluded += 1
+                continue
             test_cases_str = item.get("public_test_cases", "[]")
             if isinstance(test_cases_str, str):
                 try:
@@ -175,6 +250,12 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
                 "testtype": test_cases[0].get("testtype", "stdin"),
             })
 
+        if interactive_excluded:
+            logger.info(
+                "LiveCodeBench: excluded %d interactive problems "
+                "(no interactive judge)",
+                interactive_excluded,
+            )
         logger.info(f"LiveCodeBench: loaded {len(normalized)} problems")
 
         self.dataset_total = len(normalized)
@@ -236,7 +317,11 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
                 return False
 
             actual = stdout.strip()
-            if actual != expected:
+            if actual == expected:
+                continue
+
+            checker = _SPECIAL_CHECKERS.get(item["id"])
+            if checker is None or not checker(stdin_input, expected, actual):
                 return False
 
         return True
