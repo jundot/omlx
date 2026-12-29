@@ -1128,8 +1128,6 @@ class Model(nn.Module):
                 weights[f"{prefix}.attention.embed_q.weight"] = wk
                 weights[f"{prefix}.attention.unembed_out.weight"] = wv
 
-        # Ling 3.2 exports the KDA conv weights in the mlx Conv1d layout
-        # (channels, kernel, 1); DepthwiseConv1d above takes (channels, 1, kernel).
         for key, value in list(weights.items()):
             if key.endswith("_conv1d.weight") and value.shape[-1] == 1:
                 weights[key] = value.moveaxis(2, 1)

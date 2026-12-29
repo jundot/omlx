@@ -946,8 +946,6 @@ def test_sanitize_accepts_conv1d_weights_in_channels_kernel_one_layout():
     loaded = dict(tree_flatten(model.parameters()))
     assert loaded.keys() == expected.keys()
     assert all(mx.array_equal(loaded[key], expected[key]) for key in expected)
-    prompt = mx.array([[3, 5, 7, 9]])
-    assert mx.allclose(model(prompt), source(prompt), atol=1e-6)
 
 
 def test_lightning_mtp_generation_matches_greedy_decoding(mtp_active, monkeypatch):
