@@ -88,7 +88,9 @@ from .patches.inkling2.kernels import (
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import (
+    _advance_processors,
     _live_cache_arrays,
+    _live_processors,
     interrupt_batch_timing,
 )
 from .patches.vlm_batch_kv_capacity import (
@@ -998,6 +1000,10 @@ def _omlx_advance_grammar_rows(self) -> None:
 _original_generation_batch_step = GenerationBatch._step
 
 
+def _keep_logits(tokens, logits):
+    return logits
+
+
 def _patched_generation_batch_step(self):
     # Build per-batch mRoPE deltas from UID mapping before each step.
     # This handles batch size changes during prompt split/generate.
@@ -1021,13 +1027,28 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
-    if prompt_logits is None:
-        return _original_generation_batch_step(self)
-    self.model = lambda *args, **kwargs: prompt_logits
+    rows = self.logits_processors
+    live = [_live_processors(procs, 1) or [] for procs in rows]
+    inert = [
+        [p for p in procs or [] if p not in kept] for procs, kept in zip(rows, live)
+    ]
+    if any(inert):
+        self.logits_processors = [
+            [*kept, _keep_logits] if skipped else kept
+            for kept, skipped in zip(live, inert)
+        ]
+    if prompt_logits is not None:
+        self.model = lambda *args, **kwargs: prompt_logits
     try:
-        return _original_generation_batch_step(self)
+        result = _original_generation_batch_step(self)
     finally:
         self.model = model
+        self.logits_processors = rows
+    for e, procs in enumerate(inert):
+        if procs:
+            seen = len(self._token_context[e].tokens)
+            _advance_processors(procs, seen - 1, [result[0][e]])
+    return result
 
 
 GenerationBatch._omlx_realign_rows = _omlx_realign_generation_batch_rows
