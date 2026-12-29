@@ -8396,7 +8396,7 @@ async def stream_anthropic_messages(
 
     # 6. Send message_delta with stop_reason and actual token counts
     stop_reason = map_finish_reason_to_stop_reason(
-        output.finish_reason if output else "stop", bool(tool_calls)
+        last_output.finish_reason if last_output else "stop", bool(tool_calls)
     )
     # Use actual token counts from the last output
     actual_input_tokens = last_output.prompt_tokens if last_output else 0
