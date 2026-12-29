@@ -618,6 +618,26 @@ class TestCompatibility:
         assert reason == ""
         assert target is not None and target.family == "Qwen4-35B-A3B"
 
+    def test_flash_next_oqh_v2_resolves_with_splash_1_8_2(self, tmp_path, launchers):
+        model = _write_model(tmp_path / "Flash-Next-oQ4h-mtp", FLASH_NEXT_TEXT)
+        # Unlike Qwen4-35B, Flash-Next is not special-cased to a None target
+        # layer count: its draft targets the model's own 48 layers, which
+        # _write_draft already sets from FLASH_NEXT_TEXT.
+        draft = _write_draft(tmp_path / "Flash-Next-draft", FLASH_NEXT_TEXT)
+
+        config = json.loads((model / "config.json").read_text())
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+
+        launchers("splash", version="1.8.1")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason and "1.8.2" in reason
+
+        launchers("splash", version="1.8.2")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target is not None and target.family == "Qwen3.8-Flash-Next"
+
     @pytest.mark.parametrize(
         "quantization_config",
         [
