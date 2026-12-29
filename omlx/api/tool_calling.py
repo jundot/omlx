@@ -4346,12 +4346,14 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
         if tool_type == "function" and tool_func:
             # Handle function as dict or Pydantic model
             if isinstance(tool_func, dict):
+                strict = tool_func.get("strict")
                 func_name = tool_func.get("name", "")
                 func_desc = tool_func.get("description", "")
                 func_params = tool_func.get(
                     "parameters", {"type": "object", "properties": {}}
                 )
             else:
+                strict = getattr(tool_func, "strict", None)
                 func_name = getattr(tool_func, "name", "")
                 func_desc = getattr(tool_func, "description", "")
                 func_params = getattr(
@@ -4366,6 +4368,7 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
                     "type": "function",
                     "function": {
                         "name": func_name,
+                        **({"strict": strict} if isinstance(strict, bool) else {}),
                         "description": _template_safe_description(func_desc),
                         "parameters": _copy_schema_with_template_defaults(
                             func_params, is_schema=False
