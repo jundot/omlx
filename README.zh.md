@@ -312,7 +312,7 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
 
 将工具调用与 `response_format` 或 `structured_outputs` 结合使用时，具备已声明工具调用标记的模型可以在按指定格式返回最终文本回答前先发起工具调用；设置 `tool_choice="none"` 可禁用此行为。工具参数保留现有的解析器校验逻辑。JSON 格式指令会在多轮工具调用之间保留在开头的系统消息中，因此客户端无需在提示词中重复传入 Schema。未启用工具的请求、未声明标记的模型，以及将工具调用作为独立消息输出的 Inkling 2 和 Harmony 模型，将继续保留其原有的提示词与语法约束。
 
-裸 JSON、EBNF 或正则表达式语法会从第一个生成的 token 开始约束回答，因此会忽略 `thinking_budget`。如需将受约束的结构化输出与独立的、带预算的推理阶段相结合，请配置兼容的 `reasoning_parser`。未配置解析器时，Qwen4（`qwen4_moe`）会自动使用其原生 `qwen4` 结构标签（structural tag）：它会闭合聊天编码器已经打开的推理块（包括空推理），并在 `</think>` 之后立即约束回答，无需填充换行符。由于编码器会预填充已闭合的块，因此当设置 `enable_thinking=false` 或 `reasoning_effort="off"` 时，回答会直接受到约束。显式选择的解析器优先级高于默认行为。
+裸 JSON、EBNF 或正则表达式语法会从第一个生成的 token 开始约束回答，因此会忽略 `thinking_budget`。如需将受约束的结构化输出与独立的、带预算的推理阶段相结合，请配置兼容的 `reasoning_parser`。未配置解析器时，Qwen4（`qwen4_moe`）会自动使用其原生 `qwen4` 结构标签（structural tag）：它会闭合聊天编码器已经打开的推理块（包括空推理），并在 `</think>` 之后立即约束回答，无需填充换行符。未配置解析器时，GLM-5.3（`glm5_next`）和 DeepSeek V4.1（`deepseek_v41`）也会分别默认使用 `glm_4_7` 和 `deepseek_v4_1` 结构标签，同样先进行推理、再约束回答。由于编码器会预填充已闭合的块，因此当设置 `enable_thinking=false` 或 `reasoning_effort="off"` 时，回答会直接受到约束。显式选择的解析器优先级高于默认行为。
 
 ## 模型
 

@@ -31,6 +31,7 @@ from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.api.utils import merge_reasoning_effort_chat_template_kwargs
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
+from omlx.model_settings import merge_chat_template_request_kwargs
 from omlx.patches.k2_horizon.tool_grammar import compile_tool_grammar
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
@@ -1873,6 +1874,66 @@ def _sample_through(processors, expected, preferred=lambda token: token):
         grammar.accept_token(sampled)
         history.append(sampled)
     assert grammar.is_terminated
+
+
+@requires_xgrammar
+class TestDefaultReasoningParser:
+    _RESPONSE_FORMAT = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "answer",
+            "schema": {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    @pytest.fixture
+    def compiler(self):
+        return xgr.GrammarCompiler(
+            xgr.TokenizerInfo(
+                _BUDGET_VOCAB, xgr.VocabType.RAW, stop_token_ids=[_BUDGET_STOP]
+            )
+        )
+
+    @pytest.mark.parametrize("model_type", ["glm5_next", "deepseek_v41"])
+    def test_thinking_precedes_the_constrained_answer(self, compiler, model_type):
+        engine = SimpleNamespace(model_type=model_type, grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format=self._RESPONSE_FORMAT,
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string("Check.")
+        assert matcher.accept_token(_THINK_END)
+        assert matcher.accept_string('{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+    @pytest.mark.parametrize("model_type", ["glm5_next", "deepseek_v41"])
+    @pytest.mark.parametrize("effort", ["none", "off"])
+    def test_direct_answer_when_thinking_is_disabled(
+        self, compiler, model_type, effort
+    ):
+        engine = SimpleNamespace(model_type=model_type, grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format=self._RESPONSE_FORMAT,
+            chat_template_kwargs=merge_chat_template_request_kwargs(
+                None, merge_reasoning_effort_chat_template_kwargs(None, effort)
+            ),
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string('{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
 
 
 @requires_xgrammar

@@ -6417,6 +6417,10 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "qwen4"
     if reasoning_parser is None and engine.model_type == "qwen4_exp":
         return "qwen_3_5"
+    if reasoning_parser is None and engine.model_type == "glm5_next":
+        return "glm_4_7"
+    if reasoning_parser is None and engine.model_type == "deepseek_v41":
+        return "deepseek_v4_1"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
     if reasoning_parser is None and engine.model_type in MUSE_GLIMMER_MODEL_TYPES:
