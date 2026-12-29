@@ -92,8 +92,7 @@ def _validate_dflash2_target(self, target_model: Any) -> None:
     _upstream_validate_target(self, target_model)
 
 
-# mlx-vlm: validate_dflash_target counts stored layers, but a looped target's
-# draft counts the layers it executes.
+# mlx-vlm: validate_dflash_target counts stored layers, not looped passes over them.
 DFlash2DraftModel.validate_target_compatibility = _validate_dflash2_target
 
 
