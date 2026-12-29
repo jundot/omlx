@@ -2,7 +2,7 @@
 // poller, and the Appearance settings screen. All values live in
 // UserDefaults (settings.json is server-owned and never sees these).
 
-import Foundation
+import SwiftUI
 
 enum MenubarMetricPrefs {
     /// Reused legacy key: users who had the inline live-activity text ON
@@ -10,6 +10,9 @@ enum MenubarMetricPrefs {
     static let liveKey = "showLiveActivityInMenuBar"
     static let averageKey = "menubar.showAverageActivity"
     static let alltimeKey = "menubar.showAlltimeActivity"
+    static let liveVisibilityKey = "menubar.liveActivityVisibility"
+    static let averageVisibilityKey = "menubar.averageActivityVisibility"
+    static let alltimeVisibilityKey = "menubar.alltimeActivityVisibility"
     /// Double seconds. Absent → 1.0; anything outside the picker set is
     /// clamped back to 1.0 so a corrupt write can't stall or spin the poller.
     static let refreshIntervalKey = "menubar.refreshInterval"
@@ -35,6 +38,12 @@ enum MenubarMetricPrefs {
             average: defaults.bool(forKey: averageKey),
             alltime: defaults.bool(forKey: alltimeKey)
         )
+    }
+
+    static func visibility(forKey key: String) -> MenuBarItemVisibility {
+        MenuBarItemVisibility(
+            rawValue: UserDefaults.standard.string(forKey: key) ?? ""
+        ) ?? .always
     }
 
     /// Which models the menubar Models submenu lists below the loaded
@@ -76,6 +85,34 @@ struct EnabledSystemItems: Equatable, Sendable {
 enum MenuBarModelScope: String, CaseIterable, Sendable {
     case favoritesOnly = "favorites"
     case all = "all"
+}
+
+enum MenuBarItemVisibility: String, CaseIterable, Sendable {
+    case always = "always"
+    case serverRunning = "server"
+    case modelLoaded = "model"
+
+    func isShown(serverRunning: Bool, modelLoaded: Bool) -> Bool {
+        switch self {
+        case .always: return true
+        case .serverRunning: return serverRunning
+        case .modelLoaded: return serverRunning && modelLoaded
+        }
+    }
+}
+
+extension Binding where Value == MenuBarItemVisibility? {
+    init(isOn: Binding<Bool>, visibility: Binding<MenuBarItemVisibility>) {
+        self.init(
+            get: { isOn.wrappedValue ? visibility.wrappedValue : nil },
+            set: { choice in
+                if let choice {
+                    visibility.wrappedValue = choice
+                }
+                isOn.wrappedValue = choice != nil
+            }
+        )
+    }
 }
 
 struct EnabledMetrics: Equatable, Sendable {

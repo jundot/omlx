@@ -14,11 +14,20 @@ import importlib
 from pathlib import Path
 
 import pytest
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from tokenizers.processors import TemplateProcessing
+from transformers import PreTrainedTokenizerFast
 
 try:
     import mlx.core as mx
     from mlx_vlm.models import cache as vlm_cache
+    from mlx_vlm.utils import prepare_inputs
 
+    from omlx import affine4
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
     from omlx.custom_kernels import launch
     from omlx.patches import qwen35_verify_qmm
     from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
@@ -26,6 +35,7 @@ try:
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
     )
+    from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
     HAS_MLX = True
 except ImportError:
@@ -91,8 +101,11 @@ def _tiny_config():
     )
 
 
+@pytest.mark.parametrize("text_only_export", [False, True])
 @pytest.mark.parametrize("lazy", [False, True])
-def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch, lazy):
+def test_glimmer_text_only_load_preserves_logits(
+    applied, tmp_path, monkeypatch, lazy, text_only_export
+):
     import json
     from dataclasses import asdict
 
@@ -104,11 +117,20 @@ def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch,
     config = _tiny_config()
     full = Model(config)
     full.eval()
-    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
-    weights = dict(tree_flatten(full.parameters()))
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    raw = asdict(config)
+    weights = stored = dict(tree_flatten(full.parameters()))
+    if text_only_export:
+        raw["vision_config"] = None
+        stored = {
+            key.removeprefix("language_model."): value
+            for key, value in weights.items()
+            if key.startswith("language_model.")
+        }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), stored)
     monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
 
+    assert loading.is_text_only_export(str(tmp_path)) is text_only_export
     text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
     assert set(dict(tree_flatten(text.parameters()))) == {
         key for key in weights if key.startswith("language_model.")
@@ -322,6 +344,19 @@ def test_multimodal_forward_and_masked_scatter(applied):
     assert output.tolist() == [[[0, 1, 2, 3], [20, 21, 22, 23], [8, 9, 10, 11]]]
 
 
+def test_masked_scatter_past_int32_elements(applied):
+    glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer.muse_glimmer")
+    length, hidden = 322_639, 6_656
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    last_token = (mx.arange(length) == length - 1)[None, :, None]
+    merged = glimmer.masked_scatter(
+        embeds,
+        mx.broadcast_to(last_token, embeds.shape),
+        mx.ones((1, hidden), dtype=mx.bfloat16),
+    )
+    assert merged.shape == embeds.shape
+
+
 def test_encode_image_matches_get_input_embeddings(applied):
     from mlx_vlm.models.muse_glimmer import Model
 
@@ -339,6 +374,25 @@ def test_encode_image_matches_get_input_embeddings(applied):
         ids, pixels, image_grid_thw=grid, cached_image_features=features
     )
     assert bool(mx.allclose(direct.inputs_embeds, replayed.inputs_embeds))
+
+
+def test_fp16_recast_keeps_image_features(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    mx.random.seed(0)
+    model = Model(_tiny_config())
+    block = model.vision_tower.layers[-1]
+    block.attn.proj.bias = block.mlp.fc2.bias = mx.array([6e4, -6e4] * 4)
+    model.set_dtype(mx.bfloat16)
+    pixels = mx.random.normal((4, 2 * 3 * 2 * 2))
+    grid = mx.array([[1, 2, 2]])
+    before = model.encode_image(pixels, image_grid_thw=grid)
+
+    cast_bf16_params_to_fp16(model)
+    after = model.encode_image(pixels, image_grid_thw=grid)
+
+    assert bool(mx.array_equal(after, before))
+    assert "fp16-recast-lm" in numerics_revision_for_model(model).split(",")
 
 
 def test_centered_rms_norm_preserves_transformers_fp32_order(applied):
@@ -1241,6 +1295,18 @@ def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
     assert mx.allclose(keys, want[1].squeeze(2), rtol=2**-6, atol=1e-3)
 
 
+def test_affine_kv_takes_packed_rows_only_where_its_kernels_run(applied, monkeypatch):
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {})
+    single = affine4.Affine8KVCache()
+    batch = affine4.BatchAffine8KVCache([0, 0])
+    assert LanguageModel.packs_rows([single]) and LanguageModel.packs_rows([batch])
+    affine4._NATIVE_LAUNCHABLE["a failed launch"] = False
+    assert not LanguageModel.packs_rows([single])
+    assert not LanguageModel.packs_rows([batch])
+
+
 @pytest.mark.parametrize("window, end", [(None, 560), (512, 573)])
 def test_span_attention_hides_the_rows_beside_a_draft_trees_path(applied, window, end):
     if not span_attention.takes(32, 2, 128, mx.bfloat16):
@@ -1400,3 +1466,41 @@ def test_left_padded_batch_decode_matches_solo(applied):
 
     for i, expected in enumerate(solo):
         assert mx.allclose(batched[i], expected, atol=1e-4).item()
+
+
+@pytest.mark.parametrize(
+    "model_type, class_name",
+    [("muse_glimmer", "MuseGlimmerProcessor"), ("muse_spark", "MuseSparkProcessor")],
+)
+def test_image_prompt_keeps_the_text_prompt_tokens(
+    spark_applied, model_type, class_name
+):
+    specials = ["<bos>", "<|image_start|>", "<|patch|>", "<|image_end|>"]
+    vocab = {token: i for i, token in enumerate([*specials, "hello"])}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<bos>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    backend.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", 0)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        additional_special_tokens=specials,
+        pad_token="<bos>",
+    )
+    package = f"mlx_vlm.models.{model_type}.processing_{model_type}"
+    glimmer = importlib.import_module(
+        "mlx_vlm.models.muse_glimmer.processing_muse_glimmer"
+    )
+    processor = getattr(importlib.import_module(package), class_name)(
+        image_processor=glimmer.MuseGlimmerImageProcessor(), tokenizer=tokenizer
+    )
+
+    text = prepare_inputs(processor, prompts=["<bos>hello"])
+    image = prepare_inputs(
+        processor,
+        images=[Image.new("RGB", (28, 28))],
+        prompts=["<bos>hello<|patch|>"],
+    )
+
+    assert text["input_ids"].tolist() == [[0, 4]]
+    assert image["input_ids"].tolist() == [[0, 4, 1, 2, 3]]

@@ -22,6 +22,7 @@ final class MenubarStatsPoller {
         var avgPrefillTps: Double?
         var avgGenerationTps: Double?
         var totalRequests: Int?
+        var modelsLoaded: Int?
         var activeModels: ActiveModels?
 
         var liveActivity: LiveActivity? {
@@ -35,6 +36,7 @@ final class MenubarStatsPoller {
             case avgPrefillTps    = "avg_prefill_tps"
             case avgGenerationTps = "avg_generation_tps"
             case totalRequests    = "total_requests"
+            case modelsLoaded     = "models_loaded"
             case activeModels     = "active_models"
         }
 

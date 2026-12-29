@@ -265,6 +265,20 @@ def test_current_usage_discounts_pool_release_the_kernel_still_charges():
         assert scheduler._current_usage_bytes() == 32 * gb
 
 
+def test_current_usage_counts_a_kept_turn_until_its_store_releases_it():
+    gb = 1024**3
+    scheduler = _make_scheduler()
+    scheduler._kept_turn_cache = SimpleNamespace(request_id="turn", nbytes=4 * gb)
+    scheduler.requests = {"turn": object()}
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=9 * gb),
+        patch("omlx.scheduler.get_phys_footprint", return_value=10 * gb),
+    ):
+        assert scheduler._current_usage_bytes() == 10 * gb
+        scheduler.requests.clear()
+        assert scheduler._current_usage_bytes() == 6 * gb
+
+
 def test_current_usage_falls_back_to_local_hot_cache_counter():
     scheduler = _make_scheduler()
 

@@ -24,6 +24,8 @@ import pytest
 
 from omlx.api.grammar import GRAMMAR_CACHE_LIMIT_BYTES
 from omlx.engine.base import BaseEngine, BaseNonStreamingEngine, GenerationOutput
+from omlx.engine.batched import BatchedEngine
+from omlx.model_settings import ModelSettings
 
 
 class FakeStreamingCore:
@@ -311,6 +313,7 @@ class TestBatchedEngineInitialization:
         engine._engine.stop = AsyncMock()
         engine._engine.engine = inner_engine
         engine._model = object()
+        engine._lora_switch = object()
         engine._tokenizer = object()
         engine._prefix_tokens = object()
         engine._grammar_compiler = object()
@@ -321,6 +324,7 @@ class TestBatchedEngineInitialization:
 
         assert engine._engine is None
         assert engine._model is None
+        assert engine._lora_switch is None
         assert engine._tokenizer is None
         assert engine._prefix_tokens is None
         assert engine._grammar_compiler is None
@@ -1558,3 +1562,39 @@ class TestGrammarCompilerLazyInit:
             "stop_token_ids": stop_tokens,
             "cache_limit_bytes": limit,
         }
+
+
+class TestBatchedEngineA8ModelGuard:
+    @pytest.mark.asyncio
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self):
+        engine = BatchedEngine(
+            model_name="test-model",
+            model_settings=ModelSettings(a8_prefill_enabled=True),
+        )
+        model = SimpleNamespace(config={"model_type": "hy_v4_flash"})
+        with (
+            patch("omlx.engine.batched.get_tokenizer_config", return_value={}),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=(model, object()),
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.patches.sdpa256_attention.apply_sdpa256_attention_patch"),
+            patch(
+                "omlx.patches.qwen35_fa256_attention.apply_qwen35_fa256_attention_patch"
+            ),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch(
+                "omlx.engine.batched.ane_prefill_backend",
+                side_effect=InterruptedError,
+            ),
+            patch("omlx.engine_core.get_mlx_executor", return_value=None),
+            pytest.raises(InterruptedError),
+        ):
+            await engine.start()
+
+        apply_a8.assert_not_called()

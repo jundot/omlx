@@ -992,7 +992,12 @@ def test_history_and_clone_match_independent_heads(size, stochastic, quantized):
         )
     model = SimpleNamespace(_language_model=host, mtp_forward=host.mtp_forward)
     states = [
-        bg._MtpState(uid=i, mtp_cache=host.make_mtp_cache(), head_clone=True)
+        bg._MtpState(
+            uid=i,
+            mtp_cache=host.make_mtp_cache(),
+            head_clone=True,
+            drafts=mx.zeros((0,), dtype=mx.uint32),
+        )
         for i in range(size)
     ]
     refs = [

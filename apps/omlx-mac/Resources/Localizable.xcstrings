@@ -1471,6 +1471,150 @@
         }
       }
     },
+    "models.manager.reload" : {
+      "comment" : "Button label that reloads the model inventory and per-model settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neu laden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reload models"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricarica"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезагрузить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新加载"
+          }
+        }
+      }
+    },
+    "models.manager.reloading" : {
+      "comment" : "Button label while the model inventory is being reloaded",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird neu geladen..."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reloading..."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricaricamento..."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезагрузка..."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新加载中…"
+          }
+        }
+      }
+    },
+    "models.reload.confirm_title" : {
+      "comment" : "Confirmation dialog title before reloading all models",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle Modelle neu laden?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reload all models?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricaricare tutti i modelli?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезагрузить все модели?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新加载所有模型？"
+          }
+        }
+      }
+    },
+    "models.reload.confirm_message" : {
+      "comment" : "Confirmation dialog message warning that reloading unloads models and interrupts requests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle geladenen Modelle werden entladen und laufende Anfragen werden unterbrochen. Fortfahren?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All loaded models will be unloaded and requests in progress will be interrupted. Continue?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutti i modelli caricati verranno scaricati dalla memoria e le richieste in corso verranno interrotte. Continuare?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все загруженные модели будут выгружены, а активные запросы прерваны. Продолжить?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有已加载的模型将被卸载，进行中的请求将被中断。是否继续？"
+          }
+        }
+      }
+    },
     "models.updates.check" : {
       "localizations" : {
         "de" : {
@@ -2527,6 +2671,150 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "仅收藏"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.always" : {
+      "comment" : "Menu bar item option that always shows the item",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Immer"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Always"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sempre"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Всегда"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "始终"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.model" : {
+      "comment" : "Menu bar item option that shows the item only while a model is loaded",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn ein Modell geladen ist"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "While a Model Is Loaded"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Con modello caricato"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Когда модель загружена"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型已加载时"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.off" : {
+      "comment" : "Menu bar item option that turns the item off",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattivato"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выкл."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.server" : {
+      "comment" : "Menu bar item option that shows the item only while the server is running",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn der Server läuft"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "While the Server Is Running"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Con server in esecuzione"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Когда сервер запущен"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器运行时"
           }
         }
       }
@@ -8437,6 +8725,54 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "开始之前"
+          }
+        }
+      }
+    },
+    "bench.throughput.advanced.ane_alignment" : {
+      "comment" : "Row label for aligned throughput benchmark prompts",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-aligned prompts (+1 token)"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 블록에 맞춘 프롬프트 (+1토큰)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 对齐提示词（+1 Token）"
+          }
+        }
+      }
+    },
+    "bench.throughput.advanced.ane_alignment_hint" : {
+      "comment" : "Explanation of the ANE-aligned throughput benchmark option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shows the top prefill speed of models with ANE acceleration on. Adds one token to each single request test, so PP4096 runs as PP4097 and fills two whole 2,048-token ANE blocks."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 가속을 켠 모델의 최고 프리필 속도를 볼 때 씁니다. 단일 요청 테스트에 1토큰을 더해, PP4096이 PP4097로 실행되면서 2,048토큰 ANE 블록 2개를 꽉 채웁니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于查看已启用 ANE 加速的模型的最高预填充速度。每个单请求测试增加 1 个 Token，使 PP4096 以 PP4097 运行，并填满两个完整的 2,048 Token ANE 块。"
           }
         }
       }
@@ -63311,42 +63647,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "排队中——前方还有 %lld 次运行；将自动开始"
-          }
-        }
-      }
-    },
-    "bench.throughput.row.ane_alignment.label" : {
-      "comment" : "Row label for aligned throughput benchmark prompts",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ANE-aligned prompts"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ANE 对齐提示词"
-          }
-        }
-      }
-    },
-    "bench.throughput.row.ane_alignment.sub" : {
-      "comment" : "Explanation of the ANE-aligned throughput benchmark option",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Add one prompt token so PP4097 produces exactly 4,096 prefill rows. Aligned results remain local."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "增加一个提示词 Token，使 PP4097 正好产生 4,096 个预填充行。对齐结果保留在本地。"
           }
         }
       }

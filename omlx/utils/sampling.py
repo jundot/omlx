@@ -26,7 +26,8 @@ import numpy as np
 
 
 def seed_request_stream(seed: int | None) -> None:
-    mx.random.seed(secrets.randbits(64) if seed is None else seed)
+    # mlx: mx.random.seed takes only an unsigned 64-bit integer.
+    mx.random.seed(secrets.randbits(64) if seed is None else seed % 2**64)
 
 
 def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
@@ -527,6 +528,22 @@ def make_no_repeat_ngram_processor(
         return mx.where(banned[:vocab], -mx.inf, logits)
 
     return no_repeat_ngram_processor
+
+
+def make_presence_penalty_processor(
+    penalty: float, prompt_length: int
+) -> Callable[[mx.array, mx.array], mx.array]:
+    """Lower every token generated so far once, leaving out the prompt."""
+
+    def presence_penalty_processor(tokens: mx.array, logits: mx.array) -> mx.array:
+        output = tokens[prompt_length:]
+        if len(output) == 0:
+            return logits
+        seen = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
+        seen[output] = True
+        return mx.where(seen, logits - penalty, logits)
+
+    return presence_penalty_processor
 
 
 def make_logit_bias_processor(

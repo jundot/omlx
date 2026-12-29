@@ -263,6 +263,7 @@ def test_chunked_reservation_includes_restored_prefix(snapshots_enabled):
         _prefill_system_stop=lambda *a: None,
         _memory_hard_limit_bytes=0,
         _model_has_unreconstructible_cache=lambda: False,
+        _chunk_prefilled_tokens=0,
     )
     state = Scheduler._begin_prefill(
         ns,

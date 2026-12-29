@@ -903,9 +903,9 @@ def _qparams(m):
 
 def _merged_decode(module, names):
     """A cached merged copy of `names` (same input, same quantization) for decode, or None."""
-    d = module.__dict__
-    if "_raon_merged" not in d:
-        mods = [getattr(module, n) for n in names]
+    mods = [module[n] for n in names]
+    cached = module.__dict__.get("_raon_merged")
+    if cached is None or any(a is not b for a, b in zip(cached[0], mods)):
         kinds = {_qparams(m) for m in mods}
         merged = None
         if len(kinds) == 1 and None not in kinds:
@@ -935,8 +935,9 @@ def _merged_decode(module, names):
             mx.eval(w, sc, *[a for a in (b, col) if a is not None])
             merged = (w, sc, b, col, gs, bits, mode, sizes)
             _share_parts(mods, merged)
-        object.__setattr__(module, "_raon_merged", merged)
-    return d["_raon_merged"]
+        cached = (mods, merged)
+        object.__setattr__(module, "_raon_merged", cached)
+    return cached[1]
 
 
 def _share_parts(mods, merged):
