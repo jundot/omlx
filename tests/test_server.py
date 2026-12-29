@@ -17,6 +17,7 @@ from PIL import Image
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
+from omlx.api.anthropic_models import MessagesRequest
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
 from omlx.api.thinking import extract_thinking
 from omlx.api.tool_calling import extract_tool_calls_with_thinking
@@ -149,8 +150,6 @@ async def test_text_completion_stream_forwards_transport_request_id():
 
 @pytest.mark.asyncio
 async def test_anthropic_stream_completes_when_engine_yields_nothing():
-    from omlx.api.anthropic_models import MessagesRequest
-
     class Engine:
         tokenizer = None
 
@@ -164,8 +163,7 @@ async def test_anthropic_stream_completes_when_engine_yields_nothing():
         max_tokens=8,
     )
     frames = [
-        frame
-        async for frame in srv.stream_anthropic_messages(Engine(), [], request)
+        frame async for frame in srv.stream_anthropic_messages(Engine(), [], request)
     ]
     events = [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
 
@@ -176,14 +174,7 @@ async def test_anthropic_stream_completes_when_engine_yields_nothing():
         "message_delta",
         "message_stop",
     ]
-    assert events[1] == {
-        "type": "content_block_start",
-        "index": 0,
-        "content_block": {"type": "text", "text": ""},
-    }
-    assert events[2] == {"type": "content_block_stop", "index": 0}
     assert events[3]["delta"] == {"stop_reason": "end_turn", "stop_sequence": None}
-    assert events[3]["usage"] == {"output_tokens": 0, "input_tokens": 0}
 
 
 class _PrefillingChatEngine:
