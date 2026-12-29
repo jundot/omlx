@@ -1698,7 +1698,7 @@ async def _apply_cache_settings_runtime(
     """
     Apply cache settings at runtime.
 
-    Updates the scheduler_config and unloads all models so they
+    Updates the scheduler_config and drains loaded models so they
     will use the new cache settings when reloaded.
 
     Returns:
@@ -1768,17 +1768,26 @@ async def _apply_cache_settings_runtime(
             global_settings.cache.get_hot_cache_max_size_bytes()
         )
     if hasattr(pool, "configure_hot_cache_budget"):
-        pool.configure_hot_cache_budget()
+        await asyncio.to_thread(pool.configure_hot_cache_budget)
 
-    # Unload all loaded models so they use new config when reloaded
     loaded_models = pool.get_loaded_model_ids()
+    unloaded = deferred = failed = 0
     for model_id in loaded_models:
         try:
-            await pool._unload_engine(model_id)
+            if await pool.request_unload(
+                model_id, reason="cache settings changed", abort_active=False
+            ):
+                unloaded += 1
+            else:
+                deferred += 1
         except Exception as e:
-            logger.warning(f"Error unloading {model_id}: {e}")
+            failed += 1
+            logger.warning(f"Error requesting cache reload for {model_id}: {e}")
 
-    return True, f"Cache settings updated. Unloaded {len(loaded_models)} models."
+    return failed == 0, (
+        f"Cache settings updated. Models unloaded: {unloaded}; "
+        f"deferred: {deferred}; failed: {failed}."
+    )
 
 
 def _apply_sampling_settings_runtime(

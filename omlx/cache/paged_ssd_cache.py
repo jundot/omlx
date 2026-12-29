@@ -1732,6 +1732,13 @@ class SharedHotCacheBudget:
         with self._lock:
             return max(0, self.max_bytes - self._total_bytes)
 
+    def resize(self, max_bytes: int) -> int:
+        """Resize the shared budget and evict entries above the new limit."""
+        max_bytes = max(0, int(max_bytes))
+        with self._lock:
+            self.max_bytes = max_bytes
+        return self.shrink_to(max_bytes)
+
     def touch(self, owner: Any, block_hash: bytes) -> None:
         """Mark an entry as recently used in the global LRU order."""
         with self._lock:
@@ -1881,7 +1888,11 @@ class SharedHotCacheBudget:
 
             while self._total_bytes > self.max_bytes:
                 victim_key = self._oldest(set())
-                if victim_key == key and len(self._entries) == 1:
+                if (
+                    self.max_bytes > 0
+                    and victim_key == key
+                    and len(self._entries) == 1
+                ):
                     break
                 victim = self._pop(victim_key)
                 victims.append((victim.owner, victim.block_hash))
@@ -3667,6 +3678,7 @@ class PagedSSDCacheManager(CacheManager):
                 # Exit if shutdown was requested and queue is empty
                 if self._writer_shutdown.is_set():
                     break
+                self._enforce_size_limit_for_new_block(0)
                 continue
 
             if item is None:  # Sentinel for shutdown

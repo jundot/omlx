@@ -2831,6 +2831,60 @@ class TestEffectiveMaxSize:
         expected = int(100 * 1024**3 * 0.99)
         assert effective == expected
 
+    @pytest.mark.parametrize("shutdown", [False, True])
+    def test_idle_writer_enforces_shrinking_auto_budget(self, tmp_path, shutdown):
+        writer_loop = PagedSSDCacheManager._writer_loop
+        with patch.object(PagedSSDCacheManager, "_writer_loop"):
+            manager = PagedSSDCacheManager(
+                cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=True
+            )
+            manager._writer_thread.join()
+        try:
+            files = []
+            for number in range(3):
+                block_hash = f"idle-{number}".encode()
+                path = manager._cache_dir / "a" / f"{block_hash.hex()}.safetensors"
+                path.write_bytes(b"x" * 100)
+                files.append(path)
+                manager._index.add(
+                    PagedSSDBlockMetadata(
+                        block_hash=block_hash,
+                        file_path=path,
+                        file_size=100,
+                        token_count=256,
+                        created_at=number,
+                        last_access=number,
+                        num_layers=1,
+                    )
+                )
+            manager._disk_usage_cache = None
+            with patch(
+                "shutil.disk_usage",
+                return_value=self._make_disk_usage(1000, 700, 300),
+            ) as disk_usage:
+                assert manager.max_size == 300
+                manager._disk_usage_cache_time -= 31
+                disk_usage.return_value = self._make_disk_usage(1000, 900, 100)
+                items = iter((queue.Empty, None))
+
+                def next_item(timeout):
+                    item = next(items)
+                    if item is queue.Empty:
+                        if shutdown:
+                            manager._writer_shutdown.set()
+                        raise queue.Empty
+                    return item
+
+                with patch.object(manager._write_queue, "get", side_effect=next_item):
+                    writer_loop(manager)
+
+            assert files[0].exists() is shutdown
+            assert files[1].exists()
+            assert files[2].exists()
+            assert manager._tracked_ssd_size() == (300 if shutdown else 200)
+        finally:
+            manager.close()
+
     def test_auto_budget_does_not_count_unwritten_reservations(self, tmp_path):
         manager = PagedSSDCacheManager(
             cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=True
@@ -5464,3 +5518,59 @@ class TestManagersShareOneDirectory:
         c = self._open(tmp_path, "a", 1 << 30)
         assert c._tracked_ssd_size() == 0
         c.close()
+
+
+class TestSharedHotCacheBudgetResize:
+    @pytest.mark.parametrize("limit,expected", [(0, 0), (1, 100)])
+    def test_only_positive_budgets_retain_a_sole_oversized_entry(
+        self, tmp_path, limit, expected
+    ):
+        budget = SharedHotCacheBudget(limit)
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=1024**2,
+            hot_cache_budget=budget,
+            hot_cache_only=True,
+        )
+        try:
+            manager._hot_cache_put(
+                b"oversized",
+                {"tensors_raw": {"keys": (bytes(100), "uint8", [100])}, "dirty": False},
+            )
+            assert budget.total_bytes == expected
+            assert manager._hot_cache_total_bytes == expected
+        finally:
+            manager.close()
+
+    def test_resize_to_zero_preserves_dirty_payload_through_native_ssd_path(self, tmp_path):
+        budget = SharedHotCacheBudget(100)
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=1024**2,
+            hot_cache_budget=budget,
+        )
+        block_hash = b"resize-dirty"
+        path = manager._cache_dir / "a" / f"{block_hash.hex()}.safetensors"
+        metadata = PagedSSDBlockMetadata(
+            block_hash=block_hash, file_path=path, file_size=100, token_count=100,
+            created_at=1, last_access=1, num_layers=1,
+        )
+        entry = {
+            "tensors_raw": {"keys": (b"x" * 100, "uint8", [100])},
+            "file_metadata": {"block_hash": block_hash.hex()},
+            "block_metadata": metadata,
+            "dirty": True,
+        }
+        try:
+            manager._hot_cache_put(block_hash, entry)
+            with patch.object(manager._write_queue, "put", side_effect=queue.Full):
+                freed = budget.resize(0)
+            assert freed == 100
+            assert budget.max_bytes == 0
+            assert budget.total_bytes == 0
+            assert manager._hot_cache_total_bytes == 0
+            assert path.read_bytes().endswith(b"x" * 100)
+            assert manager._index.get(block_hash).file_size == path.stat().st_size
+            assert not manager._pending_write_hashes
+        finally:
+            manager.close()

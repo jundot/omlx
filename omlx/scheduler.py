@@ -648,6 +648,10 @@ class _PrefillEvictionNeeded(Exception):
         self.request = request
 
 
+class _PrefillYieldNeeded(Exception):
+    pass
+
+
 def _prefill_memory_error_output(
     request_id: str,
     message: str,
@@ -5484,8 +5488,7 @@ class Scheduler:
                 base_size + processed_tokens,
             ):
                 Scheduler._clear_cache(self)
-            if vlm_embeds is None:
-                self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
+            self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
             if getattr(request, "benchmark_trace", False):
                 _trace_total_ms = (
                     time.perf_counter() - _trace_chunk_start
@@ -5519,6 +5522,26 @@ class Scheduler:
                     _trace_total_ms,
                     max(0.0, _trace_total_ms - _trace_model_ms),
                 )
+
+            if vlm_embeds is not None and Scheduler._media_prefill_should_yield(
+                self,
+                request,
+                remaining=input_arr.shape[1],
+                position=base_size + processed_tokens,
+                processed=processed_tokens,
+                minimum_prefix=minimum_prefix,
+                tail_at=tail_at,
+            ):
+                if existing_cache is None:
+                    request.prompt_cache = prompt_cache
+                request.cached_tokens += processed_tokens
+                request.prefill_resumed_tokens += processed_tokens
+                request.remaining_tokens = tokens[processed_tokens:]
+                request._prefill_resumed = True
+                if _saved_rope_deltas is not None:
+                    self.model._language_model._rope_deltas = _saved_rope_deltas
+                request._prefill_saved_rope_deltas = None
+                raise _PrefillYieldNeeded
 
         # Emit final boundary snapshot if prompt lands exactly on boundary,
         # otherwise capture the tail state the prefill just produced.
@@ -8984,7 +9007,11 @@ class Scheduler:
                 or contended
                 or not (packing or done[0] or self._prefill_helper)
             ):
-                still_prefilling.extend(pending_prefills[index + 1 :])
+                deferred = pending_prefills[index + 1 :]
+                if not (packed or contended) or self._prefill_gate_open():
+                    still_prefilling.extend(deferred)
+                else:
+                    still_prefilling.extendleft(reversed(deferred))
                 break
 
         self.prefilling = deque(
@@ -11980,11 +12007,24 @@ class Scheduler:
         )
         return True
 
-    def _promote_past_deferred_head(self, pinned: Request | None) -> bool:
+    def _promote_past_deferred_head(
+        self,
+        pinned: Request | None,
+        *,
+        max_prompt_tokens: int | None = None,
+        text_only: bool = False,
+    ) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
             if pinned is not None and request.adapter != pinned.adapter:
                 return False
+            if text_only and request.vlm_inputs_embeds is not None:
+                continue
+            if (
+                max_prompt_tokens is not None
+                and len(request.prompt_token_ids) > max_prompt_tokens
+            ):
+                continue
             if self._should_defer_for_cache_freshness(request):
                 continue
             if self._should_defer_for_live_prefix(request):
@@ -13716,6 +13756,8 @@ class Scheduler:
             self.prefilling = deque(
                 r for r in self.prefilling if r.request_id != request_id
             )
+        elif keep_cache and prepared is None and request.prompt_cache is not None:
+            prepared = self._prepare_abort_prefill_store(request, request.prompt_cache)
         if keep_cache and prepared is not None:
             store_future = self._submit_abort_store(request, prepared)
 
@@ -15321,6 +15363,13 @@ class Scheduler:
                     self.request_id_to_uid.pop(request.request_id, None)
                     get_prefill_tracker().remove(request.request_id)
                     self._pause_for_prefill_eviction(request, e.request)
+                    break
+                except _PrefillYieldNeeded:
+                    # Paused so running decodes can repay its chunks (#6307).
+                    self.uid_to_request_id.pop(temp_uid, None)
+                    self.request_id_to_uid.pop(request.request_id, None)
+                    get_prefill_tracker().remove(request.request_id)
+                    self._pause_for_decode_yield(request)
                     break
                 except PrefillMemoryExceededError as e:
                     logger.error(
@@ -17175,6 +17224,48 @@ class Scheduler:
         request._extracted_cache = None
         request._model_cache_config = None
         request.specprefill_indices = None
+
+    def _media_prefill_should_yield(
+        self,
+        request: "Request",
+        *,
+        remaining: int,
+        position: int,
+        processed: int,
+        minimum_prefix: int,
+        tail_at: int | None,
+    ) -> bool:
+        if remaining <= 0 or processed <= 0 or processed < minimum_prefix:
+            return False
+        # Only the generation-prompt tail is left: finish it in this step.
+        tail = tail_at if tail_at is not None else request.generation_prompt_start
+        if tail and position >= tail:
+            return False
+        if not self.config.chunked_prefill and self._prefill_gate_open():
+            return False
+        pause_ok = getattr(self.model, "prefill_pause_ok", None)
+        if not callable(pause_ok):
+            return True
+        return pause_ok(request.prompt_token_ids, position) is not False
+
+    def _pause_for_decode_yield(self, request: "Request") -> None:
+        request.status = RequestStatus.WAITING
+        request.batch_uid = None
+        self.waiting.appendleft(request)
+        retained = sum(waiter.prompt_cache is not None for waiter in self.waiting)
+        if self._num_admitted_requests() + retained < self._effective_max_num_seqs():
+            self._promote_past_deferred_head(
+                request,
+                max_prompt_tokens=self._prefill_step_size_for_progress(
+                    0, self.config.prefill_step_size
+                ),
+                text_only=True,
+            )
+        logger.debug(
+            "Paused media prefill %s for decode fairness (%d tokens done)",
+            request.request_id,
+            request.prefill_resumed_tokens,
+        )
 
     def _pause_for_prefill_eviction(
         self,
