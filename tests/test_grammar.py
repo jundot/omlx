@@ -1026,6 +1026,34 @@ class TestToolCallAlternative:
         assert matcher.accept_string(answer)
         assert not matcher.accept_string(begin)
 
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_inkling2_declared_calls_replace_the_answer(self, tool_compiler, thinking):
+        def accepts(text, tools=_TOOLS):
+            grammar = _compile_grammar_for_request(
+                _make_engine(grammar_compiler=tool_compiler),
+                structured_outputs={"json": _TOOL_SCHEMA},
+                tools=tools,
+                reasoning_parser="inkling2",
+                chat_template_kwargs={"enable_thinking": thinking},
+            )
+            thought = "<|message_model|><|content_thinking|>Ok<|end_message|>"
+            return self._accepts(grammar, thought * thinking + text)
+
+        def call(name, payload):
+            return (
+                f"<|message_model|>{name}<|content_invoke_tool_json|>"
+                f"{payload}<|end_message|>"
+            )
+
+        valid = call("check", '{"name":"check","args":{"text":"<|message_model|>"}}')
+        answer = f"<|message_model|><|content_text|>{_TOOL_FINAL}<|end_message|>"
+        free_text = "<|message_model|><|content_text|>Checking.<|end_message|>"
+        assert accepts(answer) and accepts(valid) and accepts(valid * 2)
+        assert accepts(valid + free_text)
+        assert not accepts(free_text)
+        assert not accepts(valid, tools=None)
+        assert not accepts(call("other", '{"name":"other","args":{}}'))
+
     def test_schemaless_json_schema_adds_no_instruction(self):
         rf = {"type": "json_schema"}
         assert _json_instruction_for_request(None, None, response_format=rf) is None

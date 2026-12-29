@@ -2187,6 +2187,7 @@ def responses_prompt(monkeypatch):
         text="Done.",
         mcp_manager=None,
         model_type="qwen3_5",
+        text_format=None,
         **body,
     ):
         engine = BatchedEngine(model_name="test-model")
@@ -2226,6 +2227,7 @@ def responses_prompt(monkeypatch):
                 "input": items,
                 "stream": stream,
                 "store": False,
+                "text": {"format": text_format or {"type": "text"}},
                 **body,
             },
         )
@@ -2280,6 +2282,20 @@ def test_later_additional_tools_keep_the_rendered_prefix(
     assert after.startswith(before.removesuffix("<assistant>"))
     assert next_turn.startswith(after.removesuffix("<assistant>"))
     assert "Look up weather." in after
+    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+
+
+def test_answer_grammar_knows_the_tools_added_later(responses_prompt, monkeypatch):
+    compile_grammar = MagicMock(return_value=None)
+    monkeypatch.setattr(srv, "_compile_grammar_for_request", compile_grammar)
+
+    responses_prompt(
+        [*_ADDITIONAL_TOOLS_TURN, _additional_tools(_lookup_tool("weather"))],
+        tools=[_lookup_tool("load")],
+        text_format={"type": "json_object"},
+    )
+
+    tools = compile_grammar.call_args.kwargs["tools"]
     assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
 
 

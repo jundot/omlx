@@ -35,10 +35,29 @@ def _block(begin: str, content: dict) -> dict:
     return {"type": "tag", "begin": begin, "content": content, "end": _END_MESSAGE}
 
 
-def structural_tag(fmt: dict, *, thinking: bool) -> dict:
-    """Return the structural tag that frames ``fmt`` as the turn's answer."""
+def _tool_calls(tools: list[dict]) -> dict:
+    headers = [
+        f"<|message_model|>{tool['function']['name']}<|content_invoke_tool_json|>"
+        for tool in tools
+    ]
+    header = {
+        "type": "or",
+        "elements": [{"type": "const_string", "value": h} for h in headers],
+    }
+    return {"type": "sequence", "elements": [header, {"type": "any_text"}]}
+
+
+def structural_tag(
+    fmt: dict, *, thinking: bool, tools: list[dict] | None = None
+) -> dict:
+    """Return the structural tag that frames ``fmt`` as the turn's answer.
+
+    A call to one of ``tools`` may replace the answer.
+    """
     answer = _block(_TEXT_HEADER, fmt)
     header_in_prompt = _block("", fmt)
+    if tools:
+        answer = {"type": "or", "elements": [answer, _tool_calls(tools)]}
     turns = [answer, header_in_prompt]
     if thinking:
         thought = _block(
@@ -49,11 +68,18 @@ def structural_tag(fmt: dict, *, thinking: bool) -> dict:
 
 
 def compile_answer_grammar(
-    compiler, fmt: dict, chat_template_kwargs: dict, *, max_whitespace_cnt: int
+    compiler,
+    fmt: dict,
+    chat_template_kwargs: dict,
+    *,
+    max_whitespace_cnt: int,
+    tools: list[dict] | None = None,
 ):
     """Compile ``fmt`` inside the block structure of an Inkling 2 turn."""
     if fmt["type"] == "json_schema":
         fmt = {**fmt, "max_whitespace_cnt": max_whitespace_cnt}
     thinking = _thinking_enabled(chat_template_kwargs)
-    compiled = compiler.compile_structural_tag(structural_tag(fmt, thinking=thinking))
+    compiled = compiler.compile_structural_tag(
+        structural_tag(fmt, thinking=thinking, tools=tools)
+    )
     return mark_grammar_thinking_phase(compiled, enabled=thinking, optional=thinking)
