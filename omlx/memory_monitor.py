@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Optional, Protocol
 if TYPE_CHECKING:
     from omlx.cache.paged_cache import PagedCacheManager
 
+from omlx.custom_kernels import nax
 from omlx.exceptions import PrefillMemoryExceededError, describe_ceiling_binding
 from omlx.model_settings import is_qwen4_exp_model_type
 from omlx.patches.deepseek_v4.indexer_dispatch import (
@@ -1762,9 +1763,7 @@ def _make_qwen4_exp_prefill_memory_profile(
         and int(compress_ratio) == 4
         and int(indexer_budget) // int(compress_ratio) == 512
     ):
-        from .custom_kernels.nax import is_nax_available
-
-        use_nax = wsdpa_dtype_supported and is_nax_available()
+        use_nax = wsdpa_dtype_supported and nax.is_nax_available()
         if (use_nax and int(num_attention_heads) in (16, 24)) or (
             not use_nax and int(num_attention_heads) == 16
         ):

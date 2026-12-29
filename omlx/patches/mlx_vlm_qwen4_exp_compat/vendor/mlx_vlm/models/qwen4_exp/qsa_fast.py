@@ -16,8 +16,8 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
-from omlx.patches import live_rows
 from omlx.memory_monitor import qwen4_dense_kv_max_tokens
+from omlx.patches import live_rows
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
