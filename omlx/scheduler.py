@@ -2381,6 +2381,13 @@ class SchedulerConfig:
     paged_ssd_cache_auto_size: bool = False
     hot_cache_max_size: int = 0  # In-memory hot cache size in bytes (0 = disabled)
     hot_cache_budget: Any | None = None  # Shared process-wide hot cache budget
+    # Unload with keep_cache: shutdown offers the model's paged SSD cache
+    # manager to this callback, (model_name, manager, key) -> bool, and closes
+    # it only when the callback does not take it.
+    paged_ssd_cache_keeper: Any | None = None
+    # Reload: (model_name, key) -> a manager kept at an earlier unload with
+    # the same key (cache dir, hot_cache_only, block size, layers), or None.
+    paged_ssd_cache_taker: Any | None = None
     # Store top-level ArraysCache recurrent state as SSD sidecars while the
     # ordinary block retains only KV/sliceable payloads.
     gdn_ssd_split_enabled: bool = False
@@ -17844,7 +17851,14 @@ class Scheduler:
         self._draft_prefix_cache = None
         self._specprefill_draft_model = None
         if self.paged_ssd_cache_manager is not None:
-            if teardown is not None:
+            keeper = self.config.paged_ssd_cache_keeper
+            if keeper is not None and keeper(
+                self.config.model_name or "",
+                self.paged_ssd_cache_manager,
+                getattr(self, "_paged_ssd_cache_key", None),
+            ):
+                logger.info("Kept the paged SSD cache for %s", self.config.model_name)
+            elif teardown is not None:
                 teardown.set_phase(
                     "primary_ssd", self.paged_ssd_cache_manager.persistence_progress
                 )
@@ -18410,23 +18424,43 @@ class Scheduler:
             else:
                 expected_kv_bytes_per_token = 200_000  # PagedSSDCacheManager default
 
-            # Initialize paged SSD cache manager for SSD storage
-            self.paged_ssd_cache_manager = PagedSSDCacheManager(
-                cache_dir=cache_dir,
-                max_size_bytes=self.config.paged_ssd_cache_max_size,
-                auto_size=self.config.paged_ssd_cache_auto_size,
-                hot_cache_max_bytes=self.config.hot_cache_max_size,
-                hot_cache_only=self.config.hot_cache_only,
-                hot_cache_write_through=self.config.hot_cache_write_through,
-                hot_cache_budget=self.config.hot_cache_budget,
-                gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
-                expected_model_name=self.config.model_name or "",
-                expected_num_layers=expected_num_layers,
-                expected_block_size=self.config.paged_cache_block_size,
-                expected_block_size_tokens=self.config.paged_cache_block_size,
-                expected_kv_bytes_per_token=expected_kv_bytes_per_token,
-                gdn_sidecar_state_dtype=self.config.gdn_sidecar_state_dtype,
+            # Reuse a manager kept by an unload with keep_cache, so its hot
+            # cache is still there after the reload.
+            # A kept manager is reused only by a scheduler with the same cache
+            # layout; its layer signature check then drops incompatible blocks.
+            self._paged_ssd_cache_key = (
+                str(cache_dir),
+                bool(self.config.hot_cache_only),
+                self.config.paged_cache_block_size,
+                expected_num_layers,
             )
+            kept = None
+            taker = self.config.paged_ssd_cache_taker
+            if taker is not None:
+                kept = taker(self.config.model_name or "", self._paged_ssd_cache_key)
+            if kept is not None:
+                self.paged_ssd_cache_manager = kept
+                logger.info(
+                    "Reattached the kept paged SSD cache for %s",
+                    self.config.model_name,
+                )
+            else:
+                self.paged_ssd_cache_manager = PagedSSDCacheManager(
+                    cache_dir=cache_dir,
+                    max_size_bytes=self.config.paged_ssd_cache_max_size,
+                    auto_size=self.config.paged_ssd_cache_auto_size,
+                    hot_cache_max_bytes=self.config.hot_cache_max_size,
+                    hot_cache_only=self.config.hot_cache_only,
+                    hot_cache_write_through=self.config.hot_cache_write_through,
+                    hot_cache_budget=self.config.hot_cache_budget,
+                    gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
+                    expected_model_name=self.config.model_name or "",
+                    expected_num_layers=expected_num_layers,
+                    expected_block_size=self.config.paged_cache_block_size,
+                    expected_block_size_tokens=self.config.paged_cache_block_size,
+                    expected_kv_bytes_per_token=expected_kv_bytes_per_token,
+                    gdn_sidecar_state_dtype=self.config.gdn_sidecar_state_dtype,
+                )
 
             # Connect paged SSD cache manager to PagedCacheManager
             if self.paged_cache_manager is not None:

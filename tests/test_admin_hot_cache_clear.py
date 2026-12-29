@@ -280,3 +280,18 @@ class TestClearOneModel:
         assert err.value.status_code == 404
         clear_a.assert_not_called()
         env.clear_cache.assert_not_called()
+
+    def test_drops_the_kept_cache_of_an_unloaded_model(self):
+        pool = _pool(models=[])
+        pool.drop_kept_cache = MagicMock(return_value=4)
+        with _reclaim_env() as env, patch.object(
+            admin_routes, "_get_engine_pool", return_value=pool
+        ):
+            result = asyncio.run(
+                admin_routes.clear_hot_cache(model_id="a", is_admin=True)
+            )
+
+        pool.drop_kept_cache.assert_called_once_with("a")
+        assert result["total_cleared"] == 4
+        assert result["bytes_reclaimed"] == 600
+        assert env.clear_cache.called

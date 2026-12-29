@@ -4503,8 +4503,15 @@ def _resolve_configured_alias(model_id: str) -> str:
 
 
 @app.post("/v1/models/{model_id:path}/unload")
-async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
-    """Manually unload a model from memory."""
+async def unload_model(
+    model_id: str,
+    keep_cache: bool = False,
+    _: bool = Depends(verify_api_key),
+):
+    """Manually unload a model from memory.
+
+    ``keep_cache=true`` keeps the model's prefix cache for its next load.
+    """
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
@@ -4519,7 +4526,7 @@ async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
 
     # _unload_engine alone leaves active streams open; abort them first.
     unloaded = await _server_state.engine_pool.request_unload(
-        model_id, reason="manual unload"
+        model_id, reason="manual unload", keep_cache=keep_cache
     )
     if not unloaded:
         logger.info("Queued manual unload for active model: %s", model_id)

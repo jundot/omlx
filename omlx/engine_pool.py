@@ -18,13 +18,14 @@ import copy
 import gc
 import json
 import logging
+import threading
 import time
 import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
@@ -442,6 +443,7 @@ class EngineEntry:
     abort_requested: bool = False  # Set under hard pressure for leased requests
     pending_unload_reason: str | None = None  # Unload as soon as leases/activity drain
     pending_unload_allow_pinned: bool = False  # Explicit unload may override pinning
+    keep_cache_on_unload: bool = False  # Next unload keeps the paged SSD cache
     # Requested load-time variant. This deliberately tracks the settings that
     # produced the engine, even when an optional accelerator fails soft and the
     # engine falls back, so identical requests keep reusing that fallback.
@@ -496,6 +498,13 @@ class EnginePool:
         # LoRA adapter folders found in the model roots, by adapter id.
         self._lora_adapters: dict[str, str] = {}
         self._scheduler_config = scheduler_config or SchedulerConfig()
+        # Paged SSD cache managers kept by unload(keep_cache=True), by model id,
+        # with the scheduler's cache key. Their hot cache stays in the shared
+        # budget, so it is still counted and evicted with every other entry.
+        self._kept_ssd_caches: dict[str, tuple[Any, Any]] = {}
+        self._kept_ssd_caches_lock = threading.Lock()
+        self._scheduler_config.paged_ssd_cache_keeper = self._keep_ssd_cache
+        self._scheduler_config.paged_ssd_cache_taker = self._take_kept_ssd_cache
         self._process_memory_enforcer: object | None = None  # Set by server
         self._get_final_ceiling: object | None = None  # Set by server
         self._get_admission_ceiling: object | None = None  # Set by server
@@ -2921,8 +2930,13 @@ class EnginePool:
         *,
         reason: str = "manual unload",
         abort_active: bool = True,
+        keep_cache: bool = False,
     ) -> bool:
         """Unload now when idle, otherwise abort and unload after quiescence.
+
+        With ``keep_cache`` the model's paged SSD cache manager outlives the
+        engine and is reattached when the model loads again, so its hot cache
+        survives the unload. Drop it with ``drop_kept_cache``.
 
         Returns True when the engine was unloaded before this call returned and
         False when teardown was queued. New acquisitions are rejected while the
@@ -2938,6 +2952,7 @@ class EnginePool:
                     model_id,
                     f"Model '{model_id}' is still loading and cannot be unloaded yet",
                 )
+            entry.keep_cache_on_unload = keep_cache
             if self._entry_is_quiescent(entry):
                 await self._unload_engine(model_id)
                 return True
@@ -4291,6 +4306,7 @@ class EnginePool:
         entry.abort_requested = False
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
+        entry.keep_cache_on_unload = False
         entry.runtime_settings_signature = None
         entry.runtime_estimated_size = None
         entry.runtime_settle_size = None
@@ -5269,9 +5285,52 @@ class EnginePool:
                         await self._unload_engine(model_id)
                     except Exception as e:
                         logger.error(f"Error unloading {model_id} during shutdown: {e}")
+        for model_id in list(self._kept_ssd_caches):
+            self.drop_kept_cache(model_id)
 
         shutdown_mlx_executor()
         logger.info("Engine pool shutdown complete")
+
+    def _keep_ssd_cache(self, model_id: str, manager: Any, key: Any) -> bool:
+        """Scheduler shutdown hook: take the manager when the unload asked to keep it."""
+        entry = self._entries.get(model_id)
+        if entry is None or not entry.keep_cache_on_unload or key is None:
+            return False
+        with self._kept_ssd_caches_lock:
+            previous = self._kept_ssd_caches.pop(model_id, None)
+            self._kept_ssd_caches[model_id] = (key, manager)
+        if previous is not None:
+            previous[1].close()
+        return True
+
+    def _take_kept_ssd_cache(self, model_id: str, key: Any) -> Any | None:
+        """Scheduler init hook: hand back a kept manager with the same cache key."""
+        with self._kept_ssd_caches_lock:
+            kept = self._kept_ssd_caches.pop(model_id, None)
+        if kept is None:
+            return None
+        kept_key, manager = kept
+        if kept_key != key:
+            logger.info(
+                "Dropping the kept cache for %s: the cache layout changed", model_id
+            )
+            manager.close()
+            return None
+        return manager
+
+    def has_kept_cache(self, model_id: str) -> bool:
+        return model_id in self._kept_ssd_caches
+
+    def drop_kept_cache(self, model_id: str) -> int | None:
+        """Clear and close a kept cache. Returns entries cleared, None if none kept."""
+        with self._kept_ssd_caches_lock:
+            kept = self._kept_ssd_caches.pop(model_id, None)
+        if kept is None:
+            return None
+        manager = kept[1]
+        cleared = manager.clear_hot_cache()
+        manager.close()
+        return cleared
 
     def get_status(self) -> dict:
         """

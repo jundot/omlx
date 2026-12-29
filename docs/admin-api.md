@@ -44,7 +44,7 @@ curl -H "Authorization: Bearer $OMLX_API_KEY" http://127.0.0.1:8000/admin/api/st
 | `GET /admin/api/logs?lines=&file=` | Tail of the server log |
 | `GET /admin/api/device-info` | Chip, GPU cores, and memory |
 | `POST /admin/api/ssd-cache/clear`, `POST /admin/api/hot-cache/clear` | Clear the SSD or in-memory KV cache |
-| `POST /admin/api/hot-cache/clear?model_id=` | Clear one loaded model's in-memory KV cache and keep the other models' cached prefixes. `404` if the model is not loaded |
+| `POST /admin/api/hot-cache/clear?model_id=` | Clear one loaded model's in-memory KV cache and keep the other models' cached prefixes. For an unloaded model whose cache was kept, drop the kept cache. `404` if there is neither |
 
 Inference responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`) carry the engine request id in the `X-oMLX-Request-ID` header. Streaming responses send it before prefill starts, so a client can find its request in the `waiting` and `prefilling` rows of `activity` by `request_id` while it waits. A `/v1/completions` request with a list of prompts has no single id and gets no header.
 
@@ -69,6 +69,8 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 | `GET`, `POST /admin/api/profile-templates`, `PUT`, `DELETE .../{name}` | Global profile templates |
 
 `POST /v1/models/{model_id}/load` and `/unload` do the same as the admin load and unload, and accept the main key or a sub key. They also accept a model alias, but not an exposed profile, which runs on its base model's engine.
+
+Both unload endpoints accept `?keep_cache=true`. The weights are unloaded, but the model's prefix cache is kept and reattached when the same model loads again with the same cache settings, so its first request after the reload does not re-prefill the shared prefix. The kept hot cache stays in the shared hot cache budget and is evicted with every other entry. Drop it with `POST /admin/api/hot-cache/clear?model_id=`.
 
 In `GET /admin/api/models` and `GET /v1/models/status`, `source_repo_id` is the Hugging Face repo id (`org/repo`) of a model found in the Hub cache or in an `<org>/<repo>` folder under a model directory, and `null` for a flat local folder.
 

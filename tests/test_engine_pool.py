@@ -6489,3 +6489,96 @@ async def test_loading_a_variant_clears_its_profile_failure(small_mock_model_dir
         await pool.get_engine("model-a")
         await pool._unload_engine("model-a")
         assert await pool.get_engine("model-a", runtime_settings=profile) is engines[2]
+
+
+class TestKeepCacheOnUnload:
+    """unload(keep_cache=True) keeps the paged SSD cache for the next load."""
+
+    KEY = ("/cache", True, 2048, 32)
+
+    @staticmethod
+    def _entry(model_id: str) -> EngineEntry:
+        engine = MagicMock()
+        engine.has_active_requests.return_value = False
+        engine.stop = AsyncMock()
+        engine.scheduler = None
+        engine._engine = None
+        return EngineEntry(
+            model_id=model_id,
+            model_path=f"/models/{model_id}",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024,
+            engine=engine,
+        )
+
+    async def _unload(self, pool, model_id, manager, **kwargs):
+        """Unload while the scheduler's shutdown offers its manager to the pool."""
+        taken = []
+
+        async def stop_engine(mid):
+            taken.append(
+                pool._scheduler_config.paged_ssd_cache_keeper(mid, manager, self.KEY)
+            )
+            pool._entries[mid].keep_cache_on_unload = False
+
+        pool._unload_engine = AsyncMock(side_effect=stop_engine)
+        assert await pool.request_unload(model_id, **kwargs) is True
+        return taken
+
+    async def test_keep_cache_hands_the_manager_back_on_load(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+
+        taken = await self._unload(pool, "m", manager, keep_cache=True)
+
+        assert taken == [True]
+        assert pool.has_kept_cache("m")
+        assert pool._scheduler_config.paged_ssd_cache_taker("m", self.KEY) is manager
+        assert not pool.has_kept_cache("m")
+        manager.close.assert_not_called()
+
+    async def test_plain_unload_does_not_keep_the_cache(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+
+        taken = await self._unload(pool, "m", MagicMock())
+
+        assert taken == [False]
+        assert not pool.has_kept_cache("m")
+
+    async def test_changed_cache_layout_drops_the_kept_cache(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+        await self._unload(pool, "m", manager, keep_cache=True)
+
+        other_key = ("/cache", True, 256, 32)
+        assert pool._scheduler_config.paged_ssd_cache_taker("m", other_key) is None
+        manager.close.assert_called_once_with()
+        assert not pool.has_kept_cache("m")
+
+    async def test_drop_kept_cache_clears_and_closes(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+        manager.clear_hot_cache.return_value = 4
+        await self._unload(pool, "m", manager, keep_cache=True)
+
+        assert pool.drop_kept_cache("m") == 4
+        manager.close.assert_called_once_with()
+        assert pool.drop_kept_cache("m") is None
+
+    async def test_shutdown_closes_kept_caches(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+        await self._unload(pool, "m", manager, keep_cache=True)
+        pool._entries["m"].engine = None
+
+        with patch("omlx.engine_pool.shutdown_mlx_executor"):
+            await pool.shutdown()
+
+        manager.close.assert_called_once_with()
+        assert not pool.has_kept_cache("m")

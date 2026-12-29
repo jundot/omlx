@@ -2965,9 +2965,13 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
 @router.post("/api/models/{model_id}/unload")
 async def unload_model(
     model_id: str,
+    keep_cache: bool = False,
     is_admin: bool = Depends(require_admin),
 ):
-    """Manually unload a model from memory."""
+    """Manually unload a model from memory.
+
+    ``keep_cache=true`` keeps the model's prefix cache for its next load.
+    """
     engine_pool = _get_engine_pool()
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
@@ -2980,7 +2984,9 @@ async def unload_model(
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
 
-    unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
+    unloaded = await engine_pool.request_unload(
+        model_id, reason="manual admin unload", keep_cache=keep_cache
+    )
     if not unloaded:
         logger.info("Queued manual unload for active model: %s", model_id)
         return JSONResponse(
@@ -8366,7 +8372,8 @@ async def clear_hot_cache(
 
     With ``model_id``, only that loaded model's hot cache is cleared, so a
     client can give back one model's room without dropping the prefixes other
-    models reuse. Orphaned managers are then left to the global clear.
+    models reuse. Orphaned managers are then left to the global clear. For an
+    unloaded model whose cache was kept, the kept cache is cleared and closed.
 
     Dropping hot cache entries releases Python references, but MLX may keep
     now-unused buffers in its allocator pool. Reclaim through the scheduler's
@@ -8379,15 +8386,24 @@ async def clear_hot_cache(
     from ..scheduler import _sync_and_clear_cache
     from ..utils.proc_memory import get_phys_footprint
 
+    footprint_before = get_phys_footprint()
     engine_records = list(_iter_loaded_engine_records())
+    kept_cleared = 0
     if model_id is not None:
         engine_records = [r for r in engine_records if r[0] == model_id]
         if not engine_records:
-            raise HTTPException(
-                status_code=404, detail=f"Model '{model_id}' is not loaded"
+            pool = _get_engine_pool()
+            dropped = (
+                pool.drop_kept_cache(model_id)
+                if pool is not None and hasattr(pool, "drop_kept_cache")
+                else None
             )
-    footprint_before = get_phys_footprint()
-    total_cleared = 0
+            if dropped is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Model '{model_id}' is not loaded"
+                )
+            kept_cleared = dropped
+    total_cleared = kept_cleared
     distributed_ranks = 0
     distributed_failures = []
     reclaim_targets = []
