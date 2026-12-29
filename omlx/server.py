@@ -2913,6 +2913,9 @@ def init_server(
             else 300.0
         ),
     )
+    _server_state.engine_pool.configure_swap_wait_timeout(
+        global_settings.model.swap_wait_timeout_seconds if global_settings else 0
+    )
     from .cluster.pairing import configure_pairing_manager
     from .cluster.registry import (
         configure_cluster_registry,
@@ -3701,6 +3704,7 @@ async def health(response: Response):
             "loaded_count": _server_state.engine_pool.loaded_model_count,
             "final_ceiling": ceiling,
             "current_model_memory": _server_state.engine_pool.current_model_memory,
+            "swap_waiting": _server_state.engine_pool.swap_waiting,
         }
 
     loading = not _server_state.pinned_preload_complete
@@ -4392,6 +4396,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             m["is_hidden"] = False
             m["settings"] = None
             m["settings_sources"] = None
+            m["exclusive_group"] = None
             continue
 
         m["max_context_window"] = get_max_context_window(model_id)
@@ -4420,9 +4425,11 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
                 m["additional_aliases"] = list(base_ms.additional_aliases)
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
+            m["exclusive_group"] = base_ms.exclusive_group if base_ms else None
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
+            m["exclusive_group"] = None
         ocr_defaults = _get_ocr_defaults(source_model_id)
         m["max_tokens"] = _resolve_max_tokens(None, ms, ocr_defaults)
         if source_model_id != model_id:
