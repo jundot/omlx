@@ -55,6 +55,8 @@ try:
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
+    from .deepseek_v41_delta import DELTA_CLASS as _V41_DELTA_CLASS
+
     from ..custom_kernels.quant_matmul import fast as _quant_fast
     from ..utils.metal_sync import _mx_buffer_access_lock
 
@@ -4429,9 +4431,26 @@ class PagedSSDCacheManager(CacheManager):
         )
 
     @staticmethod
+    def _v41_snapshot_tensors(tensor_names, file_metadata: dict[str, str]) -> set[str]:
+        skipped = set()
+        for name in tensor_names:
+            layer, _, slot = name.rpartition("_state_")
+            if (
+                not slot.isdecimal()
+                or file_metadata.get(f"{layer}_state_class_name") != _V41_DELTA_CLASS
+                or f"{name}_zero_dim" in file_metadata
+            ):
+                continue
+            count = file_metadata.get(f"{layer}_state_count", "")
+            if count.isdecimal() and 7 <= int(slot) < int(count) - 1:
+                skipped.add(name)
+        return skipped
+
+    @staticmethod
     def _arrays_from_tensors_raw(
         tensors_raw: dict[str, tuple[bytes, str, list[int]]],
         skip_rotating_types: list[str] | None = None,
+        file_metadata: dict[str, str] | None = None,
     ) -> dict[str, mx.array | None]:
         """Convert raw bytes dict back to mx.array dict for _reconstruct_cache_data.
 
@@ -4442,9 +4461,14 @@ class PagedSSDCacheManager(CacheManager):
             Dict of {name: mx.array} with correct dtypes and shapes.
         """
         prefixes = PagedSSDCacheManager._rotating_prefixes(skip_rotating_types)
+        skipped = (
+            PagedSSDCacheManager._v41_snapshot_tensors(tensors_raw, file_metadata)
+            if skip_rotating_types is not None and file_metadata is not None
+            else set()
+        )
         arrays: dict[str, mx.array | None] = {}
         for name, (raw, dtype_str, shape) in tensors_raw.items():
-            if name.startswith(prefixes) and shape != [1]:
+            if name in skipped or (name.startswith(prefixes) and shape != [1]):
                 arrays[name] = None
                 continue
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
@@ -4626,9 +4650,9 @@ class PagedSSDCacheManager(CacheManager):
             block_hash: Content hash for the block.
             promote_to_hot_cache: When False, do not retain SSD-loaded data in
                 the hot cache after reconstructing it for the active request.
-            skip_rotating: When True, rotating layers come back as
-                ``(None, None)`` and their windows are neither read nor
-                promoted. Stored placeholders are returned as they are.
+            skip_rotating: Omit rotating windows and V4.1 pending forwards
+                from nonfinal blocks. Load the selected endpoint without
+                this flag. Stored placeholders are returned as they are.
 
         Returns:
             Tuple of (cache_data, metadata_dict) where:
@@ -4654,6 +4678,7 @@ class PagedSSDCacheManager(CacheManager):
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
                 entry["tensors_raw"],
                 entry["layer_cache_types"] if skip_rotating else None,
+                entry["file_metadata"],
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4692,6 +4717,7 @@ class PagedSSDCacheManager(CacheManager):
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
                 entry["tensors_raw"],
                 entry["layer_cache_types"] if skip_rotating else None,
+                entry["file_metadata"],
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4767,9 +4793,10 @@ class PagedSSDCacheManager(CacheManager):
                     layer_cache_types = None
 
             if skip_rotating:
-                prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
+                prefixes = self._rotating_prefixes(layer_cache_types)
+                skipped = self._v41_snapshot_tensors(arrays, file_metadata)
                 for name, arr in arrays.items():
-                    if name.startswith(prefixes) and arr.shape != (1,):
+                    if name in skipped or (name.startswith(prefixes) and arr.shape != (1,)):
                         arrays[name] = None
 
             cache_data = self._reconstruct_cache_data(

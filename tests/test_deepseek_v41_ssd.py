@@ -421,3 +421,67 @@ def test_covered_store_repairs_blocks_stored_without_boundary_state(tmp_path):
     finally:
         store.shutdown()
         ssd.close()
+
+
+@pytest.mark.parametrize("mode", ["hot", "ssd"])
+@pytest.mark.parametrize("version", ["3", "4"])
+def test_nonfinal_delta_omits_snapshot_tensors(tmp_path, mode, version):
+    meta = ("deepseek_v41", version, "2")
+    state = (
+        *_state(6)[:4],
+        mx.ones((1, 2, 8), mx.bfloat16),
+        mx.ones((1, 2, 8), mx.float32),
+        mx.array([[0, 1]], mx.int64),
+    )
+    if version == "4":
+        state += (
+            mx.arange(48).reshape(1, 3, 16),
+            mx.ones((1, 3, 4)),
+            mx.ones((1, 3, 8), mx.int32),
+            mx.ones((1, 3, 16), mx.int32),
+        )
+    delta = compact_state(state, meta, 3, 6)
+    marker = ("__nstate__", "DeepseekV41Delta", delta)
+    manager = PagedSSDCacheManager(
+        cache_dir=tmp_path,
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=1024**2 if mode == "hot" else 0,
+        hot_cache_only=mode == "hot",
+    )
+    try:
+        assert manager.save_block(
+            b"v41-snapshot", [marker], 3,
+            layer_cache_types=["DeepseekV41Cache"],
+            layer_meta_states=[meta],
+        )
+        _wait_empty(lambda: manager._pending_write_hashes)
+        partial, _ = manager.load_block_with_metadata(
+            b"v41-snapshot", skip_rotating=True
+        )
+        elements = partial[0][2]
+        for slot, expected in enumerate(delta):
+            if 7 <= slot < len(delta) - 1:
+                assert elements[slot] is None
+            else:
+                assert elements[slot].dtype == expected.dtype
+                np.testing.assert_array_equal(
+                    elements[slot].view(mx.uint8), expected.view(mx.uint8)
+                )
+        prefix = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+        prefix.paged_ssd_cache = manager
+        prefix.paged_cache = SimpleNamespace(
+            allocated_blocks={0: SimpleNamespace(block_hash=b"v41-snapshot")}
+        )
+        blocks = [partial]
+        prefix._load_final_windows(
+            blocks, BlockTable("partial", [0, 1], 6), ["DeepseekV41Cache"], True
+        )
+        for actual, expected in zip(blocks[0][0][2], delta, strict=True):
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual.view(mx.uint8), expected.view(mx.uint8))
+        complete, _ = manager.load_block_with_metadata(b"v41-snapshot")
+        for actual, expected in zip(complete[0][2], delta, strict=True):
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual.view(mx.uint8), expected.view(mx.uint8))
+    finally:
+        manager.close()

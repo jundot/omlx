@@ -3205,12 +3205,18 @@ class BlockAwarePrefixCache(CacheManager):
             i
             for i in stateful
             if CacheTypeRegistry.is_rotating_family(layer_cache_types[i])
+            or layer_cache_types[i] == "DeepseekV41Cache"
         ]
         for idx in range(len(all_block_data) - 1, -1, -1):
             block_data = all_block_data[idx]
             if any(self._is_placeholder_state(block_data[i]) for i in stateful):
                 continue
-            if all(block_data[i][0] is not None for i in rotating):
+            if all(
+                all(value is not None for value in block_data[i][2][7:-1])
+                if layer_cache_types[i] == "DeepseekV41Cache"
+                else block_data[i][0] is not None
+                for i in rotating
+            ):
                 return
             block = self.paged_cache.allocated_blocks[block_table.block_ids[idx]]
             loaded, _ = self.paged_ssd_cache.load_block_with_metadata(
