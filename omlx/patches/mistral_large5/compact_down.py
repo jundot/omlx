@@ -114,7 +114,9 @@ _COLUMN_LOADER = r"""
 namespace omlx_gqmm {
 
 // Column-major bank (see column_down): a live column's 1536 codes are one row of
-// 192 words, and the scale bytes are stored by 32-column group.
+// 192 words, and the scale bytes are stored by 32-column group. DENSE: every
+// column is live, so a column's rank is its index and segments is not read.
+template <bool DENSE>
 struct ColQ {
   using WT = Fp4Q<32>::WT;
   STEEL_CONST int kGroup = 32;
@@ -133,8 +135,8 @@ struct ColQ {
 // scale bytes, so each row's values are stored as one run. Scale bytes are at
 // most 240 (column_down.supported), which keeps 2^14 * 2^(e - 127) a plain
 // exponent.
-template <typename G>
-struct TileLoader<ColQ, G, false> {
+template <typename G, bool DENSE>
+struct TileLoader<ColQ<DENSE>, G, false> {
   using FP = Fp4Q<32>;
   using WT = FP::WT;
   STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
@@ -142,14 +144,14 @@ struct TileLoader<ColQ, G, false> {
   static_assert(G::kVPT == 16 || G::kVPT == 32 || G::kVPT == 64, "loader geometry");
 
   const device uint* src;
-  ColQ q;
+  ColQ<DENSE> q;
   const short row;
   const short col;
   uint data[kCols];
   uint scale[2];
 
   METAL_FUNC TileLoader(
-      const device uint8_t* w, const int, thread const ColQ& bank,
+      const device uint8_t* w, const int, thread const ColQ<DENSE>& bank,
       const uint lid, const int) thread
       : q(bank),
         row(short(((lid % G::kLT) % 8) * 8)),
@@ -163,16 +165,21 @@ struct TileLoader<ColQ, G, false> {
     const uint at = q.scale_base + (k >> 5u) * 384u;
     scale[0] = q.scales[at];
     scale[1] = q.scales[at + 1u];
-    const uint entry = q.segments[k >> 4u];
-    const uint mask = entry >> 16u;
-    STEEL_PRAGMA_UNROLL
-    for (short c = 0; c < kCols; ++c) {
-      const uint bit = (k & 15u) + uint(c);
-      // A dead column past the expert's last live one must still read in bounds.
-      const uint rank =
-          min((entry & 65535u) + popcount(mask & ((1u << bit) - 1u)), q.last);
-      const uint word = src[rank * 192u];
-      data[c] = ((mask >> bit) & 1u) != 0u ? word : 0u;
+    if constexpr (DENSE) {
+      STEEL_PRAGMA_UNROLL
+      for (short c = 0; c < kCols; ++c) data[c] = src[(k + uint(c)) * 192u];
+    } else {
+      const uint entry = q.segments[k >> 4u];
+      const uint mask = entry >> 16u;
+      STEEL_PRAGMA_UNROLL
+      for (short c = 0; c < kCols; ++c) {
+        const uint bit = (k & 15u) + uint(c);
+        // A dead column past the expert's last live one must still read in bounds.
+        const uint rank =
+            min((entry & 65535u) + popcount(mask & ((1u << bit) - 1u)), q.last);
+        const uint word = src[rank * 192u];
+        data[c] = ((mask >> bit) & 1u) != 0u ? word : 0u;
+      }
     }
   }
 
@@ -255,7 +262,7 @@ def _kernel(columns: bool = False):
         name, loader, bank, init = (
             "ml5_column_nax_down",
             _COLUMN_LOADER,
-            "ColQ",
+            "ColQ<DENSE>",
             _COLUMN_INIT,
         )
     return mx.fast.metal_kernel(
@@ -284,13 +291,15 @@ def project_down(
     offsets: mx.array,
     segments: mx.array,
     columns: bool = False,
+    dense: bool = False,
 ) -> mx.array:
     """Project sorted BF16 [M,1,7168] in original K order to [M,1,1536].
 
     The router supplies contiguous runs of valid uint32 IDs and zero dead
     activations. The other four arrays come from pack_experts, without ranks.
     With ``columns`` the bank is column-major (see ``column_down``); the weight
-    tiles, and so the outputs, are the same.
+    tiles, and so the outputs, are the same. ``dense`` says that such a bank
+    keeps every column, so its segments need not be read.
     """
     rows, experts = idx.size, offsets.size - 1
     plan = nax._plan(rows, experts, _K, _N)
@@ -334,7 +343,8 @@ def project_down(
             ("BK", plan.bk),
             ("GX", plan.gx),
             ("PAD", plan.pad),
-        ],
+        ]
+        + ([("DENSE", dense)] if columns else []),
         grid=(gx * 32, gy * nax._WN, bm // 32),
         threadgroup=(32, nax._WN, bm // 32),
         output_shapes=[(rows, 1, _N)],

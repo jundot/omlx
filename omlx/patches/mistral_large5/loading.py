@@ -3,6 +3,7 @@
 
 import json
 import logging
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +13,11 @@ import mlx.nn as nn
 from ...custom_kernels.nax import is_nax_available
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
+from . import column_down
 from .compact import (
     RESTORE_MIN_TOKENS,
     CompactSwitch,
+    down_path,
     pack_available,
     prepare_columns,
     prepare_compaction,
@@ -152,10 +155,17 @@ def load(
 
     weights = model.sanitize(weights)
     _quantize_model_for_weights(model, weights, config)
+    banks = {i: t for i, t in packed.items() if len(t) == 2}
+    packed = {i: t for i, t in packed.items() if len(t) != 2}
     for index, tensors in packed.items():
         switch = model.language_model.model.layers[index].mlp.switch_mlp
         switch.w1.weight, switch.w1.scales, switch.w2.weight = tensors[:3]
         switch.w2.scales = tensors[3]
+    for index, bank in banks.items():
+        switch = model.language_model.model.layers[index].mlp.switch_mlp
+        switch.w2 = column_down.ColumnDown(
+            *bank, partial(down_path, checked=checked_plans)
+        )
     model.load_weights(list(weights.items()), strict=True)
     for index, tensors in packed.items():
         mlp = model.language_model.model.layers[index].mlp
@@ -163,7 +173,7 @@ def load(
         mlp.switch_mlp = CompactSwitch(
             mlp.switch_mlp, *tensors[4:], checked_plans, tensors[2].ndim == 2
         )
-    column_layers = sum(t[2].ndim == 2 for t in packed.values())
+    column_layers = len(banks) + sum(t[2].ndim == 2 for t in packed.values())
     if column_layers:
         logger.info("Column-major routed down-projections in %d layers", column_layers)
     if packed:

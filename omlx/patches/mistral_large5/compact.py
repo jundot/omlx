@@ -12,7 +12,16 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import m5_gather_qmm as m5
 from .. import m5_gather_qmm_nax as nax
 from ..moe_routes import sort_routes
-from .column_down import restore_rows, row_scales
+from .column_down import (
+    column_scales,
+    identity_bank,
+    restore_rows,
+    row_scales,
+    sparse_down,
+    supported,
+    to_columns,
+    to_rows,
+)
 from .compact_decode import decode
 from .compact_down import project_down
 from .compact_pack import MIN_SAVING, pack_experts
@@ -53,6 +62,13 @@ def _prefill_plan(rows: int, experts: int) -> nax.Plan | None:
     if plan != nax._plan(rows, experts, 7168, 1536) or not _can_prefill(rows, plan):
         return None
     return plan
+
+
+def down_path(rows: int, checked: frozenset[nax.Plan]) -> str:
+    """The kernel stock dispatch runs for ``rows`` sorted routes over 512 experts."""
+    if _use_qmv(rows, 512):
+        return "rows"
+    return "tiles" if _prefill_plan(rows, 512) in checked else "dense"
 
 
 def prepare_compaction() -> frozenset[nax.Plan]:
@@ -120,6 +136,7 @@ def prepare_columns(checked: frozenset[nax.Plan]) -> bool:
     row_map = mx.arange(rows, dtype=mx.uint32) % 4
     plan = _prefill_plan(rows, experts)
 
+    # Packed bank: decode, prefill and reconstruction.
     old = pack_experts(w1, s1, w2, s2)
     new = pack_experts(w1, s1, w2, s2, columns=True)
     if old is None or new is None:
@@ -146,6 +163,43 @@ def prepare_columns(checked: frozenset[nax.Plan]) -> bool:
         )
     restored = _restore_weights(*new[:3], new[4], new[6], True)[2]
     good = good and mx.array_equal(restored, w2).item()
+    del old, new, restored
+
+    # Unpacked bank: the layout round trip, decode and prefill.
+    weight, scales = to_columns(w2), column_scales(s2)
+    good = good and mx.array_equal(to_rows(weight), w2).item()
+    h = mx.abs(mx.random.normal((40, 7168), key=k1)).astype(mx.bfloat16)
+    h = mx.where(mx.arange(7168) % 5 == 0, h, 0).astype(mx.bfloat16)
+    flat = indices.reshape(-1)
+    # Ten slots and thirty take different kernel variants; mlx runs both per row.
+    good = good and all(
+        mx.array_equal(
+            sparse_down(h[:n], weight, scales, flat[:n]),
+            mx.gather_qmm(
+                h[:n, None],
+                w2,
+                s2,
+                None,
+                rhs_indices=flat[:n],
+                transpose=True,
+                group_size=32,
+                bits=4,
+                mode="mxfp4",
+            ).squeeze(-2),
+        ).item()
+        for n in (10, 30)
+    )
+    if plan in checked:
+        # A bank that keeps every column is its own packed form in both layouts.
+        offsets, segments = identity_bank()
+        h = h[row_map][:, None]
+        good = (
+            good
+            and mx.array_equal(
+                project_down(h, ids, weight, scales, offsets, segments, True, True),
+                project_down(h, ids, w2.reshape(-1), s2, offsets, segments),
+            ).item()
+        )
     return bool(good)
 
 
@@ -191,7 +245,9 @@ def pack_available(
 ) -> dict:
     """Release original banks as soon as all four tensors have arrived.
 
-    With ``columns`` the packed down-projections are column-major.
+    A packed bank maps its layer to the ``pack_experts`` result. With ``columns``
+    a bank that keeps every channel maps to its column-major down-projection
+    weight and scales instead.
     """
     packed = {}
     for prefix in tuple(pending):
@@ -208,6 +264,11 @@ def pack_available(
             *(weights[k] for k in keys), min_saving=MIN_SAVING, columns=columns
         )
         if result is None:
+            if columns and supported(weights[keys[2]], weights[keys[3]]):
+                bank = (to_columns(weights[keys[2]]), column_scales(weights[keys[3]]))
+                mx.eval(*bank)
+                weights[keys[2]], weights[keys[3]] = bank
+                packed[index] = bank
             continue
         for key, tensor in zip(keys, result[:4]):
             weights[key] = tensor
