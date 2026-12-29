@@ -48,6 +48,7 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "glm5_next",
     "qwen4_exp",
     "qwen4_moe",
+    "inkling2",
     "inkling2_loop",
     "mistral_large5",
 )

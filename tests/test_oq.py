@@ -151,6 +151,40 @@ from omlx.utils import model_loading
 # =============================================================================
 
 
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+def test_oqh_factor_chunks_preserve_unchunked_results():
+    from omlx.oqh import quantize as oqh_quantize
+
+    rng = np.random.default_rng(17)
+    experts, width = 65, 32
+    factors = rng.standard_normal((experts, width, width)).astype(np.float32)
+    grams = mx.array(
+        factors @ np.swapaxes(factors, -1, -2)
+        + np.eye(width, dtype=np.float32) * width
+    )
+    ineg = oqh_quantize.negative_signs("inkling2-small-factor", width)
+
+    k = grams.shape[-1]
+    g = oqh_quantize._rotate(grams.astype(mx.float32), ineg, k)
+    g = oqh_quantize._rotate(mx.swapaxes(g, -1, -2), ineg, k)
+    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
+    parts = list(oqh_quantize._POOL.map(oqh_quantize._factor, list(g)))
+    expected_u = np.stack([part[0] for part in parts]).astype(np.float32)
+    expected_dead = np.stack([part[1] for part in parts])
+    blocks = expected_u.reshape(experts, 2, 16, 2, 16)[
+        :, np.arange(2), :, np.arange(2), :
+    ]
+    expected_ub = np.linalg.inv(
+        np.transpose(blocks, (1, 0, 2, 3)).astype(np.float64)
+    ).astype(np.float32)
+
+    actual_u, actual_ub, actual_dead = oqh_quantize.factor(grams, ineg)
+    mx.eval(actual_u, actual_ub)
+    assert mx.array_equal(actual_u, mx.array(expected_u)).item()
+    assert mx.array_equal(actual_ub, mx.array(expected_ub)).item()
+    assert np.array_equal(actual_dead, expected_dead)
+
+
 class TestUniversalQuantPredicate:
     """Test the universal quantization predicate with various tensor paths."""
 
@@ -11320,6 +11354,14 @@ def inkling2_loop_trellis_source(tmp_path_factory):
     return source
 
 
+@pytest.fixture(scope="module")
+def inkling2_trellis_source(tmp_path_factory):
+    source = tmp_path_factory.mktemp("inkling2_trellis") / "source"
+    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128, "experts": 16}
+    _inkling2_source(source, dims=dims)
+    return source
+
+
 def _inkling2_model(path):
     from mlx_lm.utils import load_model
     from omlx.patches.inkling2 import apply_inkling2_patch
@@ -11645,13 +11687,18 @@ class TestInkling2OQ:
 
     @pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
     @pytest.mark.parametrize("level", [3, 4])
-    def test_looped_oqh_output_runs_on_trellis_experts(
-        self, inkling2_loop_trellis_source, tmp_path, monkeypatch, level
+    @pytest.mark.parametrize("looped", [False, True], ids=["plain", "looped"])
+    def test_inkling2_oqh_output_runs_on_trellis_experts(
+        self, request, tmp_path, monkeypatch, level, looped
     ):
+        source_name = (
+            "inkling2_loop_trellis_source" if looped else "inkling2_trellis_source"
+        )
+        source = request.getfixturevalue(source_name)
         _calibrate_inkling2_with(monkeypatch)
         output = tmp_path / f"oq{level}h"
         oq.quantize_oq_streaming(
-            str(inkling2_loop_trellis_source),
+            str(source),
             str(output),
             level,
             enhanced=True,
@@ -11669,7 +11716,7 @@ class TestInkling2OQ:
             for proj in ("gate_up_proj", "down_proj")
         }
         oqh_loading.install_load_hook()
-        source = _inkling2_model(inkling2_loop_trellis_source)
+        reference = _inkling2_model(source)
         built = _inkling2_model(output)
         assert moe_offload_compatibility(output) == (True, "")
         streamed = _inkling2_model(output)
@@ -11677,7 +11724,9 @@ class TestInkling2OQ:
         ids = ((mx.arange(33) * 3 + 5) % 33)[None, :]
         assert mx.array_equal(streamed(ids), built(ids)).item()
         x = mx.random.normal((40, 128), key=mx.random.key(0)).astype(mx.bfloat16)
-        for want, got in zip(source.model.layers[first:], built.model.layers[first:]):
+        for want, got in zip(
+            reference.model.layers[first:], built.model.layers[first:]
+        ):
             assert isinstance(got.mlp.experts, TrellisExperts)
             ref = want.mlp(x)
             err = mx.linalg.norm(got.mlp(x) - ref) / mx.linalg.norm(ref)

@@ -28,6 +28,7 @@ from . import format as fmt
 ROT_OUT = 128
 _LAZY = 128
 _DAMP = 0.01
+_FACTOR_EXPERTS = 32
 _POOL = ThreadPoolExecutor(8)
 _NEAR_ZERO_TILE = np.random.default_rng(0).standard_normal((1, 64, 4)) * 1e-4
 
@@ -89,16 +90,28 @@ def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.nd
     (zero diagonal) gets weight zero; an all-zero Gram stands for the identity.
     """
     k = grams.shape[-1]
-    g = _rotate(grams.astype(mx.float32), ineg, rot_in_for(k))
-    g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
-    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
-    parts = list(_POOL.map(_factor, list(g)))
-    u = np.stack([p[0] for p in parts])
-    dead = np.stack([p[1] for p in parts])
-    nb = k // 16
-    blocks = u.reshape(len(u), nb, 16, nb, 16)[:, np.arange(nb), :, np.arange(nb), :]
-    ub = np.linalg.inv(np.transpose(blocks, (1, 0, 2, 3)).astype(np.float64))
-    return mx.array(u), mx.array(ub.astype(np.float32)), dead
+    u_chunks, ub_chunks, dead_chunks = [], [], []
+    for start in range(0, grams.shape[0], _FACTOR_EXPERTS):
+        gram = grams[start : start + _FACTOR_EXPERTS]
+        g = _rotate(gram.astype(mx.float32), ineg, rot_in_for(k))
+        g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
+        g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
+        parts = list(_POOL.map(_factor, list(g)))
+        u = np.stack([p[0] for p in parts]).astype(np.float32)
+        dead = np.stack([p[1] for p in parts])
+        nb = k // 16
+        blocks = u.reshape(len(u), nb, 16, nb, 16)[
+            :, np.arange(nb), :, np.arange(nb), :
+        ]
+        ub = np.linalg.inv(np.transpose(blocks, (1, 0, 2, 3)).astype(np.float64))
+        u_chunks.append(mx.array(u))
+        ub_chunks.append(mx.array(ub.astype(np.float32)))
+        dead_chunks.append(dead)
+    return (
+        mx.concatenate(u_chunks),
+        mx.concatenate(ub_chunks),
+        np.concatenate(dead_chunks),
+    )
 
 
 def _row_scales(wr: mx.array) -> mx.array:

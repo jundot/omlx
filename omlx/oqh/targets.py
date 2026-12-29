@@ -225,6 +225,7 @@ _SCHEMES = {
     "flint": Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True),
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
+    "inkling2": INKLING2,
     "inkling2_loop": INKLING2,
     "lfm3": Scheme(_LFM3_ROLES, tensor_parallel=False, group_scales=True),
     "mistral_large5": Scheme(

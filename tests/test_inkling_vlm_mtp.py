@@ -1530,7 +1530,7 @@ def test_inkling2_nvfp4_experts_stay_finite_in_float16():
 _OFFLOAD_DIMS = dict(n_routed_experts=32, num_experts_per_tok=8)
 
 
-def _inkling2_offloaded(tmp_path, dims):
+def _inkling2_offloaded(tmp_path, dims, model_type="inkling2"):
     reference, model = (_inkling2_tiny(**dims, **_OFFLOAD_DIMS) for _ in range(2))
     for m in (reference, model):
         for layer in m.model.layers:
@@ -1542,16 +1542,20 @@ def _inkling2_offloaded(tmp_path, dims):
         str(tmp_path / "model.safetensors"), dict(tree_flatten(reference.parameters()))
     )
     (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "inkling2_loop", "text_config": _OFFLOAD_DIMS})
+        json.dumps({"model_type": model_type, "text_config": _OFFLOAD_DIMS})
     )
     assert apply_moe_expert_offload(model, tmp_path, 0.25) == len(model.model.layers)
     materialize_offload_state(model)
     return reference, model
 
 
-@pytest.mark.parametrize("dims", [{}, _TINY_LOOP], ids=["mxfp8+nvfp4", "looped"])
-def test_inkling2_offloaded_logits_match_resident(tmp_path, dims):
-    reference, model = _inkling2_offloaded(tmp_path, dims)
+@pytest.mark.parametrize(
+    "dims,model_type",
+    [({}, "inkling2"), (_TINY_LOOP, "inkling2_loop")],
+    ids=["mxfp8+nvfp4", "looped"],
+)
+def test_inkling2_offloaded_logits_match_resident(tmp_path, dims, model_type):
+    reference, model = _inkling2_offloaded(tmp_path, dims, model_type)
     ids = mx.random.randint(0, 300, (1, 24))
     outs = []
     for m in (reference, model):
