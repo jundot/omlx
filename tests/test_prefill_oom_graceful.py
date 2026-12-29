@@ -40,6 +40,7 @@ from omlx.scheduler import (
     _PrefillEvictionNeeded,
     _PrefillState,
 )
+from omlx.utils import proc_memory
 
 _GB = 1024**3
 
@@ -1472,6 +1473,21 @@ def test_prefill_reserve_keeps_room_for_a_floor_chunk():
     ns = _reserve_ctx(current=10 * _GB - 1024**2, cap=10 * _GB, floor_transient=1024**2)
     with patch.object(sched_mod, "_sync_and_clear_cache"):
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
+
+
+def test_chunk_sample_keeps_compressed_graphics_out_of_cpu(monkeypatch):
+    info = SimpleNamespace(
+        phys_footprint=20 * _GB,
+        ledger_tag_graphics_footprint=12 * _GB,
+        ledger_tag_graphics_footprint_compressed=6 * _GB,
+    )
+    sample = MagicMock(return_value=info)
+    monkeypatch.setattr(proc_memory, "_read_task_vm_info", sample)
+    monkeypatch.setattr(
+        sched_mod, "get_non_graphics_footprint", proc_memory.get_non_graphics_footprint
+    )
+    assert Scheduler._chunk_memory_sample()[2] == 2 * _GB
+    sample.assert_called_once_with()
 
 
 def test_prefill_reserve_releases_a_pool_that_blocks_it():
