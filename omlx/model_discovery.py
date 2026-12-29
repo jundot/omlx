@@ -1143,11 +1143,8 @@ def _read_model_context_length(model_path: Path) -> int | None:
                 else None
             )
             if type(max_input) is int and max_input > 0:
-                for key in _CONTEXT_LENGTH_KEYS:
-                    value = model_config.get(key)
-                    if isinstance(value, int) and value > 0:
-                        return min(value, max_input)
-                return max_input
+                declared = model_config.get("max_position_embeddings")
+                return min(declared or max_input, max_input)
 
         for key in _CONTEXT_LENGTH_KEYS:
             value = model_config.get(key)

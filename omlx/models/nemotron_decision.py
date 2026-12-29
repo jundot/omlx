@@ -18,7 +18,6 @@ from typing import Any, TypeGuard
 
 import mlx.core as mx
 import numpy as np
-from mlx_lm.models.ministral3 import _get_llama_4_attn_scale
 
 from ..model_discovery import NEMOTRON_DECISION_CONFIG, NEMOTRON_DECISION_TEMPLATE
 from ..utils.model_loading import (
@@ -197,23 +196,17 @@ def normalize_question(
     label_ids: dict[str, int],
 ) -> NemotronQuestion:
     """Validate one System One question against the checkpoint rules."""
-    if not isinstance(question_id, str) or not question_id:
+    if not question_id:
         raise DecisionRequestError("question id must be a nonempty string")
-    if not isinstance(question, dict):
-        raise DecisionRequestError(f"questions.{question_id}: must be an object")
     kind = question.get("type")
     if kind not in QUESTION_KINDS:
         raise DecisionRequestError(
             f"questions.{question_id}: unsupported type {kind!r} "
             "(choice, noul or score)"
         )
-    if "instructions" not in question:
+    instructions = question.get("instructions")
+    if instructions is None:
         raise DecisionRequestError(f"questions.{question_id}: instructions is required")
-    if set(question) - {"type", "instructions", "criteria"}:
-        raise DecisionRequestError(
-            f"questions.{question_id}: unsupported question fields"
-        )
-    instructions = question["instructions"]
     check_json(instructions, f"questions.{question_id}.instructions")
     criteria = question.get("criteria")
     if criteria is not None:
@@ -234,11 +227,7 @@ def normalize_question(
             given.get("true", DEFAULT_NOUL_DESCRIPTIONS["true"]),
         ]
     elif kind == "choice":
-        if (
-            not isinstance(criteria, dict)
-            or len(criteria) < 2
-            or any(not isinstance(key, str) or not key for key in criteria)
-        ):
+        if not isinstance(criteria, dict) or len(criteria) < 2 or "" in criteria:
             raise DecisionRequestError(
                 f"questions.{question_id}: choice criteria must contain at least "
                 "two named options"
@@ -298,21 +287,12 @@ def encode_request(
     """Validate and tokenize one request in ``state_sees_own_question`` layout."""
     if request.get("images") or request.get("videos"):
         raise DecisionRequestError("this model does not take images or videos")
-    if "assets" in request and (
-        not isinstance(request["assets"], dict) or request["assets"]
-    ):
-        raise DecisionRequestError("assets must be an empty object")
-    if "state" not in request or request["state"] is None:
-        raise DecisionRequestError("state is required")
     state = request["state"]
     check_json(state, "state")
-    questions = request.get("questions")
-    if (
-        not isinstance(questions, dict)
-        or not 1 <= len(questions) <= config.max_questions
-    ):
+    questions = request["questions"]
+    if len(questions) > config.max_questions:
         raise DecisionRequestError(
-            f"questions must contain 1 to {config.max_questions} named questions"
+            f"questions must contain at most {config.max_questions} named questions"
         )
 
     limit = (
@@ -324,7 +304,6 @@ def encode_request(
     separator = config.state_end_token_id
     state_ids: list[int] = []
     if separator is not None:
-        # Leave the outer JSON object open so each question appends cleanly.
         state_json = json.dumps({"state": state}, ensure_ascii=False)[:-1]
         state_ids = _render_part(tokenizer, template, state_json, "state")
         if separator in state_ids or readout_id in state_ids:
@@ -410,8 +389,6 @@ class NemotronDecisionModel:
         self._config: NemotronConfig
         self._template = ""
         self._label_ids: dict[str, int] = {}
-        self._attn_scale_beta = 0.0
-        self._orig_max_pos = DEFAULT_MAX_INPUT_TOKENS
         self._max_positions: int | None = None
 
     def load(self) -> None:
@@ -443,7 +420,6 @@ class NemotronDecisionModel:
                         f"decision token id {token_id} is outside vocab_size "
                         f"{vocab_size}"
                     )
-        rope = model_config.get("rope_parameters") or {}
         max_positions = model_config.get("max_position_embeddings")
         self.model = model
         self._text_model = model.model
@@ -453,13 +429,6 @@ class NemotronDecisionModel:
         self._config = config
         self._template = template
         self._label_ids = label_ids
-        self._attn_scale_beta = float(rope.get("llama_4_scaling_beta", 0.0))
-        self._orig_max_pos = int(
-            rope.get(
-                "original_max_position_embeddings",
-                max_positions or DEFAULT_MAX_INPUT_TOKENS,
-            )
-        )
         self._max_positions = int(max_positions) if max_positions else None
 
     def close(self) -> None:
@@ -490,14 +459,11 @@ class NemotronDecisionModel:
         for seq in plan.sequences:
             length = len(seq.ids)
             hidden = self._text_model.embed_tokens(mx.array(seq.ids)[None])
-            attn_scale = _get_llama_4_attn_scale(
-                length, 0, self._attn_scale_beta, self._orig_max_pos
-            ).astype(hidden.dtype)
             done = 0
             while done < depth:
                 end = min(depth, done + max(1, chunk_size() * depth // length))
                 for layer in layers[done:end]:
-                    hidden = layer(hidden, attn_scale, None, None)
+                    hidden = layer(hidden, mask=None)
                 mx.eval(hidden)
                 yield length * end // depth - length * done // depth
                 done = end
@@ -508,9 +474,6 @@ class NemotronDecisionModel:
             ).astype(mx.float32)
             temp = self._config.temperature[seq.question.kind]
             probs = mx.softmax((last_hidden @ rows.T) / temp, axis=-1)
-            mx.eval(probs)
-            answers[seq.question.id] = format_answer(
-                seq.question, [float(p) for p in np.asarray(probs)]
-            )
+            answers[seq.question.id] = format_answer(seq.question, probs.tolist())
             input_tokens += length
         return {"answers": answers, "input_tokens": input_tokens}

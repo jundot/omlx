@@ -9830,7 +9830,7 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
     block-level sensitivity forwards.
 
     ``noncausal`` drops every mask, for models that read whole prompts with
-    non-causal attention (Decision 3.0, Nemotron 3.5 Decision).
+    non-causal attention (Decision 3.0).
 
     DeepSeek V4 blocks run on a 4D hidden (B, S, hc_mult, hidden), take a
     window-limited array mask, need the real token ids as their 4th
