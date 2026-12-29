@@ -135,6 +135,7 @@ def _sample(
     logits: torch.Tensor,
     params: SamplingParams,
     recent: list[int],
+    output: list[int],
     generator: torch.Generator | None,
 ) -> int:
     logits = logits.float()
@@ -148,10 +149,8 @@ def _sample(
             selected * params.repetition_penalty,
             selected / params.repetition_penalty,
         )
-    if params.presence_penalty != 0.0:
-        logits[
-            torch.tensor(recent[-20:], device=logits.device)
-        ] -= params.presence_penalty
+    if output and params.presence_penalty != 0.0:
+        logits[torch.tensor(output, device=logits.device)] -= params.presence_penalty
     if params.frequency_penalty != 0.0:
         ids = torch.tensor(recent[-20:], device=logits.device)
         logits.index_add_(
@@ -877,6 +876,7 @@ class _TorchRunner:
             logits,
             request.sampling_params,
             (request.prompt_token_ids[-window:] + seq.sampled[-window:])[-window:],
+            seq.sampled,
             seq.generator,
         )
         seq.sampled.append(token)
