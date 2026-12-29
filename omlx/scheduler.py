@@ -156,6 +156,7 @@ from .utils.proc_memory import (
 from .utils.sampling import (
     make_logit_bias_processor,
     make_no_repeat_ngram_processor,
+    make_presence_penalty_processor,
     seed_request_stream,
     select_logprobs,
 )
@@ -4279,11 +4280,6 @@ class Scheduler:
             repetition_penalty=(
                 sampling_params.repetition_penalty
                 if sampling_params.repetition_penalty != 1.0
-                else None
-            ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
                 else None
             ),
             frequency_penalty=(
@@ -9395,11 +9391,6 @@ class Scheduler:
                 if sampling_params.repetition_penalty != 1.0
                 else None
             ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
-                else None
-            ),
             frequency_penalty=(
                 sampling_params.frequency_penalty
                 if sampling_params.frequency_penalty != 0.0
@@ -9411,6 +9402,13 @@ class Scheduler:
                 else {}
             ),
         )
+        if sampling_params.presence_penalty:
+            logits_processors.append(
+                make_presence_penalty_processor(
+                    sampling_params.presence_penalty,
+                    len(getattr(request, "prompt_token_ids", None) or ()),
+                )
+            )
         if sampling_params.no_repeat_ngram_size:
             logits_processors.append(
                 make_no_repeat_ngram_processor(
