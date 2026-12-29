@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import pytest
+from fastapi import HTTPException
 
 import omlx.engine_pool as engine_pool_module
 from omlx.engine.batched import BatchedEngine
@@ -38,6 +39,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     Qwen4ExpResidencyEstimate,
 )
 from omlx.scheduler import PrefillEvictionRequest, SchedulerConfig
+from omlx.server import _load_or_wait
 from tests.test_cluster_engine_pool import _deployment
 
 
@@ -4146,6 +4148,32 @@ class TestSingleModelMode:
 
         assert expired == ["model-a"]
         assert pool.get_loaded_model_ids() == ["model-b"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_gone", [False, True])
+    async def test_request_waits_for_busy_model_unless_client_left(
+        self, pool, client_gone
+    ):
+        for entry in pool._entries.values():
+            entry.estimated_size = 3 * 1024**3 // 2
+        pool._get_final_ceiling = lambda: 2 * 1024**3
+        request = MagicMock()
+        request.is_disconnected = AsyncMock(return_value=False)
+        _, create_engine = self._engine_factory()
+        with (
+            patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine),
+            patch("omlx.engine_pool._settled_phys_footprint", return_value=0),
+        ):
+            async with pool.acquire("model-a"):
+                load = asyncio.create_task(_load_or_wait(pool, "model-b", request))
+                await asyncio.wait({load}, timeout=0.3)
+                assert not load.done()
+                assert pool.get_loaded_model_ids() == ["model-a"]
+                request.is_disconnected.return_value = client_gone
+            await asyncio.wait({load}, timeout=5)
+
+        assert isinstance(load.exception(), HTTPException) is client_gone
+        assert pool.get_loaded_model_ids() == ["model-a" if client_gone else "model-b"]
 
 
 class TestEnginePoolTTL:

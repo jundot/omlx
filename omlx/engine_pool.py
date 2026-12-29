@@ -3602,6 +3602,13 @@ class EnginePool:
         candidates.sort()  # Sort by last_access (oldest first)
         return candidates[0][1]
 
+    def single_model_swap_pending(self, model_id: str) -> bool:
+        return self.single_model_mode and any(
+            e.engine is not None and not e.is_pinned and self._entry_is_busy(e)
+            for mid, e in self._entries.items()
+            if mid != model_id
+        )
+
     async def _unload_idle_models_except(self, model_id: str) -> list[str]:
         unloaded = []
         while (victim := self._find_lru_victim(exclude_model_id=model_id)) is not None:
