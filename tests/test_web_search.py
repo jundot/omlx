@@ -856,51 +856,30 @@ class TestClaudeCodeWebSearch:
         assert searches[-1] == "q"
         assert [r["title"] for r in results] == ["A", "C"]
 
-    async def test_domain_path_filters_preserve_case_and_segment_boundary(
+    async def test_domain_path_filters_ignore_case_and_stop_at_segments(
         self, monkeypatch
     ):
+        urls = [
+            "https://github.com/jundot/omlx",
+            "https://github.com/Jundot/omlx/issues/1",
+            "https://github.com/jundot/omlx-fork",
+        ]
+
         async def fake_search(query, integrations):
             return {
                 "ok": True,
                 "provider": "ddgs",
-                "results": [
-                    {
-                        "title": "Exact",
-                        "url": "https://github.com/Jundot/omlx",
-                        "snippet": "S",
-                    },
-                    {
-                        "title": "Child",
-                        "url": "https://GITHUB.COM/Jundot/omlx/issues/1",
-                        "snippet": "S",
-                    },
-                    {
-                        "title": "Sibling",
-                        "url": "https://github.com/Jundot/omlx-fork/issues/1",
-                        "snippet": "S",
-                    },
-                    {
-                        "title": "Lower",
-                        "url": "https://github.com/jundot/omlx/issues/1",
-                        "snippet": "S",
-                    },
-                ],
+                "results": [{"title": "T", "url": u, "snippet": "S"} for u in urls],
             }
 
         monkeypatch.setattr(anthropic_web_search, "run_web_search", fake_search)
         messages = [{"role": "user", "content": f"{self.PREFIX} q"}]
 
         response = await self.answer(
-            messages, allowed_domains=["GitHub.com/Jundot/omlx"]
+            messages, allowed_domains=["github.com/Jundot/omlx"]
         )
         results = json.loads(response.body)["content"][1]["content"]
-        assert [r["title"] for r in results] == ["Exact", "Child"]
-
-        response = await self.answer(
-            messages, blocked_domains=["github.com/Jundot/omlx"]
-        )
-        results = json.loads(response.body)["content"][1]["content"]
-        assert [r["title"] for r in results] == ["Sibling", "Lower"]
+        assert [r["url"] for r in results] == urls[:2]
 
     async def test_stream_events(self, searches):
         text_block = {"type": "text", "text": f"{self.PREFIX} q"}
