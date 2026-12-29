@@ -188,7 +188,6 @@ _MUSE_CONTEXT = 1048576
 _MUSE_TEXT_TYPE = "muse_glimmer_text"
 _NEMOCHONK_FAMILY = "NemoChonk-Nano-95B-A7B"
 _NEMOCHONK_CONTEXT = 1048576
-# The draft counts the mixers (40) and feed-forward blocks (32) as layers.
 _NEMOCHONK_DRAFT_TARGET_LAYERS = 72
 SPLASH_INSTALL_HINT = (
     "Splash is not installed: brew install incoai/tap/splash (M3 or later), "
@@ -329,8 +328,6 @@ _NATIVE_CONTEXT_FAMILIES = frozenset(
 )
 _OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY, _NEMOCHONK_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
-# Splash keeps part of their experts on the SSD, so the size of the weights does
-# not tell whether a context fits.
 EXPERT_STREAM_FAMILIES = frozenset({_NEMOCHONK_FAMILY})
 _OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
@@ -972,7 +969,6 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
-    # Indexer keys are int8 with a 4-byte scale in every KV format.
     index_dim = text.get("index_head_dim")
     index = layers * (index_dim + 4) if index_dim else 0
     if kv_format == "bf16":

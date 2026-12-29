@@ -952,7 +952,6 @@ class TestGguf:
             == "tlwu/NemoChonk-Nano-95B-A7B-DFlash2"
         )
 
-        # What Splash 1.9.3 plans per token: 8 of the 40 layers hold KV.
         estimate = splash_memory_estimate(folder, draft, 1, "int8", "1.9.3")
         longer = splash_memory_estimate(folder, draft, 1025, "int8", "1.9.3")
         assert longer - estimate == 1024 * 5216
@@ -3161,7 +3160,6 @@ class TestProcessMemory:
             engine.process_memory_bytes()
             == (model / "model.safetensors").stat().st_size
         )
-        # Weights that stream from the SSD can be larger than the budget.
         engine._options = SplashOptions(max_memory_bytes=250)
         assert engine.process_memory_bytes() == 250
 

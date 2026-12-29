@@ -555,7 +555,6 @@ def derive_config(
             for slides in pattern[:layers]
         ]
     if arch == "nemochonk":
-        # The recurrent layers state 0 KV heads and hold no KV.
         kv_heads = metadata.get(f"{arch}.attention.head_count_kv")
         if isinstance(kv_heads, list) and len(kv_heads) >= layers:
             kv_heads = kv_heads[:layers]

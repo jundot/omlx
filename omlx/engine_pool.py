@@ -2654,7 +2654,6 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        # The engine reads Splash's refusal of a context from the log.
         splash_decides = (
             target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
         )
