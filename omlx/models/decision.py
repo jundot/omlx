@@ -90,6 +90,54 @@ def image_digest(pixel_values: np.ndarray, image_grid_thw: np.ndarray) -> bytes:
     return digest.digest()
 
 
+def clone_cache(cache: list, batch_size: int = 1) -> list:
+    """Return a mutable copy of layer caches trimmed to their filled offset."""
+    cloned = []
+    for layer_cache in cache:
+        cls = type(layer_cache)
+        if hasattr(layer_cache, "keys") and hasattr(layer_cache, "offset"):
+            entry = cls()
+            if layer_cache.keys is not None:
+                k = layer_cache.keys[..., : layer_cache.offset, :]
+                v = layer_cache.values[..., : layer_cache.offset, :]
+                if batch_size > 1:
+                    k = mx.repeat(k, batch_size, axis=0)
+                    v = mx.repeat(v, batch_size, axis=0)
+                entry.keys = k
+                entry.values = v
+                entry.offset = layer_cache.offset
+            cloned.append(entry)
+        elif hasattr(layer_cache, "cache"):
+            entry = cls(len(layer_cache.cache))
+            entry.cache = [
+                None
+                if arr is None
+                else (mx.repeat(arr, batch_size, axis=0) if batch_size > 1 else arr)
+                for arr in layer_cache.cache
+            ]
+            cloned.append(entry)
+        else:
+            if batch_size != 1:
+                raise TypeError(f"unsupported batched cache layer: {cls.__name__}")
+            cloned.append(copy.deepcopy(layer_cache))
+    return cloned
+
+
+def cache_nbytes(cache: list) -> int:
+    """Return total tensor bytes held by layer caches."""
+    total = 0
+    for layer_cache in cache:
+        if hasattr(layer_cache, "keys") and hasattr(layer_cache, "offset"):
+            if layer_cache.keys is not None:
+                total += layer_cache.keys[..., : layer_cache.offset, :].nbytes
+                total += layer_cache.values[..., : layer_cache.offset, :].nbytes
+        elif hasattr(layer_cache, "cache"):
+            total += sum(arr.nbytes for arr in layer_cache.cache if arr is not None)
+        else:
+            total += getattr(layer_cache, "nbytes", 0)
+    return total
+
+
 @dataclass
 class Prefix:
     """A prefilled prompt prefix that one request continues from."""
@@ -275,12 +323,19 @@ class DecisionBackbone:
         self, ids: np.ndarray, last_position: mx.array | None
     ) -> tuple[mx.array, mx.array | None]:
         """Embed text that follows a prefilled prefix ending at ``last_position``."""
-        embeds = self._text_model.embed_tokens(mx.array(ids)[None])
+        return self.embed_continuations(ids[None], last_position)
+
+    def embed_continuations(
+        self, ids: np.ndarray, last_position: mx.array | None
+    ) -> tuple[mx.array, mx.array | None]:
+        """Embed a ``(B, L)`` batch of text continuations after ``last_position``."""
+        embeds = self._text_model.embed_tokens(mx.array(ids))
         if last_position is None:
             return embeds, None
-        steps = mx.arange(1, len(ids) + 1, dtype=last_position.dtype)
-        positions = last_position[:, :, None] + steps[None, None, :]
-        return embeds, positions
+        batch_size, length = ids.shape
+        steps = mx.arange(1, length + 1, dtype=last_position.dtype)
+        base = mx.broadcast_to(last_position[:, :, None], (3, batch_size, 1))
+        return embeds, base + steps[None, None, :]
 
     def prefill(
         self,
@@ -315,6 +370,40 @@ class DecisionBackbone:
             yield end - start
             start = end
         return mx.concatenate(kept, axis=0) if keep_all else kept[-1][0]
+
+    def prefill_batched(
+        self,
+        ids: np.ndarray,
+        lengths: list[int],
+        embeds: mx.array,
+        positions: mx.array | None,
+        cache: list,
+        chunk_size: ChunkSize,
+    ) -> Generator[int, None, mx.array]:
+        """Run right-padded causal prefill for a ``(B, L)`` batch of continuations."""
+        tokens = mx.array(ids)
+        batch_size, total = ids.shape
+        final_rows: list[mx.array | None] = [None] * batch_size
+        start = 0
+        while start < total:
+            step = max(1, chunk_size() // batch_size)
+            end = min(total, start + step)
+            hidden = self._forward(
+                tokens[:, start:end],
+                embeds[:, start:end],
+                None if positions is None else positions[..., start:end],
+                cache,
+            )
+            to_eval: list[Any] = [[c.state for c in cache]]
+            for row, length in enumerate(lengths):
+                target = length - 1
+                if start <= target < end:
+                    final_rows[row] = hidden[row, target - start]
+                    to_eval.append(final_rows[row])
+            mx.eval(*to_eval)
+            yield sum(max(0, min(end, length) - start) for length in lengths)
+            start = end
+        return mx.stack(final_rows, axis=0)
 
     def prefill_prefix(
         self,

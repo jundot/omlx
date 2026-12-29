@@ -1969,3 +1969,92 @@ def test_nemotron_answers_match_a_forward_that_reads_every_token(tmp_path):
     )
     assert answers["severity"]["legend"] == {"0": "low", "1": "medium", "2": "high"}
     assert sum(model.run(plan, lambda: 1)) == result["input_tokens"]
+
+
+def test_openjev_batched_uneven_tails_match_sequential_and_skip_tiny_extension(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+    model._letter_weights = tiny_backbone.output_rows(
+        mx.array(model._letter_ids, dtype=mx.int32)
+    ).astype(mx.float32)
+
+    request = {
+        "state": {"ticket": "billing duplicate charge on card 4242"},
+        "questions": {
+            "q1": {"type": "noul", "instructions": "Does it mention a refund?"},
+            "q2": {
+                "type": "choice",
+                "instructions": "Does it belong to billing or infra or support?",
+                "criteria": {
+                    "billing": "Payments",
+                    "infra": "Servers and deploys",
+                    "support": "General account questions and onboarding",
+                },
+            },
+            "q3": {
+                "type": "score",
+                "instructions": "Does urgency look high?",
+                "criteria": ["low", "medium", "high"],
+            },
+        },
+    }
+
+    prefill_calls = []
+    batched_shapes = []
+    orig_prefill = tiny_backbone.prefill
+    orig_batched = tiny_backbone.prefill_batched
+
+    def track_prefill(ids, *args, **kwargs):
+        prefill_calls.append(len(ids))
+        return (yield from orig_prefill(ids, *args, **kwargs))
+
+    def track_batched(ids, *args, **kwargs):
+        batched_shapes.append(ids.shape)
+        return (yield from orig_batched(ids, *args, **kwargs))
+
+    monkeypatch.setattr(tiny_backbone, "prefill", track_prefill)
+    monkeypatch.setattr(tiny_backbone, "prefill_batched", track_batched)
+
+    batched = _drain(model.run(model.encode(request), lambda: 2048))
+    assert len(prefill_calls) == 1
+    assert len(batched_shapes) == 1 and batched_shapes[0][0] == 3
+
+    monkeypatch.setattr(model, "_prefill_shared_prefix", lambda *a: (yield from ()))
+    independent = _drain(model.run(model.encode(request), lambda: 2048))
+    a = _probabilities(batched["answers"])
+    b = _probabilities(independent["answers"])
+    assert a.keys() == b.keys()
+    assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
+
+
+def test_openjev_single_question_with_prefix_cache_does_not_split_tail(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+    request = {
+        "state": {"ticket": "charged twice"},
+        "questions": {"q": {"type": "noul", "instructions": "Is it urgent?"}},
+    }
+
+    _drain(model.run(model.encode(request), lambda: 2048))
+    batched_calls = []
+    orig_batched = tiny_backbone.prefill_batched
+
+    def track_batched(ids, *args, **kwargs):
+        batched_calls.append(ids.shape)
+        return (yield from orig_batched(ids, *args, **kwargs))
+
+    monkeypatch.setattr(tiny_backbone, "prefill_batched", track_batched)
+    warm = _drain(model.run(model.encode(request), lambda: 2048))
+    assert warm["cached_tokens"] > 0
+    assert len(batched_calls) == 1 and batched_calls[0][0] == 1
+    assert batched_calls[0][1] > 1
