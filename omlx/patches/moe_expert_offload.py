@@ -473,6 +473,10 @@ class ExpertCache:
             ]
             for name, specs in self._slot_specs.items()
         }
+        self._reset_routes()
+
+    def _reset_routes(self) -> None:
+        capacity = self.capacity
         self.slot_of: dict[int, int] = {}  # Expert id -> slot
         self.slot_expert = np.full(capacity, -1, dtype=np.int64)
         self.free = list(range(capacity))
@@ -785,6 +789,7 @@ class OffloadSwitchGLU(nn.Module):
     """SwitchGLU whose experts live in an :class:`ExpertCache`."""
 
     _verify_dtype = None
+    _shared_slots = False
 
     def __init__(
         self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
@@ -887,9 +892,15 @@ class OffloadSwitchGLU(nn.Module):
             and not do_sort
             and mx.default_device() == mx.gpu
         ):
-            slots = self._schedule_reads(indices, reads)
-            if slots is not None:
-                return self._masked_gather(x, indices, slots)
+            if self._shared_slots:
+                batch = self._start_reads(indices)
+                if batch is not None:
+                    self._finish_reads(*batch)
+                    return self._gather_slots(x, batch[0])
+            else:
+                slots = self._schedule_reads(indices, reads)
+                if slots is not None:
+                    return self._masked_gather(x, indices, slots)
         if (
             self._overlap
             and not c.warm
@@ -998,6 +1009,16 @@ class OffloadSwitchGLU(nn.Module):
         reads = moe_verify_gather.pending_reads.get()
         if reads is not None:
             reads.settle()
+        if not self._shared_slots:
+            return self._route(x, indices)
+        # Slot numbers are meaningful only within this layer. Finish all
+        # consumers before another layer overwrites the same buffers.
+        self.cache._reset_routes()
+        out = self._route(x, indices)
+        mx.eval(out)
+        return out
+
+    def _route(self, x: mx.array, indices: mx.array) -> mx.array:
         c = self.cache
         flat_i = indices.reshape(-1, indices.shape[-1])
         n_tok, k = flat_i.shape
@@ -1404,6 +1425,30 @@ def _configure_staging(store, counts):
         logger.warning("moe offload staging layout exceeds 128 MiB; using bytes")
 
 
+def _share_verify_slots(layers) -> int:
+    first = layers[0].cache
+    # A two-row batch of full verification windows must fit before a gather.
+    slots = min(first.n_experts, 2 * moe_verify_gather.MAX_ROWS * first.floor)
+    original = len(layers) * first.floor
+    if original <= slots or any(
+        layer.cache._slot_specs != first._slot_specs
+        or layer.cache.qparams != first.qparams
+        or layer.cache.n_experts != first.n_experts
+        for layer in layers
+    ):
+        return 0
+
+    first._allocate(slots)
+    for layer in layers:
+        c = layer.cache
+        c.full_capacity = c.capacity = c.floor = slots
+        c.resident = first.resident
+        c._reset_routes()
+        layer._shared_slots = True
+    logger.info("Qwen4 sharing %d expert slots across %d layers", slots, len(layers))
+    return (original - slots) * first.expert_bytes
+
+
 def apply_moe_expert_offload(
     model,
     model_path: str | Path,
@@ -1508,6 +1553,7 @@ def apply_moe_expert_offload(
         wrapped += apply_inkling2_moe_expert_offload(
             model, model_dir, resident_fraction
         )
+    shared_layers = []
     total_bytes = resident_bytes = 0
     staging_requested = (
         is_qwen4_exp_model_type(kind)
@@ -1547,6 +1593,8 @@ def apply_moe_expert_offload(
         total_bytes += layer_bytes
         resident_bytes += layer_bytes * capacity // n_experts
         new = OffloadSwitchGLU(glu, capacity, view, minimum)
+        if kind == "qwen4_moe" and capacity == minimum and not view._per_expert:
+            shared_layers.append(new)
         # Keep children the model reads beside the projections (mlx-lm's Muse
         # Spark holds its post-expert norm on the experts module).
         for name, child in glu.children().items():
@@ -1567,6 +1615,9 @@ def apply_moe_expert_offload(
     if layout and wrapped != len(layout):
         raise ValueError("Not all oQh expert layers were bound to offload slots")
     _configure_staging(store, staging_sizes)
+
+    if shared_layers:
+        resident_bytes -= _share_verify_slots(shared_layers)
 
     if total_bytes:
         logger.info(

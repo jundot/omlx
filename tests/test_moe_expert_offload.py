@@ -1682,6 +1682,32 @@ def test_mtp_resident_keeps_native_head_unwrapped(tmp_path, mtp_resident):
     assert (priced > streamed) is mtp_resident
 
 
+@pytest.mark.parametrize("verify", [False, True])
+def test_qwen4_shared_slots_do_not_reuse_another_layers_routes(tmp_path, verify):
+    glus = []
+    tensors = {}
+    for i in range(5):
+        glu = SwitchGLU(512, 320, E)
+        glu.set_dtype(mx.bfloat16)
+        nn.quantize(glu, group_size=64, bits=4)
+        glus.append(glu)
+        tensors.update(_glu_tensors(glu, f"layers.{i}.experts.switch_glu"))
+    model = _MiniMoE(glus)
+    _save_checkpoint(tmp_path, tensors)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    assert apply_moe_expert_offload(model, tmp_path, 8 / E) == len(glus)
+    caches = moe_offload_caches(model)
+    assert len({id(c.resident) for c in caches}) == 1
+    assert release_moe_offload_slots(caches) == 0
+    offload_module.materialize_offload_state(model)
+    x = mx.random.normal((1, 3, 512)).astype(mx.bfloat16)
+    ids = mx.array([[[2, 3], [4, 2], [3, 4]]], dtype=mx.uint32)
+    with moe_verify_gather.read_scope(verify):
+        outputs = [model.layers[i].experts.switch_glu(x, ids) for i in (0, 1, 0)]
+    for i, actual in zip((0, 1, 0), outputs):
+        assert mx.array_equal(actual, glus[i](x, ids)).item()
+
+
 def _offloaded_switch(tmp_path, glu, fraction):
     _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
     model = _MiniMoE([glu])

@@ -118,6 +118,14 @@ In decode, a slow read no longer leaves the GPU idle. The routing readback class
 
 The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, and `flint` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
 
+At the minimum residency, Qwen4 (`qwen4_moe`) can share one temporary table
+across layers with matching stacked expert layouts. For 40 layers routing
+8 of 256 experts, the table has 128 slots instead of 40 separate sets of 8.
+It can hold two full verification windows at once. Routes stay local to each
+layer and the next layer reloads its own weights, so reported hit rates can
+fall and cold storage can cost more reads. Admission still budgets the
+per-layer minimum. Higher residency keeps the per-layer caches.
+
 For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini and RecursiveSI Flint. The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
 
 Each trellis slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
