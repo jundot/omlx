@@ -4968,6 +4968,44 @@ async def test_qwen_length_cut_call_reports_length(api, raw, calls):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("value", ["a <think>b</think> c", "split('</think>')"])
+async def test_think_tags_in_closed_call_reach_arguments_once(api, value):
+    raw = f"<think>Plan.</think>{_RECOVERY_CALL.replace('hello', value)}"
+    events = await _recovery_stream(raw, api)
+
+    calls = _recovery_calls(events, api)
+    assert [json.loads(call["arguments"]) for call in calls] == [{"content": value}]
+
+
+_CUT_CALL = "<tool_call><function=write><parameter=content>hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thought,deltas",
+    [
+        (
+            "I forgot </parameter></function></tool_call> there.</think>",
+            ["I ", "forgot </parameter>", "</function></tool_cal", "l> there."],
+        ),
+        ("Let me think again about it.", ["Le", "t me think again abo", "ut it."]),
+    ],
+    ids=["quotes_closers", "never_closed"],
+)
+async def test_thinking_in_cut_call_streams_as_reasoning(thought, deltas):
+    events = await _recovery_stream(f"{_CUT_CALL}<think>{thought}", chunk_size=20)
+
+    assert not _recovery_calls(events, "chat")
+    assert [
+        choice["delta"]["reasoning_content"]
+        for event in events
+        for choice in event.get("choices", [])
+        if choice["delta"].get("reasoning_content")
+    ] == deltas
+
+
+@pytest.mark.asyncio
 async def test_qwen_closed_envelope_with_unclosed_parameter_never_emits_call():
     events = await _recovery_stream(
         "<tool_call><function=write><parameter=content>cut</function></tool_call>"
@@ -5359,6 +5397,20 @@ _NONSTREAM_RECOVERY_REQUESTS = {
         ],
     },
 }
+
+
+def test_nonstream_thinking_after_cut_call_stays_reasoning(monkeypatch):
+    path = "/v1/chat/completions"
+    raw = f"<think>Plan.</think>{_CUT_CALL}<think>Retry.</think>{_RECOVERY_CALL}"
+    client = _nonstream_tool_call_client(monkeypatch, raw)
+    response = client.post(path, json=_NONSTREAM_RECOVERY_REQUESTS[path])
+    client.close()
+
+    message = response.json()["choices"][0]["message"]
+    assert message["reasoning_content"] == "Plan.\nRetry."
+    assert [
+        json.loads(call["function"]["arguments"]) for call in message["tool_calls"]
+    ] == [{"content": f"hello{_CUT_CALL}"}]
 
 
 @pytest.mark.parametrize("path", list(_NONSTREAM_RECOVERY_REQUESTS))

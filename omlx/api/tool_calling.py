@@ -33,7 +33,11 @@ from jsonschema.exceptions import UndefinedTypeCheck
 
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
-from .thinking import extract_thinking, leading_thinking_only, strip_thinking_blocks
+from .thinking import (
+    extract_thinking,
+    leading_thinking_only,
+    normalize_think_tags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -714,10 +718,6 @@ def _quoted_tool_call_end(text: str, index: int) -> int | None:
         return None
     end = _quoted_tool_call_stretch(text, start)[0]
     return None if end is None or end < 0 else end
-
-
-# An opener with no payload character before a think tag is quoted in prose.
-_QUOTED_OPENER_RE = re.compile(r"[^<{\[(=]*</?think>")
 
 
 def _next_call_opener(text: str, pos: int) -> re.Match[str] | None:
@@ -2317,11 +2317,13 @@ def _parse_tool_calls_impl(
     # Remove thinking tags if present (reasoning models)
     if leading_thinking_only(tokenizer):
         # Only a leading block is thinking; later tags are answer text.
-        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
-    else:
-        cleaned_text = strip_thinking_blocks(
-            cleaned_text, ToolCallStreamFilter(tokenizer, tools=tools)
-        ).strip()
+        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1]
+    elif "<think>" in cleaned_text:
+        cleaned_text = mask_call_think_tags(cleaned_text, tokenizer, tools)
+        cleaned_text = re.sub(
+            r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
+        ).replace(_MASKED_LT, "<")
+    cleaned_text = cleaned_text.strip()
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
@@ -3299,63 +3301,6 @@ class ToolCallStreamFilter:
             or self._suppressing_until is not None
             or self._ifm_pending_parts is not None
         )
-
-    @property
-    def in_call(self) -> bool:
-        """Whether the text fed so far left a tool call open."""
-        if self._suppressing_until == "__suppress_permanently__":
-            return False
-        return bool(
-            self._suppressing_until is not None
-            or self._ifm_pending_parts is not None
-            or self._bracket_args_open_re.match(self._buffer)
-        )
-
-    def quotes_opener(self, tag: str) -> bool:
-        """Whether ``tag``, coming next, shows the open call to be quoted prose."""
-        if self._suppressing_until is None:
-            return False
-        head = "".join(self._pending_envelope_parts) + self._buffer + tag
-        return bool(_QUOTED_OPENER_RE.match(head, len(self._pending_start_marker)))
-
-    def call_spans(self, text: str) -> Iterator[tuple[int, int]]:
-        """Yield the span of each complete tool call outside a think block."""
-        cache: dict[Any, Any] = {}
-        pos = 0
-        while found := self._find_start_envelope(text, pos, cache):
-            index, consume_len, close = found
-            start = index + consume_len
-            thought = text.find("<think>", pos, index)
-            if thought >= 0 and (closed := text.find("</think>", thought)) >= 0:
-                pos = closed + len("</think>")
-                continue
-            if _QUOTED_OPENER_RE.match(text, start):
-                pos = start
-                continue
-            if close == "__suppress_permanently__":
-                return
-            if close is None:
-                end = start
-            elif close == _XML_FUNCTION_CLOSE:
-                end = _naked_function_end(text, start)
-            else:
-                span = _find_marker_span_end(text, start, close)
-                end = span and span[1]
-            # Stop at the first unclosed call, so many openers stay linear.
-            if end is None:
-                return
-            # With no <think> in sight, "</think>" followed by the same opener
-            # means the first one was only mentioned in reasoning.
-            closed = text.find("</think>", start, end)
-            if (
-                closed >= 0
-                and text.find("<think>", 0, index) < 0
-                and text.find(text[index:start], closed, end) >= 0
-            ):
-                pos = start
-                continue
-            yield index, end
-            pos = end
 
     @property
     def call_markup_seen(self) -> bool:
@@ -4373,6 +4318,96 @@ class ToolCallStreamFilter:
             if close in buf:
                 buf = buf.replace(close, "")
         return recovered + buf
+
+
+_THINK_TAG_RE = re.compile(r"<(/?)think>")
+_INNER_CALL_HEAD_RE = re.compile(r"\s*<(?:function|invoke)\b")
+# A private-use character stays valid inside a JSON string.
+_MASKED_LT = "<\ue000"
+
+
+def mask_call_think_tags(
+    text: str, tokenizer: Any, tools: list | None, *, truncated: bool = False
+) -> str:
+    """Mask the think tags that can only be argument text of a closed call.
+
+    Stops at the first call that can be read another way.
+    """
+    if not tools or not _THINK_TAG_RE.search(text):
+        return text
+    calls = ToolCallStreamFilter(tokenizer, tools=tools)
+    last_close = text.rfind("</think>")
+    cache: dict[Any, Any] = {}
+    parts: list[str] = []
+    copied = pos = 0
+    first_call = len(text)
+    while found := calls._find_start_envelope(text, pos, cache):
+        index, consume_len, close = found
+        thought = text.find("<think>", pos, index)
+        if 0 <= thought < last_close:
+            pos = text.find("</think>", thought) + len("</think>")
+            continue
+        start = index + consume_len
+        span: tuple[int, int] | None
+        if close is None:
+            span = (start, start)
+        elif close == _XML_FUNCTION_CLOSE:
+            end = _naked_function_end(text, start)
+            span = None if end is None else (end - len(close), end)
+        else:
+            span = _find_marker_span_end(text, start, close)
+        if span is None:
+            break
+        payload_end, pos = span
+        first_call = min(first_call, index)
+        tags = list(_THINK_TAG_RE.finditer(text, index, pos))
+        if not tags:
+            continue
+        depth = 0
+        for match in tags:
+            depth = max(depth - 1, 0) if match[1] else depth + 1
+        if depth and (truncated or last_close >= pos):
+            break
+        head = _INNER_CALL_HEAD_RE.match(text, start)
+        nested = calls._find_start_envelope(text, head.end() if head else start, cache)
+        if nested and nested[0] < payload_end:
+            break
+        masked, count = _THINK_TAG_RE.subn(rf"{_MASKED_LT}\1think>", text[index:pos])
+        _, parsed = parse_tool_calls(masked, tokenizer, tools)
+        if count != sum(
+            call.function.arguments.count(_MASKED_LT) for call in parsed or ()
+        ):
+            break
+        parts += text[copied:index], masked
+        copied = pos
+    masked = "".join(parts) + text[copied:]
+    rest = re.sub(r"<think>.*?</think>", "", masked[first_call:], flags=re.DOTALL)
+    # An unpaired close tag may end reasoning that holds the first call.
+    return text if "</think>" in rest else masked
+
+
+def extract_thinking_outside_calls(
+    text: str,
+    tokenizer: Any,
+    tools: list | None,
+    *,
+    truncated: bool = False,
+    start_in_thinking: bool = False,
+    leading_only: bool = False,
+) -> tuple[str, str]:
+    """Run ``extract_thinking`` but keep think tags inside tool-call arguments."""
+    if not leading_only:
+        text = normalize_think_tags(text)
+        if start_in_thinking and not text.lstrip().startswith("<think>"):
+            text = "<think>" + text
+        text = mask_call_think_tags(text, tokenizer, tools, truncated=truncated)
+    thinking, content = extract_thinking(
+        text,
+        truncated=truncated,
+        start_in_thinking=start_in_thinking,
+        leading_only=leading_only,
+    )
+    return thinking.replace(_MASKED_LT, "<"), content.replace(_MASKED_LT, "<")
 
 
 def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:

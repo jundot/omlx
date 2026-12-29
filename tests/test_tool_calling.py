@@ -44,6 +44,7 @@ from omlx.api.tool_calling import (
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
     extract_json_from_text,
+    extract_thinking_outside_calls,
     extract_tool_calls_with_thinking,
     format_tool_call_for_message,
     parse_json_output,
@@ -5432,6 +5433,60 @@ def test_final_qwen_recovery_requires_complete_schema_valid_arguments(
     result = extract_tool_calls_with_thinking("", raw, tok, tools, finish_reason="stop")
     assert not result.tool_calls
     assert result.parse_errors == ("malformed",)
+
+
+def test_think_tags_in_closed_call_arguments_are_not_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = SimpleNamespace(has_tool_calling=False)
+    value = 'x = t.split("</think>")\nA = "<think></think></tool_call>"'
+    body = json.dumps({"name": "write", "arguments": {"content": value}})
+    call = f"<tool_call>\n{body}\n</tool_call>"
+
+    thinking, content = extract_thinking_outside_calls(
+        f"<think>plan <tool_call></think>{call}", tok, tools
+    )
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert (thinking, content) == ("plan <tool_call>", call)
+    assert json.loads(calls[0].function.arguments) == {"content": value}
+
+
+_WRITE_OPEN = "<tool_call><function=write><parameter=content>"
+_WRITE_CLOSE = "</parameter></function></tool_call>"
+
+
+@pytest.mark.parametrize(
+    "raw,reasoning,contents",
+    [
+        (
+            f"{_WRITE_OPEN}a<think>b</think>c{_WRITE_CLOSE} d</think>"
+            f"{_WRITE_OPEN}e{_WRITE_CLOSE}",
+            "b",
+            ["ac", "e"],
+        ),
+        (
+            f"{_WRITE_OPEN}a</think>b{_WRITE_CLOSE} c</think>"
+            f"{_WRITE_OPEN}d{_WRITE_CLOSE}",
+            f"{_WRITE_OPEN}a",
+            ["d"],
+        ),
+        (
+            f"{_WRITE_OPEN}a<think>b{_WRITE_OPEN}c</think>d{_WRITE_CLOSE}",
+            f"b{_WRITE_OPEN}c",
+            ["ad"],
+        ),
+    ],
+    ids=["stray_close_after_call", "close_inside_and_after", "opener_in_thinking"],
+)
+def test_think_tags_in_ambiguous_calls_stay_reasoning(
+    final_qwen_parser, raw, reasoning, contents
+):
+    tok, tools = final_qwen_parser
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == reasoning
+    assert [json.loads(c.function.arguments)["content"] for c in calls] == contents
 
 
 _JSON_CALL = '<tool_call>{"name": "write", "arguments": {}}</tool_call>'

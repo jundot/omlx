@@ -210,7 +210,9 @@ from .api.tool_calling import (
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
+    extract_thinking_outside_calls,
     extract_tool_calls_with_thinking,
+    mask_call_think_tags,
     parse_json_output,
     parse_qwen_tool_calls,
     restore_gemma4_param_names,
@@ -5738,10 +5740,11 @@ async def create_chat_completion(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                tools_for_template,
                 leading_only=_leading_thinking_only(engine),
-                calls=_tool_call_filter(engine.tokenizer, tools_for_template),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
@@ -6940,12 +6943,13 @@ def _nonstream_recovery_text(
         return None, False
     # Judge the text the stream filter would see, before special tokens are
     # cleaned out of it.
-    _, generated = extract_thinking(
+    _, generated = extract_thinking_outside_calls(
         output.text or "",
+        tokenizer,
+        tools,
         truncated=output.finish_reason == "length",
         start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
-        calls=_tool_call_filter(tokenizer, tools),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
     probe.feed(generated)
@@ -6958,13 +6962,6 @@ def _nonstream_recovery_text(
     if recovered:
         return raw_text, False
     return None, False
-
-
-def _tool_call_filter(tokenizer: object, tools: object) -> ToolCallStreamFilter | None:
-    if not tools:
-        return None
-    calls = ToolCallStreamFilter(tokenizer, tools=tools)
-    return calls if calls.active else None
 
 
 def _registered_tool_names(tools: object) -> set[str]:
@@ -7093,9 +7090,7 @@ async def stream_chat_completion(
         logger.debug("Could not detect chat stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
     thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking,
-        leading_only=leading_only,
-        calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
+        start_in_thinking=start_in_thinking, leading_only=leading_only
     )
 
     def mark_visible_delta() -> None:
@@ -7299,7 +7294,16 @@ async def stream_chat_completion(
                             yield event
                             continue
 
-                        if segment.kind != "envelope":
+                        # The live parser cuts think tags out of arguments.
+                        if segment.kind != "envelope" or (
+                            segment.text not in accumulated_text
+                            and mask_call_think_tags(
+                                accumulated_text,
+                                engine.tokenizer,
+                                kwargs.get("tools"),
+                            )
+                            != accumulated_text
+                        ):
                             stream_tool_sequence_safe = False
                             continue
                         _, completed_calls, _ = parse_qwen_tool_calls(
@@ -7456,10 +7460,11 @@ async def stream_chat_completion(
     elif has_tools:
         # Separate thinking from content, then parse tool calls from content
         # (falls back to thinking content for small models)
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            kwargs.get("tools"),
             leading_only=leading_only,
-            calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
         extraction = extract_tool_calls_with_thinking(
@@ -7831,9 +7836,7 @@ async def stream_anthropic_messages(
         logger.debug("Could not detect Anthropic stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
     thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking,
-        leading_only=leading_only,
-        calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
+        start_in_thinking=start_in_thinking, leading_only=leading_only
     )
     thinking_block_started = False
     text_block_started = False
@@ -8077,10 +8080,11 @@ async def stream_anthropic_messages(
     elif kwargs.get("tools"):
         # Non-Harmony: separate thinking, then parse tool calls from content
         # (falls back to thinking content for small models)
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            kwargs.get("tools"),
             leading_only=leading_only,
-            calls=_tool_call_filter(engine.tokenizer, kwargs.get("tools")),
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
         extraction = extract_tool_calls_with_thinking(
@@ -8669,10 +8673,11 @@ async def create_anthropic_message(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                internal_tools,
                 leading_only=_leading_thinking_only(engine),
-                calls=_tool_call_filter(engine.tokenizer, internal_tools),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
@@ -9533,10 +9538,11 @@ async def create_response(
 
             # Process output text
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                parser_tools,
                 leading_only=_leading_thinking_only(engine),
-                calls=_tool_call_filter(engine.tokenizer, parser_tools),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
                     engine, messages, chat_kwargs
@@ -9723,9 +9729,7 @@ async def stream_responses_api(
         logger.debug("Could not detect Responses stream thinking state: %s", exc)
     leading_only = _leading_thinking_only(engine)
     thinking_parser = ThinkingParser(
-        start_in_thinking=start_in_thinking,
-        leading_only=leading_only,
-        calls=_tool_call_filter(engine.tokenizer, parser_tools),
+        start_in_thinking=start_in_thinking, leading_only=leading_only
     )
     stream_state = stream_state or _ResponsesStreamState()
     seq = 0
@@ -10102,10 +10106,11 @@ async def stream_responses_api(
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
         cleaned_text = ""
     elif has_tools:
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            parser_tools,
             leading_only=leading_only,
-            calls=_tool_call_filter(engine.tokenizer, parser_tools),
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
         extraction = extract_tool_calls_with_thinking(
