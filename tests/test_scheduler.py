@@ -1224,6 +1224,38 @@ class TestSchedulerAddRequest:
         assert scheduler._should_defer_for_cache_freshness(request) is True
         future.result.assert_not_called()
 
+    def test_admission_freshness_gate_waits_for_extra_tail_of_longer_store(
+        self, mock_model, mock_tokenizer
+    ):
+        """A store that also writes the generation-prompt tail serves a next
+        turn that drops the reply's reasoning; the wait must cover that tail."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.config.paged_cache_block_size = 2048
+        scheduler._boundary_snapshot_required = True
+        prompt = list(range(334)) + list(range(10**6, 10**6 + 72))
+
+        future = MagicMock()
+        future.done.return_value = False
+        scheduler._inflight_store_futures["req-prev"] = future
+        scheduler._inflight_store_info["req-prev"] = (
+            scheduler_module._InflightStoreInfo(
+                tokens=list(range(393)), extra_tail_len=332
+            )
+        )
+
+        request = Request(
+            request_id="req-next",
+            prompt=prompt,
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+
+        scheduler.add_request(request)
+
+        assert scheduler._should_defer_for_cache_freshness(request) is True
+        assert request.request_id in scheduler._cache_freshness_waits
+        future.result.assert_not_called()
+
     @pytest.mark.parametrize(
         ("prompt_len", "overlap", "store_len", "expected"),
         [

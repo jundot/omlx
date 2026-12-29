@@ -289,7 +289,9 @@ def _tiny_rotating_model():
     )
 
 
-def _run_through_scheduler(scheduler, tokens, marker, request_id, system_end=0):
+def _run_through_scheduler(
+    scheduler, tokens, marker, request_id, system_end=0, persists=False
+):
     """Serve one request end to end: prefix lookup, prefill, decode, store."""
     request = Request(
         request_id=request_id,
@@ -298,6 +300,7 @@ def _run_through_scheduler(scheduler, tokens, marker, request_id, system_end=0):
     )
     scheduler.add_request(request)
     request.generation_prompt_start = marker
+    request.generation_prompt_persists = persists
     request.system_prefix_end = system_end
     for _ in range(50):
         scheduler.step()
@@ -1087,3 +1090,156 @@ def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path)
         assert scheduler._boundary_snapshot_diagnostics.snapshot()["captures"] == 0
     finally:
         scheduler.shutdown()
+
+
+@pytest.mark.parametrize(
+    "persists,offset,expected",
+    [
+        (True, 6, True),
+        (True, 5, True),
+        (True, 7, False),
+        (True, 3, False),
+        (False, 6, False),
+    ],
+)
+def test_completion_tail_captures_off_grid_end_past_generation_prompt(
+    mock_model, mock_tokenizer, persists, offset, expected
+):
+    """A cacheable reply that outruns the generation prompt gets a tail snapshot.
+
+    The snapshot sits at the cache's own offset: the emitted end when the cache
+    kept up, one token behind when speculative decode did not, and nothing when
+    the cache is ahead of the emitted sequence or the template drops the prompt.
+    """
+    scheduler = Scheduler(
+        model=mock_model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(paged_cache_block_size=4),
+    )
+    scheduler._boundary_snapshot_required = True
+    scheduler._on_prefill_boundary_snapshot = MagicMock()
+    request = Request(
+        request_id="finished-tail",
+        prompt=[3, 4, 5, 6],
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+    request.prompt_token_ids = [3, 4, 5, 6]
+    request.num_prompt_tokens = 4
+    request.output_token_ids = [7, 8]
+    request.generation_prompt_start = 3
+    request.generation_prompt_persists = persists
+    cache = [
+        SimpleNamespace(caches=[SimpleNamespace(offset=offset), SimpleNamespace()])
+    ]
+
+    scheduler._capture_finished_boundary_snapshot(request, cache)
+
+    assert scheduler._on_prefill_boundary_snapshot.called is expected
+    if expected:
+        args = scheduler._on_prefill_boundary_snapshot.call_args.args
+        kwargs = scheduler._on_prefill_boundary_snapshot.call_args.kwargs
+        assert args[2] == offset
+        assert kwargs["source"] == "completion_tail"
+    scheduler.shutdown()
+
+
+def test_completion_tail_reuses_reply_and_keeps_generation_prompt_tail(
+    mock_tokenizer, tmp_path
+):
+    """A persisted generation prompt stores the reply tail and the prompt tail.
+
+    The next turn resumes at the whole prompt plus the reply; a turn that drops
+    the reply's reasoning still resumes at the generation-prompt tail instead of
+    the block grid.
+    """
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "deepseek_v41"
+    )
+    try:
+        prompt = list(range(3, 13))
+        request = _run_through_scheduler(scheduler, prompt, 7, "turn-1", persists=True)
+        stored = prompt + request.output_token_ids
+        assert len(stored) == 11
+        _assert_restored_matches_cold(model, scheduler, prefix, stored + [1, 2, 5], 11)
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompt[:7] + [9, 9, 9], 7
+        )
+    finally:
+        scheduler.shutdown()
+        scheduler.batch_generator = None
+
+
+def test_parser_stop_completion_tail_uses_live_decode_cache(mock_tokenizer, tmp_path):
+    """A parser stop has no terminal response cache; the live row supplies the tail."""
+    from omlx.request import RequestStatus
+
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "deepseek_v41"
+    )
+    try:
+        prompt = list(range(3, 13))
+        request = Request(
+            request_id="parser-stop",
+            prompt=list(prompt),
+            sampling_params=SamplingParams(max_tokens=8, temperature=0),
+        )
+        request.generation_prompt_start = 7
+        request.generation_prompt_persists = True
+        scheduler.add_request(request)
+        for _ in range(50):
+            scheduler.step()
+            if request.num_output_tokens >= 3:
+                break
+        assert request.num_output_tokens == 3
+        request.set_finished(RequestStatus.FINISHED_STOPPED)
+        scheduler._cleanup_finished({request.request_id})
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+
+        stored = prompt + request.output_token_ids
+        assert len(stored) == 13
+        _assert_restored_matches_cold(model, scheduler, prefix, stored + [1, 2, 5], 13)
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompt[:7] + [9, 9, 9], 7
+        )
+    finally:
+        scheduler.shutdown()
+        scheduler.batch_generator = None
+
+
+def test_parser_stop_keeps_late_terminal_response_cache(mock_model, mock_tokenizer):
+    """A generator stop behind a parser stop still hands over its terminal cache."""
+    scheduler = Scheduler(
+        model=mock_model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(paged_cache_block_size=4),
+    )
+    request = Request(
+        request_id="late",
+        prompt=[3, 4, 5],
+        sampling_params=SamplingParams(max_tokens=8),
+    )
+    request.prompt_token_ids = [3, 4, 5]
+    request.num_prompt_tokens = 3
+    request.output_token_ids = [6]
+    request.num_computed_tokens = 4
+    scheduler.running["late"] = request
+    scheduler.uid_to_request_id = {7: "late"}
+    scheduler.request_id_to_uid = {"late": 7}
+    scheduler._get_stop_tokens = lambda: set()
+    late_cache = [SimpleNamespace()]
+    responses = [
+        SimpleNamespace(
+            uid=7, token=7, finish_reason="stop", logprobs=None, prompt_cache=None
+        ),
+        SimpleNamespace(
+            uid=7, token=1, finish_reason="stop", logprobs=None, prompt_cache=late_cache
+        ),
+    ]
+
+    _, finished = scheduler._process_batch_responses(responses)
+
+    assert finished == {"late"}
+    assert request._late_prompt_cache is late_cache
+    scheduler.shutdown()
