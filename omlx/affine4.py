@@ -1463,9 +1463,6 @@ class Affine4KVCache(TurboQuantKVCache):
         rows, step = int(tokens), self.cache_step
         self.keys = _reserve_state_capacity(self.keys, self.offset, rows, step)
         self.values = _reserve_state_capacity(self.values, self.offset, rows, step)
-        # The offset did not change, but the memoized slices still point to
-        # the old allocations. Drop them before the scheduler grows the next
-        # layer and checks the available memory for the next prefill chunk.
         self._cached_state = None
         self._cached_state_offset = -1
         return [*self.keys, *self.values]
