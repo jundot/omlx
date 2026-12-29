@@ -165,6 +165,8 @@ SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 CACHED_STATES_VERSION = (1, 7, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
+# Splash 1.9.1 adds q4_gs32_zpf16, Muse Glimmer's 4-bit KV.
+Q4_KV_VERSION = (1, 9, 1)
 LORA_VERSION = (1, 8, 1)
 OQH_V2_VERSION = (1, 8, 2)
 CONCURRENT_64_VERSION = (1, 9, 0)
@@ -398,6 +400,10 @@ class SplashBinary:
     @property
     def accepts_nvfp4_kv(self) -> bool:
         return self.version_tuple >= NVFP4_KV_VERSION
+
+    @property
+    def accepts_q4_kv(self) -> bool:
+        return self.version_tuple >= Q4_KV_VERSION
 
     @property
     def accepts_lora(self) -> bool:
@@ -760,15 +766,18 @@ class SplashTarget:
     def kv_format_for(self, requested: str) -> str:
         """``requested`` when Splash starts this model with it, else ``int8``.
 
-        Splash stops on every family but Qwen4-35B-A3B under ``nvfp4``, the
-        4-bit KV that model was trained with, and on every launcher before
-        1.8.0.
+        The stored ``nvfp4`` is the 4-bit KV each family was trained with:
+        ``nvfp4`` on Qwen4-35B-A3B from Splash 1.8.0, and
+        ``q4_gs32_zpf16`` on Muse Glimmer from Splash 1.9.1. Splash stops
+        on every other family and launcher.
         """
-        if requested == "nvfp4" and (
-            self.family != _QWEN4_FAMILY or not self.binary.accepts_nvfp4_kv
-        ):
-            return "int8"
-        return requested
+        if requested != "nvfp4":
+            return requested
+        if self.family == _QWEN4_FAMILY and self.binary.accepts_nvfp4_kv:
+            return "nvfp4"
+        if self.family == _MUSE_FAMILY and self.binary.accepts_q4_kv:
+            return "q4_gs32_zpf16"
+        return "int8"
 
 
 def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
@@ -951,6 +960,9 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     # int8 pages carry one 1-byte scale per 64 values.
     if kv_format == "int8":
         return values + values // 64
+    # 4 bits a value, plus an fp16 scale and zero point per group of 32.
+    if kv_format == "q4_gs32_zpf16":
+        return values // 2 + values // 8
     return values // 2 + values // 16
 
 
