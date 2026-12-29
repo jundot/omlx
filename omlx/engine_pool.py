@@ -4968,6 +4968,23 @@ class EnginePool:
                 drafter_path = drafter_entry.model_path if drafter_entry else drafter_id
 
                 def _load_dflash_sync(path: str = drafter_path):
+                    # Release temporary Metal buffers left by loading the target
+                    # model before allocating the drafter weights; mx's cache
+                    # limit otherwise pins them and peak wired memory spikes
+                    # during cold DFlash loads (#429, #7242). Runs on the same
+                    # MLX executor thread as the drafter load. Best-effort: a
+                    # cache flush failure must not turn a fail-soft drafter into
+                    # a failed model load.
+                    try:
+                        mx.synchronize()
+                        mx.clear_cache()
+                    except Exception as e:
+                        logger.warning(
+                            "Could not clear Metal cache before loading "
+                            "DFlash drafter for %s: %s",
+                            model_id,
+                            e,
+                        )
                     return load_dflash_drafter(
                         path,
                         engine.prepare_dflash_target(),

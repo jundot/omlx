@@ -1976,6 +1976,119 @@ class TestEnginePoolAsync:
         assert load.call_args.kwargs["quant_enabled"] is True
         engine.set_dflash_drafter.assert_called_once_with(load.return_value)
 
+    @pytest.mark.asyncio
+    async def test_dflash_drafter_load_clears_metal_cache_before_allocation(
+        self, pool_with_mock_engines
+    ):
+        """Target-model Metal temporaries must be freed before the drafter allocates (#7242)."""
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        events = []
+        drafter = object()
+
+        def load_drafter(*args, **kwargs):
+            events.append("load_dflash_drafter")
+            return drafter
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch(
+                "omlx.engine_pool.mx.synchronize",
+                side_effect=lambda: events.append("synchronize"),
+            ),
+            patch(
+                "omlx.engine_pool.mx.clear_cache",
+                side_effect=lambda: events.append("clear_cache"),
+            ),
+            patch("omlx.engine_pool.load_dflash_drafter", side_effect=load_drafter),
+        ):
+            await pool.get_engine(
+                "model-a",
+                runtime_settings=ModelSettings(
+                    dflash_enabled=True, dflash_draft_model="model-b"
+                ),
+            )
+
+        # The #429 end-of-load flush still follows drafter attachment.
+        assert events == [
+            "synchronize",
+            "clear_cache",
+            "load_dflash_drafter",
+            "synchronize",
+            "clear_cache",
+        ]
+        engine.set_dflash_drafter.assert_called_once_with(drafter)
+
+    @pytest.mark.asyncio
+    async def test_dflash_drafter_failure_after_cache_clear_is_recorded(
+        self, pool_with_mock_engines
+    ):
+        """The pre-drafter clear must not swallow drafter load failures."""
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch("omlx.engine_pool.mx.clear_cache") as clear_cache,
+            patch(
+                "omlx.engine_pool.load_dflash_drafter",
+                side_effect=RuntimeError("draft load failed"),
+            ),
+        ):
+            await pool.get_engine(
+                "model-a",
+                runtime_settings=ModelSettings(
+                    dflash_enabled=True, dflash_draft_model="model-b"
+                ),
+            )
+
+        assert clear_cache.call_count >= 1
+        assert pool.get_status()["models"][0]["drafter_error"] == (
+            "DFlash is off because its draft model failed to load: draft load failed"
+        )
+        engine.set_dflash_drafter.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_dflash_preload_cache_clear_failure_keeps_drafter_fail_soft(
+        self, pool_with_mock_engines, caplog
+    ):
+        """A failed pre-drafter cache flush must not disable DFlash loading."""
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch(
+                "omlx.engine_pool.mx.clear_cache",
+                side_effect=[RuntimeError("clear_cache failed"), None],
+            ) as clear_cache,
+            patch("omlx.engine_pool.load_dflash_drafter") as load,
+            caplog.at_level(logging.WARNING, logger="omlx.engine_pool"),
+        ):
+            await pool.get_engine(
+                "model-a",
+                runtime_settings=ModelSettings(
+                    dflash_enabled=True, dflash_draft_model="model-b"
+                ),
+            )
+
+        assert clear_cache.call_count == 2
+        assert any(
+            "Could not clear Metal cache before loading DFlash drafter"
+            in r.getMessage()
+            for r in caplog.records
+        )
+        load.assert_called_once()
+        engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+        assert pool.get_status()["models"][0]["drafter_error"] is None
+
     def test_dflash_drafter_estimate_shrinks_only_a_draft_that_load_quantizes(
         self, tmp_path
     ):
