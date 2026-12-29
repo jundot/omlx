@@ -3,6 +3,7 @@
 import base64
 import dataclasses
 import errno
+import inspect
 import json
 import os
 import tempfile
@@ -2955,3 +2956,80 @@ def test_stacked_images_are_encoded_one_at_a_time() -> None:
 
     assert batches == [1, 1]
     assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()
+
+
+def test_mistral_large5_logits_to_keep_slices_hidden_before_lm_head() -> None:
+    model = Model(_tiny_config())
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    projected: list[tuple[int, ...]] = []
+    original = model.language_model._project_logits
+
+    def tracking_project(h):
+        projected.append(tuple(h.shape))
+        return original(h)
+
+    model.language_model._project_logits = tracking_project
+
+    default = model(ids)
+    assert projected == [(1, 6, 64)]
+    assert default.logits.shape == (1, 6, 128)
+
+    kept = model(ids, logits_to_keep=1)
+    assert projected[-1] == (1, 1, 64)
+    assert kept.logits.shape == (1, 1, 128)
+    assert mx.allclose(kept.logits, default.logits[:, -1:, :], rtol=1e-4, atol=1e-4).item()
+
+    for keep in (0, 6, 8):
+        out = model(ids, logits_to_keep=keep)
+        assert projected[-1] == (1, 6, 64)
+        assert out.logits.shape == (1, 6, 128)
+        assert mx.allclose(out.logits, default.logits, rtol=1e-4, atol=1e-4).item()
+
+
+def test_mistral_large5_skip_lm_head_skips_projection() -> None:
+    model = Model(_tiny_config())
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+
+    def forbidden_project(h):
+        raise AssertionError("lm_head must not run when logits are discarded")
+
+    model.language_model._project_logits = forbidden_project
+
+    for kwargs in ({"skip_lm_head": True}, {"skip_logits": True}):
+        out = model(ids, **kwargs)
+        assert out.logits.shape == (1, 1, 1)
+
+    # Scheduler capability check inspects the outer Model signature.
+    assert "skip_lm_head" in inspect.signature(Model.__call__).parameters
+
+
+def test_mistral_large5_model_forwards_prefill_kwargs() -> None:
+    forwarded: dict[str, object] = {}
+
+    class RecordingLanguageModel:
+        def __call__(self, **kwargs):
+            forwarded.update(kwargs)
+            return SimpleNamespace(logits=mx.zeros((1, 1, 1)))
+
+    model = SimpleNamespace(
+        get_input_embeddings=lambda *args, **kwargs: SimpleNamespace(
+            inputs_embeds=mx.ones((1, 6, 64))
+        ),
+        language_model=RecordingLanguageModel(),
+    )
+    out = Model.__call__(
+        model,
+        mx.ones((1, 6), dtype=mx.int32),
+        logits_to_keep=1,
+        skip_lm_head=True,
+        skip_logits=True,
+        return_hidden=True,
+        expert_batch_step=2,
+    )
+
+    assert out.logits.shape == (1, 1, 1)
+    assert forwarded["logits_to_keep"] == 1
+    assert forwarded["skip_lm_head"] is True
+    assert forwarded["skip_logits"] is True
+    assert forwarded["return_hidden"] is True
+    assert forwarded["expert_batch_step"] == 2

@@ -612,6 +612,8 @@ class LanguageModel(nn.Module):
         inputs_embeds: mx.array | None = None,
         skip_logits: bool = False,
         return_hidden: bool = False,
+        skip_lm_head: bool = False,
+        logits_to_keep: int = 0,
         **kwargs: Any,
     ) -> LanguageModelOutput:
         n_confirmed = kwargs.pop("n_confirmed", 0)
@@ -635,7 +637,12 @@ class LanguageModel(nn.Module):
                 prompt_priming.maybe_capture(self, inputs, out, cache)
             except Exception:
                 logger.debug("MTP prompt-priming capture failed", exc_info=True)
-        logits = out[:, -1:, :1] if skip_logits else self._project_logits(out)
+        if skip_logits or skip_lm_head:
+            logits = out[:, -1:, :1]
+        else:
+            keep = int(logits_to_keep)
+            h = out[:, -keep:, :] if 0 < keep < out.shape[1] else out
+            logits = self._project_logits(h)
         if return_hidden:
             return LanguageModelOutput(
                 logits=logits, hidden_states=out, gdn_states=gdn_sink

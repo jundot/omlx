@@ -104,6 +104,8 @@ class Model(nn.Module):
         input_ids: mx.array,
         pixel_values: mx.array | None = None,
         cache: list[Any] | None = None,
+        logits_to_keep: int = 0,
+        skip_lm_head: bool = False,
         **kwargs: Any,
     ):
         emb = self.get_input_embeddings(input_ids, pixel_values, **kwargs)
@@ -111,8 +113,11 @@ class Model(nn.Module):
             inputs=None,
             inputs_embeds=emb.inputs_embeds,
             cache=cache,
+            logits_to_keep=logits_to_keep,
+            skip_lm_head=skip_lm_head,
             skip_logits=kwargs.get("skip_logits", False),
             return_hidden=kwargs.get("return_hidden", False),
+            expert_batch_step=kwargs.get("expert_batch_step", 0),
         )
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
