@@ -25,11 +25,6 @@ from typing import Optional
 import mlx.core as mx
 from mlx_lm.models.cache import create_causal_mask
 
-try:
-    from mlx_vlm import turboquant as _tq
-except ImportError:
-    _tq = None
-
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
@@ -861,33 +856,13 @@ def _patch_update_eval_policy() -> None:
     cls._omlx_multirow_eval_patched = True
 
 
-# MIT License
-#
-# Copyright (c) 2025 Prince Canuma
-#
-# _fused_kv_quantize_kernel below is adapted from Neywa-Labs/mlx-vlm
-# (mlx_vlm/turboquant.py at commit 36494b4).
-#
-# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in all
-# copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-# SOFTWARE.
+# Copyright (c) 2025 Prince Canuma, MIT License
+# mlx-vlm: adapted from mlx_vlm/turboquant.py at commit 36494b42.
 @cache
 def _fused_kv_quantize_kernel(key_bits: int, val_bits: int):
-    if _tq is None or not _tq._metal_available() or key_bits <= 0 or val_bits <= 0:
+    from mlx_vlm import turboquant as _tq
+
+    if not _tq._metal_available() or key_bits <= 0 or val_bits <= 0:
         return None
 
     k_midpoints = (1 << key_bits) - 1
@@ -999,10 +974,9 @@ def _fused_kv_quantize_kernel(key_bits: int, val_bits: int):
 
 
 def _patch_fused_kv_quantize_kernel() -> None:
-    if _tq is None or getattr(_tq, "_omlx_fused_kv_quantize_patched", False):
-        return
+    from mlx_vlm import turboquant as _tq
+
     _tq._fused_kv_quantize_kernel = _fused_kv_quantize_kernel
-    _tq._omlx_fused_kv_quantize_patched = True
 
 
 def _left_padded_batch_attention(real_cache, queries, keys, values, scale, mask):
