@@ -443,6 +443,10 @@ def _get_kernel(
 
 def decode_exact_linear(proj: Callable[[mx.array], mx.array], x: mx.array) -> mx.array:
     """Run a bias-free dense projection with one-token arithmetic during verification."""
+    if type(proj) is nn.Linear and x.dtype != proj.weight.dtype:
+        out = row_exact_gemv.linear(proj.weight, x)
+        if out is not None:
+            return out
     if (
         type(proj) is nn.QuantizedLinear
         or x.shape[1] == 1
