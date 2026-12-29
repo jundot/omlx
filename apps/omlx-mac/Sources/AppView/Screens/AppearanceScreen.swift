@@ -1,5 +1,5 @@
 // Appearance pane: menubar refresh cadence, the Dock-icon override, and the
-// per-metric menubar item controls. Everything here is app-local UserDefaults
+// per-metric menubar item toggles. Everything here is app-local UserDefaults
 // (settings.json is server-owned); the menubar controller and AppDelegate
 // pick changes up through the UserDefaults change notification, so the
 // screen needs no view model and no onChange plumbing.

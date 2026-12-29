@@ -1,5 +1,5 @@
 // Owns the optional per-metric status items (LIV / AVG / ALL). sync()
-// reconciles the items against the Appearance menus and repaints their
+// reconciles the items against the Appearance toggles and repaints their
 // glyphs — but only when a cheap value signature says the pixels actually
 // changed, because every button.image assignment makes the menubar
 // re-composite the item even if nothing is visibly different. Each item

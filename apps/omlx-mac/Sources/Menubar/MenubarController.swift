@@ -791,7 +791,6 @@ final class MenubarController: NSObject {
 
         guard let server else { return }
 
-        // A crash restarts through .starting without passing .stopped.
         if !server.state.isRunningLike {
             metricsStore.clearModelIsLoaded()
         }
