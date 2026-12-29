@@ -1026,6 +1026,54 @@ def test_a8_prefill_pads_to_int8_row_tiles():
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+@pytest.mark.parametrize(
+    "code,width",
+    [("t4", 1536), ("t4", 1024), ("t4", 2048), ("t6", 1024)],
+)
+def test_trellis_swiglu_matches_separate_bf16_activation_and_down(code, width):
+    rng = np.random.default_rng(42)
+    mlp = nn.Module()
+    mlp.gate_proj = _trellis_linear(rng, width, 512)
+    mlp.up_proj = _trellis_linear(rng, width, 512)
+    mlp.down_proj = _trellis_linear(rng, 512, width, code=code)
+    qwen35_oq_a8._tag_modules(mlp, qwen35_oq_a8.OqA8Config())
+    x = mx.array(rng.standard_normal((1, 265, 512)), dtype=mx.bfloat16)
+    swiglu = qwen35_oq_a8._swiglu()
+    expected = mlp.down_proj(swiglu(mlp.gate_proj(x), mlp.up_proj(x)))
+    got = qwen35_oq_a8.oq_a8_mlp(mlp, x, swiglu)
+    assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_trellis_gdn_norm_gate_matches_separate_bf16_projection():
+    rng = np.random.default_rng(42)
+    proj = _trellis_linear(rng, 256, 2048)
+    qwen35_oq_a8._tag_modules(proj, qwen35_oq_a8.OqA8Config())
+    language = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+    norm = language.Qwen3_5RMSNormGated(128)
+    norm.weight = mx.array(rng.uniform(0.7, 1.3, 128), dtype=mx.bfloat16)
+    x, z = (
+        mx.array(rng.standard_normal((1, 265, 16, 128)) * scale, dtype=mx.bfloat16)
+        for scale in (0.02, 3.0)
+    )
+    expected = proj(norm(x, z).reshape(1, 265, -1))
+    got = proj.trellis_norm_gate(x, z, norm)
+    assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+@pytest.mark.parametrize("code", sorted(codes.SPEC.keys() - {"t6"}))
+def test_a8_direct_matches_expanded_weights(code):
+    tensors, _ = _trellis_matrix(np.random.default_rng(42), code, 256, 1536)
+    linear = TrellisLinear("p", {f"p.{k}": mx.array(v) for k, v in tensors.items()})
+    prefill = linear.kernels()[1]
+    x = mx.random.normal((2048, 1536)).astype(mx.bfloat16)
+    full = prefill.a8(2048, prefill.quantize(x))
+    short = prefill.a8(511, prefill.quantize(x[:511]))
+    assert mx.array_equal(short.view(mx.uint16), full[:511].view(mx.uint16))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
 @pytest.mark.parametrize("code", ["t2", "t4", "t5"])
 def test_a8_prefill_multiplies_int8_rows_in_the_rotated_basis(code):
     rng = np.random.default_rng(17)
@@ -1549,8 +1597,8 @@ def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
     assert _rel(verify, reference(rows)) < 0.03
 
 
-def _trellis_linear(rng, n, k, isign=None):
-    tensors = _trellis_matrix(rng, "t4", n, k, isign)[0]
+def _trellis_linear(rng, n, k, isign=None, code="t4"):
+    tensors = _trellis_matrix(rng, code, n, k, isign)[0]
     return TrellisLinear("p", {f"p.{name}": mx.array(v) for name, v in tensors.items()})
 
 
