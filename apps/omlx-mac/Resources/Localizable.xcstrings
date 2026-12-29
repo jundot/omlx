@@ -8441,6 +8441,54 @@
         }
       }
     },
+    "bench.throughput.advanced.ane_alignment" : {
+      "comment" : "Row label for aligned throughput benchmark prompts",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-aligned prompts (+1 token)"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 블록에 맞춘 프롬프트 (+1토큰)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 对齐提示词（+1 Token）"
+          }
+        }
+      }
+    },
+    "bench.throughput.advanced.ane_alignment_hint" : {
+      "comment" : "Explanation of the ANE-aligned throughput benchmark option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shows the top prefill speed of models with ANE acceleration on. Adds one token to each single request test, so PP4096 runs as PP4097 and fills two whole 2,048-token ANE blocks."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 가속을 켠 모델의 최고 프리필 속도를 볼 때 씁니다. 단일 요청 테스트에 1토큰을 더해, PP4096이 PP4097로 실행되면서 2,048토큰 ANE 블록 2개를 꽉 채웁니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于查看已启用 ANE 加速的模型的最高预填充速度。每个单请求测试增加 1 个 Token，使 PP4096 以 PP4097 运行，并填满两个完整的 2,048 Token ANE 块。"
+          }
+        }
+      }
+    },
     "bench.throughput.advanced.api_key" : {
       "comment" : "External benchmark API key field label",
       "extractionState" : "manual",
@@ -63311,42 +63359,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "排队中——前方还有 %lld 次运行；将自动开始"
-          }
-        }
-      }
-    },
-    "bench.throughput.row.ane_alignment.label" : {
-      "comment" : "Row label for aligned throughput benchmark prompts",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ANE-aligned prompts"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ANE 对齐提示词"
-          }
-        }
-      }
-    },
-    "bench.throughput.row.ane_alignment.sub" : {
-      "comment" : "Explanation of the ANE-aligned throughput benchmark option",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Add one prompt token so PP4097 produces exactly 4,096 prefill rows. Aligned results remain local."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "增加一个提示词 Token，使 PP4097 正好产生 4,096 个预填充行。对齐结果保留在本地。"
           }
         }
       }

@@ -81,6 +81,8 @@ from ..model_discovery import (
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
     is_dflash_draft_config,
+    model_directory_access_error,
+    model_directory_write_error,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -109,7 +111,7 @@ from ..model_settings import (
     validate_kv_compression_settings,
 )
 from ..oqh import remote_search
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -129,6 +131,7 @@ from ..settings import (
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
+    resolve_model_dir,
 )
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
@@ -1112,7 +1115,10 @@ def _parse_hot_cache_max_size(value: str) -> int:
 _PAROQUANT_REASON = "Not supported on paroquant models yet (compatibility not verified)"
 
 
-_OQH_PREFILL_REASON = "A8 and ANE prefill do not read oQh weights."
+_OQH_PREFILL_REASON = (
+    "ANE prefill does not read oQh weights, and A8 prefill reads only dense "
+    "oQh version 2 builds."
+)
 
 
 def _paroquant_compat_for_model(model_info: dict) -> tuple[bool, str]:
@@ -1516,12 +1522,6 @@ async def _apply_model_dirs_runtime(
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
     """
-    from pathlib import Path
-
-    from ..model_discovery import (
-        model_directory_access_error,
-        model_directory_write_error,
-    )
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
@@ -1534,10 +1534,10 @@ async def _apply_model_dirs_runtime(
             InitialSettingsResult([], []),
         )
 
-    primary_path = Path(model_dirs[0]).expanduser().resolve()
+    primary_path = resolve_model_dir(model_dirs[0])
     dir_error = (
         model_directory_write_error(primary_path, create=True)
-        if writable or not primary_path.exists()
+        if writable or not os.path.exists(primary_path)
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
@@ -1545,7 +1545,7 @@ async def _apply_model_dirs_runtime(
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
-        model_path = Path(model_dir).expanduser().resolve()
+        model_path = resolve_model_dir(model_dir)
         access_error = model_directory_access_error(model_path)
         if access_error is not None:
             logger.warning(
@@ -2594,7 +2594,7 @@ def _model_options(model_info: dict, settings) -> dict:
         or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
-            not oqh
+            reads_a8(model_info.get("model_path") or "", model_type)
             and _oq_a8_model_supported(model_type)
             and _oq_a8_kernels_available()
         ),
@@ -4158,9 +4158,13 @@ def _validate_model_settings(entry, settings):
             raise HTTPException(
                 status_code=400, detail="A8 prefill min tokens must be at least 1."
             )
+    model_path = getattr(entry, "model_path", "") or ""
     if (
-        settings.get("a8_prefill_enabled") or settings.get("qwen35_ane_prefill_enabled")
-    ) and is_oqh_checkpoint(getattr(entry, "model_path", "") or ""):
+        settings.get("a8_prefill_enabled")
+        and not reads_a8(model_path, entry.config_model_type)
+    ) or (
+        settings.get("qwen35_ane_prefill_enabled") and is_oqh_checkpoint(model_path)
+    ):
         raise HTTPException(status_code=400, detail=_OQH_PREFILL_REASON)
     if settings.get("a8_prefill_enabled"):
         if not _oq_a8_model_supported(getattr(entry, "config_model_type", "")):
@@ -4168,8 +4172,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
-                    "Muse Glimmer models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                    "Muse Glimmer and Mistral Large 5 models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4526,7 +4530,10 @@ def _feature_problem(
     if name in ("turboquant", "index_cache"):
         is_paro, reason = _paroquant_compat_for_model(info)
         return reason if is_paro else None
-    if name in ("ane_prefill", "a8_prefill") and is_oqh_checkpoint(entry.model_path):
+    if (name == "ane_prefill" and is_oqh_checkpoint(entry.model_path)) or (
+        name == "a8_prefill"
+        and not reads_a8(entry.model_path, entry.config_model_type)
+    ):
         return _OQH_PREFILL_REASON
     if name == "ane_prefill":
         try:
@@ -4538,8 +4545,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
-                "Muse Glimmer models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                "Muse Glimmer and Mistral Large 5 models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
@@ -9046,7 +9053,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     # (folder, row name, source type) of folders of GGUF models.
     gguf_folders: list[tuple[Path, str, str]] = []
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         for subdir in sorted(model_dir.iterdir()):
             if not subdir.is_dir() or subdir.name.startswith("."):
@@ -9185,7 +9192,7 @@ async def delete_hf_model(
     model_path = None
     parent_model_dir = None
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         candidate = model_dir / model_name
         if candidate.is_dir() and _is_listed_model_folder(candidate):

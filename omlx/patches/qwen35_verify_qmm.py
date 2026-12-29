@@ -85,7 +85,7 @@ from functools import wraps
 import mlx.core as mx
 import mlx.nn as nn
 
-from omlx.custom_kernels import nax_skinny_qmm, row_table_qmm
+from omlx.custom_kernels import matrix_rows_qmm, nax_skinny_qmm, row_table_qmm
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.utils.gpu_timing import faster_on_this_gpu
 
@@ -1777,6 +1777,8 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
         return "sg8"
     if skinny_eligible(rows, K, N, bits, group_size, dtype):
         return "skinny"
+    if matrix_rows_qmm.eligible(rows, K, N, bits, group_size, dtype):
+        return "matrix_rows"
     if mma_eligible(rows, K, N, bits, group_size, dtype):
         return "mma"
     if rows <= 6 and vk_eligible(rows, K, N, bits, group_size, dtype):
@@ -1807,12 +1809,12 @@ def _layer_route(layer, rows: int, width: int, outputs: int, dtype):
 
 
 def choose_routes(target, drafter) -> None:
-    """Time the verify kernels against stock MLX for every projection of both models.
+    """Time the verify kernels for every projection of both models.
 
     Runs once at load. Requests only read the verdicts, and a shape that was never
     timed keeps its own kernel.
     """
-    if is_nax_available() or mx.default_device() != mx.gpu:
+    if mx.default_device() != mx.gpu:
         return
     started = time.perf_counter()
     set_verify_qmm_armed(True)
@@ -1820,6 +1822,11 @@ def choose_routes(target, drafter) -> None:
         language = getattr(target, "language_model", target)
         verified = [module for _, module in language.named_modules()]
         drafting = [module for _, module in drafter.named_modules()]
+        if is_nax_available():
+            for module in verified + drafting:
+                if isinstance(module, nn.QuantizedLinear) and module.mode == "affine":
+                    tensor_rows_route(module, _TENSOR_PROBE_ROWS, module.scales.dtype)
+            return
         _time_routes(verified + drafting)
         for module in filter(_calls_project, verified):
             _time_shared_launches(module)
@@ -1919,8 +1926,38 @@ def _time_row_table(linears, key: tuple) -> bool:
     )
 
 
+def _sharing_a_tensor_launch(linears, rows: int, dtype) -> list[int]:
+    if (
+        len(linears) < 2
+        or not is_nax_available()
+        or is_row_exact_armed()
+        or not all(isinstance(linear, nn.QuantizedLinear) for linear in linears)
+    ):
+        return []
+    cores = nax_skinny_qmm.gpu_cores()
+    narrow = [i for i, one in enumerate(linears) if one.scales.shape[0] // 32 < cores]
+    if rows <= nax_skinny_qmm.MAX_ROWS:
+        armed = _is_armed() and rows >= _SG8_MIN_ROWS
+        shared = list(range(len(linears))) if narrow and armed else []
+    elif nax_skinny_qmm.underfills_gpu([linears[i] for i in narrow], rows):
+        shared = narrow
+    else:
+        shared = []
+    return shared if all(nax_skinny_qmm.reads(linears[i], dtype) for i in shared) else []
+
+
 def project(x, *linears) -> list:
     """``x`` through every linear, side by side or, where faster, in one launch."""
+    shared = _sharing_a_tensor_launch(linears, x.shape[0] * x.shape[1], x.dtype)
+    if shared:
+        together = nax_skinny_qmm.multiply(
+            x.reshape(-1, x.shape[2]), [linears[i] for i in shared]
+        )
+        outs = dict(zip(shared, together))
+        return [
+            outs[i].reshape(*x.shape[:2], -1) if i in outs else linear(x)
+            for i, linear in enumerate(linears)
+        ]
     if not shares_launch(x, *linears):
         outs = [linear(x) for linear in linears]
         if len(outs) == 1 or is_nax_available():
@@ -1937,7 +1974,10 @@ def run_route(layer, x2, route: str, *, sums=None):
 
     Returns None when the route cannot read the layer's scales dtype.
     """
-    if route in ("m1", "m1_mma", "skinny") and layer.scales.dtype != x2.dtype:
+    if (
+        route in ("m1", "m1_mma", "skinny", "matrix_rows")
+        and layer.scales.dtype != x2.dtype
+    ):
         return None
     args = (x2, layer.weight, layer.scales, layer.biases)
     if route == "m1":
@@ -1953,6 +1993,10 @@ def run_route(layer, x2, route: str, *, sums=None):
     if route == "skinny":
         K, N = int(x2.shape[1]), int(layer.scales.shape[0])
         return nax_skinny_qmm.skinny_qmm(*args, K, N, bits=layer.bits)
+    if route == "matrix_rows":
+        return matrix_rows_qmm.multiply(
+            *args, bits=layer.bits, group_size=layer.group_size
+        )
     if route == "mma":
         return vk_qmm_mma(*args, group_size=layer.group_size, bits=layer.bits)
     return vk_qmm(*args, bits=layer.bits, group_size=layer.group_size)

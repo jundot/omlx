@@ -811,6 +811,7 @@ class Attention(nn.Module):
                 and latent.shape == (1, 1, total, 512)
                 and q_latent.dtype == latent.dtype == scores.dtype == sinks.dtype
                 and latent.dtype == mx.bfloat16
+                and _nax_host()
                 and verify_dispatch.eligible(length)
             ):
                 return self.unembed_out(
