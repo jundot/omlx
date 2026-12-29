@@ -430,6 +430,7 @@ def quantize(
     preserve_ngram_table=False,
     hadamard=False,
     search_helpers=(),
+    search_controller=None,
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
@@ -679,7 +680,9 @@ def quantize(
                 )
     oqh_report = None
     if widths:
-        with remote_search.helper_search(search_helpers) as search:
+        with remote_search.helper_search(
+            search_helpers, controller=search_controller
+        ) as search:
             oqh_report = write_oqh(
                 source,
                 writer,

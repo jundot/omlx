@@ -100,6 +100,20 @@ struct OQSearchHelpersResponse: Codable, Sendable {
     let helpers: [OQSearchHelper]
 }
 
+struct OQTaskHelperStatus: Codable, Equatable, Sendable, Identifiable {
+    let nodeId: String
+    let name: String
+    let state: String
+    let lastError: String
+    let gpus: Int
+
+    var id: String { nodeId }
+}
+
+struct OQHelperRequest: Encodable, Sendable {
+    let nodeId: String
+}
+
 // MARK: - Tasks
 
 /// Mirrors `QuantTask.to_dict` (oq_manager.py:79). The `status` field is a
@@ -121,6 +135,8 @@ struct OQTaskDTO: Codable, Equatable, Sendable, Identifiable {
     let sourceSize: Int64
     let outputSize: Int64
     let dtype: String
+    let hadamard: Bool?
+    let searchHelperStatus: [OQTaskHelperStatus]?
 
     var id: String { taskId }
 
