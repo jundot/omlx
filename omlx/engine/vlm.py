@@ -2843,6 +2843,18 @@ class VLMBatchedEngine(BaseEngine):
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
 
+        packs_own_kv = (
+            self.model_type == "mistral_large5"
+            and getattr(self._model_settings, "turboquant_kv_enabled", False)
+            and self._model_settings.turboquant_kv_scheme == "affine8"
+        )
+        if packs_own_kv:
+            self._vlm_model.language_model.configure_kv_affine8(True)
+            logger.info(
+                "KV cache compression enabled for Mistral Large 5: "
+                "sparse-attention K/V cached as 8-bit rows"
+            )
+
         engine_config = EngineConfig(
             model_name=self._model_name,
             scheduler_config=scheduler_config,
@@ -2892,7 +2904,7 @@ class VLMBatchedEngine(BaseEngine):
                     "composite latent/indexer cache; using the native cache layout"
                 )
                 tq_enabled = False
-            if tq_enabled:
+            if tq_enabled and not packs_own_kv:
                 from ..patches.turboquant_attention import (
                     apply_turboquant_attention_patch,
                 )
