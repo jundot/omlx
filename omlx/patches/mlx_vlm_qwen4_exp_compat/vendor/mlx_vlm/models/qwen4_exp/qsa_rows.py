@@ -23,7 +23,6 @@ _KV_HEADS = 2
 _DIM = 256
 _DECODE_SPLITS = 32
 _SELECT_THREADS = 512
-# Blocks one threadgroup selects from before the row is split across several.
 _PART_BLOCKS = 12288
 
 _SCORE = """
@@ -41,13 +40,15 @@ _SCORE = """
 """
 
 _SELECT_PART = """
-    const uint row = threadgroup_position_in_grid.y, part = threadgroup_position_in_grid.x;
-    const uint width = scores_shape[1], first = part * part_blocks[0];
-    const uint blocks = min(min(width, (uint(first_seen[0]) + row) / RATIO) - first, part_blocks[0]);
+    const uint row = threadgroup_position_in_grid.y, width = scores_shape[1];
+    const uint part = SPLIT ? threadgroup_position_in_grid.x : 0;
+    const uint parts = SPLIT ? threadgroups_per_grid.x : 1;
+    const uint part_blocks = (width + parts - 1) / parts, first = part * part_blocks;
+    const uint blocks = min(min(width, (uint(first_seen[0]) + row) / RATIO) - first, part_blocks);
     const device uint* bits = (const device uint*)scores + (size_t)row * width + first;
     const auto key = [&](uint i) { return bits[i] & 0x7fffffffu; };
     const auto block = [&](uint i) { return first + i; };
-    device uint* out = selected + ((size_t)row * threadgroups_per_grid.x + part) * TOPK;
+    device uint* out = selected + ((size_t)row * parts + part) * TOPK;
 """
 
 _SELECT_MERGE = """
@@ -267,7 +268,7 @@ _score = _kernel(
 )
 _select = _kernel(
     "select",
-    ["scores", "first_seen", "part_blocks"],
+    ["scores", "first_seen"],
     ["selected"],
     _SELECT_PART + _SELECT,
     "threadgroup_position_in_grid",
@@ -334,19 +335,20 @@ def select_blocks(
         output_shapes=[(rows, blocks)],
         output_dtypes=[mx.float32],
     )[0]
-    # The best of a row are among the best of its parts, which must each hold topk full blocks.
+    # Invariant: every part holds at least topk full blocks.
     parts = max(1, blocks // max(_PART_BLOCKS, 2 * topk))
     launch = {
         "threadgroup": (_SELECT_THREADS, 1, 1),
         "output_dtypes": [mx.uint32],
     }
     selected = _select(
-        inputs=[
-            scores,
-            mx.array([past + 1], dtype=mx.int32),
-            mx.array([-(-blocks // parts)], dtype=mx.uint32),
+        inputs=[scores, mx.array([past + 1], dtype=mx.int32)],
+        template=[
+            ("TOPK", topk),
+            ("RATIO", RATIO),
+            ("THREADS", _SELECT_THREADS),
+            ("SPLIT", parts > 1),
         ],
-        template=[("TOPK", topk), ("RATIO", RATIO), ("THREADS", _SELECT_THREADS)],
         grid=(_SELECT_THREADS * parts, rows, 1),
         output_shapes=[(rows, parts * topk)],
         **launch,
