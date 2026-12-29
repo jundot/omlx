@@ -3090,6 +3090,9 @@ class TestIntegrationSettings:
         assert settings.web_search_provider == "ddgs"
         assert settings.web_search_brave_api_key == ""
         assert settings.web_search_searxng_url == ""
+        assert settings.web_search_exa_api_key == ""
+        assert settings.web_search_tavily_api_key == ""
+        assert settings.web_search_serper_api_key == ""
         assert settings.web_search_ddgs_backends == ""
         assert settings.web_search_max_results == 3
         assert settings.web_search_content_mode == "snippet"

@@ -36,7 +36,25 @@ from .api.markitdown import convert_html_to_markdown
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PROVIDERS = ("ddgs", "ddgs_custom", "duckduckgo", "brave", "searxng", "exa")
+SUPPORTED_PROVIDERS = (
+    "ddgs",
+    "ddgs_custom",
+    "duckduckgo",
+    "brave",
+    "searxng",
+    "exa",
+    "tavily",
+    "serper",
+)
+
+# Key-based providers tried in this fixed order when the configured provider
+# fails; candidates without a configured key are skipped.
+_FAILOVER_ORDER = ("exa", "tavily", "serper")
+_PROVIDER_SETTINGS_KEYS = {
+    "exa": "web_search_exa_api_key",
+    "tavily": "web_search_tavily_api_key",
+    "serper": "web_search_serper_api_key",
+}
 
 # Text backends the pinned ddgs 9.14.1 actually registers (bing/google
 # exist as modules but are disabled in this version).
@@ -360,6 +378,90 @@ class ExaProvider(SearchProvider):
         ]
 
 
+class TavilyProvider(SearchProvider):
+    name = "tavily"
+
+    ENDPOINT = "https://api.tavily.com/search"
+
+    def __init__(
+        self, api_key: str, transport: httpx.AsyncBaseTransport | None = None
+    ):
+        self._api_key = (api_key or "").strip()
+        self._transport = transport
+
+    async def search(self, query: str, max_results: int) -> list[dict[str, Any]]:
+        if not self._api_key:
+            raise WebSearchError(
+                "missing_api_key",
+                f"No Tavily API key is configured. Add one in {_SETTINGS_HINT}.",
+                True,
+            )
+        response = await _provider_request(
+            self.ENDPOINT,
+            params={},
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Accept": "application/json",
+            },
+            source="Tavily",
+            transport=self._transport,
+            json_body={"query": query, "max_results": max_results},
+        )
+        data = _parse_json(response, "Tavily")
+        rows = data.get("results") if isinstance(data, dict) else None
+        return [
+            {
+                "title": row.get("title"),
+                "url": row.get("url"),
+                "snippet": row.get("content"),
+            }
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict)
+        ]
+
+
+class SerperProvider(SearchProvider):
+    name = "serper"
+
+    ENDPOINT = "https://google.serper.dev/search"
+
+    def __init__(
+        self, api_key: str, transport: httpx.AsyncBaseTransport | None = None
+    ):
+        self._api_key = (api_key or "").strip()
+        self._transport = transport
+
+    async def search(self, query: str, max_results: int) -> list[dict[str, Any]]:
+        if not self._api_key:
+            raise WebSearchError(
+                "missing_api_key",
+                f"No Serper API key is configured. Add one in {_SETTINGS_HINT}.",
+                True,
+            )
+        response = await _provider_request(
+            self.ENDPOINT,
+            params={},
+            headers={
+                "X-API-KEY": self._api_key,
+                "Accept": "application/json",
+            },
+            source="Serper",
+            transport=self._transport,
+            json_body={"q": query, "num": max_results},
+        )
+        data = _parse_json(response, "Serper")
+        rows = data.get("organic") if isinstance(data, dict) else None
+        return [
+            {
+                "title": row.get("title"),
+                "url": row.get("link"),
+                "snippet": row.get("snippet"),
+            }
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict)
+        ]
+
+
 async def _provider_request(
     url: str,
     params: dict[str, Any],
@@ -424,6 +526,8 @@ def build_provider(
     searxng_url: str = "",
     ddgs_backends: str = "",
     exa_api_key: str = "",
+    tavily_api_key: str = "",
+    serper_api_key: str = "",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> SearchProvider:
     """Build a provider from explicit values (settings or a pending form)."""
@@ -438,6 +542,10 @@ def build_provider(
         return SearXNGProvider(searxng_url, transport=transport)
     if normalized == "exa":
         return ExaProvider(exa_api_key, transport=transport)
+    if normalized == "tavily":
+        return TavilyProvider(tavily_api_key, transport=transport)
+    if normalized == "serper":
+        return SerperProvider(serper_api_key, transport=transport)
     if normalized == "duckduckgo":
         return DdgsProvider("duckduckgo", "duckduckgo")
     if normalized == "ddgs_custom":
@@ -483,6 +591,8 @@ async def _search_with_provider(
     searxng_url: str,
     ddgs_backends: str,
     exa_api_key: str,
+    tavily_api_key: str,
+    serper_api_key: str,
     max_results: int,
     content_mode: str,
     content_max_chars: int,
@@ -501,6 +611,8 @@ async def _search_with_provider(
             searxng_url=searxng_url,
             ddgs_backends=ddgs_backends,
             exa_api_key=exa_api_key,
+            tavily_api_key=tavily_api_key,
+            serper_api_key=serper_api_key,
             transport=transport,
         )
         rows = await provider.search(trimmed, max_results)
@@ -536,20 +648,55 @@ async def run_web_search(
     integrations: Any,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Search with the provider and options configured in IntegrationSettings."""
-    return await _search_with_provider(
-        getattr(integrations, "web_search_provider", ""),
-        query,
-        getattr(integrations, "web_search_brave_api_key", ""),
-        getattr(integrations, "web_search_searxng_url", ""),
-        getattr(integrations, "web_search_ddgs_backends", ""),
-        getattr(integrations, "web_search_exa_api_key", ""),
-        clamp_max_results(getattr(integrations, "web_search_max_results", None)),
-        getattr(integrations, "web_search_content_mode", "snippet"),
-        fetch_content_chars(integrations),
-        bool(getattr(integrations, "web_search_content_truncate", True)),
-        transport,
-    )
+    """Search with the provider configured in IntegrationSettings.
+
+    When it fails, the other key-based providers in _FAILOVER_ORDER that have
+    a configured key are tried; the first candidate's error payload is
+    returned when every candidate fails.
+    """
+    keys = {name: (getattr(integrations, field, "") or "").strip()
+            for name, field in _PROVIDER_SETTINGS_KEYS.items()}
+    primary = (
+        getattr(integrations, "web_search_provider", "") or ""
+    ).strip().lower() or "ddgs"
+    chain = [primary] + [
+        name for name in _FAILOVER_ORDER
+        if name != primary and keys[name]
+    ]
+    first_payload: dict[str, Any] | None = None
+    for index, name in enumerate(chain):
+        payload = await _search_with_provider(
+            name,
+            query,
+            getattr(integrations, "web_search_brave_api_key", ""),
+            getattr(integrations, "web_search_searxng_url", ""),
+            getattr(integrations, "web_search_ddgs_backends", ""),
+            keys["exa"],
+            keys["tavily"],
+            keys["serper"],
+            clamp_max_results(getattr(integrations, "web_search_max_results", None)),
+            getattr(integrations, "web_search_content_mode", "snippet"),
+            fetch_content_chars(integrations),
+            bool(getattr(integrations, "web_search_content_truncate", True)),
+            transport,
+        )
+        if payload.get("ok"):
+            return payload
+        if first_payload is None:
+            first_payload = payload
+        code = payload.get("error", {}).get("code", "")
+        if code == "invalid_arguments":
+            return payload
+        if index + 1 < len(chain):
+            if code == "missing_api_key":
+                logger.debug("web_search: %s has no key, trying next provider", name)
+            else:
+                logger.warning(
+                    "web_search: %s failed (%s), falling back to next provider",
+                    name,
+                    code,
+                )
+    return first_payload
 
 
 def fetch_content_chars(integrations: Any) -> int:
@@ -566,6 +713,8 @@ async def run_web_search_test(
     searxng_url: str = "",
     ddgs_backends: str = "",
     exa_api_key: str = "",
+    tavily_api_key: str = "",
+    serper_api_key: str = "",
     max_results: int = DEFAULT_MAX_RESULTS,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -581,6 +730,8 @@ async def run_web_search_test(
         searxng_url,
         ddgs_backends,
         exa_api_key,
+        tavily_api_key,
+        serper_api_key,
         clamp_max_results(max_results),
         "snippet",
         DEFAULT_FETCH_CONTENT_CHARS,

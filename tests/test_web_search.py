@@ -3,10 +3,10 @@
 Code WebSearch handler in omlx/api/anthropic_web_search.py.
 
 Covers result sanitization, provider adapters (ddgs is monkeypatched,
-brave/searxng/exa use httpx.MockTransport), backend selection for the ddgs
-providers, the payload contract of run_web_search / run_fetch_url
-(including full-content mode and configurable truncation), the SSRF
-guard, and the /v1/web HTTP layer.
+brave/searxng/exa/tavily/serper use httpx.MockTransport), backend selection
+for the ddgs providers, the payload contract of run_web_search /
+run_fetch_url (including full-content mode and configurable truncation),
+the provider failover chain, the SSRF guard, and the /v1/web HTTP layer.
 """
 
 from __future__ import annotations
@@ -26,6 +26,8 @@ from omlx.websearch import (
     BraveProvider,
     ExaProvider,
     SearXNGProvider,
+    SerperProvider,
+    TavilyProvider,
     WebSearchError,
     build_provider,
     clamp_max_results,
@@ -147,6 +149,9 @@ class TestBuildProvider:
     def test_known_providers(self):
         assert build_provider("brave", brave_api_key="k").name == "brave"
         assert build_provider("searxng", searxng_url="http://x").name == "searxng"
+        assert build_provider("exa", exa_api_key="k").name == "exa"
+        assert build_provider("tavily", tavily_api_key="k").name == "tavily"
+        assert build_provider("serper", serper_api_key="k").name == "serper"
         assert build_provider("exa", exa_api_key="k").name == "exa"
 
     def test_unknown_provider_raises(self):
@@ -350,6 +355,180 @@ class TestExaProvider:
         assert payload["ok"] is True
         assert payload["provider"] == "exa"
         assert payload["results"] == []
+
+
+class TestTavilyProvider:
+    def _transport(self, handler):
+        return httpx.MockTransport(handler)
+
+    async def test_request_shape_and_parsing(self):
+        seen = {}
+
+        def handler(request):
+            seen["url"] = str(request.url)
+            seen["auth"] = request.headers.get("Authorization")
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"title": "T", "url": "https://example.com/", "content": "C"}
+                    ]
+                },
+            )
+
+        provider = TavilyProvider("tvly-key", transport=self._transport(handler))
+        rows = await provider.search("mlx", 5)
+        assert seen["url"] == "https://api.tavily.com/search"
+        assert seen["auth"] == "Bearer tvly-key"
+        assert seen["body"] == {"query": "mlx", "max_results": 5}
+        assert rows == [
+            {"title": "T", "url": "https://example.com/", "snippet": "C"}
+        ]
+
+    async def test_empty_key_fails_without_request(self):
+        def handler(request):
+            raise AssertionError("no request expected without a key")
+
+        provider = TavilyProvider("", transport=self._transport(handler))
+        with pytest.raises(WebSearchError) as exc_info:
+            await provider.search("mlx", 3)
+        assert exc_info.value.code == "missing_api_key"
+        assert exc_info.value.needs_user_action is True
+
+
+class TestSerperProvider:
+    def _transport(self, handler):
+        return httpx.MockTransport(handler)
+
+    async def test_request_shape_and_parsing(self):
+        seen = {}
+
+        def handler(request):
+            seen["url"] = str(request.url)
+            seen["key"] = request.headers.get("X-API-KEY")
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "organic": [
+                        {"title": "T", "link": "https://example.com/", "snippet": "S"}
+                    ]
+                },
+            )
+
+        provider = SerperProvider("key123", transport=self._transport(handler))
+        rows = await provider.search("mlx", 5)
+        assert seen["url"] == "https://google.serper.dev/search"
+        assert seen["key"] == "key123"
+        assert seen["body"] == {"q": "mlx", "num": 5}
+        assert rows == [
+            {"title": "T", "url": "https://example.com/", "snippet": "S"}
+        ]
+
+    async def test_empty_key_fails_without_request(self):
+        def handler(request):
+            raise AssertionError("no request expected without a key")
+
+        provider = SerperProvider("", transport=self._transport(handler))
+        with pytest.raises(WebSearchError) as exc_info:
+            await provider.search("mlx", 3)
+        assert exc_info.value.code == "missing_api_key"
+        assert exc_info.value.needs_user_action is True
+
+
+class TestFailoverChain:
+    def _transport(self, handler):
+        return httpx.MockTransport(handler)
+
+    async def test_exa_rate_limited_falls_back_to_tavily(self):
+        hosts = []
+
+        def handler(request):
+            hosts.append(request.url.host)
+            if request.url.host == "api.exa.ai":
+                return httpx.Response(429)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"title": "T", "url": "https://example.com/", "content": "C"}
+                    ]
+                },
+            )
+
+        payload = await run_web_search(
+            "mlx",
+            make_integrations(
+                provider="exa",
+                web_search_exa_api_key="exa-key",
+                web_search_tavily_api_key="tvly-key",
+            ),
+            transport=self._transport(handler),
+        )
+        assert payload["ok"] is True
+        assert payload["provider"] == "tavily"
+        assert payload["results"] == [
+            {"title": "T", "url": "https://example.com/", "snippet": "C"}
+        ]
+        assert hosts == ["api.exa.ai", "api.tavily.com"]
+
+    async def test_unconfigured_primary_skipped_to_configured_fallback(self):
+        def handler(request):
+            assert request.url.host == "api.tavily.com"
+            return httpx.Response(200, json={"results": []})
+
+        payload = await run_web_search(
+            "mlx",
+            make_integrations(
+                provider="exa",
+                web_search_tavily_api_key="tvly-key",
+            ),
+            transport=self._transport(handler),
+        )
+        assert payload["ok"] is True
+        assert payload["provider"] == "tavily"
+
+    async def test_no_keys_returns_primary_missing_key_error(self):
+        def handler(request):
+            raise AssertionError("no request expected without keys")
+
+        payload = await run_web_search(
+            "mlx",
+            make_integrations(provider="exa"),
+            transport=self._transport(handler),
+        )
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "missing_api_key"
+        assert payload["error"]["user_action_required"] is True
+
+    async def test_all_failures_preserve_primary_error(self):
+        def handler(request):
+            return httpx.Response(429)
+
+        payload = await run_web_search(
+            "mlx",
+            make_integrations(
+                provider="exa",
+                web_search_exa_api_key="exa-key",
+                web_search_tavily_api_key="tvly-key",
+                web_search_serper_api_key="serper-key",
+            ),
+            transport=self._transport(handler),
+        )
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "rate_limited"
+
+    async def test_blank_query_stops_the_chain(self):
+        def handler(request):
+            raise AssertionError("no request expected for a blank query")
+
+        payload = await run_web_search(
+            "   ",
+            make_integrations(provider="exa", web_search_tavily_api_key="tvly-key"),
+            transport=self._transport(handler),
+        )
+        assert payload["error"]["code"] == "invalid_arguments"
 
 
 class TestSearXNGProvider:

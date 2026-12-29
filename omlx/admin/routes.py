@@ -961,6 +961,8 @@ class GlobalSettingsRequest(BaseModel):
     web_search_brave_api_key: str | None = None
     web_search_searxng_url: str | None = None
     web_search_exa_api_key: str | None = None
+    web_search_tavily_api_key: str | None = None
+    web_search_serper_api_key: str | None = None
     web_search_ddgs_backends: str | None = None
     web_search_max_results: int | None = None
     web_search_content_mode: str | None = None
@@ -5483,6 +5485,8 @@ def _global_settings_response(global_settings):
             "web_search_brave_api_key": global_settings.integrations.web_search_brave_api_key,
             "web_search_searxng_url": global_settings.integrations.web_search_searxng_url,
             "web_search_exa_api_key": global_settings.integrations.web_search_exa_api_key,
+            "web_search_tavily_api_key": global_settings.integrations.web_search_tavily_api_key,
+            "web_search_serper_api_key": global_settings.integrations.web_search_serper_api_key,
             "web_search_ddgs_backends": global_settings.integrations.web_search_ddgs_backends,
             "web_search_max_results": global_settings.integrations.web_search_max_results,
             "web_search_content_mode": global_settings.integrations.web_search_content_mode,
@@ -6616,6 +6620,16 @@ async def update_global_settings(
             request.web_search_exa_api_key or ""
         ).strip()
         integrations_changed = True
+    if "web_search_tavily_api_key" in request.model_fields_set:
+        global_settings.integrations.web_search_tavily_api_key = (
+            request.web_search_tavily_api_key or ""
+        ).strip()
+        integrations_changed = True
+    if "web_search_serper_api_key" in request.model_fields_set:
+        global_settings.integrations.web_search_serper_api_key = (
+            request.web_search_serper_api_key or ""
+        ).strip()
+        integrations_changed = True
     if "web_search_searxng_url" in request.model_fields_set:
         searxng_url = (request.web_search_searxng_url or "").strip().rstrip("/")
         if searxng_url and not searxng_url.startswith(("http://", "https://")):
@@ -6999,6 +7013,8 @@ class WebSearchTestRequest(BaseModel):
     searxng_url: str = ""
     ddgs_backends: str = ""
     exa_api_key: str = ""
+    tavily_api_key: str = ""
+    serper_api_key: str = ""
     max_results: int = Field(default=DEFAULT_MAX_RESULTS, ge=1, le=10)
 
 
@@ -7020,6 +7036,8 @@ async def test_web_search(
         searxng_url=request.searxng_url,
         ddgs_backends=request.ddgs_backends,
         exa_api_key=request.exa_api_key,
+        tavily_api_key=request.tavily_api_key,
+        serper_api_key=request.serper_api_key,
         max_results=request.max_results,
     )
 
