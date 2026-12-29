@@ -2616,7 +2616,8 @@ class _BoundarySnapshotProvider:
         if snap is not None:
             return snap
         if self._store is not None:
-            return self._store.load(self._request_id, tc)
+            with _mx_buffer_access_lock:
+                return self._store.load(self._request_id, tc)
         return None
 
     def keys(self):
@@ -3502,10 +3503,6 @@ class Scheduler:
           work); correctness no longer depends on its cross-thread
           mx.synchronize, whose "no Stream" RuntimeError it tolerantly
           swallows.
-        - Per-block MLX slice/eval and raw-byte extraction acquire
-          _mx_buffer_access_lock, serializing buffer reads against
-          inference-thread _sync_and_clear_cache (#1106) without holding the
-          lock across non-MLX indexing, backpressure waits, or disk I/O.
         - batch_generator.remove(uid) is deferred until this worker
           completes (handled by _drain_pending_async_removes).
 
@@ -3537,7 +3534,7 @@ class Scheduler:
                 _store_tail_terminal=store_tail_terminal,
             )
             if system_store is not None:
-                # Before the release below, so the shared blocks stay pinned.
+                # Invariant: shared blocks stay pinned until release_for_eviction.
                 self._store_system_prefix(
                     request_id,
                     system_store,
@@ -6772,11 +6769,6 @@ class Scheduler:
     _SHORT_PROMPT_POOL_BYTES = 2 * 1024**3
 
     def _clear_pool_before_store(self) -> None:
-        """Clear a large pool under pressure before a cache store starts.
-
-        Skips immediately if a background cache store currently holds
-        _mx_buffer_access_lock.
-        """
         if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
             return
         pooled = int(mx.get_cache_memory())

@@ -46,8 +46,6 @@ def share_command_queue(stream) -> int | None:
 
 def extract_tensors_bytes(arrays: list[mx.array]) -> list[bytes]:
     """Evaluate ``arrays`` in one batch and copy raw bytes without the GIL."""
-    if _ext is None or not hasattr(_ext, "extract_tensors_bytes"):
-        raise RuntimeError("extract_tensors_bytes native helper is unavailable")
     return _ext.extract_tensors_bytes(arrays)
 
 

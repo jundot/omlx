@@ -1566,10 +1566,6 @@ class BlockAwarePrefixCache(CacheManager):
                     block_table.num_tokens -= len(block_tokens)
                     break
 
-                is_ssd_manager = isinstance(self.paged_ssd_cache, PagedSSDCacheManager)
-                if is_ssd_manager:
-                    self.paged_ssd_cache._wait_for_pending_write_slot()
-
                 with _mx_buffer_access_lock:
                     block_kv_data = self._extract_block_tensor_slice(
                         cache_data,
@@ -1580,12 +1576,7 @@ class BlockAwarePrefixCache(CacheManager):
                         snapshot_cache_data=snapshot_cache_data,
                         externalize_arrays=split_gdn_layout,
                         live_state_at_true_end=live_state_at_true_end,
-                        clone_slices=not is_ssd_manager,
                     )
-                    if block_kv_data:
-                        payload_arrays = _restored_cache_arrays(block_kv_data)
-                        if payload_arrays:
-                            mx.eval(*payload_arrays)
 
                 if block_kv_data and not self._block_token_count_matches_slices(
                     block_kv_data, block.token_count, layer_cache_types
@@ -1639,7 +1630,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 per_block.append(layer_meta_states[lidx])
                         block_meta = per_block
 
-                    num_block_layers = len(block_kv_data)
+                    # Save to paged SSD via PagedSSDCacheManager with cache type info
                     saved = self.paged_ssd_cache.save_block(
                         block_hash=block.block_hash,
                         cache_data=block_kv_data,
@@ -1652,8 +1643,6 @@ class BlockAwarePrefixCache(CacheManager):
                         parent_hash=parent_hash,
                         tail_terminal=is_tail_terminal,
                     )
-                    block_kv_data = None
-                    snapshot_cache_data = None
                     if saved:
                         if split_gdn_layout:
                             if is_exact_split_block:
@@ -1733,11 +1722,8 @@ class BlockAwarePrefixCache(CacheManager):
                             self._tail_blocks_stored += 1
                             tail_in_table = True
                         logger.debug(
-                            "Saved block %s to tiered cache: tokens [%d:%d], %d layers",
-                            block.block_id,
-                            global_start,
-                            global_end,
-                            num_block_layers,
+                            f"Saved block {block.block_id} to tiered cache: "
+                            f"tokens [{global_start}:{global_end}], {len(block_kv_data)} layers"
                         )
                     else:
                         logger.warning(
@@ -2110,7 +2096,8 @@ class BlockAwarePrefixCache(CacheManager):
             if layer.get("class_name") == "DeepseekV41Cache":
                 state = layer.get("state", ())
                 if len(state) in (7, 8, 11, 12) and state[0].shape == (1,):
-                    return int(state[0].item())
+                    with _mx_buffer_access_lock:
+                        return int(state[0].item())
 
         # Non-sliceable cache types use sliding window or have no sequence dimension
         # RotatingKVCache: sliding window, seq_len limited to max_size
@@ -2322,11 +2309,10 @@ class BlockAwarePrefixCache(CacheManager):
         try:
             # Inspection load only: forget_block() drops the entry right after,
             # so promoting the full rotating payload would only evict live blocks.
-            with _mx_buffer_access_lock:
-                data, meta = self.paged_ssd_cache.load_block_with_metadata(
-                    block_hash,
-                    promote_to_hot_cache=False,
-                )
+            data, meta = self.paged_ssd_cache.load_block_with_metadata(
+                block_hash,
+                promote_to_hot_cache=False,
+            )
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
@@ -2353,10 +2339,6 @@ class BlockAwarePrefixCache(CacheManager):
                     new_data.append(layer)
             if stripped == 0:
                 return False
-            with _mx_buffer_access_lock:
-                restored_arrays = _restored_cache_arrays(new_data)
-                if restored_arrays:
-                    mx.eval(*restored_arrays)
             # save_block dedups on an existing hash, so drop the old entry
             # (hot cache, pending writes, SSD index) first. The brief gap is
             # benign: a concurrent restore either already loaded the old
@@ -2474,11 +2456,10 @@ class BlockAwarePrefixCache(CacheManager):
             # KV prefix; promoting every inspected block retains those
             # oversized payloads in RAM for nothing when the common outcome
             # is "payload already real, no rewrite" (#3226).
-            with _mx_buffer_access_lock:
-                data, meta = self.paged_ssd_cache.load_block_with_metadata(
-                    block_hash,
-                    promote_to_hot_cache=False,
-                )
+            data, meta = self.paged_ssd_cache.load_block_with_metadata(
+                block_hash,
+                promote_to_hot_cache=False,
+            )
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
@@ -2558,10 +2539,6 @@ class BlockAwarePrefixCache(CacheManager):
 
             if not replaced_indices:
                 return True
-            with _mx_buffer_access_lock:
-                restored_arrays = _restored_cache_arrays(new_data)
-                if restored_arrays:
-                    mx.eval(*restored_arrays)
 
             new_meta = list(meta.get("layer_meta_states") or [])
             while len(new_meta) < len(data):
@@ -2607,7 +2584,6 @@ class BlockAwarePrefixCache(CacheManager):
         snapshot_cache_data: list[dict[str, Any]] | None = None,
         externalize_arrays: bool = False,
         live_state_at_true_end: bool = False,
-        clone_slices: bool = True,
     ) -> list[tuple[Any, Any]] | None:
         """
         Extract tensor slices for a single block from cache data.
@@ -2745,17 +2721,9 @@ class BlockAwarePrefixCache(CacheManager):
                                 slices[info.sequence_axis] = slice(
                                     start_idx, actual_end
                                 )
-                                sliced_elements.append(
-                                    self._clone_tensor(elem[tuple(slices)])
-                                    if clone_slices
-                                    else elem[tuple(slices)]
-                                )
+                                sliced_elements.append(elem[tuple(slices)])
                             else:
-                                sliced_elements.append(
-                                    self._clone_tensor(elem)
-                                    if (clone_slices and hasattr(elem, "shape"))
-                                    else elem
-                                )
+                                sliced_elements.append(elem)
                         block_slices.append(
                             ("__nstate__", cache_type_name, sliced_elements)
                         )
@@ -2799,15 +2767,7 @@ class BlockAwarePrefixCache(CacheManager):
                             keys_slice = keys[:, :, row_start:row_end, :]
                             values_slice = values[:, :, row_start:row_end, :]
 
-                    if clone_slices:
-                        block_slices.append(
-                            (
-                                self._clone_tensor(keys_slice),
-                                self._clone_tensor(values_slice),
-                            )
-                        )
-                    else:
-                        block_slices.append((keys_slice, values_slice))
+                    block_slices.append((keys_slice, values_slice))
                 elif CacheTypeRegistry.is_rotating_family(cache_type_name):
                     # RotatingKVCache: boundary-snapshot strategy, or live
                     # state only when the caller has verified nothing was
@@ -2902,28 +2862,16 @@ class BlockAwarePrefixCache(CacheManager):
                                 and elem.shape[2] == seq_len
                             ):
                                 if start_idx >= actual_end:
-                                    empty_slice = elem[:, :, 0:0, :]
-                                    sliced_elements.append(
-                                        self._clone_tensor(empty_slice)
-                                        if clone_slices
-                                        else empty_slice
-                                    )
+                                    sliced_elements.append(elem[:, :, 0:0, :])
                                 else:
-                                    sub_slice = elem[:, :, start_idx:actual_end, :]
                                     sliced_elements.append(
-                                        self._clone_tensor(sub_slice)
-                                        if clone_slices
-                                        else sub_slice
+                                        elem[:, :, start_idx:actual_end, :]
                                     )
                             else:
                                 # Non-sequence element (e.g. BatchKVCache
                                 # offset/left_padding metadata). Pass
                                 # through unsliced.
-                                sliced_elements.append(
-                                    self._clone_tensor(elem)
-                                    if (clone_slices and hasattr(elem, "shape"))
-                                    else elem
-                                )
+                                sliced_elements.append(elem)
                         return sliced_elements
 
                     # Per-member storage plan for mixed CacheLists (sliceable

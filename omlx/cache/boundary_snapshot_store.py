@@ -35,7 +35,7 @@ from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapsho
 from .paged_ssd_cache import (
     HAS_MLX,
     _encode_shape,
-    _extract_tensors_bytes,
+    _extract_tensor_bytes,
     _fsync_parent_dir,
     _has_zero_dim,
     _restore_tensor_from_bytes,
@@ -46,26 +46,6 @@ from .pooling_delta import compact_pooling_cache_snapshot
 
 if HAS_MLX:
     import mlx.core as mx
-
-    from ..utils.metal_sync import _mx_buffer_access_lock
-else:
-    _mx_buffer_access_lock = threading.RLock()
-
-
-def _eval_snapshot_arrays(states: object) -> None:
-    arrays: list[mx.array] = []
-    stack: list[object] = [states]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, mx.array):
-            arrays.append(node)
-        elif isinstance(node, (list, tuple)):
-            stack.extend(node)
-        elif isinstance(node, dict):
-            stack.extend(node.values())
-    if arrays:
-        mx.eval(*arrays)
-
 
 logger = logging.getLogger(__name__)
 
@@ -301,18 +281,17 @@ class BoundarySnapshotSSDStore:
                     return True
 
             # 1. Extract dict-format states on inference thread.
-            with _mx_buffer_access_lock:
-                extracted, model_cache_config = extract_cache_states_fn(snapshot_cache)
-                if not extracted:
-                    return False
-                if block_size is not None:
-                    compact_pooling_cache_snapshot(extracted, token_count, block_size)
-                    compact_deepseek_v41_snapshot(extracted, token_count, block_size)
+            extracted, model_cache_config = extract_cache_states_fn(snapshot_cache)
+            if not extracted:
+                return False
+            if block_size is not None:
+                compact_pooling_cache_snapshot(extracted, token_count, block_size)
+                compact_deepseek_v41_snapshot(extracted, token_count, block_size)
 
-                # 2. Flatten tensors + metadata for safetensors serialization.
-                tensors_raw, metadata = self._serialize_extracted(
-                    extracted, request_id, token_count
-                )
+            # 2. Flatten tensors + metadata for safetensors serialization.
+            tensors_raw, metadata = self._serialize_extracted(
+                extracted, request_id, token_count
+            )
 
             # The extracted MLX arrays and their raw byte copies must not both
             # live in the pending queue.  Keeping ``extracted`` here used to
@@ -440,46 +419,43 @@ class BoundarySnapshotSSDStore:
             logger.warning("Refusing to load unsafe boundary snapshot path: %s", file_path)
             return None
 
-        tensors_raw = None
-        metadata = None
+        # Fast path: still in pending writes buffer.
         with self._pending_lock:
             pending = self._pending_writes.get(pw_key)
             if pending is not None:
                 tensors_raw = pending.get("tensors_raw")
                 metadata = pending.get("metadata")
-        if tensors_raw and metadata:
-            try:
-                with _mx_buffer_access_lock:
-                    restored = self._deserialize(tensors_raw, metadata)
-                    _eval_snapshot_arrays(restored)
-                    return restored
-            except Exception as e:
-                logger.debug(
-                    "Failed to decode pending boundary snapshot %s/%d: %s",
-                    request_id,
-                    token_count,
-                    e,
-                )
-                return None
+                if tensors_raw and metadata:
+                    try:
+                        return self._deserialize(tensors_raw, metadata)
+                    except Exception as e:
+                        logger.debug(
+                            "Failed to decode pending boundary snapshot %s/%d: %s",
+                            request_id,
+                            token_count,
+                            e,
+                        )
+                        return None
 
         # Slow path: read from disk.
         if not file_path.is_file():
             return None
 
         try:
-            with _mx_buffer_access_lock:
-                data = mx.load(str(file_path), return_metadata=True)
-                if isinstance(data, tuple) and len(data) == 2:
-                    arrays, metadata = data
-                else:
-                    return None
-                reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
-                if reconstructed is None:
-                    return None
-                # mx.load returns file-backed lazy arrays. Materialize them and
-                # any decoded recurrent views while this snapshot still exists.
-                _eval_snapshot_arrays((arrays, reconstructed))
-                return reconstructed
+            data = mx.load(str(file_path), return_metadata=True)
+            if isinstance(data, tuple) and len(data) == 2:
+                arrays, metadata = data
+            else:
+                return None
+            reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
+            if reconstructed is None:
+                return None
+            # mx.load returns file-backed lazy arrays. Materialize them while
+            # this ephemeral snapshot still exists so the reconstructed cache
+            # cannot retain a read primitive past cleanup or promotion.
+            if arrays:
+                mx.eval(*arrays.values())
+            return reconstructed
         except Exception as e:
             logger.debug(
                 "Failed to load boundary snapshot %s/%d: %s",
@@ -506,19 +482,19 @@ class BoundarySnapshotSSDStore:
         ):
             return None
         try:
-            with _mx_buffer_access_lock:
-                data = mx.load(str(file_path), return_metadata=True)
-                if not (isinstance(data, tuple) and len(data) == 2):
-                    return None
-                arrays, metadata = data
-                reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
-                if reconstructed is None:
-                    return None
-                # ``take_staged_file`` transfers this path to a caller that may
-                # move or unlink it immediately after load_file returns. Detach
-                # every lazy input and decoded state before returning.
-                _eval_snapshot_arrays((arrays, reconstructed))
-                return reconstructed
+            data = mx.load(str(file_path), return_metadata=True)
+            if not (isinstance(data, tuple) and len(data) == 2):
+                return None
+            arrays, metadata = data
+            reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
+            if reconstructed is None:
+                return None
+            # ``take_staged_file`` transfers this path to a caller that may
+            # move or unlink it immediately after load_file returns. Detach
+            # every lazy input from the file before returning cache state.
+            if arrays:
+                mx.eval(*arrays.values())
+            return reconstructed
         except Exception as e:
             logger.debug("Failed to load committed boundary snapshot %s: %s", file_path, e)
             return None
@@ -1381,9 +1357,16 @@ class BoundarySnapshotSSDStore:
 
         # Reject a corrupt recurrent state before materializing the payload it
         # would have been written into.
-        with _mx_buffer_access_lock:
-            self._verify_gdn_encode_checks(gdn_checks)
-            tensors_raw = _extract_tensors_bytes(arrays)
+        self._verify_gdn_encode_checks(gdn_checks)
+
+        # Materialize lazy tensors on inference thread.
+        if arrays:
+            mx.eval(*arrays.values())
+
+        # Extract raw bytes (Metal-safe memoryview copy).
+        tensors_raw = {}
+        for name, arr in arrays.items():
+            tensors_raw[name] = _extract_tensor_bytes(arr)
 
         metadata = {
             "request_id": request_id,
