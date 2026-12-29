@@ -8624,7 +8624,9 @@ def test_drafted_children_keep_the_targets_law():
 def test_only_a_lone_sampled_request_grows_a_tree():
     trusted = SimpleNamespace(trusts_drafts=True)
 
-    def grows(sampler, *, takes=True, sizer=trusted, processors=None, uids=(0,), **row):
+    def grows(
+        sampler, *, takes=True, sizer=trusted, processors=None, uids=(0,), positions=1, **row
+    ):
         batch = SimpleNamespace(
             model=SimpleNamespace(takes_trees=lambda cache: takes),
             uids=list(uids),
@@ -8634,7 +8636,7 @@ def test_only_a_lone_sampled_request_grows_a_tree():
             logits_processors=[processors],
             **row,
         )
-        return bg._grows_tree(batch, bg._MtpState(depth_sizer=sizer))
+        return bg._grows_tree(batch, bg._MtpState(depth_sizer=sizer), positions)
 
     sampled = make_sampler(temp=1.0, top_k=20)
     assert grows(sampled)
@@ -8643,6 +8645,27 @@ def test_only_a_lone_sampled_request_grows_a_tree():
     assert not grows(sampled, takes=False)
     assert not grows(sampled, sizer=SimpleNamespace(trusts_drafts=False))
     assert not grows(sampled, processors=[lambda tokens, logits: logits])
+    idle = ThinkingBudgetProcessor([60], 0, start_in_thinking=False)
+    assert grows(sampled, processors=[idle], positions=17)
+    active = ThinkingBudgetProcessor([60], 10, start_in_thinking=True)
+    assert grows(sampled, processors=[active], positions=9)
+    assert not grows(sampled, processors=[active], positions=10)
+
+    drafter = SimpleNamespace(
+        sizes_verify=True,
+        _next_block=lambda states, tree=False: 8,
+    )
+    batch = SimpleNamespace(
+        model=SimpleNamespace(takes_trees=lambda cache: True),
+        uids=[0],
+        prompt_cache=[],
+        samplers=[sampled],
+        fallback_sampler=sampled,
+        logits_processors=[[ThinkingBudgetProcessor([60], 14, start_in_thinking=True)]],
+    )
+    state = bg._MtpState(depth_sizer=trusted)
+    assert dd.DFlashDrafter._grows_tree(drafter, [(batch, state)])
+    assert not dd.DFlashDrafter._grows_tree(drafter, [(batch, state)], in_flight=5)
 
 
 @pytest.mark.parametrize("cache_cls", ["KVCache", "RotatingKVCache"])
