@@ -2054,10 +2054,10 @@ class TestEnginePoolAsync:
         engine.set_dflash_drafter.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_dflash_preload_cache_clear_failure_keeps_drafter_fail_soft(
-        self, pool_with_mock_engines, caplog
+    async def test_dflash_preload_no_stream_keeps_drafter_fail_soft(
+        self, pool_with_mock_engines
     ):
-        """A failed pre-drafter cache flush must not disable DFlash loading."""
+        """A benign 'no Stream' on the executor thread must not disable DFlash."""
         pool = pool_with_mock_engines
         pool.get_entry("model-a").config_model_type = "qwen3"
         pool._scheduler_config.max_num_seqs = 8
@@ -2066,11 +2066,15 @@ class TestEnginePoolAsync:
         with (
             patch("omlx.engine_pool.BatchedEngine", return_value=engine),
             patch(
-                "omlx.engine_pool.mx.clear_cache",
-                side_effect=[RuntimeError("clear_cache failed"), None],
-            ) as clear_cache,
+                "omlx.engine_pool.mx.synchronize",
+                side_effect=[
+                    RuntimeError("There is no Stream(gpu, 0) in current thread"),
+                    None,
+                ],
+            ),
+            patch("omlx.engine_pool.mx.clear_cache") as clear_cache,
+            patch("omlx.engine_pool.exit_if_gpu_submissions_ignored") as fatal,
             patch("omlx.engine_pool.load_dflash_drafter") as load,
-            caplog.at_level(logging.WARNING, logger="omlx.engine_pool"),
         ):
             await pool.get_engine(
                 "model-a",
@@ -2080,11 +2084,91 @@ class TestEnginePoolAsync:
             )
 
         assert clear_cache.call_count == 2
-        assert any(
-            "Could not clear Metal cache before loading DFlash drafter"
-            in r.getMessage()
-            for r in caplog.records
+        fatal.assert_not_called()
+        load.assert_called_once()
+        engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+        assert pool.get_status()["models"][0]["drafter_error"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "[METAL] Command buffer execution failed: Insufficient Memory "
+            "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)",
+            "[METAL] Command buffer execution failed: GPU submissions ignored "
+            "(00000008:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)",
+        ],
+    )
+    async def test_dflash_preload_command_buffer_error_not_swallowed(
+        self, pool_with_mock_engines, message
+    ):
+        """A failed Metal command buffer must not be swallowed before drafter load."""
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        cb_error = RuntimeError(message)
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch(
+                "omlx.engine_pool.mx.synchronize",
+                side_effect=[cb_error, cb_error, None],
+            ) as sync,
+            patch("omlx.engine_pool.mx.clear_cache") as clear_cache,
+            patch("omlx.engine_pool.exit_if_gpu_submissions_ignored") as fatal,
+            patch("omlx.engine_pool.load_dflash_drafter") as load,
+        ):
+            await pool.get_engine(
+                "model-a",
+                runtime_settings=ModelSettings(
+                    dflash_enabled=True, dflash_draft_model="model-b"
+                ),
+            )
+
+        assert sync.call_count == 3  # initial attempt + one retry + #429 flush
+        assert clear_cache.call_count == 1  # only the #429 end-of-load flush
+        assert fatal.call_count == 2
+        assert all(c.args[0] is cb_error for c in fatal.call_args_list)
+        load.assert_not_called()
+        engine.set_dflash_drafter.assert_not_called()
+        assert "Command buffer execution failed" in (
+            pool.get_status()["models"][0]["drafter_error"] or ""
         )
+
+    @pytest.mark.asyncio
+    async def test_dflash_preload_command_buffer_error_retry_succeeds(
+        self, pool_with_mock_engines
+    ):
+        """A pending Metal error cleared on raise lets the retry flush the cache."""
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        cb_error = RuntimeError(
+            "[METAL] Command buffer execution failed: Insufficient Memory "
+            "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+        )
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch(
+                "omlx.engine_pool.mx.synchronize",
+                side_effect=[cb_error, None, None],
+            ),
+            patch("omlx.engine_pool.mx.clear_cache") as clear_cache,
+            patch("omlx.engine_pool.exit_if_gpu_submissions_ignored") as fatal,
+            patch("omlx.engine_pool.load_dflash_drafter") as load,
+        ):
+            await pool.get_engine(
+                "model-a",
+                runtime_settings=ModelSettings(
+                    dflash_enabled=True, dflash_draft_model="model-b"
+                ),
+            )
+
+        assert clear_cache.call_count == 2
+        fatal.assert_called_once_with(cb_error)
         load.assert_called_once()
         engine.set_dflash_drafter.assert_called_once_with(load.return_value)
         assert pool.get_status()["models"][0]["drafter_error"] is None
