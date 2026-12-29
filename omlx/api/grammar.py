@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # xgrammar keeps each compiled grammar for the compiler lifetime. Bound its LRU
 # so distinct schemas cannot grow the process footprint without limit.
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
+JSON_CONTAINER_SCHEMA = {"type": ["object", "array"]}
 
 
 def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dict:
@@ -59,7 +60,7 @@ def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dic
                 {
                     "type": "json_schema",
                     "json_schema": output_format["json_schema"]
-                    or {"type": ["object", "array"]},
+                    or JSON_CONTAINER_SCHEMA,
                     "max_whitespace_cnt": 32,
                 },
                 whitespace,

@@ -736,7 +736,7 @@ class TestMuseGlimmerStructuralTag:
         self, request_kwargs, effort
     ):
         # Exercises full _compile_grammar_for_request dispatch for both
-        # OpenAI json_object (empty schema) and oMLX structured_outputs.
+        # OpenAI json_object and oMLX structured_outputs.
         stops = [
             self._VOCAB.index("<|eot|>"),
             self._VOCAB.index("<|end_of_text|>"),
@@ -933,6 +933,47 @@ class TestCompileGrammarForRequest:
         result = self._call(engine, response_format={"type": "json_object"})
         assert result == "compiled_builtin"
         compiler.compile_builtin_json_grammar.assert_called_once()
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "reasoning_parser,ct_kwargs,prefix",
+        [
+            ("qwen4", {"reasoning_effort": "off"}, ""),
+            ("muse_glimmer", {}, " to=user<|message|>"),
+            ("qwen_3_5", {"enable_thinking": False}, ""),
+        ],
+    )
+    def test_structural_json_object_rejects_scalars(
+        self, tool_compiler, reasoning_parser, ct_kwargs, prefix
+    ):
+        engine = _make_engine(grammar_compiler=tool_compiler)
+        compiled = self._call(
+            engine,
+            response_format={"type": "json_object"},
+            chat_template_kwargs=ct_kwargs,
+            reasoning_parser=reasoning_parser,
+        )
+        for valid in ("{}", '{"ok":true}', "[1]"):
+            matcher = xgr.GrammarMatcher(compiled)
+            assert matcher.accept_string(prefix + valid)
+            assert matcher.accept_token(256)
+            assert matcher.is_terminated()
+        for invalid in ('"hello"', "42", "true", "null"):
+            assert not xgr.GrammarMatcher(compiled).accept_string(prefix + invalid)
+
+    @requires_xgrammar
+    def test_structural_explicit_empty_json_schema_preserved(self, tool_compiler):
+        engine = _make_engine(grammar_compiler=tool_compiler)
+        compiled = self._call(
+            engine,
+            structured_outputs={"json": {}},
+            chat_template_kwargs={"reasoning_effort": "off"},
+            reasoning_parser="qwen4",
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string("42")
+        assert matcher.accept_token(256)
+        assert matcher.is_terminated()
 
     @requires_xgrammar
     @patch("xgrammar.get_builtin_structural_tag")

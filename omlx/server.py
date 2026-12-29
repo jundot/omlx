@@ -115,6 +115,7 @@ from .api.embedding_utils import (
     truncate_embedding,
 )
 from .api.grammar import (
+    JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
     compile_qwen4_grammar,
     with_tool_call_alternative,
@@ -6235,7 +6236,9 @@ def _effective_guided_grammar(
     return None
 
 
-def _build_format_element(structured_outputs=None, response_format=None):
+def _build_format_element(
+    structured_outputs=None, response_format=None, *, reasoning_parser=None
+):
     """Build an xgrammar structural-tag format element from the request.
 
     Returns a format dict (e.g. ``{"type": "json_schema", ...}``) suitable
@@ -6284,7 +6287,8 @@ def _build_format_element(structured_outputs=None, response_format=None):
                 if schema is not None:
                     return {"type": "json_schema", "json_schema": schema}
         elif rf_type == "json_object":
-            return {"type": "json_schema", "json_schema": {}}
+            schema = JSON_CONTAINER_SCHEMA if reasoning_parser else {}
+            return {"type": "json_schema", "json_schema": schema}
 
     return None
 
@@ -6634,7 +6638,9 @@ def _compile_grammar_for_request(
     unhonored strict request when ``strict: true`` was set) rather than being
     silent (#1241).
     """
-    fmt = _build_format_element(structured_outputs, response_format)
+    fmt = _build_format_element(
+        structured_outputs, response_format, reasoning_parser=reasoning_parser
+    )
     if fmt is None:
         # ``grammar_compiler`` builds an xgrammar TokenizerInfo over the
         # full vocab on first access, so plain text must not touch it.
