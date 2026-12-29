@@ -6286,7 +6286,7 @@ class Scheduler:
         soft_watermark = int(soft_base * self._prefill_safe_zone_ratio)
 
         store = getattr(self, "_boundary_snapshot_store", None)
-        if store is not None and store.pending_bytes:
+        if not probe and store is not None and store.pending_bytes:
             floor = self._admission_transient_bound(
                 min(min_chunk, requested), kv_len, gathered_core=gathered_core
             )
