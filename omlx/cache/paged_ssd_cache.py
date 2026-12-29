@@ -55,10 +55,16 @@ try:
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
+    from ..custom_kernels.quant_matmul import fast as _quant_fast
+    from ..utils.metal_sync import _mx_buffer_access_lock
+
     HAS_MLX = True
+    _HAS_NATIVE_TENSOR_BYTES = _quant_fast.has_symbol("extract_tensors_bytes")
 except ImportError:
     HAS_MLX = False
+    _HAS_NATIVE_TENSOR_BYTES = False
     mx = None
+    _mx_buffer_access_lock = threading.RLock()
 
 
 # --- Async I/O constants ---
@@ -981,35 +987,38 @@ _ST_DTYPE_TO_NP = {
 }
 
 
+def _extract_tensors_bytes(
+    arrays: dict[str, mx.array],
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    if not arrays:
+        return {}
+    names = list(arrays.keys())
+    values = [arrays[name] for name in names]
+    with _mx_buffer_access_lock:
+        dtypes = [_MX_TO_ST_DTYPE[arr.dtype] for arr in values]
+        shapes = [list(arr.shape) for arr in values]
+        if _HAS_NATIVE_TENSOR_BYTES:
+            raw_list = _quant_fast.extract_tensors_bytes(values)
+        else:
+            mx.eval(*values)
+            views = [
+                arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+                for arr in values
+            ]
+            bf16_views = [
+                view for arr, view in zip(values, views) if arr.dtype == mx.bfloat16
+            ]
+            if bf16_views:
+                mx.eval(*bf16_views)
+            raw_list = [bytes(memoryview(view)) for view in views]
+    return {
+        name: (raw, dtype_str, shape)
+        for name, raw, dtype_str, shape in zip(names, raw_list, dtypes, shapes)
+    }
+
+
 def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
-    """Extract raw bytes from an mx.array.
-
-    Materialize the array at this last-mile boundary before touching the
-    Python buffer protocol. ``store_cache`` may create lazy block slices,
-    clones, or placeholder arrays after scheduler-side pre-eval collection,
-    and ``memoryview(arr)`` would otherwise trigger an implicit eval from the
-    background cache-store worker thread.
-
-    For bfloat16 arrays, uses view(uint16) since the buffer protocol does
-    not support bfloat16 directly. Materialize the view as well so the raw
-    buffer read never becomes an implicit MLX eval.
-
-    Args:
-        arr: MLX array to serialize.
-
-    Returns:
-        Tuple of (raw_bytes, safetensors_dtype_string, shape_list).
-    """
-    mx.eval(arr)
-    dtype_str = _MX_TO_ST_DTYPE[arr.dtype]
-    shape = list(arr.shape)
-    if arr.dtype == mx.bfloat16:
-        u16 = arr.view(mx.uint16)
-        mx.eval(u16)
-        raw = bytes(memoryview(u16))
-    else:
-        raw = bytes(memoryview(arr))
-    return raw, dtype_str, shape
+    return _extract_tensors_bytes({"": arr})[""]
 
 
 def _restore_tensor_from_bytes(
@@ -2379,11 +2388,12 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = {}
-            for name, arr in arrays.items():
-                promoted_raw[name] = (
-                    (b"", "", []) if arr is None else _extract_tensor_bytes(arr)
-                )
+            live_arrays = {name: arr for name, arr in arrays.items() if arr is not None}
+            extracted = _extract_tensors_bytes(live_arrays)
+            promoted_raw = {
+                name: (b"", "", []) if arr is None else extracted[name]
+                for name, arr in arrays.items()
+            }
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -4017,16 +4027,8 @@ class PagedSSDCacheManager(CacheManager):
             # Merge CacheList sub_count metadata
             metadata.update(cache_list_meta)
 
-            # Last-mile materialization happens in _extract_tensor_bytes.
-            # scheduler._cleanup_finished still pre-dispatches real KV arrays,
-            # but store_cache creates additional lazy slices, clones, and
-            # placeholders here after that collection step. Evaluate those
-            # derived arrays before memoryview() so the buffer protocol never
-            # becomes the first MLX eval site on the store-cache worker thread.
-            # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw = _extract_tensors_bytes(arrays)
+            arrays.clear()
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +

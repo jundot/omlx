@@ -44,6 +44,13 @@ def share_command_queue(stream) -> int | None:
     return int(share(stream))
 
 
+def extract_tensors_bytes(arrays: list[mx.array]) -> list[bytes]:
+    """Evaluate ``arrays`` in one batch and copy raw bytes without the GIL."""
+    if _ext is None or not hasattr(_ext, "extract_tensors_bytes"):
+        raise RuntimeError("extract_tensors_bytes native helper is unavailable")
+    return _ext.extract_tensors_bytes(arrays)
+
+
 # Extensions built before the NAX split reject the use_nax/nax_variant kwargs,
 # so only pass them when the rebuilt binding is present.
 _EXT_HAS_NAX = _ext is not None and hasattr(_ext, "is_nax_available")

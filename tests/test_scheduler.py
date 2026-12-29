@@ -38,6 +38,8 @@ from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.lora_adapters import MultiLoRALinear
@@ -4817,6 +4819,79 @@ class TestSchedulerRotatingBlockAlignment:
             scheduler._cleanup_finished({"r"})
 
         assert ",".join(order) == expected
+
+    def test_async_store_cache_worker_releases_buffer_lock_between_blocks(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        ssd_manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=16 * 1024 * 1024,
+            hot_cache_max_bytes=16 * 1024 * 1024,
+        )
+        paged_manager = PagedCacheManager(
+            block_size=4,
+            max_blocks=16,
+            initial_blocks=16,
+            model_name="test-model",
+        )
+        scheduler.paged_cache_manager = paged_manager
+        scheduler.block_aware_cache = BlockAwarePrefixCache(
+            model=mock_model,
+            paged_cache_manager=paged_manager,
+            paged_ssd_cache_manager=ssd_manager,
+        )
+        keys = mx.ones((1, 2, 8, 16), dtype=mx.bfloat16)
+        values = mx.ones((1, 2, 8, 16), dtype=mx.bfloat16)
+        mx.eval(keys, values)
+        cache_to_store = [
+            {
+                "state": (keys, values),
+                "meta_state": (),
+                "cache_type": "KVCache",
+                "class_name": "KVCache",
+            }
+        ]
+
+        entered_put = threading.Event()
+        release_put = threading.Event()
+        original_put = ssd_manager._hot_cache_put
+
+        def gated_put(block_hash: bytes, entry: dict) -> None:
+            if not entered_put.is_set():
+                entered_put.set()
+                assert release_put.wait(timeout=5.0)
+            original_put(block_hash, entry)
+
+        try:
+            with patch.object(ssd_manager, "_hot_cache_put", side_effect=gated_put):
+                worker = threading.Thread(
+                    target=scheduler._async_store_cache_worker,
+                    args=(
+                        "req-lock-scope",
+                        [1, 2, 3, 4, 5, 6, 7, 8],
+                        cache_to_store,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+                worker.start()
+                assert entered_put.wait(timeout=5.0)
+                acquired = metal_sync._mx_buffer_access_lock.acquire(blocking=False)
+                if acquired:
+                    metal_sync._mx_buffer_access_lock.release()
+                release_put.set()
+                worker.join(timeout=5.0)
+
+            assert not worker.is_alive()
+            assert acquired is True
+            assert ssd_manager.get_stats().saves == 2
+        finally:
+            ssd_manager.close()
 
     def test_cleanup_finished_skips_clear_cache_when_no_finished(
         self, mock_model, mock_tokenizer

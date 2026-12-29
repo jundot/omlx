@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.fatal import is_command_buffer_error
-from ..utils.metal_sync import _sync_and_clear_cache
+from ..utils.metal_sync import _mx_buffer_access_lock, _sync_and_clear_cache
 
 try:
     import mlx.core as mx
@@ -1566,16 +1566,26 @@ class BlockAwarePrefixCache(CacheManager):
                     block_table.num_tokens -= len(block_tokens)
                     break
 
-                block_kv_data = self._extract_block_tensor_slice(
-                    cache_data,
-                    cache_start,
-                    cache_end,
-                    model_cache_config,
-                    is_last_block=is_last_block,
-                    snapshot_cache_data=snapshot_cache_data,
-                    externalize_arrays=split_gdn_layout,
-                    live_state_at_true_end=live_state_at_true_end,
-                )
+                is_ssd_manager = isinstance(self.paged_ssd_cache, PagedSSDCacheManager)
+                if is_ssd_manager:
+                    self.paged_ssd_cache._wait_for_pending_write_slot()
+
+                with _mx_buffer_access_lock:
+                    block_kv_data = self._extract_block_tensor_slice(
+                        cache_data,
+                        cache_start,
+                        cache_end,
+                        model_cache_config,
+                        is_last_block=is_last_block,
+                        snapshot_cache_data=snapshot_cache_data,
+                        externalize_arrays=split_gdn_layout,
+                        live_state_at_true_end=live_state_at_true_end,
+                        clone_slices=not is_ssd_manager,
+                    )
+                    if block_kv_data:
+                        payload_arrays = _restored_cache_arrays(block_kv_data)
+                        if payload_arrays:
+                            mx.eval(*payload_arrays)
 
                 if block_kv_data and not self._block_token_count_matches_slices(
                     block_kv_data, block.token_count, layer_cache_types
@@ -1629,7 +1639,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 per_block.append(layer_meta_states[lidx])
                         block_meta = per_block
 
-                    # Save to paged SSD via PagedSSDCacheManager with cache type info
+                    num_block_layers = len(block_kv_data)
                     saved = self.paged_ssd_cache.save_block(
                         block_hash=block.block_hash,
                         cache_data=block_kv_data,
@@ -1642,6 +1652,8 @@ class BlockAwarePrefixCache(CacheManager):
                         parent_hash=parent_hash,
                         tail_terminal=is_tail_terminal,
                     )
+                    block_kv_data = None
+                    snapshot_cache_data = None
                     if saved:
                         if split_gdn_layout:
                             if is_exact_split_block:
@@ -1721,8 +1733,11 @@ class BlockAwarePrefixCache(CacheManager):
                             self._tail_blocks_stored += 1
                             tail_in_table = True
                         logger.debug(
-                            f"Saved block {block.block_id} to tiered cache: "
-                            f"tokens [{global_start}:{global_end}], {len(block_kv_data)} layers"
+                            "Saved block %s to tiered cache: tokens [%d:%d], %d layers",
+                            block.block_id,
+                            global_start,
+                            global_end,
+                            num_block_layers,
                         )
                     else:
                         logger.warning(
@@ -2307,10 +2322,11 @@ class BlockAwarePrefixCache(CacheManager):
         try:
             # Inspection load only: forget_block() drops the entry right after,
             # so promoting the full rotating payload would only evict live blocks.
-            data, meta = self.paged_ssd_cache.load_block_with_metadata(
-                block_hash,
-                promote_to_hot_cache=False,
-            )
+            with _mx_buffer_access_lock:
+                data, meta = self.paged_ssd_cache.load_block_with_metadata(
+                    block_hash,
+                    promote_to_hot_cache=False,
+                )
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
@@ -2337,6 +2353,10 @@ class BlockAwarePrefixCache(CacheManager):
                     new_data.append(layer)
             if stripped == 0:
                 return False
+            with _mx_buffer_access_lock:
+                restored_arrays = _restored_cache_arrays(new_data)
+                if restored_arrays:
+                    mx.eval(*restored_arrays)
             # save_block dedups on an existing hash, so drop the old entry
             # (hot cache, pending writes, SSD index) first. The brief gap is
             # benign: a concurrent restore either already loaded the old
@@ -2454,10 +2474,11 @@ class BlockAwarePrefixCache(CacheManager):
             # KV prefix; promoting every inspected block retains those
             # oversized payloads in RAM for nothing when the common outcome
             # is "payload already real, no rewrite" (#3226).
-            data, meta = self.paged_ssd_cache.load_block_with_metadata(
-                block_hash,
-                promote_to_hot_cache=False,
-            )
+            with _mx_buffer_access_lock:
+                data, meta = self.paged_ssd_cache.load_block_with_metadata(
+                    block_hash,
+                    promote_to_hot_cache=False,
+                )
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
@@ -2513,12 +2534,13 @@ class BlockAwarePrefixCache(CacheManager):
                         return True
                     new_data.append(("__cache_list__", subs))
                 elif type_name == "DeepseekV41Cache":
-                    state = compact_v41_state(
-                        snap_state,
-                        snap_layer.get("meta_state", ()),
-                        boundary_tc - token_count,
-                        boundary_tc,
-                    )
+                    with _mx_buffer_access_lock:
+                        state = compact_v41_state(
+                            snap_state,
+                            snap_layer.get("meta_state", ()),
+                            boundary_tc - token_count,
+                            boundary_tc,
+                        )
                     marker_class = V41_DELTA_CLASS if is_v41_delta(state) else type_name
                     new_data.append(
                         (
@@ -2536,6 +2558,10 @@ class BlockAwarePrefixCache(CacheManager):
 
             if not replaced_indices:
                 return True
+            with _mx_buffer_access_lock:
+                restored_arrays = _restored_cache_arrays(new_data)
+                if restored_arrays:
+                    mx.eval(*restored_arrays)
 
             new_meta = list(meta.get("layer_meta_states") or [])
             while len(new_meta) < len(data):
@@ -2581,6 +2607,7 @@ class BlockAwarePrefixCache(CacheManager):
         snapshot_cache_data: list[dict[str, Any]] | None = None,
         externalize_arrays: bool = False,
         live_state_at_true_end: bool = False,
+        clone_slices: bool = True,
     ) -> list[tuple[Any, Any]] | None:
         """
         Extract tensor slices for a single block from cache data.
@@ -2720,11 +2747,13 @@ class BlockAwarePrefixCache(CacheManager):
                                 )
                                 sliced_elements.append(
                                     self._clone_tensor(elem[tuple(slices)])
+                                    if clone_slices
+                                    else elem[tuple(slices)]
                                 )
                             else:
                                 sliced_elements.append(
                                     self._clone_tensor(elem)
-                                    if hasattr(elem, "shape")
+                                    if (clone_slices and hasattr(elem, "shape"))
                                     else elem
                                 )
                         block_slices.append(
@@ -2770,13 +2799,15 @@ class BlockAwarePrefixCache(CacheManager):
                             keys_slice = keys[:, :, row_start:row_end, :]
                             values_slice = values[:, :, row_start:row_end, :]
 
-                    # Detach slices so block-level eviction can free memory
-                    block_slices.append(
-                        (
-                            self._clone_tensor(keys_slice),
-                            self._clone_tensor(values_slice),
+                    if clone_slices:
+                        block_slices.append(
+                            (
+                                self._clone_tensor(keys_slice),
+                                self._clone_tensor(values_slice),
+                            )
                         )
-                    )
+                    else:
+                        block_slices.append((keys_slice, values_slice))
                 elif CacheTypeRegistry.is_rotating_family(cache_type_name):
                     # RotatingKVCache: boundary-snapshot strategy, or live
                     # state only when the caller has verified nothing was
@@ -2871,14 +2902,18 @@ class BlockAwarePrefixCache(CacheManager):
                                 and elem.shape[2] == seq_len
                             ):
                                 if start_idx >= actual_end:
+                                    empty_slice = elem[:, :, 0:0, :]
                                     sliced_elements.append(
-                                        self._clone_tensor(elem[:, :, 0:0, :])
+                                        self._clone_tensor(empty_slice)
+                                        if clone_slices
+                                        else empty_slice
                                     )
                                 else:
+                                    sub_slice = elem[:, :, start_idx:actual_end, :]
                                     sliced_elements.append(
-                                        self._clone_tensor(
-                                            elem[:, :, start_idx:actual_end, :]
-                                        )
+                                        self._clone_tensor(sub_slice)
+                                        if clone_slices
+                                        else sub_slice
                                     )
                             else:
                                 # Non-sequence element (e.g. BatchKVCache
@@ -2886,7 +2921,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 # through unsliced.
                                 sliced_elements.append(
                                     self._clone_tensor(elem)
-                                    if hasattr(elem, "shape")
+                                    if (clone_slices and hasattr(elem, "shape"))
                                     else elem
                                 )
                         return sliced_elements
