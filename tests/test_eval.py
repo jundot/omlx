@@ -346,6 +346,17 @@ class TestLiveCodeBench:
         result = run_limited_python(str(script), 1 << 30, 7, timeout=30, input="x")
         assert result.stdout.split() == ["7", "x"], result.stderr
 
+    def test_sandbox_caps_output_size(self, tmp_path):
+        script = tmp_path / "s.py"
+        script.write_text("while True:\n    print('x' * 80)\n")
+        limit = 32 * 1024 * 1024
+        result = run_limited_python(str(script), limit, 15, timeout=10)
+        assert result.returncode != 0
+        assert len(result.stdout) == limit
+
+    def test_sandbox_normalizes_newlines(self):
+        assert _execute_code(r"print('a\r\nb')") == ("a\nb\n", True, "")
+
 
 @pytest.fixture
 def unusable_stdin(tmp_path):
