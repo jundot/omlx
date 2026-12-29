@@ -16,7 +16,10 @@ import copy
 import gc
 import importlib
 import inspect
+import json
 import logging
+import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -763,6 +766,55 @@ class _SsdPrefetch:
     future: concurrent.futures.Future
     started_s: float
     blocks: int
+
+
+def _run_ssd_prefetch_subprocess(
+    files: list[tuple[Path, int]],
+    skip_superseded_recurrent: bool,
+    stop: threading.Event,
+) -> tuple[int, int]:
+    """Warm block-file pages in a subprocess.
+
+    The reads starve on this process's GIL while inference streams, so a
+    child does the I/O; the page cache it fills is shared kernel-wide and
+    the prefix restore hits it at memory speed. Returns (0, 0) when
+    cancelled or when the worker fails.
+    """
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "omlx.ssd_warm"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    payload = json.dumps(
+        {
+            "files": [[str(path), size] for path, size in files],
+            "skip_superseded_recurrent": skip_superseded_recurrent,
+        }
+    ).encode()
+    try:
+        proc.stdin.write(payload)
+        proc.stdin.close()
+    except OSError as exc:
+        proc.kill()
+        logger.warning("SSD prefetch subprocess failed to start: %s", exc)
+        return 0, 0
+    while True:
+        if stop.is_set():
+            proc.kill()
+            return 0, 0
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    out = proc.stdout.read()
+    if proc.returncode != 0:
+        logger.warning("SSD prefetch worker exited with %s", proc.returncode)
+        return 0, 0
+    try:
+        result = json.loads(out)
+        return int(result["files"]), int(result["bytes"])
+    except (ValueError, KeyError, TypeError) as exc:
+        logger.warning("SSD prefetch worker returned bad output: %s", exc)
+        return 0, 0
 
 
 # ---------------------------------------------------------------------------
@@ -11829,10 +11881,10 @@ class Scheduler:
             )
         self._ssd_prefetches[rid] = _SsdPrefetch(
             future=self._ssd_prefetch_executor.submit(
-                PagedSSDCacheManager.warm_files,
+                _run_ssd_prefetch_subprocess,
                 files,
-                self._ssd_prefetch_stop,
                 not self.config.hot_cache_max_size,
+                self._ssd_prefetch_stop,
             ),
             started_s=time.monotonic(),
             blocks=len(files),

@@ -13,6 +13,8 @@ import logging
 import os
 import queue
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -36,6 +38,7 @@ from omlx.cache.paged_ssd_cache import (
     numerics_revision_for_model,
     parse_size,
 )
+from omlx.ssd_warm import ARRAYS_FAMILY_CLASS_NAMES, warm_files
 
 
 def _has_mlx() -> bool:
@@ -707,12 +710,12 @@ class TestPagedSSDCacheManager:
         files = [(tmp_path / "evicted.safetensors", 10), (block, 5000)]
 
         stop = threading.Event()
-        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
+        assert warm_files(files, stop, chunk_bytes=1024) == (
             1,
             5000,
         )
         stop.set()
-        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
+        assert warm_files(files, stop, chunk_bytes=1024) == (
             0,
             1024,
         )
@@ -736,7 +739,7 @@ class TestPagedSSDCacheManager:
                 },
             )
             files.append((path, size))
-        assert PagedSSDCacheManager.warm_files(
+        assert warm_files(
             files, threading.Event(), chunk_bytes=1024
         ) == (3, 3 * size - 2 * (8192 + 2048))
 
@@ -760,12 +763,41 @@ class TestPagedSSDCacheManager:
                 },
             )
             files.append((path, size))
-        assert PagedSSDCacheManager.warm_files(
+        assert warm_files(
             files, threading.Event(), True, chunk_bytes=1024
         ) == (3, 3 * size - 2 * (1024 + 8192 + 2048))
-        assert PagedSSDCacheManager.warm_files(
+        assert warm_files(
             files, threading.Event(), False, chunk_bytes=1024
         ) == (3, 3 * size)
+
+    def test_ssd_warm_subprocess_warms_files(self, tmp_path: Path):
+        path = tmp_path / "block.safetensors"
+        size = _write_safetensors_no_mx(
+            str(path),
+            {"layer_0_state_0": (bytes(4096), "U8", [4096])},
+            {"layer_cache_types": json.dumps(["KVCache"])},
+        )
+        payload = json.dumps({"files": [[str(path), size]]})
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.ssd_warm"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0
+        assert json.loads(result.stdout) == {"files": 1, "bytes": size}
+
+    def test_ssd_warm_arrays_family_matches_registry(self):
+        from omlx.cache.type_registry import CacheType, CacheTypeRegistry
+        from omlx.ssd_warm import ARRAYS_FAMILY_CLASS_NAMES
+
+        registry_arrays_names = {
+            name
+            for name, cache_type in CacheTypeRegistry._class_name_map.items()
+            if cache_type == CacheType.ARRAYS_CACHE
+        } | {"SizedArraysCache"}
+        assert set(ARRAYS_FAMILY_CLASS_NAMES) == registry_arrays_names
 
     def test_enforce_size_limit(self, tmp_path: Path):
         """Test enforcing size limit."""

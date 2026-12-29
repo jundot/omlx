@@ -934,14 +934,13 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
     monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
     release = threading.Event()
-    warm_files = PagedSSDCacheManager.warm_files
 
-    def held_warm_files(files, stop, skip_superseded_recurrent):
+    def held_prefetch(files, skip_superseded_recurrent, stop):
         assert release.wait(30)
-        return warm_files(files, stop, skip_superseded_recurrent)
+        return len(files), sum(size for _path, size in files)
 
     monkeypatch.setattr(
-        PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)
+        "omlx.scheduler._run_ssd_prefetch_subprocess", held_prefetch
     )
     document = list(range(3, 16))
     try:

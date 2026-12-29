@@ -38,6 +38,7 @@ from typing import Any
 import numpy as np
 
 from omlx.utils.formatting import format_bytes
+from omlx.ssd_warm import ROTATING_CACHE_TYPES, rotating_prefixes
 
 from ..utils.fatal import fatal_exit
 from .interface import CacheManager
@@ -46,7 +47,6 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
-from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -197,17 +197,6 @@ _GDN_STATE_CODEC_BY_DTYPE = {
     "rht_int16": "rht_int16_rowwise_last_axis_v1",
 }
 
-
-# Layer cache type names whose meta_state should be clamped on save so the
-# rotating buffer's _idx never exceeds the actual buffer length. Restoring a
-# cache where _idx > keys.shape[2] makes BatchRotatingKVCache.merge() either
-# overshoot the RHS or (when omlx pads) leak zero positions into attention.
-_ROTATING_CACHE_TYPES = (
-    "RotatingKVCache",
-    "BatchRotatingKVCache",
-    "BufferedRotatingKVCache",
-    "PrefillReadyRotatingKVCache",
-)
 
 _STORAGE_CLASS_NAME_ALIASES = {
     # mlx-vlm MTP uses this transient target-cache wrapper for rollback
@@ -752,7 +741,7 @@ def _clamp_rotating_meta_states(
     for i, meta in enumerate(layer_meta_states):
         if (
             i < len(layer_cache_types)
-            and layer_cache_types[i] in _ROTATING_CACHE_TYPES
+            and layer_cache_types[i] in ROTATING_CACHE_TYPES
             and meta
             and len(meta) >= 4
             and i < len(cache_data)
@@ -4383,14 +4372,6 @@ class PagedSSDCacheManager(CacheManager):
         return cache_data
 
     @staticmethod
-    def _rotating_prefixes(layer_cache_types: list[str] | None) -> tuple[str, ...]:
-        return tuple(
-            f"layer_{i}_"
-            for i, kind in enumerate(layer_cache_types or ())
-            if kind in _ROTATING_CACHE_TYPES
-        )
-
-    @staticmethod
     def _arrays_from_tensors_raw(
         tensors_raw: dict[str, tuple[bytes, str, list[int]]],
         skip_rotating_types: list[str] | None = None,
@@ -4403,7 +4384,7 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Dict of {name: mx.array} with correct dtypes and shapes.
         """
-        prefixes = PagedSSDCacheManager._rotating_prefixes(skip_rotating_types)
+        prefixes = rotating_prefixes(skip_rotating_types)
         arrays: dict[str, mx.array | None] = {}
         for name, (raw, dtype_str, shape) in tensors_raw.items():
             if name.startswith(prefixes) and shape != [1]:
@@ -4729,7 +4710,7 @@ class PagedSSDCacheManager(CacheManager):
                     layer_cache_types = None
 
             if skip_rotating:
-                prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
+                prefixes = rotating_prefixes(block_metadata.layer_cache_types)
                 for name, arr in arrays.items():
                     if name.startswith(prefixes) and arr.shape != (1,):
                         arrays[name] = None
@@ -4820,85 +4801,6 @@ class PagedSSDCacheManager(CacheManager):
                 break
             files.append((metadata.file_path, metadata.file_size))
         return files
-
-    @staticmethod
-    def _superseded_snapshots(
-        f, size: int, include_recurrent: bool
-    ) -> list[tuple[int, int]]:
-        length = int.from_bytes(f.read(8), "little")
-        if not 0 < length <= min(size - 8, 8 * 1024**2):
-            return []
-        try:
-            header = json.loads(f.read(length))
-            types = json.loads(header["__metadata__"]["layer_cache_types"])
-            prefixes = PagedSSDCacheManager._rotating_prefixes(types)
-            if include_recurrent:
-                prefixes += tuple(
-                    f"layer_{i}_state_"
-                    for i, kind in enumerate(types)
-                    if CacheTypeRegistry.is_arrays_family(kind)
-                )
-            if not prefixes:
-                return []
-            base = 8 + length
-            skips = []
-            for name, tensor in header.items():
-                if name.startswith(prefixes):
-                    start, end = tensor["data_offsets"]
-                    if type(start) is not int or type(end) is not int:
-                        return []
-                    if not 0 <= start <= end <= size - base:
-                        return []
-                    skips.append((base + start, base + end))
-            return sorted(skips)
-        except (KeyError, ValueError, TypeError, RecursionError):
-            return []
-
-    @staticmethod
-    def warm_files(
-        files: list[tuple[Path, int]],
-        stop: threading.Event,
-        skip_superseded_recurrent: bool = False,
-        chunk_bytes: int = 8 * 1024**2,
-    ) -> tuple[int, int]:
-        """Warm the pages consumed by a prefix restore.
-
-        Rotating snapshots are read from the last file only, as the restore does.
-        Plain file I/O without MLX, so it can run beside inference. Returns
-        the number of files and bytes read. Stops early once ``stop`` is set.
-        """
-        view = memoryview(bytearray(chunk_bytes))
-        n_files = 0
-        n_bytes = 0
-        for i, (path, _size) in enumerate(files):
-            try:
-                with open(path, "rb", buffering=0) as f:
-                    size = os.fstat(f.fileno()).st_size
-                    skips = []
-                    if i + 1 < len(files):
-                        skips = PagedSSDCacheManager._superseded_snapshots(
-                            f, size, skip_superseded_recurrent
-                        )
-                        n_bytes += f.tell()
-                        if stop.is_set():
-                            return n_files, n_bytes
-                    for start, end in [*skips, (size, size)]:
-                        left = start - f.tell()
-                        while left > 0:
-                            got = f.readinto(view[:left])
-                            if not got:
-                                break
-                            n_bytes += got
-                            left -= got
-                            if stop.is_set():
-                                return n_files, n_bytes
-                        if end > f.tell():
-                            f.seek(end)
-            except OSError as exc:
-                logger.debug("SSD prefetch skipped %s: %s", path, exc)
-                continue
-            n_files += 1
-        return n_files, n_bytes
 
     def get_block_metadata(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
         """
