@@ -2,13 +2,12 @@
 # ruff: noqa: N803, N806
 """Route Qwen3.5/3.6 Gated DeltaNet prefill to an optimized Metal kernel.
 
-Default route: ``gated_delta_pipelined`` — the exact sequential recurrence
+Default route: ``gated_delta_blocks``, matrix products over blocks of 16 rows.
+Batches and fp32 inputs run ``gated_delta_pipelined``, the sequential recurrence
 with 8 lanes per value row, 16-row threadgroups and a software-pipelined,
-unrolled 12-token block (Qwen3.8 16/48 heads, T=8191: 3.0 ms vs 4.9 ms per
-layer call for ``gated_delta_blocked_seq`` on M5 Ultra). Layouts it does not
-cover run ``gated_delta_blocked_seq``: threadgroup-staged k/q/v blocks,
-register-resident state, Dv/32 split, fp32-exact state (rel-err ~5e-8). Both
-kernels assume 128-wide heads, so the route only engages for Dk = Dv = 128.
+unrolled 12-token block, and layouts that one does not cover
+``gated_delta_blocked_seq``. All assume 128-wide heads, so the route only
+engages for Dk = Dv = 128.
 
 Optional route (``_IMPL = "chunked"``): the FLA chunked WY-representation
 kernels — accuracy-validated but slower than the stock kernel E2E; kept for
@@ -23,11 +22,12 @@ import logging
 
 import mlx.core as mx
 
+from omlx.custom_kernels.attention.gated_delta_blocks import gated_delta_blocks
+
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-# Prefill kernel: "pipelined" | "blocked_seq" | "chunked".
-_IMPL = "pipelined"
+_IMPL = "blocks"
 # Minimum prefill length that takes the Metal kernel.
 _MIN_T = 64
 
@@ -55,6 +55,7 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
     )
 
     kernels = {
+        "blocks": gated_delta_blocks,
         "pipelined": gated_delta_pipelined,
         "chunked": gated_delta_chunked_metal,
         "blocked_seq": gated_delta_blocked_seq,

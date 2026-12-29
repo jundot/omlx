@@ -13,10 +13,11 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..utils.fatal import is_command_buffer_error
-from ..utils.metal_sync import _sync_and_clear_cache
+from ..utils.metal_sync import _mx_buffer_access_lock, _sync_and_clear_cache
 
 try:
     import mlx.core as mx
@@ -28,6 +29,7 @@ except ImportError:
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
+from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
@@ -46,6 +48,7 @@ from .paged_ssd_cache import (
     _PACKED_CACHE_TYPES,
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
+    _QSA_QUANTIZED_CACHE_TYPES,
     PagedSSDCacheManager,
     _validate_affine_meta,
 )
@@ -933,6 +936,34 @@ class BlockAwarePrefixCache(CacheManager):
         logger.debug(f"Cache miss for {request_id}")
         return None, tokens
 
+    def ssd_prefetch_candidates(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+    ) -> list[tuple[Path, int]]:
+        """Return the SSD block files that fetch_cache() would read for ``tokens``.
+
+        Uses the same two lookups as fetch_cache(), but acquires no block and
+        creates no block table.
+        """
+        if self.paged_ssd_cache is None or not tokens:
+            return []
+        _ids, hashes, _ = self.paged_cache.find_shared_prefix(
+            tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+        )
+        if not hashes:
+            best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+            if best_match is None:
+                return []
+            _prefix_len, _block_ids, num_blocks, chain_hashes = best_match
+            hashes = chain_hashes[:num_blocks]
+        return self.paged_ssd_cache.prefetch_candidates(list(hashes))
+
     def record_cache_result(self, num_tokens: int, cached_tokens: int) -> None:
         """Record one lookup using the tokens the caller can actually reuse."""
         if not num_tokens:
@@ -958,9 +989,11 @@ class BlockAwarePrefixCache(CacheManager):
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
         hot_cache_write_back: bool = True,
+        cache_token_start: int | None = None,
         _store_exact_terminal: bool = False,
         _store_tail_terminal: bool = False,
         _store_shared_tail: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> BlockTable | None:
         """
         Store computed cache for future reuse.
@@ -983,6 +1016,8 @@ class BlockAwarePrefixCache(CacheManager):
                 ArraysCache state instead of placeholders in hybrid models.
             hot_cache_write_back: When False, SSD-backed hot cache is bypassed
                 for newly stored dirty blocks.
+            cache_token_start: Token held by the first row of ``cache_data``.
+                If None, it is inferred from the length of ``cache_data``.
             _store_exact_terminal: Internal exact-prefix mode that persists the
                 trailing partial block and isolates the terminal hash from
                 ordinary prefix matching.
@@ -1010,7 +1045,15 @@ class BlockAwarePrefixCache(CacheManager):
         layer_cache_types = None
         layer_meta_states = None
         if model_cache_config:
-            layer_cache_types = model_cache_config.get_type_names()
+            layer_cache_types = list(model_cache_config.get_type_names())
+            if is_tensor_data:
+                for i, layer_state in enumerate(cache_data):
+                    if (
+                        i < len(layer_cache_types)
+                        and layer_state.get("class_name", "")
+                        in _QSA_QUANTIZED_CACHE_TYPES
+                    ):
+                        layer_cache_types[i] = layer_state["class_name"]
             # Extract meta_states if available in cache_data
             layer_meta_states = [
                 cache_data[i].get("meta_state", ()) if i < len(cache_data) else ()
@@ -1026,7 +1069,7 @@ class BlockAwarePrefixCache(CacheManager):
                         "class_name", layer_state.get("cache_type", "KVCache")
                     )
                     if layer_state.get("class_name", "")
-                    in _PACKED_CACHE_TYPES
+                    in (*_PACKED_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
                     else layer_state.get("cache_type", "KVCache")
                 )
                 for layer_state in cache_data
@@ -1043,7 +1086,8 @@ class BlockAwarePrefixCache(CacheManager):
             block_table = self.paged_cache.create_block_table(request_id)
 
         stores_affine = any(
-            name in _AFFINE_CACHE_TYPES for name in layer_cache_types or []
+            name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+            for name in layer_cache_types or []
         )
         if stores_affine and any(
             not self._block_layer_types_match(
@@ -1069,6 +1113,15 @@ class BlockAwarePrefixCache(CacheManager):
 
         # Determine tokens we need to cache (not already in block_table)
         existing_tokens = block_table.num_tokens
+        if cache_token_start is not None and cache_token_start > existing_tokens:
+            logger.warning(
+                "Skipping cache store for %s: its KV starts at token %d but only "
+                "%d tokens are still stored",
+                request_id,
+                cache_token_start,
+                existing_tokens,
+            )
+            return block_table
         new_tokens = tokens[existing_tokens:]
 
         if not new_tokens:
@@ -1274,9 +1327,9 @@ class BlockAwarePrefixCache(CacheManager):
                 # Isolate the whole chain. Intermediate split-GDN exact-prefix
                 # blocks carry structural recurrent placeholders and must never
                 # enter ordinary partial-prefix matching.
-                block_extra_keys = (_EXACT_PREFIX_SPLIT_BLOCK_KEY,)
+                block_extra_keys = (_EXACT_PREFIX_SPLIT_BLOCK_KEY,) + (extra_keys or ())
             elif is_exact_terminal:
-                block_extra_keys = (_EXACT_PREFIX_TERMINAL_KEY,)
+                block_extra_keys = (_EXACT_PREFIX_TERMINAL_KEY,) + (extra_keys or ())
             else:
                 block_extra_keys = resolve_block_extra_keys(
                     global_end,
@@ -1316,6 +1369,7 @@ class BlockAwarePrefixCache(CacheManager):
                             block_tokens,
                             extra_keys=block_extra_keys,
                             model_name=self.paged_cache.model_name,
+                            cache_revision=self.paged_cache.cache_revision,
                         ),
                     )
                 if existing_block:
@@ -1387,6 +1441,15 @@ class BlockAwarePrefixCache(CacheManager):
                         tail_in_table = True
                     continue
 
+            if should_stop is not None and should_stop():
+                logger.info(
+                    "Stopping prefix store for %s at %d tokens: the caller asked "
+                    "to stop",
+                    request_id,
+                    global_start,
+                )
+                break
+
             # Allocate new block
             if first_new_block_idx is None:
                 first_new_block_idx = len(block_table.block_ids)
@@ -1417,6 +1480,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=block_extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
 
             # Split-GDN exact-prefix blocks use a separate hash domain and are
@@ -1443,22 +1507,11 @@ class BlockAwarePrefixCache(CacheManager):
             if is_tensor_data and HAS_MLX and self.paged_ssd_cache is not None:
                 cache_seq_len = self._get_cache_seq_len(cache_data)
 
-                # Determine whether extracted cache_data uses:
-                # - global indices (full sequence cache, includes reused prefix), or
-                # - relative indices (only newly processed suffix).
-                #
-                # BatchGenerator.extract_cache() currently returns full-sequence cache.
-                # When existing_tokens > 0, slicing with relative indices would save
-                # wrong KV ranges for new blocks and corrupt future cache hits.
-                cache_uses_global_indices = existing_tokens > 0 and cache_seq_len >= (
-                    existing_tokens + 1
-                )
-                if cache_uses_global_indices:
-                    cache_start = global_start
-                    cache_end = global_end
-                else:
-                    cache_start = start_idx
-                    cache_end = end_idx
+                if cache_token_start is None:
+                    holds_prefix = cache_seq_len > existing_tokens
+                    cache_token_start = 0 if holds_prefix else existing_tokens
+                cache_start = global_start - cache_token_start
+                cache_end = global_end - cache_token_start
 
                 # Look up boundary snapshot BEFORE the continuity check.
                 # Snapshots are self-contained — they carry the full cache
@@ -1513,16 +1566,17 @@ class BlockAwarePrefixCache(CacheManager):
                     block_table.num_tokens -= len(block_tokens)
                     break
 
-                block_kv_data = self._extract_block_tensor_slice(
-                    cache_data,
-                    cache_start,
-                    cache_end,
-                    model_cache_config,
-                    is_last_block=is_last_block,
-                    snapshot_cache_data=snapshot_cache_data,
-                    externalize_arrays=split_gdn_layout,
-                    live_state_at_true_end=live_state_at_true_end,
-                )
+                with _mx_buffer_access_lock:
+                    block_kv_data = self._extract_block_tensor_slice(
+                        cache_data,
+                        cache_start,
+                        cache_end,
+                        model_cache_config,
+                        is_last_block=is_last_block,
+                        snapshot_cache_data=snapshot_cache_data,
+                        externalize_arrays=split_gdn_layout,
+                        live_state_at_true_end=live_state_at_true_end,
+                    )
 
                 if block_kv_data and not self._block_token_count_matches_slices(
                     block_kv_data, block.token_count, layer_cache_types
@@ -1563,7 +1617,8 @@ class BlockAwarePrefixCache(CacheManager):
                         for lidx in range(len(layer_meta_states)):
                             if (
                                 lidx < len(snapshot_cache_data)
-                                and layer_cache_types[lidx] not in _AFFINE_CACHE_TYPES
+                                and layer_cache_types[lidx]
+                                not in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
                                 and isinstance(snapshot_cache_data[lidx], dict)
                                 and snapshot_cache_data[lidx].get("meta_state")
                                 and snapshot_cache_data[lidx]["meta_state"] != ()
@@ -1777,6 +1832,7 @@ class BlockAwarePrefixCache(CacheManager):
         tokens: list[int],
         cache_data: list[Any],
         model_cache_config: ModelCacheConfig | None = None,
+        extra_keys: tuple[str, ...] | None = None,
     ) -> BlockTable | None:
         """Persist a complete prefix, including its exact terminal boundary.
 
@@ -1827,6 +1883,7 @@ class BlockAwarePrefixCache(CacheManager):
             tokens,
             cache_data,
             model_cache_config=model_cache_config,
+            extra_keys=extra_keys,
             hot_cache_write_back=False,
             _store_exact_terminal=True,
         )
@@ -1845,7 +1902,9 @@ class BlockAwarePrefixCache(CacheManager):
         self._exact_prefix_stores += 1
         return stored_table
 
-    def _exact_prefix_hashes(self, tokens: list[int]) -> list[tuple[BlockHash, int]]:
+    def _exact_prefix_hashes(
+        self, tokens: list[int], extra_keys: tuple[str, ...] | None = None
+    ) -> list[tuple[BlockHash, int]]:
         """Return deterministic hashes for an exact prefix."""
         block_hashes_and_token_counts: list[tuple[BlockHash, int]] = []
         parent_hash: BlockHash | None = None
@@ -1858,16 +1917,17 @@ class BlockAwarePrefixCache(CacheManager):
         for block_start in range(0, len(tokens), self.block_size):
             block_tokens = tokens[block_start : block_start + self.block_size]
             if split_gdn_layout:
-                extra_keys = (_EXACT_PREFIX_SPLIT_BLOCK_KEY,)
+                block_keys = (_EXACT_PREFIX_SPLIT_BLOCK_KEY,) + (extra_keys or ())
             elif block_start == terminal_start:
-                extra_keys = (_EXACT_PREFIX_TERMINAL_KEY,)
+                block_keys = (_EXACT_PREFIX_TERMINAL_KEY,) + (extra_keys or ())
             else:
-                extra_keys = None
+                block_keys = extra_keys
             block_hash = compute_block_hash(
                 parent_hash,
                 block_tokens,
-                extra_keys=extra_keys,
+                extra_keys=block_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
             block_hashes_and_token_counts.append((block_hash, len(block_tokens)))
             parent_hash = block_hash
@@ -1878,13 +1938,14 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         request_id: str,
         tokens: list[int],
+        extra_keys: tuple[str, ...] | None = None,
     ) -> BlockTable | None:
         """Acquire an all-or-nothing exact prefix chain from hot cache or SSD."""
         if not tokens or self.paged_ssd_cache is None:
             return None
 
         acquired_blocks: list[CacheBlock] = []
-        for block_hash, token_count in self._exact_prefix_hashes(tokens):
+        for block_hash, token_count in self._exact_prefix_hashes(tokens, extra_keys):
             cached_block = self.paged_cache.cached_block_hash_to_block.get_block(
                 block_hash
             )
@@ -1931,9 +1992,10 @@ class BlockAwarePrefixCache(CacheManager):
         tokens: list[int],
         *,
         promote_to_hot_cache: bool,
+        extra_keys: tuple[str, ...] | None = None,
     ) -> list[Any] | None:
         """Reconstruct a complete exact prefix and release temporary block refs."""
-        block_table = self.fetch_exact_prefix(request_id, tokens)
+        block_table = self.fetch_exact_prefix(request_id, tokens, extra_keys)
         if block_table is None:
             self._exact_prefix_misses += 1
             return None
@@ -2034,7 +2096,8 @@ class BlockAwarePrefixCache(CacheManager):
             if layer.get("class_name") == "DeepseekV41Cache":
                 state = layer.get("state", ())
                 if len(state) in (7, 8, 11, 12) and state[0].shape == (1,):
-                    return int(state[0].item())
+                    with _mx_buffer_access_lock:
+                        return int(state[0].item())
 
         # Non-sliceable cache types use sliding window or have no sequence dimension
         # RotatingKVCache: sliding window, seq_len limited to max_size
@@ -2083,7 +2146,12 @@ class BlockAwarePrefixCache(CacheManager):
 
                 # KVCache: shape (batch, n_kv_heads, seq_len, head_dim) - 4D
                 if len(keys.shape) == 4:
-                    seq_len = keys.shape[2]
+                    handler = CacheTypeRegistry.get_handler_by_class_name(
+                        class_name or cache_type
+                    )
+                    seq_len = keys.shape[2] + handler.start_position(
+                        layer_state.get("meta_state")
+                    )
                     logger.debug(
                         f"Found KVCache at layer {layer_idx} with seq_len={seq_len}"
                     )
@@ -2125,6 +2193,41 @@ class BlockAwarePrefixCache(CacheManager):
             except Exception:
                 continue
 
+        # Step 3: CacheList fallback — check sub-states for seq_len
+        # This handles all-CacheList models (e.g., deepseek_v32) and Hy4 Flash,
+        # whose CacheList layers hold the whole sequence next to a window.
+        window_seq_len = 0
+        for layer_state in cache_data:
+            if (
+                layer_state.get("cache_type") != "CacheList"
+                and layer_state.get("class_name") != "CacheList"
+            ):
+                continue
+            names = layer_state.get("sub_class_names") or []
+            meta = layer_state.get("meta_state")
+            if (
+                not names
+                and isinstance(meta, (list, tuple))
+                and meta
+                and isinstance(meta[0], (list, tuple))
+            ):
+                names = meta[0]
+            for idx, sub_state in enumerate(layer_state.get("state", [])):
+                if not isinstance(sub_state, (list, tuple)) or len(sub_state) < 2:
+                    continue
+                sub_keys = sub_state[0]
+                if not hasattr(sub_keys, "shape") or len(sub_keys.shape) != 4:
+                    continue
+                seq_len = sub_keys.shape[2]
+                if idx < len(names) and CacheTypeRegistry.is_rotating_family(
+                    str(names[idx])
+                ):
+                    window_seq_len = window_seq_len or seq_len
+                    continue
+                logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
+                return max(seq_len, max_seq_len)
+        max_seq_len = max(max_seq_len, window_seq_len)
+
         if max_seq_len > 0:
             # Normal result for all-non-sliceable-KVCache models
             # (e.g. DeepSeek V4 with RotatingKVCache + PoolingCache).
@@ -2137,22 +2240,6 @@ class BlockAwarePrefixCache(CacheManager):
                 f"(window={max_seq_len})"
             )
             return max_seq_len
-
-        # Step 3: CacheList fallback — check sub-states for seq_len
-        # This handles all-CacheList models (e.g., deepseek_v32)
-        for layer_state in cache_data:
-            if (
-                layer_state.get("cache_type") == "CacheList"
-                or layer_state.get("class_name") == "CacheList"
-            ):
-                sub_states = layer_state.get("state", [])
-                for sub_state in sub_states:
-                    if isinstance(sub_state, (list, tuple)) and len(sub_state) >= 2:
-                        sub_keys = sub_state[0]
-                        if hasattr(sub_keys, "shape") and len(sub_keys.shape) == 4:
-                            seq_len = sub_keys.shape[2]
-                            logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
-                            return seq_len
 
         return 0
 
@@ -2266,6 +2353,7 @@ class BlockAwarePrefixCache(CacheManager):
                 layer_cache_types=types or None,
                 layer_meta_states=meta.get("layer_meta_states"),
                 hot_cache_write_back=hot_cache_write_back,
+                parent_hash=meta.get("parent_hash"),
             )
             if saved:
                 logger.debug(
@@ -2375,6 +2463,7 @@ class BlockAwarePrefixCache(CacheManager):
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
+            token_count = int(meta.get("token_count") or self.block_size)
             new_data: list[Any] = []
             replaced_indices: list[int] = []
             for i, layer in enumerate(data):
@@ -2425,6 +2514,22 @@ class BlockAwarePrefixCache(CacheManager):
                     if subs is None:
                         return True
                     new_data.append(("__cache_list__", subs))
+                elif type_name == "DeepseekV41Cache":
+                    with _mx_buffer_access_lock:
+                        state = compact_v41_state(
+                            snap_state,
+                            snap_layer.get("meta_state", ()),
+                            boundary_tc - token_count,
+                            boundary_tc,
+                        )
+                    marker_class = V41_DELTA_CLASS if is_v41_delta(state) else type_name
+                    new_data.append(
+                        (
+                            "__nstate__",
+                            marker_class,
+                            [self._clone_tensor(elem) for elem in state],
+                        )
+                    )
                 else:
                     # Other non-sliceable layouts (ArraysCache family) keep
                     # today's behavior; never persist a partially-filled
@@ -2447,11 +2552,12 @@ class BlockAwarePrefixCache(CacheManager):
             saved = self.paged_ssd_cache.save_block(
                 block_hash=block_hash,
                 cache_data=new_data,
-                token_count=int(meta.get("token_count") or self.block_size),
+                token_count=token_count,
                 model_name=meta.get("model_name", self.paged_cache.model_name),
                 layer_cache_types=types or None,
                 layer_meta_states=new_meta,
                 hot_cache_write_back=hot_cache_write_back,
+                parent_hash=meta.get("parent_hash"),
             )
             if not saved:
                 return False
@@ -2550,7 +2656,10 @@ class BlockAwarePrefixCache(CacheManager):
                         layer_idx
                     ].class_name
 
-                if layer_state.get("class_name") in _PACKED_CACHE_TYPES:
+                if layer_state.get("class_name") in (
+                    *_PACKED_CACHE_TYPES,
+                    *_QSA_QUANTIZED_CACHE_TYPES,
+                ):
                     cache_type_name = layer_state["class_name"]
                 handler = CacheTypeRegistry.get_handler_by_class_name(cache_type_name)
 
@@ -2612,21 +2721,20 @@ class BlockAwarePrefixCache(CacheManager):
                                 slices[info.sequence_axis] = slice(
                                     start_idx, actual_end
                                 )
-                                sliced_elements.append(
-                                    self._clone_tensor(elem[tuple(slices)])
-                                )
+                                sliced_elements.append(elem[tuple(slices)])
                             else:
-                                sliced_elements.append(
-                                    self._clone_tensor(elem)
-                                    if hasattr(elem, "shape")
-                                    else elem
-                                )
+                                sliced_elements.append(elem)
                         block_slices.append(
                             ("__nstate__", cache_type_name, sliced_elements)
                         )
                         continue
 
                     keys, values = state
+                    first_row = handler.start_position(layer_state.get("meta_state"))
+                    if start_idx < first_row:
+                        block_slices.append((mx.zeros((1,)), mx.zeros((1,))))
+                        continue
+                    row_start, row_end = start_idx - first_row, end_idx - first_row
 
                     # KV cache shape: (batch, n_kv_heads, seq_len, head_dim)
                     # Slice along seq_len dimension (axis 2)
@@ -2634,11 +2742,11 @@ class BlockAwarePrefixCache(CacheManager):
                         # Handle 3D case (no batch dimension)
                         if hasattr(keys, "shape") and len(keys.shape) == 3:
                             seq_len = keys.shape[1]  # (n_kv_heads, seq_len, head_dim)
-                            actual_end = min(end_idx, seq_len)
-                            if start_idx >= actual_end:
+                            actual_end = min(row_end, seq_len)
+                            if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, start_idx:actual_end, :]
-                            values_slice = values[:, start_idx:actual_end, :]
+                            keys_slice = keys[:, row_start:actual_end, :]
+                            values_slice = values[:, row_start:actual_end, :]
                         else:
                             logger.debug(
                                 f"Layer {layer_idx}: unexpected tensor shape for {cache_type_name}"
@@ -2646,26 +2754,20 @@ class BlockAwarePrefixCache(CacheManager):
                             continue
                     else:
                         seq_len = keys.shape[2]
-                        if end_idx > seq_len:
+                        if row_end > seq_len:
                             logger.debug(
                                 f"Block slice [{start_idx}:{end_idx}] exceeds seq_len {seq_len}"
                             )
-                            actual_end = min(end_idx, seq_len)
-                            if start_idx >= actual_end:
+                            actual_end = min(row_end, seq_len)
+                            if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, :, start_idx:actual_end, :]
-                            values_slice = values[:, :, start_idx:actual_end, :]
+                            keys_slice = keys[:, :, row_start:actual_end, :]
+                            values_slice = values[:, :, row_start:actual_end, :]
                         else:
-                            keys_slice = keys[:, :, start_idx:end_idx, :]
-                            values_slice = values[:, :, start_idx:end_idx, :]
+                            keys_slice = keys[:, :, row_start:row_end, :]
+                            values_slice = values[:, :, row_start:row_end, :]
 
-                    # Detach slices so block-level eviction can free memory
-                    block_slices.append(
-                        (
-                            self._clone_tensor(keys_slice),
-                            self._clone_tensor(values_slice),
-                        )
-                    )
+                    block_slices.append((keys_slice, values_slice))
                 elif CacheTypeRegistry.is_rotating_family(cache_type_name):
                     # RotatingKVCache: boundary-snapshot strategy, or live
                     # state only when the caller has verified nothing was
@@ -2760,24 +2862,16 @@ class BlockAwarePrefixCache(CacheManager):
                                 and elem.shape[2] == seq_len
                             ):
                                 if start_idx >= actual_end:
-                                    sliced_elements.append(
-                                        self._clone_tensor(elem[:, :, 0:0, :])
-                                    )
+                                    sliced_elements.append(elem[:, :, 0:0, :])
                                 else:
                                     sliced_elements.append(
-                                        self._clone_tensor(
-                                            elem[:, :, start_idx:actual_end, :]
-                                        )
+                                        elem[:, :, start_idx:actual_end, :]
                                     )
                             else:
                                 # Non-sequence element (e.g. BatchKVCache
                                 # offset/left_padding metadata). Pass
                                 # through unsliced.
-                                sliced_elements.append(
-                                    self._clone_tensor(elem)
-                                    if hasattr(elem, "shape")
-                                    else elem
-                                )
+                                sliced_elements.append(elem)
                         return sliced_elements
 
                     # Per-member storage plan for mixed CacheLists (sliceable
@@ -3093,6 +3187,45 @@ class BlockAwarePrefixCache(CacheManager):
 
         return None  # No valid fallback -- fall through to existing rejection
 
+    def _load_final_windows(
+        self,
+        all_block_data: list[list[Any]],
+        block_table: BlockTable,
+        layer_cache_types: list[str],
+        promote_to_hot_cache: bool,
+    ) -> None:
+        stateful = [
+            i
+            for i, kind in enumerate(layer_cache_types)
+            if not CacheTypeRegistry.get_handler_by_class_name(
+                kind
+            ).supports_block_slicing
+        ]
+        rotating = [
+            i
+            for i in stateful
+            if CacheTypeRegistry.is_rotating_family(layer_cache_types[i])
+        ]
+        for idx in range(len(all_block_data) - 1, -1, -1):
+            block_data = all_block_data[idx]
+            if any(self._is_placeholder_state(block_data[i]) for i in stateful):
+                continue
+            if all(block_data[i][0] is not None for i in rotating):
+                return
+            block = self.paged_cache.allocated_blocks[block_table.block_ids[idx]]
+            loaded, _ = self.paged_ssd_cache.load_block_with_metadata(
+                block.block_hash, promote_to_hot_cache=promote_to_hot_cache
+            )
+            if loaded is not None:
+                all_block_data[idx] = list(loaded)
+                return
+            self.paged_cache.cached_block_hash_to_block.pop(
+                block.block_hash, block.block_id
+            )
+            self.paged_cache._notify_hash_dropped(block.block_hash)
+            for i in rotating:
+                block_data[i] = (mx.zeros((1,)), mx.zeros((1,)))
+
     def _clone_tensor(self, tensor: Any) -> Any:
         """Clone a tensor slice to avoid holding the full backing buffer."""
         try:
@@ -3287,6 +3420,9 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
+        *,
+        prompt_tokens: list[int] | None = None,
+        replay_guard: Callable[[int, int], None] | None = None,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -3367,6 +3503,7 @@ class BlockAwarePrefixCache(CacheManager):
                 flush_bytes > 0 and block_table.num_tokens >= _RESTORE_BOUND_MIN_TOKENS
             )
             snapshot_drop_state: dict[str, Any] = {}
+            last_idx = len(block_table.block_ids) - 1
 
             for idx, block_id in enumerate(block_table.block_ids):
                 block = self.paged_cache.allocated_blocks.get(block_id)
@@ -3390,6 +3527,7 @@ class BlockAwarePrefixCache(CacheManager):
                     self.paged_ssd_cache.load_block_with_metadata(
                         block.block_hash,
                         promote_to_hot_cache=promote_to_hot_cache,
+                        skip_rotating=idx < last_idx,
                     )
                 )
                 if block_data is None:
@@ -3813,6 +3951,12 @@ class BlockAwarePrefixCache(CacheManager):
             # real state. This recovers intermediate blocks from multi-turn
             # conversations instead of rejecting the entire cache.
             if all_block_data and layer_cache_types:
+                self._load_final_windows(
+                    all_block_data,
+                    block_table,
+                    layer_cache_types,
+                    promote_to_hot_cache,
+                )
                 trunc_idx = self._find_walk_back_truncation_point(
                     all_block_data, layer_cache_types
                 )
@@ -3843,6 +3987,22 @@ class BlockAwarePrefixCache(CacheManager):
                         f"block(s) with placeholder non-sliceable state, keeping "
                         f"{new_count} block(s) ({valid_token_count} tokens)"
                     )
+
+            replay = None
+            if (
+                prompt_tokens is not None
+                and layer_cache_types
+                and layer_cache_types[0] == "DeepseekV41Cache"
+            ):
+                replay = prepare_v41_replay(
+                    all_block_data,
+                    all_block_meta_states[-1],
+                    valid_token_count,
+                    self.block_size,
+                    prompt_tokens,
+                    self.model.args,
+                    replay_guard,
+                )
 
             # Reconstruct caches for each layer
             reconstructed_caches = []
@@ -3914,7 +4074,11 @@ class BlockAwarePrefixCache(CacheManager):
                         )
                         return None
                     from ..affine4 import Affine4KVCache, Affine8KVCache
-                    from ..turboquant_kv import _concat_state_token_axis, _state_length
+                    from ..turboquant_kv import (
+                        _join_state_token_axis,
+                        _spare_capacity,
+                        _state_length,
+                    )
 
                     cache_class = (
                         Affine8KVCache if expected_scheme == "affine8" else Affine4KVCache
@@ -3957,8 +4121,12 @@ class BlockAwarePrefixCache(CacheManager):
                             )
                             return None
                         parts.append((ks, vs))
-                    keys = _concat_state_token_axis([ks for ks, _ in parts])
-                    values = _concat_state_token_axis([vs for _, vs in parts])
+                    # Leave room so the first appended token does not regrow.
+                    capacity = _spare_capacity(
+                        sum(_state_length(ks) for ks, _ in parts)
+                    )
+                    keys = _join_state_token_axis([ks for ks, _ in parts], capacity)
+                    values = _join_state_token_axis([vs for _, vs in parts], capacity)
                     cache = cache_class()
                     cache.meta_state = (str(block_table.num_tokens), *affine_meta[1:])
                     cache.rebuild_codecs(keys, values)
@@ -4690,8 +4858,16 @@ class BlockAwarePrefixCache(CacheManager):
                             state_dict[info.name] = elem
                         layer_states.append(state_dict)
 
+                    layer_meta_state = (
+                        first_block_meta_states[layer_idx]
+                        if first_block_meta_states
+                        and layer_idx < len(first_block_meta_states)
+                        else None
+                    )
                     concat_state = marker_handler.concatenate_states(layer_states)
-                    cache = marker_handler.reconstruct_cache(concat_state, None)
+                    cache = marker_handler.reconstruct_cache(
+                        concat_state, layer_meta_state
+                    )
                     if cache is None:
                         logger.error(
                             f"Layer {layer_idx}: failed to reconstruct {marker_class}"
@@ -4705,6 +4881,7 @@ class BlockAwarePrefixCache(CacheManager):
                         [block[layer_idx] for block in all_block_data],
                         [metas[layer_idx] for metas in all_block_meta_states],
                         valid_token_count,
+                        replay=replay if layer_idx == num_layers // 2 else None,
                     )
                     reconstructed_caches.append(restored)
                     continue
@@ -4782,6 +4959,7 @@ class BlockAwarePrefixCache(CacheManager):
                 if handler.supports_block_slicing:
                     # Standard concatenation for KVCache
                     concat_state = handler.concatenate_states(layer_states)
+                    concat_state["offset"] = valid_token_count
                     cache = handler.reconstruct_cache(concat_state, meta_state)
                 else:
                     # Non-sliceable cache: use latest state
@@ -5400,6 +5578,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
             prefix_len += len(block_tokens)
             num_blocks += 1
@@ -5445,6 +5624,7 @@ class BlockAwarePrefixCache(CacheManager):
                     block_tokens,
                     extra_keys=extra_keys,
                     model_name=self.paged_cache.model_name,
+                    cache_revision=self.paged_cache.cache_revision,
                 )
                 block.block_hash = block_hash
 
@@ -5506,6 +5686,7 @@ class BlockAwarePrefixCache(CacheManager):
                 tokens[start : min(start + self.block_size, boundary_tokens)],
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
         return parent_hash
 

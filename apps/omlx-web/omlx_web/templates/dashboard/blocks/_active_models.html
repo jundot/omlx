@@ -207,7 +207,7 @@
                                 <span x-show="pp.scored_tokens || pp.selected_tokens" class="text-caption text-neutral-400" x-text="'(' + (pp.scored_tokens ? 'draft scored ' + formatTokenCount(pp.scored_tokens) : '') + (pp.scored_tokens && pp.selected_tokens ? ' · ' : '') + (pp.selected_tokens ? 'selected ' + formatTokenCount(pp.selected_tokens) + (pp.keep_percent != null ? ' (' + pp.keep_percent + '%)' : '') : '') + ')'"></span>
                                 <span x-show="pp.elapsed != null" class="text-caption text-neutral-400" x-text="formatDurationShort(pp.elapsed)"></span>
                                 <span x-show="pp.speed > 0" class="text-caption text-neutral-400"
-                                      x-text="'(' + pp.speed.toFixed(0) + ' tok/s' + (pp.eta != null ? ', ' + (pp.eta >= 60 ? Math.floor(pp.eta / 60) + 'm ' + Math.round(pp.eta % 60) + 's' : Math.round(pp.eta) + 's') + ' left' : '') + ')'"></span>
+                                      x-text="'(' + pp.speed.toFixed(0) + ' tok/s' + (pp.eta != null ? ', ' + (Math.round(pp.eta) >= 60 ? Math.floor(Math.round(pp.eta) / 60) + 'm ' + (Math.round(pp.eta) % 60) + 's' : Math.round(pp.eta) + 's') + ' left' : '') + ')'"></span>
                                 <button x-show="m.request_abort" @click="abortRequest(m.id, pp.request_id)"
                                         :title="window.t('status.active_models.stop_request')"
                                         class="p-0.5 rounded text-neutral-300 hover:text-red-500 hover:bg-red-50 transition-all">
@@ -281,8 +281,7 @@
         </template>
     </div>
     <!-- Footer: Active/Waiting totals -->
-    <div x-show="stats.active_models.total_active_requests > 0 || stats.active_models.total_waiting_requests > 0"
-         class="px-6 py-3 bg-neutral-50 border-t rounded-b-2xl border-neutral-100 flex items-center gap-3">
+    <div class="px-6 py-3 bg-neutral-50 border-t rounded-b-2xl border-neutral-100 flex items-center gap-3">
         <span x-show="stats.active_models.total_active_requests > 0"
               class="text-xs text-neutral-500">
             <span class="font-medium text-neutral-600" x-text="window.t('status.active_models.active') + ': ' + stats.active_models.total_active_requests"></span>
@@ -293,5 +292,7 @@
               class="text-xs text-neutral-500">
             <span class="font-medium text-neutral-600" x-text="window.t('status.active_models.waiting') + ': ' + stats.active_models.total_waiting_requests"></span>
         </span>
+        <span class="ml-auto text-xs text-neutral-500 whitespace-nowrap"
+              x-text="window.t('status.active_models.avg_window') + ': ' + (avgGenTps > 0 ? avgGenTps.toFixed(1) + ' ' + window.t('status.active_models.avg_gen') : '—') + ' · ' + (avgPrefillTps > 0 ? avgPrefillTps.toFixed(0) + ' ' + window.t('status.active_models.avg_prefill') : '—')"></span>
     </div>
 </div>

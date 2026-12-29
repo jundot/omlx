@@ -214,6 +214,10 @@ final class SystemStatsSampler {
 
     // MARK: - GPU
 
+    nonisolated static var gpuUsage: Double? {
+        readGPUStatistics()?.usage
+    }
+
     /// Reads the accelerator's PerformanceStatistics dictionary (public
     /// IOKit registry, no entitlements). Apple Silicon exposes one AGX
     /// service conforming to IOAccelerator with "Device Utilization %" and

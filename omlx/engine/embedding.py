@@ -11,14 +11,17 @@ import asyncio
 import gc
 import logging
 import time
+from collections.abc import Callable
+from concurrent.futures import Executor
 from typing import Any, Dict, List, Optional, Union
 
 import mlx.core as mx
 
-from ..engine_core import get_mlx_executor
+from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.embedding import EmbeddingOutput, MLXEmbeddingModel
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
+from .transformers_engine import TorchEmbeddingModel
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         scheduler_config: Any | None = None,
         audio_enabled: bool = False,
         audio_max_seconds: float | None = None,
+        transformers: bool = False,
     ):
         """
         Initialize the embedding engine.
@@ -71,6 +75,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         """
         super().__init__()
         self._model_name = model_name
+        self._transformers = transformers
         self._trust_remote_code = trust_remote_code
         self._audio_enabled = audio_enabled
         self._audio_max_seconds = audio_max_seconds
@@ -89,6 +94,9 @@ class EmbeddingEngine(BaseNonStreamingEngine):
     def set_memory_soft_limit(self, soft_limit_bytes: int) -> None:
         self._fairness.set_memory_soft_limit(soft_limit_bytes)
 
+    def _executor(self) -> Executor:
+        return get_torch_executor() if self._transformers else get_mlx_executor()
+
     @property
     def model_name(self) -> str:
         """Get the model name."""
@@ -98,6 +106,19 @@ class EmbeddingEngine(BaseNonStreamingEngine):
     def processor(self) -> Any:
         """Get the processor/tokenizer."""
         return self._model.processor if self._model else None
+
+    def max_input_tokens(self, max_length: int | None = None) -> int | None:
+        """Per-input token limit ``embed(max_length=...)`` applies, if loaded."""
+        return self._model.effective_max_length(max_length) if self._model else None
+
+    async def run_tokenizer(self, fn: Callable[[], Any]) -> Any:
+        """Run processor/tokenizer work on the thread embed() uses.
+
+        HF fast tokenizers switch shared truncation state on every call, so
+        tokenizer calls must not overlap a running embedding batch.
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor(), fn)
 
     @property
     def hidden_size(self) -> Optional[int]:
@@ -114,14 +135,15 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             return
 
         logger.info(f"Starting embedding engine: {self._model_name}")
-        self._model = MLXEmbeddingModel(
+        model_class = TorchEmbeddingModel if self._transformers else MLXEmbeddingModel
+        self._model = model_class(
             self._model_name,
             trust_remote_code=self._trust_remote_code,
             audio_enabled=self._audio_enabled,
             audio_max_seconds=self._audio_max_seconds,
         )
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(get_mlx_executor(), self._model.load)
+        await loop.run_in_executor(self._executor(), self._model.load)
         logger.info(f"Embedding engine started: {self._model_name}")
 
     async def stop(self) -> None:
@@ -132,7 +154,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         logger.info(f"Stopping embedding engine: {self._model_name}")
         model = self._model
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(get_mlx_executor(), model.close)
+        await loop.run_in_executor(self._executor(), model.close)
         self._model = None
 
         gc.collect()
@@ -206,14 +228,15 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                             truncation=truncation,
                         )
                     finally:
-                        mx.synchronize()
+                        if not self._transformers:
+                            mx.synchronize()
                         fairness.settle(
                             time.perf_counter() - start_ts, len(batch), contended
                         )
-                        if fairness.should_clear_cache():
+                        if not self._transformers and fairness.should_clear_cache():
                             mx.clear_cache()
 
-                output = await loop.run_in_executor(get_mlx_executor(), _embed_sync)
+                output = await loop.run_in_executor(self._executor(), _embed_sync)
                 embeddings.extend(output.embeddings)
                 total_tokens += output.total_tokens
                 if output.dimensions:

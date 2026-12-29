@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -13,6 +13,7 @@ import pytest
 
 import omlx.specprefill.target as target_workflow
 from omlx.patches.specprefill import _OffsetAdjustedRoPE
+from omlx.request import Request, SamplingParams
 from omlx.specprefill.planning import plan_specprefill_target
 
 
@@ -62,8 +63,12 @@ class _CacheLayer:
 class _TieredExactPrefixCache:
     def __init__(self) -> None:
         self.tokens: list[int] | None = None
+        self.extra_keys: tuple[str, ...] | None = None
         self.layer_states: list[dict[str, Any]] | None = None
         self.restore_promotions: list[bool] = []
+        # Whether each restore ran inside the target-model stream context.
+        self.restore_in_stream: list[bool] = []
+        self.trace: dict[str, Any] | None = None
 
     def restore_exact_prefix(
         self,
@@ -71,10 +76,15 @@ class _TieredExactPrefixCache:
         tokens: list[int],
         *,
         promote_to_hot_cache: bool,
+        extra_keys: tuple[str, ...] | None = None,
     ) -> list[Any] | None:
         del request_id
         self.restore_promotions.append(promote_to_hot_cache)
-        if tokens != self.tokens or self.layer_states is None:
+        if self.trace is not None:
+            self.restore_in_stream.append(self.trace["stream_depth"] > 0)
+        if (tokens, extra_keys) != (self.tokens, self.extra_keys) or (
+            self.layer_states is None
+        ):
             return None
         restored_layers = [_CacheLayer() for _ in self.layer_states]
         for restored_layer, layer_state in zip(
@@ -89,9 +99,11 @@ class _TieredExactPrefixCache:
         tokens: list[int],
         cache_data: list[dict[str, Any]],
         model_cache_config: Any = None,
+        extra_keys: tuple[str, ...] | None = None,
     ) -> object:
         del request_id, model_cache_config
         self.tokens = list(tokens)
+        self.extra_keys = extra_keys
         self.layer_states = cache_data
         return object()
 
@@ -126,6 +138,7 @@ def _run(
     conversation_token_count: int,
     selected_indices: list[int],
     cached_tokens: int = 0,
+    adapter: str | None = None,
     request_prompt_cache: list[Any] | None = None,
     conversation_start: int = 1_000,
     extract_cache_states: target_workflow.ExtractCacheStates | None = None,
@@ -162,6 +175,7 @@ def _run(
         "evaluations": [],
         "sparse_calls": [],
         "sparse_progress": [],
+        "stream_depth": 0,
         "streams": [],
         "syncs": [],
         "system_progress": [],
@@ -202,10 +216,18 @@ def _run(
         trace["rope"] = rope
         kwargs["progress_callback"](0, len(tokens))
 
+    @contextmanager
     def use_stream(selected_stream: Any):
         assert selected_stream is stream
         trace["streams"].append(selected_stream)
-        return nullcontext()
+        trace["stream_depth"] += 1
+        try:
+            yield
+        finally:
+            trace["stream_depth"] -= 1
+
+    if exact_prefix_cache is not None:
+        exact_prefix_cache.trace = trace
 
     with (
         patch.object(target_workflow, "make_prompt_cache", return_value=prompt_cache),
@@ -225,8 +247,11 @@ def _run(
     ):
         result = target_workflow.run_specprefill_target_prefill(
             target_model=model,
-            request=SimpleNamespace(
+            request=Request(
                 request_id="target-request",
+                prompt=all_tokens,
+                sampling_params=SamplingParams(),
+                adapter=adapter,
                 cached_tokens=cached_tokens,
                 num_prompt_tokens=cached_tokens + len(all_tokens),
                 prompt_cache=request_prompt_cache,
@@ -423,7 +448,25 @@ def test_github_2177_restores_static_prefix_from_tiered_cache():
     assert warm_trace["model"].calls == []
     assert warm_result.static_prefix_cached_tokens == len(static_prefix_tokens)
     assert exact_prefix_cache.restore_promotions == [True, False]
+    assert exact_prefix_cache.restore_in_stream == [True, True]
     assert "system 5 static-cached" in warm_logger.info_messages[-1]
+
+
+def test_static_prefix_reuse_requires_the_same_adapter():
+    cache = _TieredExactPrefixCache()
+    hits = []
+    for adapter in (None, "first", "first", "second", None):
+        result, _, _ = _run(
+            system_token_count=5,
+            conversation_token_count=12,
+            selected_indices=[0, 5, 10],
+            adapter=adapter,
+            exact_prefix_cache=cache,
+            static_prefix_tokens=list(range(5)),
+            extract_cache_states=_extract_cache_states,
+        )
+        hits.append(result.static_prefix_cached_tokens)
+    assert hits == [0, 0, 5, 0, 0]
 
 
 def test_static_prefix_hit_supersedes_a_shorter_block_cache_hit():

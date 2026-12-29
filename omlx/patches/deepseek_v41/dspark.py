@@ -11,37 +11,69 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
-from .head import project_logits
+from . import decode_fused
+from .head import head_logits, project_logits
 from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
-from .quantization import quantize_activation
+from .quantization import pack_activation, quantize_activation
 
 
 class DSparkAttention(Attention):
-    def append_context(self, main_x, cache, *, start_offset=None):
-        c = self._config
-        start = cache.offset if start_offset is None else start_offset
+    def context_rows(self, main_x, start):
         positions = range(start, start + main_x.shape[1])
-        kv = quantize_activation(
-            rope(self.kv_norm(self.wkv(main_x)), positions, c, False)
+        kv = decode_fused.tensor_unit_rows(self.wkv, main_x)
+        kv = self.wkv(main_x) if kv is None else kv
+        return quantize_activation(
+            rope(self.kv_norm(kv), positions, self._config, False)
         )
+
+    def append_context(self, main_x, cache, *, start_offset=None):
+        start = cache.offset if start_offset is None else start_offset
+        kv = self.context_rows(main_x, start)
         cache.append(kv[:, None], start_offset=start_offset)
+
+    def append_context_rows(self, main_xs, caches):
+        """append_context for several requests' newly committed rows in one projection."""
+        c = self._config
+        positions = [
+            p
+            for x, item in zip(main_xs, caches)
+            for p in range(item.offset, item.offset + x.shape[1])
+        ]
+        kv = quantize_activation(
+            rope(self.kv_norm(self.wkv(mx.concatenate(main_xs, axis=1))), positions, c, False)
+        )
+        at = 0
+        for x, item in zip(main_xs, caches):
+            item.append(kv[:, None, at : at + x.shape[1]])
+            at += x.shape[1]
 
     def __call__(self, x, cache):
         c = self._config
+        caches = cache if isinstance(cache, list) else [cache]
         batch, length, _ = x.shape
-        positions = range(cache.offset, cache.offset + length)
+        positions = [p for item in caches for p in range(item.offset, item.offset + length)]
+
+        def flat(t):
+            return t.reshape(1, batch * length, *t.shape[2:])
+
         q = rope(
-            self.wq_b(self.q_norm(self.wq_a(x))).reshape(
-                batch, length, c.n_heads, c.head_dim
-            ),
+            flat(self.wq_b(self.q_norm(self.wq_a(x))).reshape(batch, length, c.n_heads, c.head_dim)),
             positions,
             c,
             False,
-        )
+        ).reshape(batch, length, c.n_heads, c.head_dim)
         draft_kv = quantize_activation(
-            rope(self.kv_norm(self.wkv(x)), positions, c, False)
+            rope(flat(self.kv_norm(self.wkv(x))), positions, c, False)
+        ).reshape(batch, length, -1)
+        sizes = [item.keys.shape[2] for item in caches]
+        top = max(sizes)
+        rings = mx.concatenate(
+            [mx.pad(item.keys[:, 0], [(0, 0), (top - size, 0), (0, 0)]) for item, size in zip(caches, sizes)]
         )
-        kv = mx.concatenate([cache.keys[:, 0], draft_kv], axis=1)
+        kv = mx.concatenate([rings, draft_kv], axis=1)
+        mask = None
+        if min(sizes) != top:
+            mask = mx.arange(top + length) >= mx.array([top - size for size in sizes])[:, None, None, None]
         # V4.1 does not apply V4's per-head query RMS normalization.
         # The checkpoint's sink and attention accumulation are FP32. SDPA
         # requires a matching sink dtype, so promote this small draft block
@@ -52,15 +84,29 @@ class DSparkAttention(Attention):
                 kv[:, None].astype(mx.float32),
                 kv[:, None].astype(mx.float32),
                 scale=c.head_dim**-0.5,
+                mask=mask,
                 sinks=self.attn_sink.astype(mx.float32),
             )
             .transpose(0, 2, 1, 3)
             .astype(q.dtype)
         )
-        out = rope(out, positions, c, False, inverse=True)
+        out = rope(flat(out), positions, c, False, inverse=True).reshape(
+            batch, length, c.n_heads, c.head_dim
+        )
         # 1017 reference DSparkAttention: act_quant(o) before the wo_a einsum.
         grouped = quantize_activation(out.reshape(batch, length, c.o_groups, -1))
-        weight = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
+        weight = self.wo_a.weight
+        if isinstance(self.wo_a, nn.QuantizedLinear):
+            weight = mx.dequantize(
+                weight,
+                self.wo_a.scales,
+                self.wo_a.get("biases"),
+                group_size=self.wo_a.group_size,
+                bits=self.wo_a.bits,
+                mode=self.wo_a.mode,
+                dtype=mx.bfloat16,
+            )
+        weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
 
@@ -113,6 +159,16 @@ class DSparkBlock(Block):
             self.confidence_head = ConfidenceHead(c)
 
     def __call__(self, h, pre, cache):
+        c = self._config
+        items = cache if isinstance(cache, list) else [cache]
+        if (
+            h.shape[0] * h.shape[1] <= decode_fused.MAX_BATCH
+            and all(item.keys is not None and item.keys.shape[2] == c.window_size for item in items)
+            and decode_fused.supported(self, c)
+        ):
+            rings = [pack_activation(item.keys[0, 0]) for item in items]
+            trig = decode_fused.draft_trig(c, [item.offset for item in items], h.shape[1])
+            return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c, {})
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
@@ -122,6 +178,44 @@ class DSparkBlock(Block):
         )
         h = hc_post(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), h, fo, fc)
         return h, fp
+
+    def queue_block(self, model, main_hidden, row, anchor, cache, depth):
+        """proposal_forward for a verify whose last committed row (``row``, an array) the
+        host does not know yet, from the first stage. Returns the draft logits and every
+        stage's context rows of ``main_hidden``, or None where the fused stages do not run."""
+        c = model._config
+        ready = all(
+            item.keys is not None
+            and item.keys.shape[2] == c.window_size
+            and decode_fused.supported(stage, stage._config)
+            for stage, item in zip(model.mtp, cache)
+        )
+        if not ready or not 1 <= depth <= min(c.dspark_block_size, decode_fused.MAX_BATCH):
+            return None
+        start, rows = cache[0].offset, main_hidden.shape[1]
+        projected = decode_fused.tensor_unit_rows(self.main_proj, main_hidden)
+        projected = self.main_norm(self.main_proj(main_hidden) if projected is None else projected)
+        cos, sin = decode_fused.draft_trig(c, [start + 1], rows + depth - 1)
+        at = row + mx.arange(depth)
+        slots = mx.arange(c.window_size)
+        age = (start + row - slots) % c.window_size
+        held = mx.where(age <= row, c.window_size + row - age, slots)
+        context = [stage.attn.context_rows(projected, start) for stage in model.mtp]
+        # mlx: launches of different command buffers overlap, a barrier stops all of its own.
+        mx.async_eval(context)
+        rings = [
+            pack_activation(mx.concatenate([item.keys[0, 0], kv[0]]))[held]
+            for item, kv in zip(cache, context)
+        ]
+        mx.async_eval(rings)
+        h, pre = _block_input(model, anchor.reshape(1, 1), depth)
+        shared = {}
+        for stage, ring in zip(model.mtp, rings):
+            h, pre = decode_fused.draft_block_nb(
+                stage, h, pre, [ring], cos[at], sin[at], stage._config, shared
+            )
+        normed = decode_fused.output_norm(model.mtp[-1].norm, h, pre, shared, c)
+        return head_logits(model.head, normed, draft=True), context
 
 
 def make_stages(c):
@@ -194,7 +288,7 @@ def proposal_forward(model, input_ids, cache, draft_length=None):
     """Compute parallel draft logits; the shared loop applies Markov biases."""
     h = proposal_hidden(model, input_ids, cache, draft_length)
     final = model.mtp[-1]
-    return project_logits(final.norm(h), model.head.weight), h
+    return head_logits(model.head, final.norm(h), draft=True), h
 
 
 def proposal_hidden(model, input_ids, cache, draft_length=None):
@@ -202,6 +296,14 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     (several requests' blocks can share one head projection)."""
     c = model._config
     width = max(1, min(draft_length or c.dspark_block_size, c.dspark_block_size))
+    h, pre = _block_input(model, input_ids, width)
+    for stage, item in zip(model.mtp, cache):
+        h, pre = stage(h, pre, item)
+    return hc_pre(h, pre)
+
+
+def _block_input(model, input_ids, width):
+    c = model._config
     input_ids = input_ids.reshape(input_ids.shape[0], -1)[:, -1:]
     ids = mx.concatenate(
         [
@@ -216,6 +318,4 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     )
     h = mx.repeat(model.embed(ids)[..., None, :], c.hc_mult, -2)
     pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
-    for stage, item in zip(model.mtp, cache):
-        h, pre = stage(h, pre, item)
-    return hc_pre(h, pre)
+    return h, pre

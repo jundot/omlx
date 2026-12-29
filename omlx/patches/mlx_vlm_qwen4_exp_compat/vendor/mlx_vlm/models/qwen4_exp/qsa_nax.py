@@ -3,8 +3,8 @@
 
 Qwen4-Exp QSA lets every query attend its own top-512 four-token key blocks
 plus the zero-to-three token causal tail. Each threadgroup here is one
-(query, KV head): its 12 grouped heads are the rows of one 16-row tensor-unit
-tile (4 rows idle) and two simdgroups split the head dim (MLX
+(query, KV head): its 8 or 12 grouped heads are the rows of one 16-row
+tensor-unit tile (the rest idle) and two simdgroups split the head dim (MLX
 attention_nax_dsplit organization: each owns 128 of the 256 dims of Q K^T and
 of P V, and they add their partial scores through threadgroup memory). The
 threadgroup walks the query's ascending selection list 8 blocks (32 keys) per
@@ -45,7 +45,6 @@ _PV_MODES = {
     "half2": (mx.float16, 2),
     "bf16x3": (mx.bfloat16, 3),
 }
-GQA = 12
 HEAD_DIM = 256
 COMPRESS = 4
 TOPK = 512
@@ -71,8 +70,8 @@ using namespace metal;
 _ATTN_SOURCE = r"""
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
-    // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the 12 heads of
-    // the query (rows 12..15 idle); columns of S are keys.
+    // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the GQA heads of
+    // one KV head (rows GQA..15 idle); columns of S are keys.
     constexpr int D = 256;
     constexpr int TDH = 8;      // 16-wide head-dim fragments per half
     constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
@@ -378,9 +377,9 @@ def sparse_gqa_attention(
     q_offset: int,
     scale: float | None = None,
 ) -> mx.array:
-    """QSA main attention for ``queries`` [1, 24, Lq, 256] at absolute rows
+    """QSA main attention for ``queries`` [1, H, Lq, 256] at absolute rows
     ``q_offset ..``, K/V [1, 2, kL, 256], chronological ``selected_blocks``
-    [1, Lq, 512]. Returns [1, Lq, 24, 256].
+    [1, Lq, 512]. Returns [1, Lq, H, 256].
 
     Q/K/V may be strided views (cache buffers with spare capacity, sequence
     slices) but their head dim must be contiguous and 16-byte aligned, as for
@@ -389,6 +388,7 @@ def sparse_gqa_attention(
 
     lq = queries.shape[2]
     kl = keys.shape[2]
+    gqa = queries.shape[1] // keys.shape[1]
     if scale is None:
         scale = HEAD_DIM**-0.5
     sel = selected_blocks.reshape(lq, TOPK)
@@ -407,14 +407,14 @@ def sparse_gqa_attention(
             mx.array([scale], dtype=mx.float32),
         ],
         template=[
-            ("GQA", GQA),
+            ("GQA", gqa),
             ("TOPK", TOPK),
             ("PT", pt),
             ("PV_TERMS", terms),
         ],
         grid=(lq * 64, keys.shape[1], 1),
         threadgroup=(64, 1, 1),
-        output_shapes=[(1, lq, 2 * GQA, HEAD_DIM)],
+        output_shapes=[(1, lq, queries.shape[1], HEAD_DIM)],
         output_dtypes=[queries.dtype],
     )
     return out

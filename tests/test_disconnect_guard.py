@@ -9,6 +9,7 @@ Tests cover:
 """
 
 import asyncio
+from contextlib import suppress
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
@@ -182,3 +183,55 @@ class TestDisconnectGuard:
         else:
             unload.assert_not_awaited()
             assert pool._find_lru_victim() == "model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec", ["2.3", "2.4"])
+async def test_unstarted_keepalive_body_releases_lease_and_cancels(spec, monkeypatch):
+    monkeypatch.setattr(server, "_JSON_KEEPALIVE_GRACE_S", 0)
+    lease = MagicMock(release=AsyncMock())
+    task = asyncio.ensure_future(asyncio.sleep(10))
+    response = await server._json_response_or_keepalive(None, task, lease=lease)
+
+    async def receive():
+        await asyncio.sleep(0)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if spec == "2.4":
+            raise OSError("client gone")
+        await asyncio.Event().wait()
+
+    scope = {"type": "http", "asgi": {"spec_version": spec}, "headers": []}
+    with suppress(Exception):
+        await response(scope, receive, send)
+
+    lease.release.assert_awaited()
+    assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_started_body_closes_before_the_lease_cleanup():
+    events = []
+
+    async def body():
+        try:
+            yield "data"
+        finally:
+            events.append("abort")
+
+    lease = MagicMock(abort_reason=lambda: None)
+    lease.release = AsyncMock(side_effect=lambda: events.append("release"))
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("client gone")
+
+    response = server._CleanupStreamingResponse(
+        server._release_after_stream(body(), lease), lease.release
+    )
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}, "headers": []}
+    with suppress(Exception):
+        await response(scope, AsyncMock(), send)
+
+    assert events[:2] == ["abort", "release"]

@@ -10,7 +10,6 @@
 </button>
 {% endmacro %}
 
-{# copy_command lets a bar show a masked command and copy the real one. #}
 {% macro command_bar(command, copy_command=None) %}
 <div class="flex items-start gap-2 rounded-lg border border-neutral-200 bg-white py-1 pl-3 pr-1">
     <code class="min-w-0 flex-1 whitespace-pre-wrap pt-1.5 pb-1 font-mono text-xs leading-relaxed text-neutral-600 [overflow-wrap:anywhere]" x-text="{{ command }}"></code>
@@ -90,6 +89,7 @@
             {{ tool_tile('openclaw', 'openclaw.png', t('status.integrations.openclaw')) }}
             {{ tool_tile('hermes', 'hermes.svg', t('status.integrations.hermes_agent'), 'object-cover dark:invert') }}
             {{ tool_tile('pi', 'pi.svg', t('status.integrations.pi')) }}
+            {{ tool_tile('omp', 'omp.svg', t('status.integrations.omp')) }}
             {{ tool_tile('vibe', 'vibe.svg', t('status.integrations.vibe'), 'object-contain') }}
             {{ tool_tile('copilot', 'copilot.svg', t('status.integrations.copilot_cli')) }}
         </div>
@@ -120,7 +120,7 @@
                     </div>
                     <div class="min-w-0 flex-1">
                         <div class="mb-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('status.claude_code.command') }}</div>
-                        {{ command_bar('claudeCodeCommandDisplay', 'claudeCodeCommand') }}
+                        {{ command_bar('claudeCodeCommandDisplay', 'await claudeCodeCommand()') }}
                     </div>
                 </div>
 
@@ -206,6 +206,7 @@
 
             {{ tool_panel('hermes', 'hermes.svg', t('status.integrations.hermes_agent'), 'hermesCommand', 'object-cover dark:invert') }}
             {{ tool_panel('pi', 'pi.svg', t('status.integrations.pi'), 'piCommand') }}
+            {{ tool_panel('omp', 'omp.svg', t('status.integrations.omp'), 'ompCommand') }}
             {{ tool_panel('vibe', 'vibe.svg', t('status.integrations.vibe'), 'vibeCommand', 'object-contain') }}
             {{ tool_panel('copilot', 'copilot.svg', t('status.integrations.copilot_cli'), 'copilotCommand') }}
 

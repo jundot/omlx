@@ -9,6 +9,7 @@ chunked-prefill mask offsets.
 """
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from omlx.custom_kernels.sparse_index import fast as glm_fast
@@ -273,3 +274,137 @@ def test_mma_topk_selection_matches_steel():
     idx_got = glm_fast.dsa_topk_indices(got, 512)
     mx.eval(idx_ref, idx_got)
     assert bool(mx.array_equal(idx_ref, idx_got))
+
+
+_TOPK_AVAILABLE = glm_fast.is_native_available() and glm_fast.has_symbol(
+    "dsa_topk_indices"
+)
+
+
+_RAW_SCORE_BITS = (
+    0x0000,
+    0x8000,
+    0x3C00,
+    0xBC00,
+    0x7BFF,
+    0xFBFF,
+    0x7C00,
+    0xFC00,
+    0x7E00,
+    0xFE00,
+    0x7C01,
+    0xFC01,
+)
+
+
+def _scores_and_bits(shape, dtype, seed, mode):
+    rng = np.random.default_rng(seed)
+    if mode == "raw_bits":
+        patterns = np.array(_RAW_SCORE_BITS, dtype=np.uint16)
+        bits = patterns[rng.integers(0, len(patterns), size=shape)]
+        scores = mx.array(bits, dtype=mx.uint16).view(dtype)
+        mx.eval(scores)
+        return scores, bits
+    if mode == "random":
+        vals = rng.standard_normal(shape).astype(np.float32)
+    elif mode == "ties":
+        vals = np.round(rng.standard_normal(shape).astype(np.float32) * 4.0) / 4.0
+    elif mode == "equal":
+        vals = np.full(shape, 0.5, dtype=np.float32)
+    elif mode == "concentrated":
+        centers = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.25], dtype=np.float32)
+        vals = centers[rng.integers(0, len(centers), size=shape)]
+        vals = vals + (rng.standard_normal(shape) * 0.01).astype(np.float32)
+    elif mode == "nan":
+        vals = rng.standard_normal(shape).astype(np.float32)
+        vals[rng.random(shape) < 0.1] = np.nan
+    elif mode == "neg_inf_tails":
+        vals = rng.standard_normal(shape).astype(np.float32)
+        tail = shape[-1] // 4
+        vals[..., shape[-1] - tail :] = -np.inf
+    else:
+        raise ValueError(mode)
+    scores = mx.array(vals, dtype=dtype)
+    mx.eval(scores)
+    return scores, np.array(scores.view(mx.uint16))
+
+
+def _ordered_key_16(bits):
+    bits = bits.astype(np.uint32)
+    sign = (bits & 0x8000) != 0
+    return np.where(sign, (~bits) & 0xFFFF, bits | 0x8000).astype(np.uint32)
+
+
+def _reference_topk(bits, topk, causal=False):
+    batch_count, _, length, key_count = bits.shape
+    out = np.zeros((batch_count, 1, length, topk), dtype=np.uint32)
+    for b in range(batch_count):
+        for q in range(length):
+            limit = key_count
+            if causal:
+                limit = min(key_count, max(0, key_count - length + q + 1))
+            if limit <= topk:
+                out[b, 0, q, : min(topk, limit)] = np.arange(min(topk, limit))
+                continue
+            keys = _ordered_key_16(bits[b, 0, q, :limit])
+            hist_hi = np.bincount(keys >> 8, minlength=256)
+            greater = 0
+            threshold_hi = 0
+            for hi in range(255, -1, -1):
+                count = int(hist_hi[hi])
+                if greater + count >= topk:
+                    threshold_hi = hi
+                    break
+                greater += count
+            in_bucket = (keys >> 8) == threshold_hi
+            hist_lo = np.bincount(keys[in_bucket] & 0xFF, minlength=256)
+            threshold_lo = 0
+            for lo in range(255, -1, -1):
+                count = int(hist_lo[lo])
+                if greater + count >= topk:
+                    threshold_lo = lo
+                    break
+                greater += count
+            threshold = (threshold_hi << 8) | threshold_lo
+            greater_idx = np.flatnonzero(keys > threshold)
+            tie_idx = np.flatnonzero(keys == threshold)
+            out[b, 0, q] = np.concatenate((greater_idx, tie_idx))[:topk]
+    return out
+
+
+@pytest.mark.skipif(
+    not _TOPK_AVAILABLE,
+    reason="DSA top-k native kernel unavailable",
+)
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize(
+    "batch,key_count,topk,length,causal",
+    [
+        (1, 32768, 512, 1, False),
+        (1, 40960, 512, 1, False),
+        (1, 49152, 512, 1, False),
+        (2, 49152, 512, 1, False),
+        (1, 57345, 512, 2, False),
+        (1, 65536, 2048, 2, False),
+        (2, 65536, 512, 2, True),
+        (2, 49152, 512, 1, True),
+        (1, 131072, 512, 8, False),
+        (1, 131072, 2048, 1, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "mode",
+    ["random", "ties", "equal", "nan", "neg_inf_tails", "concentrated", "raw_bits"],
+)
+def test_dsa_topk_indices_metal_matches_reference(
+    dtype, batch, key_count, topk, length, causal, mode
+):
+    seed = (key_count * 13 + topk * 7 + length * 3 + int(causal)) % 100000
+    scores, bits = _scores_and_bits((batch, 1, length, key_count), dtype, seed, mode)
+    out = glm_fast.dsa_topk_indices(
+        scores, topk, bucketed=False, causal_valid_prefix=causal
+    )
+    mx.eval(out)
+    np.testing.assert_array_equal(
+        np.array(out), _reference_topk(bits, topk, causal=causal)
+    )

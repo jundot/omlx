@@ -305,7 +305,7 @@
                 </div>
             </section>
 
-            <p class="text-xs text-neutral-400 mt-6" x-text="window.t('models.recommend.footer').replace('{author}', recommendations.author)"></p>
+            <p class="text-xs text-neutral-400 mt-6" x-text="window.t('models.recommend.footer').replace('huggingface.co/{author}', recommendations.authors.map(a => 'huggingface.co/' + a).join(', '))"></p>
         </div>
     </template>
 </div>

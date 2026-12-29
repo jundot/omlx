@@ -37,32 +37,6 @@ final class UpdateInstallerTests: XCTestCase {
         XCTAssertEqual(request.stagedApp, staged.standardizedFileURL)
     }
 
-    func testLaunchAgentRunsOnceWithoutKeepAlive() throws {
-        let live = temporaryDirectory.appendingPathComponent("oMLX.app")
-        let staged = temporaryDirectory.appendingPathComponent(
-            UpdateInstaller.stagedAppName
-        )
-        let executable = live.appendingPathComponent("Contents/MacOS/oMLX")
-
-        let plist = UpdateInstaller.launchAgentPropertyList(
-            label: "app.omlx.updater.test",
-            executable: executable,
-            parentPID: 1234,
-            liveApp: live,
-            stagedApp: staged
-        )
-
-        XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
-        XCTAssertEqual(plist["KeepAlive"] as? Bool, false)
-        XCTAssertEqual(plist["ProgramArguments"] as? [String], [
-            executable.path,
-            UpdateInstaller.workerModeArgument,
-            "1234",
-            live.path,
-            staged.path,
-        ])
-    }
-
     func testAtomicSwapExchangesCompleteBundles() throws {
         let live = try makeBundle(name: "oMLX.app", marker: "old")
         let staged = try makeBundle(
@@ -104,6 +78,24 @@ final class UpdateInstallerTests: XCTestCase {
                 timeout: 2
             )
         )
+    }
+
+    func testRunProcessDrainsBothPipesBeforeExit() throws {
+        let byteCount = 262_144
+        let script = #"""
+        alarm 5;
+        print STDERR "e" x $ARGV[0];
+        print "o" x $ARGV[0];
+        exit 23;
+        """#
+        let result = try UpdateInstaller.runProcess(
+            "/usr/bin/perl",
+            arguments: ["-e", script, String(byteCount)]
+        )
+
+        XCTAssertEqual(result.status, 23)
+        XCTAssertTrue(result.stdout == String(repeating: "o", count: byteCount))
+        XCTAssertTrue(result.stderr == String(repeating: "e", count: byteCount))
     }
 
     private func makeBundle(name: String, marker: String) throws -> URL {

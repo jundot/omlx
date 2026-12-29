@@ -20,10 +20,11 @@ from functools import cache
 
 import mlx.core as mx
 
+from . import decode_nax as DN
 from .decode_moe import _HEADER as _MOE_HEADER
 from .decode_moe import format_macros, format_tag
 
-_HEADER = _MOE_HEADER + r"""
+_CODE_HEADER = r"""
 // E4M3FN code of a value already on the E4M3 grid (|v| <= 448).
 inline uchar e4m3_code(float q) {
     const uint b = as_type<uint>(q);
@@ -32,145 +33,188 @@ inline uchar e4m3_code(float q) {
     if (e <= 120u) return uchar(s | uchar(int(rint(abs(q) * 512.0f))));
     return uchar(s | uchar(((e - 120u) << 3) | ((b >> 20) & 7u)));
 }
+"""
+_HC_HEADER = r"""
 // Reference Block.hc_post: y = post * x + sum_j(comb[j][i] * res_j) as separate torch ops,
 // so the product is rounded before the add (no FMA); the sum over j is order free.
-template <typename P, typename C, typename X, typename R>
-inline bfloat16_t hc_post_value(P post, C comb, X sub, R res, uint i, uint d, uint hc, uint dim) {
+inline float4 load4(const device bfloat16_t* p) { return float4(*(const device vec<bfloat16_t, 4>*)p); }
+inline float4 load4(const device float* p) { return *(const device float4*)p; }
+template <int HC, int DIM, typename C>
+inline void hc_post4(C coef, float4 x, const device bfloat16_t* res, device bfloat16_t* out, uint d, thread float4* v) {
     #pragma clang fp contract(off)
-    float s = 0.0f;
-    for (uint j = 0; j < hc; ++j) s += comb[j * hc + i] * float(res[j * dim + d]);
-    const float px = post[i] * float(sub[d]);
-    return bfloat16_t(px + s);
+    static_assert(HC == 4, "one vector a stream");
+    float4 r[4];
+    for (int j = 0; j < 4; ++j) r[j] = load4(res + j * DIM + d);
+    for (int i = 0; i < 4; ++i) {
+        float4 s = 0.0f;
+        for (int j = 0; j < 4; ++j) s += coef[4 * j + 4 + i] * r[j];
+        const float4 px = coef[i] * x;
+        const vec<bfloat16_t, 4> y = vec<bfloat16_t, 4>(px + s);
+        *(device vec<bfloat16_t, 4>*)(out + i * DIM + d) = y;
+        v[i] = float4(y);
+    }
+}
+template <int DIM, int PART, typename X, typename P>
+inline float4 whole4(X sub, P part, uint d) {
+    const float4 x = load4(sub + d);
+    if (PART == 0) return x;
+    float4 routed = 0.0f;
+    for (int j = 0; j < PART; ++j) routed += load4(part + j * DIM + d);
+    return float4(vec<bfloat16_t, 4>(routed + x));
+}
+template <typename K>
+inline float hc_pre4(K pre, const thread float4* v, device bfloat16_t* y) {
+    const vec<bfloat16_t, 4> b = vec<bfloat16_t, 4>(pre[0] * v[0] + pre[1] * v[1] + pre[2] * v[2] + pre[3] * v[3]);
+    *(device vec<bfloat16_t, 4>*)y = b;
+    return dot(float4(b), float4(b));
 }
 inline float rsqrt_mean_eps(float sumsq, float n, float eps) {
     return 1.0f / metal::precise::sqrt(sumsq / n + eps);
 }
 """
 
-# K1: hyper-connection mixing GEMV partials and hc_pre. x = flatten(h) as fp32 (HC*DIM
-# values); a threadgroup of 64 threads takes dims [64 tg, 64 tg + 64) of all HC streams
-# (4 consecutive dims per thread) and writes, column-major over the NPART threadgroups:
-# 24 dot partials, the sum of squares of x, and the sum of squares of hc_pre(h, pre_in),
-# whose bf16 values go to xpre. With POST, h is first produced from the previous sublayer:
-#   h'_i = bf16(post_i * x_sub + sum_j comb[j][i] * res_j)   (reference Block.hc_post)
-_MIX_PARTIAL = r"""
-    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup, tg = threadgroup_position_in_grid.x;
-    static_assert(HC == 4, "64 threads = 4 streams x 16 threads");
-    const uint i = tid / 16, dl = (tid % 16) * 4, d = tg * 64 + dl, col = i * DIM + d;
-    threadgroup float hv[HC][64];
-    threadgroup float red[2][MIX + 2];
-    float4 v;
-    if (POST) {
-        // hc_post_value for 4 dims: the product is rounded before the add (no FMA)
-        #pragma clang fp contract(off)
-        float4 s = 0.0f;
-        for (uint j = 0; j < uint(HC); ++j) s += comb[j * HC + i] * float4(*(const device packed_bfloat4*)(res + j * DIM + d));
-        const float4 px = post[i] * float4(*(const device packed_bfloat4*)(sub + d));
-        const packed_bfloat4 hb = packed_bfloat4(px + s);
-        *(device packed_bfloat4*)(hout + col) = hb;
-        v = float4(hb);
-    } else {
-        v = float4(*(const device packed_bfloat4*)(res + col));
-    }
-    for (uint k = 0; k < 4; ++k) hv[i][dl + k] = v[k];
-    float part[MIX];
-    for (uint r = 0; r < uint(MIX); ++r) {
-        const float4 w = *(const device float4*)(fn + r * HC * DIM + col);
-        part[r] = v.x * w.x + v.y * w.y + v.z * w.z + v.w * w.w;
-    }
-    float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-    for (uint r = 0; r < uint(MIX); ++r) part[r] = simd_sum(part[r]);
-    sq = simd_sum(sq);
-    if (lane == 0) { for (uint r = 0; r < uint(MIX); ++r) red[sg][r] = part[r]; red[sg][MIX] = sq; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // hc_pre(h, pre_in) -> bf16 for dim 64 tg + tid
-    float y = 0.0f;
-    for (uint j = 0; j < uint(HC); ++j) y += pre_in[j] * hv[j][tid];
-    const float yb = float(bfloat16_t(y));
-    xpre[tg * 64 + tid] = bfloat16_t(yb);
-    const float s2 = simd_sum(yb * yb);
-    if (lane == 0) red[sg][MIX + 1] = s2;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < uint(MIX + 2)) partial[tid * NPART + tg] = red[0][tid] + red[1][tid];
+_HEADER = _MOE_HEADER + _CODE_HEADER + _HC_HEADER
+
+_EXPAND = r"""
+    const uint lane = thread_index_in_simdgroup, d = thread_position_in_grid.x * 4;
+    float k[POST ? MIX : HC];
+    for (int i = 0; i < (POST ? MIX : HC); ++i) k[i] = coef[i];
+    float4 v[4];
+    if (POST) hc_post4<HC, DIM>(k + HC, whole4<DIM, PART>(sub, part, d), res, hout, d, v);
+    else for (int i = 0; i < 4; ++i) v[i] = load4(res + i * DIM + d);
+    float sq = hc_pre4(k, v, y + d);
+    for (uint o = 1; o < 8; o *= 2) sq += simd_shuffle_xor(sq, o);
+    if (lane % 8 == 0) sums[d / 32] = sq;
 """
 
-# K2: threadgroup 0 finalizes the mixes -> pre/post/comb (hc_split_sinkhorn); threadgroup
-# 1 + t applies RMSNorm and act_quant to dims [TPG t, TPG t + TPG) of hc_pre(h, pre_in).
-_MIX_FINAL = r"""
-    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup, tg = threadgroup_position_in_grid.x;
-    threadgroup float mixes[MIX + 1];
-    threadgroup float coef[MIX];
-    threadgroup float rs[1];
-    if (tg == 0) {
-        // Load the constants first so their latency overlaps the partial sums.
-        const float e0 = eps[0], he = hc_eps[0], sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
-        const uint l = lane & 15u, j = l >> 2, k = l & 3u;
-        const float b0 = base[lane & 3u], b1 = base[HC + (lane & 3u)], b2 = base[2 * HC + l];
-        // partial dot products -> mixes: simdgroup r sums column r over the NPART threadgroup
-        // partials (fp32, order free: F.linear's accumulation in the reference)
-        if (sg <= uint(MIX)) {
-            float t = 0.0f;
-            for (uint p = lane; p < uint(NPART); p += 32) t += partial[sg * NPART + p];
-            t = simd_sum(t);
-            if (lane == 0) mixes[sg] = t;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            // mixes = F.linear(x, hc_fn) * rsqrt(mean(x^2) + norm_eps)
-            const float r = rsqrt_mean_eps(mixes[MIX], float(HC * DIM), e0);
-            // kernel.py hc_split_sinkhorn with one lane per comb element (lane & 15 = j * HC + k;
-            // lanes 16..31 mirror 0..15). The 4-term row / column sums are T.reduce_sum in the
-            // reference (order free); here they are xor-butterfly sums, |error| <= gamma_4 * sum.
-            // Every other operation is the reference's, in its order.
-            static_assert(HC == 4, "lane layout assumes hc_mult == 4");
-            if (lane < uint(HC)) {
-                const float z = mixes[lane] * r * sc0 + b0;
-                coef[lane] = 1.0f / (1.0f + metal::precise::exp(-z)) + he;
-                const float z2 = mixes[lane + HC] * r * sc1 + b1;
-                coef[HC + lane] = 2.0f * (1.0f / (1.0f + metal::precise::exp(-z2)));
-            }
-            float c = mixes[2 * HC + l] * r * sc2 + b2;
-            float mrow = max(c, simd_shuffle_xor(c, 1u));
-            mrow = max(mrow, simd_shuffle_xor(mrow, 2u));
-            c = metal::precise::exp(c - mrow);
-            float srow = c + simd_shuffle_xor(c, 1u);
-            srow = srow + simd_shuffle_xor(srow, 2u);
-            c = c / srow + he;
-            float scol = c + simd_shuffle_xor(c, 4u);
-            scol = scol + simd_shuffle_xor(scol, 8u);
-            c = c / (scol + he);
-            for (int it = 0; it < ITERS - 1; ++it) {
-                srow = c + simd_shuffle_xor(c, 1u);
-                srow = srow + simd_shuffle_xor(srow, 2u);
-                c = c / (srow + he);
-                scol = c + simd_shuffle_xor(c, 4u);
-                scol = scol + simd_shuffle_xor(scol, 8u);
-                c = c / (scol + he);
-            }
-            if (lane < 16u) coef[2 * HC + j * HC + k] = c;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < uint(MIX)) mix_out[tid] = coef[tid];
-        return;
+_NORM_QUANT = r"""
+    const uint lane = thread_index_in_simdgroup, d = thread_position_in_grid.x * 4;
+    const float4 v = load4(y + d), w = load4(norm_w + d);
+    float total = 0.0f;
+    for (uint p = lane; p < uint(N / 32); p += 32) total += sums[p];
+    const float r = rsqrt_mean_eps(simd_sum(total), float(N), eps[0]);
+    const vec<bfloat16_t, 4> xb = vec<bfloat16_t, 4>(w * (v * r));
+    *(device vec<bfloat16_t, 4>*)(xn + d) = xb;
+    const float4 x = float4(xb), a = abs(x);
+    float m = max(max(a.x, a.y), max(a.z, a.w));
+    for (uint o = 1; o < 8; o *= 2) m = max(m, simd_shuffle_xor(m, o));
+    const float s = act_scale(max(m, 1e-4f));
+    for (int i = 0; i < 4; ++i) store_aq(xq[d + i], act_quant_value(x[i], s));
+"""
+
+_KV_ROW = r"""
+    const uint lane = thread_index_in_simdgroup, d = thread_position_in_grid.x;
+    const float y = float(kv[d]), w = float(kvnw[d]);
+    const uint p = (max(d, uint(HD - RD)) - uint(HD - RD)) / 2;
+    const float cs = cosv[p], sn = sinv[p];
+    float total = 0.0f;
+    for (uint b = lane; b < uint(HD / 32); b += 32) total += sums[b];
+    float v = float(bfloat16_t(w * (y * rsqrt_mean_eps(simd_sum(total), float(HD), eps[0]))));
+    const float other = simd_shuffle_xor(v, 1u);
+    if (d >= uint(HD - RD)) {
+        const float a = (lane & 1u) ? other : v, b = (lane & 1u) ? v : other;
+        v = float(bfloat16_t((lane & 1u) ? a * sn + b * cs : a * cs - b * sn));
     }
-    // RMSNorm(norm_w) of hc_pre -> bf16, then act_quant
-    const uint d = (tg - 1) * TPG + tid;
-    const float e0 = eps[0], w = float(norm_w[d]), yv = float(y[d]);
-    if (sg == 0) {
+    const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
+    packed[d] = e4m3_code(round_e4m3(clamp(v / s, -448.0f, 448.0f)));
+    if (lane == 0) packed[HD + d / 32] = uchar(int((as_type<uint>(s) >> 23) & 255u));
+"""
+
+_OUT_EXPAND = r"""
+    using namespace omlx_nax;
+    using Frag = BaseNAXFrag;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const short2 coord = Frag::get_coord();
+    const int fm = coord.y, fn = coord.x, n0 = int(threadgroup_position_in_grid.x) * 32;
+    Frag::dtype_frag_t<float> acc[2];
+    A_NAX(K, S, NB, x, w, sc, bi, n0, sg, fm, fn, fn >> 2, acc);
+    threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg > 0) return;
+    for (int i = 0; i < 2; ++i) {
+        const int r = fm + 8 * i;
+        float sq = 0.0f;
+        if (r < NB) {
+            float k[MIX];
+            for (int m = 0; m < MIX; ++m) k[m] = coef[r * MIX + m];
+            for (int f = 0; f < 2; ++f) {
+                const uint d = uint(n0 + 16 * f + fn);
+                float4 a, v[4];
+                for (int c = 0; c < 4; ++c) a[c] = float(bfloat16_t(acc[f][4 * i + c]));
+                hc_post4<HC, DIM>(k + HC, a, res + size_t(r) * HC * DIM, hout + size_t(r) * HC * DIM, d, v);
+                sq += hc_pre4(k, v, y + size_t(r) * DIM + d);
+            }
+        }
+        sq += simd_shuffle_xor(sq, 1u);
+        sq += simd_shuffle_xor(sq, 8u);
+        if (r < NB && fn == 0) sums[r * (DIM / 32) + n0 / 32] = sq;
+    }
+"""
+
+_MIX_SUMS = r"""
+    const uint col = thread_position_in_grid.x * 4, part = thread_position_in_grid.x / 32;
+    const bool first = thread_index_in_simdgroup == 0;
+    float4 v[NB];
+    for (int b = 0; b < NB; ++b) v[b] = load4(h + b * HC * DIM + col);
+    float4 w[MIX];
+    for (int m = 0; m < MIX; ++m) w[m] = *(const device float4*)(fn + m * HC * DIM + col);
+    for (int m = 0; m <= MIX; ++m) {
+        for (int b = 0; b < NB; ++b) {
+            const float4 k = m < MIX ? w[m] : v[b];
+            const float p = simd_sum(v[b].x * k.x + v[b].y * k.y + v[b].z * k.z + v[b].w * k.w);
+            if (first) partial[(b * (MIX + 1) + m) * NPART + part] = p;
+        }
+    }
+"""
+
+_MIX_COEF = r"""
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float mixes[MIX + 1];
+    // Load the constants first so their latency overlaps the partial sums.
+    const float e0 = eps[0], he = hc_eps[0], sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
+    const uint l = lane & 15u;
+    const float b0 = base[lane & 3u], b1 = base[HC + (lane & 3u)], b2 = base[2 * HC + l];
+    if (sg <= uint(MIX)) {
         float t = 0.0f;
-        for (uint p = lane; p < uint(NPART); p += 32) t += partial[(MIX + 1) * NPART + p];
+        for (uint p = lane; p < uint(NPART); p += 32) t += partial[sg * NPART + p];
         t = simd_sum(t);
-        if (lane == 0) rs[0] = t;
+        if (lane == 0) mixes[sg] = t;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float r = rsqrt_mean_eps(rs[0], float(DIM), e0);
-    const float xb = float(bfloat16_t(w * (yv * r)));
-    xn[d] = bfloat16_t(xb);
-    // act_quant groups of 32 = one simdgroup
-    const float s = act_scale(max(simd_max(abs(xb)), 1e-4f));
-    xq[d] = act_quant_value(xb, s);
+    if (sg > 0) return;
+    // mixes = F.linear(x, hc_fn) * rsqrt(mean(x^2) + norm_eps)
+    const float r = rsqrt_mean_eps(mixes[MIX], float(HC * DIM), e0);
+    // kernel.py hc_split_sinkhorn with one lane per comb element (lane & 15 = j * HC + k;
+    // lanes 16..31 mirror 0..15). The 4-term row / column sums are T.reduce_sum in the
+    // reference (order free); here they are xor-butterfly sums, |error| <= gamma_4 * sum.
+    // Every other operation is the reference's, in its order.
+    static_assert(HC == 4, "lane layout assumes hc_mult == 4");
+    if (lane < uint(HC)) {
+        const float z = mixes[lane] * r * sc0 + b0;
+        mix_out[lane] = 1.0f / (1.0f + metal::precise::exp(-z)) + he;
+        const float z2 = mixes[lane + HC] * r * sc1 + b1;
+        mix_out[HC + lane] = 2.0f * (1.0f / (1.0f + metal::precise::exp(-z2)));
+    }
+    float c = mixes[2 * HC + l] * r * sc2 + b2;
+    float mrow = max(c, simd_shuffle_xor(c, 1u));
+    mrow = max(mrow, simd_shuffle_xor(mrow, 2u));
+    c = metal::precise::exp(c - mrow);
+    float srow = c + simd_shuffle_xor(c, 1u);
+    srow = srow + simd_shuffle_xor(srow, 2u);
+    c = c / srow + he;
+    float scol = c + simd_shuffle_xor(c, 4u);
+    scol = scol + simd_shuffle_xor(scol, 8u);
+    c = c / (scol + he);
+    for (int it = 0; it < ITERS - 1; ++it) {
+        srow = c + simd_shuffle_xor(c, 1u);
+        srow = srow + simd_shuffle_xor(srow, 2u);
+        c = c / (srow + he);
+        scol = c + simd_shuffle_xor(c, 4u);
+        scol = scol + simd_shuffle_xor(scol, 8u);
+        c = c / (scol + he);
+    }
+    if (lane < 16u) mix_out[2 * HC + l] = c;
 """
 
 # K3/K9: MXFP8 GEMV for one or two matrices sharing an input, one simdgroup per row.
@@ -208,7 +252,7 @@ _ATTN_MID = r"""
         const float qb = float(bfloat16_t(float(qnw[d]) * (float(qa[d]) * rq)));
         qr[d] = bfloat16_t(qb);
         const float s = act_scale(max(simd_max(abs(qb)), 1e-4f));
-        qrq[d] = act_quant_value(qb, s);
+        store_aq(qrq[d], act_quant_value(qb, s));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // ---- kv_norm ----
@@ -277,7 +321,7 @@ _WOA = r"""
     if (sg == 0) {
         const float v = yb[lane];
         const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-        yq[threadgroup_position_in_grid.x * 32 + lane] = act_quant_value(v, s);
+        store_aq(yq[threadgroup_position_in_grid.x * 32 + lane], act_quant_value(v, s));
     }
 """
 
@@ -470,7 +514,7 @@ _O_MERGE = r"""
         v = float(bfloat16_t((lane & 1u) ? a * sn + b * cs : a * cs - b * sn));
     }
     const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-    oq[idx] = act_quant_value(v, s);
+    store_aq(oq[idx], act_quant_value(v, s));
 """
 
 # ---- batched decode (B requests, one token each) ------------------------------------------
@@ -521,8 +565,16 @@ _WOA_NB = r"""
     for (uint v = sg; v < uint(NB); v += 8) {
         const float y = yb[v][lane];
         const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-        yq[v * (G * R) + threadgroup_position_in_grid.x * 32 + lane] = act_quant_value(y, s);
+        store_aq(yq[v * (G * R) + threadgroup_position_in_grid.x * 32 + lane], act_quant_value(y, s));
     }
+"""
+_WOA_BF16_NB = r"""
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;
+    const uint g = row0 / R;
+    float acc[4 * NB];
+    fp8_rows_nb<K, 4, NB>(w, sc, row0, x + g * K, uint(G * K), lane, acc);
+    if (lane < 4) for (int b = 0; b < NB; ++b) y[b * (G * R) + row0 + lane] = bfloat16_t(acc[lane * NB + b]);
 """
 
 # Batched projections on simdgroup matrices (fp8_mma8; used from decode_moe.MMA_MIN_BATCH
@@ -588,30 +640,19 @@ _WOA_MMA = r"""
     for (uint v = sg; v < uint(NB); v += 4 * KS) {
         const float y = yb[v][lane];
         const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-        yq[v * (G * R) + row32 + lane] = act_quant_value(y, s);
+        store_aq(yq[v * (G * R) + row32 + lane], act_quant_value(y, s));
     }
 """
 
-# Standalone hc_post (last step of a layer).
-_HC_POST = r"""
-    const uint col = thread_position_in_grid.x;
-    if (col >= uint(HC * DIM)) return;
-    out[col] = hc_post_value(post, comb, sub, res, col / DIM, col % DIM, HC, DIM);
-"""
-
-
-# Batched single-query attention over REQ requests: the request index selects that request's
-# window rows (WSTRIDE bytes each), its compressed rows (offset meta[5] into the concatenated
-# pooled buffer), its window / compressed index lists and its slice of every output; blocks
-# beyond the request's own count exit. The body is the single-request source. The slice
-# strides (widest index list meta[6], block count meta[7]) grow with the position, so they
-# are runtime data, not template values.
+# Invariant: meta_all holds 9 ints per request REQ; blocks from meta[4] on exit.
+# - meta[5] and meta[8]: the request's first row in pooled_all and in window_all
+# - meta[6] and meta[7]: the widest index list and the block count, the slice strides
 _ATTN_PRELUDE_B = r"""
     const uint REQ = threadgroup_position_in_grid.z;
-    const device int* meta = meta_all + REQ * 8;
+    const device int* meta = meta_all + REQ * 9;
     if (int(threadgroup_position_in_grid.y) >= meta[4]) return;
     const size_t cmax = size_t(meta[6]), nbmax = size_t(meta[7]);
-    auto window = window_all + size_t(REQ) * size_t(WSTRIDE);
+    auto window = window_all + size_t(meta[8]) * size_t(D + D / 32);
     auto pooled = pooled_all + size_t(meta[5]) * size_t(D / 2 + D / 16);
     auto wi = wi_all + size_t(REQ) * size_t(WIS);
     auto ci = ci_all + size_t(REQ) * cmax;
@@ -629,7 +670,7 @@ _ATTN_PV_B = _ATTN_PRELUDE_B + r"""
 """ + _ATTN_PV
 _O_MERGE_B = r"""
     const uint REQ = threadgroup_position_in_grid.y;
-    const device int* meta = meta_all + REQ * 8;
+    const device int* meta = meta_all + REQ * 9;
     const size_t nbmax = size_t(meta[7]);
     auto PV = PV_all + size_t(REQ) * size_t(NH) * nbmax * size_t(HD);
     auto DEN = DEN_all + size_t(REQ) * size_t(NH) * nbmax;
@@ -642,12 +683,13 @@ _O_MERGE_B = r"""
 # Per-request kernels in a batch: request b = threadgroup_position_in_grid.y reads and writes
 # its own slice (stride per buffer) and otherwise runs the single-request source unchanged.
 _BATCHED_STRIDES = {
-    "mix_partial": {"res": "HC * DIM", "sub": "(POST ? DIM : 0)", "post": "(POST ? HC : 0)", "comb": "(POST ? HC * HC : 0)",
-                    "pre_in": "HC", "partial": "NPART * (MIX + 2)", "hout": "(POST ? HC * DIM : 0)", "xpre": "DIM"},
-    "mix_final": {"partial": "NPART * (MIX + 2)", "y": "DIM", "mix_out": "MIX", "xn": "DIM", "xq": "DIM"},
+    "expand": {"res": "HC * DIM", "coef": "(POST ? (2 + HC) * HC : HC)", "sub": "(POST ? DIM : 0)", "part": "PART * DIM",
+               "hout": "(POST ? HC * DIM : 0)", "y": "DIM", "sums": "DIM / 32"},
+    "norm_quant": {"y": "N", "sums": "N / 32", "xn": "N", "xq": "N"},
+    "kv_row": {"kv": "HD", "sums": "HD / 32", "cosv": "RD / 2", "sinv": "RD / 2", "packed": "HD + HD / 32"},
+    "mix_coef": {"partial": "NPART * (MIX + 1)", "mix_out": "MIX"},
     "attn_mid": {"qa": "QR", "kv": "HD", "cosv": "RD / 2", "sinv": "RD / 2",
                  "qr": "QR", "qrq": "QR", "packed": "HD + HD / 32"},
-    "hc_post": {"sub": "DIM", "res": "HC * DIM", "post": "HC", "comb": "HC * HC", "out": "HC * DIM"},
 }
 
 
@@ -656,19 +698,22 @@ def kernel(name, formats=()):
     """The decode kernel ``name``; kernels that read attention projections take their
     weight formats (decode_moe.weight_format) for the roles A, B (gemv pair) or W (wq_b)."""
     specs = {
-        "mix_partial": (["res", "fn", "sub", "post", "comb", "pre_in"], ["partial", "hout", "xpre"], _MIX_PARTIAL),
-        "mix_final": (["partial", "y", "norm_w", "scale", "base", "eps", "hc_eps"], ["mix_out", "xn", "xq"], _MIX_FINAL),
+        "expand": (["res", "coef", "sub", "part"], ["hout", "y", "sums"], _EXPAND),
+        "norm_quant": (["y", "sums", "norm_w", "eps"], ["xn", "xq"], _NORM_QUANT),
+        "kv_row": (["kv", "sums", "kvnw", "cosv", "sinv", "eps"], ["packed"], _KV_ROW),
+        "mix_sums": (["h", "fn"], ["partial"], _MIX_SUMS),
+        "mix_coef": (["partial", "scale", "base", "eps", "hc_eps"], ["mix_out"], _MIX_COEF),
         "gemv_fp8": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8),
         "attn_mid": (["qa", "kv", "qnw", "kvnw", "cosv", "sinv", "eps"], ["qr", "qrq", "packed"], _ATTN_MID),
         "wqb_rope": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE),
         "woa": (["x", "w", "sc"], ["yq"], _WOA),
-        "hc_post": (["sub", "res", "post", "comb"], ["out"], _HC_POST),
         "attn_scores": (["q", "window", "pooled", "wi", "ci", "meta", "scalep"], ["S", "BMAX"], _ATTN_SCORES),
         "attn_pv": (["window", "pooled", "wi", "ci", "meta", "S", "BMAX"], ["PV", "DEN"], _ATTN_PV),
         "o_merge": (["PV", "DEN", "BMAX", "sink", "meta", "cosv", "sinv"], ["oq"], _O_MERGE),
         "gemv_fp8_nb": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_NB),
         "wqb_rope_nb": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB),
         "woa_nb": (["x", "w", "sc"], ["yq"], _WOA_NB),
+        "woa_bf16_nb": (["x", "w", "sc"], ["y"], _WOA_BF16_NB),
         "gemv_fp8_mma": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_MMA),
         "wqb_rope_mma": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_MMA),
         "woa_mma": (["x", "w", "sc"], ["yq"], _WOA_MMA),
@@ -701,3 +746,15 @@ def kernel(name, formats=()):
         full += "_" + format_tag(formats)
     return mx.fast.metal_kernel(name=full, input_names=inputs,
                                 output_names=outputs, source=source, header=header)
+
+
+@cache
+def out_expand_kernel(fmt):
+    """wo_b in the weight format ``fmt`` with the hyper-connection step behind it."""
+    return mx.fast.metal_kernel(
+        name="v41_decode_out_expand_nax_" + format_tag((fmt,)),
+        input_names=["x", "w", "sc", "bi", "res", "coef"],
+        output_names=["hout", "y", "sums"],
+        source=_OUT_EXPAND,
+        header=DN._HEADER + DN._nax_role_macros((("A", fmt),)) + _HC_HEADER,
+    )

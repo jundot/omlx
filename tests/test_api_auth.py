@@ -2,26 +2,28 @@
 """Tests for API key authentication."""
 
 import json
-import os
-import subprocess
-import sys
-import textwrap
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from unittest.mock import MagicMock
+from starlette.datastructures import URL
+from unittest.mock import AsyncMock, MagicMock
 
 from omlx import server
 from omlx.admin import auth
 from omlx.admin import routes as admin_routes
+from omlx.api import mcp_routes, websearch_routes
 from omlx.api.audio_routes import _verify_ws_api_key
 from omlx.settings import GlobalSettings, SubKeyEntry
 
 # Note: These tests need a mock server setup since the actual server requires models
 
 
-_LOOPBACK_CLIENT = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+_LOOPBACK_CLIENT = SimpleNamespace(
+    client=SimpleNamespace(host="127.0.0.1"),
+    url=SimpleNamespace(hostname="127.0.0.1"),
+    headers={},
+)
 
 
 def _mock_request(headers=None):
@@ -667,10 +669,11 @@ class TestUnauthenticatedInference:
         response = client.post(
             path, json={}, headers={"Authorization": "Bearer management-key"}
         )
-        assert response.status_code == 422
+        expected = 400 if path.startswith("/v1/messages") else 422
+        assert response.status_code == expected
         settings.auth.allow_unauthenticated_inference = True
         # An empty payload reaches request validation only after auth succeeds.
-        assert client.post(path, json={}).status_code == 422
+        assert client.post(path, json={}).status_code == expected
 
     @pytest.mark.parametrize(
         "method,path",
@@ -770,6 +773,69 @@ class TestUnauthenticatedInference:
         assert client.post("/v1/web/search", json={"query": "example"}).json()["ok"]
         search.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        "auth_off,origin,key,status",
+        [
+            (False, "https://other.example", None, 401),
+            (False, "https://other.example", "management-key", 200),
+            (False, "http://studio.local:8000", None, 401),
+            (False, None, None, 200),
+            (True, "https://studio.local", None, 401),
+            (True, "https://studio.local", "management-key", 200),
+        ],
+    )
+    def test_tool_routes_require_key_from_other_sites(
+        self, configured_server, monkeypatch, auth_off, origin, key, status
+    ):
+        server, settings = configured_server
+        if auth_off:
+            settings.auth.allow_unauthenticated_inference = False
+            settings.auth.skip_api_key_verification = True
+            monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        result = SimpleNamespace(
+            tool_name="example", content=[], is_error=False, error_message=None
+        )
+        manager = SimpleNamespace(execute_tool=AsyncMock(return_value=result))
+        monkeypatch.setattr(mcp_routes, "_get_mcp_manager", lambda: manager)
+        found = AsyncMock(return_value={"ok": True})
+        monkeypatch.setattr(websearch_routes, "run_web_search", found)
+        monkeypatch.setattr(websearch_routes, "run_fetch_url", found)
+        headers = {"Host": "studio.local:8000"}
+        if origin:
+            headers["Origin"] = origin
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        client = TestClient(server.app, headers=headers)
+        for path, payload in (
+            ("/v1/mcp/execute", {"tool_name": "example", "arguments": {}}),
+            ("/v1/web/search", {"query": "example"}),
+            ("/v1/web/fetch", {"url": "https://example.com/"}),
+        ):
+            assert client.post(path, json=payload).status_code == status
+
+    def test_realtime_audio_requires_key_from_other_sites(
+        self, configured_server, monkeypatch
+    ):
+        server, settings = configured_server
+        page = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            url=URL("ws://127.0.0.1:8000/v1/realtime"),
+            headers={"origin": "https://other.example"},
+        )
+        native = SimpleNamespace(url=URL("ws://studio.local:8000"), headers={})
+        assert _verify_ws_api_key(page, None) is False
+        assert _verify_ws_api_key(page, "management-key") is True
+        assert _verify_ws_api_key(native, None) is True
+
+        settings.auth.allow_unauthenticated_inference = False
+        settings.auth.skip_api_key_verification = True
+        assert _verify_ws_api_key(page, None) is False
+        assert _verify_ws_api_key(page, "management-key") is True
+
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        assert _verify_ws_api_key(page, None) is False
+        assert _verify_ws_api_key(native, None) is True
+
     def test_stored_responses_can_be_read_and_deleted(
         self, configured_server, monkeypatch
     ):
@@ -808,7 +874,9 @@ class TestApiKeyLockout:
         monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
         monkeypatch.setattr(auth, "_web_ui_enabled", True)
         client = TestClient(server.app)
-        ws_client = SimpleNamespace(client=SimpleNamespace(host="testclient"))
+        ws_client = SimpleNamespace(
+            client=SimpleNamespace(host="testclient"), headers={}
+        )
         wrong = {"Authorization": "Bearer wrong-key"}
         good = {"Authorization": "Bearer management-key"}
 
@@ -862,68 +930,31 @@ class TestApiKeyLockout:
         same_host = SimpleNamespace(
             client=SimpleNamespace(host="192.168.1.30"),
             scope={"server": ("192.168.1.30", 8000)},
+            url=SimpleNamespace(hostname="192.168.1.30"),
+            headers={},
         )
         for local in (_LOOPBACK_CLIENT, same_host):
             for _ in range(3 * auth.KEY_FAILURES_PER_LOCKOUT):
                 assert auth.check_api_key(local, lambda: False) is False
 
+    def test_pages_from_other_sites_share_one_budget(self):
+        def loopback(url, headers):
+            return SimpleNamespace(
+                client=SimpleNamespace(host="127.0.0.1"),
+                scope={"server": ("127.0.0.1", 8000)},
+                url=URL(url),
+                headers=headers,
+            )
 
-HEADLESS_PROBE = textwrap.dedent("""
-    import json
-    import sys
-    from pathlib import Path
-
-    from fastapi.testclient import TestClient
-
-    from omlx import server
-    from omlx.admin import auth
-    from omlx.admin import routes as admin_routes
-    from omlx.settings import GlobalSettings
-
-    settings = GlobalSettings(base_path=Path(sys.argv[1]))
-    settings.auth.api_key = "main-key-1234"
-    server._server_state.global_settings = settings
-    server._server_state.api_key = "main-key-1234"
-    server._server_state.bind_host = "127.0.0.1"
-    auth._get_global_settings = lambda: settings
-    admin_routes._get_global_settings = lambda: settings
-
-    client = TestClient(server.app, follow_redirects=False)
-    html = {"Accept": "text/html"}
-    status = {
-        "login_page": client.get("/admin", headers=html).status_code,
-        "dashboard": client.get("/admin/dashboard", headers=html).status_code,
-        "static": client.get("/admin/static/favicon.svg").status_code,
-        "auto_login": client.get(
-            "/admin/auto-login", params={"key": "main-key-1234"}
-        ).status_code,
-        "api_html_no_session": client.get(
-            "/admin/api/global-settings", headers=html
-        ).status_code,
-    }
-    client.post("/admin/api/login", json={"api_key": "main-key-1234"})
-    status["api_with_session"] = client.get("/admin/api/global-settings").status_code
-    print(json.dumps(status))
-    """)
-
-
-def test_headless_serves_admin_api_without_pages(tmp_path):
-    env = {**os.environ, "OMLX_HEADLESS": "1", "HOME": str(tmp_path)}
-    env["OMLX_BASE_PATH"] = str(tmp_path / "base")
-    result = subprocess.run(
-        [sys.executable, "-c", HEADLESS_PROBE, str(tmp_path / "base")],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-    status = json.loads(result.stdout.strip().splitlines()[-1])
-    assert status == {
-        "login_page": 404,
-        "dashboard": 404,
-        "static": 404,
-        "auto_login": 404,
-        "api_html_no_session": 401,
-        "api_with_session": 200,
-    }
+        other_site = loopback(
+            "http://127.0.0.1:8000/v1/models", {"origin": "https://attacker.example"}
+        )
+        rebinding = loopback("http://attacker.example:8000/v1/models", {})
+        own_socket = loopback(
+            "ws://127.0.0.1:8000/v1/audio/realtime", {"origin": "http://127.0.0.1:8000"}
+        )
+        for _ in range(auth.KEY_FAILURES_PER_LOCKOUT):
+            assert auth.check_api_key(other_site, lambda: False) is False
+        with pytest.raises(auth.KeyLockout):
+            auth.check_api_key(rebinding, lambda: pytest.fail("key compared"))
+        assert auth.check_api_key(own_socket, lambda: True) is True

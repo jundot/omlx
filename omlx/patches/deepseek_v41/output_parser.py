@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Request-local V4.1 DSML framing with opaque reasoning content."""
 
+import re
 from contextlib import suppress
 
 from ...adapter.output_parser import (
@@ -11,10 +12,13 @@ from ...adapter.output_parser import (
 )
 from .tool_parser import parse_tool_call, tool_call_end, tool_call_start
 
+_REPEATED_OPENERS_RE = re.compile(r"(?:\s*<｜DSML｜ (?:calls|invoke)>)+")
+
 
 class DeepSeekV41OutputParserSession:
-    def __init__(self, tokenizer, model_path=None):
+    def __init__(self, tokenizer, model_path=None, tools=None):
         self._tokenizer = tokenizer
+        self._tools = tools
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
         if self._detokenizer is not None:
             self._detokenizer.reset()
@@ -53,6 +57,16 @@ class DeepSeekV41OutputParserSession:
                 try:
                     calls = parse_tool_call(block[len(tool_call_start) : end])
                 except (ValueError, AssertionError):
+                    repeated = _REPEATED_OPENERS_RE.match(block, len(tool_call_start))
+                    may_end = (
+                        self._tools and repeated and not self._buffer[cutoff:].strip()
+                    )
+                    if may_end and not final:
+                        break
+                    if may_end and self._ended_by_eos:
+                        with suppress(ValueError, AssertionError, RecursionError):
+                            self._calls = parse_tool_call(block[repeated.end() : end])
+                            break
                     # An invalid envelope cannot terminate the assistant turn.
                     output.append(block)
                     self._buffer = self._buffer[cutoff:]

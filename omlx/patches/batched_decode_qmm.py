@@ -11,7 +11,8 @@ rows too.
 Only (rows, 1, K) inputs with at least ``MIN_ROWS`` rows are routed, and only
 while no speculative verify or one-row exactness mode is armed. Those modes
 own their (rows, 1, K) calls. Prefill chunks and single-request decode keep
-their paths. On GPUs with the NAX tensor unit, mma stops at 16 rows.
+their paths. On GPUs with the NAX tensor unit, stock takes the shapes its own
+few-row kernel serves.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ logger = logging.getLogger(__name__)
 # On M3 Ultra sg8 is slower than stock qmv_wide at four decode rows.
 MIN_ROWS = 6
 # vk takes the 6-row layers sg8 cannot read (8-bit), which mma starts above.
-_ROUTES = ("sg8", "mma", "m1_mma", "vk")
+_ROUTES = ("sg8", "matrix_rows", "mma", "m1_mma", "vk")
 
 _PATCHED = False
 _ENABLED = False
@@ -41,7 +42,14 @@ _CHECKED: dict[tuple, bool] = {}
 
 @functools.lru_cache(maxsize=1024)
 def _route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
+    if qwen35_verify_qmm.stock_qmv_nax(K, N, bits):
+        return None
     route = qwen35_verify_qmm._verify_route(rows, K, N, bits, group_size, dtype)
+    # Decode rows keep mma; the skinny kernel is measured on verify rows only.
+    if route == "skinny" and qwen35_verify_qmm.mma_eligible(
+        rows, K, N, bits, group_size, dtype
+    ):
+        return "mma"
     return route if route in _ROUTES else None
 
 
@@ -85,14 +93,16 @@ def apply_batched_decode_qmm_patch() -> bool:
             # Kernel build and launch errors surface at eval time.
             try:
                 mx.eval(y)
-            except Exception:
-                logger.warning(
-                    "Batched decode %s kernel failed for %s; using stock qmm",
-                    route,
-                    key[1:],
-                    exc_info=True,
-                )
-                _CHECKED[key] = False
+            except Exception as exc:
+                # mlx: the arrays of a function being compiled cannot be evaluated.
+                if "function transformations" not in str(exc):
+                    logger.warning(
+                        "Batched decode %s kernel failed for %s; using stock qmm",
+                        route,
+                        key[1:],
+                        exc_info=True,
+                    )
+                    _CHECKED[key] = False
                 return orig_call(self, x)
             _CHECKED[key] = True
         if hasattr(self, "bias"):

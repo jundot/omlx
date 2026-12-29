@@ -24,6 +24,8 @@ import pytest
 
 from omlx.api.grammar import GRAMMAR_CACHE_LIMIT_BYTES
 from omlx.engine.base import BaseEngine, BaseNonStreamingEngine, GenerationOutput
+from omlx.engine.batched import BatchedEngine
+from omlx.model_settings import ModelSettings
 
 
 class FakeStreamingCore:
@@ -311,7 +313,9 @@ class TestBatchedEngineInitialization:
         engine._engine.stop = AsyncMock()
         engine._engine.engine = inner_engine
         engine._model = object()
+        engine._lora_switch = object()
         engine._tokenizer = object()
+        engine._prefix_tokens = object()
         engine._grammar_compiler = object()
         engine._grammar_compiler_init_attempted = True
         engine._loaded = True
@@ -320,7 +324,9 @@ class TestBatchedEngineInitialization:
 
         assert engine._engine is None
         assert engine._model is None
+        assert engine._lora_switch is None
         assert engine._tokenizer is None
+        assert engine._prefix_tokens is None
         assert engine._grammar_compiler is None
         assert engine._grammar_compiler_init_attempted is False
         assert engine._loaded is False
@@ -1509,13 +1515,14 @@ class TestGrammarCompilerLazyInit:
         engine = BatchedEngine(model_name="test-model")
         engine._model = SimpleNamespace(config={"model_type": "k2_horizon"})
         engine._tokenizer = object()
+        engine._engine = MagicMock()
 
         sentinel = object()
         calls: list[int] = []
         results: list[Any] = []
         start = threading.Barrier(8)
 
-        def fake_create(tokenizer, model, cache_limit_bytes=-1):
+        def fake_create(tokenizer, model, **kwargs):
             calls.append(1)
             time.sleep(0.05)
             return sentinel
@@ -1545,8 +1552,45 @@ class TestGrammarCompilerLazyInit:
         engine = BatchedEngine(model_name="test-model")
         engine._model = SimpleNamespace(config={"model_type": model_type})
         engine._tokenizer = object()
+        engine._engine = MagicMock()
+        stop_tokens = engine._engine.engine.scheduler._get_stop_tokens.return_value
 
         with patch("omlx.api.grammar.create_grammar_compiler") as create:
             assert engine.grammar_compiler is create.return_value
 
-        assert create.call_args.kwargs == {"cache_limit_bytes": limit}
+        assert create.call_args.kwargs == {
+            "stop_token_ids": stop_tokens,
+            "cache_limit_bytes": limit,
+        }
+
+
+class TestBatchedEngineA8ModelGuard:
+    @pytest.mark.asyncio
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self):
+        engine = BatchedEngine(
+            model_name="test-model",
+            model_settings=ModelSettings(a8_prefill_enabled=True),
+        )
+        model = SimpleNamespace(config={"model_type": "hy_v4_flash"})
+        with (
+            patch("omlx.engine.batched.get_tokenizer_config", return_value={}),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=(model, object()),
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch(
+                "omlx.engine.batched.ane_prefill_backend",
+                side_effect=InterruptedError,
+            ),
+            patch("omlx.engine_core.get_mlx_executor", return_value=None),
+            pytest.raises(InterruptedError),
+        ):
+            await engine.start()
+
+        apply_a8.assert_not_called()

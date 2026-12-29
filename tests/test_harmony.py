@@ -354,6 +354,19 @@ class TestParseToolCallsFromTokens:
         assert analysis_text == ""
         assert isinstance(tool_calls, list)
 
+    def test_extracts_first_message_tool_call_with_recipient(self, encoding):
+        tokens = encoding.encode(
+            "<|channel|>commentary to=functions.centerMap <|constrain|>json"
+            '<|message|>{"lat":41.9786,"lon":-87.9048}<|call|>',
+            allowed_special="all",
+        )
+        output_text, analysis_text, tool_calls = parse_tool_calls_from_tokens(
+            tokens, prepend_start=True
+        )
+        assert tool_calls == [
+            {"name": "centerMap", "arguments": '{"lat":41.9786,"lon":-87.9048}'}
+        ]
+
     def test_extracts_final_text(self, encoding):
         """Extracts text from final channel."""
         tokens = encoding.encode(

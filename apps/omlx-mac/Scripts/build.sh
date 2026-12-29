@@ -110,7 +110,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$PROJECT_DIR/../.." && pwd)"
 PACKAGING_DIR="$REPO_ROOT/packaging"
 # Every native package setup.py builds; keep in sync with its ext_modules.
-CUSTOM_KERNEL_NAMES=(attention lowbit quant_matmul sparse_index)
+CUSTOM_KERNEL_NAMES=(attention lowbit oqh quant_matmul sparse_index)
 CUSTOM_KERNEL_DIRS=()
 for _kernel in "${CUSTOM_KERNEL_NAMES[@]}"; do
     CUSTOM_KERNEL_DIRS+=("$REPO_ROOT/omlx/custom_kernels/$_kernel")
@@ -577,6 +577,7 @@ ok "  + cpython-3.11"
 
 log "Copying framework-mlx-base from donor (~1 GB)…"
 ditto "$DONOR_LAYERS/framework-mlx-base" "$PYTHON_DIR/framework-mlx-base"
+rm -f "$PYTHON_DIR/framework-mlx-base/lib/python3.11/site-packages/sitecustomize.py"
 ok "  + framework-mlx-base"
 
 if [ -d "$DONOR_LAYERS/__venvstacks__" ]; then
@@ -656,6 +657,7 @@ MLX_SITE="$PYROOT/framework-mlx-base/lib/python3.11/site-packages"
 
 export PYTHONHOME="$CPYTHON"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONNOUSERSITE=1
 if [ -n "${PYTHONPATH:-}" ]; then
     export PYTHONPATH="$RESOURCES:$MLX_SITE:$PYTHONPATH"
 else
@@ -692,6 +694,7 @@ MLX_SITE="$PYROOT/framework-mlx-base/lib/python3.11/site-packages"
 
 export PYTHONHOME="$CPYTHON"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONNOUSERSITE=1
 if [ -n "${PYTHONPATH:-}" ]; then
     export PYTHONPATH="$RESOURCES:$MLX_SITE:$PYTHONPATH"
 else
@@ -756,6 +759,13 @@ if [ -d "$ICON_BUNDLE" ] && [ -d "$XCASSETS_DIR" ]; then
     fi
     rm -rf "$ICON_TMP"
 fi
+
+log "Syncing LSMinimumSystemVersion with embedded MLX wheels..."
+MIN_MACOS_VERSION="$("$PYTHON_BIN" "$PACKAGING_DIR/build.py" \
+    --sync-min-macos-version "$INFO_PLIST" \
+    "$PYTHON_DIR/framework-mlx-base/lib/python3.11/site-packages")" \
+    || die "failed to sync LSMinimumSystemVersion."
+ok "  + LSMinimumSystemVersion ($MIN_MACOS_VERSION)"
 
 # --- Re-sign ad-hoc -------------------------------------------------------
 #

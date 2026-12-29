@@ -13,6 +13,7 @@
     --palette-neutral-200: 229 229 229;
     --palette-neutral-300: 212 212 212;
     --palette-neutral-400: 163 163 163;
+    --palette-neutral-450: 107 107 107;
     --palette-neutral-500: 115 115 115;
     --palette-neutral-600: 82 82 82;
     --palette-neutral-700: 64 64 64;
@@ -22,8 +23,8 @@
 
     /* Neutral utility channels; the dark values are in dashboard.css. */
     --text-scale-300: var(--palette-neutral-300);
-    --text-scale-400: var(--palette-neutral-500);
-    --text-scale-500: var(--palette-neutral-500);
+    --text-scale-400: var(--palette-neutral-450);
+    --text-scale-500: var(--palette-neutral-450);
     --text-scale-600: var(--palette-neutral-600);
     --text-scale-700: var(--palette-neutral-700);
     --text-scale-800: var(--palette-neutral-800);
@@ -274,6 +275,7 @@
     --btn-primary-text: rgb(var(--palette-white));
     --text-danger: rgb(var(--palette-red-500));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.1);
+    --overlay: rgb(var(--palette-black) / 0.5);
     --timeline-accent: rgb(var(--palette-blue-500));
     --focus-ring-color: rgb(var(--palette-neutral-900));
     --switch-on: rgb(var(--palette-black));
@@ -316,6 +318,7 @@
     --btn-primary-text: rgb(var(--palette-zinc-900));
     --text-danger: rgb(var(--palette-red-400));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.2);
+    --overlay: rgb(var(--palette-black) / 0.6);
     --timeline-accent: rgb(var(--palette-blue-400));
     --focus-ring-color: rgb(var(--palette-night-50));
     --switch-on: rgb(var(--palette-zinc-400));
