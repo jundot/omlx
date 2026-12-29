@@ -2319,7 +2319,9 @@ def _parse_tool_calls_impl(
         # Only a leading block is thinking; later tags are answer text.
         cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1]
     elif "<think>" in cleaned_text:
-        cleaned_text = mask_call_think_tags(cleaned_text, tokenizer, tools)
+        cleaned_text = mask_call_think_tags(
+            cleaned_text, tokenizer, tools, thinking_removed=True
+        )
         cleaned_text = re.sub(
             r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
         ).replace(_MASKED_LT, "<")
@@ -4327,7 +4329,12 @@ _MASKED_LT = "<\ue000"
 
 
 def mask_call_think_tags(
-    text: str, tokenizer: Any, tools: list | None, *, truncated: bool = False
+    text: str,
+    tokenizer: Any,
+    tools: list | None,
+    *,
+    truncated: bool = False,
+    thinking_removed: bool = False,
 ) -> str:
     """Mask the think tags that can only be argument text of a closed call.
 
@@ -4336,6 +4343,7 @@ def mask_call_think_tags(
     if not tools or not _THINK_TAG_RE.search(text):
         return text
     calls = ToolCallStreamFilter(tokenizer, tools=tools)
+    first_open = text.find("<think>")
     last_close = text.rfind("</think>")
     cache: dict[Any, Any] = {}
     parts: list[str] = []
@@ -4363,6 +4371,8 @@ def mask_call_think_tags(
         tags = list(_THINK_TAG_RE.finditer(text, index, pos))
         if not tags:
             continue
+        if tags[0][1] and not (thinking_removed or 0 <= first_open < index):
+            break
         depth = 0
         for match in tags:
             depth = max(depth - 1, 0) if match[1] else depth + 1

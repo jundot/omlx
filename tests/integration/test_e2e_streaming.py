@@ -4983,18 +4983,24 @@ _CUT_CALL = "<tool_call><function=write><parameter=content>hello"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "thought,deltas",
+    "tail,deltas",
     [
         (
-            "I forgot </parameter></function></tool_call> there.</think>",
+            "<think>I forgot </parameter></function></tool_call> there.</think>",
             ["I ", "forgot </parameter>", "</function></tool_cal", "l> there."],
         ),
-        ("Let me think again about it.", ["Le", "t me think again abo", "ut it."]),
+        (
+            "<think>Let me think again about it.",
+            ["Le", "t me think again abo", "ut it."],
+        ),
+        ("</think> I forgot </parameter></function></tool_call> there.", []),
     ],
-    ids=["quotes_closers", "never_closed"],
+    ids=["quotes_closers", "never_closed", "lone_close"],
 )
-async def test_thinking_in_cut_call_streams_as_reasoning(thought, deltas):
-    events = await _recovery_stream(f"{_CUT_CALL}<think>{thought}", chunk_size=20)
+async def test_thinking_in_cut_call_never_sends_a_call(tail, deltas):
+    events = await _recovery_stream(
+        f"{_CUT_CALL}{tail}", chunk_size=20, qwen_parser=False
+    )
 
     assert not _recovery_calls(events, "chat")
     assert [
