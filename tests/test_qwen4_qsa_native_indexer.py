@@ -26,10 +26,8 @@ def _native_available() -> bool:
 
 
 def _reference_scores(q, k, *, mask_ratio=4, mask_q_offset=2048):
-    # Native q is [B,H,M,D]; the portable QSA expression uses [B,M,H,D].
-    q_bmhd = q.transpose(0, 2, 1, 3)
-    scores = q_bmhd.astype(mx.float32) @ k.astype(mx.float32).swapaxes(-1, -2)
-    scores = mx.sum(mx.maximum(scores, 0), axis=-2) / math.sqrt(q.shape[-1])
+    scores = q.astype(mx.float32) @ k.astype(mx.float32).swapaxes(-1, -2)
+    scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(q.shape[-1])
     valid = mx.arange(k.shape[2])[None, None, :] < (
         mask_q_offset + mx.arange(q.shape[2])[None, :, None] + 1
     ) // mask_ratio

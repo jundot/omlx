@@ -72,6 +72,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from omlx._version import __version__
 
+from .adapter.gemma4 import blank_tool_call_whitespace, extract_gemma4_messages
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -241,6 +242,7 @@ from .engine_pool import (
     build_claude_tier_aliases,
 )
 from .exceptions import (
+    DecodeMemoryExceededError,
     EnginePoolError,
     InsufficientMemoryError,
     InvalidRequestError,
@@ -268,6 +270,7 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
+from .settings import create_model_dir
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 from .utils.tokenizer import resolve_vocab_size
@@ -417,6 +420,12 @@ async def verify_api_key(
     """
     if _accepts_requests_without_key():
         return True
+    return _verify_presented_key(request, credentials)
+
+
+def _verify_presented_key(
+    request: FastAPIRequest, credentials: HTTPAuthorizationCredentials | None
+) -> bool:
     if _server_state.api_key is None:
         raise HTTPException(status_code=401, detail="API key required")
 
@@ -461,13 +470,22 @@ async def verify_inference_api_key(
     return await verify_api_key(request, credentials)
 
 
+async def verify_tool_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if is_other_site_page(request):
+        return _verify_presented_key(request, credentials)
+    return await verify_inference_api_key(request, credentials)
+
+
 async def verify_mcp_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> bool:
     if _accepts_requests_without_key() and not is_local_origin(request):
-        raise HTTPException(status_code=401, detail="API key required")
-    return await verify_inference_api_key(request, credentials)
+        return _verify_presented_key(request, credentials)
+    return await verify_tool_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -842,7 +860,7 @@ from .api.websearch_routes import router as websearch_router
 from .api.websearch_routes import set_global_settings_getter as _set_websearch_settings
 
 _set_websearch_settings(lambda: _server_state.global_settings)
-app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(websearch_router, dependencies=[Depends(verify_tool_api_key)])
 
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
@@ -868,6 +886,7 @@ from .admin.auth import (
     check_api_key,
     fingerprint_key,
     is_local_origin,
+    is_other_site_page,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,
@@ -1204,6 +1223,9 @@ def _streaming_error_payload(e: Exception, context: str) -> dict:
     if isinstance(e, PrefillMemoryExceededError):
         logger.warning(f"{context} prefill rejected: {e}")
         return _prefill_memory_openai_error_body(e)
+    if isinstance(e, DecodeMemoryExceededError):
+        logger.warning(f"{context} decode memory exceeded: {e}")
+        return _decode_memory_openai_error_body(e)
     logger.error(f"Error during {context}: {e}")
     return {"error": {"message": str(e), "type": "server_error"}}
 
@@ -1280,6 +1302,40 @@ async def prefill_memory_exceeded_handler(
         if exc.limit_bytes is not None:
             content["limit_bytes"] = exc.limit_bytes
     return JSONResponse(status_code=status_code, content=content)
+
+
+def _decode_memory_error_detail(exc: DecodeMemoryExceededError) -> str:
+    return (
+        "oMLX failed this request because Metal refused an allocation "
+        f"during decode: {exc} "
+        "Retry shortly; if it recurs, free system memory or reduce "
+        "concurrent requests / context length."
+    )
+
+
+def _decode_memory_openai_error_body(
+    exc: DecodeMemoryExceededError, *, anthropic: bool = False
+) -> dict:
+    content = _openai_error_body(
+        _decode_memory_error_detail(exc), 503, code="decode_memory_exceeded"
+    )
+    content["type"] = "error"
+    content["error"]["omlx_code"] = "decode_memory_exceeded"
+    if anthropic:
+        content["error"]["type"] = "api_error"
+    return content
+
+
+@app.exception_handler(DecodeMemoryExceededError)
+async def decode_memory_exceeded_handler(
+    request: FastAPIRequest, exc: DecodeMemoryExceededError
+):
+    """Map a Metal allocation refusal during decode to HTTP 503."""
+    logger.warning("%s %s -> 503: %s", request.method, request.url.path, exc)
+    content = _decode_memory_openai_error_body(
+        exc, anthropic=_is_anthropic_route(request)
+    )
+    return JSONResponse(status_code=503, content=content)
 
 
 def _metal_compiler_daemon_down(exc: BaseException | None) -> bool:
@@ -2814,14 +2870,11 @@ def init_server(
 
     # Create directories if needed
     for md in dir_list:
-        model_path = Path(md)
-        if not model_path.exists():
-            try:
-                model_path.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
-                continue
-            logger.warning(f"Model directory created (empty): {md}")
+        try:
+            if create_model_dir(Path(md)):
+                logger.warning(f"Model directory created (empty): {md}")
+        except OSError as e:
+            logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
 
     # Create engine pool. The pool consults enforcer.get_final_ceiling()
     # for pre-load admission — wired up later in startup once the enforcer
@@ -3362,14 +3415,7 @@ async def _with_sse_keepalive(
                 try:
                     result = task.result()
                 except Exception as e:
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                        error_data = _prefill_memory_openai_error_body(e)
-                    else:
-                        logger.error(f"SSE generator error: {e}")
-                        error_data = {
-                            "error": {"message": str(e), "type": "server_error"}
-                        }
+                    error_data = _streaming_error_payload(e, "SSE generator")
                     yield f"data: {json.dumps(error_data)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
@@ -3574,6 +3620,15 @@ async def _json_response_or_keepalive(
             return JSONResponse(
                 status_code=400,
                 content=_prefill_memory_openai_error_body(e),
+                headers=headers,
+            )
+        except DecodeMemoryExceededError as e:
+            logger.warning(f"JSON keepalive decode memory exceeded (fast path): {e}")
+            return JSONResponse(
+                status_code=503,
+                content=_decode_memory_openai_error_body(
+                    e, anthropic=_is_anthropic_route(http_request)
+                ),
                 headers=headers,
             )
         return Response(content=result, media_type=media_type, headers=headers)
@@ -4274,12 +4329,19 @@ async def retrieve_model(
     raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
 
-@app.post("/v1/models/{model_id}/unload")
+def _resolve_configured_alias(model_id: str) -> str:
+    if _server_state.engine_pool.get_entry(model_id) is not None:
+        return model_id
+    return _server_state.settings_manager.get_model_id_for_alias(model_id) or model_id
+
+
+@app.post("/v1/models/{model_id:path}/unload")
 async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
+    model_id = _resolve_configured_alias(model_id)
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
@@ -4305,12 +4367,13 @@ async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     return {"status": "ok", "model_id": model_id}
 
 
-@app.post("/v1/models/{model_id}/load")
+@app.post("/v1/models/{model_id:path}/load")
 async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
+    model_id = _resolve_configured_alias(model_id)
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
@@ -5454,7 +5517,9 @@ async def create_chat_completion(
                 engine,
                 structured_outputs=structured_outputs,
                 response_format=response_format,
-                chat_template_kwargs=merged_ct_kwargs or None,
+                chat_template_kwargs=(
+                    {"enable_thinking": False} if is_partial else merged_ct_kwargs
+                ),
                 reasoning_parser=reasoning_parser,
                 tools=tools_for_template,
             )
@@ -6182,6 +6247,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+        return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
     return reasoning_parser
@@ -6242,6 +6309,8 @@ def _compile_with_structural_tag(
     tag = xgr.get_builtin_structural_tag(reasoning_parser, reasoning=reasoning)
     tag_dict = tag.model_dump()
     _allow_reasoning_opener(tag_dict)
+    if fmt["type"] == "json_schema":
+        fmt = {**fmt, "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT}
     if reasoning_parser == "harmony":
         _end_harmony_final_on_stop(tag_dict)
     # Compiling the tag without the user grammar would leave the answer
@@ -6395,7 +6464,7 @@ def _compile_grammar_for_request(
             if method == "homebrew":
                 detail = (
                     "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
+                    "Reinstall with: brew reinstall jundot/omlx/omlx --with-grammar"
                 )
             elif method == "dmg":
                 # DMG bundles xgrammar with a torch stub; reaching this
@@ -7955,7 +8024,7 @@ async def stream_anthropic_messages(
                                 index=block_index, text=content_delta
                             )
 
-            if output.finished:
+            if output.finished and output.finish_reason != "error":
                 break
     except Exception as e:
         if isinstance(e, PrefillMemoryExceededError):
@@ -7967,6 +8036,9 @@ async def stream_anthropic_messages(
             yield create_error_event(
                 "invalid_request_error", _prefill_memory_error_detail(e)
             )
+        elif isinstance(e, DecodeMemoryExceededError):
+            logger.warning(f"Anthropic streaming decode memory exceeded: {e}")
+            yield create_error_event("api_error", _decode_memory_error_detail(e))
         else:
             logger.error(f"Error during Anthropic streaming: {e}")
             yield create_error_event("api_error", str(e))
@@ -9146,6 +9218,9 @@ async def create_response(
             # can reject reasoning_content, which transformers renders as thinking.
             for msg in messages:
                 msg.pop("reasoning_content", None)
+        elif getattr(engine, "message_extractor", None) is extract_gemma4_messages:
+            for msg in messages:
+                blank_tool_call_whitespace(msg)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
@@ -10022,6 +10097,12 @@ async def stream_responses_api(
             failure_error = {
                 "code": guard_body.get("omlx_code", "prefill_memory_exceeded"),
                 "message": guard_body["message"],
+            }
+        elif isinstance(e, DecodeMemoryExceededError):
+            logger.warning(f"Responses API streaming decode memory exceeded: {e}")
+            failure_error = {
+                "code": "decode_memory_exceeded",
+                "message": _decode_memory_error_detail(e),
             }
         else:
             logger.error(f"Error during Responses API streaming: {e}")

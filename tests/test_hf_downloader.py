@@ -1702,6 +1702,50 @@ class TestHFDownloaderRoutes:
         await downloader.shutdown()
 
     @pytest.mark.asyncio
+    async def test_delete_checkpoint_skips_unreadable_model_root(
+        self, tmp_path, monkeypatch
+    ):
+        unreadable = tmp_path / "unreadable"
+        readable = tmp_path / "readable"
+        for root in (unreadable, readable):
+            for variant in ("12GB", "16GB"):
+                folder = root / "owner" / "bundle" / variant
+                _write(folder / "model.safetensors", 128)
+                (folder / "config.json").write_text('{"model_type": "llama"}')
+
+        original_exists = Path.exists
+
+        def fake_exists(path):
+            if path == unreadable:
+                raise PermissionError("Operation not permitted")
+            return original_exists(path)
+
+        monkeypatch.setattr(Path, "exists", fake_exists)
+        monkeypatch.setattr(
+            admin_routes,
+            "_get_global_settings",
+            lambda: SimpleNamespace(
+                get_effective_model_dirs=lambda: [unreadable, readable]
+            ),
+        )
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: None)
+        monkeypatch.setattr(admin_routes, "_hf_downloader", None)
+
+        rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+        assert {row["path"] for row in rows} == {
+            str(readable / "owner/bundle/12GB"),
+            str(readable / "owner/bundle/16GB"),
+        }
+        result = await admin_routes.delete_hf_model(
+            "owner--bundle--12GB", is_admin=True
+        )
+
+        assert result["success"] is True
+        assert not (readable / "owner/bundle/12GB").exists()
+        assert (readable / "owner/bundle/16GB/model.safetensors").stat().st_size == 128
+        assert (unreadable / "owner/bundle/12GB/model.safetensors").stat().st_size == 128
+
+    @pytest.mark.asyncio
     async def test_delete_model_organized_drops_empty_org_folder(self, tmp_path):
         """Deleting the last model in an org folder should drop the empty org dir."""
         from omlx.admin.routes import delete_hf_model
@@ -4245,6 +4289,7 @@ class TestXetHTTPFallback:
         monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
         hub_chunk = hub_constants.DOWNLOAD_CHUNK_SIZE
         monkeypatch.setattr(hub_constants, "DOWNLOAD_CHUNK_SIZE", hub_chunk)
+        monkeypatch.setattr(hub_constants, "MAX_HTTP_DOWNLOAD_SIZE", 1)
         payload = b"x" * hub_chunk
         response = httpx.Response(
             200, content=payload, request=httpx.Request("GET", "https://hub.test/f")

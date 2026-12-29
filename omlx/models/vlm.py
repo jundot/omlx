@@ -148,6 +148,7 @@ class VLMModelAdapter(nn.Module):
         self._qwen4_step_text_positions = False
         # Full prompt ids for the next prefill call (see bind_prefill_prompt_ids).
         self._prefill_prompt_ids: Optional[List[int]] = None
+        self.suppress_token_ids: tuple[int, ...] = ()
 
     def release_resources(self) -> None:
         """Drop references to VLM-owned MLX arrays before engine teardown reclaim."""
@@ -587,6 +588,11 @@ class VLMModelAdapter(nn.Module):
             0,
         )
 
+    @property
+    def prefills_last_token(self) -> bool:
+        """Whether a prefill may run the last prompt token and return its scores."""
+        return getattr(self._language_model, "prefills_last_token", False)
+
     def prefetch_ple(self, next_ids: mx.array, current_ids: mx.array) -> None:
         """Forward the prompt loop's next-chunk notice to a language model that gathers ahead."""
         hook = getattr(self._language_model, "prefetch_ple", None)
@@ -598,6 +604,11 @@ class VLMModelAdapter(nn.Module):
         hook = getattr(self._language_model, "prefetch_engram", None)
         if hook is not None:
             hook(next_ids, current_ids, cache=cache)
+
+    @property
+    def bounds_prefill_pool(self) -> bool:
+        """Whether a prefill forward caps the buffer pool it fills."""
+        return getattr(self._language_model, "bounds_prefill_pool", False) is True
 
     def ple_gathers_ahead(self) -> bool:
         """Whether the language model gathers PLE rows one prefill chunk ahead."""
@@ -775,6 +786,13 @@ class VLMModelAdapter(nn.Module):
                     self._vlm_model._set_position_state(input_ids)
                 result = self._language_model(input_ids, cache=cache, **kwargs)
 
+        if self.suppress_token_ids and not skip_lm_head:
+            logits = (
+                result[0]
+                if isinstance(result, tuple)
+                else getattr(result, "logits", result)
+            )
+            logits[..., list(self.suppress_token_ids)] = -mx.inf
         if return_hidden and hasattr(result, "logits"):
             return result
         if hasattr(result, "logits"):

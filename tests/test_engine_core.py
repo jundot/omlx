@@ -17,7 +17,6 @@ import concurrent.futures
 import threading
 import time
 import weakref
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +32,7 @@ from omlx.engine_core import (
     _raise_request_output_error,
 )
 from omlx.exceptions import (
+    DecodeMemoryExceededError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
@@ -2217,7 +2217,7 @@ class TestStepBurst:
             engine.close()
 
     def _run_timed_burst(
-        self, engine, durations, outputs=None, chunk_steps=(), prefilling=False
+        self, engine, durations, outputs=None, chunk_steps=()
     ):
         """Run one burst where step i takes durations[i] seconds."""
         clock = [100.0]
@@ -2234,7 +2234,6 @@ class TestStepBurst:
 
         engine.scheduler.step = MagicMock(side_effect=step)
         engine.scheduler.has_requests = MagicMock(return_value=True)
-        engine.scheduler.prefilling = deque([object()] if prefilling else [])
         with patch("omlx.engine_core.time.monotonic", side_effect=lambda: clock[0]):
             return engine._step_burst()
 
@@ -2253,21 +2252,12 @@ class TestStepBurst:
         """Only a chunk that alone spends the budget ends the burst (#5148)."""
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
         try:
-            outs = self._run_timed_burst(
-                engine, durations, chunk_steps=chunk_steps, prefilling=True
-            )
+            outs = self._run_timed_burst(engine, durations, chunk_steps=chunk_steps)
             assert len(outs) == expected_steps
         finally:
             engine.close()
 
-    @pytest.mark.parametrize(
-        ("prefilling", "expected_steps"),
-        [(True, 1), (False, 4)],
-        ids=["prefill_in_flight", "no_prefill"],
-    )
-    def test_finished_request_ends_burst_while_prefilling(
-        self, mock_model, mock_tokenizer, prefilling, expected_steps
-    ):
+    def test_finished_request_ends_burst(self, mock_model, mock_tokenizer):
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
         finished = SchedulerOutput(
             has_work=True,
@@ -2275,12 +2265,22 @@ class TestStepBurst:
             finished_request_ids={"a"},
         )
         try:
-            outs = self._run_timed_burst(
-                engine, [0.01] * 4, [finished, None, None, None], prefilling=prefilling
-            )
-            assert outs[0] is finished
-            assert len(outs) == expected_steps
+            outs = self._run_timed_burst(engine, [0.01] * 4, [finished, None, None, None])
+            assert outs == [finished]
         finally:
+            engine.close()
+
+    def test_call_waiting_for_the_engine_thread_ends_burst(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
+        busy = threading.Event()
+        try:
+            engine._mlx_executor.submit(busy.wait)
+            engine._mlx_executor.submit(int)
+            assert len(self._run_timed_burst(engine, [0.01] * 4)) == 1
+        finally:
+            busy.set()
             engine.close()
 
     def test_budget_zero_disables_bursting(self, mock_model, mock_tokenizer):
@@ -2389,6 +2389,27 @@ class TestStepBurst:
             assert collectors["b"].get_nowait().error == "QSA boom"
             assert engine._output_collectors["c"].get_nowait() is None
             assert failed_step_refs[0]() is None
+        finally:
+            await engine.stop()
+            engine.close()
+
+    @pytest.mark.asyncio
+    async def test_metal_allocation_refusal_raises_typed_error(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=1)
+        engine._output_collectors["a"] = RequestOutputCollector()
+        message = "[metal::malloc] Resource limit (499000) exceeded."
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=RuntimeError(message))
+            engine.scheduler.has_requests = lambda: engine.scheduler.step.call_count < 1
+            engine.scheduler.fail_all_requests = MagicMock(return_value=["a"])
+            await engine.start()
+            with pytest.raises(DecodeMemoryExceededError) as exc:
+                async for _ in engine.stream_outputs("a", timeout=3.0):
+                    pass
+            assert str(exc.value) == message
         finally:
             await engine.stop()
             engine.close()
