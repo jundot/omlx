@@ -15,6 +15,7 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
+from ..moe_verify_gather import MAX_ROWS, gather_qmv, pair_order, supported
 from .config import TextConfig
 from .kernels import (
     a8_or_none,
@@ -134,6 +135,15 @@ class SwitchClampedReLU2MLP(nn.Module):
                 x, indices, w.weight, w.scales, (w.group_size, w.bits, w.mode)
             )
         )
+        if (
+            not fused
+            and not self.training
+            and 1 < x.shape[0] * x.shape[1] <= MAX_ROWS
+            and mx.default_device() == mx.gpu
+            and supported(w, x.dtype)
+            and supported(self.w2, x.dtype)
+        ):
+            return self._affine_rows(x, indices, scores if weighted_sum else None)
         do_sort = not fused and _sort_experts(indices)
         idx = indices
         inv_order = None
@@ -181,6 +191,22 @@ class SwitchClampedReLU2MLP(nn.Module):
         if weighted_sum:
             return _combine_experts(y, scores)
         return y
+
+
+    def _affine_rows(self, x, indices, scores):
+        routes = indices.reshape(-1)
+        order = pair_order(routes)
+        h = gather_qmv(
+            self.w1, x.reshape(-1, x.shape[-1]), routes, indices.shape[-1], order
+        )
+        h = clamped_relu2(h, self.clamp_scale)
+        y = gather_qmv(self.w2, h, routes, 1, order)
+        if scores is None:
+            return y.reshape(*indices.shape, -1)
+        if _sort_experts(indices) and _can_sum_routes(y, indices):
+            identity = mx.arange(routes.size, dtype=mx.uint32)
+            return quant_fast.moe_weighted_sum(y[:, None], identity, scores)
+        return _combine_experts(y.reshape(*indices.shape, -1), scores)
 
 
 class WideResidualReadout(nn.Module):
