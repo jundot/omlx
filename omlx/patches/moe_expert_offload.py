@@ -1431,7 +1431,19 @@ def apply_moe_expert_offload(
         return 0
 
     staging_sizes = Counter()
+    trellis = trellis_offload.is_trellis(config)
     if kind == "mistral_large5":
+        lm = model.language_model
+        for layer in lm.model.layers:
+            if isinstance(layer.self_attn, MistralGDPAttention):
+                layer.self_attn.offloaded_prefill = True
+        if mtp_resident:
+            # mlx: async_eval is illegal inside the captured verify graph.
+            lm._omlx_mtp_row_exact_verify = True
+            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
+            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
+            lm._omlx_mtp_greedy_coarse = True
+    if kind == "mistral_large5" and not trellis:
         count, layout = mistral_expert_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         capacities = _mistral_capacities(layout, count, capacity, minimum)
@@ -1446,20 +1458,11 @@ def apply_moe_expert_offload(
                     plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
                 )
         _configure_staging(store, staging_sizes)
-        lm = model.language_model
-        if mtp_resident:
-            lm._omlx_mtp_row_exact_verify = True
-            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
-            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
-            lm._omlx_mtp_greedy_coarse = True
-        for layer in lm.model.layers:
-            if isinstance(layer.self_attn, MistralGDPAttention):
-                layer.self_attn.offloaded_prefill = True
         return len(layout)
 
     layout = {}
     wrapped = 0
-    if trellis_offload.is_trellis(config):
+    if trellis:
         count, layout = oqh_switch_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         modules = dict(model.named_modules())
@@ -1612,9 +1615,9 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "mistral_large5" or trellis_offload.is_trellis(config):
                 inspect = (
-                    mistral_expert_layout
-                    if kind == "mistral_large5"
-                    else oqh_switch_layout
+                    oqh_switch_layout
+                    if trellis_offload.is_trellis(config)
+                    else mistral_expert_layout
                 )
                 store = CheckpointExpertStore(model_dir)
                 count, layout = inspect(config, store)
