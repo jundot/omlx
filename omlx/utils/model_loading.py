@@ -1073,10 +1073,11 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
-            mtp_head_kv_scheme=(
-                getattr(model_settings, "mtp_head_kv_scheme", "bf16")
-                if model_settings is not None
-                else "bf16"
+            mtp_head_kv_bits=(
+                int(model_settings.turboquant_kv_bits)
+                if getattr(model_settings, "turboquant_kv_enabled", False)
+                and model_settings.turboquant_kv_scheme in ("affine4", "affine8")
+                else None
             ),
         )
 

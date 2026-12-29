@@ -411,7 +411,6 @@ _UPLOADED_SETTING_FIELDS = (
     "mtp_enabled",
     "mtp_adaptive_max_depth",
     "mtp_fixed_depth",
-    "mtp_head_kv_scheme",
     "vlm_mtp_enabled",
     "vlm_mtp_draft_model",
     "vlm_mtp_draft_block_size",
@@ -490,8 +489,6 @@ def _filter_uploaded_settings(
             for prefix, family in _FAMILY_SETTING_PREFIXES.items():
                 if key.startswith(prefix) and model_type not in family:
                     del filtered[key]
-        if model_type not in QWEN4_EXP_MODEL_TYPES:
-            filtered.pop("mtp_head_kv_scheme", None)
         if oq_a8_model_supported(model_type):
             filtered["a8_prefill_enabled"] = a8_prefill_on(model_settings)
         else:

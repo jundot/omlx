@@ -177,25 +177,19 @@ def configure_qwen4_exp_runtime(
     mode: str | None = None,
     *,
     mtp_enabled: bool = False,
-    mtp_head_kv_scheme: str = "bf16",
+    mtp_head_kv_bits: int | None = None,
 ) -> str:
     """Select PLE storage and optional Lightning MTP before construction."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
-        configure_mtp_head_kv_runtime,
         configure_mtp_runtime,
         configure_ple_runtime,
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
-    resolved_head_scheme = configure_mtp_head_kv_runtime(scheme=mtp_head_kv_scheme)
-    mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
-    if mtp_runtime.enabled and resolved_head_scheme != "bf16":
-        logger.info(
-            "Qwen4-Exp MTP head K/V cache format for %s: %s",
-            model_path,
-            resolved_head_scheme,
-        )
+    mtp_runtime = configure_mtp_runtime(
+        model_path, enabled=mtp_enabled, head_kv_bits=mtp_head_kv_bits
+    )
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(
