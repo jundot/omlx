@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import os
 from concurrent.futures import wait
 
 import mlx.core as mx
@@ -10,7 +11,6 @@ from ..custom_kernels.moe_staging import load_routes
 
 INFLIGHT_BYTES = 512 * 1024 * 1024
 
-# Eviction score decay (the best setting of a replayed-trace grid).
 SCORE_DECAY = 0.7
 SCORE_DECAY_EVERY = 4
 
@@ -27,7 +27,7 @@ def expert_groups(cache, ids):
 
 
 class SlotCache:
-    """LRU slots living inside the module's own projection tensors."""
+    """Slots living inside the module's own projection tensors."""
 
     moe_offload_cache = True
 
@@ -55,20 +55,29 @@ class SlotCache:
                 lin.global_scale = mx.ones((self.capacity,), dtype=mx.float32)
                 arrays += [self.global_scales[proj], lin["global_scale"]]
             self.resident[proj] = arrays
-        self.slot_of: dict[int, int] = {}
-        self.slot_expert = [-1] * self.capacity
-        self.free = list(range(self.capacity))
-        self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
+        self._reset()
         self.score = np.zeros(self.n_experts, dtype=np.float32)
         self._calls = 0
         self.hits = self.misses = 0
         self.fetched_bytes = 0
-        self.warm = False
         self._ahead: dict[int, list] = {}
         self._writes = [(proj, field, proj) for proj in projs for field in fields[proj]]
-        self.expert_bytes = sum(
-            view.plan(src, field, 0).nbytes for _, field, src in self._writes
+        plans = self._plans(0)
+        self.expert_bytes = sum(plan.nbytes for _, plan in plans)
+        self._slabs = [(plan.fd, plan.offset, plan.nbytes) for _, plan in plans]
+        # Invariant: bytes read in place are never converted to the table's dtype.
+        self._in_place = load_routes is not None and all(
+            glu[proj][field].dtype
+            == (plan.mx_view or getattr(mx, plan.np_dtype.__name__))
+            for (proj, field, _), plan in plans
         )
+
+    def _reset(self) -> None:
+        self.slot_of: dict[int, int] = {}
+        self.slot_expert = [-1] * self.capacity
+        self.free = list(range(self.capacity))
+        self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
+        self.warm = False
 
     def ensure(self, idx: mx.array) -> None:
         if self.warm:
@@ -84,70 +93,41 @@ class SlotCache:
             (write, self.view.plan(write[2], write[1], e)) for write in self._writes
         ]
 
-    def _layout(self):
-        """One (slot table, disk slab) pair per field, in :meth:`_plans` order.
-
-        The native transport reads each expert's bytes straight into the table, so
-        a slab must be exactly the table's per-expert size.
-        """
-        return [
-            (self.glu[proj][field], (plan.fd, plan.offset, plan.nbytes))
-            for (proj, field, _), (_, plan) in zip(self._writes, self._plans(0))
-        ]
-
-    def start_reads(self, indices):
-        """Schedule this block's reads into the slot tables.
-
-        Returns ``(slots, result)``: evaluating ``slots`` performs the reads, and
-        ``result`` reports the cache state they produced. None when the native
-        transport is unavailable or cannot take the tables.
-        """
-        if load_routes is None:
-            return None
-        layout = self._layout()
-        decay = (self._calls + 1) % SCORE_DECAY_EVERY == 0
-        return load_routes(
-            mx.contiguous(indices),
-            [table for table, _ in layout],
-            [slab for _, slab in layout],
-            list(self.slot_expert),
-            list(self.free),
+    def _read_in_place(self, ids) -> bool:
+        calls = self._calls + 1
+        batch = load_routes(
+            mx.array(ids, dtype=mx.uint32),
+            [self.glu[proj][field] for proj, field, _ in self._writes],
+            self._slabs,
+            self.slot_expert,
+            self.free,
             self.score.tobytes(),
-            SCORE_DECAY if decay else 1.0,
+            1.0 if calls % SCORE_DECAY_EVERY else SCORE_DECAY,
         )
-
-    def finish_reads(self, slots, result):
-        """Adopt the state a scheduled block of reads produced. The bytes are
-        already in the tables, so this copies nothing."""
+        if batch is None:
+            return False
+        slots, result = batch
         try:
             mx.eval(slots)
             outcome = result()
-            if outcome is not None:
-                scores, hits, misses, update, error = outcome
-                if update is not None:
-                    self.free, self.slot_expert, assigned, self.map = update
-                    self.slot_of = {int(e): int(s) for e, s in assigned.items()}
-                    self.warm = len(self.slot_of) == self.n_experts
-                    self._sync_global_scales()
-                self.score = np.frombuffer(scores, dtype=np.float32).copy()
+            if outcome is None:
+                raise ValueError("Invalid expert index or too many distinct experts")
+            scores, hits, misses, update, error = outcome
+            if update is not None:
+                self.free, self.slot_expert, self.slot_of, self.map = update
+                self.warm = len(self.slot_of) == self.n_experts
+                self._sync_global_scales()
         except BaseException:
-            self.reset()
+            self._reset()
             raise
-        if outcome is None:
-            raise ValueError("Invalid expert index or too many distinct experts")
-        self._calls += 1
+        self.score = np.frombuffer(scores, dtype=np.float32).copy()
+        self._calls = calls
         self.hits += hits
         self.misses += misses
         self.fetched_bytes += misses * self.expert_bytes
-
-    def reset(self) -> None:
-        """Drop every slot after a failed read: no table row is reachable."""
-        self.slot_of.clear()
-        self.slot_expert = [-1] * self.capacity
-        self.free = list(range(self.capacity))
-        self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
-        self.warm = False
-        self.release_read_ahead()
+        if error:
+            raise OSError(error, os.strerror(error))
+        return True
 
     def _sync_global_scales(self) -> None:
         if not self.global_scales:
@@ -190,32 +170,25 @@ class SlotCache:
         wait(futures)
 
     def ensure_ids(self, ids) -> None:
-        """Load missing experts, native transport first, then the shared reader.
-
-        The native reads each slab straight into its slot row; the reader path
-        converts and copies it instead. Every caller passes at most ``capacity``
-        routes, which is the whole-set bound the native enforces.
-        """
-        if len(ids):
-            batch = self.start_reads(mx.array(ids, dtype=mx.uint32))
-            if batch is not None:
-                self.finish_reads(*batch)
-                return
+        """Load missing experts into their slots, in place when the tables allow it."""
         needed = list(dict.fromkeys(int(e) for e in ids))
+        misses = [e for e in needed if e not in self.slot_of]
+        if misses and self._in_place and self._read_in_place(ids):
+            return
         np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
         self._calls += 1
         if self._calls % SCORE_DECAY_EVERY == 0:
             self.score *= SCORE_DECAY
-        misses = []
-        for e in needed:
-            if e in self.slot_of:
-                self.slot_of[e] = self.slot_of.pop(e)
-                self.hits += 1
-            else:
-                misses.append(e)
+        self.hits += len(needed) - len(misses)
         if not misses:
             return
         protected = set(needed)
+        victims = iter(
+            sorted(
+                (v for v in self.slot_of if v not in protected),
+                key=self.score.__getitem__,
+            )
+        )
         pending: dict[int, list] = {}
         store, pool, batch = self.view.reader()
         window = 0
@@ -249,7 +222,7 @@ class SlotCache:
                 if self.free:
                     slot = self.free.pop()
                 else:
-                    victim = next(v for v in self.slot_of if v not in protected)
+                    victim = next(victims)
                     slot = self.slot_of.pop(victim)
                     self.map[victim] = -1
                 for (proj, field, _), plan, raw in raws:
