@@ -10682,6 +10682,33 @@ class TestStreamedCalibration:
             if not key.startswith("language_model.lm_head."):
                 assert mx.array_equal(streamed[key], want), key
 
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_muse_glimmer_text_only_build_is_calibrated(
+        self, tmp_path, monkeypatch, stream
+    ):
+        source = tmp_path / "source"
+        _muse_glimmer_stream_source(source, hidden_size=128, intermediate_size=128)
+        tokens = (mx.arange(32).reshape(2, 16) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        out = tmp_path / "out"
+        oq.quantize_oq_streaming(
+            str(source),
+            str(out),
+            4,
+            enhanced=True,
+            text_only=True,
+            stream_calibration=stream,
+            imatrix_num_samples=2,
+            imatrix_seq_length=16,
+            imatrix_cache_path=str(tmp_path / "imatrix.npz"),
+        )
+        report = json.loads((out / "oq_imatrix_report.json").read_text())
+        # A text-only build drops the language_model. prefix the walk uses.
+        assert "model.layers.0.mlp.down_proj" in report["applied"]
+        assert not [name for name in report["missing"] if ".layers." in name]
+        assert report["refine"]["status"] == "done"
+        assert report["refine"]["tensors"] + report["refine"]["kept"] >= 16
+
     def test_resident_refine_walk_releases_finished_layers(self, tmp_path, monkeypatch):
         monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 16)
         monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "hidden_size", 512)
