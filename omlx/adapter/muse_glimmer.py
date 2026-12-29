@@ -31,6 +31,7 @@ import logging
 import re
 from typing import Any
 
+from ..api.grammar import mark_grammar_thinking_phase
 from ..api.tool_calling import _union_keyword_types
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import (
@@ -53,6 +54,12 @@ _MUSE_MARKERS = (
     _MUSE_EOT,
     _MUSE_END_OF_TEXT,
 )
+
+MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_spark"})
+
+_MUSE_ANSWER_AFTER_HEADER = f"{_MUSE_START}assistant to=user{_MUSE_MESSAGE}"
+_MUSE_DIRECT_HEADERS = (f" to=user{_MUSE_MESSAGE}", f"to=user{_MUSE_MESSAGE}")
+_MUSE_THINKING_HEADERS = (f" to=self{_MUSE_MESSAGE}", f"to=self{_MUSE_MESSAGE}")
 
 _RECIPIENT_RE = re.compile(r"\bto=([^\s<]+)")
 
@@ -404,3 +411,70 @@ class MuseGlimmerOutputParserSession:
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
         )
+
+
+def _channel(header: str) -> dict:
+    return {
+        "type": "tag",
+        "begin": header,
+        "content": {"type": "any_text", "excludes": list(_MUSE_MARKERS)},
+        "end": _MUSE_EOM,
+    }
+
+
+def _tool_calls(before: str, tools: list[dict]) -> dict:
+    def call(before: str) -> dict:
+        headers = [f"{before}to={t['function']['name']}{_MUSE_MESSAGE}" for t in tools]
+        return {
+            "type": "or",
+            "elements": [{"type": "const_string", "value": h} for h in headers],
+        }
+
+    note = _channel(f"{before}to=commentary{_MUSE_MESSAGE}")
+    noted_call = {
+        "type": "sequence",
+        "elements": [note, call(f"{_MUSE_START}assistant ")],
+    }
+    header = {"type": "or", "elements": [call(before), noted_call]}
+    return {"type": "sequence", "elements": [header, {"type": "any_text"}]}
+
+
+def compile_muse_glimmer_grammar(
+    compiler, fmt: dict, *, max_whitespace_cnt: int, tools: list[dict] | None = None
+):
+    """Compile a constrained answer inside Muse Glimmer/Spark channel framing.
+
+    Keeps the optional ``to=self`` reasoning channel open on every request
+    alongside direct ``to=user`` answers: oMLX remaps ``off``/``none`` effort
+    to ``low`` for templates without an off level, so masking ``to=self``
+    would block the model's reasoning header. A call to one of ``tools`` may
+    replace the answer, with an optional ``to=commentary`` note before it.
+    """
+    if fmt["type"] == "json_schema":
+        fmt = {
+            "type": "sequence",
+            "elements": [
+                {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
+                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+            ],
+        }
+    turns = [
+        {"type": "tag", "begin": header, "content": fmt, "end": ""}
+        for header in _MUSE_DIRECT_HEADERS
+    ]
+    answer_after = {
+        "type": "tag",
+        "begin": _MUSE_ANSWER_AFTER_HEADER,
+        "content": fmt,
+        "end": "",
+    }
+    if tools:
+        turns += [_tool_calls(" ", tools), _tool_calls("", tools)]
+        call_after = _tool_calls(f"{_MUSE_START}assistant ", tools)
+        answer_after = {"type": "or", "elements": [answer_after, call_after]}
+    for header in _MUSE_THINKING_HEADERS:
+        turns.append({"type": "sequence", "elements": [_channel(header), answer_after]})
+    compiled = compiler.compile_structural_tag(
+        {"type": "structural_tag", "format": {"type": "or", "elements": turns}}
+    )
+    return mark_grammar_thinking_phase(compiled, enabled=True, optional=True)
