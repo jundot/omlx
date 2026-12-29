@@ -22,6 +22,7 @@ from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    oq_a8_model_supported,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -578,7 +579,12 @@ class BatchedEngine(BaseEngine):
         # the patch itself falls through for anything it cannot route.
         oqh = is_oqh_checkpoint(self._model_name)
         a8_on = a8_prefill_on(self._model_settings)
-        if a8_on and not reads_a8(self._model_name, self.model_type):
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+        elif a8_on and not reads_a8(self._model_name, self.model_type):
             logger.warning("A8 prefill does not read this oQh build; it stays off")
         elif a8_on:
             try:
