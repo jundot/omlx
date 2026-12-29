@@ -3632,6 +3632,30 @@ class TestQuantizeChunked:
         assert mx.array_equal(out["model.layers.1.mlp.down_proj.weight"], packed)
         assert mx.array_equal(out["model.norm.weight"], tensors["model.norm.weight"])
 
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_refine_writer_frees_read_tensors_the_caller_dropped(self, tmp_path):
+        tensors = {}
+        for part in ("weight", "scales", "biases"):
+            tensors[f"model.layers.0.mlp.down_proj.{part}"] = mx.ones((256, 1024))
+        path = tmp_path / "model.safetensors"
+        mx.save_safetensors(str(path), tensors)
+        quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+        writer = _OQRefineWriter(
+            tmp_path, {k: path.name for k in tensors}, quantization
+        )
+        del tensors
+        mx.synchronize()
+        before = mx.get_active_memory()
+
+        parts = writer.read("model.layers.0.mlp.down_proj")
+        mx.eval(parts)
+        del parts
+        mx.synchronize()
+
+        assert mx.get_active_memory() <= before
+
     def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
         self, tmp_path
     ):
