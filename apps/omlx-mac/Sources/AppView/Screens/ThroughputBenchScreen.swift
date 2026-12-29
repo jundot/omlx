@@ -254,16 +254,6 @@ private struct ConfigurationSection: View {
                 .disabled(running)
             }
 
-            Row(label: String(localized: "bench.throughput.row.ane_alignment.label",
-                              defaultValue: "ANE-aligned prompts",
-                              comment: "Row label for aligned throughput benchmark prompts"),
-                sublabel: String(localized: "bench.throughput.row.ane_alignment.sub",
-                                 defaultValue: "Add one prompt token so PP4097 produces exactly 4,096 prefill rows. Aligned results remain local.",
-                                 comment: "Explanation of the ANE-aligned throughput benchmark option")) {
-                RowSwitch(isOn: $alignPromptToAne)
-                    .disabled(running)
-            }
-
             Row(label: String(localized: "bench.throughput.row.context_lengths.title",
                               defaultValue: "Context lengths",
                               comment: "Inline title above the prompt-length chip row"),
@@ -317,6 +307,14 @@ private struct ConfigurationSection: View {
                                              comment: "Explanation of the force mlx-lm benchmark option")) {
                             RowSwitch(isOn: $forceLmEngine)
                                 .disabled(externalEnabled)
+                        }
+                        Row(label: String(localized: "bench.throughput.advanced.ane_alignment",
+                                          defaultValue: "ANE-aligned prompts (+1 token)",
+                                          comment: "Row label for aligned throughput benchmark prompts"),
+                            sublabel: String(localized: "bench.throughput.advanced.ane_alignment_hint",
+                                             defaultValue: "Shows the top prefill speed of models with ANE acceleration on. Adds one token to each single request test, so PP4096 runs as PP4097 and fills two whole 2,048-token ANE blocks.",
+                                             comment: "Explanation of the ANE-aligned throughput benchmark option")) {
+                            RowSwitch(isOn: $alignPromptToAne)
                         }
                         Row(label: String(localized: "bench.throughput.advanced.external",
                                           defaultValue: "Use external OpenAI-compatible endpoint",

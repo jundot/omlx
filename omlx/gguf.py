@@ -79,7 +79,6 @@ _HF_MODEL_TYPES = {
     "inkling2": "inkling2_loop",
     "inkling2_loop": "inkling2_loop",
     "muse-glimmer": "muse_glimmer",
-    "nemochonk": "mistral_large5",
 }
 
 # The generated folder's files besides the links to the source files.
@@ -501,7 +500,6 @@ def derive_config(
     hf_type = _HF_MODEL_TYPES.get(arch)
     inkling = hf_type == "inkling2_loop"
     muse = hf_type == "muse_glimmer"
-    nemochonk = hf_type == "mistral_large5"
     if arch == "inkling2" and layers is not None:
         start = field("loop.core_start")
         end = field("loop.core_end")
@@ -534,7 +532,7 @@ def derive_config(
         "num_experts_per_tok": field("expert_used_count"),
         "vocab_size": field("vocab_size") if inkling else vocab_size,
     }
-    if inkling or nemochonk:
+    if inkling:
         sizes["n_routed_experts"] = sizes.pop("num_experts")
     if muse:
         sizes["intermediate_size"] = field("feed_forward_length")
@@ -556,27 +554,16 @@ def derive_config(
             "sliding_attention" if slides else "full_attention"
             for slides in pattern[:layers]
         ]
-    if nemochonk:
-        # The recurrent layers state 0 KV heads and hold no KV.
+    if arch == "nemochonk":
         kv_heads = metadata.get(f"{arch}.attention.head_count_kv")
-        if (
-            isinstance(kv_heads, list)
-            and layers is not None
-            and len(kv_heads) >= layers
-            and all(_int(count) is not None for count in kv_heads[:layers])
-        ):
+        if isinstance(kv_heads, list) and len(kv_heads) >= layers:
             kv_heads = kv_heads[:layers]
-            if kv_heads:
-                text["num_key_value_heads"] = max(kv_heads)
-            index_dim = field("attention.indexer.key_length")
-            if index_dim is not None:
-                text["index_head_dim"] = index_dim
+            text["num_key_value_heads"] = max(kv_heads)
+            text["index_head_dim"] = field("attention.indexer.key_length")
             text["layer_types"] = [
                 "full_attention" if count else "linear_attention" for count in kv_heads
             ]
-    text["model_type"] = (
-        hf_type if nemochonk else (f"{hf_type}_text" if hf_type else arch)
-    )
+    text["model_type"] = f"{hf_type}_text" if hf_type else arch
     config: dict[str, Any] = {"model_type": hf_type or arch, "text_config": text}
     if projector is not None:
         if inkling:

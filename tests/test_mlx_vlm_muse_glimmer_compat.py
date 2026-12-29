@@ -101,8 +101,11 @@ def _tiny_config():
     )
 
 
+@pytest.mark.parametrize("text_only_export", [False, True])
 @pytest.mark.parametrize("lazy", [False, True])
-def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch, lazy):
+def test_glimmer_text_only_load_preserves_logits(
+    applied, tmp_path, monkeypatch, lazy, text_only_export
+):
     import json
     from dataclasses import asdict
 
@@ -114,11 +117,20 @@ def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch,
     config = _tiny_config()
     full = Model(config)
     full.eval()
-    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
-    weights = dict(tree_flatten(full.parameters()))
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    raw = asdict(config)
+    weights = stored = dict(tree_flatten(full.parameters()))
+    if text_only_export:
+        raw["vision_config"] = None
+        stored = {
+            key.removeprefix("language_model."): value
+            for key, value in weights.items()
+            if key.startswith("language_model.")
+        }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), stored)
     monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
 
+    assert loading.is_text_only_export(str(tmp_path)) is text_only_export
     text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
     assert set(dict(tree_flatten(text.parameters()))) == {
         key for key in weights if key.startswith("language_model.")

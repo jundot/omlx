@@ -3738,6 +3738,7 @@ def _chain_next_drafts(
         else None
     )
     n = committed.shape[0]
+    narrow = _draft_candidates_kwargs(model) if draft_procs is None else {}
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
             hidden_rows,
@@ -3745,6 +3746,7 @@ def _chain_next_drafts(
             state.mtp_cache,
             return_hidden=True,
             logits_keep=1,
+            **narrow,
         )
     else:
         logits = None
@@ -3812,6 +3814,7 @@ def _chain_next_drafts(
                 tok.reshape(1, 1),
                 chain_cache,
                 return_hidden=True,
+                **narrow,
             )
         else:
             source, head_hidden = coarse.hidden(h, tok.reshape(1, 1), chain_cache)
@@ -4996,6 +4999,12 @@ def _min_p_eligible(sampler, vocab: int) -> bool:
         and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
         and getattr(sampler, "_mtp_sampling_logits", None) is not None
     )
+
+
+def _draft_candidates_kwargs(model) -> dict:
+    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
+    narrows = getattr(forward, "_omlx_draft_candidates", False)
+    return {"candidates": True} if narrows else {}
 
 
 def _min_p_support(samplers, logits):

@@ -58,7 +58,11 @@ from omlx.engine.splash import (
     stage_model,
 )
 from omlx.engine_pool import EngineEntry, EnginePool
-from omlx.exceptions import InvalidRequestError, ModelLoadingError
+from omlx.exceptions import (
+    InvalidRequestError,
+    ModelLoadingError,
+    RequestAbortedError,
+)
 from omlx.model_discovery import discover_models
 from omlx.model_settings import ModelSettings
 from omlx.prefill_progress import get_prefill_tracker
@@ -90,11 +94,12 @@ INKLING2_TEXT = {
     "head_dim": 128,
 }
 MUSE_TEXT = dict(splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"])
-NEMOCHONK_TEXT = dict(splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"])
-# Real Nano pattern: 8 full-attention blocks ('*') and 32 recurrent blocks ('M').
-NEMOCHONK_KV_HEADS = [
-    1 if layer in (3, 7, 13, 17, 23, 27, 33, 39) else 0 for layer in range(40)
-]
+NEMOCHONK_TEXT = {
+    **splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"],
+    "model_type": "mistral_large5",
+    "n_routed_experts": 512,
+}
+NEMOCHONK_TEXT.pop("num_experts")
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -533,7 +538,7 @@ class TestCompatibility:
     ):
         quant = {
             **MLX_4BIT,
-            "language_model.model.layers.1.mlp.switch_mlp.w1": {
+            "language_model.model.layers.3.mlp.switch_mlp.w1": {
                 "group_size": 32,
                 "bits": 4,
                 "mode": "mxfp4",
@@ -542,13 +547,21 @@ class TestCompatibility:
         text = {
             **NEMOCHONK_TEXT,
             "index_head_dim": 128,
-            "hybrid_layer_pattern": "MM*M" * 8 + "MMMMMMMM",
+            "hybrid_layer_pattern": (
+                "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*"
+                "EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+            ),
         }
         model = _write_model(
             tmp_path / "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp", text, quant
         )
         config = json.loads((model / "config.json").read_text())
         config["model_type"] = "mistral_large5"
+        config["vision_config"] = {
+            "model_type": "pixtral",
+            "patch_size": 14,
+            "image_size": 1540,
+        }
         (model / "config.json").write_text(json.dumps(config))
         draft_40 = _write_draft(tmp_path / "draft-40", text, target_layers=40)
         draft_72 = _write_draft(tmp_path / "draft-72", text, target_layers=72)
@@ -570,23 +583,29 @@ class TestCompatibility:
         assert target.family == "NemoChonk-Nano-95B-A7B"
         assert target.draft_path == draft_72
         assert target.max_context == target.native_context == 1048576
+        assert splash_mod.splash_has_vision(config)
 
-        # Splash 1.9.3 does not load oQh NemoChonk checkpoints.
+        snapshot = stage_model(model, REPO_ID, tmp_path / "hub")
+        assert not (snapshot / "preprocessor_config.json").exists()
+
         oqh = {**config, "omlx_oqh": {"version": 2, "tensors": {}}}
         (model / "config.json").write_text(json.dumps(oqh))
         target, reason = resolve_splash_target(model, None, [str(draft_72)])
         assert target is None and "oQh" in reason
 
-        # Mistral's raw nemochonk safetensors and Flash 422B are not matched.
-        raw = {
-            **config,
-            "model_type": "nemochonk",
-            "text_config": {**text, "model_type": "nemochonk"},
-        }
-        (model / "config.json").write_text(json.dumps(raw))
+        pruned = {**config, "text_config": {**text, "n_routed_experts": 256}}
+        (model / "config.json").write_text(json.dumps(pruned))
+        target, reason = resolve_splash_target(model, None, [str(draft_72)])
+        assert target is None and "all 512 routed experts" in reason
+
+        flat = {**text, "quantization": quant}
+        (model / "config.json").write_text(json.dumps(flat))
         assert resolve_splash_target(model, None, [str(draft_72)])[0] is None
 
-        flash = {**config, "text_config": {**text, "hidden_size": 5120}}
+        flash = {
+            **config,
+            "text_config": {**text, "hidden_size": 5632, "num_hidden_layers": 52},
+        }
         (model / "config.json").write_text(json.dumps(flash))
         assert resolve_splash_target(model, None, [str(draft_72)])[0] is None
 
@@ -962,139 +981,92 @@ class TestGguf:
         letter = vocab[0]
         assert tokenizer.encode(letter) == [0]
 
-    def test_nemochonk_gguf_discovers_and_resolves(
-        self, tmp_path, monkeypatch, launchers, write_gguf
-    ):
-        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + [
-            "<s>",
-            "</s>",
-            "123",
-            "456",
-            "567",
-        ]
+    @pytest.fixture
+    def nemochonk(self, tmp_path, monkeypatch, write_gguf):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>"]
         family = splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"]
         monkeypatch.setitem(family, "vocab_size", len(vocab))
-
-        def nemochonk_metadata(experts: int = 512) -> dict:
-            types = [1] * len(vocab)
-            types[vocab.index("<s>")] = 3
-            types[vocab.index("</s>")] = 3
-            metadata = {
-                "general.architecture": "nemochonk",
-                "tokenizer.ggml.model": "gpt2",
-                "tokenizer.ggml.pre": "tekken-num3",
-                "tokenizer.ggml.tokens": vocab,
-                "tokenizer.ggml.token_type": types,
-                "tokenizer.ggml.merges": [],
-                "tokenizer.ggml.bos_token_id": vocab.index("<s>"),
-                "tokenizer.ggml.eos_token_id": vocab.index("</s>"),
-            }
-            fields = {
-                "block_count": 40,
-                "context_length": 1048576,
-                "embedding_length": 3072,
-                "attention.head_count": 16,
-                "attention.head_count_kv": NEMOCHONK_KV_HEADS,
-                "attention.key_length": 256,
-                "attention.indexer.key_length": 128,
-                "expert_count": experts,
-                "expert_used_count": 10,
-            }
-            metadata.update({f"nemochonk.{k}": v for k, v in fields.items()})
-            return metadata
-
-        repo = tmp_path / "models" / "unsloth" / "NemoChonk-Nano-95B-A7B-Preview-GGUF"
+        metadata = {
+            key: value
+            for key, value in _qwen38_gguf(vocab).items()
+            if key.startswith("tokenizer.")
+        }
+        metadata["tokenizer.ggml.pre"] = "tekken-num3"
+        attention = {3, 7, 12, 17, 22, 27, 32, 36}
+        fields = {
+            "block_count": 41,
+            "context_length": 1048576,
+            "embedding_length": 3072,
+            "attention.head_count": 16,
+            "nextn_predict_layers": 1,
+            "attention.head_count_kv": [int(layer in attention) for layer in range(41)],
+            "attention.key_length": 256,
+            "attention.indexer.key_length": 128,
+            "expert_count": 512,
+            "expert_used_count": 10,
+        }
+        metadata.update({f"nemochonk.{key}": value for key, value in fields.items()})
+        metadata["general.architecture"] = "nemochonk"
+        source = write_gguf(tmp_path / "models" / "Nano-IQ3_XXS.gguf", metadata)
         write_gguf(
-            repo / "NemoChonk-Nano-UD-Q4_K_XL-00001-of-00002.gguf",
-            nemochonk_metadata(),
-        )
-        write_gguf(repo / "NemoChonk-Nano-UD-Q4_K_XL-00002-of-00002.gguf", {})
-        write_gguf(
-            repo / "mmproj-BF16.gguf",
+            source.with_name("mmproj-Nano-BF16.gguf"),
             {"general.architecture": "clip", "clip.projector_type": "pixtral"},
-            size=512,
         )
-        write_gguf(
-            repo / "mtp-NemoChonk-Nano-Q8_0.gguf",
-            {"general.architecture": "nemochonk"},
+        draft = _write_draft(
+            tmp_path / "draft",
+            {**NEMOCHONK_TEXT, "vocab_size": len(vocab)},
+            target_layers=72,
         )
-        write_gguf(
-            tmp_path / "models" / "NemoChonk-Nano-Pruned.gguf",
-            nemochonk_metadata(experts=256),
-        )
-        # tekken-num3 must only derive a tokenizer for nemochonk GGUFs.
-        other_meta = {
-            **nemochonk_metadata(),
-            "general.architecture": "other",
-        }
-        write_gguf(tmp_path / "models" / "Other-Tekken.gguf", other_meta)
-
         models = discover_models(tmp_path / "models", tmp_path / "gguf")
-        assert "mtp-NemoChonk-Nano-Q8_0" not in models
-        discovered = models["NemoChonk-Nano-UD-Q4_K_XL"]
-        assert discovered.config_model_type == "mistral_large5"
-        assert discovered.model_type == "vlm"
-        assert admin_routes.reasoning_levels(
-            {"config_model_type": discovered.config_model_type}
-        ) == ["low", "high", "max"]
-        assert not (Path(models["Other-Tekken"].model_path) / "tokenizer.json").exists()
+        return Path(models[source.stem].model_path), draft
 
-        folder = Path(discovered.model_path)
-        config = json.loads((folder / "config.json").read_text())
-        assert config["model_type"] == "mistral_large5"
-        assert config["text_config"]["model_type"] == "mistral_large5"
-        assert config["text_config"]["n_routed_experts"] == 512
-        assert config["text_config"]["num_key_value_heads"] == 1
-        assert config["text_config"]["index_head_dim"] == 128
-        assert config["text_config"]["layer_types"].count("full_attention") == 8
-        assert config["vision_config"] == {
-            "model_type": "clip",
-            "projector_type": "pixtral",
-        }
-
-        text = {**NEMOCHONK_TEXT, "vocab_size": len(vocab)}
-        draft_40 = _write_draft(tmp_path / "draft-40", text, target_layers=40)
-        draft_72 = _write_draft(tmp_path / "draft-72", text, target_layers=72)
-
+    def test_nemochonk_gguf_discovers_and_resolves(self, nemochonk, launchers):
+        folder, draft = nemochonk
         launchers("splash", version="1.9.2")
-        assert resolve_splash_target(folder, None, [str(draft_72)]) == (
-            None,
-            "NemoChonk-Nano-95B-A7B needs Splash 1.9.3 or later",
-        )
+        _, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == "NemoChonk-Nano-95B-A7B needs Splash 1.9.3 or later"
         launchers("splash", version="1.9.3")
-        assert resolve_splash_target(folder, None, [str(draft_40)])[0] is None
-        target, reason = resolve_splash_target(folder, None, [str(draft_72)])
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
         assert reason == ""
         assert target.family == "NemoChonk-Nano-95B-A7B"
-
-        # Splash 1.9.3 requires all 512 routed experts for NemoChonk.
-        pruned = Path(models["NemoChonk-Nano-Pruned"].model_path)
-        assert resolve_splash_target(pruned, None, [str(draft_72)])[0] is None
-
-        # tekken-num3 splits digits by threes from the right and keeps ignore_merges.
-        tokenizer = AutoTokenizer.from_pretrained(folder)
-        backend = tokenizer.backend_tokenizer
-        assert backend.normalizer is None
+        assert target.max_context == 1048576
+        config = json.loads((folder / "config.json").read_text())
+        assert splash_mod.splash_has_vision(config)
         assert (
-            json.loads((folder / "tokenizer.json").read_text())["model"][
-                "ignore_merges"
-            ]
-            is True
+            splash_mod.splash_draft_to_download(folder, None, [])
+            == "tlwu/NemoChonk-Nano-95B-A7B-DFlash2"
         )
-        pieces = backend.pre_tokenizer.pre_tokenize_str("1234567")
-        assert [piece for piece, _ in pieces] == ["1", "234", "567"]
 
-        engine = SplashEngine(
-            model_name=str(folder),
-            model_id="NemoChonk-Nano-UD-Q4_K_XL",
-            target=target,
-            hub_dir=tmp_path / "hub",
-            log_dir=tmp_path / "logs",
-            options=SplashOptions(),
+        estimate = splash_memory_estimate(folder, draft, 1, "int8", "1.9.3")
+        longer = splash_memory_estimate(folder, draft, 1025, "int8", "1.9.3")
+        assert longer - estimate == 1024 * 5216
+
+        tokenizer = AutoTokenizer.from_pretrained(folder)
+        backend = tokenizer.backend_tokenizer.pre_tokenizer
+        pieces = [piece for piece, _ in backend.pre_tokenize_str("1234567")]
+        assert pieces == ["1", "234", "567"]
+
+    @pytest.mark.parametrize(("logs", "context"), [(True, 262144), (False, None)])
+    def test_nemochonk_context_goes_to_splash_when_its_log_is_kept(
+        self, nemochonk, launchers, global_settings, logs, context
+    ):
+        global_settings.logging.save_to_disk = logs
+        folder, draft = nemochonk
+        launchers("splash", version="1.9.3")
+        pool = EnginePool()
+        entry = EngineEntry("Nano", str(folder), "llm", "batched", GIB)
+        pool._entries["Nano"] = entry
+        settings = ModelSettings(
+            external_engine="splash",
+            max_context_window=262144,
+            dflash_draft_model=str(draft),
         )
-        command = engine._serve_command(9000)
-        assert "--language-only" not in command
-        assert command[command.index("--model") + 1] == f"{engine._repo_id}:split"
+        room = splash_memory_estimate(folder, draft, 262144, "int8") - 1
+        pool._get_final_ceiling = lambda: 40 * GIB
+        pool._current_model_memory = 40 * GIB - room
+        engine = pool._external_engine_for(entry, settings, "batched")
+        assert engine._options.max_memory_bytes == room
+        assert engine._options.max_context == context
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
@@ -1456,28 +1428,6 @@ class TestStaging:
         snapshot = stage_model(model, "omlx/m", tmp_path / "hub")
 
         assert not (snapshot / "preprocessor_config.json").exists()
-
-    def test_nemochonk_vision_checkpoint_stages_without_a_qwen_processor_file(
-        self, tmp_path
-    ):
-        model = _write_model(tmp_path / "m", NEMOCHONK_TEXT)
-        config = json.loads((model / "config.json").read_text())
-        config["model_type"] = "mistral_large5"
-        config["vision_config"] = {"model_type": "pixtral", "patch_size": 14}
-        (model / "config.json").write_text(json.dumps(config))
-
-        snapshot = stage_model(model, "omlx/m", tmp_path / "hub")
-        assert not (snapshot / "preprocessor_config.json").exists()
-
-        pixtral_proc = {
-            "patch_size": {"height": 14, "width": 14},
-            "size": {"longest_edge": 1540},
-        }
-        (model / "preprocessor_config.json").write_text(json.dumps(pixtral_proc))
-        snapshot = stage_model(model, "omlx/m", tmp_path / "hub")
-        assert json.loads((snapshot / "preprocessor_config.json").read_text()) == (
-            pixtral_proc
-        )
 
     def test_optiq_layout_stages_as_splash_reads_it(self, tmp_path):
         # Splash refuses index shards outside the snapshot root and a vision
@@ -2206,42 +2156,34 @@ class TestLifecycle:
         assert "Installing" not in str(error.value)
         assert engine._process is None
 
-    async def test_start_retries_without_max_context_when_budget_cannot_hold_it(
-        self, tmp_path, lifecycle
-    ):
+    async def test_start_drops_a_context_splash_refuses(self, tmp_path, lifecycle):
         script = tmp_path / "server.py"
         script.write_text(FAKE_SERVER)
         engine = lifecycle(
-            'for arg in "$@"; do\n'
-            '  if [ "$arg" = "--max-context" ]; then\n'
-            '    echo "error: --max-context 131072 exceeds the 65536 tokens '
-            'the model and --max-memory can hold" >&2\n'
-            "    exit 1\n"
-            "  fi\n"
-            "done\n"
+            'case " $* " in *" --max-context "*)\n'
+            "  echo 'error: --max-context 262144 exceeds the 32768 tokens' >&2\n"
+            "  exit 1;;\nesac\n"
             f'exec "{sys.executable}" "{script}" "$@"\n'
         )
-        engine._options = SplashOptions(max_context=131072, max_memory_bytes=40 * GIB)
+        engine._options = SplashOptions(max_context=262144)
 
         await engine.start()
         try:
-            assert engine._options.max_context is None
-            assert engine.get_stats()["running"] is True
+            assert engine.max_context_tokens == 32768
         finally:
             await engine.stop()
 
-    async def test_start_does_not_retry_context_error_when_max_context_is_unset(
-        self, tmp_path, lifecycle
-    ):
-        calls = tmp_path / "calls"
+    async def test_other_start_failures_are_not_retried(self, tmp_path, lifecycle):
+        starts = tmp_path / "starts"
         engine = lifecycle(
-            f'echo x >> "{calls}"\n'
-            'echo "error: --max-context None exceeds limit" >&2\n'
-            "exit 1\n"
+            f'echo start >> "{starts}"\n'
+            'echo "error: --max-context 262144 needs a newer device" >&2\nexit 1\n'
         )
-        with pytest.raises(RuntimeError, match="exceeds"):
+        engine._options = SplashOptions(max_context=262144)
+
+        with pytest.raises(RuntimeError, match="needs a newer device"):
             await engine.start()
-        assert len(calls.read_text().splitlines()) == 1
+        assert starts.read_text() == "start\n"
 
     async def test_exit_during_start_without_a_log_dir_writes_no_log(
         self, tmp_path, lifecycle
@@ -2704,6 +2646,29 @@ class TestEnginePool:
         assert budgets[1:] == [budgets[0] + 7 * (108527616 + 8192 * 89)]
         assert pool._current_model_memory == budgets[1]
 
+    async def test_unload_ends_running_request(self, tmp_path):
+        received = asyncio.Event()
+
+        async def never_answer(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            received.set()
+            await reader.read()
+            writer.close()
+
+        server = await asyncio.start_server(never_answer, "127.0.0.1", 0)
+        pool, entry = _pool(tmp_path)
+        engine = entry.engine = _engine(tmp_path)
+        engine._base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        engine._client = engine._new_client()
+        request = asyncio.create_task(engine.generate("hi"))
+        await asyncio.wait_for(received.wait(), timeout=5)
+
+        await pool.request_unload(entry.model_id)
+
+        with pytest.raises(RequestAbortedError, match="is being unloaded"):
+            await asyncio.wait_for(request, timeout=5)
+        server.close()
+
     def test_runtime_signature_reloads_on_engine_change_only(self, tmp_path):
         pool, entry = _pool(tmp_path)
 
@@ -2745,54 +2710,23 @@ class TestEnginePool:
         assert rows[entry.model_id]["external_engine"] == "splash"
         assert rows["mlx"]["external_engine"] is None
 
-    @pytest.mark.parametrize("save_to_disk", [True, False])
-    def test_expert_stream_family_lets_splash_decide_context_when_logs_are_saved(
-        self, tmp_path, launchers, global_settings, save_to_disk
-    ):
-        launchers("splash", version="1.9.3")
-        global_settings.logging.save_to_disk = save_to_disk
-        global_settings.integrations.splash_max_memory_gb = 32
-        model = _write_model(tmp_path / "models" / "NemoChonk-MLX", NEMOCHONK_TEXT)
-        config = json.loads((model / "config.json").read_text())
-        config["model_type"] = "mistral_large5"
-        (model / "config.json").write_text(json.dumps(config))
-        draft = _write_draft(
-            tmp_path / "models" / "NemoChonk-DFlash2", NEMOCHONK_TEXT, target_layers=72
-        )
+    def test_mistral5_compaction_scan_skipped_for_splash(self, tmp_path):
         pool = EnginePool()
-        pool._get_final_ceiling = lambda: 0
         entry = EngineEntry(
             model_id="NemoChonk-MLX",
-            model_path=str(model),
-            model_type="llm",
-            engine_type="batched",
+            model_path=str(tmp_path / "NemoChonk-MLX"),
+            model_type="vlm",
+            engine_type="vlm",
             config_model_type="mistral_large5",
             estimated_size=60 * GIB,
-            model_context_length=1048576,
         )
         pool._entries[entry.model_id] = entry
-        pool._entries["NemoChonk-DFlash2"] = EngineEntry(
-            model_id="NemoChonk-DFlash2",
-            model_path=str(draft),
-            model_type="llm",
-            engine_type="batched",
-            estimated_size=GIB,
-            is_helper=True,
-        )
-        # Weight file larger than budget simulates an expert-streaming model.
-        with patch.object(splash_mod, "_weight_bytes", return_value=60 * GIB):
-            engine = pool._external_engine_for(
-                entry,
-                ModelSettings(external_engine="splash", max_context_window=131072),
-                "batched",
-            )
-        assert isinstance(engine, SplashEngine)
-        assert engine._options.max_context == (131072 if save_to_disk else None)
 
-        # MLX compaction scanning must be skipped when Splash serves the model.
         with (
             patch("omlx.engine_pool.is_nax_available", return_value=True),
-            patch("omlx.engine_pool.compaction_saving_bytes") as compact,
+            patch(
+                "omlx.engine_pool.compaction_saving_bytes", return_value=250
+            ) as compact,
         ):
             assert (
                 pool._mistral5_compaction_saving(
@@ -2801,6 +2735,8 @@ class TestEnginePool:
                 == 0
             )
             compact.assert_not_called()
+            assert pool._mistral5_compaction_saving(entry, ModelSettings()) == 250
+            compact.assert_called_once_with(entry.model_path)
 
 
 # -- admin API -------------------------------------------------------------------------
@@ -3336,24 +3272,23 @@ class TestMemoryEstimate:
         weights = (model / "model.safetensors").stat().st_size
         assert engine.process_memory_bytes() == weights + streamed
 
-    def test_nemochonk_kv_counts_full_layers_and_indexer_keys(self):
-        with_layer_types = {
+    def test_nemochonk_kv_counts_full_layers_from_hybrid_layer_pattern(self):
+        pattern = (
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*"
+            "EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        )
+        text = {
             **NEMOCHONK_TEXT,
             "index_head_dim": 128,
-            "layer_types": [
-                "full_attention" if count else "linear_attention"
-                for count in NEMOCHONK_KV_HEADS
-            ],
+            "hybrid_layer_pattern": pattern,
         }
-        pattern_only = {
-            **NEMOCHONK_TEXT,
-            "index_head_dim": 128,
-            "hybrid_layer_pattern": "MMM*MMM*MMMMM*MMM*MMMMM*MMM*MMMMM*MMMMM*",
-        }
-        for text in (with_layer_types, pattern_only):
-            # 8 full layers * 2 * 1 * 256 = 4096 values; int8 scales +64; indexer +8*(128+4).
-            assert splash_mod._kv_bytes_per_token(text, "int8") == 5216
-            assert splash_mod._kv_bytes_per_token(text, "bf16") == 9248
+        assert splash_mod._kv_bytes_per_token(text, "int8") == 5216
+        assert splash_mod._kv_bytes_per_token(text, "bf16") == 9248
+
+        empty_pattern = {**text, "hybrid_layer_pattern": ""}
+        assert splash_mod._kv_bytes_per_token(empty_pattern, "int8") == 40 * (
+            512 + 8 + 132
+        )
 
 
 class TestProcessMemory:
@@ -3379,10 +3314,8 @@ class TestProcessMemory:
             engine.process_memory_bytes()
             == (model / "model.safetensors").stat().st_size
         )
-
-        # When streaming experts under a smaller budget, cap the floor at the budget.
-        engine._options = SplashOptions(max_memory_bytes=512)
-        assert engine.process_memory_bytes() == 512
+        engine._options = SplashOptions(max_memory_bytes=250)
+        assert engine.process_memory_bytes() == 250
 
         engine._status = {
             "memory_actual": {"current_bytes": 5 * GIB, "peak_bytes": 6 * GIB},
@@ -3822,3 +3755,32 @@ class TestLaterSystem:
         ]
 
         assert engine.count_chat_tokens(messages) == len("<system>lead\n\nnote<user>hi")
+
+    async def test_tokenize_chat_returns_rendered_ids(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._tokenizer = SimpleNamespace(
+            apply_chat_template=lambda messages, **kwargs: list(
+                range(len(messages) + (1 if kwargs["add_generation_prompt"] else 0))
+            )
+        )
+        messages = [{"role": "user", "content": "hi"}]
+
+        assert await engine.tokenize_chat(messages) == [0, 1]
+        assert (
+            await engine.tokenize_chat(messages, add_generation_prompt=False)
+            == [0]
+        )
+
+    async def test_tokenize_chat_keeps_later_system_in_place(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._tokenizer = SimpleNamespace(
+            apply_chat_template=lambda messages, **kwargs: list(
+                "".join(f"<{m['role']}>{m['content']}" for m in messages)
+            )
+        )
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "note"},
+        ]
+
+        assert await engine.tokenize_chat(messages) == list("<user>hi<system>note")

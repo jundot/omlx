@@ -21,7 +21,7 @@ from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator, GenerationBatch
-from mlx_lm.models import qwen3, qwen3_5
+from mlx_lm.models import nanbeige, qwen3, qwen3_5
 from mlx_lm.models.cache import (
     BatchKVCache,
     BatchRotatingKVCache,
@@ -4590,6 +4590,27 @@ def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
     return model
 
 
+def _tiny_nanbeige(seed=0):
+    mx.random.seed(seed)
+    model = nanbeige.Model(
+        nanbeige.ModelArgs(
+            model_type="nanbeige",
+            hidden_size=32,
+            num_hidden_layers=3,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            rms_norm_eps=1e-6,
+            vocab_size=64,
+            max_position_embeddings=512,
+            num_loops=2,
+        )
+    )
+    mx.eval(model.parameters())
+    return model
+
+
 def _tiny_laguna(seed=0):
     """Six-layer Laguna target whose sliding window wraps within a test."""
     mx.random.seed(seed)
@@ -4752,6 +4773,40 @@ def _tiny_dflash2_params(hidden, layer_ids, block_size=4):
     }
 
 
+def test_looped_target_numbers_layers_across_passes(apply_drafter_target):
+    model = _tiny_nanbeige(seed=3)
+    inner = model.model
+    tokens = mx.array([[1, 2, 3, 4, 5]])
+    expected, h = [], inner.embed_tokens(tokens)
+    for _ in range(2):
+        for layer in inner.layers:
+            h = layer(h, "causal")
+            expected.append(h)
+        h = inner.norm(h)
+    logits = model.lm_head(h)
+
+    apply_drafter_target(model)
+    out = model(
+        tokens,
+        cache=make_prompt_cache(model),
+        return_hidden=True,
+        capture_layer_ids=[1, 3, 4],
+    )
+    assert mx.allclose(out.logits, logits, atol=1e-5).item()
+    assert len(out.hidden_states) == 4
+    for got, index in zip(out.hidden_states, (1, 3, 4, 5)):
+        assert mx.allclose(got, expected[index], atol=1e-5).item()
+
+
+def test_dflash2_counts_a_looped_target_by_executed_layers(apply_drafter_target):
+    model = _tiny_nanbeige()
+    apply_drafter_target(model)
+    _attach_tiny_dflash2(model, model, hidden=32, layer_ids=[1, 3, 5], seed=4)
+    assert model._omlx_drafter.target_layer_ids == [1, 3, 5]
+    with pytest.raises(ValueError, match="layer-count mismatch"):
+        _attach_tiny_dflash2(model, model, hidden=32, layer_ids=[0, 2], seed=4)
+
+
 def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
     config = DFlash2Config.from_dict(_tiny_dflash2_params(hidden, layer_ids))
     mx.random.seed(seed)
@@ -4768,7 +4823,7 @@ def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
     dd.attach_drafter(host, drafter)
 
 
-@pytest.mark.parametrize("make_target", [_tiny_qwen3, _tiny_laguna])
+@pytest.mark.parametrize("make_target", [_tiny_qwen3, _tiny_laguna, _tiny_nanbeige])
 def test_plain_attention_target_drafts_like_plain_decode(
     monkeypatch, apply_drafter_target, make_target
 ):
@@ -8246,6 +8301,73 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     assert state.draft_accept_lps == []
     assert state.draft_lps == []
     assert state.hist_offset == 2
+
+
+def test_chain_next_drafts_asks_for_candidates_only_without_processors():
+    class Language(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self):
+            super().__init__()
+            self.lm_head = nn.Linear(16, 1024, bias=False)
+            self.asked = []
+
+        def mtp_forward(
+            self, h, ids, cache, return_hidden=False, logits_keep=0, **kwargs
+        ):
+            self.asked.append(kwargs)
+            logits = self.lm_head(h[:, -1:]).astype(mx.float32)
+            return (logits, h) if return_hidden else logits
+
+    class Plain(Language):
+        def mtp_forward(
+            self, h, ids, cache, return_hidden=False, logits_keep=0
+        ):
+            self.asked.append({})
+            logits = self.lm_head(h[:, -1:]).astype(mx.float32)
+            return (logits, h) if return_hidden else logits
+
+    class Adapter(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self, kind=Language):
+            super().__init__()
+            self._language_model = kind()
+
+        @property
+        def asked(self):
+            return self._language_model.asked
+
+        def mtp_forward(self, h, ids, cache, return_hidden=False, **kwargs):
+            return self._language_model.mtp_forward(
+                h, ids, cache, return_hidden=return_hidden, **kwargs
+            )
+
+    Language.mtp_forward._omlx_draft_candidates = True
+    hidden = mx.random.normal((1, 2, 16), key=mx.random.key(3))
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    min_p = make_sampler(temp=1.0, min_p=0.005)
+    top_p = make_sampler(temp=1.0, top_p=0.9)
+
+    def asked(kind, sampler, processors=None):
+        lang = kind()
+        gen_batch = SimpleNamespace(
+            model=lang, samplers=[sampler], logits_processors=processors
+        )
+        state = bg._MtpState(uid=0, mtp_cache=[], depth=3)
+        bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
+        mx.eval(state.drafts)
+        assert state.drafts.shape == (3,)
+        return lang.asked
+
+    assert asked(Language, min_p) == [{"candidates": True}] * 3
+    assert asked(Adapter, min_p) == [{"candidates": True}] * 3
+    assert asked(lambda: Adapter(Plain), min_p) == [{}] * 3
+    assert asked(Language, top_p) == [{"candidates": True}] * 3
+    assert asked(Language, lambda lp: mx.argmax(lp, -1)) == [{"candidates": True}] * 3
+    assert asked(Plain, min_p) == [{}] * 3
+    shift = [[lambda tokens, logits: logits + 1.0]]
+    assert asked(Language, min_p, shift) == [{}] * 3
 
 
 def test_batch_park_verdict_outlives_its_cohort():

@@ -1,10 +1,10 @@
 # Splash engine
 
-[Splash](https://github.com/incoai/splash) runs Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next, Flint, Inkling-2-Mini, Qwen4-35B-A3B, Muse-Glimmer-1.5-30B and NemoChonk-Nano-95B-A7B (Mistral 5 Nano) on its own Metal engine with DFlash2 speculative decoding. oMLX can serve a model through Splash as an external engine instead of its in-process MLX engines, including GGUF files, which only an external engine runs. The model stays in oMLX's model list, API, dashboard and usage statistics like any other; Splash does the inference in its own process.
+[Splash](https://github.com/incoai/splash) runs Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next, Flint, Inkling-2-Mini, Qwen4-35B-A3B, Muse-Glimmer-1.5-30B and Mistral 5 Nano (NemoChonk-Nano-95B-A7B) on its own Metal engine with DFlash2 speculative decoding. oMLX can serve a model through Splash as an external engine instead of its in-process MLX engines, including GGUF files, which only an external engine runs. The model stays in oMLX's model list, API, dashboard and usage statistics like any other; Splash does the inference in its own process.
 
 ## Setup
 
-1. Install Splash 1.3.0 or later (1.4.0 or later for Flash-Next, 1.4.1 or later for Ornith-1.5-122B and Flint, 1.7.3 or later for Inkling-2-Mini, 1.7.6 or later for Qwen4-35B-A3B, 1.9.0 or later for Muse-Glimmer-1.5-30B, 1.9.3 or later for NemoChonk-Nano-95B-A7B):
+1. Install Splash 1.3.0 or later (1.4.0 or later for Flash-Next, 1.4.1 or later for Ornith-1.5-122B and Flint, 1.7.3 or later for Inkling-2-Mini, 1.7.6 or later for Qwen4-35B-A3B, 1.9.0 or later for Muse-Glimmer-1.5-30B, 1.9.3 or later for Mistral 5 Nano):
 
    | Build | Launcher | Macs | Install |
    | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Quantized checkpoints of the families Splash supports:
 - Inkling-2-Mini needs Splash 1.7.3 or later, as GGUFs (`unsloth/Inkling-2-Mini-GGUF`, with a vision projector for image input), MLX conversions such as `mlx-community/Inkling-2-Mini-4bit`, or the original mixed NVFP4/MXFP8 weights in `thinkingmachines/Inkling-2-Mini`. Its draft is `incoai/Inkling-2-Mini-DFlash2`.
 - Qwen4-35B-A3B needs Splash 1.7.6 or later, as MLX checkpoints such as `mlx-community/Qwen4-35B-A3B-4bit`, with the tokenizer files in the model folder or in the original release's `tokenizer-compat/` directory, or as GGUFs (`unsloth/Qwen4-35B-A3B-GGUF`, with a vision projector for image input). Its native context is 1,048,576 tokens, without YaRN. Its draft is `incoai/Qwen4-35B-A3B-DFlash2`.
 - Muse-Glimmer-1.5-30B needs Splash 1.9.0 or later, as the BF16 release `meta-models/Muse-Glimmer-1.5-30B`, its packed INT4 or NVFP4 checkpoints, MLX conversions such as `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`, or GGUFs (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, with a matching projector for image and video input). Its native context is 1,048,576 tokens, without YaRN. Its draft is `meta-models/Muse-Glimmer-1.5-30B-assistant`.
-- NemoChonk-Nano-95B-A7B (Mistral 5 Nano) needs Splash 1.9.3 or later, as MLX conversions using `model_type: "mistral_large5"` such as `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (excluding oQh checkpoints) or as GGUFs (`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`, `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`, with a matching Pixtral projector for image input). Its native context is 1,048,576 tokens, without YaRN. Its draft is `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`.
+- Mistral 5 Nano (NemoChonk-Nano-95B-A7B) needs Splash 1.9.3 or later, as MLX checkpoints such as `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (excluding oQh checkpoints) or GGUFs (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`, with a vision projector for image input). Its native context is 1,048,576 tokens, without YaRN. Its draft is `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`.
 - MoE GGUFs pruned to fewer routed experts than their family need Splash 1.4.1 or later, for example `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`, which keeps 256 of Flash-Next's 512 experts. The expert count must be a multiple of 8; Splash checks the rest when it loads the file. Pruned MLX checkpoints do not run on Splash.
 
 Prebuilt Splash packages (`incoai/*-Splash`) are not supported; Splash 1.3.1 replaced them with the MLX checkpoints above. The model downloader refuses them and names the MLX model that holds the same weights.
@@ -39,7 +39,7 @@ Prebuilt Splash packages (`incoai/*-Splash`) are not supported; Splash 1.3.1 rep
 
 In the model downloader, the **GGUF only** view lists GGUF repositories. Downloading one opens its file list: check the GGUF to download, and its vision projector (`mmproj-*.gguf`) is checked with it. Only the checked files are fetched, into `<model dir>/<owner>/<repo>/`.
 
-oMLX lists each GGUF in a model directory, an organization folder (`<owner>/<repo>/`, as the downloader and LM Studio lay them out) or the Hugging Face cache as its own model, named by its file, for example `Qwen3.8-27B-UD-Q4_K_M`. Split GGUFs can also be in a folder named for their variant, such as `Q2_0/Model-Q2_0-00001-of-00002.gguf`. All parts must be present; a vision projector at the repository root is paired with them. Vision projectors, imatrix files, GGUF drafts and draft subfolders are not models. For each GGUF oMLX generates a folder under `<base path>/gguf` with a `config.json` derived from the file's header and links to the file and its projectors; for the Qwen families (Qwen4 included), Flint, Inkling-2-Mini, Muse Glimmer and NemoChonk the folder also holds the tokenizer the header defines. A GGUF runs only on an external engine: it never loads in oMLX's MLX engines, and `/v1/models` lists it only while an engine can serve it. Deleting a GGUF in the model manager removes its parts, and the folder goes with its last GGUF.
+oMLX lists each GGUF in a model directory, an organization folder (`<owner>/<repo>/`, as the downloader and LM Studio lay them out) or the Hugging Face cache as its own model, named by its file, for example `Qwen3.8-27B-UD-Q4_K_M`. Split GGUFs can also be in a folder named for their variant, such as `Q2_0/Model-Q2_0-00001-of-00002.gguf`. All parts must be present; a vision projector at the repository root is paired with them. Vision projectors, imatrix files, GGUF drafts and draft subfolders are not models. For each GGUF oMLX generates a folder under `<base path>/gguf` with a `config.json` derived from the file's header and links to the file and its projectors; for the Qwen families (Qwen4 included), Flint, Inkling-2-Mini, Muse Glimmer and Mistral 5 Nano the folder also holds the tokenizer the header defines. A GGUF runs only on an external engine: it never loads in oMLX's MLX engines, and `/v1/models` lists it only while an engine can serve it. Deleting a GGUF in the model manager removes its parts, and the folder goes with its last GGUF.
 
 PLE variants such as `Q4-PLE8/` can keep their lookup table in a separately named last shard. oMLX groups the complete numbered set as one model and includes the variant name in its model ID, so `Q4-PLE4` and `Q4-PLE8` remain separate even when their body files have the same names. Pick any shard in the downloader to select the whole set and its projector.
 
@@ -57,7 +57,7 @@ Unloading the model stops the Splash process. Splash runs in its own process gro
 
 | oMLX | Splash |
 | --- | --- |
-| Model's max context window, when set | `--max-context`, at most 256K for Flint and for Qwen models before Splash 1.4.0, and up to 1,010,000 for Inkling-2-Mini and for Qwen models from Splash 1.4.0 on, and 1,048,576 for Qwen4-35B-A3B, Muse-Glimmer-1.5-30B and NemoChonk-Nano-95B-A7B. Qwen models use YaRN past 256K, which changes answers at every length. When the memory budget cannot hold it, Splash fits the context to the budget |
+| Model's max context window, when set | `--max-context`, at most 256K for Flint and for Qwen models before Splash 1.4.0, and up to 1,010,000 for Inkling-2-Mini and for Qwen models from Splash 1.4.0 on, and 1,048,576 for Qwen4-35B-A3B, Muse-Glimmer-1.5-30B and Mistral 5 Nano. Qwen models use YaRN past 256K, which changes answers at every length. When the memory budget cannot hold it, Splash fits the context to the budget |
 | Integrations → Memory limit (empty: enough for the model's context window) | `--max-memory`, never more than the oMLX memory limit leaves free |
 | Integrations → KV cache precision | `--kv-format` |
 | Integrations → Activation precision (Splash 1.6.1+) | `--activations`, `auto` included; `bf16` pins attention to bf16 on M5 and later |
@@ -66,7 +66,7 @@ Unloading the model stops the Splash process. Splash runs in its own process gro
 | Integrations → Exact cached states (Splash 1.7.0+) | on adds `--cached-states exact`, which restores a cached recurrent state bit for bit instead of from int8 codes. A state takes about four times the memory and SSD space, and the SSD cache starts cold after a switch. Models without recurrent state are unaffected |
 | Integrations → Concurrent requests (Splash 1.7.1+; Auto: Splash's default of 4) | `--max-concurrent-requests`, 1-8 before Splash 1.9.0 and 1-64 from that release on; requests beyond it wait in Splash's queue |
 | Model's LoRA adapter (Splash 1.8.1+) | `--lora`; PEFT adapters only. With an older Splash the model does not load while an adapter is set |
-| `reasoning_effort`, `enable_thinking: false` | `reasoning_effort` (`enable_thinking: false` becomes `none`); Flint and Inkling-2-Mini can still reason with thinking off |
+| `reasoning_effort`, `enable_thinking: false` | `reasoning_effort` (`enable_thinking: false` becomes `none`); Flint and Inkling-2-Mini can still reason with thinking off, and Mistral 5 Nano then uses `low` |
 | Anthropic `output_config.effort` | `reasoning_effort`, only at the levels Splash knows (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and their aliases; a numeric effort is ignored, and `thinking: disabled` or `enable_thinking: false` makes it `none` |
 | `response_format` (JSON object / JSON schema) | enforced by Splash itself, no prompt injection |
 
@@ -84,11 +84,11 @@ When the memory left under the oMLX limit cannot hold the full window (a 32 GB M
 
 After Splash starts, oMLX counts the budget Splash planned as the model's size, and the memory guard counts the Splash process's memory as oMLX's own. Loading other models therefore sees Splash's share, and evicting the Splash model frees it.
 
-With Splash 1.4.0 or later, MoE models can stream their experts from SSD when they do not fit in memory, so Ornith-1.5-122B and NemoChonk-Nano-95B-A7B run within a 64 GB Mac's limit. Flash-Next can also stream its n-gram table, and spill active KV cache to SSD when a writable SSD cache has room. Flint keeps only its 14 full-attention layers' KV for the whole context; its other layers hold a 513-token window. Splash plans these stores within the memory limit oMLX passes; no extra oMLX setting is needed.
+With Splash 1.4.0 or later, MoE models can stream their experts from SSD when they do not fit in memory, so Ornith-1.5-122B runs within a 64 GB Mac's limit. Flash-Next can also stream its n-gram table, and spill active KV cache to SSD when a writable SSD cache has room. Flint keeps only its 14 full-attention layers' KV for the whole context; its other layers hold a 513-token window. Splash plans these stores within the memory limit oMLX passes; no extra oMLX setting is needed.
 
 ## Benchmarks
 
-The admin benchmark runs on Splash models through Splash's chat API, with thinking off (Flint and Inkling-2-Mini may still reason), a unique prefix on every prompt so Splash's prefix cache cannot skew prefill, and the Splash process group's peak memory. Splash results are not uploaded to omlx.ai.
+The admin benchmark runs on Splash models through Splash's chat API, with thinking off (Flint, Inkling-2-Mini and Mistral 5 Nano may still reason), a unique prefix on every prompt so Splash's prefix cache cannot skew prefill, and the Splash process group's peak memory. Splash results are not uploaded to omlx.ai.
 
 ## Limits
 

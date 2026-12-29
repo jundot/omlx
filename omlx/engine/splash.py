@@ -44,8 +44,8 @@ from typing import Any
 import httpx
 from transformers import AutoTokenizer
 
-from ..api.utils import _consolidate_system_messages
-from ..exceptions import InvalidRequestError
+from ..api.utils import _consolidate_system_messages, has_nonleading_system_message
+from ..exceptions import InvalidRequestError, RequestAbortedError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
 from ..oqh.format import TRELLIS_VERSION, is_oqh_config
@@ -188,7 +188,6 @@ _MUSE_CONTEXT = 1048576
 _MUSE_TEXT_TYPE = "muse_glimmer_text"
 _NEMOCHONK_FAMILY = "NemoChonk-Nano-95B-A7B"
 _NEMOCHONK_CONTEXT = 1048576
-# The draft counts the mixers (40) and feed-forward blocks (32) as layers.
 _NEMOCHONK_DRAFT_TARGET_LAYERS = 72
 SPLASH_INSTALL_HINT = (
     "Splash is not installed: brew install incoai/tap/splash (M3 or later), "
@@ -297,7 +296,7 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "head_dim": 128,
     },
     _NEMOCHONK_FAMILY: {
-        "model_type": "mistral_large5",
+        "model_type": frozenset({"nemochonk", "mistral_large5"}),
         "max_position_embeddings": _NEMOCHONK_CONTEXT,
         "hidden_size": 3072,
         "num_hidden_layers": 40,
@@ -305,7 +304,7 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "num_attention_heads": 16,
         "num_key_value_heads": 1,
         "head_dim": 256,
-        "n_routed_experts": 512,
+        "num_experts": 512,
         "num_experts_per_tok": 10,
     },
 }
@@ -329,8 +328,6 @@ _NATIVE_CONTEXT_FAMILIES = frozenset(
 )
 _OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY, _NEMOCHONK_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
-# Splash keeps part of their experts on the SSD, so the size of the weights does
-# not tell whether a context fits.
 EXPERT_STREAM_FAMILIES = frozenset({_NEMOCHONK_FAMILY})
 _OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
@@ -624,6 +621,8 @@ def _experts_problem(family: str, text: dict, gguf: bool, binary: SplashBinary) 
     count, or ""."""
     full = SPLASH_FAMILIES[family].get("num_experts")
     experts = text.get("num_experts")
+    if experts is None:
+        experts = text.get("n_routed_experts")
     if full is None or experts in (None, full):
         return ""
     if not gguf:
@@ -972,19 +971,17 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
         layers = _INKLING2_FULL_ATTENTION_VISITS
     elif not layers and isinstance(text.get("hybrid_layer_pattern"), str):
         layers = text["hybrid_layer_pattern"].count("*")
-    elif not layers:
+    if not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
+    index_dim = text.get("index_head_dim")
+    index = layers * (index_dim + 4) if index_dim else 0
     if kv_format == "bf16":
-        kv = values * 2
-    elif kv_format == "int8":
-        # int8 pages carry one 1-byte scale per 64 values.
-        kv = values + values // 64
-    else:
-        kv = values // 2 + values // 16
-    # Token-indexer keys: one int8 vector and one float32 scale per full layer.
-    index_dim = text.get("index_head_dim") or 0
-    return kv + (layers * (index_dim + 4) if index_dim else 0)
+        return values * 2 + index
+    # int8 pages carry one 1-byte scale per 64 values.
+    if kv_format == "int8":
+        return values + values // 64 + index
+    return values // 2 + values // 16 + index
 
 
 def splash_memory_estimate(
@@ -1247,6 +1244,7 @@ class _LiveRequest:
     last_token_at: float | None = None
     generated_tokens: int = 0
     decode_marks: DecodeMarks = ()
+    abort_reason: str | None = None
 
     def add_progress(self, progress: dict[str, Any]) -> None:
         self.prompt_tokens = int(progress.get("total", self.prompt_tokens))
@@ -1691,12 +1689,7 @@ class SplashEngine(BaseEngine):
         await asyncio.to_thread(stage_model, self._path, self._repo_id, self._hub_dir)
         port = _free_port()
         self._base_url = f"http://127.0.0.1:{port}"
-        self._client = httpx.AsyncClient(
-            base_url=self._base_url,
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            trust_env=False,
-        )
+        self._client = self._new_client()
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
             self._options.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1720,11 +1713,7 @@ class SplashEngine(BaseEngine):
             self._status_task = asyncio.create_task(self._poll_status())
         except BaseException as error:
             await self.stop()
-            if (
-                self._options.max_context is None
-                or f"--max-context {self._options.max_context} exceeds"
-                not in str(error)
-            ):
+            if f"--max-context {self._options.max_context} exceeds" not in str(error):
                 raise
             logger.warning(
                 "Splash: the memory budget cannot hold the %d-token context of "
@@ -1734,6 +1723,14 @@ class SplashEngine(BaseEngine):
             )
             self._options = replace(self._options, max_context=None)
             await self.start()
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self._base_url,
+            headers={"Authorization": f"Bearer {self._api_key}"},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            trust_env=False,
+        )
 
     async def _refresh_status(self) -> None:
         """Keep the last /status snapshot for the synchronous getters."""
@@ -1860,6 +1857,19 @@ class SplashEngine(BaseEngine):
             body["cache_salt"] = uuid.uuid4().hex
         return body
 
+    async def abort_all_requests(
+        self, *, reason: str | None = None, error_code: str | None = None
+    ) -> int:
+        """End the proxied requests; Splash cancels one when its connection closes."""
+        if reason is None or self._client is None:
+            return 0
+        aborted = len(self._live)
+        for live in self._live.values():
+            live.abort_reason = reason
+        client, self._client = self._client, self._new_client()
+        await client.aclose()
+        return aborted
+
     async def _stream(
         self,
         body: dict[str, Any],
@@ -1896,6 +1906,10 @@ class SplashEngine(BaseEngine):
                         f"Splash returned HTTP {response.status_code}: {detail[:500]}"
                     )
                 async for chunk in self._chunks(response):
+                    if live.abort_reason is not None:
+                        raise RequestAbortedError(
+                            live.abort_reason, request_id=request_id
+                        )
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
@@ -1929,6 +1943,10 @@ class SplashEngine(BaseEngine):
                             generated_at=now,
                         )
             yield self._final_output(state)
+        except httpx.HTTPError as e:
+            if live.abort_reason is None:
+                raise
+            raise RequestAbortedError(live.abort_reason, request_id=request_id) from e
         finally:
             self._live.pop(request_id, None)
             tracker.remove(request_id)
@@ -2028,33 +2046,72 @@ class SplashEngine(BaseEngine):
     async def chat(self, messages: list[dict[str, Any]], **kwargs) -> GenerationOutput:
         return await self._collect(self.stream_chat(messages, **kwargs))
 
-    def count_chat_tokens(
-        self, messages, tools=None, chat_template_kwargs=None, is_partial=None
-    ) -> int:
-        # The local template can reject a later system message that Splash
-        # renders in place; the folded form has the same text.
-        messages = _consolidate_system_messages(messages)
+    def _chat_prompt_ids(
+        self,
+        messages,
+        tools=None,
+        chat_template_kwargs=None,
+        add_generation_prompt: bool = True,
+    ) -> list[int] | None:
+        renderings = [messages]
+        if has_nonleading_system_message(messages):
+            renderings.append(_consolidate_system_messages(messages))
         template = dict(chat_template_kwargs or {})
         attempts = (
             template,
             {k: v for k, v in template.items() if k != "reasoning_effort"},
         )
-        for attempt in attempts:
-            try:
-                ids = self._tokenizer.apply_chat_template(
-                    messages,
-                    tools=tools,
-                    add_generation_prompt=True,
-                    tokenize=True,
-                    **attempt,
-                )
-                # Newer transformers return a BatchEncoding, not a list of ids.
-                return len(ids["input_ids"] if hasattr(ids, "keys") else ids)
-            except Exception:  # an effort value this template rejects
-                logger.debug("Splash: chat template token count failed", exc_info=True)
+        for rendering in renderings:
+            for attempt in attempts:
+                try:
+                    ids = self._tokenizer.apply_chat_template(
+                        rendering,
+                        tools=tools,
+                        add_generation_prompt=add_generation_prompt,
+                        tokenize=True,
+                        **attempt,
+                    )
+                    # transformers: newer versions return a BatchEncoding, not ids.
+                    return ids["input_ids"] if hasattr(ids, "keys") else ids
+                except Exception:
+                    logger.debug(
+                        "Splash: chat template tokenize failed", exc_info=True
+                    )
+        return None
+
+    async def tokenize_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
+        add_special_tokens: bool | None = None,
+    ) -> list[int]:
+        ids = self._chat_prompt_ids(
+            messages,
+            tools,
+            chat_template_kwargs,
+            add_generation_prompt=(
+                True if add_generation_prompt is None else add_generation_prompt
+            ),
+        )
+        if ids is None:
+            raise NotImplementedError(
+                "Splash: the chat template could not render token IDs"
+            )
+        return ids
+
+    def count_chat_tokens(
+        self, messages, tools=None, chat_template_kwargs=None, is_partial=None
+    ) -> int:
+        ids = self._chat_prompt_ids(messages, tools, chat_template_kwargs)
+        if ids is not None:
+            return len(ids)
         # Count the text only: an image's base64 payload is not prompt text.
         return sum(
-            len(self._tokenizer.encode(_text_of(m.get("content")))) for m in messages
+            len(self._tokenizer.encode(_text_of(m.get("content"))))
+            for m in _consolidate_system_messages(messages)
         )
 
     # -- plain completions -----------------------------------------------------------

@@ -76,6 +76,7 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_info
 from .model_discovery import (
+    REALTIME_VOICE_MODEL_TYPES,
     SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
@@ -645,7 +646,6 @@ class EnginePool:
     ) -> int:
         if (
             entry.config_model_type != "mistral_large5"
-            or entry.model_format == "gguf"
             or self.external_engine_id(entry.model_id, runtime_settings)
             or getattr(runtime_settings, "moe_expert_offload_enabled", False)
             or not is_nax_available()
@@ -1607,7 +1607,9 @@ class EnginePool:
         if (
             entry is None
             or manager is None
-            or entry.engine_type != "batched"
+            or entry.engine_type not in ("batched", "vlm")
+            or self._entry_is_diffusion_model(entry)
+            or entry.config_model_type in REALTIME_VOICE_MODEL_TYPES
             or entry.model_format == "gguf"
             or self._distributed_deployment_for_entry(entry) is not None
         ):
@@ -2655,7 +2657,6 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        # The engine reads Splash's refusal of a context from the log.
         splash_decides = (
             target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
         )
@@ -2780,10 +2781,12 @@ class EnginePool:
                 f"Model '{model_id}' loaded without a usable tokenizer.",
             )
 
-    def _raise_if_lora_adapter_failed(
+    def _sync_shared_adapters(
         self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
     ) -> None:
-        settings = runtime_settings or self._settings_manager.get_settings(model_id)
+        base = self._settings_manager.get_settings(model_id)
+        engine.lora_default = base.lora_adapter or None
+        settings = runtime_settings or base
         reason = engine.lora_errors.get(settings.lora_adapter)
         if reason:
             raise ModelUnavailableError(
@@ -3052,7 +3055,7 @@ class EnginePool:
             return None
         self._validate_llm_engine_ready(model_id, entry.engine)
         if lora_adapters:
-            self._raise_if_lora_adapter_failed(model_id, entry.engine, runtime_settings)
+            self._sync_shared_adapters(model_id, entry.engine, runtime_settings)
         if entry.runtime_settings_signature is None:
             entry.runtime_settings_signature = expected
         entry.last_access = time.time()
@@ -3197,7 +3200,7 @@ class EnginePool:
                 elif entry.engine is not None:
                     self._validate_llm_engine_ready(model_id, entry.engine)
                     if lora_adapters:
-                        self._raise_if_lora_adapter_failed(
+                        self._sync_shared_adapters(
                             model_id, entry.engine, runtime_settings
                         )
                     if draft and not attached:
@@ -3290,6 +3293,7 @@ class EnginePool:
                 soft_target = self._admission_soft_target()
                 evict_target = min(soft_target, ceiling) if soft_target > 0 else ceiling
                 evicted_any = unloaded_for_admission
+                kept_turns_released = False
                 ceiling_rechecks = 0
                 while True:
                     # Consult the tracked accumulator alongside live memory:
@@ -3307,6 +3311,10 @@ class EnginePool:
                     projected = current + admission_size
                     if projected <= evict_target:
                         break
+                    if not kept_turns_released:
+                        kept_turns_released = True
+                        if await self._release_kept_turn_caches(model_id):
+                            continue
                     victim = self._find_lru_victim()
                     if victim is not None:
                         logger.info(
@@ -3454,7 +3462,7 @@ class EnginePool:
                 loaded.runtime_settings_signature = expected_signature
             self._validate_llm_engine_ready(model_id, loaded.engine)
             if lora_adapters:
-                self._raise_if_lora_adapter_failed(
+                self._sync_shared_adapters(
                     model_id, loaded.engine, runtime_settings
                 )
             if _lease:
@@ -3722,6 +3730,12 @@ class EnginePool:
                         or hot_cache_released
                     )
 
+                if not reclaim_attempted and await self._release_kept_turn_caches(
+                    request_id
+                ):
+                    reclaim_attempted = True
+                    continue
+
                 if not recurring and not reclaim_attempted and mx.get_cache_memory():
                     # Pooled buffers cost nothing to return, so they go first.
                     reclaim_attempted = True
@@ -3960,6 +3974,25 @@ class EnginePool:
                 request_id,
             )
         return freed
+
+    async def _release_kept_turn_caches(self, requester: str) -> bool:
+        holders = [
+            model_id
+            for model_id, entry in self._entries.items()
+            if not self._entry_has_active_requests(entry)
+            and getattr(
+                self._resolve_scheduler_from_engine(entry.engine),
+                "holds_kept_turn_cache",
+                False,
+            )
+            is True
+        ]
+        for model_id in holders:
+            logger.info(
+                "Releasing the kept turn cache of '%s' for '%s'", model_id, requester
+            )
+            await self._reclaim_pooled_buffers_for_prefill(model_id, requester)
+        return bool(holders)
 
     async def _release_offload_slots_for_headroom(
         self, model_id: str, request_id: str, shortfall: int
@@ -4749,6 +4782,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
                     engine = STTEngine(model_name=entry.model_path)
@@ -4767,12 +4801,6 @@ class EnginePool:
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
                         lora_adapters=lora_adapters,
-                        lora_default=(
-                            self._settings_manager.get_settings(model_id).lora_adapter
-                            or None
-                            if lora_adapters
-                            else None
-                        ),
                     )
 
             if isinstance(engine, SplashEngine):
@@ -4827,6 +4855,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
@@ -4865,6 +4894,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)

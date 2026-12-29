@@ -716,6 +716,37 @@ class TestDetectModelType:
         assert detect_model_type(tmp_path) == "decision"
         assert decision_kind(tmp_path) == "hindsight"
 
+    def test_detect_nemotron_decision_by_config_and_sidecars(self, tmp_path):
+        model_dir = tmp_path / "nemotron-decision"
+        model_dir.mkdir()
+        config = {
+            "model_type": "ministral3",
+            "architectures": ["NemotronForDecision"],
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        assert decision_kind(model_dir) is None
+        assert detect_model_type(model_dir) != "decision"
+
+        (model_dir / "decision.json").write_text(
+            json.dumps({"readout_token_id": 100, "noul_options": ["false", "true"]})
+        )
+        assert decision_kind(model_dir) is None
+
+        (model_dir / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert detect_model_type(model_dir) == "decision"
+        assert decision_kind(model_dir) == "nemotron"
+
+        plain_dir = tmp_path / "ministral3-chat"
+        plain_dir.mkdir()
+        (plain_dir / "config.json").write_text(
+            json.dumps(
+                {"model_type": "ministral3", "architectures": ["Ministral3ForCausalLM"]}
+            )
+        )
+        (plain_dir / "decision.json").write_text("{}")
+        (plain_dir / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert decision_kind(plain_dir) is None
+
     def test_detect_openjev_by_helper_or_directory_name(self, tmp_path):
         config = {
             "model_type": "qwen3_5",
@@ -1003,6 +1034,28 @@ class TestEstimateModelSize:
         size = estimate_model_size(tmp_path)
         # 3000 bytes + 5% overhead
         assert size == int(3000 * 1.05)
+
+    @pytest.mark.parametrize(
+        "files,expected_bytes",
+        [
+            (
+                {
+                    "consolidated.safetensors": 10_000,
+                    "model-00001-of-00002.safetensors": 1_000,
+                    "model-00002-of-00002.safetensors": 2_000,
+                },
+                3_000,
+            ),
+            ({"consolidated.safetensors": 5_000}, 5_000),
+        ],
+    )
+    def test_estimate_ignores_only_duplicate_consolidated_safetensors(
+        self, tmp_path, files, expected_bytes
+    ):
+        for name, size in files.items():
+            (tmp_path / name).write_bytes(b"0" * size)
+
+        assert estimate_model_size(tmp_path) == int(expected_bytes * 1.05)
 
     def test_estimate_from_single_safetensors(self, tmp_path):
         """Test size estimation from single safetensors file."""
@@ -1801,6 +1854,21 @@ class TestReadModelContextLength:
         """A broken config.json must not raise — discovery should keep going."""
         (tmp_path / "config.json").write_text("{not valid json")
         assert _read_model_context_length(tmp_path) is None
+
+    def test_nemotron_context_length_capped_by_decision_json(self, tmp_path):
+        self._write(
+            tmp_path,
+            config={
+                "model_type": "ministral3",
+                "architectures": ["NemotronForDecision"],
+                "max_position_embeddings": 262144,
+            },
+        )
+        (tmp_path / "decision.json").write_text(
+            json.dumps({"max_input_tokens": 131072})
+        )
+        (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert _read_model_context_length(tmp_path) == 131072
 
 
 class TestTwoLevelDiscovery:
@@ -2619,10 +2687,41 @@ class TestTextOnlySizeEstimation:
         assert entry.estimated_size - entry.text_only_size == int(expected * 1.05)
         assert _vision_weight_bytes(model) == 28
 
+    @pytest.mark.parametrize("text_only", [True, False])
+    def test_glimmer_text_only_export_uses_vlm_engine(self, tmp_path, text_only):
+        """A text-only export is an LLM entry served by the VLM engine."""
+        model = tmp_path / "muse_glimmer"
+        model.mkdir()
+        config = {
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": {"hidden_size": 64},
+        }
+        if not text_only:
+            config["vision_config"] = {"hidden_size": 64}
+        (model / "config.json").write_text(json.dumps(config))
+        _write_safetensors(
+            model / "model.safetensors",
+            {"model.embed_tokens.weight": ("F16", [100])},
+        )
+        entry = discover_models(tmp_path)["muse_glimmer"]
+        assert entry.engine_type == "vlm"
+        assert entry.model_type == ("llm" if text_only else "vlm")
+
     def test_text_only_estimate_subtracts_vision(self, tmp_path):
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         full = estimate_model_size(tmp_path)
         text_only = estimate_text_only_model_size(tmp_path)
+        assert text_only == full - int((51200 + 5120) * 1.05)
+        assert 0 < text_only < full
+
+    def test_text_only_estimate_ignores_consolidated_duplicate(self, tmp_path):
+        _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
+        _write_safetensors(tmp_path / "consolidated.safetensors", self._TENSORS)
+
+        full = estimate_model_size(tmp_path)
+        text_only = estimate_text_only_model_size(tmp_path)
+
         assert text_only == full - int((51200 + 5120) * 1.05)
         assert 0 < text_only < full
 
