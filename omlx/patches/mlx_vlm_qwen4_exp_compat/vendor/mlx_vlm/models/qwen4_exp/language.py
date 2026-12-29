@@ -2893,14 +2893,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     def _sparse_rows_ready(
         self, x, mask, cache, position_ids, position_embeddings, target_verify
     ) -> bool:
-        """A decode step or a verify window of one text request that ends past
-        the block budget."""
+        """A few rows of one text request that end past the block budget."""
         rows, indexer = x.shape[-2], self.indexer
         return (
             self._reads_blocks_in_place(cache)
             and x.ndim == 3
             and x.shape[0] == 1
-            and (rows == 1 or (target_verify and rows <= attn_fused.MAX_ROWS))
+            and rows <= attn_fused.MAX_ROWS
             and (mask is None or (isinstance(mask, str) and mask == "causal"))
             and position_embeddings is None
             and (
