@@ -2638,8 +2638,17 @@ def get_max_context_window(model_id: str | None = None) -> int | None:
     its memory budget, and a longer prompt should get the standard context
     overflow error here rather than a failure inside Splash.
     """
-    limit = _configured_max_context_window(model_id)
     pool = _server_state.engine_pool
+    settings = _server_state.global_settings
+    if (
+        model_id
+        and pool is not None
+        and settings is not None
+        and settings.model.model_fallback
+        and pool.get_entry(resolve_model_id(model_id)) is None
+    ):
+        model_id = _server_state.default_model or model_id
+    limit = _configured_max_context_window(model_id)
     if not model_id or pool is None:
         return limit
     entry = pool.get_entry(resolve_model_id(model_id))
