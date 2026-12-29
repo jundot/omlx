@@ -2614,3 +2614,14 @@ def test_switch_sorting_preserves_other_formats(
     expected = model(hidden, indices)
     mx.eval(expected)
     assert mx.allclose(actual, expected, rtol=1e-2, atol=1e-3).item()
+
+
+def test_split_softmax_takes_unequal_widths_after_equal_ones(applied_patch):
+    mx = pytest.importorskip("mlx.core")
+    split_softmax = sys.modules["mlx_lm.models.deepseek_v4"]._split_softmax
+    normalizer = mx.zeros((1, 2, 3, 1))
+    for left, right in [(4, 4), (1, 4), (3, 4)]:
+        weights = split_softmax(
+            normalizer, mx.ones((1, 2, 3, left)), mx.ones((1, 2, 3, right))
+        )
+        assert [w.shape[-1] for w in weights] == [left, right]

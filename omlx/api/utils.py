@@ -106,29 +106,16 @@ def cache_reasoning_output(
     return bool(native_reasoning) or preserve_thinking is True
 
 
-_THINKING_OFF_EFFORTS = frozenset({"none", "off"})
-
-
 def merge_reasoning_effort_chat_template_kwargs(
     chat_template_kwargs: dict[str, Any] | None,
     reasoning_effort: Any | None,
 ) -> dict[str, Any] | None:
     """Forward an API reasoning effort without overriding explicit template kwargs.
 
-    ``none`` and ``off`` mean no reasoning in the OpenAI API, so they also set
-    the template's off switch (``enable_thinking=False``). The effort is still
-    forwarded for templates that read it directly and ignore ``enable_thinking``.
-    An explicit ``enable_thinking`` or ``reasoning_effort`` in the template
-    kwargs still wins.
+    An explicit ``reasoning_effort`` in the template kwargs still wins.
     """
     merged = dict(chat_template_kwargs or {})
     if reasoning_effort is not None:
-        if (
-            isinstance(reasoning_effort, str)
-            and reasoning_effort.strip().lower() in _THINKING_OFF_EFFORTS
-            and "reasoning_effort" not in merged
-        ):
-            merged.setdefault("enable_thinking", False)
         merged.setdefault("reasoning_effort", reasoning_effort)
     return merged or None
 
@@ -381,6 +368,7 @@ def _extract_media_parts(content: list) -> list:
 # (e.g., JSON schema instructions), and tool messages carry tool_call_id.
 _MERGEABLE_ROLES = {"user", "assistant"}
 _PRESERVE_BOUNDARY_KEY = "_preserve_role_boundary"
+_TOOL_IMAGES_KEY = "_tool_images"
 
 # Match `role == "tool"` / `role == 'tool'` in a chat template.
 _TOOL_ROLE_CHECK_RE = re.compile(r"==\s*['\"]tool['\"]")
@@ -1030,7 +1018,10 @@ def _sort_tool_messages_by_call_order(
 
     def flush() -> None:
         run.sort(key=lambda m: call_order.get(m.get("tool_call_id", ""), float("inf")))
+        images = [part for m in run for part in m.pop(_TOOL_IMAGES_KEY, [])]
         ordered.extend(run)
+        if images:
+            ordered.append({"role": "user", "content": images})
         run.clear()
 
     for msg in messages:

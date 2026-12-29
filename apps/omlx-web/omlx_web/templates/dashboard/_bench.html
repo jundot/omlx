@@ -386,7 +386,7 @@
                     <div x-show="benchSingleResults.length > 0 || benchBatchResults.length > 0" x-cloak
                          class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                         <button @click="benchShowText = !benchShowText"
-                                class="w-full flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200 hover:bg-neutral-150 transition-colors">
+                                class="w-full flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200 hover:bg-neutral-200 transition-colors">
                             <div class="flex items-center gap-3">
                                 <i data-lucide="clipboard-copy" class="w-4 h-4 text-neutral-500"></i>
                                 <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('bench.results.text_export.section_label') }}</span>
@@ -450,7 +450,7 @@
                                         </template>
                                         <!-- Error -->
                                         <template x-if="r.error">
-                                            <span class="flex items-center gap-1.5 text-sm text-red-500">
+                                            <span class="flex items-center gap-1.5 text-sm text-red-600">
                                                 <i data-lucide="x-circle" class="w-4 h-4"></i>
                                                 <span x-text="r.error"></span>
                                             </span>
@@ -512,7 +512,7 @@
                     <!-- Metrics Reference -->
                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                         <button @click="benchShowMetrics = !benchShowMetrics"
-                                class="w-full flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200 hover:bg-neutral-150 transition-colors">
+                                class="w-full flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200 hover:bg-neutral-200 transition-colors">
                             <div class="flex items-center gap-3">
                                 <i data-lucide="book-open" class="w-4 h-4 text-neutral-500"></i>
                                 <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('bench.metrics.section_label') }}</span>
@@ -587,7 +587,7 @@
                         aria-labelledby="bench-confirm-title" aria-describedby="bench-confirm-body"
                         @keydown.tab="trapDialogFocus($event)"
                         @cancel.prevent="benchConfirm = null">
-                    <div class="fixed inset-0 bg-black/50" @click="benchConfirm = null"></div>
+                    <div class="fixed inset-0 modal-scrim" @click="benchConfirm = null"></div>
                     <div class="flex min-h-full items-center justify-center p-4">
                         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 text-center" @click.stop>
                             <div class="mx-auto mb-4 w-12 h-12 rounded-full bg-amber-50 text-amber-700 flex items-center justify-center">
