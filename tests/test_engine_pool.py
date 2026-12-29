@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -809,6 +810,31 @@ class TestQwenCpuShareMemoryEstimate:
         assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
         assert pool._entry_runtime_resident_size(entry, skip) == 700
 
+    def test_mistral5_packed_experts_are_not_charged(self, monkeypatch):
+        entry = EngineEntry(
+            model_id="ml5",
+            model_path="/tmp/ml5",
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=1000,
+            text_only_size=700,
+            config_model_type="mistral_large5",
+        )
+        pool = _make_pool()
+        monkeypatch.setattr(
+            engine_pool_module, "compaction_saving_bytes", lambda path: 250
+        )
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: True)
+        text_only = ModelSettings(skip_vision_encoder=True)
+        offload = ModelSettings(moe_expert_offload_enabled=True)
+
+        assert pool._entry_runtime_resident_size(entry, None) == 750
+        assert pool._entry_runtime_resident_size(entry, text_only) == 450
+        assert pool._entry_runtime_resident_size(entry, offload) == 1000
+
+        monkeypatch.setattr(engine_pool_module, "is_nax_available", lambda: False)
+        assert pool._entry_runtime_resident_size(entry, None) == 1000
+
     @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
     def test_qwen4_ple_offload_reduces_resident_projection(
         self, tmp_path, config_model_type
@@ -1563,6 +1589,56 @@ class TestVLMFallback:
         assert "vision encoder weights missing" in msg
         assert isinstance(excinfo.value.__cause__, RuntimeError)
         assert isinstance(excinfo.value.__cause__.__cause__, TypeError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [False, True])
+    async def test_fallback_starts_after_failed_load_is_freed(
+        self, small_mock_model_dir, force_lm
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+
+        class Weights:
+            pass
+
+        loaded = []
+        alive_at_cache_clear = []
+
+        class FailedEngine:
+            def __init__(self, **kwargs):
+                loaded.append(weakref.ref(self))
+
+            async def start(self):
+                weights = Weights()
+                loaded.append(weakref.ref(weights))
+                try:
+                    _ = weights.language_model
+                except AttributeError as e:
+                    raise RuntimeError("load failed") from e
+
+            async def stop(self):
+                raise RuntimeError("stop failed")
+
+        def clear_cache():
+            alive_at_cache_clear.append([ref() is not None for ref in loaded])
+
+        fallback = MagicMock()
+        fallback.start = AsyncMock()
+        fallback_factory = MagicMock(return_value=fallback)
+        engines = (FailedEngine, fallback_factory)
+        batched, vlm = engines if force_lm else reversed(engines)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", batched),
+            patch("omlx.engine_pool.VLMBatchedEngine", vlm),
+            patch("omlx.engine_pool.mx.clear_cache", side_effect=clear_cache),
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        assert alive_at_cache_clear[0] == [False, False]
 
 
 class TestEnginePoolLRU:
@@ -2920,6 +2996,39 @@ class TestEnginePoolEviction:
                 await pool.get_engine("model-b")
 
 
+    @pytest.mark.asyncio
+    async def test_load_releases_a_kept_turn_cache_of_a_pinned_model(
+        self, small_mock_model_dir
+    ):
+        pool = _make_pool(ceiling=3500)
+        pool.discover_models(str(small_mock_model_dir))
+        pool._entries["model-a"].is_pinned = True
+        kept = [0]
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        engine.scheduler._reclaim_prefill_headroom.side_effect = lambda: (
+            kept.__setitem__(0, 0)
+        )
+
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch(
+                "omlx.engine_pool.get_phys_footprint",
+                side_effect=lambda: pool._current_model_memory + kept[0],
+            ),
+        ):
+            engine._mlx_executor = executor
+            await pool.get_engine("model-a")
+            kept[0] = 500
+            engine.scheduler.holds_kept_turn_cache = True
+            await pool.get_engine("model-b")
+
+        assert pool._entries["model-a"].engine is not None
+        assert pool._entries["model-b"].engine is not None
+
+
 class TestAdmissionSoftTargetEviction:
     """#2319: idle-model eviction starts at the soft watermark, before load.
 
@@ -3199,6 +3308,48 @@ class TestEnginePoolPrefillEviction:
         assert evicted is True
         assert unloaded == ["idle-a", "idle-b"]
         assert pool._entries["target"].engine is not None
+
+    @pytest.mark.asyncio
+    async def test_prefill_releases_a_kept_turn_cache_before_an_idle_model(self):
+        gb = 1024**3
+        pool = _make_pool(ceiling=0)
+        phys = [35 * gb]
+        scheduler = self._reclaim_scheduler(lambda: phys.__setitem__(0, 25 * gb))
+        scheduler.holds_kept_turn_cache = True
+        scheduler.running = scheduler.waiting = scheduler.prefilling = ()
+        scheduler.requests = {}
+        busy_scheduler = self._reclaim_scheduler(lambda: None)
+        busy_scheduler.holds_kept_turn_cache = True
+        pool._unload_engine = AsyncMock(side_effect=AssertionError("unloaded"))
+        req = PrefillEvictionRequest(
+            request_id="req-1",
+            model_id="target",
+            current_bytes=35 * gb,
+            target_cap_bytes=40 * gb,
+            predicted_transient_bytes=10 * gb,
+            requested_tokens=2048,
+            reason="adaptive_prefill_throttle",
+        )
+
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]),
+        ):
+            pool._entries = {
+                "idle": self._entry(
+                    "idle", 10 * gb, scheduler=scheduler, executor=executor
+                ),
+                "busy": self._entry(
+                    "busy", 0, active=True, scheduler=busy_scheduler, executor=executor
+                ),
+                "target": self._entry("target", 15 * gb),
+            }
+            admitted = await pool._evict_idle_lru_for_prefill("target", req)
+
+        assert admitted is True
+        scheduler._reclaim_prefill_headroom.assert_called_once()
+        busy_scheduler._reclaim_prefill_headroom.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_prefill_eviction_skips_active_pinned_loading_and_current(self):
@@ -6167,24 +6318,32 @@ def _fake_engines(lora_errors):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("base", "profile", "fields"),
+    ("base", "profile", "fields", "engine_type"),
     [
-        ({}, {"temperature": 0.2}, ["None", "None"]),
-        ({"lora_adapter": "x"}, {"temperature": 0.2}, ["'x'", "'x'"]),
-        ({"lora_adapter": "x"}, {"mtp_enabled": True}, ["'x'", "'x'"]),
-        ({"prefill_helper_node_id": "node-1"}, {"lora_adapter": "y"}, ["None", "'y'"]),
-        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2),
+        ({}, {"temperature": 0.2}, ["None", "None"], "batched"),
+        ({"lora_adapter": "x"}, {"temperature": 0.2}, ["'x'", "'x'"], "batched"),
+        ({"lora_adapter": "x"}, {"mtp_enabled": True}, ["'x'", "'x'"], "batched"),
+        (
+            {"prefill_helper_node_id": "node-1"},
+            {"lora_adapter": "y"},
+            ["None", "'y'"],
+            "batched",
+        ),
+        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2, "batched"),
+        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2, "vlm"),
     ],
-    ids=["no-adapter", "static", "static-mtp", "helper", "shared"],
+    ids=["no-adapter", "static", "static-mtp", "helper", "shared", "shared-vlm"],
 )
 async def test_profiles_share_an_engine_that_differs_only_by_adapter(
-    small_mock_model_dir, tmp_path, base, profile, fields
+    small_mock_model_dir, tmp_path, base, profile, fields, engine_type
 ):
     pool, manager = _profile_pool(small_mock_model_dir, tmp_path, base, p=profile)
+    pool.get_entry("model-a").engine_type = engine_type
+    engine_class = "VLMBatchedEngine" if engine_type == "vlm" else "BatchedEngine"
     _, settings = manager.get_exposed_profile_runtime_settings_for_request("model-a:p")
     created, make = _fake_engines({})
     seen = []
-    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+    with patch(f"omlx.engine_pool.{engine_class}", side_effect=make):
         for runtime in (None, settings):
             await pool.get_engine("model-a", runtime_settings=runtime)
             seen.append(dict(pool.get_entry("model-a").runtime_settings_signature))
@@ -6192,6 +6351,36 @@ async def test_profiles_share_an_engine_that_differs_only_by_adapter(
     shared = fields[0].startswith("[")
     expected = [[None, "y"]] if shared else [None] * (1 + (seen[0] != seen[1]))
     assert [engine.lora_adapters for engine in created] == expected
+
+
+@pytest.mark.asyncio
+async def test_base_requests_follow_an_adapter_change_that_needs_no_reload(
+    small_mock_model_dir, tmp_path
+):
+    profiles = {name: {"lora_adapter": name} for name in ("x", "y")}
+    base = {"lora_adapter": "x"}
+    pool, manager = _profile_pool(small_mock_model_dir, tmp_path, base, **profiles)
+    created, make = _fake_engines({})
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        engine = await pool.get_engine("model-a")
+        assert engine.lora_default == "x"
+        manager.set_settings("model-a", ModelSettings(lora_adapter="y"))
+        assert await pool.get_engine("model-a") is engine
+    assert engine.lora_default == "y"
+    assert created == [engine]
+
+
+@pytest.mark.parametrize("model_type", ["diffusion_gemma", "qwen3_omni_moe"])
+def test_models_that_generate_outside_the_scheduler_do_not_share_adapters(
+    small_mock_model_dir, tmp_path, model_type
+):
+    profile = {"lora_adapter": "y"}
+    pool, _ = _profile_pool(small_mock_model_dir, tmp_path, {}, p=profile)
+    entry = pool.get_entry("model-a")
+    entry.engine_type = "vlm"
+    assert pool._lora_adapter_set("model-a", None) == [None, "y"]
+    entry.config_model_type = model_type
+    assert pool._lora_adapter_set("model-a", None) is None
 
 
 @pytest.mark.asyncio

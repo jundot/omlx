@@ -1131,7 +1131,7 @@ class MoEBlock:
 
     def _bm(self, m: int) -> int:
         if not self.nax:
-            return 16
+            return 32 if m * self.top_k >= 48 * self.n_experts else 16
         return 64 if m * self.top_k >= 64 * self.n_experts else 32
 
     def _tmpl(self, k, kr, rot, n):

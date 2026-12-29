@@ -437,6 +437,13 @@ class Glm5NextLinearAttention(nn.Module):
         # share one quantization (None: not built yet, False: not covered).
         self._decode_groups = None
 
+    def reset_projection_state(self) -> None:
+        """Drop the fused input projections built from the current modules."""
+        self._fused_ready = False
+        self._decode_groups = None
+        self._rows_in_proj = None
+        object.__setattr__(self, "_trellis_in", None)
+
     def _fused_in_proj(self, inputs, split=True):
         # q,k,v,f_a,g_a,b all take `inputs`; fuse into one matmul via a lossless
         # output-axis concat of the (quantized) weights, built once and cached.
@@ -2183,6 +2190,10 @@ class Glm5NextMLP(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
+        self.reset_projection_state()
+
+    def reset_projection_state(self) -> None:
+        """Drop the fused gate and up projections built from the current ones."""
         self._fused_gu_ready = None
 
     def _fused_gate_up(self, x: mx.array):
@@ -2324,6 +2335,10 @@ class Glm5NextMoE(nn.Module):
                     config.moe_intermediate_size * config.n_shared_experts
                 ),
             )
+
+    def reset_projection_state(self) -> None:
+        """Drop the block that folds the current shared expert."""
+        object.__setattr__(self, "_trellis_block", None)
 
     def __call__(self, x):
         y = self._decode_select(x)
@@ -2521,11 +2536,15 @@ class Glm5NextDecoderLayer(nn.Module):
         self.attn_hc = HyperConnection(config)
         self.ffn_hc = HyperConnection(config)
         self.compile_ffn = True
+        self._ffn_eager_shapes = set()
+        self.reset_projection_state()
+
+    def reset_projection_state(self) -> None:
+        """Drop the compiled FFN halves; their traces hold the old projections."""
         self._ffn_c = None
         self._ffn_rc = None
         self._ffn_vc = None
         self._ffn_dc = None
-        self._ffn_eager_shapes = set()
 
     def __call__(
         self,

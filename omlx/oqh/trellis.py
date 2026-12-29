@@ -33,6 +33,7 @@ from ..patches.qwen35_moe_router import (
     softmax_topk_eligible,
     softmax_topk_rows,
 )
+from ..patches.qwen35_oq_a8 import _config_for, _shape_eligible
 from ..patches.qwen35_verify_qmm import is_row_exact_armed
 from .modules import _EXACT, QMV_MAX_ROWS, _recall, remember
 from .runtime import _KEYS, _exact_forward, _rebase
@@ -118,7 +119,6 @@ class TrellisLinear(_Tensors):
             if (
                 prefill.nax
                 and rows <= nax_rows.ROWS
-                and self._group is None
                 and not exact
                 and not live_rows.active(rows)
             ):
@@ -130,25 +130,55 @@ class TrellisLinear(_Tensors):
             ):
                 return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
-        if prefill.expands(rows):
+        config = _config_for(self)
+        if config is not None and prefill.takes_a8(rows) and _shape_eligible(x, config):
+            y = prefill.a8(rows, self._rotated(x, flat, prefill.quantize, True))
+        elif prefill.expands(rows):
             y = flat @ prefill.weight().T
         else:
-            y = prefill(flat, self._rotated(x, flat, prefill))
+            y = prefill(flat, self._rotated(x, flat, prefill.rotate))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
     def nax_rows(self, x: mx.array) -> mx.array:
         """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
-        if self._nax is None:
-            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
         flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
         step = nax_rows.ROWS
-        if flat.shape[0] <= step:
-            y = self._nax(flat)
+        if self._group is not None:
+            group, index = self._group
+            nax = group.nax()
+            if flat.shape[0] <= step:
+                y = group.nax_output(x, index, flat, self._nax_rotated(x, flat, nax))
+            else:
+                y = mx.concatenate(
+                    [
+                        nax.launch(flat[i : i + step])[index]
+                        for i in range(0, flat.shape[0], step)
+                    ]
+                )
         else:
-            y = mx.concatenate(
-                [self._nax(flat[i : i + step]) for i in range(0, flat.shape[0], step)]
-            )
+            if self._nax is None:
+                object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+            if flat.shape[0] <= step:
+                y = self._nax(flat, self._nax_rotated(x, flat, self._nax))
+            else:
+                y = mx.concatenate(
+                    [
+                        self._nax(flat[i : i + step])
+                        for i in range(0, flat.shape[0], step)
+                    ]
+                )
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+
+    def _nax_rotated(self, x, flat, nax) -> tuple[mx.array, mx.array] | None:
+        key = self._input_key
+        if key is None or nax._fused(flat.shape[0]):
+            return None
+        xd, xsd = _recall(x, key), _recall(x, ~key)
+        if xd is None or xsd is None:
+            xd, xsd = nax.rotate(flat)
+            remember(x, xd, key)
+            remember(x, xsd, ~key)
+        return xd, xsd
 
     def _decoded(self, x, decode) -> mx.array:
         xb = x.astype(mx.bfloat16)
@@ -157,26 +187,38 @@ class TrellisLinear(_Tensors):
         group, index = self._group
         return group.output(x, index, xb)
 
-    def _rotated(self, x, flat, prefill) -> tuple[mx.array, mx.array]:
-        key = self._input_key
-        if key is None:
-            return prefill.rotate(flat)
-        xr, xs = _recall(x, key), _recall(x, ~key)
-        if xr is None or xs is None:
-            xr, xs = prefill.rotate(flat)
-            remember(x, xr, key)
-            remember(x, xs, ~key)
-        return xr, xs
+    def _rotated(self, x, flat, rotate, int8=False) -> tuple[mx.array, ...]:
+        if self._input_key is None:
+            return rotate(flat)
+        key = ~self._input_key if int8 else self._input_key
+        rotated = _recall(x, key)
+        if rotated is None:
+            rotated = rotate(flat)
+            remember(x, rotated, key)
+        return rotated
 
 
 class _Group:
     def __init__(self, launch):
         self.launch, self.x, self.outs = launch, None, None
+        self._nax, self._nax_x, self._nax_outs = None, None, None
 
     def output(self, x: mx.array, index: int, *args) -> mx.array:
         if self.x is not x:
             self.outs, self.x = self.launch(*args), x
         return self.outs[index]
+
+    def nax(self) -> nax_rows.NaxRows:
+        if self._nax is None:
+            self._nax = nax_rows.NaxRows(self.launch)
+        return self._nax
+
+    def nax_output(
+        self, x: mx.array, index: int, flat: mx.array, rotated=None
+    ) -> mx.array:
+        if self._nax_x is not x:
+            self._nax_outs, self._nax_x = self.nax().launch(flat, rotated), x
+        return self._nax_outs[index]
 
 
 class _RowsPart(nn.Module):
@@ -703,6 +745,8 @@ def bank(siblings: list[TrellisLinear], path: str) -> TrellisLinear | None:
     tensors[f"{path}.tq_isign"] = first["tq_isign"]
     mx.eval(tensors)
     out = TrellisLinear(path, tensors)
+    if first._input_key is not None:
+        object.__setattr__(out, "_input_key", first._input_key)
     start = 0
     for m in siblings:
         n = m["tq_words"].shape[0]
@@ -735,7 +779,13 @@ def install(model: nn.Module) -> int:
         key = next(_KEYS)
         for module in siblings:
             object.__setattr__(module, "_input_key", key)
-        _stack(siblings)
+        if len(siblings) <= 4:
+            by_code: dict[str, list[TrellisLinear]] = {}
+            for module in siblings:
+                by_code.setdefault(module.code, []).append(module)
+            for sub in by_code.values():
+                if len(sub) > 1:
+                    _stack(sub)
     for _, module in model.named_modules():
         if isinstance(module.get("in_proj_qkv"), TrellisLinear):
             _pair_rows(module)

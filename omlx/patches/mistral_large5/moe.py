@@ -17,9 +17,12 @@ from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from .config import TextConfig
 from .kernels import (
+    a8_or_none,
     clamped_relu2_fast,
+    decode_exact_linear,
     mxfp4_relu2,
     mxfp4_w2_weighted_sum,
+    project,
     wide_read_rms_norm,
     wide_write,
 )
@@ -77,7 +80,8 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
+        h = clamped_relu2(project(self.w1, x), self.clamp_scale)
+        return project(self.w2, h)
 
 
 def _can_fuse_relu2(x, indices, weight, scales, qparams):
@@ -137,17 +141,19 @@ class SwitchClampedReLU2MLP(nn.Module):
         if do_sort:
             x_tok, row_map, idx, inv_order = sort_routes(x, indices)
             if type(w) is QuantizedSwitchLinear:
-                h = sorted_gather_qmm_rows(
-                    x_tok,
-                    row_map,
-                    w.weight,
-                    w.scales,
-                    w.get("biases"),
-                    idx,
-                    group_size=w.group_size,
-                    bits=w.bits,
-                    mode=w.mode,
-                )
+                h = a8_or_none(w, x_tok, row_map, idx)
+                if h is None:
+                    h = sorted_gather_qmm_rows(
+                        x_tok,
+                        row_map,
+                        w.weight,
+                        w.scales,
+                        w.get("biases"),
+                        idx,
+                        group_size=w.group_size,
+                        bits=w.bits,
+                        mode=w.mode,
+                    )
             x = x_tok[row_map]
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
@@ -268,6 +274,7 @@ class MistralLatentMoE(nn.Module):
         )
 
     def _route(self, router_input: mx.array) -> tuple[mx.array, mx.array]:
+        logits = decode_exact_linear(self.gate, router_input)
         if (
             self.scoring_func == "sigmoid"
             and self.norm_topk_prob
@@ -276,7 +283,6 @@ class MistralLatentMoE(nn.Module):
             and self.num_experts % 32 == 0
             and mx.default_device() == mx.gpu
         ):
-            logits = self.gate(router_input)
             inds, weights = route_topk(
                 logits.reshape(-1, self.num_experts),
                 self.router_biases,
@@ -286,7 +292,7 @@ class MistralLatentMoE(nn.Module):
             shape = (*logits.shape[:-1], self.top_k)
             return inds.reshape(shape), weights.reshape(shape)
         scores, neg_keys = _route_scores(
-            self.gate(router_input),
+            logits,
             self.router_biases,
             self.scoring_func == "sigmoid",
             self.router_bias_space == "logit",
@@ -299,12 +305,30 @@ class MistralLatentMoE(nn.Module):
         )
         return inds, weights
 
-    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
-        inds, weights = self._route(shortcut_input)
-        routed_in = self.routed_expert_down_proj(shortcut_input)
-        routed_out = self.switch_mlp(
-            routed_in, inds, scores=weights, weighted_sum=True
+    def _routed_inputs(self, shortcut_input, routes=None):
+        if routes is None:
+            routes = self._route(shortcut_input)
+        return project(self.routed_expert_down_proj, shortcut_input), *routes
+
+    def _combine(self, ffn_input, routed_out, shared_out=None):
+        routed_out = project(
+            self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
         )
-        routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
-        shared_out = self.shared_experts(ffn_input)
+        if shared_out is None:
+            shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out
+
+    def __call__(
+        self,
+        ffn_input: mx.array,
+        shortcut_input: mx.array,
+        routes: tuple[mx.array, mx.array, mx.array | None] | None = None,
+    ) -> mx.array:
+        inputs = self._routed_inputs(shortcut_input, routes)
+        if routes is None:
+            routed_out = self.switch_mlp(*inputs, weighted_sum=True)
+            return self._combine(ffn_input, routed_out)
+        routed_out, shared_out = self.switch_mlp.decode(
+            self.shared_experts, ffn_input, *inputs
+        )
+        return self._combine(ffn_input, routed_out, shared_out)
