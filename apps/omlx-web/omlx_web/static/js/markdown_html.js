@@ -6,15 +6,15 @@
         'mark nav ol p picture pre q rp rt ruby s samp section small source span strike strong sub summary sup ' +
         'table tbody td tfoot th thead time tr tt u ul var video wbr'
     ).split(' '));
-    const TAG_NAME = /<[/!?]?([a-z][\w-]*)/gi;
-    const DRAWING = /<(svg|math)[\s>][\s\S]*?<\/\1>/gi;
-    const LEADING_DRAWING = /^ {0,3}<(svg|math)[\s>][\s\S]*?<\/\1>/i;
+    const DRAWING = /<(svg|math)[\s>](?:<\1[\s>](?:(?!<\/?\1[\s>])[\s\S])*<\/\1>|(?!<\/?\1[\s>])[\s\S])*<\/\1>/gi;
+    const LEADING_DRAWING = new RegExp(`^ {0,3}${DRAWING.source}`, 'i');
+    const KEPT_OR_TAG = new RegExp(`<!--[\\s\\S]*?(?:-->|$)|${DRAWING.source}|<[/!?]?([a-z][\\w-]*)`, 'gi');
 
-    // For marked, undefined leaves the source as text and false runs its own HTML tokenizer.
-    const htmlOrText = html => {
-        const names = [...html.replace(DRAWING, '').matchAll(TAG_NAME)].map(match => match[1].toLowerCase());
-        return names.every(name => RENDERED_TAGS.has(name)) ? false : undefined;
-    };
+    const escapeUnrendered = html => html.replace(KEPT_OR_TAG, (match, drawing, name) =>
+        name && !RENDERED_TAGS.has(name.toLowerCase()) ? `&lt;${match.slice(1)}` : match);
+
+    const joinDrawingLines = src => src.replace(DRAWING, drawing =>
+        drawing.replace(/^[^>]+|\n(?=[ \t]*\n)/g, part => part.replace(/\n/g, ' ')));
 
     const drawingToken = (src, block) => {
         const drawing = LEADING_DRAWING.exec(src);
@@ -24,12 +24,19 @@
     const api = {
         tokenizer: {
             html(src) {
-                const match = this.rules.block.html.exec(src);
-                if (match) return drawingToken(src, true) || htmlOrText(match[0]);
+                const match = /^ {0,3}</.test(src) && this.rules.block.html.exec(joinDrawingLines(src));
+                if (!match) return;
+                const raw = src.slice(0, match[0].length);
+                const text = escapeUnrendered(raw);
+                if (/^ *</.test(text)) return drawingToken(src, true) || {type: 'html', block: true, raw, text};
             },
             tag(src) {
                 const match = this.rules.inline.tag.exec(src);
-                if (match) return drawingToken(src, false) || htmlOrText(match[0]);
+                if (!match) return;
+                const [raw] = match;
+                // marked: false runs its own tokenizer, which tracks open <a>, <code> and <pre> tags.
+                return drawingToken(src, false) || (escapeUnrendered(raw)[0] === '<' ? false :
+                    {type: 'text', raw, text: raw.replace(/</g, '&lt;').replace(/>/g, '&gt;')});
             },
         },
     };

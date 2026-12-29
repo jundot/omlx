@@ -55,3 +55,13 @@ test('formatting tags and drawings still render', () => {
         '<svg>\n<circle r="4"/>\n\n<circle r="2"/>\n</svg><p>Two dots</p>\n',
     );
 });
+
+test('an unknown tag inside code or an HTML block is text and the rest stays HTML', () => {
+    assert.equal(render('Use <code><title></code>.'), '<p>Use <code>&lt;title&gt;</code>.</p>\n');
+    assert.equal(
+        render('<table>\n<tr><td>vector<int></td></tr>\n</table>'),
+        '<table>\n<tr><td>vector&lt;int></td></tr>\n</table>',
+    );
+    const unchanged = '<!-- <repo-url> -->\n<div>\n<svg>\n<svg><circle r="4"/></svg>\n\n<rect/>\n</svg>\n</div>';
+    assert.equal(render(unchanged), unchanged);
+});
