@@ -3349,12 +3349,18 @@ async def update_model_settings(
             # Reset to auto-detected type
             from pathlib import Path
 
-            from ..model_discovery import detect_model_type
+            from ..model_discovery import (
+                TEXT_ONLY_VLM_ENGINE_MODEL_TYPES,
+                detect_model_type,
+            )
 
             detected_type = detect_model_type(Path(entry.model_path))
             staged.model_type = detected_type
             staged.engine_type = type_to_engine.get(detected_type, "batched")
-            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+            if detected_type == "llm" and (
+                not engine_pool._has_mlx_lm_path(entry)
+                or entry.config_model_type in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+            ):
                 staged.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window

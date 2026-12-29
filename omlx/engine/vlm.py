@@ -2389,12 +2389,16 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_settings, "moe_expert_offload_enabled", False
                     ):
                         load_kwargs["lazy"] = True
-                    if model_type == "muse_glimmer" and getattr(
-                        self._model_settings, "skip_vision_encoder", False
-                    ):
-                        from ..patches.muse_glimmer_loading import load_text_only
+                    if model_type == "muse_glimmer":
+                        from ..patches.muse_glimmer_loading import (
+                            is_text_only_export,
+                            load_text_only,
+                        )
 
-                        return load_text_only(self._model_name, **load_kwargs)
+                        if getattr(
+                            self._model_settings, "skip_vision_encoder", False
+                        ) or is_text_only_export(self._model_name):
+                            return load_text_only(self._model_name, **load_kwargs)
                     loaded = vlm_load(
                         self._model_name,
                         **load_kwargs,
