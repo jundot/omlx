@@ -2,6 +2,8 @@
 """HTTP contract for the browser admin pages and the session flows they use."""
 
 import ast
+import re
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -134,6 +136,48 @@ class TestProtectedPages:
             client.post("/admin/api/global-settings", json={"ui_language": "en"})
         page = client.get("/admin/dashboard", headers=HTML).text
         assert '<html lang="en">' in page
+
+
+class _StartTags(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = []
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+
+
+class TestDashboardTabs:
+    def test_each_tab_holds_its_fields_in_a_form_that_cannot_submit(self, web):
+        client, _ = web
+        _login(client)
+        page = _StartTags()
+        page.feed(client.get("/admin/dashboard", headers=HTML).text)
+        guarded = set()
+        for (_, tab), (form, form_attrs), (button, button_attrs) in zip(
+            page.tags, page.tags[1:], page.tags[2:]
+        ):
+            show = tab.get("x-show", "")
+            if (
+                re.fullmatch(r"(mainTab|activeTab|benchTab) === '\w+'", show)
+                and form == "form"
+                and {"novalidate", "@submit.prevent"} <= form_attrs.keys()
+                and button == "button"
+                and button_attrs == {"type": "submit", "disabled": None, "hidden": None}
+            ):
+                guarded.add(show)
+        assert guarded == {
+            "mainTab === 'status'",
+            "mainTab === 'models'",
+            "mainTab === 'logs'",
+            "activeTab === 'global'",
+            "activeTab === 'integrations'",
+            "activeTab === 'models'",
+            "activeTab === 'theme'",
+            "benchTab === 'throughput'",
+            "benchTab === 'accuracy'",
+            "benchTab === 'context'",
+        }
 
 
 class TestStaticFiles:

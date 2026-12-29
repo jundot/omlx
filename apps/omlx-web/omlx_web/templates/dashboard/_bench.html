@@ -18,6 +18,8 @@
 
                 <!-- Throughput tab -->
                 <div x-show="benchTab === 'throughput'" x-cloak>
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8">
@@ -578,6 +580,7 @@
                      x-cloak
                      x-text="benchTip?.text"
                      class="bench-tip-fixed"></div>
+                </form>
                 </div>
 
                 <!-- Benchmark run confirmation (every bench unloads the resident models) -->

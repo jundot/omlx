@@ -1,5 +1,7 @@
 {% import "components/ui.html" as ui %}
             <div x-show="mainTab === 'models'" x-cloak role="tabpanel" id="panel-models" aria-labelledby="tab-models">
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     <div class="page-tabs mb-6 animate-fade-in-up">
                         {{ ui.segmented([('manager', t('models.tab.manager')), ('downloader', t('models.tab.downloader')), ('quantizer', t('models.tab.quantizer')), ('uploader', t('models.tab.uploader'))],
@@ -2344,4 +2346,5 @@
                         </template>
                     </div>
                 </div>
+                </form>
             </div>

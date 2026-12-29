@@ -7,6 +7,8 @@
 
             <!-- Global Settings Tab -->
             <div x-show="activeTab === 'global'" x-cloak>
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8 flex items-start justify-between gap-4">
@@ -1448,10 +1450,13 @@
                         </div>
                     </div>
                 </div>
+                </form>
             </div>
 
             <!-- Integration Settings Tab -->
             <div x-show="activeTab === 'integrations'" x-cloak>
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     <div class="mb-8">
                         <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('settings.integrations.section_label') }}</h2>
@@ -2028,10 +2033,13 @@
                         </div>
                     </div>
                 </div>
+                </form>
             </div>
 
             <!-- Model Settings Tab -->
             <div x-show="activeTab === 'models'" x-cloak>
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8">
@@ -2389,10 +2397,13 @@
                         </div>
                     </div>
                 </div>
+                </form>
             </div>
 
             <!-- Custom Theme Tab -->
             <div x-show="activeTab === 'theme'" x-cloak>
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8">
@@ -2592,6 +2603,7 @@
                     </div>
 
                 </div>
+                </form>
             </div>
             </div>
 
