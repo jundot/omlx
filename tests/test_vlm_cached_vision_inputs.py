@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
-from omlx.engine.vlm import VLMBatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine, _mistral_image_token_starts
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.utils.image import compute_per_image_hashes
 
@@ -267,3 +267,96 @@ def test_guard_stale_grid_rejected(cache, monkeypatch):
     assert seen == [1]
     assert out["image_grid_thw"].tolist() == [[1, 4, 4], [1, 2, 2]]
     assert cache.get_grid(hashes[1], _MODEL) == [1, 2, 2]
+
+
+def _make_mistral_engine(cache, encoded_calls=None):
+    it_id, ib_id, ie_id = 10, 12, 13
+    stride = 28
+
+    class _Tok:
+        def __call__(self, text, add_special_tokens=False):
+            assert "[IMG]" not in text
+            return {"input_ids": [100 + ord(c) for c in text]}
+
+    def _encode_images(pixel_values, image_sizes):
+        out = []
+        for size in image_sizes.tolist():
+            rows = (int(size[0]) // stride) * (int(size[1]) // stride)
+            if encoded_calls is not None:
+                encoded_calls.append(size)
+            out.append(mx.full((rows, 8), 3.0))
+        return out
+
+    eng = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    eng._vlm_model = SimpleNamespace(
+        encode_images=_encode_images,
+        config=SimpleNamespace(model_type="mistral_large5", image_token_index=it_id),
+    )
+    eng._model_name = _MODEL
+    eng._vision_cache = cache
+    eng._vision_cache_enabled = True
+    eng._processor = SimpleNamespace(
+        tokenizer=_Tok(),
+        image_token="[IMG]",
+        image_token_id=it_id,
+        image_break_token_id=ib_id,
+        image_end_token_id=ie_id,
+        patch_size=14,
+        spatial_merge_size=2,
+    )
+    return eng
+
+
+def test_mistral_image_token_starts_locates_spans_and_skips_literal_img():
+    it, ib, ie = 10, 12, 13
+    img0 = [it, it, ib, it, it, ie]
+    img1 = [it, ib, it, ib, it, ie]
+    tokens = [1, it, 2, *img0, 3, 4, *img1, 5]
+    starts = _mistral_image_token_starts(
+        tokens, [[56, 56], [84, 28]], it, ib, ie, 28
+    )
+    assert starts == [3, 3 + len(img0) + 2]
+
+
+def test_mistral_cached_inputs_skip_processor_on_hits_and_encode_misses_only(
+    cache, monkeypatch
+):
+    imgs = _images()
+    hashes = compute_per_image_hashes(imgs)
+    cache.put(hashes[0], _MODEL, mx.full((4, 8), 7.0), grid=[1, 56, 56])
+
+    seen, encoded = [], []
+
+    def _fake_prepare(processor, images=None, prompts=None, **kw):
+        seen.append(len(images))
+        return {
+            "pixel_values": mx.zeros((len(images), 3, 28, 56), dtype=mx.float32),
+            "image_sizes": mx.array([[28, 56]] * len(images), dtype=mx.int32),
+        }
+
+    monkeypatch.setattr("mlx_vlm.utils.prepare_inputs", _fake_prepare)
+    eng = _make_mistral_engine(cache, encoded)
+
+    out = eng._try_build_cached_vision_inputs("A[IMG]B[IMG]C", imgs)
+    assert out is not None
+    assert seen == [1] and encoded == [[28, 56]]
+    assert cache.get_grid(hashes[1], _MODEL) == [1, 28, 56]
+    assert out["image_sizes"].tolist() == [[56, 56], [28, 56]]
+    ids = out["input_ids"][0].tolist()
+    assert ids == [
+        100 + ord("A"),
+        10, 10, 12, 10, 10, 13,
+        100 + ord("B"),
+        10, 10, 13,
+        100 + ord("C"),
+    ]
+    assert _mistral_image_token_starts(ids, out["image_sizes"], 10, 12, 13, 28) == [1, 8]
+    assert out["cached_image_features"].shape == (6, 8)
+    assert float(out["cached_image_features"][0, 0].item()) == 7.0
+    assert float(out["cached_image_features"][4, 0].item()) == 3.0
+
+    seen.clear()
+    encoded.clear()
+    out2 = eng._try_build_cached_vision_inputs("A[IMG]B[IMG]C", imgs)
+    assert out2 is not None and seen == [] and encoded == []
+    assert out2["input_ids"].tolist() == out["input_ids"].tolist()

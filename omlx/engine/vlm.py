@@ -1482,10 +1482,9 @@ _GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next", "bailing_moe_v3_v
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
 # excluded: their audio-aware pipeline owns input assembly.
-_CACHED_INPUT_FAST_PREPARE_MODEL_TYPES = _QWEN_VISION_MODELS - {
-    "mimo_v2",
-    "mimo_v2_flash",
-}
+_CACHED_INPUT_FAST_PREPARE_MODEL_TYPES = (
+    _QWEN_VISION_MODELS - {"mimo_v2", "mimo_v2_flash"}
+) | {"mistral_large5"}
 
 
 def _grid_row(image_grid_thw: Any, i: int) -> Optional[List[int]]:
@@ -1495,6 +1494,43 @@ def _grid_row(image_grid_thw: Any, i: int) -> Optional[List[int]]:
     except (IndexError, TypeError, ValueError):
         return None
     return row if len(row) == 3 else None
+
+
+def _mistral_image_token_starts(
+    token_ids: list[int],
+    image_sizes: Any,
+    image_token_id: int,
+    image_break_token_id: int,
+    image_end_token_id: int,
+    patch_stride: int,
+) -> list[int]:
+    sizes = image_sizes.tolist() if hasattr(image_sizes, "tolist") else image_sizes
+    if patch_stride <= 0:
+        raise ValueError("Invalid patch stride for Mistral image boundaries")
+    starts: list[int] = []
+    cursor = 0
+    for h, w in sizes:
+        num_h, num_w = int(h) // patch_stride, int(w) // patch_stride
+        if num_h <= 0 or num_w <= 0:
+            raise ValueError("Invalid image size for Mistral cache boundaries")
+        block = ([image_token_id] * num_w + [image_break_token_id]) * (num_h - 1)
+        block += [image_token_id] * num_w + [image_end_token_id]
+        span = len(block)
+        found = -1
+        while True:
+            try:
+                pos = token_ids.index(image_token_id, cursor)
+            except ValueError:
+                break
+            if token_ids[pos : pos + span] == block:
+                found = pos
+                break
+            cursor = pos + 1
+        if found < 0:
+            raise ValueError("Mistral image token span not found")
+        starts.append(found)
+        cursor = found + span
+    return starts
 
 
 def _grid_image_token_starts(
@@ -4109,13 +4145,21 @@ class VLMBatchedEngine(BaseEngine):
         model_type = self.model_type or ""
         if model_type == "mistral_large5":
             image_sizes = extra_model_inputs["image_sizes"]
+            sizes = (
+                image_sizes.tolist() if hasattr(image_sizes, "tolist") else image_sizes
+            )
             features = list(cached_per_image)
             for i, cached in enumerate(cached_per_image):
                 if cached is None:
                     [features[i]] = model.encode_images(
                         pixel_values[i : i + 1], image_sizes[i : i + 1]
                     )
-                    self._vision_cache.put(per_hashes[i], self._model_name, features[i])
+                    self._vision_cache.put(
+                        per_hashes[i],
+                        self._model_name,
+                        features[i],
+                        grid=[1, int(sizes[i][0]), int(sizes[i][1])],
+                    )
             combined = mx.concatenate(features, axis=0)
             if self._vision_features_match_image_tokens(combined, image_token_count):
                 return combined
@@ -4196,6 +4240,116 @@ class VLMBatchedEngine(BaseEngine):
             )
             return None
 
+    def _try_build_cached_mistral_vision_inputs(
+        self,
+        prompt: str,
+        images: List[Any],
+    ) -> Optional[Dict[str, Any]]:
+        processor = self._processor
+        tokenizer = getattr(processor, "tokenizer", None)
+        marker = getattr(processor, "image_token", None)
+        it_id = getattr(processor, "image_token_id", None)
+        ib_id = getattr(processor, "image_break_token_id", None)
+        ie_id = getattr(processor, "image_end_token_id", None)
+        stride = int(getattr(processor, "patch_size", 0) or 0) * int(
+            getattr(processor, "spatial_merge_size", 0) or 0
+        )
+        if (
+            tokenizer is None
+            or not isinstance(marker, str)
+            or not marker
+            or None in (it_id, ib_id, ie_id)
+            or stride <= 0
+            or prompt.count(marker) != len(images)
+        ):
+            return None
+
+        per_hashes = compute_per_image_hashes(images)
+        feats: List[Optional[mx.array]] = []
+        grids: List[Optional[List[int]]] = []
+        for h in per_hashes:
+            feat = self._vision_cache.get(h, self._model_name)
+            grid = self._vision_cache.get_grid(h, self._model_name)
+            if (
+                feat is not None
+                and grid is not None
+                and len(grid) == 3
+                and grid[0] == 1
+                and grid[1] > 0
+                and grid[2] > 0
+                and grid[1] % stride == 0
+                and grid[2] % stride == 0
+                and feat.shape[0] == (grid[1] // stride) * (grid[2] // stride)
+            ):
+                feats.append(feat)
+                grids.append(grid)
+            else:
+                feats.append(None)
+                grids.append(None)
+        miss_idx = [i for i, f in enumerate(feats) if f is None]
+        if len(miss_idx) == len(images):
+            return None
+
+        miss_pv = None
+        if miss_idx:
+            from mlx_vlm.utils import prepare_inputs
+
+            miss_inputs = prepare_inputs(
+                processor,
+                images=[images[i] for i in miss_idx],
+                prompts=[marker * len(miss_idx)],
+            )
+            miss_pv = miss_inputs.get("pixel_values")
+            miss_sizes = miss_inputs.get("image_sizes")
+            if miss_pv is None or miss_sizes is None:
+                return None
+            miss_feats = self._vlm_model.encode_images(miss_pv, miss_sizes)
+            if len(miss_feats) != len(miss_idx):
+                return None
+            sizes_list = (
+                miss_sizes.tolist() if hasattr(miss_sizes, "tolist") else miss_sizes
+            )
+            for k, i in enumerate(miss_idx):
+                grid = [1, int(sizes_list[k][0]), int(sizes_list[k][1])]
+                if (
+                    grid[1] <= 0
+                    or grid[2] <= 0
+                    or grid[1] % stride != 0
+                    or grid[2] % stride != 0
+                    or miss_feats[k].shape[0]
+                    != (grid[1] // stride) * (grid[2] // stride)
+                ):
+                    return None
+                feats[i] = miss_feats[k]
+                grids[i] = grid
+                self._vision_cache.put(
+                    per_hashes[i], self._model_name, miss_feats[k], grid=grid
+                )
+
+        token_ids: List[int] = []
+        chunks = prompt.split(marker)
+        for k, chunk in enumerate(chunks):
+            if chunk:
+                enc = tokenizer(chunk, add_special_tokens=False)
+                token_ids.extend(enc["input_ids"])
+            if k < len(chunks) - 1:
+                num_h, num_w = grids[k][1] // stride, grids[k][2] // stride
+                token_ids.extend(([it_id] * num_w + [ib_id]) * (num_h - 1))
+                token_ids.extend([it_id] * num_w)
+                token_ids.append(ie_id)
+
+        combined = mx.concatenate(feats, axis=0)
+        if sum(1 for t in token_ids if t == it_id) != combined.shape[0]:
+            return None
+
+        return {
+            "input_ids": mx.array([token_ids]),
+            "attention_mask": mx.ones((1, len(token_ids)), dtype=mx.int32),
+            "pixel_values": miss_pv if miss_idx else mx.zeros((0, 1), dtype=mx.float32),
+            "image_sizes": mx.array([[g[1], g[2]] for g in grids], dtype=mx.int32),
+            "cached_image_features": combined,
+        }
+
     def _try_build_cached_vision_inputs(
         self,
         prompt: str,
@@ -4218,6 +4372,8 @@ class VLMBatchedEngine(BaseEngine):
         ):
             return None
         try:
+            if model_type == "mistral_large5":
+                return self._try_build_cached_mistral_vision_inputs(prompt, images)
             processor = self._processor
             tokenizer = getattr(processor, "tokenizer", None)
             image_processor = getattr(processor, "image_processor", None)
@@ -4845,6 +5001,19 @@ class VLMBatchedEngine(BaseEngine):
                         inputs["image_grid_thw"],
                         self._vlm_model.config.image_token_id,
                         self._processor.image_processor.merge_size,
+                    )
+                elif (
+                    model_type == "mistral_large5"
+                    and inputs.get("image_sizes") is not None
+                ):
+                    image_starts = _mistral_image_token_starts(
+                        token_ids,
+                        inputs["image_sizes"],
+                        self._processor.image_token_id,
+                        self._processor.image_break_token_id,
+                        self._processor.image_end_token_id,
+                        int(self._processor.patch_size)
+                        * int(self._processor.spatial_merge_size),
                     )
                 if image_starts is not None and (
                     len(image_starts) != num_images
