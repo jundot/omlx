@@ -2938,6 +2938,7 @@
                 braveKeySet: false,
                 searxngUrlSet: false,
                 ddgsBackendsSet: false,
+                exaKeySet: false,
             },
             // Audio (ASR) Upload State — File object kept in memory only,
             // never base64-encoded and never persisted to localStorage
@@ -4497,6 +4498,7 @@
         const s = this.webSearchSettings;
         if (s.provider === 'brave') return s.braveKeySet;
         if (s.provider === 'searxng') return s.searxngUrlSet;
+        if (s.provider === 'exa') return s.exaKeySet;
         if (s.provider === 'ddgs_custom') return s.ddgsBackendsSet;
         return true; // ddgs total / duckduckgo need no configuration
     },
@@ -5265,6 +5267,7 @@
                     braveKeySet: Boolean(integrations.web_search_brave_api_key),
                     searxngUrlSet: Boolean(integrations.web_search_searxng_url),
                     ddgsBackendsSet: Boolean(integrations.web_search_ddgs_backends),
+                    exaKeySet: Boolean(integrations.web_search_exa_api_key),
                 };
             }
             this._mirrorAliasModelTypes();

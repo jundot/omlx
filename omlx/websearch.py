@@ -36,7 +36,7 @@ from .api.markitdown import convert_html_to_markdown
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PROVIDERS = ("ddgs", "ddgs_custom", "duckduckgo", "brave", "searxng")
+SUPPORTED_PROVIDERS = ("ddgs", "ddgs_custom", "duckduckgo", "brave", "searxng", "exa")
 
 # Text backends the pinned ddgs 9.14.1 actually registers (bing/google
 # exist as modules but are disabled in this version).
@@ -251,7 +251,7 @@ class BraveProvider(SearchProvider):
                 f"No Brave Search API key is configured. Add one in {_SETTINGS_HINT}.",
                 True,
             )
-        response = await _provider_get(
+        response = await _provider_request(
             self.ENDPOINT,
             params={"q": query, "count": max_results},
             headers={
@@ -291,7 +291,7 @@ class SearXNGProvider(SearchProvider):
                 f"No SearXNG instance URL is configured. Add one in {_SETTINGS_HINT}.",
                 True,
             )
-        response = await _provider_get(
+        response = await _provider_request(
             f"{self._base_url}/search",
             params={"q": query, "format": "json"},
             headers={"Accept": "application/json"},
@@ -311,18 +311,73 @@ class SearXNGProvider(SearchProvider):
         ]
 
 
-async def _provider_get(
+class ExaProvider(SearchProvider):
+    name = "exa"
+
+    ENDPOINT = "https://api.exa.ai/search"
+
+    def __init__(
+        self, api_key: str, transport: httpx.AsyncBaseTransport | None = None
+    ):
+        self._api_key = (api_key or "").strip()
+        self._transport = transport
+
+    async def search(self, query: str, max_results: int) -> list[dict[str, Any]]:
+        if not self._api_key:
+            raise WebSearchError(
+                "missing_api_key",
+                f"No Exa API key is configured. Add one in {_SETTINGS_HINT}.",
+                True,
+            )
+        response = await _provider_request(
+            self.ENDPOINT,
+            params={},
+            headers={"x-api-key": self._api_key, "Accept": "application/json"},
+            source="Exa",
+            transport=self._transport,
+            json_body={
+                "query": query,
+                "numResults": max_results,
+                "contents": {
+                    "highlights": {"numSentences": 2, "highlightsPerUrl": 1}
+                },
+            },
+        )
+        data = _parse_json(response, "Exa")
+        rows = data.get("results") if isinstance(data, dict) else None
+        return [
+            {
+                "title": row.get("title"),
+                "url": row.get("url"),
+                "snippet": (
+                    row["highlights"][0]
+                    if isinstance(row.get("highlights"), list) and row["highlights"]
+                    else ""
+                ),
+            }
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict)
+        ]
+
+
+async def _provider_request(
     url: str,
     params: dict[str, Any],
     headers: dict[str, str],
     source: str,
     transport: httpx.AsyncBaseTransport | None,
+    json_body: dict[str, Any] | None = None,
 ) -> httpx.Response:
     async with httpx.AsyncClient(
         timeout=HTTP_TIMEOUT_SECONDS, transport=transport
     ) as client:
         try:
-            response = await client.get(url, params=params, headers=headers)
+            if json_body is None:
+                response = await client.get(url, params=params, headers=headers)
+            else:
+                response = await client.post(
+                    url, params=params, json=json_body, headers=headers
+                )
         except httpx.TimeoutException as exc:
             raise WebSearchError(
                 "provider_unavailable", f"{source} timed out."
@@ -368,6 +423,7 @@ def build_provider(
     brave_api_key: str = "",
     searxng_url: str = "",
     ddgs_backends: str = "",
+    exa_api_key: str = "",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> SearchProvider:
     """Build a provider from explicit values (settings or a pending form)."""
@@ -380,6 +436,8 @@ def build_provider(
         return BraveProvider(brave_api_key, transport=transport)
     if normalized == "searxng":
         return SearXNGProvider(searxng_url, transport=transport)
+    if normalized == "exa":
+        return ExaProvider(exa_api_key, transport=transport)
     if normalized == "duckduckgo":
         return DdgsProvider("duckduckgo", "duckduckgo")
     if normalized == "ddgs_custom":
@@ -424,6 +482,7 @@ async def _search_with_provider(
     brave_api_key: str,
     searxng_url: str,
     ddgs_backends: str,
+    exa_api_key: str,
     max_results: int,
     content_mode: str,
     content_max_chars: int,
@@ -441,6 +500,7 @@ async def _search_with_provider(
             brave_api_key=brave_api_key,
             searxng_url=searxng_url,
             ddgs_backends=ddgs_backends,
+            exa_api_key=exa_api_key,
             transport=transport,
         )
         rows = await provider.search(trimmed, max_results)
@@ -483,6 +543,7 @@ async def run_web_search(
         getattr(integrations, "web_search_brave_api_key", ""),
         getattr(integrations, "web_search_searxng_url", ""),
         getattr(integrations, "web_search_ddgs_backends", ""),
+        getattr(integrations, "web_search_exa_api_key", ""),
         clamp_max_results(getattr(integrations, "web_search_max_results", None)),
         getattr(integrations, "web_search_content_mode", "snippet"),
         fetch_content_chars(integrations),
@@ -504,6 +565,7 @@ async def run_web_search_test(
     brave_api_key: str = "",
     searxng_url: str = "",
     ddgs_backends: str = "",
+    exa_api_key: str = "",
     max_results: int = DEFAULT_MAX_RESULTS,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -518,6 +580,7 @@ async def run_web_search_test(
         brave_api_key,
         searxng_url,
         ddgs_backends,
+        exa_api_key,
         clamp_max_results(max_results),
         "snippet",
         DEFAULT_FETCH_CONTENT_CHARS,

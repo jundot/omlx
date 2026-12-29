@@ -3,7 +3,7 @@
 Code WebSearch handler in omlx/api/anthropic_web_search.py.
 
 Covers result sanitization, provider adapters (ddgs is monkeypatched,
-brave/searxng use httpx.MockTransport), backend selection for the ddgs
+brave/searxng/exa use httpx.MockTransport), backend selection for the ddgs
 providers, the payload contract of run_web_search / run_fetch_url
 (including full-content mode and configurable truncation), the SSRF
 guard, and the /v1/web HTTP layer.
@@ -24,6 +24,7 @@ from omlx.api.anthropic_models import MessagesRequest
 from omlx.settings import IntegrationSettings
 from omlx.websearch import (
     BraveProvider,
+    ExaProvider,
     SearXNGProvider,
     WebSearchError,
     build_provider,
@@ -146,6 +147,7 @@ class TestBuildProvider:
     def test_known_providers(self):
         assert build_provider("brave", brave_api_key="k").name == "brave"
         assert build_provider("searxng", searxng_url="http://x").name == "searxng"
+        assert build_provider("exa", exa_api_key="k").name == "exa"
 
     def test_unknown_provider_raises(self):
         with pytest.raises(WebSearchError) as exc_info:
@@ -284,6 +286,70 @@ class TestBraveProvider:
         with pytest.raises(WebSearchError) as exc_info:
             await provider.search("mlx", 3)
         assert exc_info.value.code == "invalid_response"
+
+
+class TestExaProvider:
+    def _transport(self, handler):
+        return httpx.MockTransport(handler)
+
+    async def test_request_shape_and_parsing(self):
+        seen = {}
+
+        def handler(request):
+            seen["url"] = str(request.url)
+            seen["key"] = request.headers.get("x-api-key")
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "T",
+                            "url": "https://example.com/",
+                            "highlights": ["H1", "H2"],
+                        },
+                        {"title": "NoSnippet", "url": "https://example.com/2"},
+                    ]
+                },
+            )
+
+        provider = ExaProvider("key123", transport=self._transport(handler))
+        rows = await provider.search("mlx", 5)
+        assert seen["url"] == "https://api.exa.ai/search"
+        assert seen["key"] == "key123"
+        assert seen["body"] == {
+            "query": "mlx",
+            "numResults": 5,
+            "contents": {"highlights": {"numSentences": 2, "highlightsPerUrl": 1}},
+        }
+        assert rows == [
+            {"title": "T", "url": "https://example.com/", "snippet": "H1"},
+            {"title": "NoSnippet", "url": "https://example.com/2", "snippet": ""},
+        ]
+
+    async def test_empty_key_fails_without_request(self):
+        def handler(request):
+            raise AssertionError("no request expected without a key")
+
+        provider = ExaProvider("", transport=self._transport(handler))
+        with pytest.raises(WebSearchError) as exc_info:
+            await provider.search("mlx", 3)
+        assert exc_info.value.code == "missing_api_key"
+        assert exc_info.value.needs_user_action is True
+
+    async def test_run_web_search_passes_key_from_settings(self):
+        def handler(request):
+            assert request.headers.get("x-api-key") == "exa-key"
+            return httpx.Response(200, json={"results": []})
+
+        payload = await run_web_search(
+            "mlx",
+            make_integrations(provider="exa", web_search_exa_api_key="exa-key"),
+            transport=self._transport(handler),
+        )
+        assert payload["ok"] is True
+        assert payload["provider"] == "exa"
+        assert payload["results"] == []
 
 
 class TestSearXNGProvider:

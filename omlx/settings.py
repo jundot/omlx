@@ -1087,9 +1087,11 @@ class IntegrationSettings:
     markitdown_pdf_processing_engine: str = "markitdown"
     macos_say_enabled: bool = False
     # "ddgs" (all engines) | "ddgs_custom" | "duckduckgo" | "brave" | "searxng"
+    # | "exa"
     web_search_provider: str = "ddgs"
     web_search_brave_api_key: str = ""
     web_search_searxng_url: str = ""
+    web_search_exa_api_key: str = ""
     web_search_ddgs_backends: str = ""  # comma-separated, used by ddgs_custom
     web_search_max_results: int = 3  # 1..10
     web_search_content_mode: str = "snippet"  # "snippet" | "full"
@@ -1132,6 +1134,7 @@ class IntegrationSettings:
             "web_search_provider": self.web_search_provider,
             "web_search_brave_api_key": self.web_search_brave_api_key,
             "web_search_searxng_url": self.web_search_searxng_url,
+            "web_search_exa_api_key": self.web_search_exa_api_key,
             "web_search_ddgs_backends": self.web_search_ddgs_backends,
             "web_search_max_results": self.web_search_max_results,
             "web_search_content_mode": self.web_search_content_mode,
@@ -1178,6 +1181,7 @@ class IntegrationSettings:
             web_search_provider=data.get("web_search_provider", "ddgs"),
             web_search_brave_api_key=data.get("web_search_brave_api_key", ""),
             web_search_searxng_url=data.get("web_search_searxng_url", ""),
+            web_search_exa_api_key=data.get("web_search_exa_api_key", ""),
             web_search_ddgs_backends=data.get("web_search_ddgs_backends", ""),
             web_search_max_results=data.get("web_search_max_results", 3),
             web_search_content_mode=data.get("web_search_content_mode", "snippet"),
