@@ -76,8 +76,9 @@ def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h[:, dead] = 0
         h[np.diag_indices_from(h)] += _DAMP * d[~dead].mean()
         h[dead, dead] = 1.0
-    upper = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
-    return np.linalg.inv(upper), dead
+    lower = mx.array(np.linalg.cholesky(h[::-1, ::-1]), dtype=mx.float64)
+    inverse = np.asarray(mx.linalg.tri_inv(lower, stream=mx.cpu))
+    return inverse[::-1, ::-1].astype(np.float32), dead
 
 
 def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.ndarray]:
@@ -92,7 +93,7 @@ def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.nd
     g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
     g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
     parts = list(_POOL.map(_factor, list(g)))
-    u = np.stack([p[0] for p in parts]).astype(np.float32)
+    u = np.stack([p[0] for p in parts])
     dead = np.stack([p[1] for p in parts])
     nb = k // 16
     blocks = u.reshape(len(u), nb, 16, nb, 16)[:, np.arange(nb), :, np.arange(nb), :]
@@ -117,6 +118,15 @@ class Job:
         self.e, self.n, self.k = wr.shape
         self.scale = _row_scales(wr)
         mx.eval(wr, self.scale)
+        zeroed = ~np.array(self.scale).any(axis=-1) & ~dead.any(axis=-1)
+        if zeroed.any():
+            peak = mx.maximum(mx.max(w, axis=(1, 2)), -mx.min(w, axis=(1, 2)))
+            lost = int((zeroed & np.array(peak > 1e-4)).sum())
+            if lost:
+                raise RuntimeError(
+                    f"oQh trellis {code}: {lost}/{self.e} non-zero slices collapsed "
+                    "to all-zero scales after basis rotation (likely Metal memory pressure)"
+                )
         self._inv = mx.where(self.scale > 0, 1.0 / self.scale, 0.0)[:, :, None]
         self.states, self.fines = [], []
         self._steps = self._blocks(wr, u, ub)

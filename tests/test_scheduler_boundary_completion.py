@@ -936,9 +936,9 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     release = threading.Event()
     warm_files = PagedSSDCacheManager.warm_files
 
-    def held_warm_files(files, stop, skip_superseded_rotating):
+    def held_warm_files(files, stop, skip_superseded_recurrent):
         assert release.wait(30)
-        return warm_files(files, stop, skip_superseded_rotating)
+        return warm_files(files, stop, skip_superseded_recurrent)
 
     monkeypatch.setattr(
         PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)
@@ -947,6 +947,7 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     try:
         _run_through_scheduler(scheduler, document, len(document) - 1, "store")
         assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        scheduler._kept_turn_cache = None
         cached = Request(
             request_id="cached",
             prompt=document[:12] + [30, 31],

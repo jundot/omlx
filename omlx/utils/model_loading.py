@@ -824,6 +824,14 @@ def maybe_apply_pre_load_patches(
         if apply_moondream2_compat_patch():
             logger.info("Moondream2 compatibility patch applied for %s", model_name)
 
+    if for_vlm and model_type == "llava":
+        from ..patches.mlx_vlm_llava_compat import apply_mlx_vlm_llava_compat_patch
+
+        if apply_mlx_vlm_llava_compat_patch():
+            logger.info(
+                "LLaVA processor compatibility patch applied for %s", model_name
+            )
+
     if model_type == "deepseek_v41":
         from ..patches.deepseek_v41 import apply_patch
 
@@ -1523,6 +1531,7 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "qwen3",
         "qwen3_moe",
         "laguna",
+        "nanbeige",
         "mimo_v2",
         "mimo_v2_flash",
     ),
@@ -1541,7 +1550,7 @@ def dflash_compatibility(
     if dflash_batched_supported(model_type, engine_type):
         return True, ""
     return False, (
-        "DFlash supports Qwen3, Qwen3.5/3.6, Qwen4 MoE, Qwen3.8 Flash Next, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
+        "DFlash supports Qwen3, Qwen3.5/3.6, Qwen4 MoE, Qwen3.8 Flash Next, Laguna, Nanbeige, MiMo V2, GLM-5.3, Gemma 4, "
         "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"

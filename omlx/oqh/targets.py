@@ -124,6 +124,17 @@ _ERNIE5_5_ROLES = {
     "ffn.switch_mlp.up_proj": "post",
     "ffn.switch_mlp.down_proj": "own",
 }
+_LFM3_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.o_proj": "own",
+    "conv.in_proj": "in",
+    "conv.out_proj": "own",
+    "feed_forward.w1": "post",
+    "feed_forward.w3": "post",
+    "feed_forward.w2": "own",
+}
 _MISTRAL_LARGE5_ROLES = {
     "self_attn.wqkv_gate": "in",
     "self_attn.qkv_proj": "in",
@@ -215,6 +226,7 @@ _SCHEMES = {
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
     "inkling2_loop": INKLING2,
+    "lfm3": Scheme(_LFM3_ROLES, tensor_parallel=False, group_scales=True),
     "mistral_large5": Scheme(
         _MISTRAL_LARGE5_ROLES, tensor_parallel=False, max_level=3.5, gated_experts=False
     ),
@@ -364,6 +376,7 @@ _SHARED_EXPERTS = re.compile(
     r"^(?P<pre>.+\.shared_experts)\.(?:(?:gate|up|down)_proj|w[123])$"
 )
 _DENSE_PAIR = re.compile(r"^(?P<pre>.+\.(?:mlp|ffn))\.(?P<proj>gate|up)_proj$")
+_FEED_FORWARD_PAIR = re.compile(r"^(?P<pre>.+\.feed_forward)\.w[13]$")
 
 
 def _numel(shape) -> int:
@@ -460,6 +473,7 @@ def _unit_of(path: str) -> str:
         (_SHARED_UNIT, ""),
         (_SHARED_EXPERTS, ""),
         (_DENSE_PAIR, ".gate_up"),
+        (_FEED_FORWARD_PAIR, ".gate_up"),
     ):
         m = rx.match(path)
         if m:
@@ -472,7 +486,7 @@ def _trellis_group(path: str) -> str:
         return "routed"
     if ".shared_expert" in path:
         return "shared"
-    if re.search(r"\.(?:mlp|ffn)\.", path):
+    if re.search(r"\.(?:mlp|ffn|feed_forward)\.", path):
         return "mlp"
     return "attn"
 

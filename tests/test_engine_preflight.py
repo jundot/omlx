@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from omlx.engine import base
 from omlx.engine.base import _run_scheduler_preflight_with_cleanup_retry
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
@@ -247,6 +248,7 @@ async def test_batched_engine_retries_transient_rejection_after_cleanup(monkeypa
         None,
     ]
     scheduler.has_pending_route_preflight_cleanup.side_effect = [True, False]
+    scheduler.route_preflight_store_timeout_s.return_value = 0.0
 
     async def _no_sleep(_delay):
         return None
@@ -271,6 +273,45 @@ async def test_batched_engine_retries_transient_rejection_after_cleanup(monkeypa
         request_id="req-next",
     )
     evict.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fits_at, expected_time", [(20, 20), (None, 60)])
+async def test_preflight_waits_for_pending_cache_store(
+    monkeypatch, fits_at, expected_time
+):
+    scheduler = _make_scheduler()
+    scheduler._STORE_CACHE_ADMISSION_STALL_TIMEOUT_S = 60.0
+    scheduler._pending_async_removes.append(
+        (1, "finished", concurrent.futures.Future())
+    )
+    now = 0
+
+    async def tick(_delay):
+        nonlocal now
+        now += 1
+        assert now <= 60
+        if now == fits_at:
+            scheduler._pending_async_removes.clear()
+
+    def estimate(**kwargs):
+        return None if now == fits_at else SimpleNamespace(request_id="next")
+
+    monkeypatch.setattr(base, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(base, "asyncio", SimpleNamespace(sleep=tick))
+    monkeypatch.setattr(scheduler, "preflight_eviction_request", estimate)
+    final = MagicMock()
+    monkeypatch.setattr(scheduler, "preflight_or_raise", final)
+    evict = AsyncMock()
+    await _run_scheduler_preflight_with_cleanup_retry(
+        scheduler,
+        num_prompt_tokens=260572,
+        request_id="next",
+        eviction_callback=evict,
+    )
+    assert now == expected_time
+    assert evict.await_count == int(fits_at is None)
+    final.assert_called_once_with(num_prompt_tokens=260572, request_id="next")
 
 
 def test_scheduler_route_preflight_cleanup_signal():

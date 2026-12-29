@@ -928,6 +928,26 @@ def test_mtp_head_loads_from_nextn_layer(mtp_active):
     assert stripped._omlx_mtp_decode_enabled is False
 
 
+def test_sanitize_accepts_conv1d_weights_in_channels_kernel_one_layout():
+    bailing_hybrid = _load_patch_module()
+    config = _minimal_config()
+    args = bailing_hybrid.ModelArgs.from_dict(config)
+    source = bailing_hybrid.Model(args)
+    checkpoint = _checkpoint_weights(source, config)
+    conv_keys = [key for key in checkpoint if key.endswith("_conv1d.weight")]
+    assert len(conv_keys) == 3
+    for key in conv_keys:
+        checkpoint[key] = checkpoint[key].swapaxes(1, 2)
+
+    model = bailing_hybrid.Model(args)
+    model.load_weights(list(model.sanitize(dict(checkpoint)).items()), strict=True)
+
+    expected = dict(tree_flatten(source.parameters()))
+    loaded = dict(tree_flatten(model.parameters()))
+    assert loaded.keys() == expected.keys()
+    assert all(mx.array_equal(loaded[key], expected[key]) for key in expected)
+
+
 def test_lightning_mtp_generation_matches_greedy_decoding(mtp_active, monkeypatch):
     bailing_hybrid = _load_patch_module()
     batch_generator.apply()

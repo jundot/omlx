@@ -27,7 +27,11 @@ try:
 except ImportError:
     HAS_MLX = False
 
-from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ..model_discovery import (
+    _decode_hf_cache_model_id,
+    _has_vision_subconfig,
+    model_directory_access_error,
+)
 from ..model_settings import is_qwen4_exp_model_type
 from ..oq import source_config
 from ..oqh import format as oqh_format
@@ -222,7 +226,7 @@ class OQManager:
             seen: set[str] = set()
 
             for model_dir in self._model_dirs:
-                if not model_dir.exists():
+                if model_directory_access_error(model_dir) is not None:
                     continue
                 # Hidden entries (.Trashes, .Spotlight-V100, ...) can be
                 # unreadable without Full Disk Access; skip them like

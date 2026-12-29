@@ -14,7 +14,9 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from omlx import server
 from omlx.adapter.output_parser import OutputParserFactory, detect_output_parser
+from omlx.api.openai_models import ChatCompletionRequest
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
@@ -635,6 +637,28 @@ class TestCompletionsThinkingBudget:
 
         req = CompletionRequest(model="m", prompt="p")
         assert req.thinking_budget is None
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"reasoning_effort": "no_think"},
+            {"chat_template_kwargs": {"reasoning_effort": "off"}},
+        ],
+    )
+    def test_model_budget_does_not_undo_an_off_effort(self, monkeypatch, fields):
+        settings = ModelSettings(
+            thinking_budget_enabled=True, thinking_budget_tokens=512
+        )
+        monkeypatch.setattr(
+            server, "get_model_settings_for_request", lambda _: settings
+        )
+        request = ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], **fields
+        )
+
+        merged, _ = server._merge_chat_template_kwargs(request, settings)
+
+        assert merged["enable_thinking"] is False
 
     def test_resolve_thinking_budget_reads_completion_request(self):
         from omlx.api.openai_models import CompletionRequest

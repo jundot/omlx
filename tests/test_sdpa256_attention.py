@@ -347,6 +347,37 @@ def test_portable_sinks_and_value_dimension_match_reference(monkeypatch):
 # --- route gate ----------------------------------------------------------
 
 
+@pytest.mark.parametrize("head_dim,groups", [(512, 4), (256, 1)])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("mask_kind", ["causal", "boolean", "additive"])
+def test_composed_route_matches_mlx_without_its_extra_buffers(
+    _sdpa256_reset, head_dim, groups, dtype, mask_kind
+):
+    heads, rows, kv_len = 8, 256, 4096
+    q, k, v = _qkv(rows, kv_len, heads, heads // groups, head_dim, dtype)
+    mask = "causal"
+    if mask_kind != "causal":
+        columns = mx.arange(kv_len)
+        mask = (columns >= 700) & (columns <= mx.arange(rows)[:, None] + kv_len - rows)
+        mask = mask[None, None]
+    if mask_kind == "additive":
+        mask = mx.where(mask, 0, mx.finfo(dtype).min).astype(dtype)
+    assert _sdpa256_reset._mlx_composes(q, k, v, None, mask, None)
+    expected = mx.fast.scaled_dot_product_attention(
+        q, k, v, scale=head_dim**-0.5, mask=mask
+    )
+    mx.eval(expected, *([mask] if isinstance(mask, mx.array) else []))
+    mx.synchronize()
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    actual = _sdpa256_reset._composed_sdpa(q, k, v, head_dim**-0.5, mask)
+    mx.eval(actual)
+    peak = mx.get_peak_memory() - before
+    assert mx.array_equal(actual, expected).item()
+    assert peak < 3 * heads * rows * kv_len + 2 * q.nbytes
+
+
 def test_should_route_gate():
     from omlx.patches import sdpa256_attention as sdpa256
 

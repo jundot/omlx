@@ -393,6 +393,20 @@ def _settle_drafts(drafter, jobs, counts, predrafted, vocab):
         bg._draft_from_copy(row, state, copied, vocab)
 
 
+def _write_unread_index_rows(caches) -> None:
+    banks = [
+        bank
+        for layer in caches
+        for bank in (
+            getattr(layer, "_index_keys", None),
+            getattr(layer, "_index_position_ids", None),
+        )
+        if bank is not None
+    ]
+    if banks:
+        mx.async_eval(banks)
+
+
 def _advance_packed(batch, batch_state, total) -> None:
     drafter = bg._drafter_for(batch.model)
     cache = batch.prompt_cache
@@ -439,6 +453,7 @@ def _advance_packed(batch, batch_state, total) -> None:
         ],
         packed=(mx.concatenate(captured, axis=-1), layout),
     )
+    _write_unread_index_rows(cache)
     lines = packet.tolist()
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     batch_state.shared_rows = [
@@ -558,11 +573,11 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             )
         )
     )
-    if depth > 0 and all(
-        bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
-    ):
+    raw_logits = depth > 0 and all(
+        bg._live_processors(bg._proc_list(row), depth + 1) is None for _, row, _ in rows
+    )
+    if raw_logits and all(bg._is_greedy(row) for _, row, _ in rows):
         # Resolve all acceptance counts and token IDs in one host transfer.
-        # Stateful processors and stochastic samplers retain their row path.
         targets = bg._greedy_targets(bg._logprobs(logits))
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)
@@ -578,9 +593,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 mx.take_along_axis(targets, accepted, axis=1),
             )
         greedy_results = host_arr.tolist()
-    elif depth > 0 and all(
-        not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
-    ):
+    elif raw_logits and not any(bg._is_greedy(row) for _, row, _ in rows):
         samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
         drafts = inputs[:, 1:]
         draft_qs = [state.draft_accept_lps for _, _, state in rows]
