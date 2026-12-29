@@ -55,7 +55,11 @@ try:
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
+    from ..custom_kernels.quant_matmul import fast as _quant_fast
+    from ..utils.metal_sync import _mx_buffer_access_lock
+
     HAS_MLX = True
+    _HAS_NATIVE_TENSOR_BYTES = _quant_fast.has_symbol("extract_tensors_bytes")
 except ImportError:
     HAS_MLX = False
     mx = None
@@ -1041,6 +1045,26 @@ def _restore_tensor_from_bytes(
     if dtype_str == "BF16":
         arr = arr.view(mx.bfloat16)
     return arr.reshape(shape)
+
+
+def _extract_tensors_bytes(
+    arrays: dict[str, mx.array],
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    values = list(arrays.values())
+    with _mx_buffer_access_lock:
+        if _HAS_NATIVE_TENSOR_BYTES:
+            raws = _quant_fast.extract_tensors_bytes(values)
+        else:
+            views = [
+                arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+                for arr in values
+            ]
+            mx.eval(*views)
+            raws = [bytes(memoryview(view)) for view in views]
+    return {
+        name: (raw, _MX_TO_ST_DTYPE[arr.dtype], list(arr.shape))
+        for (name, arr), raw in zip(arrays.items(), raws)
+    }
 
 
 def _fsync_parent_dir(path: str | Path) -> None:
@@ -2387,11 +2411,12 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = {}
-            for name, arr in arrays.items():
-                promoted_raw[name] = (
-                    (b"", "", []) if arr is None else _extract_tensor_bytes(arr)
+            promoted_raw = dict.fromkeys(arrays, (b"", "", []))
+            promoted_raw.update(
+                _extract_tensors_bytes(
+                    {name: arr for name, arr in arrays.items() if arr is not None}
                 )
+            )
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -4025,16 +4050,7 @@ class PagedSSDCacheManager(CacheManager):
             # Merge CacheList sub_count metadata
             metadata.update(cache_list_meta)
 
-            # Last-mile materialization happens in _extract_tensor_bytes.
-            # scheduler._cleanup_finished still pre-dispatches real KV arrays,
-            # but store_cache creates additional lazy slices, clones, and
-            # placeholders here after that collection step. Evaluate those
-            # derived arrays before memoryview() so the buffer protocol never
-            # becomes the first MLX eval site on the store-cache worker thread.
-            # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw = _extract_tensors_bytes(arrays)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +
