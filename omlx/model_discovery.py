@@ -1201,6 +1201,13 @@ def detect_reasoning_effort(
     return [level for level in REASONING_EFFORT_LEVELS if level in named]
 
 
+def _safetensors_without_consolidated_copy(model_path: Path) -> list[Path]:
+    files = list(model_path.glob("*.safetensors"))
+    if any(f.name.startswith("model") for f in files):
+        return [f for f in files if f.name != "consolidated.safetensors"]
+    return files
+
+
 def estimate_model_size(model_path: Path) -> int:
     """
     Estimate model memory usage from safetensors/bin file sizes.
@@ -1216,7 +1223,7 @@ def estimate_model_size(model_path: Path) -> int:
     total_size = 0
 
     # Primary: safetensors files
-    safetensors_files = list(model_path.glob("*.safetensors"))
+    safetensors_files = _safetensors_without_consolidated_copy(model_path)
     for f in safetensors_files:
         total_size += f.stat().st_size
 
@@ -1290,7 +1297,7 @@ def _vision_weight_bytes(
     import struct
 
     total = 0
-    for shard in model_path.glob("*.safetensors"):
+    for shard in _safetensors_without_consolidated_copy(model_path):
         try:
             with open(shard, "rb") as f:
                 (header_len,) = struct.unpack("<Q", f.read(8))
