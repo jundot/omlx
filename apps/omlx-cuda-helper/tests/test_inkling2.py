@@ -12,9 +12,10 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from omlx_cuda_helper.families import inkling2  # noqa: E402
+from omlx_cuda_helper import trellis  # noqa: E402
+from omlx_cuda_helper.families import FAMILIES, inkling2  # noqa: E402
 from omlx_cuda_helper.families.inkling2 import kernels  # noqa: E402
-from omlx_cuda_helper.families.inkling2.layers import Config  # noqa: E402
+from omlx_cuda_helper.families.inkling2.layers import Config, Experts  # noqa: E402
 from omlx_cuda_helper.families.inkling2.stage import load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
@@ -195,6 +196,94 @@ def test_the_published_layout_loads_as_the_runtime_layout(tmp_path):
             assert sorted(got) == sorted(want)
             for name in got:
                 np.testing.assert_array_equal(got[name][0], want[name][0], name)
+
+
+def test_oqh_v2_inkling_experts_load_as_trellis_routes():
+    assert FAMILIES["inkling2"].oqh == (2,)
+    cfg = Config.from_text(
+        {
+            "hidden_size": 512,
+            "num_hidden_layers": 1,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "intermediate_size": 256,
+        }
+    )
+    count = cfg.experts
+
+    def bank(name, n, k, *, shared_isign):
+        rot = min(k & -k, 4096)
+        isign = mx.zeros(
+            (k // rot, rot // 32) if shared_isign else (count, k // rot, rot // 32),
+            mx.uint32,
+        )
+        return {
+            f"{name}.tq_words": mx.zeros(
+                (count, n, k * trellis.SPEC["t2"]["W"] // 256), mx.uint32
+            ),
+            f"{name}.tq_rscale": mx.ones((count, n), mx.float32),
+            f"{name}.tq_isign": isign,
+            f"{name}.tq_osign": mx.zeros((count, n // 128, 4), mx.uint32),
+        }
+
+    weights = {
+        **bank(
+            "mlp.experts.gate_up_proj",
+            2 * cfg.inter,
+            cfg.hidden,
+            shared_isign=True,
+        ),
+        **bank(
+            "mlp.experts.down_proj",
+            cfg.hidden,
+            cfg.inter,
+            shared_isign=False,
+        ),
+        "mlp.router_weight": mx.zeros((count, cfg.hidden), mx.float32),
+        "mlp.router_bias": mx.zeros((count,), mx.float32),
+    }
+    experts = Experts(weights, cfg)
+    assert experts.trellis is not None
+    assert experts.trellis.activation == ("situ", cfg.gate_cap, cfg.up_cap)
+    assert experts.trellis.gate_up.count == count
+    assert experts.trellis.down.k == cfg.inter
+
+
+def test_inkling_situ_activation_source_uses_host_caps():
+    assert trellis._activation_source(("situ", 4.0, 25.0)) == (
+        "__device__ __forceinline__ float tq_activation(float g, float u) { "
+        "return 4.0f * tanhf(g / 4.0f) / (1.0f + expf(-g)) "
+        "* (25.0f * tanhf(u / 25.0f)); "
+        "}"
+    )
+
+
+def test_inkling_activation_kernel_preserves_the_legacy_rotate_kernel(monkeypatch):
+    kernels = {}
+
+    def capture_kernel(**kwargs):
+        kernels[kwargs["name"]] = kwargs
+        return kwargs
+
+    monkeypatch.setattr(trellis.mx.fast, "cuda_kernel", capture_kernel)
+    rot = 123457
+    activation = ("situ", 4.0, 25.0)
+    keys = [("rotate", rot), ("rotate", rot, activation)]
+    try:
+        trellis._rotate_kernel(rot)
+        trellis._rotate_kernel(rot, activation)
+    finally:
+        for key in keys:
+            trellis._KERNELS.pop(key, None)
+
+    legacy = kernels[f"tq_rotate_{rot}"]
+    situ = kernels[f"tq_rotate_{rot}_situ_4p0_25p0"]
+    assert "if constexpr (ACT == 0)" in legacy["source"]
+    assert "if (ACT == 2)" in legacy["source"]
+    assert "tq_activation" not in legacy["source"]
+    assert legacy["header"] == trellis._HEADER
+    assert "const float h = tq_activation(g, u);" in situ["source"]
+    assert trellis._activation_source(activation) in situ["header"]
 
 
 @pytest.mark.skipif(not mx.cuda.is_available(), reason="the kernels run on CUDA")

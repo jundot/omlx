@@ -560,16 +560,55 @@ _GEMM_SHARED = 2 * (128 + 128) * 72 * 2 + 128 * 4
 _KERNELS: dict = {}
 
 
-def _rotate_kernel(rot: int):
-    key = ("rotate", rot)
+def _activation_source(activation: tuple) -> str:
+    if activation == ("silu",):
+        body = "return g / (1.0f + expf(-g)) * u;"
+    elif len(activation) == 2 and activation[0] == "silu":
+        (limit,) = [f"{float(v)!r}f" for v in activation[1:]]
+        body = (
+            f"const float gc = fminf(g, {limit}), "
+            f"uc = fminf(fmaxf(u, -{limit}), {limit}); "
+            "return gc / (1.0f + expf(-gc)) * uc;"
+        )
+    elif len(activation) == 3 and activation[0] == "situ":
+        beta, linear = [f"{float(v)!r}f" for v in activation[1:]]
+        body = (
+            f"return {beta} * tanhf(g / {beta}) / (1.0f + expf(-g)) "
+            f"* ({linear} * tanhf(u / {linear}));"
+        )
+    else:
+        raise ValueError(f"oQh trellis experts do not support activation {activation!r}")
+    return (
+        "__device__ __forceinline__ float tq_activation(float g, float u) { "
+        f"{body} "
+        "}"
+    )
+
+
+def _rotate_kernel(rot: int, activation: tuple | None = None):
+    key = ("rotate", rot) if activation is None else ("rotate", rot, activation)
     if key not in _KERNELS:
         scale = repr(float(np.float32(1.0 / np.sqrt(rot))))
+        source = _ROTATE.replace("SCALE", f"{scale}f")
+        header = _HEADER
+        name = f"tq_rotate_{rot}"
+        if activation is not None:
+            tag = "_".join(
+                str(value).replace(".", "p").replace("-", "m")
+                for value in activation
+            )
+            source = source.replace(
+                "const float h = g / (1.0f + expf(-g)) * u;",
+                "const float h = tq_activation(g, u);",
+            )
+            header += _activation_source(activation)
+            name = f"tq_rotate_{rot}_{tag}"
         _KERNELS[key] = mx.fast.cuda_kernel(
-            name=f"tq_rotate_{rot}",
+            name=name,
             input_names=["x", "isign", "order", "flat", "wts", "lim"],
             output_names=["y", "xsum"],
-            source=_ROTATE.replace("SCALE", f"{scale}f"),
-            header=_HEADER,
+            source=source,
+            header=header,
         )
     return _KERNELS[key]
 
@@ -608,13 +647,20 @@ def _sums(k: int, rot: int) -> int:
     return k // min(rot, 512)
 
 
-def _rotate_rows(x, isign, k, rot, rows, extra, template):
+def _rotate_rows(
+    x, isign, k, rot, rows, extra, template, activation: tuple | None = None
+):
     if rot < 512:
         threads = rows * (k // rot) * (rot // 16)
         grid, group = (-(-threads // 256) * 256, 1, 1), (256, 1, 1)
     else:
         grid, group = (rows * (rot // 16), k // rot, 1), (rot // 16, 1, 1)
-    return _rotate_kernel(rot)(
+    kernel = (
+        _rotate_kernel(rot)
+        if activation is None
+        else _rotate_kernel(rot, activation)
+    )
+    return kernel(
         inputs=[x, isign, *extra],
         template=[("K", k), ("ROT", rot), *template],
         grid=grid,
@@ -768,6 +814,8 @@ class Routed:
     is rotated. ``shared`` (gate_up, down) is one more expert that every token
     takes, in the same launches; its gate_up must read the input with the
     routed experts' signs.
+    ``activation``, when provided, is compiled from the host descriptor instead
+    of the default silu.
 
     A call on rows x [m, hidden] and their experts [m, k] returns (y, inverse):
     y [m * kk, hidden] bf16 holds the routes sorted by expert, kk = k plus one
@@ -780,6 +828,7 @@ class Routed:
         gate_up: Experts,
         down: Experts,
         *,
+        activation: tuple | None = None,
         limit: float | None = None,
         weight_input: bool = False,
         shared: tuple[Matrix, Matrix] | None = None,
@@ -798,8 +847,13 @@ class Routed:
                 "form one MoE block of fewer than 1024 experts with one input "
                 "rotation for gate_up"
             )
+        if activation is not None and limit is not None:
+            raise ValueError("oQh trellis experts accept activation or limit, not both")
+        if activation is not None:
+            _activation_source(activation)
         self.gate_up, self.down = gate_up, down
         self.limit, self.weight_input, self.shared = limit, weight_input, shared
+        self.activation = activation
         down_signs = mx.broadcast_to(down.isign, (down.count, inner // 32))
         if shared is not None:
             sgu, sdn = shared
@@ -920,6 +974,7 @@ class Routed:
                 ("WEIGHTED", self.weight_input and weighted),
                 ("PER_EXPERT", 1),
             ],
+            activation=self.activation,
         )
         epilogue = weighted and not self.weight_input
         y = self._gemm(

@@ -151,6 +151,40 @@ from omlx.utils import model_loading
 # =============================================================================
 
 
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+def test_oqh_factor_chunks_preserve_unchunked_results():
+    from omlx.oqh import quantize as oqh_quantize
+
+    rng = np.random.default_rng(17)
+    experts, width = 65, 32
+    factors = rng.standard_normal((experts, width, width)).astype(np.float32)
+    grams = mx.array(
+        factors @ np.swapaxes(factors, -1, -2)
+        + np.eye(width, dtype=np.float32) * width
+    )
+    ineg = oqh_quantize.negative_signs("inkling2-small-factor", width)
+
+    k = grams.shape[-1]
+    g = oqh_quantize._rotate(grams.astype(mx.float32), ineg, k)
+    g = oqh_quantize._rotate(mx.swapaxes(g, -1, -2), ineg, k)
+    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
+    parts = list(oqh_quantize._POOL.map(oqh_quantize._factor, list(g)))
+    expected_u = np.stack([part[0] for part in parts]).astype(np.float32)
+    expected_dead = np.stack([part[1] for part in parts])
+    blocks = expected_u.reshape(experts, 2, 16, 2, 16)[
+        :, np.arange(2), :, np.arange(2), :
+    ]
+    expected_ub = np.linalg.inv(
+        np.transpose(blocks, (1, 0, 2, 3)).astype(np.float64)
+    ).astype(np.float32)
+
+    actual_u, actual_ub, actual_dead = oqh_quantize.factor(grams, ineg)
+    mx.eval(actual_u, actual_ub)
+    assert mx.array_equal(actual_u, mx.array(expected_u)).item()
+    assert mx.array_equal(actual_ub, mx.array(expected_ub)).item()
+    assert np.array_equal(actual_dead, expected_dead)
+
+
 class TestUniversalQuantPredicate:
     """Test the universal quantization predicate with various tensor paths."""
 
@@ -10384,6 +10418,7 @@ class TestStreamedCalibration:
             (None, "qwen3_5_moe", True, False, True),
             (None, "qwen3_5_text", True, False, True),
             (None, "muse_glimmer", True, False, True),
+            (None, "inkling2", True, False, True),
         ],
     )
     def test_selection(self, explicit, kind, over_budget, block_fp8, expected):
@@ -11320,6 +11355,14 @@ def inkling2_loop_trellis_source(tmp_path_factory):
     return source
 
 
+@pytest.fixture(scope="module")
+def inkling2_trellis_source(tmp_path_factory):
+    source = tmp_path_factory.mktemp("inkling2_trellis") / "source"
+    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128, "experts": 16}
+    _inkling2_source(source, dims=dims)
+    return source
+
+
 def _inkling2_model(path):
     from mlx_lm.utils import load_model
     from omlx.patches.inkling2 import apply_inkling2_patch
@@ -11558,6 +11601,117 @@ class TestInkling2OQ:
             logits[..., :120], expected[..., :120], rtol=1e-4, atol=1e-4
         ).item()
 
+    def test_streamed_imatrix_matches_resident(self, inkling2_source, monkeypatch):
+        tokens = mx.array(
+            np.random.default_rng(1).integers(1, 120, (2, 12)), mx.int32
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr(
+            model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+        )
+        model = _inkling2_model(inkling2_source)
+        config = json.loads((inkling2_source / "config.json").read_text())
+        resident, _ = oq._collect_imatrix_from_model(
+            model,
+            object(),
+            config,
+            calib_dataset=oq._OQE_CALIB_DATASET,
+            num_samples=2,
+            seq_length=12,
+        )
+        streamed, metadata = oq._collect_imatrix_streaming(
+            inkling2_source,
+            object(),
+            json.loads(json.dumps(config)),
+            num_samples=2,
+            seq_length=12,
+            calib_data=tokens,
+            require_mtp_entries=False,
+        )
+        assert metadata["load_kind"] == "streaming"
+        assert streamed.keys() == resident.keys()
+        assert any(".mlp.experts." in key for key in streamed)
+        for key, entry in resident.items():
+            np.testing.assert_array_equal(streamed[key].counts, entry.counts)
+            np.testing.assert_allclose(
+                streamed[key].in_sum2, entry.in_sum2, rtol=1e-5, atol=1e-6
+            )
+
+    def test_streamed_layer_moe_flag_recognizes_inkling2(self, inkling2_source):
+        config = json.loads((inkling2_source / "config.json").read_text())
+        layers = oq._iter_streamed_layer_blocks(inkling2_source, config)
+        try:
+            _, block, is_moe = next(layers)
+            assert type(block.mlp).__name__ == "Inkling2MoE"
+            assert is_moe is True
+        finally:
+            layers.close()
+
+    def test_streamed_sensitivity_matches_resident(self, inkling2_source, monkeypatch):
+        tokens = mx.array(
+            np.random.default_rng(2).integers(1, 120, (2, 12)), mx.int32
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+        monkeypatch.setattr(
+            model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+        )
+        model = _inkling2_model(inkling2_source)
+        config = json.loads((inkling2_source / "config.json").read_text())
+        resident = oq._measure_sensitivity_from_model(
+            model,
+            object(),
+            json.loads(json.dumps(config)),
+            4,
+            calib_dataset="test",
+            num_samples=2,
+            seq_length=12,
+        )
+        streamed = oq._measure_sensitivity_streaming(
+            inkling2_source,
+            json.loads(json.dumps(config)),
+            4,
+            calib_dataset="test",
+            num_samples=2,
+            seq_length=12,
+        )
+        assert streamed.keys() == resident.keys()
+        for layer, score in resident.items():
+            assert streamed[layer] == pytest.approx(score, rel=0.03, abs=0.005)
+
+    def test_streamed_refine_collects_inkling2_expert_grams(
+        self, inkling2_source, monkeypatch
+    ):
+        tokens = mx.array(
+            np.random.default_rng(3).integers(1, 120, (2, 24)), mx.int32
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+        config = json.loads((inkling2_source / "config.json").read_text())
+        experts = int(config["text_config"]["n_routed_experts"])
+        grams, done = {}, []
+
+        class Writer:
+            def process(self, collector, modules, stats):
+                for name in modules:
+                    if name.endswith((".mlp.experts.w13", ".mlp.experts.w2")):
+                        grams[name] = collector.switch_gram(name, 0, experts)
+
+            def layer_done(self, layer_idx):
+                done.append(layer_idx)
+
+        oq._refine_oqe_streamed(
+            str(inkling2_source),
+            config,
+            Writer(),
+            {"skipped_layers": 0},
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+        assert done == list(range(_INK2_LAYERS))
+        assert len(grams) == 2 * _INK2_LAYERS
+        assert all(mx.isfinite(gram).all().item() for gram in grams.values())
+
     def test_looped_sensitivity_is_per_layer(self, inkling2_loop_source, monkeypatch):
         tokens = mx.array(np.random.default_rng(1).integers(1, 120, (2, 24)), mx.int32)
         monkeypatch.setattr("omlx.oq._load_calibration_data", lambda *a, **kw: tokens)
@@ -11645,13 +11799,18 @@ class TestInkling2OQ:
 
     @pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
     @pytest.mark.parametrize("level", [3, 4])
-    def test_looped_oqh_output_runs_on_trellis_experts(
-        self, inkling2_loop_trellis_source, tmp_path, monkeypatch, level
+    @pytest.mark.parametrize("looped", [False, True], ids=["plain", "looped"])
+    def test_inkling2_oqh_output_runs_on_trellis_experts(
+        self, request, tmp_path, monkeypatch, level, looped
     ):
+        source_name = (
+            "inkling2_loop_trellis_source" if looped else "inkling2_trellis_source"
+        )
+        source = request.getfixturevalue(source_name)
         _calibrate_inkling2_with(monkeypatch)
         output = tmp_path / f"oq{level}h"
         oq.quantize_oq_streaming(
-            str(inkling2_loop_trellis_source),
+            str(source),
             str(output),
             level,
             enhanced=True,
@@ -11669,7 +11828,7 @@ class TestInkling2OQ:
             for proj in ("gate_up_proj", "down_proj")
         }
         oqh_loading.install_load_hook()
-        source = _inkling2_model(inkling2_loop_trellis_source)
+        reference = _inkling2_model(source)
         built = _inkling2_model(output)
         assert moe_offload_compatibility(output) == (True, "")
         streamed = _inkling2_model(output)
@@ -11677,7 +11836,9 @@ class TestInkling2OQ:
         ids = ((mx.arange(33) * 3 + 5) % 33)[None, :]
         assert mx.array_equal(streamed(ids), built(ids)).item()
         x = mx.random.normal((40, 128), key=mx.random.key(0)).astype(mx.bfloat16)
-        for want, got in zip(source.model.layers[first:], built.model.layers[first:]):
+        for want, got in zip(
+            reference.model.layers[first:], built.model.layers[first:]
+        ):
             assert isinstance(got.mlp.experts, TrellisExperts)
             ref = want.mlp(x)
             err = mx.linalg.norm(got.mlp(x) - ref) / mx.linalg.norm(ref)

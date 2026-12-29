@@ -253,7 +253,11 @@ def walk_layers(model):
 
 def walk_state(model) -> dict:
     """The completed blocks, plus the loop bookkeeping of a looped model."""
-    args = model.model.args
+    return walk_state_from_args(model.model.args)
+
+
+def walk_state_from_args(args) -> dict:
+    """Build the calibration walk state from text-model arguments."""
     if not args.loop_config:
         return {"blocks": []}
     return {

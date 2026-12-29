@@ -15,7 +15,7 @@ from typing import Any
 
 import mlx.core as mx
 
-from ... import checkpoint
+from ... import checkpoint, trellis
 from ...tensors import Linear
 from ..qwen4_exp.kernels import gather_experts
 from . import kernels
@@ -380,9 +380,26 @@ class Experts:
 
     def __init__(self, w: dict, cfg: Config, specs: tuple = ()):
         self.cfg = cfg
-        w13, w2 = specs or (expert_spec("nvfp4"),) * 2
-        self.w13 = Experts.Bank(w, "mlp.experts.w13", w13)
-        self.w2 = Experts.Bank(w, "mlp.experts.w2", w2)
+        self.trellis: trellis.Routed | None = None
+        gate_up_trellis = trellis.is_trellis(w, "mlp.experts.gate_up_proj")
+        down_trellis = trellis.is_trellis(w, "mlp.experts.down_proj")
+        if gate_up_trellis != down_trellis:
+            raise ValueError("Inkling 2 trellis experts require both routed projections")
+        if gate_up_trellis:
+            gate_up = trellis.load_experts(w, "mlp.experts.gate_up_proj")
+            down = trellis.load_experts(w, "mlp.experts.down_proj")
+            if gate_up is None or down is None:
+                raise ValueError("Inkling 2 trellis expert tensors are incomplete")
+            self.trellis = trellis.Routed(
+                gate_up,
+                down,
+                activation=("situ", cfg.gate_cap, cfg.up_cap),
+            )
+            self.w13 = self.w2 = None
+        else:
+            w13, w2 = specs or (expert_spec("nvfp4"),) * 2
+            self.w13 = Experts.Bank(w, "mlp.experts.w13", w13)
+            self.w2 = Experts.Bank(w, "mlp.experts.w2", w2)
         self.router = w["mlp.router_weight"]
         self.bias = w["mlp.router_bias"]
         # The router weight as [K, experts], the layout the router kernel reads.
@@ -393,9 +410,14 @@ class Experts:
         )
 
     def parameters(self) -> list[mx.array]:
+        if self.trellis is not None:
+            expert_parameters = self.trellis.parameters()
+        else:
+            if self.w13 is None or self.w2 is None:
+                raise RuntimeError("Inkling 2 expert banks are not initialized")
+            expert_parameters = [*self.w13.parameters(), *self.w2.parameters()]
         return [
-            *self.w13.parameters(),
-            *self.w2.parameters(),
+            *expert_parameters,
             self.router,
             self.bias,
             self.columns,
@@ -419,13 +441,15 @@ class Experts:
             weights = mx.take_along_axis(scores, inds, axis=-1)
             weights = weights / (mx.sum(weights, axis=-1, keepdims=True) + 1e-20)
             weights = weights * cfg.route_scale
-        if self.w2.post is not None:
+        if self.w2 is not None and self.w2.post is not None:
             weights = weights * self.w2.post[inds]
         return inds, weights
 
     def activation(self, y: mx.array, experts: mx.array) -> mx.array:
         """The NVFP4 post-scale (rounded as the product's dtype) and the
         softcapped SwiGLU of the even (gate) and odd (up) columns."""
+        if self.w13 is None:
+            raise RuntimeError("Inkling 2 native expert banks are not initialized")
         if kernels.enabled("activation") and y.dtype == mx.bfloat16:
             return kernels.activation(y, experts, self.w13.post, self.caps)
         return self.plain_activation(y, experts)
@@ -446,6 +470,15 @@ class Experts:
         rows = x.reshape(-1, shape[-1])
         inds, weights = self.route(rows)
         each = inds.shape[-1]
+        if self.trellis is not None:
+            y, inverse = self.trellis(
+                rows,
+                inds,
+                weights.astype(mx.bfloat16).astype(mx.float32),
+            )
+            return trellis.combine(y, inverse, each).astype(x.dtype).reshape(shape)
+        if self.w13 is None or self.w2 is None:
+            raise RuntimeError("Inkling 2 expert banks are not initialized")
         flat = inds.reshape(-1)
         order = mx.argsort(flat)
         source, experts, inverse = order // each, flat[order], mx.argsort(order)
