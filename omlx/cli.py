@@ -568,17 +568,22 @@ def serve_command(args):
         # Initialize server
         # Note: pinned_models and default_model are managed via admin page (model_settings.json)
         # Sampling parameters (max_tokens, temperature, etc.) are per-model settings
-        mongrel_kv_hmac_key = getattr(args, "mongrel_kv_hmac_key", None)
+        from .mongrelkv import resolve_mongrel_kv_hmac_key
+
+        try:
+            mongrel_kv_hmac_key_bytes = resolve_mongrel_kv_hmac_key(
+                key_str=getattr(args, "mongrel_kv_hmac_key", None),
+                key_file=getattr(args, "mongrel_kv_hmac_key_file", None),
+            )
+        except ValueError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
         init_server(
             model_dirs=[str(d) for d in model_dirs],
             scheduler_config=scheduler_config,
             api_key=settings.auth.api_key,
             global_settings=settings,
-            mongrel_kv_hmac_key=(
-                mongrel_kv_hmac_key.encode("utf-8")
-                if isinstance(mongrel_kv_hmac_key, str) and mongrel_kv_hmac_key
-                else None
-            ),
+            mongrel_kv_hmac_key=mongrel_kv_hmac_key_bytes,
         )
         latest_transformers(settings.base_path).finish_boot()
 
@@ -1499,7 +1504,14 @@ Example directory structure:
         type=str,
         default=None,
         help="Optional HMAC-SHA256 verification key for MongrelKV manifests "
-        "(kept in memory only; never saved to settings.json).",
+        "(kept in memory only; never saved to settings.json). Prefer --mongrel-kv-hmac-key-file.",
+    )
+    serve_parser.add_argument(
+        "--mongrel-kv-hmac-key-file",
+        type=str,
+        default=None,
+        help="Optional path to an owner-only (0600) regular file holding the HMAC-SHA256 "
+        "verification key for MongrelKV manifests (<= 4096 bytes).",
     )
 
     # MCP options

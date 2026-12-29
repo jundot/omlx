@@ -10,8 +10,11 @@ caches and leaving discarded sliding-window layers unpolluted.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
+import os
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -138,16 +141,85 @@ logger = logging.getLogger(__name__)
 
 MONGRELKV_SALT_PREFIX = "mongrelkv:"
 STANDARD_SALT_PREFIX = "standard:"
+MAX_HMAC_KEY_BYTES = 4096
 _DISABLED_EFFORTS = frozenset({"none", "off"})
+_DISABLED_THINKING_MODES = frozenset({"disabled", "off", "none"})
 _BUDGET_KEYS = (
     "reasoning_max_tokens",
     "reasoning_budget",
+    "reasoning_budget_tokens",
     "thinking_budget",
     "thinking_token_budget",
     "thinking_budget_tokens",
     "max_thinking_tokens",
     "budget_tokens",
 )
+
+
+def load_hmac_key_file(path: str | Path) -> bytes:
+    """Load an HMAC key from a regular owner-only (0600) file <= 4096 bytes (fail closed)."""
+    p = Path(path)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlinked HMAC key file: {p}") from exc
+        if exc.errno in (errno.ENXIO, errno.EISDIR):
+            raise ValueError(f"HMAC key file is not a regular file: {p}") from exc
+        raise ValueError(f"Cannot open HMAC key file {p}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"HMAC key file is not a regular file: {p}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(f"HMAC key file must be owned by the current user: {p}")
+        if (st.st_mode & 0o077) != 0:
+            raise ValueError(
+                f"HMAC key file must have owner-only permissions (0600): {p}"
+            )
+        if st.st_size > MAX_HMAC_KEY_BYTES:
+            raise ValueError(
+                f"HMAC key file size {st.st_size} exceeds {MAX_HMAC_KEY_BYTES}-byte limit"
+            )
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(MAX_HMAC_KEY_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_HMAC_KEY_BYTES:
+        raise ValueError(
+            f"HMAC key file exceeded {MAX_HMAC_KEY_BYTES}-byte limit during read"
+        )
+    key = data.strip(b" \t\r\n")
+    if not key:
+        raise ValueError(f"HMAC key file is empty: {p}")
+    return key
+
+
+def resolve_mongrel_kv_hmac_key(
+    *, key_str: str | None = None, key_file: str | Path | None = None
+) -> bytes | None:
+    """Resolve optional CLI HMAC key from `--mongrel-kv-hmac-key-file` (preferred) or `--mongrel-kv-hmac-key`."""
+    has_str = isinstance(key_str, str) and bool(key_str)
+    has_file = key_file is not None and bool(str(key_file).strip())
+    if has_str and has_file:
+        raise ValueError(
+            "Specify at most one of --mongrel-kv-hmac-key-file or --mongrel-kv-hmac-key"
+        )
+    if has_file:
+        assert key_file is not None
+        return load_hmac_key_file(key_file)
+    if has_str:
+        assert key_str is not None
+        return key_str.encode("utf-8")
+    return None
 
 
 @dataclass(frozen=True)
@@ -414,7 +486,7 @@ def validate_chat_system_messages(messages: Sequence[Any] | None) -> None:
                 if isinstance(part, str):
                     continue
                 if isinstance(part, Mapping):
-                    if part.get("type") != "text" or not isinstance(
+                    if part.get("type") not in ("text", "input_text") or not isinstance(
                         part.get("text"), str
                     ):
                         raise InvalidRequestError(
@@ -423,9 +495,10 @@ def validate_chat_system_messages(messages: Sequence[Any] | None) -> None:
                             field="messages",
                         )
                 else:
-                    if getattr(part, "type", None) != "text" or not isinstance(
-                        getattr(part, "text", None), str
-                    ):
+                    if getattr(part, "type", None) not in (
+                        "text",
+                        "input_text",
+                    ) or not isinstance(getattr(part, "text", None), str):
                         raise InvalidRequestError(
                             "Unsupported non-text system message content block "
                             "for MongrelKV verification",
@@ -436,6 +509,61 @@ def validate_chat_system_messages(messages: Sequence[Any] | None) -> None:
                 "Unsupported system message content shape for MongrelKV verification",
                 field="messages",
             )
+
+
+def extract_effective_chat_system_prompt(messages: Sequence[Any] | None) -> str:
+    """Extract canonical chat system+developer prompt text (fail closed on non-text blocks)."""
+    if not messages:
+        return ""
+    parts: list[str] = []
+    for msg in messages:
+        role = (
+            msg.get("role") if isinstance(msg, Mapping) else getattr(msg, "role", None)
+        )
+        if role not in ("system", "developer"):
+            continue
+        content = (
+            msg.get("content")
+            if isinstance(msg, Mapping)
+            else getattr(msg, "content", None)
+        )
+        if content is None:
+            parts.append("")
+        elif isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            frags: list[str] = []
+            for part in content:
+                if isinstance(part, str):
+                    frags.append(part)
+                elif isinstance(part, Mapping):
+                    if part.get("type") not in ("text", "input_text") or not isinstance(
+                        part.get("text"), str
+                    ):
+                        raise InvalidRequestError(
+                            "Unsupported non-text system message content block "
+                            "for MongrelKV verification",
+                            field="messages",
+                        )
+                    frags.append(part["text"])
+                else:
+                    if getattr(part, "type", None) not in (
+                        "text",
+                        "input_text",
+                    ) or not isinstance(getattr(part, "text", None), str):
+                        raise InvalidRequestError(
+                            "Unsupported non-text system message content block "
+                            "for MongrelKV verification",
+                            field="messages",
+                        )
+                    frags.append(part.text)
+            parts.append("".join(frags))
+        else:
+            raise InvalidRequestError(
+                "Unsupported system message content shape for MongrelKV verification",
+                field="messages",
+            )
+    return "\n".join(parts)
 
 
 def reject_unsupported_mongrel_kv_fields(
@@ -494,7 +622,7 @@ def enforce_mongrel_kv_thinking_disabled(
             field="preserve_thinking",
         )
 
-    for eff_key in ("reasoning_effort", "effort"):
+    for eff_key in ("reasoning_effort", "effort", "effort_name"):
         eff_val = _get(request, eff_key)
         if eff_val is not None:
             if not isinstance(eff_val, str) or eff_val.strip().lower() not in _DISABLED_EFFORTS:
@@ -502,6 +630,17 @@ def enforce_mongrel_kv_thinking_disabled(
                     f"MongrelKV pages require reasoning/thinking disabled (got {eff_key}={eff_val!r})",
                     field=eff_key,
                 )
+
+    tm_val = _get(request, "thinking_mode")
+    if tm_val is not None and tm_val is not False:
+        if (
+            not isinstance(tm_val, str)
+            or tm_val.strip().lower() not in _DISABLED_THINKING_MODES
+        ):
+            raise InvalidRequestError(
+                f"MongrelKV pages require thinking_mode disabled (got {tm_val!r})",
+                field="thinking_mode",
+            )
 
     for bkey in _BUDGET_KEYS:
         if _get(request, bkey) is not None:
@@ -533,7 +672,17 @@ def enforce_mongrel_kv_thinking_disabled(
                 "MongrelKV pages require chat_template_kwargs.preserve_thinking=false",
                 field="chat_template_kwargs",
             )
-        for eff_key in ("reasoning_effort", "effort"):
+        ct_tm = ctk_src.get("thinking_mode")
+        if ct_tm is not None and ct_tm is not False:
+            if (
+                not isinstance(ct_tm, str)
+                or ct_tm.strip().lower() not in _DISABLED_THINKING_MODES
+            ):
+                raise InvalidRequestError(
+                    "MongrelKV pages require chat_template_kwargs.thinking_mode disabled",
+                    field="chat_template_kwargs",
+                )
+        for eff_key in ("reasoning_effort", "effort", "effort_name"):
             ct_eff = ctk_src.get(eff_key)
             if ct_eff is not None and (
                 not isinstance(ct_eff, str)
@@ -605,6 +754,18 @@ def enforce_mongrel_kv_thinking_disabled(
                     "MongrelKV pages require chat_template_kwargs.output_config.effort disabled",
                     field="chat_template_kwargs",
                 )
+            if ct_oc.get("budget_tokens") is not None:
+                raise InvalidRequestError(
+                    "MongrelKV pages cannot be combined with chat_template_kwargs.output_config.budget_tokens",
+                    field="chat_template_kwargs",
+                )
+            oc_th = ct_oc.get("thinking")
+            if oc_th is not None and oc_th is not False:
+                if not isinstance(oc_th, Mapping) or str(oc_th.get("type", "")).strip().lower() != "disabled" or oc_th.get("budget_tokens") is not None:
+                    raise InvalidRequestError(
+                        "MongrelKV pages require chat_template_kwargs.output_config.thinking disabled",
+                        field="chat_template_kwargs",
+                    )
 
     if engine_enable_thinking is True and not ct_explicit_false:
         raise InvalidRequestError(
@@ -691,6 +852,22 @@ def enforce_mongrel_kv_thinking_disabled(
                 f"MongrelKV pages require output_config.effort disabled (got {oc_eff!r})",
                 field="output_config",
             )
+        if output_cfg.get("budget_tokens") is not None:
+            raise InvalidRequestError(
+                "MongrelKV pages cannot be combined with output_config.budget_tokens",
+                field="output_config",
+            )
+        oc_th = output_cfg.get("thinking")
+        if oc_th is not None and oc_th is not False:
+            if (
+                not isinstance(oc_th, Mapping)
+                or str(oc_th.get("type", "")).strip().lower() != "disabled"
+                or oc_th.get("budget_tokens") is not None
+            ):
+                raise InvalidRequestError(
+                    "MongrelKV pages require output_config.thinking disabled",
+                    field="output_config",
+                )
     elif output_cfg is not None:
         oc_eff = getattr(output_cfg, "effort", None)
         if oc_eff is not None and (
@@ -701,6 +878,32 @@ def enforce_mongrel_kv_thinking_disabled(
                 f"MongrelKV pages require output_config.effort disabled (got {oc_eff!r})",
                 field="output_config",
             )
+        if getattr(output_cfg, "budget_tokens", None) is not None:
+            raise InvalidRequestError(
+                "MongrelKV pages cannot be combined with output_config.budget_tokens",
+                field="output_config",
+            )
+        oc_th = getattr(output_cfg, "thinking", None)
+        if oc_th is not None and oc_th is not False:
+            oc_th_type = (
+                oc_th.get("type")
+                if isinstance(oc_th, Mapping)
+                else getattr(oc_th, "type", None)
+            )
+            oc_th_budget = (
+                oc_th.get("budget_tokens")
+                if isinstance(oc_th, Mapping)
+                else getattr(oc_th, "budget_tokens", None)
+            )
+            if (
+                not isinstance(oc_th_type, str)
+                or oc_th_type.strip().lower() != "disabled"
+                or oc_th_budget is not None
+            ):
+                raise InvalidRequestError(
+                    "MongrelKV pages require output_config.thinking disabled",
+                    field="output_config",
+                )
 
 
 def _is_looped_model(model: Any) -> bool:
@@ -999,8 +1202,10 @@ def _infer_layer_rope_params(
     rope = getattr(attn, "rope", None)
     if rope is None:
         return 0, 10000.0, "none", 1.0
-    if getattr(attn, "k_norm_after_rope", False) or (
-        cfg is not None and getattr(cfg, "has_k_norm_after_rope", False)
+    if (
+        getattr(attn, "k_norm_after_rope", False)
+        or getattr(attn, "has_k_norm_after_rope", False)
+        or (cfg is not None and getattr(cfg, "has_k_norm_after_rope", False))
     ):
         raise MongrelKVCompatibilityError(
             f"Layer {layer_idx} applies K-norm after RoPE; non-zero RoPE delta is unsupported"
@@ -1817,22 +2022,66 @@ def _hydrate_mhsp(
             f"MHSP did not populate model PLE layer {hdr.ple_index}"
         )
 
-    for lid, k_mx, v_mx, idx_pair in staged_qsa:
+    # Phase 2 transactional commit with rollback across QSA/indexer/GDN/PLE slots.
+    saved_qsa = []
+    for lid, _, _, idx_pair in staged_qsa:
         target = prompt_cache[lid]
         if isinstance(target, CacheList):
-            target[0].update_and_fetch(k_mx, v_mx)
+            if not target[0].empty() or (idx_pair is not None and not target[1].empty()):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP QSA layer {lid} target cache must be empty before hydration"
+                )
+            saved_qsa.append(
+                (target[0], target[0].keys, target[0].values, target[0].offset, getattr(target[0], "_idx", None))
+            )
             if idx_pair is not None:
-                target[1].update_and_fetch(idx_pair[0], idx_pair[1])
+                saved_qsa.append(
+                    (target[1], target[1].keys, target[1].values, target[1].offset, getattr(target[1], "_idx", None))
+                )
         else:
-            target.update_and_fetch(k_mx, v_mx)
-    for lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx in staged_gdn:
+            if not target.empty():
+                raise MongrelKVCompatibilityError(
+                    f"MHSP QSA layer {lid} target KVCache must be empty before hydration"
+                )
+            saved_qsa.append(
+                (target, target.keys, target.values, target.offset, getattr(target, "_idx", None))
+            )
+    saved_gdn = []
+    for lid, _, _, _, _ in staged_gdn:
         target = prompt_cache[lid]
-        target[0] = conv_mx
-        target[1] = state_mx
-        if ple_conv_mx is not None:
-            target[2] = ple_conv_mx
-        if ple_tok_mx is not None:
-            target[3] = ple_tok_mx
+        if not target.empty():
+            raise MongrelKVCompatibilityError(
+                f"MHSP GDN layer {lid} target ArraysCache must be empty before hydration"
+            )
+        saved_gdn.append((target, list(target.cache)))
+    try:
+        for lid, k_mx, v_mx, idx_pair in staged_qsa:
+            target = prompt_cache[lid]
+            if isinstance(target, CacheList):
+                target[0].update_and_fetch(k_mx, v_mx)
+                if idx_pair is not None:
+                    target[1].update_and_fetch(idx_pair[0], idx_pair[1])
+            else:
+                target.update_and_fetch(k_mx, v_mx)
+        for lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx in staged_gdn:
+            target = prompt_cache[lid]
+            target[0] = conv_mx
+            target[1] = state_mx
+            if ple_conv_mx is not None:
+                target[2] = ple_conv_mx
+            if ple_tok_mx is not None:
+                target[3] = ple_tok_mx
+    except Exception:
+        for c_obj, old_k, old_v, old_off, old_idx in saved_qsa:
+            c_obj.keys = old_k
+            c_obj.values = old_v
+            c_obj.offset = old_off
+            if old_idx is not None and hasattr(c_obj, "_idx"):
+                c_obj._idx = old_idx
+        for target, old_slots in saved_gdn:
+            for slot_i, slot_v in enumerate(old_slots):
+                target[slot_i] = slot_v
+        raise
 
     return MongrelKVHydrationSummary(
         format=f"mhsp_v{page.envelope.version}",
@@ -1883,11 +2132,42 @@ def _hydrate_chsp(
             v_mx = _cast_checked_mx(np.transpose(v_f32, (1, 0, 2))[None, ...], kv_dtype)
             staged_attn.append((c_idx, k_mx, v_mx))
 
-    for c_idx, conv_mx, ssm_mx in staged_mamba:
-        prompt_cache[c_idx][0] = conv_mx
-        prompt_cache[c_idx][1] = ssm_mx
-    for c_idx, k_mx, v_mx in staged_attn:
-        prompt_cache[c_idx].update_and_fetch(k_mx, v_mx)
+    # Phase 2 transactional commit with rollback across Mamba and Attn slots.
+    saved_mamba = []
+    for c_idx, _, _ in staged_mamba:
+        target = prompt_cache[c_idx]
+        if not target.empty():
+            raise MongrelKVCompatibilityError(
+                f"CHSP cache[{c_idx}] ArraysCache must be empty before hydration"
+            )
+        saved_mamba.append((target, list(target.cache)))
+    saved_attn = []
+    for c_idx, _, _ in staged_attn:
+        target = prompt_cache[c_idx]
+        if not target.empty():
+            raise MongrelKVCompatibilityError(
+                f"CHSP cache[{c_idx}] KVCache must be empty before hydration"
+            )
+        saved_attn.append(
+            (target, target.keys, target.values, target.offset, getattr(target, "_idx", None))
+        )
+    try:
+        for c_idx, conv_mx, ssm_mx in staged_mamba:
+            prompt_cache[c_idx][0] = conv_mx
+            prompt_cache[c_idx][1] = ssm_mx
+        for c_idx, k_mx, v_mx in staged_attn:
+            prompt_cache[c_idx].update_and_fetch(k_mx, v_mx)
+    except Exception:
+        for target, old_slots in saved_mamba:
+            for slot_i, slot_v in enumerate(old_slots):
+                target[slot_i] = slot_v
+        for c_obj, old_k, old_v, old_off, old_idx in saved_attn:
+            c_obj.keys = old_k
+            c_obj.values = old_v
+            c_obj.offset = old_off
+            if old_idx is not None and hasattr(c_obj, "_idx"):
+                c_obj._idx = old_idx
+        raise
 
     return MongrelKVHydrationSummary(
         format=f"chsp_v{page.envelope.version}",

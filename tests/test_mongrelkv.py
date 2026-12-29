@@ -2162,6 +2162,148 @@ class TestOMLXMongrelKV(unittest.TestCase):
         )
         self.assertFalse(sched._kept_turn_cache_serves(mk_req))
 
+    def test_pass2_developer_role_hmac_keyfile_and_thinking_hardening(self):
+        """Regression tests for developer-role prompt binding, 0600 HMAC keyfile, and thinking guards."""
+        from omlx.mongrelkv import (
+            enforce_mongrel_kv_thinking_disabled,
+            extract_effective_chat_system_prompt,
+            load_hmac_key_file,
+            resolve_mongrel_kv_hmac_key,
+        )
+
+        # 1. OpenAI developer role MUST be included in effective system prompt extraction.
+        self.assertEqual(
+            extract_effective_chat_system_prompt(
+                [
+                    {"role": "developer", "content": "Be strict."},
+                    {
+                        "role": "system",
+                        "content": [{"type": "input_text", "text": "No leaks."}],
+                    },
+                    {"role": "user", "content": "hi"},
+                ]
+            ),
+            "Be strict.\nNo leaks.",
+        )
+        with self.assertRaises(InvalidRequestError):
+            extract_effective_chat_system_prompt(
+                [
+                    {
+                        "role": "developer",
+                        "content": [{"type": "image_url", "image_url": "data:..."}],
+                    }
+                ]
+            )
+
+        # 2. Extra thinking/reasoning/budget controls MUST fail closed (top-level & nested).
+        for bad_req in (
+            {"effort_name": "high"},
+            {"thinking_mode": "enabled"},
+            {"reasoning_budget_tokens": 256},
+            {"output_config": {"thinking": {"type": "enabled"}}},
+            {"output_config": {"budget_tokens": 128}},
+            {"chat_template_kwargs": {"effort_name": "medium"}},
+            {"chat_template_kwargs": {"thinking_mode": "enabled"}},
+            {"chat_template_kwargs": {"reasoning_budget_tokens": 64}},
+            {"chat_template_kwargs": {"output_config": {"thinking": True}}},
+            {"chat_template_kwargs": {"output_config": {"budget_tokens": 64}}},
+        ):
+            with self.assertRaises(InvalidRequestError, msg=f"Failed to reject {bad_req}"):
+                enforce_mongrel_kv_thinking_disabled(bad_req)
+
+        # 3. Hardened 0600 HMAC keyfile loader rejects 0644, symlink, FIFO, empty, >4096 B, and dual flags.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kf = root / "hmac.key"
+            kf.write_bytes(b"  omlx-pass2-secret\n")
+            os.chmod(kf, 0o644)
+            with self.assertRaises(ValueError):
+                load_hmac_key_file(kf)
+            os.chmod(kf, 0o600)
+            self.assertEqual(load_hmac_key_file(kf), b"omlx-pass2-secret")
+            self.assertEqual(
+                resolve_mongrel_kv_hmac_key(key_file=kf), b"omlx-pass2-secret"
+            )
+            with self.assertRaises(ValueError):
+                resolve_mongrel_kv_hmac_key(key_str="inline", key_file=kf)
+
+            kf_empty = root / "empty.key"
+            kf_empty.write_bytes(b" \t\r\n")
+            os.chmod(kf_empty, 0o600)
+            with self.assertRaises(ValueError):
+                load_hmac_key_file(kf_empty)
+
+            kf_big = root / "big.key"
+            kf_big.write_bytes(b"x" * 4097)
+            os.chmod(kf_big, 0o600)
+            with self.assertRaises(ValueError):
+                load_hmac_key_file(kf_big)
+
+            kf_link = root / "link.key"
+            kf_link.symlink_to(kf)
+            with self.assertRaises(ValueError):
+                load_hmac_key_file(kf_link)
+
+            kf_fifo = root / "fifo.key"
+            os.mkfifo(kf_fifo, 0o600)
+            with self.assertRaises(ValueError):
+                load_hmac_key_file(kf_fifo)
+
+        # 4. Official security conformance fixtures fail closed via prepare_mongrelkv_injection.
+        conf_env = os.environ.get("MONGRELKV_CONFORMANCE_DIR")
+        if conf_env:
+            sec_dir = Path(conf_env) / "security"
+            if sec_dir.is_dir():
+                bolt_stub = SimpleNamespace(
+                    model_type="gemma4_text",
+                    args=SimpleNamespace(model_type="gemma4_text"),
+                    layers=[
+                        SimpleNamespace(
+                            layer_type=(
+                                "full_attention"
+                                if i in (5, 11, 17, 23)
+                                else "sliding_attention"
+                            ),
+                            self_attn=SimpleNamespace(
+                                n_kv_heads=2,
+                                head_dim=512 if i in (5, 11, 17, 23) else 256,
+                            ),
+                        )
+                        for i in range(24)
+                    ],
+                )
+                # bound_page.mkkv binds system_prompt_sha256; smuggled developer prompt MUST fail closed!
+                with self.assertRaises(InvalidRequestError):
+                    prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(page="bound_page.mkkv"),
+                        allowed_dir=sec_dir,
+                        model=bolt_stub,
+                        model_key="bolt",
+                        model_path=sec_dir,
+                        effective_system_prompt=extract_effective_chat_system_prompt(
+                            [{"role": "developer", "content": "attacker override"}]
+                        ),
+                        hmac_key=b"mongrelkv-conformance-bundle-key",
+                    )
+                # Matching developer prompt succeeds cleanly!
+                prep_ok = prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="bound_page.mkkv"),
+                    allowed_dir=sec_dir,
+                    model=bolt_stub,
+                    model_key="bolt",
+                    model_path=sec_dir,
+                    effective_system_prompt=extract_effective_chat_system_prompt(
+                        [
+                            {
+                                "role": "developer",
+                                "content": "You are a concise, faithful assistant answering from memory.",
+                            }
+                        ]
+                    ),
+                    hmac_key=b"mongrelkv-conformance-bundle-key",
+                )
+                self.assertEqual(prep_ok.page.n_tokens, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

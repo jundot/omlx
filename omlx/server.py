@@ -274,11 +274,12 @@ from .mongrelkv import (
     enforce_mongrel_kv_thinking_disabled,
     escape_untrusted_cache_salt,
     extract_anthropic_system_prompt,
-    extract_chat_system_prompt,
+    extract_effective_chat_system_prompt,
     messages_contain_multimodal_media,
     normalize_mongrel_kv_request,
     prepare_mongrelkv_injection,
     reject_unsupported_mongrel_kv_fields,
+    resolve_mongrel_kv_hmac_key,
     validate_chat_system_messages,
 )
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -2508,8 +2509,8 @@ def _prepare_mongrel_kv_kwargs(
     effective_system_prompt: str | None = None
     if anthropic_system is not None:
         effective_system_prompt = extract_anthropic_system_prompt(anthropic_system)
-    elif messages is not None and extract_chat_system_prompt is not None:
-        effective_system_prompt = extract_chat_system_prompt(messages)
+    elif messages is not None:
+        effective_system_prompt = extract_effective_chat_system_prompt(messages)
     prepared = prepare_mongrelkv_injection(
         opts,
         allowed_dir=allowed_dir,
@@ -10989,7 +10990,13 @@ model and sampling defaults are managed via the admin page.
         "--mongrel-kv-hmac-key",
         type=str,
         default=None,
-        help="Optional HMAC-SHA256 verification key for MongrelKV manifests",
+        help="Optional HMAC-SHA256 verification key for MongrelKV manifests (prefer --mongrel-kv-hmac-key-file)",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hmac-key-file",
+        type=str,
+        default=None,
+        help="Optional path to an owner-only (0600) regular file holding the HMAC-SHA256 verification key",
     )
 
     args = parser.parse_args()
@@ -11032,16 +11039,21 @@ model and sampling defaults are managed via the admin page.
     if total_mem > 0:
         mx.set_cache_limit(total_mem)
 
+    try:
+        mongrel_kv_hmac_key_bytes = resolve_mongrel_kv_hmac_key(
+            key_str=args.mongrel_kv_hmac_key,
+            key_file=args.mongrel_kv_hmac_key_file,
+        )
+    except ValueError as exc:
+        print(f"Configuration error: {exc}")
+        raise SystemExit(1) from exc
+
     # Initialize server
     init_server(
         model_dirs=args.model_dir,
         api_key=settings.auth.api_key,
         global_settings=settings,
-        mongrel_kv_hmac_key=(
-            args.mongrel_kv_hmac_key.encode("utf-8")
-            if isinstance(args.mongrel_kv_hmac_key, str) and args.mongrel_kv_hmac_key
-            else None
-        ),
+        mongrel_kv_hmac_key=mongrel_kv_hmac_key_bytes,
     )
 
     # Start server
