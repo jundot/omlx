@@ -20,4 +20,4 @@ def armed() -> bool:
 
 
 def eligible(rows: int) -> bool:
-    return 2 <= rows <= 6 and armed() and mx.default_device() == mx.gpu
+    return 2 <= rows <= 8 and armed() and mx.default_device() == mx.gpu

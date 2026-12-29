@@ -24,9 +24,9 @@ def test_dispatch_arms_only_short_non_row_exact_gpu_verify(monkeypatch):
     try:
         language.set_dspark_verify_armed(True)
         assert verify_dispatch.eligible(2)
-        assert verify_dispatch.eligible(6)
+        assert verify_dispatch.eligible(8)
         assert not verify_dispatch.eligible(1)
-        assert not verify_dispatch.eligible(7)
+        assert not verify_dispatch.eligible(9)
         exact.set_armed(True)
         assert not verify_dispatch.eligible(4)
     finally:
