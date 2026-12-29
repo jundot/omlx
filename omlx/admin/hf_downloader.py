@@ -243,6 +243,18 @@ class _UnsupportedRepoError(ValueError):
 def _unsupported_repo_reason(model_info) -> str | None:
     if getattr(model_info, "library_name", None) != "splash":
         return None
+    # Prebuilt packages carry a manifest.json; native-format Splash checkpoints
+    # (e.g. Splash 1.9.3's Mistral 5 Nano) do not and are refused only because
+    # oMLX cannot load their layout yet.
+    names = {
+        getattr(sibling, "rfilename", None)
+        for sibling in (getattr(model_info, "siblings", None) or ())
+    }
+    if "manifest.json" not in names:
+        return (
+            "This is a native-format Splash checkpoint, which oMLX cannot load "
+            "yet. Download an MLX or GGUF checkpoint of the model instead."
+        )
     card = getattr(model_info, "card_data", None)
     base = getattr(card, "base_model", None) or []
     base = [base] if isinstance(base, str) else list(base)
