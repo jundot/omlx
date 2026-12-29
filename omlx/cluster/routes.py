@@ -2655,7 +2655,6 @@ async def _activate_and_report(
                     "Could not restore the cluster registry for %s", model_id
                 )
             if isinstance(exc, (ModelTooLargeError, InsufficientMemoryError)):
-                # The pool refused the load; the plan never ran.
                 raise
             if isinstance(exc, Exception):
                 raise DistributedLaunchError(
@@ -2677,7 +2676,6 @@ async def _activate_and_report(
     except DistributedLaunchError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (ModelTooLargeError, InsufficientMemoryError) as exc:
-        # Same status as loading the model from the admin page.
         raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3141,6 +3139,8 @@ async def load_cluster_deployment(deployment_id: str):
         ) from exc
     except (DistributedLaunchError, ModelUnavailableError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {

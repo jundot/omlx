@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
 from omlx.cluster.planner import ModelLayout
-from omlx.exceptions import ModelBusyError
+from omlx.cluster.registry import configure_cluster_registry
+from omlx.exceptions import InsufficientMemoryError, ModelBusyError
 
 
 def _client() -> TestClient:
@@ -841,10 +842,6 @@ def test_cluster_activation_rolls_back_when_canary_fails(
 def test_cluster_activation_reports_a_model_that_does_not_fit_as_507(
     tmp_path, monkeypatch
 ):
-    from omlx.cluster.planner import ModelLayout
-    from omlx.cluster.registry import configure_cluster_registry
-    from omlx.exceptions import InsufficientMemoryError
-
     registry = configure_cluster_registry(tmp_path)
     model_path = tmp_path / "models" / "no-room"
     model_path.mkdir(parents=True)
@@ -853,6 +850,7 @@ def test_cluster_activation_reports_a_model_that_does_not_fit_as_507(
     async def refuse_load(model_id):
         raise InsufficientMemoryError(100, 90, "Not enough memory after eviction")
 
+    accept_load = pool.get_engine
     pool.get_engine = refuse_load
     monkeypatch.setattr(
         routes,
@@ -890,6 +888,14 @@ def test_cluster_activation_reports_a_model_that_does_not_fit_as_507(
     assert response.status_code == 507
     assert "Not enough memory after eviction" in response.json()["detail"]
     assert registry.list() == ()
+
+    pool.get_engine = accept_load
+    client = _client()
+    assert client.post("/admin/api/cluster/deployments", json=body).status_code == 200
+    assert client.post("/admin/api/cluster/deployments/no-room/unload").is_success
+    pool.get_engine = refuse_load
+    loaded = client.post("/admin/api/cluster/deployments/no-room/load")
+    assert loaded.status_code == 507
 
 
 def test_cluster_deployment_rejects_unsafe_ssh_target(tmp_path, monkeypatch):
