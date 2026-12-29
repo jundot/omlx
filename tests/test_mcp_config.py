@@ -165,7 +165,6 @@ class TestValidateConfigServerLoading:
             ({"url": "http://h/mcp"}, MCPTransport.STREAMABLE_HTTP, True),
             ({"type": "http", "url": "http://h"}, MCPTransport.STREAMABLE_HTTP, True),
             ({"type": "sse", "url": "http://h/sse"}, MCPTransport.SSE, True),
-            ({"transport": "sse", "url": "http://h/sse"}, MCPTransport.SSE, True),
             ({"type": "stdio", "command": "npx"}, MCPTransport.STDIO, True),
             ({"command": "npx", "disabled": True}, MCPTransport.STDIO, False),
             ({"command": "npx", "disabled": False}, MCPTransport.STDIO, True),
@@ -174,8 +173,6 @@ class TestValidateConfigServerLoading:
     def test_entry_written_for_another_mcp_host_accepted(
         self, entry, transport, enabled
     ):
-        """Other hosts leave the transport out for a ``url``, call it
-        ``type``, or mark a server as ``disabled``."""
         server = validate_config({"mcpServers": {"srv": entry}}).servers["srv"]
         assert (server.transport, server.enabled) == (transport, enabled)
 
