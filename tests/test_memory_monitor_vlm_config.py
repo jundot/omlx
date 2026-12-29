@@ -12,6 +12,7 @@ These tests pin the priority: prefer any sub-config that has the LM layer
 count, else fall back to the top-level config.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -28,6 +29,7 @@ from omlx.memory_monitor import (
     qwen4_dense_kv_max_tokens,
     set_model_info_from_model,
 )
+from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5.config import ModelConfig, TextConfig
 from omlx.scheduler import Scheduler, SchedulerConfig
 
@@ -195,6 +197,63 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     assert gathered < 12 * 1024**3
 
 
+def _qwen4_affine_config():
+    return SimpleNamespace(
+        model_type="qwen4_exp",
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        full_attention_interval=4,
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype, heads, query, length, copy",
+    [
+        (mx.bfloat16, 16, 1024, 250_000, True),
+        (mx.float16, 16, 1024, 250_000, False),
+        (None, 16, 1024, 250_000, True),
+        (None, 24, 8192, 524_289, True),
+        (mx.bfloat16, 16, 1024, 262_145, False),
+    ],
+)
+def test_qwen4_adapter_dense_copy_charge(monkeypatch, dtype, heads, query, length, copy):
+    monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: True)
+    monkeypatch.setattr("omlx.memory_monitor.get_apple_gpu_generation", lambda: 17)
+    config = _qwen4_affine_config()
+    config.num_attention_heads = heads
+    embedding = SimpleNamespace(weight=mx.zeros((1, 1), mx.uint32))
+    if dtype is not None:
+        embedding.scales = mx.ones((1, 1), dtype)
+    lm = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=embedding),
+        make_cache=lambda: [
+            QSAKVCache() if (i + 1) % 4 == 0 else ArraysCache(size=2)
+            for i in range(40)
+        ],
+    )
+    sched = _make_scheduler()
+    sched.model = VLMModelAdapter(SimpleNamespace(config=config, language_model=lm))
+    sched.memory_monitor = MemoryMonitor(None, eviction_enabled=False)
+    sched._turboquant_kv_bits = 8.0
+    sched._turboquant_kv_scheme = "affine8"
+    sched._turboquant_skip_last = False
+    sched._set_model_info_for_monitor()
+
+    profile = sched.memory_monitor._prefill_memory_profile
+    reference = replace(profile, kv_dtype_size=profile.dtype_size)
+    total = profile.estimate_prefill_transient_bytes(query, length, gathered_core=True)
+    base = reference.estimate_prefill_transient_bytes(query, length, gathered_core=True)
+    # Two K/V heads, each with 512 BF16 bytes and 272 affine8 bytes per K or V.
+    assert total - base == (4 * (512 + 272) * length if copy else 0)
+
+
 @pytest.mark.parametrize(
     "generation, query, limit",
     [(13, 64, 131_072), (13, 65, 262_144), (16, 64, 32_768)],
@@ -208,19 +267,7 @@ def test_qwen4_affine8_admission_prices_packed_qsa_kv(
             bits, tensor_units=False, query_tokens=query
         ) == limit
     monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: False)
-    config = SimpleNamespace(
-        model_type="qwen4_exp",
-        num_hidden_layers=40,
-        num_attention_heads=16,
-        num_key_value_heads=2,
-        head_dim=256,
-        indexer_n_heads=4,
-        indexer_head_dim=128,
-        indexer_budget=2048,
-        indexer_compress_ratio=4,
-        full_attention_interval=4,
-        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
-    )
+    config = _qwen4_affine_config()
     sched = _make_scheduler()
     sched.model = MagicMock()
     sched.model.config = config
