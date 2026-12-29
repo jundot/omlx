@@ -388,6 +388,9 @@ def configure_qwen35_ane_prefill_scheduler(
     config = getattr(scheduler, "config", None)
     if config is None:
         return False
+    model = getattr(scheduler, "model", None)
+    if model is not None:
+        getattr(model, "_language_model", model).prefills_last_token = False
     step = int(getattr(config, "prefill_step_size", 0) or 0)
     floor = int(getattr(scheduler, "_qwen35_prefill_floor", 0) or 0)
     target_width = 2 * sequence_length if causal_pipeline else sequence_length
@@ -4498,7 +4501,7 @@ def enable_qwen35_ane_prefill(
         raise ValueError(
             "ANE CPU down-projection fraction must be between 0.0 and 0.50"
         )
-    if not 0.0 <= ane_down_fraction <= 0.50:
+    if dual_ane and not 0.0 <= ane_down_fraction <= 0.50:
         raise ValueError(
             "ANE down-projection fraction must be between 0.0 and 0.50"
         )

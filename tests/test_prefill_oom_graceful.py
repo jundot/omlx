@@ -169,6 +169,7 @@ def _throttle_ctx(
         _PREFILL_TRANSIENT_SAFETY=Scheduler._PREFILL_TRANSIENT_SAFETY,
         _last_mlx_active_memory_bytes=0,
         _pool_release=None,
+        config=SimpleNamespace(prefill_step_size=2048),
     )
     # Bind the real helper methods so the stand-in behaves like a Scheduler.
     ns._snap_chunk_size = Scheduler._snap_chunk_size.__get__(ns, Scheduler)
@@ -219,7 +220,7 @@ def test_adaptive_throttle_probe_neither_pauses_nor_notifies():
     ns._fake_current = 50 * _GB
     request = SimpleNamespace(prefill_eviction_retries=0)
     ns.requests = {"r": request}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -238,7 +239,7 @@ def test_adaptive_throttle_requests_eviction_before_shrinking():
     ns._fake_current = 50 * _GB
     request = SimpleNamespace(prefill_eviction_retries=0)
     ns.requests = {"r": request}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -315,6 +316,36 @@ def test_throttle_shrinks_big_chunk_from_low_baseline():
     assert current + _per_token(bpt) * n <= target + _per_token(bpt)
 
 
+@pytest.mark.parametrize("current_gb", [30, 35])
+def test_wide_chunk_is_not_cut_below_a_default_step_that_fits(current_gb):
+    hard = 40 * _GB
+    current = current_gb * _GB
+    headroom = int(hard * Scheduler._PREFILL_HEADROOM_SAFETY) - current
+    bpt = headroom / 2560 / Scheduler._PREFILL_TRANSIENT_SAFETY
+    ns = _throttle_ctx(current=current, hard=hard, samples_bpt=bpt)
+    ns._fake_current = current
+    assert _call(ns, 8192, kv_len=5000) == 2048
+
+
+@pytest.mark.parametrize(("over", "expected"), [(0, 2048), (1, 1024)])
+def test_default_step_after_a_wide_chunk_is_charged_its_whole_growth(over, expected):
+    ns = _throttle_ctx(current=0, hard=40 * _GB)
+    ns._fake_current = 30 * _GB
+    headroom = Scheduler._prefill_peak_target(ns) - ns._fake_current
+    ns._prefill_transient_tracker.update(4096, headroom + over)
+    assert _call(ns, 4096) == expected
+
+
+def test_first_wide_chunk_of_a_model_keeps_the_tier():
+    ns = _throttle_ctx(current=0, hard=40 * _GB)
+    ns._fake_current = 30 * _GB
+    headroom = Scheduler._prefill_peak_target(ns) - ns._fake_current
+    ns._predicted_chunk_transient = lambda n, *_, **__: headroom * n // 2560
+    assert _call(ns, 4096) == 1024
+    ns._prefill_transient_tracker.update(1024, 1)
+    assert _call(ns, 4096) == 2048
+
+
 def test_throttle_floors_at_min_chunk_when_over_ceiling():
     """At/over the cap, the smallest step is returned (the guard handles the
     rest)."""
@@ -324,6 +355,46 @@ def test_throttle_floors_at_min_chunk_when_over_ceiling():
     )
     ns._fake_current = hard + _GB
     assert _call(ns, 2048, kv_len=5000) == 32
+
+
+def _with_pending_snapshot(ns, *, needed_above=0):
+    mib = 1024**2
+    ns._current_usage_bytes = lambda: ns._fake_current
+
+    def finish(needed, *, timeout):
+        assert needed_above < needed <= 78 * mib
+        assert timeout == sched_mod._POOL_RELEASE_WAIT_S
+        ns._fake_current -= 78 * mib
+
+    ns._boundary_snapshot_store = SimpleNamespace(
+        pending_bytes=78 * mib, wait_for_release=finish
+    )
+
+
+def test_pending_snapshot_releases_before_chunk_sizing():
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    ns._fake_current = Scheduler._prefill_peak_target(ns) + 20 * 1024**2
+    _with_pending_snapshot(ns, needed_above=20 * 1024**2)
+    n = _call(ns, 255, kv_len=260096)
+    assert n == _guard_call(ns, n, kv_len=260096) == 255
+
+
+def test_pending_snapshot_wait_prices_only_the_remaining_tail():
+    ns = _throttle_ctx(current=0, hard=10 * _GB, samples_bpt=8 * 1024**2)
+    ns._fake_current = ns._prefill_abort_cap() - 16 * 1024**2
+    _with_pending_snapshot(ns)
+    n = _call(ns, 2, kv_len=260734)
+    assert n == _guard_call(ns, n, kv_len=260734) == 2
+
+
+def test_pending_snapshot_wait_charges_the_observed_floor():
+    mib = 1024**2
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    ns._fake_current = Scheduler._prefill_peak_target(ns) - 70 * mib
+    ns._admission_transient_bound = lambda *a, **kw: 100 * mib
+    _with_pending_snapshot(ns, needed_above=29 * mib)
+    n = _call(ns, 255)
+    assert n == _guard_call(ns, n) == 255
 
 
 def test_throttle_emits_one_info_notice_per_request(caplog):
@@ -526,6 +597,19 @@ def test_guard_recovers_after_reclaim_frees_memory():
     assert n >= ns._prefill_min_chunk_tokens
 
 
+def test_guard_prices_only_the_remaining_tail_after_reclaim():
+    mib = 1024**2
+    current = 9 * _GB - 16 * mib
+    ns = _throttle_ctx(
+        current=current,
+        hard=10 * _GB,
+        samples_bpt=8 * mib,
+        reclaim_to=9 * _GB - 128 * mib,
+    )
+    ns._fake_current = current
+    assert _guard_call(ns, 2, kv_len=260734) == 2
+
+
 # --------------------------------------------------------------------------
 # Scheduler._predicted_chunk_transient
 # --------------------------------------------------------------------------
@@ -679,11 +763,10 @@ def test_flat_overhead_throttle_keeps_the_chunk_its_prediction_fits():
     assert 4096 <= fits < 8192
     assert _call(ns, 8192, gathered_core=True) == fits
 
-    # A model sized by its EWMA keeps the tier at the same usage.
     per_token = (target - ns._fake_current) / 4096 / Scheduler._PREFILL_TRANSIENT_SAFETY
     generic = _throttle_ctx(current=0, hard=hard, samples_bpt=per_token)
     generic._fake_current = ns._fake_current
-    assert _call(generic, 8192) <= Scheduler._PREFILL_STEP_TIERS[0]
+    assert _call(generic, 8192) == generic.config.prefill_step_size
 
 
 def test_qwen4_released_overhead_does_not_shrink_chunks_to_the_floor():
@@ -820,7 +903,7 @@ def test_adaptive_throttle_charges_recently_reclaimed_footprint():
     ns._prefill_headroom_safety = 110.23 / 119.17
     ns._fake_current = 97.23 * _GB
     ns.requests = {}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
     )
@@ -998,6 +1081,22 @@ def test_sub_floor_tail_release_is_charged():
     )
 
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
+
+
+def test_a_chunk_beside_a_foreign_pool_does_not_lower_the_learned_cost():
+    ns = _throttle_ctx(current=50 * _GB, hard=119 * _GB)
+    for unowned in (0, _GB):
+        Scheduler._record_chunk_transient(
+            ns,
+            2048,
+            0,
+            2 * _GB,
+            request_id="r",
+            loop_label="test",
+            unowned_pool_bytes=unowned,
+        )
+    learned = ns._prefill_transient_tracker.bytes_per_token_for(False)
+    assert learned == 2 * _GB / 2048
 
 
 def test_skipped_positive_sample_clears_reclaim_charge():
@@ -1415,6 +1514,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         _stream="stream",
         _memory_limit_bytes=0,
         _glm_dsa_adaptive_prefill=None,
+        _mistral_offload_step=0,
         model=lambda *args, **kwargs: events.append("model"),
         _supports_skip_lm_head=lambda: False,
         _adaptive_chunk_size=lambda n, **kwargs: events.append("adaptive") or n,
@@ -2007,7 +2107,7 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
     )
     ns._prefill_min_chunk_tokens = 32
     # Contended chunked prefill below soft keeps its pool between chunks.
-    ns._should_clear_after_chunk = lambda: False
+    ns._should_clear_after_chunk = lambda *_: False
     mib = 1024**2
     pool = [0]
     cleared = [True]
@@ -2738,7 +2838,7 @@ def _pause_ctx(releasable, running=()):
     request = SimpleNamespace(prefill_eviction_retries=0, prefill_offload_pauses=0)
     ns.requests = {"r": request}
     ns.running = {rid: object() for rid in running}
-    ns.config = SimpleNamespace(model_name="model-b")
+    ns.config = SimpleNamespace(model_name="model-b", prefill_step_size=2048)
     ns.moe_offload_releasable = lambda: releasable[0]
     ns._raise_prefill_eviction_if_available = (
         Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)

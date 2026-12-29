@@ -5,6 +5,8 @@ from functools import cache
 
 import mlx.core as mx
 
+MIN_SAVING = 0.10
+
 _MASK = """
     const uint word = thread_position_in_grid.x;
     const uint part = thread_position_in_grid.y;
@@ -127,12 +129,13 @@ def _kernels():
     return mask, index, up, down
 
 
-def _meets_threshold(experts: int, rows: int, min_saving: float) -> bool:
+def packed_saving(experts: int, rows: int, min_saving: float) -> int:
+    """Bytes packing frees, or 0 when the bank keeps its original layout."""
     full = experts * 7168
     original = full * (2 * 192 * 4 + 2 * 48)
     metadata = 4 * (full + experts * 448 + experts + 1)
     saved = (full - rows) * (2 * 192 * 4 + 48) - metadata
-    return saved > 0 and saved / original >= min_saving
+    return saved if saved > 0 and saved / original >= min_saving else 0
 
 
 def pack_experts(
@@ -195,7 +198,7 @@ def pack_experts(
         return None
     rows = int(total.item())
     cap = int(high.item())
-    if not _meets_threshold(experts, rows, min_saving):
+    if not packed_saving(experts, rows, min_saving):
         return None
 
     segments, ranks, sources = index(

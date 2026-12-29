@@ -4727,6 +4727,7 @@ async def _recovery_stream(
     *,
     tools=None,
     qwen_parser=True,
+    structured_tool_calls=None,
 ):
     from omlx.api.anthropic_models import MessagesRequest
     from omlx.api.openai_models import ChatCompletionRequest
@@ -4754,7 +4755,14 @@ async def _recovery_stream(
             )
             for i in range(0, len(raw), chunk_size)
         ]
-        + [MockGenerationOutput(text=raw, finished=True, finish_reason=finish_reason)]
+        + [
+            MockGenerationOutput(
+                text=raw,
+                finished=True,
+                finish_reason=finish_reason,
+                tool_calls=structured_tool_calls,
+            )
+        ]
     )
     if closed is not None:
         original_stream = engine.stream_chat
@@ -5120,6 +5128,18 @@ async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
     assert _recovery_error_codes(events, api) == []
     assert _recovery_text(events, api) == prose
     assert [c["name"] for c in _recovery_calls(events, api)] == ["write"] * bool(call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+async def test_quoted_tag_survives_a_dropped_structured_call(api):
+    prose = "The marker <tool_call> opens the block. Now calling the tool."
+    cut_call = {"id": "call_0", "name": "write", "arguments": '{"content": "hel'}
+    events = await _recovery_stream(prose, api, structured_tool_calls=[cut_call])
+
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == prose
+    assert not _recovery_calls(events, api)
 
 
 @pytest.mark.asyncio

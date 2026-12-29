@@ -16,6 +16,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.rope_utils import initialize_rope
+from mlx_vlm.speculative.drafters.qwen3_dflash.dflash import DFlashAttention
 
 from ...patches import qwen35_verify_qmm
 
@@ -67,7 +68,10 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
     fused = getattr(attn, "qkv_proj", None)
     if fused is None:
         project_kv = getattr(attn, "_project_kv", None)
-        if project_kv is None:
+        if (
+            project_kv is None
+            or getattr(type(attn), "_project_kv", None) is DFlashAttention._project_kv
+        ):
             project = qwen35_verify_qmm.project
             queries, *block = project(x, attn.q_proj, attn.k_proj, attn.v_proj)
             return (queries, *project(context, attn.k_proj, attn.v_proj), *block)

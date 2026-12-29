@@ -220,6 +220,7 @@ class Request:
     cached_tokens: int = 0  # Prefix tokens in KV, including resumed prefill
     prefill_resumed_tokens: int = 0  # Locally computed tokens retained after a pause
     remaining_tokens: Optional[List[int]] = None  # Tokens still needing processing
+    prompt_logits: Any | None = None
 
     # Paged cache fields (for BlockAwarePrefixCache)
     block_table: Optional["BlockTable"] = None  # Block table for paged cache
@@ -281,9 +282,9 @@ class Request:
 
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
+        """LoRA adapter and whole-request image hash wrapped as extra_keys tuple."""
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
+            return (*(self.lora_cache_keys or ()), self.vlm_image_hash)
         return self.lora_cache_keys
 
     @property
@@ -300,9 +301,9 @@ class Request:
         """Segmented VLM cache key ranges for per-image-turn keying."""
         if not self.vlm_cache_key_ranges:
             return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
-        ]
+        lora = self.lora_cache_keys or ()
+        ranges = [(start, (*lora, image)) for start, image in self.vlm_cache_key_ranges]
+        return [(0, lora), *ranges] if lora else ranges
 
     # Metadata
     finish_reason: Optional[str] = None

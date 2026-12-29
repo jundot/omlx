@@ -259,6 +259,29 @@ def test_lru_eviction_and_counters(tmp_path, reference):
     assert bool(mx.array_equal(ref, got))
 
 
+def test_bf16_checkpoint_scales_load_as_float16(tmp_path, reference):
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        for field in ("scales", "biases"):
+            reference[proj][field] = reference[proj][field].astype(mx.float16)
+    wrapped = _wrapped(tmp_path, reference, 0.25)
+    materialize_offload_state(_Model([wrapped]))
+    x, i = _x(1, 1, D), _routes((1, 1, K))
+    assert bool(mx.array_equal(reference(x, i), wrapped(x, i)))
+
+
+def test_short_read_raises_and_recovers(tmp_path, reference):
+    wrapped = _wrapped(tmp_path, reference, 0.25)
+    materialize_offload_state(_Model([wrapped]))
+    shard = tmp_path / "model.safetensors"
+    data = shard.read_bytes()
+    x, i = _x(1, 1, D), _routes((1, 1, K))
+    shard.write_bytes(b"")
+    with pytest.raises(OSError):
+        wrapped(x, i)
+    shard.write_bytes(data)
+    assert bool(mx.array_equal(reference(x, i), wrapped(x, i)))
+
+
 def test_uncovered_checkpoint_is_skipped(tmp_path):
     glu = _make_glu()
     tensors = _tensors(glu)

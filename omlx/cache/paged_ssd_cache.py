@@ -46,6 +46,7 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
+from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,11 @@ try:
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
+    from ..custom_kernels.quant_matmul import fast as _quant_fast
+    from ..utils.metal_sync import _mx_buffer_access_lock
+
     HAS_MLX = True
+    _HAS_NATIVE_TENSOR_BYTES = _quant_fast.has_symbol("extract_tensors_bytes")
 except ImportError:
     HAS_MLX = False
     mx = None
@@ -205,6 +210,7 @@ _ROTATING_CACHE_TYPES = (
     "RotatingKVCache",
     "BatchRotatingKVCache",
     "BufferedRotatingKVCache",
+    "PrefillReadyRotatingKVCache",
 )
 
 _STORAGE_CLASS_NAME_ALIASES = {
@@ -450,6 +456,7 @@ def numerics_revision_for_model(model: Any) -> str | None:
         getattr(module, "_omlx_oq_a8_config", None) is not None
         or hasattr(module, "_omlx_a8_plan")
         or hasattr(module, "_omlx_minimax_a8_min_tokens")
+        or hasattr(module, "_omlx_ml5_a8")
         or (
             type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
             and getattr(getattr(module, "_config", None), "a8_prefill", False)
@@ -457,20 +464,9 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("a8-prefill-1")
+    if any(getattr(module, "kv_affine8", False) for module in modules):
+        revisions.add("kv-affine8-1")
     return ",".join(sorted(revisions)) or None
-
-
-def _signature_numerics(cache_signature: str) -> str | None:
-    """Extract ``numerics`` from a stored signature, or None."""
-    if not cache_signature:
-        return None
-    try:
-        payload = json.loads(cache_signature)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return payload.get("numerics")
 
 
 def cache_signature_for(
@@ -991,7 +987,9 @@ _ST_DTYPE_TO_NP = {
 }
 
 
-def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
+def _extract_tensor_bytes(
+    arr: mx.array, *, destination: memoryview | None = None
+) -> tuple[bytes | memoryview, str, list[int]]:
     """Extract raw bytes from an mx.array.
 
     Materialize the array at this last-mile boundary before touching the
@@ -1016,14 +1014,20 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     if arr.dtype == mx.bfloat16:
         u16 = arr.view(mx.uint16)
         mx.eval(u16)
-        raw = bytes(memoryview(u16))
+        source = memoryview(u16)
     else:
-        raw = bytes(memoryview(arr))
-    return raw, dtype_str, shape
+        source = memoryview(arr)
+    if destination is None:
+        return bytes(source), dtype_str, shape
+    if source.nbytes and source.c_contiguous:
+        destination[:] = source.cast("B")
+    else:
+        destination[:] = source.tobytes()
+    return destination.toreadonly(), dtype_str, shape
 
 
 def _restore_tensor_from_bytes(
-    raw: bytes, dtype_str: str, shape: list[int]
+    raw: bytes | memoryview, dtype_str: str, shape: list[int]
 ) -> mx.array:
     """Restore an mx.array from raw bytes extracted by _extract_tensor_bytes.
 
@@ -1043,6 +1047,26 @@ def _restore_tensor_from_bytes(
     if dtype_str == "BF16":
         arr = arr.view(mx.bfloat16)
     return arr.reshape(shape)
+
+
+def _extract_tensors_bytes(
+    arrays: dict[str, mx.array],
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    values = list(arrays.values())
+    with _mx_buffer_access_lock:
+        if _HAS_NATIVE_TENSOR_BYTES:
+            raws = _quant_fast.extract_tensors_bytes(values)
+        else:
+            views = [
+                arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+                for arr in values
+            ]
+            mx.eval(*views)
+            raws = [bytes(memoryview(view)) for view in views]
+    return {
+        name: (raw, _MX_TO_ST_DTYPE[arr.dtype], list(arr.shape))
+        for (name, arr), raw in zip(arrays.items(), raws)
+    }
 
 
 def _fsync_parent_dir(path: str | Path) -> None:
@@ -1081,7 +1105,7 @@ def _unique_tmp_path(file_path: Path) -> Path:
 
 def _write_safetensors_no_mx(
     path: str,
-    tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+    tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
     metadata: dict[str, str] | None = None,
 ) -> int:
     """Write a safetensors file without any mx/Metal API calls.
@@ -2098,6 +2122,7 @@ class PagedSSDCacheManager(CacheManager):
         # A write commits only while its entry is the pending one. Held from that
         # check to the end of the commit, and while a pending write is cancelled.
         self._write_commit_lock = threading.Lock()
+        self._ram_hit_hashes: set[bytes] = set()
 
         # Initialize directory structure and scan existing files
         # Skip in hot_cache_only mode: no SSD I/O, so no directories needed.
@@ -2330,17 +2355,34 @@ class PagedSSDCacheManager(CacheManager):
             self._finish_write(block_hash, entry, ok)
             return ok
 
-    def _hot_cache_get(self, block_hash: bytes) -> dict | None:
+    def _hot_cache_get(
+        self, block_hash: bytes, skip_rotating: bool = False
+    ) -> dict | None:
         """Get entry from hot cache, updating LRU order. Returns None on miss."""
         with self._hot_cache_lock:
-            if block_hash in self._hot_cache:
-                self._hot_cache.move_to_end(block_hash)
-                entry = self._hot_cache[block_hash]
-            else:
+            entry = self._hot_cache.get(block_hash)
+            if entry is None or (entry.get("rotating_on_ssd") and not skip_rotating):
                 return None
+            self._hot_cache.move_to_end(block_hash)
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.touch(self, block_hash)
         return entry
+
+    def _touch_ram_hit(self, block_hash: bytes, entry: dict) -> None:
+        entry["block_metadata"].touch()
+        self._index.touch(block_hash)
+        if self._index.contains(block_hash):
+            self._ram_hit_hashes.add(block_hash)
+
+    def _stamp_ram_hit_files(self) -> None:
+        for _ in range(len(self._ram_hit_hashes)):
+            metadata = self._index.get(self._ram_hit_hashes.pop())
+            if metadata is not None:
+                times = (metadata.last_access, metadata.last_access)
+                with contextlib.suppress(OSError):
+                    os.utime(metadata.file_path, times)
+            if not (self._writer_shutdown.is_set() or self._write_queue.empty()):
+                break
 
     def _pending_write_buffer_get(self, block_hash: bytes) -> dict | None:
         """Get entry from pending-write buffer. Returns None on miss."""
@@ -2371,9 +2413,12 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = {}
-            for name, arr in arrays.items():
-                promoted_raw[name] = _extract_tensor_bytes(arr)
+            promoted_raw = dict.fromkeys(arrays, (b"", "", []))
+            promoted_raw.update(
+                _extract_tensors_bytes(
+                    {name: arr for name, arr in arrays.items() if arr is not None}
+                )
+            )
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -2383,6 +2428,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_cache_types": metadata.layer_cache_types,
                 "block_metadata": metadata,
                 "dirty": False,
+                "rotating_on_ssd": any(arr is None for arr in arrays.values()),
             }
             self._hot_cache_put(block_hash, entry)
             self._stats["hot_cache_promotions"] += 1
@@ -3039,8 +3085,8 @@ class PagedSSDCacheManager(CacheManager):
             # split block and therefore must not enter the split index.
             return (
                 self._payload_layout == "embedded"
-                and self._signature_bits_match("")
-                and self._signature_numerics_match("")
+                and self._signature_bits_match({})
+                and self._signature_numerics_match({})
             )
 
         try:
@@ -3101,21 +3147,21 @@ class PagedSSDCacheManager(CacheManager):
         ):
             return False
 
-        if not self._signature_bits_match(metadata.cache_signature):
+        if not self._signature_bits_match(payload):
             return False
 
-        if not self._signature_numerics_match(metadata.cache_signature):
+        if not self._signature_numerics_match(payload):
             return False
 
         return True
 
-    def _signature_numerics_match(self, cache_signature: str) -> bool:
+    def _signature_numerics_match(self, signature_payload: dict) -> bool:
         """True when a block was computed with the live model's numerics."""
         if not self._expected_numerics_known:
             return True
-        return _signature_numerics(cache_signature) == self._expected_numerics
+        return signature_payload.get("numerics") == self._expected_numerics
 
-    def _signature_bits_match(self, cache_signature: str) -> bool:
+    def _signature_bits_match(self, signature_payload: dict) -> bool:
         """True when a block's recorded TurboQuant depth satisfies expectations.
 
         With no expected depth every block passes. With one, the block must
@@ -3127,10 +3173,13 @@ class PagedSSDCacheManager(CacheManager):
         """
         if self._expected_turboquant_kv_bits is None:
             return True
-        return (
-            _signature_turboquant_bits(cache_signature)
-            == self._expected_turboquant_kv_bits
-        )
+        bits = signature_payload.get("turboquant_kv_bits")
+        if bits is None:
+            return False
+        try:
+            return float(bits) == self._expected_turboquant_kv_bits
+        except (TypeError, ValueError):
+            return False
 
     def is_signature_compatible(self, cache_signature: str) -> bool:
         """Per-block signature gate for restore paths that bypass the
@@ -3177,17 +3226,17 @@ class PagedSSDCacheManager(CacheManager):
                 f"payload layout: expected {self._payload_layout}, "
                 f"got {actual_layout}"
             )
-        if not self._signature_bits_match(cache_signature):
+        if not self._signature_bits_match(signature_payload):
             actual_bits = _signature_turboquant_bits(cache_signature)
             actual = "missing" if actual_bits is None else str(actual_bits)
             return (
                 "TurboQuant depth: expected "
                 f"{self._expected_turboquant_kv_bits}, got {actual}"
             )
-        if not self._signature_numerics_match(cache_signature):
+        if not self._signature_numerics_match(signature_payload):
             return (
                 f"numerics: expected {self._expected_numerics}, "
-                f"got {_signature_numerics(cache_signature)}"
+                f"got {signature_payload.get('numerics')}"
             )
 
         expected_subtypes = self._expected_cachelist_subtypes
@@ -3479,6 +3528,9 @@ class PagedSSDCacheManager(CacheManager):
                         temp_path.unlink(missing_ok=True)
                         return True
                     os.rename(str(temp_path), str(file_path))
+                    accessed = entry["block_metadata"].last_access
+                    with contextlib.suppress(OSError):
+                        os.utime(file_path, (accessed, accessed))
                     self._index.update_file_size(block_hash, actual_size)
                     # Check if block was evicted while write was pending.
                     if not self._index.contains(block_hash):
@@ -3605,6 +3657,7 @@ class PagedSSDCacheManager(CacheManager):
         standard file I/O operations.
         """
         while True:
+            self._stamp_ram_hit_files()
             if self._writer_shutdown.is_set() and self._write_queue.empty():
                 break
             item = None
@@ -3627,6 +3680,7 @@ class PagedSSDCacheManager(CacheManager):
                 # Avoid pinning the last raw tensor-byte batch while the
                 # writer thread blocks waiting for more work.
                 item = block_hash = entry = None
+        self._stamp_ram_hit_files()
 
     def save_block(
         self,
@@ -3766,6 +3820,8 @@ class PagedSSDCacheManager(CacheManager):
         with self._hot_cache_lock:
             if block_hash in self._hot_cache:
                 hot_entry = self._hot_cache[block_hash]
+                if hot_entry.get("rotating_on_ssd"):
+                    hot_entry = None
 
         if hot_entry is not None:
             hot_metadata = hot_entry.get("block_metadata")
@@ -3996,16 +4052,7 @@ class PagedSSDCacheManager(CacheManager):
             # Merge CacheList sub_count metadata
             metadata.update(cache_list_meta)
 
-            # Last-mile materialization happens in _extract_tensor_bytes.
-            # scheduler._cleanup_finished still pre-dispatches real KV arrays,
-            # but store_cache creates additional lazy slices, clones, and
-            # placeholders here after that collection step. Evaluate those
-            # derived arrays before memoryview() so the buffer protocol never
-            # becomes the first MLX eval site on the store-cache worker thread.
-            # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw = _extract_tensors_bytes(arrays)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +
@@ -4362,9 +4409,18 @@ class PagedSSDCacheManager(CacheManager):
         return cache_data
 
     @staticmethod
+    def _rotating_prefixes(layer_cache_types: list[str] | None) -> tuple[str, ...]:
+        return tuple(
+            f"layer_{i}_"
+            for i, kind in enumerate(layer_cache_types or ())
+            if kind in _ROTATING_CACHE_TYPES
+        )
+
+    @staticmethod
     def _arrays_from_tensors_raw(
         tensors_raw: dict[str, tuple[bytes, str, list[int]]],
-    ) -> dict[str, mx.array]:
+        skip_rotating_types: list[str] | None = None,
+    ) -> dict[str, mx.array | None]:
         """Convert raw bytes dict back to mx.array dict for _reconstruct_cache_data.
 
         Args:
@@ -4373,8 +4429,12 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Dict of {name: mx.array} with correct dtypes and shapes.
         """
-        arrays = {}
+        prefixes = PagedSSDCacheManager._rotating_prefixes(skip_rotating_types)
+        arrays: dict[str, mx.array | None] = {}
         for name, (raw, dtype_str, shape) in tensors_raw.items():
+            if name.startswith(prefixes) and shape != [1]:
+                arrays[name] = None
+                continue
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
         return arrays
 
@@ -4414,7 +4474,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_ram_hit(block_hash, entry)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4434,7 +4494,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_ram_hit(block_hash, entry)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4542,6 +4602,7 @@ class PagedSSDCacheManager(CacheManager):
         self,
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
+        skip_rotating: bool = False,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4553,6 +4614,9 @@ class PagedSSDCacheManager(CacheManager):
             block_hash: Content hash for the block.
             promote_to_hot_cache: When False, do not retain SSD-loaded data in
                 the hot cache after reconstructing it for the active request.
+            skip_rotating: When True, rotating layers come back as
+                ``(None, None)`` and their windows are neither read nor
+                promoted. Stored placeholders are returned as they are.
 
         Returns:
             Tuple of (cache_data, metadata_dict) where:
@@ -4572,11 +4636,12 @@ class PagedSSDCacheManager(CacheManager):
             return None, None
 
         # Check hot cache first (in-memory, no I/O)
-        entry = self._hot_cache_get(block_hash)
+        entry = self._hot_cache_get(block_hash, skip_rotating)
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                entry["layer_cache_types"] if skip_rotating else None,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4598,7 +4663,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_ram_hit(block_hash, entry)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4613,7 +4678,8 @@ class PagedSSDCacheManager(CacheManager):
         if entry is not None:
             blk_meta = entry["block_metadata"]
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                entry["layer_cache_types"] if skip_rotating else None,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4635,7 +4701,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_ram_hit(block_hash, entry)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4687,6 +4753,12 @@ class PagedSSDCacheManager(CacheManager):
                     layer_cache_types = json.loads(file_metadata["layer_cache_types"])
                 except (json.JSONDecodeError, TypeError):
                     layer_cache_types = None
+
+            if skip_rotating:
+                prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
+                for name, arr in arrays.items():
+                    if name.startswith(prefixes) and arr.shape != (1,):
+                        arrays[name] = None
 
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -4776,18 +4848,22 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
-    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+    def _superseded_snapshots(
+        f, size: int, include_recurrent: bool
+    ) -> list[tuple[int, int]]:
         length = int.from_bytes(f.read(8), "little")
         if not 0 < length <= min(size - 8, 8 * 1024**2):
             return []
         try:
             header = json.loads(f.read(length))
             types = json.loads(header["__metadata__"]["layer_cache_types"])
-            prefixes = tuple(
-                f"layer_{i}_state_"
-                for i, kind in enumerate(types)
-                if kind in _ROTATING_CACHE_TYPES
-            )
+            prefixes = PagedSSDCacheManager._rotating_prefixes(types)
+            if include_recurrent:
+                prefixes += tuple(
+                    f"layer_{i}_state_"
+                    for i, kind in enumerate(types)
+                    if CacheTypeRegistry.is_arrays_family(kind)
+                )
             if not prefixes:
                 return []
             base = 8 + length
@@ -4808,11 +4884,12 @@ class PagedSSDCacheManager(CacheManager):
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
-        skip_superseded_rotating: bool = False,
+        skip_superseded_recurrent: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
         """Warm the pages consumed by a prefix restore.
 
+        Rotating snapshots are read from the last file only, as the restore does.
         Plain file I/O without MLX, so it can run beside inference. Returns
         the number of files and bytes read. Stops early once ``stop`` is set.
         """
@@ -4824,8 +4901,10 @@ class PagedSSDCacheManager(CacheManager):
                 with open(path, "rb", buffering=0) as f:
                     size = os.fstat(f.fileno()).st_size
                     skips = []
-                    if skip_superseded_rotating and i + 1 < len(files):
-                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                    if i + 1 < len(files):
+                        skips = PagedSSDCacheManager._superseded_snapshots(
+                            f, size, skip_superseded_recurrent
+                        )
                         n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
@@ -5166,14 +5245,15 @@ class PagedSSDCacheManager(CacheManager):
                 ):
                     stale.append(h)
                     continue
-                if not self._signature_bits_match(meta.cache_signature):
+                if not self._signature_bits_match(signature_payload):
                     stale.append(h)
                     continue
-                if not self._signature_numerics_match(meta.cache_signature):
+                if not self._signature_numerics_match(signature_payload):
                     stale.append(h)
                     continue
+                subtypes = signature_payload.get("cachelist_subtypes")
                 if self._expected_cachelist_subtypes is not None and (
-                    _signature_cachelist_subtypes(meta.cache_signature)
+                    (subtypes if isinstance(subtypes, dict) else None)
                     != self._expected_cachelist_subtypes
                 ):
                     stale.append(h)
