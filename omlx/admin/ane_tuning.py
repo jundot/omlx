@@ -533,14 +533,14 @@ def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Ca
     )
     if candidate.cpu_threads is not None:
         settings.qwen35_ane_prefill_cpu_threads = candidate.cpu_threads
-    settings.qwen35_ane_prefill_dual_ane = bool(
-        getattr(base, "qwen35_ane_prefill_dual_ane", True)
-    )
     causal_active = bool(
         candidate.enabled
         and candidate.causal_pipeline
         and request.allow_causal_pipeline
         and not candidate.fused_down
+    )
+    settings.qwen35_ane_prefill_dual_ane = bool(
+        causal_active or getattr(base, "qwen35_ane_prefill_dual_ane", True)
     )
     settings.qwen35_ane_prefill_causal_pipeline = causal_active
     settings.qwen35_ane_prefill_attn_mlp_fraction = (
@@ -767,10 +767,21 @@ async def _measure_candidate(
         ):
             raise RuntimeError("K2 ANE candidate did not record native execution")
 
+    loaded_model = getattr(engine, "_model", None) or getattr(
+        engine, "_vlm_model", None
+    )
+    require_mlp = bool(
+        candidate.enabled
+        and not (
+            loaded_model is not None
+            and getattr(loaded_model, "_omlx_ane_mlp_prefill_count", 0) == 0
+            and getattr(loaded_model, "_omlx_ane_gdn_prefill_count", 0) > 0
+        )
+    )
     observations = [
         _ane_execution_observed(
             trace,
-            require_mlp=candidate.enabled,
+            require_mlp=require_mlp,
             require_gdn=candidate.gdn_enabled,
         )
         for trace in traces
@@ -2180,6 +2191,37 @@ def _calibrate_components_sync(
     dual_ane = bool(getattr(base_settings, "qwen35_ane_prefill_dual_ane", True))
 
     model = _loaded_model(engine)
+    if (
+        patch._find_qwen4_text_models(model)
+        and run.request.allow_causal_pipeline
+        and run.request.allow_ane_gdn
+        and hasattr(fast, "ane_fw_events_available")
+        and fast.ane_fw_events_available()
+        and fast.has_symbol("ane_dual_launch")
+        and fast.has_symbol("ane_dual_consume")
+        and _causal_chunk_width_supported(engine, run.request.sequence_length)
+    ):
+        for slot in (_GATE_SLOT, _DOWN_SLOT, _GDN_SLOT):
+            _complete_phase(
+                run,
+                slot,
+                detail="Qwen4 causal 2-chunk pipeline (attention projections on ANE)",
+                latency_ms=None,
+                gdn_enabled=True,
+                gdn_fraction=0.5,
+                causal_pipeline=True,
+            )
+        return _CalibrationChoice(
+            mlp_fraction=0.53,
+            cpu_fraction=0.0,
+            cpu_down_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=0.5,
+            cpu_enabled=False,
+            cpu_threads=0,
+            cpu_shared_resource=False,
+            causal_pipeline=True,
+        )
     modules = list(model.modules()) if hasattr(model, "modules") else []
     mlp = next((module for module in modules if patch._eligible_pair(module)), None)
     if mlp is None:
@@ -2832,7 +2874,11 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         )
         run.recommendation = {
             "enabled": bool(best["enabled"]),
-            "dual_ane": base_settings.qwen35_ane_prefill_dual_ane,
+            "dual_ane": (
+                True
+                if best.get("causal_pipeline")
+                else base_settings.qwen35_ane_prefill_dual_ane
+            ),
             "mlp_fraction": best["mlp_fraction"],
             "gdn_enabled": gdn_enabled,
             "gdn_fraction": gdn_fraction,

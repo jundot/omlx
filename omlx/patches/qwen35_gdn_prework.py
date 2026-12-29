@@ -1058,8 +1058,12 @@ def _qwen4_prefill(module, inputs, cache):
     from mlx_vlm.models.qwen3_5 import language as q35
 
     length = inputs.shape[1]
-    mixed_qkv = module.in_proj_qkv(inputs)
-    z = module.in_proj_z(inputs)
+    pre = module.__dict__.pop("_omlx_ane_preprojected", None)
+    if pre is not None:
+        mixed_qkv, z = pre
+    else:
+        mixed_qkv = module.in_proj_qkv(inputs)
+        z = module.in_proj_z(inputs)
     b, a = module._project_gates(inputs)
     conv_state = cache[0]
     if conv_state is None:
