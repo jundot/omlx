@@ -40,6 +40,7 @@ The server provides:
 
 import argparse
 import asyncio
+import copy
 import importlib
 import importlib.util
 import inspect
@@ -72,6 +73,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from omlx._version import __version__
 
+from .adapter.gemma4 import blank_tool_call_whitespace, extract_gemma4_messages
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -241,6 +243,7 @@ from .engine_pool import (
     build_claude_tier_aliases,
 )
 from .exceptions import (
+    DecodeMemoryExceededError,
     EnginePoolError,
     InsufficientMemoryError,
     InvalidRequestError,
@@ -257,6 +260,7 @@ from .exceptions import (
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
+    merge_chat_template_kwargs,
     merge_chat_template_request_kwargs,
     specprefill_draft,
 )
@@ -268,7 +272,9 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
+from .settings import create_model_dir
 from .utils import gpu_power, macos_say
+from .utils.model_loading import dflash_batched_supported, dflash_draft_for
 from .utils.network import is_loopback_bind
 from .utils.tokenizer import resolve_vocab_size
 
@@ -417,6 +423,12 @@ async def verify_api_key(
     """
     if _accepts_requests_without_key():
         return True
+    return _verify_presented_key(request, credentials)
+
+
+def _verify_presented_key(
+    request: FastAPIRequest, credentials: HTTPAuthorizationCredentials | None
+) -> bool:
     if _server_state.api_key is None:
         raise HTTPException(status_code=401, detail="API key required")
 
@@ -461,13 +473,22 @@ async def verify_inference_api_key(
     return await verify_api_key(request, credentials)
 
 
+async def verify_tool_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if is_other_site_page(request):
+        return _verify_presented_key(request, credentials)
+    return await verify_inference_api_key(request, credentials)
+
+
 async def verify_mcp_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> bool:
     if _accepts_requests_without_key() and not is_local_origin(request):
-        raise HTTPException(status_code=401, detail="API key required")
-    return await verify_inference_api_key(request, credentials)
+        return _verify_presented_key(request, credentials)
+    return await verify_tool_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -842,7 +863,7 @@ from .api.websearch_routes import router as websearch_router
 from .api.websearch_routes import set_global_settings_getter as _set_websearch_settings
 
 _set_websearch_settings(lambda: _server_state.global_settings)
-app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(websearch_router, dependencies=[Depends(verify_tool_api_key)])
 
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
@@ -868,6 +889,7 @@ from .admin.auth import (
     check_api_key,
     fingerprint_key,
     is_local_origin,
+    is_other_site_page,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,
@@ -1204,6 +1226,9 @@ def _streaming_error_payload(e: Exception, context: str) -> dict:
     if isinstance(e, PrefillMemoryExceededError):
         logger.warning(f"{context} prefill rejected: {e}")
         return _prefill_memory_openai_error_body(e)
+    if isinstance(e, DecodeMemoryExceededError):
+        logger.warning(f"{context} decode memory exceeded: {e}")
+        return _decode_memory_openai_error_body(e)
     logger.error(f"Error during {context}: {e}")
     return {"error": {"message": str(e), "type": "server_error"}}
 
@@ -1280,6 +1305,40 @@ async def prefill_memory_exceeded_handler(
         if exc.limit_bytes is not None:
             content["limit_bytes"] = exc.limit_bytes
     return JSONResponse(status_code=status_code, content=content)
+
+
+def _decode_memory_error_detail(exc: DecodeMemoryExceededError) -> str:
+    return (
+        "oMLX failed this request because Metal refused an allocation "
+        f"during decode: {exc} "
+        "Retry shortly; if it recurs, free system memory or reduce "
+        "concurrent requests / context length."
+    )
+
+
+def _decode_memory_openai_error_body(
+    exc: DecodeMemoryExceededError, *, anthropic: bool = False
+) -> dict:
+    content = _openai_error_body(
+        _decode_memory_error_detail(exc), 503, code="decode_memory_exceeded"
+    )
+    content["type"] = "error"
+    content["error"]["omlx_code"] = "decode_memory_exceeded"
+    if anthropic:
+        content["error"]["type"] = "api_error"
+    return content
+
+
+@app.exception_handler(DecodeMemoryExceededError)
+async def decode_memory_exceeded_handler(
+    request: FastAPIRequest, exc: DecodeMemoryExceededError
+):
+    """Map a Metal allocation refusal during decode to HTTP 503."""
+    logger.warning("%s %s -> 503: %s", request.method, request.url.path, exc)
+    content = _decode_memory_openai_error_body(
+        exc, anthropic=_is_anthropic_route(request)
+    )
+    return JSONResponse(status_code=503, content=content)
 
 
 def _metal_compiler_daemon_down(exc: BaseException | None) -> bool:
@@ -1979,6 +2038,72 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
     return engine
 
 
+def _resolve_baseline_sampling(
+    model_settings: ModelSettings | None,
+    global_sampling: SamplingDefaults,
+    ocr_defaults: dict | None,
+) -> tuple[dict[str, float | int | bool], dict[str, str]]:
+    effective: dict[str, float | int | bool] = {}
+    sources: dict[str, str] = {}
+
+    def _set(key: str, value: float | int | bool, source: str) -> None:
+        effective[key] = value
+        sources[key] = source
+
+    model_force = bool(getattr(model_settings, "force_sampling", False))
+    global_force = bool(global_sampling.force_sampling)
+    force = global_force or model_force
+    _set(
+        "force_sampling",
+        force,
+        "model" if model_force else ("global" if global_force else "default"),
+    )
+
+    temp = getattr(model_settings, "temperature", None)
+    if temp is not None:
+        _set("temperature", temp, "model")
+    elif ocr_defaults and "temperature" in ocr_defaults:
+        _set("temperature", ocr_defaults["temperature"], "ocr_default")
+    else:
+        _set("temperature", global_sampling.temperature, "global")
+
+    top_p = getattr(model_settings, "top_p", None)
+    if top_p is not None:
+        _set("top_p", top_p, "model")
+    else:
+        _set("top_p", global_sampling.top_p, "global")
+
+    top_k = getattr(model_settings, "top_k", None)
+    if top_k is not None:
+        _set("top_k", top_k, "model")
+    elif not force and ocr_defaults and "top_k" in ocr_defaults:
+        _set("top_k", ocr_defaults["top_k"], "ocr_default")
+    else:
+        _set("top_k", global_sampling.top_k, "global")
+
+    min_p = getattr(model_settings, "min_p", None)
+    if min_p is not None:
+        _set("min_p", min_p, "model")
+    else:
+        _set("min_p", 0.0, "default")
+
+    rep_penalty = getattr(model_settings, "repetition_penalty", None)
+    if rep_penalty is not None:
+        _set("repetition_penalty", rep_penalty, "model")
+    elif ocr_defaults and "repetition_penalty" in ocr_defaults:
+        _set("repetition_penalty", ocr_defaults["repetition_penalty"], "ocr_default")
+    else:
+        _set("repetition_penalty", global_sampling.repetition_penalty, "global")
+
+    presence_penalty = getattr(model_settings, "presence_penalty", None)
+    if presence_penalty is not None:
+        _set("presence_penalty", presence_penalty, "model")
+    else:
+        _set("presence_penalty", 0.0, "default")
+
+    return effective, sources
+
+
 def _resolve_max_tokens(
     req_max_tokens: int | None,
     model_settings: ModelSettings | None,
@@ -2032,83 +2157,37 @@ def get_sampling_params(
     if ocr_defaults is None and model_id:
         ocr_defaults = _get_ocr_defaults(model_id)
 
-    # Check force at any level
-    force = global_sampling.force_sampling or (
-        model_settings and model_settings.force_sampling
+    baseline, _ = _resolve_baseline_sampling(
+        model_settings, global_sampling, ocr_defaults
     )
+    force = bool(baseline["force_sampling"])
 
-    if force:
-        # Forced mode: use model settings if available, else global
-        if model_settings and model_settings.temperature is not None:
-            temperature = model_settings.temperature
-        elif ocr_defaults and "temperature" in ocr_defaults:
-            temperature = ocr_defaults["temperature"]
-        else:
-            temperature = global_sampling.temperature
-
-        if model_settings and model_settings.top_p is not None:
-            top_p = model_settings.top_p
-        else:
-            top_p = global_sampling.top_p
-
-        if model_settings and model_settings.top_k is not None:
-            top_k = model_settings.top_k
-        else:
-            top_k = global_sampling.top_k
-    else:
-        # Normal mode: priority request > model > ocr_defaults > global
-        if req_temperature is not None:
-            temperature = req_temperature
-        elif model_settings and model_settings.temperature is not None:
-            temperature = model_settings.temperature
-        elif ocr_defaults and "temperature" in ocr_defaults:
-            temperature = ocr_defaults["temperature"]
-        else:
-            temperature = global_sampling.temperature
-
-        if req_top_p is not None:
-            top_p = req_top_p
-        elif model_settings and model_settings.top_p is not None:
-            top_p = model_settings.top_p
-        else:
-            top_p = global_sampling.top_p
-
-        if req_top_k is not None:
-            top_k = req_top_k
-        elif model_settings and model_settings.top_k is not None:
-            top_k = model_settings.top_k
-        elif ocr_defaults and "top_k" in ocr_defaults:
-            top_k = ocr_defaults["top_k"]
-        else:
-            top_k = global_sampling.top_k
-
-    # Repetition penalty: request > model settings > ocr_defaults > global (1.0)
-    if req_repetition_penalty is not None:
-        repetition_penalty = req_repetition_penalty
-    elif model_settings and model_settings.repetition_penalty is not None:
-        repetition_penalty = model_settings.repetition_penalty
-    elif ocr_defaults and "repetition_penalty" in ocr_defaults:
-        repetition_penalty = ocr_defaults["repetition_penalty"]
-    else:
-        repetition_penalty = getattr(global_sampling, "repetition_penalty", 1.0)
-
-    # Min P: request > model settings > default (0.0)
-    if req_min_p is not None:
-        min_p = req_min_p
-    elif model_settings and getattr(model_settings, "min_p", None) is not None:
-        min_p = model_settings.min_p
-    else:
-        min_p = 0.0
-
-    # Presence penalty: request > model settings > default (0.0)
-    if req_presence_penalty is not None:
-        presence_penalty = req_presence_penalty
-    elif (
-        model_settings and getattr(model_settings, "presence_penalty", None) is not None
-    ):
-        presence_penalty = model_settings.presence_penalty
-    else:
-        presence_penalty = 0.0
+    temperature = (
+        req_temperature
+        if not force and req_temperature is not None
+        else float(baseline["temperature"])
+    )
+    top_p = (
+        req_top_p
+        if not force and req_top_p is not None
+        else float(baseline["top_p"])
+    )
+    top_k = (
+        req_top_k
+        if not force and req_top_k is not None
+        else int(baseline["top_k"])
+    )
+    repetition_penalty = (
+        req_repetition_penalty
+        if req_repetition_penalty is not None
+        else float(baseline["repetition_penalty"])
+    )
+    min_p = req_min_p if req_min_p is not None else float(baseline["min_p"])
+    presence_penalty = (
+        req_presence_penalty
+        if req_presence_penalty is not None
+        else float(baseline["presence_penalty"])
+    )
 
     # Frequency penalty: request > model settings > default (0.0)
     if req_frequency_penalty is not None:
@@ -2814,14 +2893,11 @@ def init_server(
 
     # Create directories if needed
     for md in dir_list:
-        model_path = Path(md)
-        if not model_path.exists():
-            try:
-                model_path.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
-                continue
-            logger.warning(f"Model directory created (empty): {md}")
+        try:
+            if create_model_dir(Path(md)):
+                logger.warning(f"Model directory created (empty): {md}")
+        except OSError as e:
+            logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
 
     # Create engine pool. The pool consults enforcer.get_final_ceiling()
     # for pre-load admission — wired up later in startup once the enforcer
@@ -3362,14 +3438,7 @@ async def _with_sse_keepalive(
                 try:
                     result = task.result()
                 except Exception as e:
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                        error_data = _prefill_memory_openai_error_body(e)
-                    else:
-                        logger.error(f"SSE generator error: {e}")
-                        error_data = {
-                            "error": {"message": str(e), "type": "server_error"}
-                        }
+                    error_data = _streaming_error_payload(e, "SSE generator")
                     yield f"data: {json.dumps(error_data)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
@@ -3574,6 +3643,15 @@ async def _json_response_or_keepalive(
             return JSONResponse(
                 status_code=400,
                 content=_prefill_memory_openai_error_body(e),
+                headers=headers,
+            )
+        except DecodeMemoryExceededError as e:
+            logger.warning(f"JSON keepalive decode memory exceeded (fast path): {e}")
+            return JSONResponse(
+                status_code=503,
+                content=_decode_memory_openai_error_body(
+                    e, anthropic=_is_anthropic_route(http_request)
+                ),
                 headers=headers,
             )
         return Response(content=result, media_type=media_type, headers=headers)
@@ -4206,6 +4284,92 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
     )
 
 
+def _resolve_model_status_settings(
+    ms: ModelSettings | None,
+    model: dict,
+    global_sampling: SamplingDefaults,
+    ocr_defaults: dict | None,
+) -> tuple[dict[str, object], dict[str, str]]:
+    baseline, sources = _resolve_baseline_sampling(ms, global_sampling, ocr_defaults)
+    effective: dict[str, object] = dict(baseline)
+
+    def _set(key: str, value: object, source: str) -> None:
+        effective[key] = value
+        sources[key] = source
+
+    max_tool_tokens = getattr(ms, "max_tool_result_tokens", None)
+    if max_tool_tokens is not None and max_tool_tokens > 0:
+        _set("max_tool_result_tokens", max_tool_tokens, "model")
+    else:
+        _set("max_tool_result_tokens", None, "default")
+
+    specprefill_enabled = specprefill_draft(ms) is not None
+    _set(
+        "specprefill_enabled",
+        specprefill_enabled,
+        "model" if specprefill_enabled else "default",
+    )
+    if specprefill_enabled:
+        keep_pct = getattr(ms, "specprefill_keep_pct", None)
+        if keep_pct:
+            _set("specprefill_keep_pct", keep_pct, "model")
+        else:
+            _set("specprefill_keep_pct", DEFAULT_KEEP_RATE, "default")
+    else:
+        _set("specprefill_keep_pct", None, "default")
+
+    merged_ct = merge_chat_template_kwargs(ms) if isinstance(ms, ModelSettings) else {}
+    raw_ct_kwargs = getattr(ms, "chat_template_kwargs", None)
+    if raw_ct_kwargs:
+        ct_kwargs = copy.deepcopy(raw_ct_kwargs)
+        for key in ("enable_thinking", "preserve_thinking"):
+            if key in ct_kwargs and key in merged_ct:
+                ct_kwargs[key] = merged_ct[key]
+        _set("chat_template_kwargs", ct_kwargs, "model")
+    else:
+        _set("chat_template_kwargs", None, "default")
+
+    forced_ct = getattr(ms, "forced_ct_kwargs", None)
+    if forced_ct:
+        _set("forced_ct_kwargs", list(forced_ct), "model")
+    else:
+        _set("forced_ct_kwargs", None, "default")
+
+    effective_thinking = merged_ct.get("enable_thinking")
+    if effective_thinking is not None:
+        _set("enable_thinking", bool(effective_thinking), "model")
+    else:
+        _set("enable_thinking", None, "default")
+
+    tq_enabled = bool(getattr(ms, "turboquant_kv_enabled", False))
+    _set(
+        "turboquant_kv_enabled",
+        tq_enabled,
+        "model" if tq_enabled else "default",
+    )
+    if tq_enabled:
+        tq_bits = getattr(ms, "turboquant_kv_bits", None)
+        if tq_bits is not None:
+            _set("turboquant_kv_bits", tq_bits, "model")
+        else:
+            _set("turboquant_kv_bits", 4.0, "default")
+    else:
+        _set("turboquant_kv_bits", None, "default")
+
+    mtp_enabled = bool(getattr(ms, "mtp_enabled", False))
+    _set("mtp_enabled", mtp_enabled, "model" if mtp_enabled else "default")
+
+    dflash_enabled = (
+        dflash_batched_supported(
+            model.get("config_model_type"), model.get("engine_type")
+        )
+        and dflash_draft_for(ms, model.get("model_path")) is not None
+    )
+    _set("dflash_enabled", dflash_enabled, "model" if dflash_enabled else "default")
+
+    return effective, sources
+
+
 @app.get("/v1/models/status")
 async def list_models_status(_: bool = Depends(verify_api_key)):
     """
@@ -4226,6 +4390,8 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             m["max_tokens"] = None
             m["is_favorite"] = False
             m["is_hidden"] = False
+            m["settings"] = None
+            m["settings_sources"] = None
             continue
 
         m["max_context_window"] = get_max_context_window(model_id)
@@ -4257,8 +4423,17 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
-        m["max_tokens"] = _resolve_max_tokens(
-            None, ms, _get_ocr_defaults(source_model_id)
+        ocr_defaults = _get_ocr_defaults(source_model_id)
+        m["max_tokens"] = _resolve_max_tokens(None, ms, ocr_defaults)
+        if source_model_id != model_id:
+            try:
+                _, ms = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+            except ValueError:
+                m["settings"] = None
+                m["settings_sources"] = None
+                continue
+        m["settings"], m["settings_sources"] = _resolve_model_status_settings(
+            ms, m, _server_state.sampling, ocr_defaults
         )
     return status
 
@@ -4274,12 +4449,19 @@ async def retrieve_model(
     raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
 
-@app.post("/v1/models/{model_id}/unload")
+def _resolve_configured_alias(model_id: str) -> str:
+    if _server_state.engine_pool.get_entry(model_id) is not None:
+        return model_id
+    return _server_state.settings_manager.get_model_id_for_alias(model_id) or model_id
+
+
+@app.post("/v1/models/{model_id:path}/unload")
 async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
+    model_id = _resolve_configured_alias(model_id)
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
@@ -4305,12 +4487,13 @@ async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     return {"status": "ok", "model_id": model_id}
 
 
-@app.post("/v1/models/{model_id}/load")
+@app.post("/v1/models/{model_id:path}/load")
 async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
+    model_id = _resolve_configured_alias(model_id)
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
@@ -5454,7 +5637,9 @@ async def create_chat_completion(
                 engine,
                 structured_outputs=structured_outputs,
                 response_format=response_format,
-                chat_template_kwargs=merged_ct_kwargs or None,
+                chat_template_kwargs=(
+                    {"enable_thinking": False} if is_partial else merged_ct_kwargs
+                ),
                 reasoning_parser=reasoning_parser,
                 tools=tools_for_template,
             )
@@ -6182,6 +6367,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+        return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
     return reasoning_parser
@@ -6251,6 +6438,8 @@ def _compile_with_structural_tag(
     tag = xgr.get_builtin_structural_tag(reasoning_parser, reasoning=reasoning)
     tag_dict = tag.model_dump()
     _allow_reasoning_opener(tag_dict)
+    if fmt["type"] == "json_schema":
+        fmt = {**fmt, "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT}
     if reasoning_parser == "harmony":
         _end_harmony_final_on_stop(tag_dict)
     # Compiling the tag without the user grammar would leave the answer
@@ -6404,7 +6593,7 @@ def _compile_grammar_for_request(
             if method == "homebrew":
                 detail = (
                     "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
+                    "Reinstall with: brew reinstall jundot/omlx/omlx --with-grammar"
                 )
             elif method == "dmg":
                 # DMG bundles xgrammar with a torch stub; reaching this
@@ -7965,7 +8154,7 @@ async def stream_anthropic_messages(
                                 index=block_index, text=content_delta
                             )
 
-            if output.finished:
+            if output.finished and output.finish_reason != "error":
                 break
     except Exception as e:
         if isinstance(e, PrefillMemoryExceededError):
@@ -7977,6 +8166,9 @@ async def stream_anthropic_messages(
             yield create_error_event(
                 "invalid_request_error", _prefill_memory_error_detail(e)
             )
+        elif isinstance(e, DecodeMemoryExceededError):
+            logger.warning(f"Anthropic streaming decode memory exceeded: {e}")
+            yield create_error_event("api_error", _decode_memory_error_detail(e))
         else:
             logger.error(f"Error during Anthropic streaming: {e}")
             yield create_error_event("api_error", str(e))
@@ -9156,6 +9348,9 @@ async def create_response(
             # can reject reasoning_content, which transformers renders as thinking.
             for msg in messages:
                 msg.pop("reasoning_content", None)
+        elif getattr(engine, "message_extractor", None) is extract_gemma4_messages:
+            for msg in messages:
+                blank_tool_call_whitespace(msg)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
@@ -10033,6 +10228,12 @@ async def stream_responses_api(
                 "code": guard_body.get("omlx_code", "prefill_memory_exceeded"),
                 "message": guard_body["message"],
             }
+        elif isinstance(e, DecodeMemoryExceededError):
+            logger.warning(f"Responses API streaming decode memory exceeded: {e}")
+            failure_error = {
+                "code": "decode_memory_exceeded",
+                "message": _decode_memory_error_detail(e),
+            }
         else:
             logger.error(f"Error during Responses API streaming: {e}")
             failure_error = {"code": "server_error", "message": str(e)}
@@ -10139,10 +10340,6 @@ async def stream_responses_api(
         tool_failure,
         finish_reason=last_output.finish_reason if last_output else "stop",
     )
-    if recovered_content:
-        # The parser strips the prose before the marker, so rebuild the final
-        # text from the raw answer to match the streamed deltas.
-        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
     if not tool_calls and not tool_failure:
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev

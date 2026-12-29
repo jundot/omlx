@@ -626,6 +626,46 @@ def test_cache_bypass_discards_drafter_context(mock_model, mock_tokenizer):
         scheduler.shutdown()
 
 
+def test_image_chat_restores_context_only_for_its_own_images(
+    mock_model, mock_tokenizer
+):
+    drafter = _tiny_drafter()
+    mock_model._omlx_drafter = drafter
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    tokens = list(range(12))
+
+    def request(request_id, *ranges):
+        request = Request(request_id, tokens, SamplingParams())
+        request.prompt_token_ids = tokens
+        if ranges:
+            request.vlm_cache_key_start, _ = ranges[0]
+            _, request.vlm_image_hash = ranges[-1]
+            request.vlm_cache_key_ranges = list(ranges)
+        return request
+
+    def restored_rows(request, cached):
+        scheduler._dflash_prepare_request(request, cached)
+        restored = drafter._request_restored.get(request.request_id)
+        return 0 if restored is None else restored[0].shape[1]
+
+    try:
+        scheduler.running["a"] = request("a", (2, "cat"), (6, "cat+dog"))
+        drafter.bind_uid("a", 0)
+        row = drafter._row(0)
+        row.history, row.history_end = [mx.zeros((1, 10, HIDDEN))], 10
+        scheduler._cleanup_finished({"a"})
+
+        same = request("same", (2, "cat"), (6, "cat+dog"), (11, "cat+dog+owl"))
+        assert restored_rows(same, 9) == 9
+        assert restored_rows(request("first", (2, "fox"), (6, "fox+dog")), 9) == 0
+        assert restored_rows(request("second", (2, "cat"), (6, "cat+fox")), 9) == 0
+        assert restored_rows(request("text"), 9) == 0
+        before_second_image = request("early", (2, "cat"), (6, "cat+fox"))
+        assert restored_rows(before_second_image, 6) == 6
+    finally:
+        scheduler.shutdown()
+
+
 def test_prefix_hit_restores_context_kept_quantized():
     context = mx.random.normal((1, 10, 64))
     tokens = list(range(50, 70))
@@ -1214,6 +1254,18 @@ def test_wide_block_is_drafted_only_with_the_default_block_size():
     sizer.sizes_next = True
     assert wide._proposal_count(state) == wide.depth
     assert wide._next_block([state]) == wide.block_size
+
+
+@pytest.mark.parametrize(
+    ("tensor_units", "blocks"), [(True, [8, 8, 8, 8]), (False, [8, 6, 3, 3])]
+)
+def test_a_group_shares_its_draft_rows(monkeypatch, tensor_units, blocks):
+    monkeypatch.setattr(dd.drafter, "is_nax_available", lambda: tensor_units)
+    drafter = dd.DFlashDrafter(
+        _tiny_drafter().model, block_size=16, sizes_verify=True, source_path="tiny"
+    )
+    state = SimpleNamespace(shares_rows=True)
+    assert [drafter._next_block([state] * n) for n in (2, 4, 8, 16)] == blocks
 
 
 def test_conv_kernel_matches_grouped_dynamic_convolve():

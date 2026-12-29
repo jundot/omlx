@@ -17,6 +17,7 @@ from transformers import PreTrainedTokenizerFast
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
+from omlx.utils.hardware import get_total_memory_bytes
 
 from ...oqh import format as oqh_format
 from ...oqh.modules import from_tensors as oqh_module
@@ -28,11 +29,18 @@ from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
+from .head import PackedHead
 from .model import Model
 from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
 from .quantization import QuantizedProjection
-from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_array
+from .storage import (
+    DiskEngramEmbedding,
+    EngramPrefetch,
+    TensorFile,
+    cache_scales,
+    decode_array,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +174,7 @@ def load(
     tensor=None,
     mtp_head=False,
     tensor_split=None,
+    pack_head=False,
 ):
     """Load a converted or source checkpoint.
 
@@ -176,6 +185,7 @@ def load(
     stages on the cluster rank that drafts; a tensor-parallel rank holds them
     whole, since drafting runs there alone. ``tensor_split`` (a
     ``TensorSplit``) gives the tensor-parallel ranks uneven shares.
+    ``pack_head`` is for serving on tensor units: a PackedHead has no gradient.
     """
     path = Path(path)
     if (path / "conversion.inprogress.json").exists():
@@ -546,19 +556,28 @@ def load(
         if model.config.engram_layer_ids:
             model.language_model.set_tokenizer(tokenizer)
         # Load the backbone before reserving RAM for large Engram tables.
+        tables = [
+            layer.engram.embed
+            for layer in model.language_model.pipeline_layers
+            if "engram" in layer and isinstance(layer.engram.embed, DiskEngramEmbedding)
+        ]
         if not engram_ssd_offload:
-            for layer in model.language_model.pipeline_layers:
-                if "engram" in layer and isinstance(
-                    layer.engram.embed, DiskEngramEmbedding
-                ):
-                    layer.engram.embed.make_resident()
+            for table in tables:
+                table.make_resident()
         mx.eval(model.parameters())
+        if engram_ssd_offload and tables:
+            cache_scales(tables, get_total_memory_bytes() - mx.get_active_memory())
         if config.a8_prefill:
             tagged = tag_dense_a8(model.language_model, config.a8_prefill_min_tokens)
             logger.info("DeepSeek V4.1 dense A8 prefill on %d projections", tagged)
         if is_nax_available():
             for layer in model.language_model.pipeline_layers:
                 decode_fused._woa_mxfp8(layer.attn)
+            if pack_head and "head" in model.language_model:
+                packed = PackedHead.pack(model.language_model.head.weight)
+                if packed is not None:
+                    model.language_model.head = packed
+                    mx.clear_cache()
         model.eval()
         return model, processor
     except BaseException:
