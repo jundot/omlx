@@ -325,9 +325,9 @@ class StreamOptions(BaseModel):
     """Options for streaming responses."""
 
     include_usage: bool = False
-    include_generation_progress: bool = Field(
+    continuous_usage_stats: bool = Field(
         default=False,
-        description="Stream cumulative completion token counts during generation.",
+        description="Include cumulative token usage on streamed generation chunks.",
     )
 
 
@@ -810,4 +810,4 @@ class ChatCompletionChunk(BaseModel):
     created: int = Field(default_factory=get_unix_timestamp)
     model: str
     choices: List[ChatCompletionChunkChoice]
-    usage: Optional[Usage] = None  # Present on last chunk when include_usage=true
+    usage: Optional[Usage] = None
