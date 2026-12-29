@@ -28,6 +28,7 @@ from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
+from .patches.hy_v4 import MODEL_TYPES as HY4_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .settings import create_model_dir
 
@@ -1805,6 +1806,22 @@ def is_inkling2_release_config(config: dict) -> bool:
     )
 
 
+def is_hy4_release_config(config: dict) -> bool:
+    """True for the unquantized and compressed-tensors Hy4 releases the loader reads."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") in HY4_MODEL_TYPES
+        and not isinstance(config.get("quantization"), dict)
+        and (
+            quantization is None
+            or (
+                isinstance(quantization, dict)
+                and quantization.get("quant_method") == "compressed-tensors"
+            )
+        )
+    )
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
@@ -1853,7 +1870,9 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         return True
 
     if isinstance(config, dict) and (
-        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
+        is_ernie5_5_release_config(config)
+        or is_inkling2_release_config(config)
+        or is_hy4_release_config(config)
     ):
         logger.info(
             f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
