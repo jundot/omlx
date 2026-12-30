@@ -9,6 +9,7 @@ Results survive browser close and persist until explicitly reset.
 """
 
 import asyncio
+import copy
 import logging
 import time
 import uuid
@@ -470,7 +471,9 @@ async def run_accuracy_benchmark(
             if engine_pool._settings_manager is not None:
                 ms = engine_pool._settings_manager.get_settings(request.model_id)
                 if ms.chat_template_kwargs:
-                    sampling_kwargs["chat_template_kwargs"] = ms.chat_template_kwargs
+                    sampling_kwargs["chat_template_kwargs"] = copy.deepcopy(
+                        ms.chat_template_kwargs
+                    )
                 if request.sampling_profile == "model_settings":
                     if ms.temperature is not None:
                         sampling_kwargs["temperature"] = ms.temperature

@@ -388,6 +388,96 @@ class TestSamplingProfile:
         sampling_kwargs = await self._captured_sampling_kwargs(req, mock_pool)
         assert sampling_kwargs == {"chat_template_kwargs": {"custom_flag": True}}
 
+    @pytest.mark.asyncio
+    async def test_accuracy_benchmark_does_not_mutate_saved_enable_thinking(self, tmp_path):
+        """Running a benchmark with thinking off/on must not overwrite saved chat_template_kwargs (#7281)."""
+        from omlx.eval.base import BaseBenchmark
+        from omlx.model_settings import ModelSettingsManager
+
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "model-a",
+            ModelSettings(
+                chat_template_kwargs={
+                    "enable_thinking": True,
+                    "reasoning_effort": "low",
+                }
+            ),
+        )
+
+        seen_ct_kwargs: list[dict] = []
+
+        class _StubEngine:
+            async def chat(self, messages, **kwargs):
+                seen_ct_kwargs.append(dict(kwargs.get("chat_template_kwargs") or {}))
+                return SimpleNamespace(text="A", finish_reason="stop", prompt_tokens=1, completion_tokens=1)
+
+        class _MiniBenchmark(BaseBenchmark):
+            name = "mmlu"
+            description = "mini"
+
+            async def load_dataset(self, sample_size=None, **kwargs):
+                return [{"id": "1", "question": "Q", "answer": "A"}]
+
+            def format_prompt(self, item):
+                return [{"role": "user", "content": item["question"]}]
+
+            def extract_answer(self, response, item=None):
+                return response.strip()
+
+            def check_answer(self, predicted, expected, item=None):
+                return predicted == expected
+
+        pool = MagicMock()
+        pool.get_loaded_model_ids.return_value = []
+        pool._unload_engine = AsyncMock()
+        pool.get_engine = AsyncMock(return_value=_StubEngine())
+        pool.release_engine = AsyncMock()
+        pool._settings_manager = manager
+        pool._suppress_ttl = False
+
+        # 1) Saved enable_thinking=True, benchmark runs with enable_thinking=False.
+        req_off = AccuracyBenchmarkRequest(
+            model_id="model-a",
+            benchmarks={"mmlu": 1},
+            enable_thinking=False,
+        )
+        run_off = create_run(req_off)
+
+        with patch.dict("omlx.eval.BENCHMARKS", {"mmlu": _MiniBenchmark}, clear=True):
+            await run_accuracy_benchmark(run_off, pool)
+
+        assert run_off.status == "completed"
+        assert seen_ct_kwargs[-1] == {"enable_thinking": False, "reasoning_effort": "low"}
+        assert manager.get_settings("model-a").chat_template_kwargs == {
+            "enable_thinking": True,
+            "reasoning_effort": "low",
+        }
+
+        # Saving settings for another model persists all models to model_settings.json;
+        # model-a's saved setting on disk must still have enable_thinking=True.
+        manager.set_settings("model-b", ModelSettings(temperature=0.3))
+        reloaded = ModelSettingsManager(tmp_path).get_settings("model-a")
+        assert reloaded.chat_template_kwargs == {
+            "enable_thinking": True,
+            "reasoning_effort": "low",
+        }
+
+        # 2) Direct _eval_single call must not mutate caller-owned sampling_kwargs dict.
+        caller_ct = {"enable_thinking": False, "reasoning_effort": "low"}
+        caller_sampling = {"chat_template_kwargs": caller_ct}
+        bench = _MiniBenchmark()
+        await bench._eval_single(
+            _StubEngine(),
+            {"id": "1", "question": "Q", "answer": "A"},
+            0,
+            sampling_kwargs=caller_sampling,
+            enable_thinking=True,
+        )
+        assert seen_ct_kwargs[-1] == {"enable_thinking": True, "reasoning_effort": "low"}
+        assert caller_ct == {"enable_thinking": False, "reasoning_effort": "low"}
+        assert caller_sampling["chat_template_kwargs"] is caller_ct
+
 
 # =============================================================================
 # External endpoint accuracy benchmark tests

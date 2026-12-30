@@ -2,6 +2,7 @@
 """Base classes and data models for accuracy benchmarks."""
 
 import asyncio
+import copy
 import logging
 import re
 import time
@@ -342,7 +343,7 @@ class BaseBenchmark(ABC):
         kwargs.setdefault("temperature", 0.0)
         kwargs.setdefault("presence_penalty", 0.0)
         kwargs.setdefault("repetition_penalty", 1.0)
-        ct_kwargs = kwargs.pop("chat_template_kwargs", {}) or {}
+        ct_kwargs = copy.deepcopy(kwargs.pop("chat_template_kwargs", None) or {})
         ct_kwargs["enable_thinking"] = enable_thinking
         kwargs["chat_template_kwargs"] = ct_kwargs
         try:

@@ -827,7 +827,9 @@ class ModelSettings:
         """Convert to dictionary, excluding None values.
 
         Returns:
-            Dictionary representation with None values filtered out.
+            Dictionary representation with None values filtered out and
+            mutable field values deep-copied so callers cannot mutate
+            stored settings in place.
         """
         result = {}
         for f in fields(self):
@@ -835,7 +837,7 @@ class ModelSettings:
             if f.name == "turboquant_kv_bits":
                 value = normalize_turboquant_kv_bits(value)
             if value is not None:
-                result[f.name] = value
+                result[f.name] = copy.deepcopy(value)
         return result
 
     @classmethod
@@ -851,9 +853,12 @@ class ModelSettings:
         # Get valid field names
         valid_fields = {f.name for f in fields(cls)}
 
-        # Filter to only valid keys
+        # Filter to only valid keys and deep-copy mutable values so later
+        # mutations to the input dict cannot affect the constructed settings.
         filtered_data = {
-            k: v for k, v in rename_legacy_fields(data).items() if k in valid_fields
+            k: copy.deepcopy(v)
+            for k, v in rename_legacy_fields(data).items()
+            if k in valid_fields
         }
 
         return cls(**filtered_data)

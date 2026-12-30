@@ -685,6 +685,70 @@ class TestModelSettingsManager:
             assert loaded.forced_ct_kwargs == ["enable_thinking"]
             assert loaded.chat_template_kwargs == {"enable_thinking": False}
 
+    def test_get_settings_and_to_dict_isolate_mutable_fields(self):
+        """Mutating returned ModelSettings or to_dict() must not corrupt stored settings (#7281)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ModelSettingsManager(Path(tmpdir))
+            original_ct = {
+                "enable_thinking": True,
+                "reasoning_effort": "low",
+                "nested": {"flag": True},
+            }
+            original_forced = ["enable_thinking"]
+            original_aliases = ["alias-a"]
+            settings = ModelSettings(
+                chat_template_kwargs=original_ct,
+                forced_ct_kwargs=original_forced,
+                additional_aliases=original_aliases,
+            )
+            manager.set_settings("model-a", settings)
+
+            # Mutating caller inputs after set_settings must not affect stored state.
+            original_ct["enable_thinking"] = False
+            original_ct["nested"]["flag"] = False
+            original_forced.append("other")
+            original_aliases.append("alias-b")
+
+            # Mutating objects returned by get_settings / get_all_settings / to_dict
+            # must not affect stored state either.
+            got = manager.get_settings("model-a")
+            assert got.chat_template_kwargs is not None
+            got.chat_template_kwargs["enable_thinking"] = False
+            got.chat_template_kwargs["nested"]["flag"] = False
+            assert got.forced_ct_kwargs is not None
+            got.forced_ct_kwargs.append("mutated")
+            assert got.additional_aliases is not None
+            got.additional_aliases.append("mutated")
+
+            as_dict = manager.get_settings("model-a").to_dict()
+            as_dict["chat_template_kwargs"]["enable_thinking"] = False
+
+            all_got = manager.get_all_settings()["model-a"]
+            assert all_got.chat_template_kwargs is not None
+            all_got.chat_template_kwargs["enable_thinking"] = False
+
+            # Trigger a save of an unrelated model (which re-writes model_settings.json)
+            # and verify both in-memory and persisted state remain untouched.
+            manager.set_settings("model-b", ModelSettings(temperature=0.5))
+
+            fresh = manager.get_settings("model-a")
+            assert fresh.chat_template_kwargs == {
+                "enable_thinking": True,
+                "reasoning_effort": "low",
+                "nested": {"flag": True},
+            }
+            assert fresh.forced_ct_kwargs == ["enable_thinking"]
+            assert fresh.additional_aliases == ["alias-a"]
+
+            reloaded = ModelSettingsManager(Path(tmpdir)).get_settings("model-a")
+            assert reloaded.chat_template_kwargs == {
+                "enable_thinking": True,
+                "reasoning_effort": "low",
+                "nested": {"flag": True},
+            }
+            assert reloaded.forced_ct_kwargs == ["enable_thinking"]
+            assert reloaded.additional_aliases == ["alias-a"]
+
     def test_model_alias_persist(self):
         """Test model_alias survives save/load cycle."""
         with tempfile.TemporaryDirectory() as tmpdir:
