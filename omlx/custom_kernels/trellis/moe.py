@@ -10,7 +10,10 @@ zero-filled tail of the ``down`` output) adds the residual and the
 contributions in slot order. With router logits instead of expert indices,
 ``gate_up`` also selects the top-k experts: one threadgroup per row stores the
 selection and its scores for ``down``, and every expert threadgroup recomputes
-the expert it serves.
+the expert it serves. On tensor-unit GPUs ``decode`` of several rows rotates the
+inputs in launches of their own and decodes an expert once for every two rows that
+take it, with the arithmetic of one row, where a row reads enough weights
+(``PAIR_MIN_BYTES``).
 Prefill rotates each token row once, sorts the (token, expert) pairs by expert,
 and runs one gather GEMM each for gate+up (reading token rows through the
 sorted pairs) and down over tiles of one expert's rows; the shared expert is
@@ -20,6 +23,7 @@ expert ``NE`` in the pair list. With ``a8`` both read their rotated rows as int8
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -33,8 +37,12 @@ from ..nax import is_nax_available
 from ..nax_tiles import NAX_TILE_HEADER
 from . import codes, gemm, gemv
 
+logger = logging.getLogger(__name__)
+
 DECODE_ROWS = 64
 NAX_DECODE_ROWS = 32
+PAIR_MIN_BYTES = 60_000_000
+_PAIRS_MATCH: dict[tuple, bool] = {}
 
 
 def decode_rows() -> int:
@@ -42,7 +50,7 @@ def decode_rows() -> int:
     return NAX_DECODE_ROWS if is_nax_available() else DECODE_ROWS
 
 
-HEAD = r"""
+SIZES = r"""
     constexpr int TR = 8;
     constexpr int T = 256;
     constexpr int ROWS = 128;
@@ -58,17 +66,21 @@ HEAD = r"""
     constexpr int M8 = KR / 8;
     constexpr int MPT = (M8 + T - 1) / T;
     constexpr int NBLK = N / ROWS;
-    threadgroup float xs[KR];
-    threadgroup half xh[KR];
-    threadgroup float zp[ROWS];
-    threadgroup float xsum_t;
+"""
 
+POSITION = r"""
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     int tg = int(threadgroup_position_in_grid.x);
     const int M = int(mrows[0]);
 """
+
+HEAD = SIZES + r"""    threadgroup float xs[KR];
+    threadgroup half xh[KR];
+    threadgroup float zp[ROWS];
+    threadgroup float xsum_t;
+""" + POSITION
 
 SHGATE = r"""
             const device bfloat* xr = x + size_t(tg) * K;
@@ -97,7 +109,13 @@ GU_ROUTE = r"""
         if (HAS_SH) {
 """ + SHGATE + "        }\n        return;\n    }\n    tg -= M;\n"
 
-SELECT = r"""
+SPLIT = r"""    const int k0 = split * KR;
+    const int rbase = (k0 / ROT) * ROT;
+    const int kh = (k0 - rbase) / KR;
+"""
+
+SELECT = (
+    r"""
     const int row = tg % M;
     const int rest0 = tg / M;
     const int split = rest0 % NSPLIT;
@@ -111,13 +129,13 @@ SELECT = r"""
     const device float* rsp = rs + size_t(ei) * N;
     const device uint* osp = os + size_t(ei) * (N / 32);
     ISP_XP
-    const int k0 = split * KR;
-    const int rbase = (k0 / ROT) * ROT;
-    const int kh = (k0 - rbase) / KR;
-    const int tr = int(sg);
+"""
+    + SPLIT
+    + r"""    const int tr = int(sg);
     const int R = blk * TR + tr;
     const device uint4* tbase = wp + size_t(R) * (K / 16) * (sh ? W4S : W4) + (k0 >> 9) * ((sh ? W4S : W4) * 32) + lane;
 """
+)
 
 GU_ISP = r"""const auto isp = isg;
     const device bfloat* xp0 = x + size_t(row) * K;"""
@@ -341,6 +359,34 @@ DN_SUM_TAIL = DN_TAIL.replace(
     y[o + 2] = OT(a.z);
     y[o + 3] = OT(a.w);""",
 )
+
+GU_ROTATE = "    const int row = tg % M, split = tg / M;\n    " + GU_ISP + "\n" + SPLIT
+
+DN_ROTATE = r"""
+    const int row = tg % M, split = tg / M % NSPLIT, s = tg / M / NSPLIT;
+    const uint ei = HAS_SH && s == NSEL - 1 ? uint(NE) : idx[row * TOPK + s];
+    """ + DN_ISP + "\n" + SPLIT
+
+STORE_ROTATED = r"""
+    for (int j = int(tid); j < KR; j += T) xd[INPUT * K + k0 + j] = xh[j];
+    if (tid == 0) xsd[INPUT * NSPLIT + split] = xsum_t;
+"""
+
+_INPUT = {"gu": "size_t(ROW)", "dn": "(size_t(ROW) * NSEL + SLOT)"}
+
+PAIR = r"""
+    uint takers = 0u;
+    for (int k = int(lane); k < M * TOPK; k += 32)
+        if (idx[k] == e) takers |= 1u << (k / TOPK);
+    takers = sh ? ~0u >> (32 - M) : simd_or(takers);
+    if ((popcount(takers & ((1u << row) - 1u)) & 1u) != 0u) return;
+    takers &= ~1u << row;
+    const int count = takers != 0u ? 2 : 1;
+    const int mate = count == 2 ? int(ctz(takers)) : row;
+    const int rows[2] = {row, mate};
+    const int slots[2] = {s, sh ? s : int(simd_min(int(lane) < TOPK && idx[mate * TOPK + int(lane)] == e ? lane : 31u))};
+    const device half* xin[2] = {xd + FIRST * K + k0, xd + SECOND * K + k0};
+"""
 
 PLAN = r"""
     const uint P = sizes[0], TMAX = sizes[1];
@@ -910,10 +956,57 @@ def _decode_body(mode: str, mixed: bool, small: bool) -> str:
         "dn_sum": DN_SUM_TAIL,
     }[mode]
     main = gemv.PREFETCH + rot + gemv.MAIN_1
-    if mixed:
-        main_s = re.sub(r"(?<!\w)group_fma\(", "group_fma_s(", _shared_constants(main))
-        main = "    if (sh) {\n" + main_s + "    } else {\n" + main + "    }\n"
-    return HEAD + rows + select + main + PRE_Z + tail
+    return HEAD + rows + select + _by_code(main, mixed) + PRE_Z + tail
+
+
+def _by_code(main: str, mixed: bool) -> str:
+    if not mixed:
+        return main
+    main_s = re.sub(r"(?<!\w)group_fma\(", "group_fma_s(", _shared_constants(main))
+    return "    if (sh) {\n" + main_s + "    } else {\n" + main + "    }\n"
+
+
+def _pair_body(mode: str, mixed: bool) -> str:
+    def source_of(row: str, slot: str) -> str:
+        return _INPUT[mode].replace("ROW", row).replace("SLOT", slot)
+
+    select = gemv.replace_once(
+        SELECT.replace("ISP_XP", ""),
+        "const int s = rest / NBLK;",
+        "const int s = (rest / NBLK + NSEL - 1) % NSEL;",
+    )
+    pair = PAIR.replace("FIRST", source_of("row", "s"))
+    pair = pair.replace("SECOND", source_of("mate", "slots[1]"))
+    two = gemv.MAIN_M.replace("xh + mt * KR", "xin[mt]")
+    one = gemv.MAIN_1.replace("xh + 16", "xin[0] + 16")
+    passes = (
+        "    if (count == 2) {\n    constexpr int MT = 2;\n"
+        + two
+        + "    } else {\n"
+        + one
+        + "    }\n"
+    ).replace("threadgroup uint4", "device uint4")
+    tail = PRE_Z + (GU_TAIL if mode == "gu" else DN_SUM_TAIL)
+    for old, new in (
+        (
+            "if (sg != 0u) return;",
+            "if (int(sg) >= count) return;\n    {\n    const int row = rows[sg], s = slots[sg];",
+        ),
+        ("zp[rb + q]", "zp[sg * ROWS + rb + q]"),
+        ("xsum_t)", f"xsd[{source_of('row', 's')} * NSPLIT + split])"),
+    ):
+        tail = gemv.replace_once(tail, old, new)
+    return (
+        SIZES
+        + "    threadgroup float zp[2 * ROWS];\n"
+        + POSITION
+        + (GU_SHGATE if mode == "gu" else "")
+        + select
+        + pair
+        + _by_code(gemv.PREFETCH + passes, mixed)
+        + tail
+        + "    }\n"
+    )
 
 
 def _gemm_source(source: str) -> str:
@@ -1044,11 +1137,10 @@ def _decode_kernel(
     else:
         inputs = ["w", "rs", "os", "isx", "wsh", "h", "idx", "scores", "mrows"]
         inputs += ["res"] if mode == "dn_sum" else []
-    tag = "_".join(str(v).replace(".", "p") for v in activation)
     return live_rows.kernel(
         row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
         rows=_launch_rows,
-        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}{'_fa' if fused_act else ''}",
+        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{_tag(activation)}{'_s' if small else ''}{'_fa' if fused_act else ''}",
         input_names=inputs,
         output_names=outputs,
         header=header,
@@ -1056,13 +1148,57 @@ def _decode_kernel(
     )
 
 
+def _tag(activation: tuple) -> str:
+    return "_".join(str(v).replace(".", "p") for v in activation)
+
+
+@cache
+def _rotate_kernel(mode: str, activation: tuple, small: bool):
+    if mode == "gu":
+        inputs = ["x", "isg", "mrows"]
+        head, rot = GU_ROTATE, GU_ROT_SMALL if small else GU_ROT_HEAD + FWHT_TAIL
+    else:
+        inputs = ["h", "isx", "idx", "mrows"]
+        head, rot = DN_ROTATE, DN_ROT_SMALL if small else DN_ROT_HEAD + FWHT_TAIL
+    store = STORE_ROTATED.replace("INPUT", _INPUT[mode])
+    store = store.replace("ROW", "row").replace("SLOT", "s")
+    return mx.fast.metal_kernel(
+        name=f"omlx_trellis_moe_rotate_{mode}_{_tag(activation)}{'_s' if small else ''}",
+        input_names=inputs,
+        output_names=["xd", "xsd"],
+        header=codes.HELPERS + _activation(activation),
+        source=_gate_up_reads(HEAD + head + rot + store, activation),
+    )
+
+
+@cache
+def _pair_kernel(mode: str, code: str, shared_code: str, activation: tuple):
+    mixed = shared_code != code
+    header = codes.HELPERS
+    for rows in (1, 2):
+        header += codes.group_fma(code, rows) + "\n"
+        if mixed:
+            fma = codes.group_fma(shared_code, rows)
+            header += _renamed(fma, "group_fma") + "\n"
+    inputs = ["w", "rs", "os", "wsh", "xd", "xsd", "idx", "mrows"]
+    inputs += ["x", "gw"] if mode == "gu" else ["h", "scores", "res"]
+    return mx.fast.metal_kernel(
+        name=f"omlx_trellis_moe_pair_{mode}_{code}_{shared_code}_{_tag(activation)}",
+        input_names=inputs,
+        output_names=["y"],
+        header=header,
+        source=_gate_up_reads(_pair_body(mode, mixed), activation)
+        .replace("CENTRE_S", codes.centre_literal(shared_code))
+        .replace("CENTRE", codes.centre_literal(code)),
+    )
+
+
 @cache
 def _act_rotate_kernel(activation: tuple, kind: str):
-    tag = "_".join(str(v).replace(".", "p") for v in activation)
     source = {"512": ACT_ROTATE_512, "small": ACT_ROTATE_SMALL, "blocks": ACT_ROTATE}
     names = ["gu", "order", "flat", "isx"] + (["sizes"] if kind == "512" else [])
     return mx.fast.metal_kernel(
-        name=f"omlx_trellis_moe_act_rotate_{kind}_{tag}",
+        name=f"omlx_trellis_moe_act_rotate_{kind}_{_tag(activation)}",
         input_names=names,
         output_names=["y", "xsumo"],
         header=codes.HELPERS + _activation(activation),
@@ -1191,6 +1327,9 @@ class MoEBlock:
             self.ossh_gu, self.ossh_dn = self.os_gu, self.os_dn
             self.gw = mx.zeros((1,), dtype=mx.bfloat16)
             self.prssh_gu, self.prssh_dn = self.prs_gu, self.prs_dn
+        weights = [self.v_gu, self.v_dn]
+        weights += [self.wsh_gu, self.wsh_dn] if self.has_sh else []
+        self._row_bytes = sum(w.nbytes for w in weights)
         self.rs_gu = mx.concatenate(rs_gu) * (decode_scale / math.sqrt(self.rot_gu))
         self.rs_dn = mx.concatenate(rs_dn) * (decode_scale / math.sqrt(self.rot_dn))
         self.osd_gu = mx.concatenate(osd_gu)
@@ -1256,6 +1395,81 @@ class MoEBlock:
             ("NE", self.n_experts),
         ]
 
+    def _pairs_rows(self, rows: int) -> bool:
+        return (
+            self.nax
+            and rows > 1
+            and rows * self._row_bytes >= PAIR_MIN_BYTES
+            and not self._gu_fused_act
+            and not live_rows.active(rows)
+        )
+
+    def _pairs_match(self, inds, *types) -> bool:
+        key = (*self._tmpl_gu, *self._tmpl_dn, self.code, self.shared_code)
+        key += (self.activation, inds.dtype, *types)
+        if key not in _PAIRS_MATCH:
+            x_type, scores_type, skips, dtype = types
+            rows, k = 3, self.top_k
+            x = mx.sin(mx.arange(rows * self.hidden)).astype(x_type)
+            x = x.reshape(rows, self.hidden)
+            turned = (mx.arange(k) + mx.array([[0], [1], [k // 2]])) % k
+            args = (inds.reshape(-1)[turned], mx.ones((rows, k), scores_type))
+            args += (x if skips else None, dtype)
+            want, got = self._each_row(x, *args), self._paired(x, *args)
+            _PAIRS_MATCH[key] = mx.array_equal(got, want).item()
+            if not _PAIRS_MATCH[key]:
+                logger.warning(
+                    "Trellis experts %s/%s: the kernels that decode an expert once "
+                    "for two rows are off, their result differs on this machine",
+                    self.code,
+                    self.shared_code,
+                )
+        return _PAIRS_MATCH[key]
+
+    def _rotated(self, mode, source, signs, rows, *route) -> list[mx.array]:
+        gu = mode == "gu"
+        width, kr, rot = (
+            (self.hidden, self.kr, self.rot_gu)
+            if gu
+            else (self.inter, self.kr_dn, self.rot_dn)
+        )
+        lead = (rows,) if gu else (rows, self.nsel)
+        nsplit = width // kr
+        return _rotate_kernel(mode, ("silu",) if gu else self.activation, rot < 512)(
+            inputs=[source, signs, *route, gemv.int_input(rows)],
+            template=self._tmpl_gu if gu else self._tmpl_dn,
+            grid=(math.prod(lead) * nsplit * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(*lead, width), (*lead, nsplit)],
+            output_dtypes=[mx.float16, mx.float32],
+        )
+
+    def _paired(self, x, inds, scores, residual, dtype) -> mx.array:
+        rows = x.size // self.hidden
+        count = gemv.int_input(rows)
+        x_rotated = self._rotated("gu", x, self.isg, rows)
+        blocks = rows * self.nsel * (self.n_gu // 128) * (self.hidden // self.kr)
+        (parts,) = _pair_kernel("gu", self.code, self.shared_code, ("silu",))(
+            inputs=[
+                self.v_gu,
+                self.rs_gu,
+                self.osd_gu,
+                self.wsh_gu,
+                *x_rotated,
+                inds,
+                count,
+                x,
+                self.gw,
+            ],
+            template=self._tmpl_gu,
+            grid=((rows * int(self.has_sh) + blocks) * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(blocks * 128 + rows * int(self.has_sh),)],
+            output_dtypes=[mx.float32],
+        )
+        h_rotated = self._rotated("dn", parts, self.isd_dn, rows, inds)
+        return self._summed(x, parts, inds, scores, residual, dtype, h_rotated)
+
     def _gate_up(self, x, route, mode="gu") -> list[mx.array]:
         h, n, kr = self.hidden, self.n_gu, self.kr
         rows, nsel, sh = x.size // h, self.nsel, int(self.has_sh)
@@ -1290,34 +1504,29 @@ class MoEBlock:
             + ([mx.uint32, route.dtype] if routed else []),
         )
 
-    def _down(self, mode, parts, inds, scores, rows, extra=(), **launch):
+    def _down(self, mode, parts, inds, scores, rows, extra=(), rotated=None, **launch):
         nsplit = self.inter // self.kr_dn
-        return _decode_kernel(
-            mode,
-            self.code,
-            self.shared_code,
-            self.activation,
-            self.rot_dn < 512,
-            fused_act=self._gu_fused_act,
-        )(
-            inputs=[
-                self.v_dn,
-                self.rs_dn,
-                self.osd_dn,
-                self.isd_dn,
-                self.wsh_dn,
-                parts,
-                inds,
-                scores,
-                gemv.int_input(rows),
-                *extra,
-            ],
+        count = gemv.int_input(rows)
+        weights = [self.v_dn, self.rs_dn, self.osd_dn]
+        if rotated is None:
+            kernel = _decode_kernel(
+                mode,
+                self.code,
+                self.shared_code,
+                self.activation,
+                self.rot_dn < 512,
+                fused_act=self._gu_fused_act,
+            )
+            reads = [self.isd_dn, self.wsh_dn, parts, inds, scores, count]
+        else:
+            kernel = _pair_kernel("dn", self.code, self.shared_code, self.activation)
+            reads = [self.wsh_dn, *rotated, inds, count, parts, scores]
+        return kernel(
+            inputs=[*weights, *reads, *extra],
             grid=(rows * self.nsel * (self.hidden // 128) * nsplit * 256, 1, 1),
             threadgroup=(256, 1, 1),
             **launch,
-        )[
-            0
-        ]
+        )[0]
 
     def _contributions(self, x, inds, scores) -> mx.array:
         h, rows = self.hidden, x.size // self.hidden
@@ -1335,7 +1544,9 @@ class MoEBlock:
         )
         return contrib.reshape(rows, self.nsel * nsplit, h)
 
-    def _summed(self, x, parts, inds, scores, residual, dtype) -> mx.array:
+    def _summed(
+        self, x, parts, inds, scores, residual, dtype, rotated=None
+    ) -> mx.array:
         h, rows = self.hidden, x.size // self.hidden
         nsplit = self.inter // self.kr_dn
         floats = (rows * h // 128 + 3) // 4 * 4 + rows * self.nsel * nsplit * h
@@ -1347,6 +1558,7 @@ class MoEBlock:
             scores,
             rows,
             (x if residual is None else residual,),
+            rotated,
             template=self._tmpl_dn
             + [("HAS_RES", int(residual is not None)), ("OT", dtype)],
             output_shapes=[(rows + extra, h)],
@@ -1358,8 +1570,15 @@ class MoEBlock:
     def decode(self, x, inds, scores, residual, dtype=mx.bfloat16):
         """Rows of ``x`` [M, hidden] (M <= ``DECODE_ROWS``), ``inds`` / ``scores`` [M, top_k].
 
-        The output has ``dtype``. With ``residual`` None it holds only the expert
-        contributions."""
+        A row names an expert at most once. The output has ``dtype``. With
+        ``residual`` None it holds only the expert contributions."""
+        if self._pairs_rows(x.size // self.hidden) and self._pairs_match(
+            inds, x.dtype, scores.dtype, residual is not None, dtype
+        ):
+            return self._paired(x, inds, scores, residual, dtype)
+        return self._each_row(x, inds, scores, residual, dtype)
+
+    def _each_row(self, x, inds, scores, residual, dtype) -> mx.array:
         (parts,) = self._gate_up(x, inds)
         return self._summed(x, parts, inds, scores, residual, dtype)
 

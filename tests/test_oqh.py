@@ -2001,6 +2001,65 @@ def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
     assert mx.array_equal(got32, want16).item()
 
 
+@pytest.mark.parametrize("inter", [256, 1024])
+def test_trellis_moe_rows_that_share_experts_match_their_one_row_calls(
+    monkeypatch, inter
+):
+    monkeypatch.setattr(moe_kernels, "PAIR_MIN_BYTES", 0)
+    rng = np.random.default_rng(31)
+    mx.random.seed(31)
+    hidden, experts = 1024, 12
+
+    def words(code, *shape):
+        n = int(np.prod(shape)) // 256 * codes.SPEC[code]["W"]
+        return mx.array(rng.integers(0, 2**32, n, dtype=np.uint32))
+
+    def stack(n, k, isign):
+        return moe_kernels.Experts(
+            words("t3", experts, n, k).reshape(experts, -1),
+            mx.random.uniform(0.5, 1.5, (experts, n)) * 1e-3,
+            mx.array(_sign_bits(rng, experts * n).reshape(experts, -1)),
+            mx.array(isign),
+        )
+
+    shared = moe_kernels.Shared(
+        words("t6", 2 * inter, hidden),
+        mx.random.uniform(0.5, 1.5, (2 * inter,)) * 1e-3,
+        mx.array(_sign_bits(rng, 2 * inter)),
+        words("t6", hidden, inter),
+        mx.random.uniform(0.5, 1.5, (hidden,)) * 1e-3,
+        mx.array(_sign_bits(rng, hidden)),
+        mx.array(_sign_bits(rng, inter)),
+        mx.random.normal((1, hidden)).astype(mx.bfloat16) * 0.05,
+    )
+    block = moe_kernels.MoEBlock(
+        "t3",
+        "t6",
+        hidden,
+        inter,
+        3,
+        stack(2 * inter, hidden, _sign_bits(rng, hidden)),
+        stack(hidden, inter, _sign_bits(rng, experts * inter).reshape(experts, -1)),
+        shared,
+        ("silu", 10.0),
+    )
+    x = mx.random.normal((32, hidden)).astype(mx.bfloat16)
+    inds = mx.argsort(mx.random.uniform(shape=(32, experts)), axis=-1)[:, :3]
+    scores = mx.random.uniform(shape=(32, 3)).astype(mx.bfloat16)
+    residual = mx.random.normal((32, hidden)).astype(mx.bfloat16)
+    mx.eval(x, inds, scores, residual)
+    want = mx.concatenate(
+        [block(*(a[r : r + 1] for a in (x, inds, scores, residual))) for r in range(32)]
+    )
+    for rows in (2, 3, 7, 16, 32):
+        got = block(*(a[:rows] for a in (x, inds, scores, residual)))
+        assert mx.array_equal(got, want[:rows]).item(), rows
+
+    monkeypatch.setattr(moe_kernels, "_PAIRS_MATCH", {})
+    monkeypatch.setattr(moe_kernels.MoEBlock, "_paired", lambda _, x, *args: x * 0)
+    assert mx.array_equal(block(x, inds, scores, residual), want).item()
+
+
 def test_trellis_modules_take_empty_inputs():
     rng = np.random.default_rng(13)
     weights = {}
