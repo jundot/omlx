@@ -103,7 +103,7 @@
   "status.runtime_cache.tier_ssd": "SSD",
   "status.runtime_cache.clear_memory_tooltip": "Clear memory cache",
   "status.runtime_cache.clear_memory_confirm": "Clear memory cache?",
-  "status.runtime_cache.kept_badge": "Сохранён (модель выгружена)",
+  "status.runtime_cache.kept_badge": "Сохранён (выгружена)",
   "status.runtime_cache.entries_evictions": "Записи: {entries} · Вытеснения: {evictions}",
   "status.runtime_cache.active_base_path": "Active base_path",
   "status.runtime_cache.effective_ssd_dir": "Effective ssd_cache_dir",
