@@ -16372,6 +16372,8 @@ class Scheduler:
                                 )
                             self.block_aware_cache.clear_request_entry(request_id)
                         except Exception as e:
+                            if is_command_buffer_error(e):
+                                raise
                             logger.debug(
                                 f"Failed to submit async store for {request_id}: {e}"
                             )
