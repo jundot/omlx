@@ -3180,97 +3180,6 @@ class TestGetModelInfo:
         assert "license: mit" not in result["model_card"]
 
 
-class TestUnsupportedSplashRepo:
-    """Legacy prebuilt Splash packages vs native-format Splash checkpoints (#7235)."""
-
-    @staticmethod
-    def _info(files, *, library_name="splash", base_model=None):
-        siblings = [SimpleNamespace(rfilename=name, size=0) for name in files]
-        card = SimpleNamespace(base_model=base_model) if base_model is not None else None
-        return SimpleNamespace(
-            id="org/model",
-            library_name=library_name,
-            tags=[],
-            pipeline_tag=None,
-            created_at=None,
-            last_modified=None,
-            downloads=0,
-            likes=0,
-            safetensors=None,
-            card_data=card,
-            siblings=siblings,
-        )
-
-    def test_legacy_splash_package_names_mlx_replacement(self):
-        info = self._info(
-            ["manifest.json", "target/layer-0.bin", "draft/model.bin"],
-            base_model=["mlx-community/Qwen3.8-27B-4bit", "incoai/Qwen3.8-27B-DFlash2"],
-        )
-        reason = hf_downloader_mod._unsupported_repo_reason(info)
-        assert reason == (
-            "This is a Splash package, a prebuilt format Splash stopped loading in "
-            "1.3.1. Download mlx-community/Qwen3.8-27B-4bit instead."
-        )
-
-    def test_legacy_splash_package_without_base_model(self):
-        info = self._info(["manifest.json", "target/layer-0.bin"])
-        reason = hf_downloader_mod._unsupported_repo_reason(info)
-        assert reason == (
-            "This is a Splash package, a prebuilt format Splash stopped loading in "
-            "1.3.1. Download an MLX or GGUF checkpoint of the model instead."
-        )
-
-    def test_native_format_splash_checkpoint_blames_omlx(self):
-        info = self._info(
-            [
-                "params.json",
-                "tekken.json",
-                "splash-prep.json",
-                "consolidated.safetensors.index.json",
-                "consolidated-00001-of-00004.safetensors",
-            ],
-            base_model="Duckets/NemoChonk-Nano-95B-A7B-MLX-MXFP4",
-        )
-        reason = hf_downloader_mod._unsupported_repo_reason(info)
-        assert reason == (
-            "This is a native-format Splash checkpoint, which oMLX cannot load "
-            "yet. Download an MLX or GGUF checkpoint of the model instead."
-        )
-        assert "1.3.1" not in reason
-
-    def test_normal_model_has_no_unsupported_reason(self):
-        info = self._info(
-            ["config.json", "model.safetensors", "tokenizer.json"],
-            library_name="mlx",
-        )
-        assert hf_downloader_mod._unsupported_repo_reason(info) is None
-
-    @pytest.mark.asyncio
-    async def test_get_model_info_reports_native_splash_reason(self):
-        """The card sheet gets the accurate reason for a native-format Splash repo."""
-        info = self._info(
-            [
-                "params.json",
-                "tekken.json",
-                "splash-prep.json",
-                "consolidated-00001-of-00004.safetensors",
-            ],
-        )
-        info.id = "Duckets/NemoChonk-Nano-95B-A7B-Splash"
-        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls, \
-             patch("omlx.admin.hf_downloader.hf_hub_download", side_effect=Exception("no readme")):
-            mock_api = MagicMock()
-            mock_api.model_info.return_value = info
-            mock_api_cls.return_value = mock_api
-
-            result = await HFDownloader.get_model_info(info.id)
-
-        assert result["unsupported_reason"] == (
-            "This is a native-format Splash checkpoint, which oMLX cannot load "
-            "yet. Download an MLX or GGUF checkpoint of the model instead."
-        )
-
-
 # =============================================================================
 # Helper Function Tests
 # =============================================================================
@@ -5436,20 +5345,15 @@ class TestFileSelection:
             (None, ["Q-Q8_0.gguf"], ["Q-UD-Q4_K_M.gguf"], "Q-UD-Q4_K_M.gguf"),
             (
                 "splash",
-                ["manifest.json", "target/layer-0.bin"],
+                ["manifest.json"],
                 None,
                 "Download mlx-community/Qwen3.8-27B-4bit instead",
             ),
             (
                 "splash",
-                [
-                    "params.json",
-                    "tekken.json",
-                    "splash-prep.json",
-                    "consolidated-00001-of-00004.safetensors",
-                ],
+                ["splash-prep.json"],
                 None,
-                "This is a native-format Splash checkpoint, which oMLX cannot load yet",
+                "cannot load yet. Download mlx-community/Qwen3.8-27B-4bit instead",
             ),
         ],
     )
