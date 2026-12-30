@@ -803,7 +803,7 @@ def _attn_out(blk, oq, h, coef, c, tiles, mma, exact):
     s = DN._k_split(dim, k // fmt[2])
     h, y, sums = DL.out_expand_kernel(fmt)(
         inputs=[x.astype(mx.bfloat16), *_wb(att.wo_b), h, coef],
-        template=[("K", k), ("NB", n), ("S", s), ("HC", hc), ("DIM", dim), ("MIX", (2 + hc) * hc)],
+        template=[("K", k), ("S", s), ("HC", hc), ("DIM", dim), ("MIX", (2 + hc) * hc)],
         grid=(dim // 32 * s * 32, 1, 1), threadgroup=(s * 32, 1, 1),
         output_shapes=[(n, hc * dim), (n, dim), (n, dim // 32)], output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
     return _normed(blk.ffn_norm, y, sums, c), h
@@ -1248,7 +1248,7 @@ def draft_block_nb(blk, h, pre, rings, cos, sin, c, shared):
     w = c.window_size
     att = blk.attn
     x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shared), c)
-    mma = DM.use_mma(t_n)
+    mma = DM.use_mma(t_n) or DN.nax_enabled()
     q, _, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, False)
     mx.async_eval(q, packed)
     block = packed.reshape(b_n, r_n, -1)

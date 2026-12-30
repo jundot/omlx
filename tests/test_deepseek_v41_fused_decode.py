@@ -9,6 +9,7 @@ projections the affine layouts of oQ2-oQ3 exports instead, and build(fmt="oqh") 
 oQh routed experts.
 """
 
+import sys
 import zlib
 from dataclasses import replace
 from functools import lru_cache
@@ -1090,6 +1091,47 @@ def test_a_block_queued_before_the_accept_count_is_known_matches(accepted):
     for ring, other in zip(queued, plain):
         assert ring.offset == other.offset
         assert mx.allclose(ring.keys, other.keys, rtol=1e-2, atol=1e-3)
+
+
+@pytest.mark.parametrize("drafts", [True, False])
+def test_no_step_launches_a_kernel_that_loading_did_not_compile(monkeypatch, drafts):
+    for name, module in list(sys.modules.items()):
+        if name.startswith(("omlx.patches.deepseek_v41.", "omlx.custom_kernels.trellis.")):
+            for value in list(vars(module).values()):
+                if hasattr(value, "cache_clear"):
+                    value.cache_clear()
+    launched, metal_kernel = set(), mx.fast.metal_kernel
+
+    def recorded(**spec):
+        kernel = metal_kernel(**spec)
+
+        def launch(**call):
+            launched.add((spec["name"], str(call.get("template")), str([a.dtype for a in call["inputs"]])))
+            return kernel(**call)
+
+        return launch
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", recorded)
+    model = _release_drafter(index_n_heads=16)
+    model.configure_mtp(drafts, 3)
+    model.compile_step_kernels()
+    ids, caches = mx.arange(3, 23)[None], [model.make_cache() for _ in range(3)]
+    for cache in caches:
+        mx.eval(model._omlx_prefill(ids, cache=cache), [item.state for item in cache])
+    compiled = set(launched)
+    launched.clear()
+    merged = [DeepseekV41Cache.merge(rows) for rows in zip(*caches)]
+    mx.eval(model(ids[:, :3].T, cache=merged))
+    if drafts:
+        for rows in (2, 5, 13):
+            _, hidden = model(ids[:, :rows], cache=caches[0], return_hidden=True, n_confirmed=1)
+            model.mtp_partial_rollback(caches[0], 0, rows - 1)
+        mx.eval(model.mtp_verify_rows(ids[:, :8].reshape(2, 4), caches[1:])[0])
+        rings = model.make_mtp_cache()
+        model.dspark_append_context(hidden, rings)
+        mx.eval(model.dspark_prepare_block(None, hidden, ids[0, :1], ids[0, :1], 12, 3, rings)())
+        mx.eval(model.dspark_hidden_rows([hidden[:, :2]] * 3, [ids[:, :1]] * 3, [rings] * 3, draft_length=3))
+    assert launched and launched <= compiled
 
 
 def test_requests_activate_drafting_in_one_forward(monkeypatch):

@@ -3210,6 +3210,11 @@ class VLMBatchedEngine(BaseEngine):
                 get_mlx_executor(), attach_specprefill_draft, self, draft_path
             )
 
+        if self.model_type == "deepseek_v41":
+            await loop.run_in_executor(
+                get_mlx_executor(), self._vlm_model.language_model.compile_step_kernels
+            )
+
         # Inject mlx-lm tool calling support into VLM tokenizer
         self._inject_tool_calling(self._tokenizer)
 
