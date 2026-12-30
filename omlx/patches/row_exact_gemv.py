@@ -109,7 +109,6 @@ def linear(weight: mx.array, x: mx.array) -> mx.array | None:
         or k % 128
         or k >= 16 * n
         or n < 4
-        # One FP32 row comes here too: MLX's own product casts the weight first.
         or not (1 if widened else 2) <= rows <= MAX_ROWS
         or mx.default_device() != mx.gpu
     ):
