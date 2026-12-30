@@ -12,7 +12,8 @@ Supports:
 - Reranker models: Use RerankerEngine for document reranking
 - Audio STT models: Use STTEngine for speech-to-text (Whisper, Qwen3-ASR, ...)
 - Audio TTS models: Use TTSEngine for text-to-speech (Qwen3-TTS, Kokoro, ...)
-- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1, Hindsight, Nemotron)
+- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1, Hindsight, Nemotron,
+  Perplexity Decider)
 """
 
 import contextlib
@@ -40,7 +41,7 @@ ModelType = Literal[
 EngineType = Literal[
     "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
 ]
-DecisionKind = Literal["clef", "openjev", "d3", "d1", "hindsight", "nemotron"]
+DecisionKind = Literal["clef", "openjev", "d3", "d1", "hindsight", "nemotron", "pplx"]
 
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
@@ -144,6 +145,8 @@ _OPENJEV_HELPER = Path("helper/shim.py")
 D3_READOUT_WEIGHTS = "readout.safetensors"
 D3_DECISION_CONFIG = "decision_config.json"
 D3_FORMAT_ID = "d3-code-readout-v1"
+PPLX_JOINT_CONFIG = "joint_config.json"
+PPLX_JOINT_VERSION = 4
 HINDSIGHT_DECISION_CONFIG = "decision.json"
 HINDSIGHT_PROMPT_VERSION = 2
 NEMOTRON_DECISION_CONFIG = HINDSIGHT_DECISION_CONFIG
@@ -154,6 +157,7 @@ DECISION_SIDECAR_FILES = (
     *DECISION_SIDECAR_WEIGHTS,
     CLEF_HEAD_CONFIG,
     D3_DECISION_CONFIG,
+    PPLX_JOINT_CONFIG,
     HINDSIGHT_DECISION_CONFIG,
     NEMOTRON_DECISION_TEMPLATE,
 )
@@ -527,6 +531,9 @@ def _is_unsupported_model(model_path: Path) -> bool:
         if arch in UNSUPPORTED_ARCHITECTURES:
             return True
 
+    if is_unsupported_pplx(model_path, config):
+        return True
+
     model_type = config.get("model_type", "")
     normalized = model_type.lower().replace("-", "_")
     return normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
@@ -553,6 +560,22 @@ def _is_d3_decision_config(path: Path) -> bool:
             return json.load(f).get("format_id") == D3_FORMAT_ID
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def _pplx_joint_version(model_path: Path) -> int | None:
+    try:
+        joint = json.loads((model_path / PPLX_JOINT_CONFIG).read_text())
+        return joint["version"] if "readout_offset" in joint else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def is_unsupported_pplx(model_path: Path, config: dict) -> bool:
+    """Return True for a Perplexity Decider that oMLX cannot answer with."""
+    return (
+        _pplx_joint_version(model_path) is not None
+        and decision_kind(model_path, config) is None
+    )
 
 
 def _is_hindsight_decision_config(path: Path) -> bool:
@@ -593,7 +616,8 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
     helper, by the directory name. Hindsight is identified by the
     ``decision.json`` beside its weights. Nemotron 3.5 Decision declares
     ``NemotronForDecision`` on a Ministral 3 config with ``decision.json`` and
-    ``decision_template.jinja``.
+    ``decision_template.jinja``. Perplexity Decider v1.3 is identified by the
+    version of its joint config.
     """
     if (model_path / CLEF_HEAD_WEIGHTS).is_file() and (
         model_path / CLEF_HEAD_CONFIG
@@ -621,6 +645,9 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
         return "nemotron"
     if model_type != "qwen3_5":
         return None
+    pplx_version = _pplx_joint_version(model_path)
+    if pplx_version is not None:
+        return "pplx" if pplx_version == PPLX_JOINT_VERSION else None
     if (model_path / _OPENJEV_HELPER).is_file() or "openjev" in _model_name_hint(
         model_path
     ):
@@ -1877,6 +1904,12 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     ):
         logger.info(
             f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
+        )
+        return True
+
+    if isinstance(config, dict) and decision_kind(model_dir, config) == "pplx":
+        logger.info(
+            f"Treating HF cache model as a Perplexity Decider checkpoint: {source_repo_id}"
         )
         return True
 

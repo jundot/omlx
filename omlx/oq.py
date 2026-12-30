@@ -80,6 +80,7 @@ from omlx.model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
     _has_vision_subconfig,
     decision_kind,
+    is_unsupported_pplx,
 )
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
@@ -4190,6 +4191,21 @@ def _estimate_mtp_donor_bytes(source: Path, config: dict, donor: Path) -> int:
     return sum(index[key][3] - index[key][2] for key in mapping)
 
 
+def _check_decision_source(source: Path, config: dict, text_only: bool) -> str | None:
+    if is_unsupported_pplx(source, config):
+        raise ValueError(
+            "oQ supports only Perplexity Decider v1.3 on a dense Qwen3.5 backbone"
+        )
+    kind = decision_kind(source, config)
+    if text_only and kind in {"d3", "pplx"}:
+        name = "Decision 3.0" if kind == "d3" else "Perplexity Decider"
+        raise ValueError(
+            f"{name} reads images with its vision tower; text-only output is "
+            "not supported"
+        )
+    return kind
+
+
 def estimate_bpw_and_size(
     model_path: str,
     oq_level: int,
@@ -4232,8 +4248,7 @@ def estimate_bpw_and_size(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if text_only and decision_kind(source, config) == "d3":
-        raise ValueError("Decision 3.0 requires its vision encoder")
+    _check_decision_source(source, config, text_only)
     if text_only and config.get("model_type") == LING_VL_MODEL_TYPE:
         raise ValueError("oQ has no text-only output for Ling 3.2 Flash")
 
@@ -7737,17 +7752,12 @@ def quantize_oq_streaming(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    kind = decision_kind(source, config)
+    kind = _check_decision_source(source, config, text_only)
     if kind == "d3":
-        if text_only:
-            raise ValueError(
-                "Decision 3.0 reads images with its vision tower; text-only "
-                "output is not supported"
-            )
         d3_config = json.loads((source / D3_DECISION_CONFIG).read_text())
         if d3_config.get("attention_mode") == "noncausal_full_attention":
             config["_oq_noncausal_attention"] = True
-    elif kind == "nemotron":
+    elif kind in {"nemotron", "pplx"}:
         config["_oq_noncausal_attention"] = True
     static_sensitivity_map = _normalize_sensitivity_map_override(
         config, sensitivity_map_override
