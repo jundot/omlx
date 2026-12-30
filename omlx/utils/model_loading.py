@@ -650,6 +650,9 @@ def maybe_apply_pre_load_patches(
       ``model_type == "raon1_mini"``. The checkpoint's ``model_file`` is
       served by the vendored ``mlx_lm.models.raon1_mini`` instead of being
       imported.
+    - Nemotron-Labs Dory2.0 when ``config.json`` declares
+      ``model_type == "dory2"``. Registers ``mlx_lm.models.dory2`` and a config
+      class, without which transformers rejects the checkpoint's layer types.
     - Llama 4 attention offset patch when ``config.json`` declares
       ``model_type == "llama4"`` directly or under ``text_config``.
     - GLM-5.2 ``glm_moe_dsa`` patch (mlx-lm PR 1410) when ``config.json``
@@ -883,6 +886,12 @@ def maybe_apply_pre_load_patches(
         if apply_raon1_mini_patch():
             logger.info("Raon-1 mini pre-load patch applied for %s", model_name)
 
+    if model_type == "dory2":
+        from ..patches.dory2 import apply_dory2_patch
+
+        if apply_dory2_patch():
+            logger.info("Dory2 pre-load patch applied for %s", model_name)
+
     if model_type == "laguna":
         # MLX-LM dynamically imports the architecture and tokenizer-configured
         # parser during ``lm_load_compat``; register both before that load starts.
@@ -1073,6 +1082,12 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            mtp_head_kv_bits=(
+                int(model_settings.turboquant_kv_bits)
+                if getattr(model_settings, "turboquant_kv_enabled", False)
+                and model_settings.turboquant_kv_scheme in ("affine4", "affine8")
+                else None
+            ),
         )
 
     if for_vlm and model_type == "glm5_next":

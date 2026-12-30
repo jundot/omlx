@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import weakref
 from typing import List, Optional
 
 import mlx.core as mx
@@ -407,6 +409,9 @@ def quantize_kv(cache, keys: mx.array, values: mx.array) -> tuple:
 # ---------------------------------------------------------------------------
 
 
+_decode_mask = threading.local()
+
+
 class BatchTurboQuantKVCache(TurboQuantKVCache):
     """TurboQuantKVCache with batch operations for continuous batching.
 
@@ -642,9 +647,21 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # row departs, offset.max() undercounts and blinds the survivors to
         # their own tail context.
         phys = self._phys_end
-        return create_causal_mask(
+        mask = create_causal_mask(
             N, offset=phys, window_size=window_size, left_padding=self.left_padding
         )
+        if N == 1 and window_size is None:
+            _decode_mask.mask = weakref.ref(mask)
+            _decode_mask.padding = weakref.ref(self.left_padding)
+        return mask
+
+    @staticmethod
+    def decode_padding(mask):
+        """Row starts of ``mask`` if this thread's last ``make_mask(1)`` built it."""
+        ref = getattr(_decode_mask, "mask", None)
+        if mask is not None and ref is not None and ref() is mask:
+            return _decode_mask.padding()
+        return None
 
     # prefill_attention and dequantize inherited from TurboQuantKVCache
 

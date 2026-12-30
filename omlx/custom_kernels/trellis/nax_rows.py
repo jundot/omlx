@@ -151,10 +151,10 @@ ROTATE_SMALL_ONLY = (
 
 FUSED_SMALL_SOURCE = (
     r"""
-    threadgroup half xh[M * XHS];
+    threadgroup half xh[(ONE ? 1 : FUSED) * XHS];
     {
         threadgroup float* xs = (threadgroup float*)stage;
-        constexpr int MT = M;
+        const int MT = M;
 """
     + ROTATE_ROWS
     + r"""
@@ -177,12 +177,13 @@ DEVICE_SOURCE = r"""
 
 MAIN = r"""
     using namespace omlx_nax;
+    const int M = ONE ? 1 : XROWS;
     constexpr int T = 256;
     constexpr int W4 = W / 4, NB = W4 - 4;
     constexpr int NCT = (N / 128 * 8 + 3) / 4 * 4;
     #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
     threadgroup uint4 stage[8 * 128];
-    threadgroup float xsum_t[M];
+    threadgroup float xsum_t[ONE ? 1 : 16];
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -259,7 +260,7 @@ STORE
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (int(sg) >= M) return;
-    constexpr int MS = (M + 7) / 8;
+    constexpr int MS = ONE ? 1 : 2;
     const int rb = 4 * int(lane);
     float z[MS][4];
     #pragma unroll
@@ -333,13 +334,13 @@ def _kernel(code: str, fused: bool, parts: int = 1):
     key = (code, fused, parts)
     if key not in _KERNELS:
         if fused:
-            xsource, space = FUSED_SMALL_SOURCE, "threadgroup"
+            xsource, space, rows = FUSED_SMALL_SOURCE, "threadgroup", "x_shape[0]"
             inputs = ["w", "x", "signs", "rs"]
         else:
-            xsource, space = DEVICE_SOURCE, "device"
+            xsource, space, rows = DEVICE_SOURCE, "device", "xd_shape[0]"
             inputs = ["w", "xd", "xsd", "signs", "rs"]
         source = MAIN.replace("XSOURCE", xsource).replace("XSPACE", space)
-        source = source.replace("STORE", _store(code))
+        source = source.replace("XROWS", rows).replace("STORE", _store(code))
         source = source.replace("CENTRE", codes.centre_literal(code))
         if parts > 1:
             source = gemv.replace_once(
@@ -389,11 +390,13 @@ class NaxRows:
         self.decode = decode
         self.small = decode.rot_in < 512
         self.xhs = decode.k + 8
+        room = (_TG_BYTES - _STAGE_BYTES) // (2 * self.xhs + 4)
+        self.fused_rows = min(ROWS, room) if self.small else 0
         self.nsplit = nsplit_for(decode.n, decode.k, decode.kr)
         self._starts = (0, *itertools.accumulate(decode.parts))[:-1]
 
     def _fused(self, m: int) -> bool:
-        return self.small and _STAGE_BYTES + m * (2 * self.xhs + 4) <= _TG_BYTES
+        return m <= self.fused_rows
 
     def rotate(self, x: mx.array) -> tuple[mx.array, mx.array]:
         """Rotate ``x [m, K] bf16`` once into ``(xd [m, K] fp16, xsd)``."""
@@ -437,7 +440,8 @@ class NaxRows:
             ("XHS", self.xhs),
             ("NBLK_SUM", 1 if self.small else d.k // 512),
             ("NSPLIT", nsplit),
-            ("M", m),
+            ("FUSED", self.fused_rows),
+            ("ONE", m == 1),
             ("N0", parts[0]),
             ("N1", parts[1] if len(parts) > 2 else 0),
             ("N2", parts[2] if len(parts) > 3 else 0),

@@ -445,6 +445,7 @@ class CacheSettings:
 
     enabled: bool = True
     hot_cache_only: bool = False
+    cache_compression: bool = False
     ssd_cache_dir: str | None = None  # None means ~/.omlx/cache
     ssd_cache_max_size: str = "auto"  # "auto" reserves half of available cache space
     hot_cache_max_size: str = "0"  # "0" = disabled, e.g. "8GB"
@@ -549,6 +550,7 @@ class CacheSettings:
         return {
             "enabled": self.enabled,
             "hot_cache_only": self.hot_cache_only,
+            "cache_compression": self.cache_compression,
             # Keep the legacy effective bool for older readers while the mode
             # key lets current readers retain the auto policy across reloads.
             "gdn_ssd_split_enabled": self.get_gdn_ssd_split_enabled(),
@@ -601,6 +603,7 @@ class CacheSettings:
         return cls(
             enabled=data.get("enabled", True),
             hot_cache_only=data.get("hot_cache_only", False),
+            cache_compression=data.get("cache_compression", False),
             gdn_ssd_split_enabled=legacy_split,
             gdn_ssd_pending_max_size=data.get(
                 "gdn_ssd_pending_max_size", "512MB"
@@ -2199,6 +2202,7 @@ class GlobalSettings:
             initial_cache_blocks=self.cache.initial_cache_blocks,
             paged_ssd_cache_dir=str(ssd_dir) if ssd_dir else None,
             hot_cache_only=self.cache.hot_cache_only,
+            cache_compression=self.cache.cache_compression,
             paged_ssd_cache_max_size=self.cache.get_ssd_cache_max_size_bytes(
                 self.base_path
             ),

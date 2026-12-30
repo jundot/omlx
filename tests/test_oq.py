@@ -6316,6 +6316,45 @@ class TestQuantizeOqStreamingPassthroughDtypes:
                 str(src), str(tmp_path / "out"), oq_level=4, text_only=True
             )
 
+    def test_pplx_sets_noncausal_attention_and_copies_sidecars(
+        self, tmp_path, monkeypatch
+    ):
+        src = self._d3_source(tmp_path)
+        (src / "decision_config.json").write_text(json.dumps({"format_version": 2}))
+        (src / "joint_config.json").write_text(
+            json.dumps({"version": 4, "readout_offset": 0})
+        )
+        config = json.loads((src / "config.json").read_text())
+        out = tmp_path / "out"
+        with pytest.raises(ValueError, match="dense Qwen3.5 backbone"):
+            quantize_oq_streaming(str(src), str(out), oq_level=4)
+
+        (src / "config.json").write_text(
+            json.dumps({**config, "model_type": "qwen3_5"})
+        )
+        with pytest.raises(ValueError, match="Perplexity Decider reads images"):
+            oq.estimate_bpw_and_size(str(src), oq_level=4, text_only=True)
+
+        monkeypatch.setattr(oq, "_build_model_sanitizer", lambda *a, **kw: None)
+        monkeypatch.setattr(oq, "_build_non_quantizable_set", lambda config: set())
+        seen = []
+        orig = oq._normalize_sensitivity_map_override
+
+        def _capture(config, override):
+            seen.append(config.get("_oq_noncausal_attention"))
+            return orig(config, override)
+
+        monkeypatch.setattr(oq, "_normalize_sensitivity_map_override", _capture)
+        quantize_oq_streaming(str(src), str(out), oq_level=4)
+
+        assert seen == [True]
+        for name in (
+            "readout.safetensors",
+            "decision_config.json",
+            "joint_config.json",
+        ):
+            assert (out / name).read_bytes() == (src / name).read_bytes()
+
     def test_nemotron_sets_noncausal_attention_and_copies_sidecars(
         self, tmp_path, monkeypatch
     ):
@@ -8758,7 +8797,11 @@ class TestTextOnlyMultimodalMetadata:
 
         src = self._make_source(
             tmp_path,
-            **{"tiktoken.model": "", "video_preprocessor_config.json": "{}"},
+            **{
+                "tiktoken.model": "",
+                "video_preprocessor_config.json": "{}",
+                "config_sentence_transformers.json": "{}",
+            },
         )
         out = tmp_path / "out"
         out.mkdir()
@@ -8769,6 +8812,7 @@ class TestTextOnlyMultimodalMetadata:
         assert (out / "processor_config.json").exists()
         assert (out / "video_preprocessor_config.json").exists()
         assert (out / "tiktoken.model").exists()
+        assert (out / "config_sentence_transformers.json").exists()
 
     @pytest.mark.skipif(
         not hasattr(os, "chflags"), reason="file flags are a BSD/macOS feature"

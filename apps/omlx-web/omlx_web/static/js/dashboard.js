@@ -189,7 +189,7 @@
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
-                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
+                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, cache_compression: false, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
@@ -354,6 +354,9 @@
                 trust_remote_code: false,
                 embedding_audio_enabled: false,
                 embedding_audio_max_seconds: null,
+                max_concurrent_requests: null,
+                embedding_query_prompt: '',
+                embedding_document_prompt: '',
             },
             savingModelSettings: false,
             settingsApply: { open: false, mode: 'optimal', phase: 'input', recipeText: '', result: null, candidates: null, error: '' },
@@ -465,6 +468,8 @@
             // Server connectivity info (from /admin/api/server-info)
             serverAliases: [],
             selectedAlias: '',
+            installMethod: '',
+            naxKernelsMissing: false,
 
             // Server-restart state machine (driven by Settings > Server > Restart).
             // status transitions: idle → restarting → waiting → idle (success)
@@ -594,6 +599,7 @@
             hfModelDetail: null,
             hfModelDetailLoading: false,
             hfDetailTab: 'card',
+            modelDetailController: null,
             // File name -> picked for download, for the detail modal's Files tab.
             hfSelectedFiles: {},
 
@@ -1549,6 +1555,7 @@
                                 this.globalSettings.cache.hot_cache_max_size
                             ),
                             initial_cache_blocks: this.globalSettings.cache.initial_cache_blocks,
+                            cache_compression: this.globalSettings.cache.cache_compression,
                             hot_cache_only: this.globalSettings.cache.hot_cache_only,
                             hot_cache_write_through: this.globalSettings.cache.hot_cache_write_through,
                             ane_compile_cache: this.globalSettings.cache.ane_compile_cache,
@@ -2371,6 +2378,7 @@
                     max_tool_result_tokens: s.max_tool_result_tokens || null,
                     reasoning_parser: s.reasoning_parser || '',
                     ttl_seconds: s.ttl_seconds ?? null,
+                    max_concurrent_requests: s.max_concurrent_requests ?? null,
                     enableIndexCache: !!(s.index_cache_freq),
                     index_cache_freq: s.index_cache_freq || null,
                     turboquant_kv_enabled: !isDiffusion && !model?.is_paroquant
@@ -2442,6 +2450,8 @@
                     trust_remote_code: s.trust_remote_code || false,
                     embedding_audio_enabled: s.embedding_audio_enabled || false,
                     embedding_audio_max_seconds: s.embedding_audio_max_seconds ?? null,
+                    embedding_query_prompt: s.embedding_query_prompt || '',
+                    embedding_document_prompt: s.embedding_document_prompt || '',
                 };
             },
 
@@ -3685,6 +3695,7 @@
                     force_sampling: ms.force_sampling,
                     reasoning_parser: ms.reasoning_parser || null,
                     ttl_seconds: ms.ttl_seconds || null,
+                    max_concurrent_requests: ms.max_concurrent_requests || null,
                     index_cache_freq: ms.enableIndexCache
                         ? (ms.index_cache_freq || 4)
                         : 0,
@@ -3898,6 +3909,10 @@
                         // Empty keeps the 30 s processor default.
                         embedding_audio_max_seconds: audioSeconds > 0 ? audioSeconds : null,
                     });
+                }
+                if (this.selectedModel?.model_type === 'embedding') {
+                    payload.embedding_query_prompt = ms.embedding_query_prompt || null;
+                    payload.embedding_document_prompt = ms.embedding_document_prompt || null;
                 }
                 return payload;
             },
@@ -4283,6 +4298,8 @@
                         const data = await response.json();
                         const aliases = Array.isArray(data.aliases) ? data.aliases : [];
                         this.serverAliases = aliases;
+                        this.installMethod = data.install_method;
+                        this.naxKernelsMissing = data.nax_kernels_missing;
                         // Preserve user selection across reloads if still valid;
                         // otherwise default to the first alias when available.
                         if (this.selectedAlias && !aliases.includes(this.selectedAlias)) {
@@ -8432,7 +8449,7 @@
                         this.hfUpdates = updates;
                         this.hfSuccess = window.t('js.success.download_started').replace('{repo_id}', repoId);
                         if (this.hfRepoId.trim().toLowerCase() === repoId.toLowerCase()) this.hfRepoId = '';
-                        this.closeModelDetail();
+                        if (this.hfModelDetail?.repo_id === repoId) this.closeModelDetail();
                         await this.loadHFTasks();
                         this.startHFRefresh();
                         setTimeout(() => { this.hfSuccess = ''; }, 5000);
@@ -9661,11 +9678,12 @@
 
             // Model detail modal
             async openModelDetail(repoId, tab = 'card') {
+                this.closeModelDetail();
+                const controller = new AbortController();
+                this.modelDetailController = controller;
                 this.hfModelDetailLoading = true;
-                this.hfModelDetail = null;
                 this.hfDetailTab = tab;
                 this.hfSelectedFiles = {};
-                const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), 15000);
                 // A download still starts when the file list does not load.
                 const unavailable = (message) => {
@@ -9682,25 +9700,34 @@
                     const params = new URLSearchParams({ repo_id: repoId });
                     const response = await fetch(`/admin/api/hf/model-info?${params}`, { signal: controller.signal });
                     if (response.ok) {
-                        this.hfModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (this.modelDetailController !== controller) return;
+                        this.hfModelDetail = detail;
                         this.resetHfSelection();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
+                        if (this.modelDetailController !== controller) return;
                         unavailable(data.detail || window.t('js.error.fetch_model_info_failed'));
                     }
                 } catch (err) {
+                    if (this.modelDetailController !== controller) return;
                     unavailable(err.name === 'AbortError'
                         ? window.t('js.error.hf_timeout') : window.t('js.error.hf_connect_failed'));
                     console.error('Failed to fetch model info:', err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.hfModelDetailLoading = false;
+                    if (this.modelDetailController === controller) {
+                        this.modelDetailController = null;
+                        this.hfModelDetailLoading = false;
+                    }
                 }
             },
 
             closeModelDetail() {
+                this.modelDetailController?.abort();
+                this.modelDetailController = null;
                 this.hfModelDetail = null;
                 this.hfModelDetailLoading = false;
                 this.msModelDetail = null;
@@ -10098,23 +10125,28 @@
 
             // MS Model detail modal
             async openMsModelDetail(repoId) {
-                this.msModelDetailLoading = true;
-                this.msModelDetail = null;
+                this.closeModelDetail();
                 const controller = new AbortController();
+                this.modelDetailController = controller;
+                this.msModelDetailLoading = true;
                 const timeoutId = setTimeout(() => controller.abort(), 20000);
                 try {
                     const params = new URLSearchParams({ model_id: repoId });
                     const response = await fetch(`/admin/api/ms/model-info?${params}`, { signal: controller.signal });
                     if (response.ok) {
-                        this.msModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (this.modelDetailController !== controller) return;
+                        this.msModelDetail = detail;
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
+                        if (this.modelDetailController !== controller) return;
                         this.msError = data.detail || window.t('js.error.fetch_model_info_failed');
                         setTimeout(() => { this.msError = ''; }, 5000);
                     }
                 } catch (err) {
+                    if (this.modelDetailController !== controller) return;
                     if (err.name === 'AbortError') {
                         this.msError = window.t('js.error.ms_timeout');
                     } else {
@@ -10124,7 +10156,10 @@
                     console.error('Failed to fetch MS model info:', err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.msModelDetailLoading = false;
+                    if (this.modelDetailController === controller) {
+                        this.modelDetailController = null;
+                        this.msModelDetailLoading = false;
+                    }
                 }
             },
         }

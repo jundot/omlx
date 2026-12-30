@@ -12,6 +12,7 @@ import math
 import random
 import sys
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -47,6 +48,7 @@ from omlx.patches.mlx_lm_mtp import batch_generator as bg
 from omlx.patches.mlx_lm_mtp import (
     batched_head,
     cache_rollback,
+    context_copy,
     draft_tree,
     fused_batch,
     packed_rows,
@@ -318,6 +320,47 @@ class TestMtpBoundaryCommit:
         assert emitted_sources[-1] == boundary_source
         assert len(batch.tokens[0]) == 4
         assert cache.offset == 4
+
+    @staticmethod
+    def _record_boundary_history(monkeypatch, hist_offset, head):
+        calls = []
+        original_state = bg._MtpState
+
+        def publish(plan, tokens, mtp_cache, pending, head_len):
+            calls.append((plan, tokens, mtp_cache[0].offset, pending.shape, head_len))
+
+        def state_factory(**kwargs):
+            kwargs.update(
+                mtp_cache=[head], hist_offset=hist_offset, history_target="plan"
+            )
+            return original_state(**kwargs)
+
+        monkeypatch.setattr(bg._prompt_priming, "publish_decode_boundary", publish)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: hidden)
+        monkeypatch.setattr(bg, "_MtpState", state_factory)
+        return calls
+
+    def test_boundary_emit_publishes_head_history(self, monkeypatch):
+        head = KVCache()
+        head.update_and_fetch(mx.zeros((1, 1, 6, 1)), mx.zeros((1, 1, 6, 1)))
+        calls = self._record_boundary_history(monkeypatch, 3, head)
+        self._run_full_accept_cycle(monkeypatch, emitted=2, drafts=1)
+        assert calls == [("plan", [0, 1, 1, 20], 3, (1, 1, 8), 3)]
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_verify_on_boundary_publishes_head_history(self, monkeypatch, lazy):
+        head = KVCache()
+        head.update_and_fetch(mx.zeros((1, 1, 6, 1)), mx.zeros((1, 1, 6, 1)))
+        calls = self._record_boundary_history(monkeypatch, 4, head)
+        if lazy:
+            drafted = SimpleNamespace(
+                drafts=mx.array([5]), draft_lps=[], draft_accept_lps=[]
+            )
+            cycle = bg._LazyCycle(drafted, mx.array([20]), None, 2)
+            monkeypatch.setattr(bg, "_lazy_cycle_ready", lambda *_: True)
+            monkeypatch.setattr(bg, "_queue_lazy_cycle", lambda *_: cycle)
+        self._run_full_accept_cycle(monkeypatch, emitted=3, drafts=1)
+        assert calls == [("plan", [0, 1, 2, 1], 4, (1, 1, 8), 3)]
 
     def test_accepted_drafts_report_target_rows(self, monkeypatch):
         _, state, _ = self._run_full_accept_cycle(monkeypatch, emitted=2, drafts=2)
@@ -6071,7 +6114,7 @@ def _model(family):
                 dict(TINY_CONFIG, num_hidden_layers=2, max_position_embeddings=256)
             )
         )
-    if family == "qwen4":
+    if family in ("qwen4", "qwen4_affine4_head"):
         from test_mlx_vlm_qwen4_exp_compat import (
             _make_bound_qwen4_language_model,
             _tiny_config,
@@ -6080,6 +6123,14 @@ def _model(family):
         config = _tiny_config()
         config.text_config.layer_types = ["linear_attention", "qwen_sparse_attention"]
         language, owner = _make_bound_qwen4_language_model(config)
+        if family == "qwen4_affine4_head":
+            rope = dict(
+                config.text_config.rope_parameters, mrope_section=[11, 11, 10]
+            )
+            owner.mtp = type(owner.mtp)(
+                replace(config.text_config, head_dim=64, rope_parameters=rope)
+            )
+            owner.mtp.kv_bits = 4
         model = _adapter(language)
         model._mtp_owner = owner
         return model
@@ -7067,7 +7118,7 @@ def test_batched_head_matches_row_caches_across_depth_changes(size, family, stoc
         mlx_lm_mtp.set_mtp_active(active)
 
 
-@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4", "qwen4_affine4_head"])
 def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
     active = mlx_lm_mtp.is_mtp_active()
     mlx_lm_mtp.set_mtp_active(True)
@@ -8913,3 +8964,24 @@ def test_min_p_draft_reports_the_cut_distribution_it_drew_from():
     want = want - mx.logsumexp(want, axis=-1, keepdims=True)
     assert mx.allclose(mx.exp(logq), mx.exp(want[:, ids]), atol=1e-6).item()
     assert mx.isfinite(want[0, token]).all().item()
+
+
+def test_context_copy_copies_json_escaped_line_numbered_tool_text():
+    class CharTokenizer:
+        def decode(self, ids):
+            return "".join(map(chr, ids))
+
+        def encode(self, text):
+            return list(map(ord, text))
+
+    source = "".join(f'def f{i}(x):\n    return "value {i}" + x\n' for i in range(12))
+    numbered = "\n".join(f"{n}|{line}" for n, line in enumerate(source.split("\n"), 1))
+    history = list(map(ord, json.dumps({"content": numbered}) + "\nWrite it back:\n"))
+    written = list(map(ord, "def f3(x):\n    return "))
+    quoted = list(map(ord, '"va'))
+
+    copier = context_copy.ContextCopy(tokenizer=CharTokenizer())
+    copier.extend(history, written)
+    assert copier.propose(7) == []
+    assert copier.extend(history + written, quoted)
+    assert copier.propose(7) == list(map(ord, 'lue 3" '))

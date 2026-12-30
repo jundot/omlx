@@ -59,6 +59,7 @@ from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Optional, Union
+from urllib.parse import quote
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -112,9 +113,11 @@ from .api.embedding_utils import (
     find_non_finite_embeddings,
     normalize_embedding_items,
     normalize_input,
+    resolve_embedding_prompt,
     truncate_embedding,
 )
 from .api.grammar import (
+    JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
     compile_qwen4_grammar,
     with_tool_call_alternative,
@@ -212,7 +215,9 @@ from .api.tool_calling import (
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
+    extract_thinking_outside_calls,
     extract_tool_calls_with_thinking,
+    mask_call_think_tags,
     parse_json_output,
     parse_qwen_tool_calls,
     restore_gemma4_param_names,
@@ -265,6 +270,10 @@ from .model_settings import (
     specprefill_draft,
 )
 from .models.decision import DecisionContextLengthError, DecisionRequestError
+from .adapter.muse_glimmer import (
+    MUSE_GLIMMER_MODEL_TYPES,
+    compile_muse_glimmer_grammar,
+)
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.grammar import compile_answer_grammar
 from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
@@ -1579,12 +1588,29 @@ def _wake_process_memory_enforcer(*, active: bool = False) -> None:
         wake(active=active)
 
 
+async def _load_or_wait(
+    pool: EnginePool, model_id: str, http_request: FastAPIRequest | None, **kwargs
+) -> BaseEngine:
+    while True:
+        try:
+            return await pool.get_engine(model_id, **kwargs)
+        except InsufficientMemoryError:
+            if http_request is None or not pool.single_model_swap_pending(model_id):
+                raise
+        logger.info("'%s' waits for the busy model to finish", model_id)
+        while pool.single_model_swap_pending(model_id):
+            await asyncio.sleep(0.1)
+            if await http_request.is_disconnected():
+                raise HTTPException(status_code=499, detail="Client disconnected")
+
+
 async def get_engine(
     model_id: str | None = None,
     engine_type: EngineType = EngineType.LLM,
     _lease: bool = False,
     _leased_out: list | None = None,
     _allow_embedding: bool = False,
+    http_request: FastAPIRequest | None = None,
 ) -> Union[BaseEngine, EmbeddingEngine, RerankerEngine, DecisionEngine]:
     """
     Get engine for the specified model and type.
@@ -1659,7 +1685,7 @@ async def get_engine(
     if runtime_settings is not None:
         _lease_kwargs["runtime_settings"] = runtime_settings
     try:
-        engine = await pool.get_engine(model_id, **_lease_kwargs)
+        engine = await _load_or_wait(pool, model_id, http_request, **_lease_kwargs)
         if _lease and _leased_out is not None:
             _leased_out.append(model_id)
     except ModelNotFoundError as e:
@@ -1677,8 +1703,8 @@ async def get_engine(
             try:
                 _wake_process_memory_enforcer(active=True)
                 _fallback_kwargs = {"_lease": True} if _lease else {}
-                fb_engine = await pool.get_engine(
-                    _server_state.default_model, **_fallback_kwargs
+                fb_engine = await _load_or_wait(
+                    pool, _server_state.default_model, http_request, **_fallback_kwargs
                 )
                 if _lease and _leased_out is not None:
                     _leased_out.append(_server_state.default_model)
@@ -1812,6 +1838,7 @@ class _LLMEngineLease:
     model_id: str | None = None
     released: bool = False
     gpu_power_w: int | None = None
+    http_request: FastAPIRequest | None = None
 
     def limit_gpu_power(self, watts: int | None) -> None:
         limiter = _server_state.gpu_power_limiter
@@ -1926,6 +1953,7 @@ async def get_engine_for_model(
         _lease=True,
         _leased_out=leased,
         _allow_embedding=allow_embedding,
+        http_request=lease.http_request,
     )
     if leased:
         lease.model_id = leased[0]
@@ -1949,7 +1977,9 @@ def _serving_attribution(
     return resolved_model
 
 
-async def get_embedding_engine(model: str) -> EmbeddingEngine:
+async def get_embedding_engine(
+    model: str, http_request: FastAPIRequest
+) -> EmbeddingEngine:
     """
     Get embedding engine for the specified model.
 
@@ -1964,10 +1994,12 @@ async def get_embedding_engine(model: str) -> EmbeddingEngine:
     Raises:
         HTTPException: If model not found, is not an embedding model, or memory error
     """
-    return await get_engine(model, EngineType.EMBEDDING)
+    return await get_engine(model, EngineType.EMBEDDING, http_request=http_request)
 
 
-async def get_reranker_engine(model: str) -> RerankerEngine:
+async def get_reranker_engine(
+    model: str, http_request: FastAPIRequest
+) -> RerankerEngine:
     """
     Get reranker engine for the specified model.
 
@@ -1982,11 +2014,11 @@ async def get_reranker_engine(model: str) -> RerankerEngine:
     Raises:
         HTTPException: If model not found, is not a reranker model, or memory error
     """
-    return await get_engine(model, EngineType.RERANKER)
+    return await get_engine(model, EngineType.RERANKER, http_request=http_request)
 
 
 @asynccontextmanager
-async def acquire_embedding_engine(model: str):
+async def acquire_embedding_engine(model: str, http_request: FastAPIRequest):
     """Acquire an embedding engine with an atomic, eviction-proof in-use lease.
 
     Resolves + loads + validates exactly like get_embedding_engine, but holds
@@ -1996,7 +2028,11 @@ async def acquire_embedding_engine(model: str):
     """
     leased: list = []
     engine = await get_engine(
-        model, EngineType.EMBEDDING, _lease=True, _leased_out=leased
+        model,
+        EngineType.EMBEDDING,
+        _lease=True,
+        _leased_out=leased,
+        http_request=http_request,
     )
     try:
         yield engine
@@ -2006,14 +2042,18 @@ async def acquire_embedding_engine(model: str):
 
 
 @asynccontextmanager
-async def acquire_reranker_engine(model: str):
+async def acquire_reranker_engine(model: str, http_request: FastAPIRequest):
     """Acquire a reranker engine with an atomic, eviction-proof in-use lease.
 
     See acquire_embedding_engine for the lease/release contract.
     """
     leased: list = []
     engine = await get_engine(
-        model, EngineType.RERANKER, _lease=True, _leased_out=leased
+        model,
+        EngineType.RERANKER,
+        _lease=True,
+        _leased_out=leased,
+        http_request=http_request,
     )
     try:
         yield engine
@@ -2029,7 +2069,11 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
     """
     leased: list[str] = []
     engine = await get_engine(
-        model, EngineType.DECISION, _lease=True, _leased_out=leased
+        model,
+        EngineType.DECISION,
+        _lease=True,
+        _leased_out=leased,
+        http_request=lease.http_request,
     )
     if leased:
         lease.model_id = leased[0]
@@ -4473,10 +4517,10 @@ async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+    if entry.engine is None:
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
 
     # _unload_engine alone leaves active streams open; abort them first.
     unloaded = await _server_state.engine_pool.request_unload(
@@ -4575,7 +4619,7 @@ async def create_embeddings(
     # model still 400/404s before we start the streaming response. The actual
     # eviction-proof lease is taken inside _build_embeddings, which is where
     # the engine is used (the StreamingResponse runs that coroutine later).
-    await get_embedding_engine(request.model)
+    await get_embedding_engine(request.model, http_request)
 
     if request.items is not None:
         embedding_inputs = normalize_embedding_items(request.items)
@@ -4592,11 +4636,22 @@ async def create_embeddings(
     async def _build_embeddings():
         start_time = time.perf_counter()
         try:
-            async with acquire_embedding_engine(request.model) as engine:
+            async with acquire_embedding_engine(request.model, http_request) as engine:
+                settings = (
+                    get_model_settings_for_request(request.model) or ModelSettings()
+                )
+                prompt = resolve_embedding_prompt(
+                    request.input_type,
+                    request.prompt_name,
+                    engine.prompts,
+                    query_prompt=settings.embedding_query_prompt,
+                    document_prompt=settings.embedding_document_prompt,
+                )
                 output = await engine.embed(
                     embedding_inputs,
                     max_length=max_length,
                     truncation=request.truncation,
+                    prompt=prompt,
                 )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -4690,6 +4745,7 @@ def normalize_documents(documents: list[str] | list[dict]) -> list[str]:
 @app.post("/v1/rerank")
 async def create_rerank(
     request: RerankRequest,
+    http_request: FastAPIRequest,
     _: bool = Depends(verify_inference_api_key),
 ) -> RerankResponse:
     """
@@ -4725,7 +4781,7 @@ async def create_rerank(
 
     # Validate the model up front (resolves + loads + type-checks). The
     # eviction-proof lease is held only around the actual rerank() call below.
-    await get_reranker_engine(request.model)
+    await get_reranker_engine(request.model, http_request)
 
     # Preserve original structure for the engine (multimodal rerankers need
     # dicts with 'image'), but keep a normalized text view for logging and
@@ -4744,7 +4800,7 @@ async def create_rerank(
 
     max_length = get_rerank_max_length(request.model, request.max_length)
 
-    async with acquire_reranker_engine(request.model) as engine:
+    async with acquire_reranker_engine(request.model, http_request) as engine:
         output = await engine.rerank(
             query=request.query,
             documents=documents_raw,
@@ -4828,11 +4884,15 @@ async def create_systemone(
     # Tokenize and preprocess images before the keepalive response starts, so
     # request errors keep their real status codes.
     # The lease keeps the model loaded from encode() to the response.
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     reads_text = any(question.type == "text" for question in request.questions.values())
+    headers = None
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if engine.kind == "hindsight":
+                serving_model = _serving_model_id(lease, request.model)
+                headers = {"x-hindsight-decision-model": quote(serving_model)}
             if reads_text and engine.kind != "d1":
                 raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
@@ -4874,7 +4934,10 @@ async def create_systemone(
                     raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
+            http_request,
+            _systemone_body(request, _decide(), lease),
+            headers=headers,
+            lease=lease,
         )
     except BaseException:
         await lease.release()
@@ -4947,7 +5010,7 @@ async def create_decisions(
     _reject_lone_surrogates(request)
 
     # The lease keeps the model loaded until the response is sent.
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
@@ -5091,7 +5154,7 @@ async def create_completion(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
@@ -5483,13 +5546,17 @@ def _resolve_template_tools(
         )
         effective_tools = _server_state.mcp_manager.get_merged_tools(user_tools_dicts)
 
-    return _tools_for_template(effective_tools, resolved_model)
+    return _tools_for_template(
+        effective_tools,
+        resolved_model,
+        keep_strict=getattr(engine, "enforces_strict_tools", False),
+    )
 
 
 def _tools_for_template(
-    tools: list | None, resolved_model: str | None
+    tools: list | None, resolved_model: str | None, *, keep_strict: bool = False
 ) -> list[dict] | None:
-    tools_for_template = convert_tools_for_template(tools)
+    tools_for_template = convert_tools_for_template(tools, keep_strict=keep_strict)
     # Gemma 4 drops required params that lack descriptions — enrich them
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
@@ -5575,7 +5642,7 @@ async def create_chat_completion(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
 
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
@@ -5638,19 +5705,20 @@ async def create_chat_completion(
         ):
             await engine.start()
             reasoning_parser = _grammar_reasoning_parser(engine, reasoning_parser)
+        compile_grammar = partial(
+            _compile_grammar_for_request,
+            engine,
+            structured_outputs=structured_outputs,
+            response_format=response_format,
+            chat_template_kwargs=(
+                {"enable_thinking": False} if is_partial else merged_ct_kwargs
+            ),
+            tools=tools_for_template,
+        )
         compiled_grammar = (
             None
             if native_response_format is not None
-            else _compile_grammar_for_request(
-                engine,
-                structured_outputs=structured_outputs,
-                response_format=response_format,
-                chat_template_kwargs=(
-                    {"enable_thinking": False} if is_partial else merged_ct_kwargs
-                ),
-                reasoning_parser=reasoning_parser,
-                tools=tools_for_template,
-            )
+            else compile_grammar(reasoning_parser=reasoning_parser)
         )
         # Fall back to prompt injection when grammar is not compiled. The degrade
         # is also surfaced to the caller as a Warning response header (#1241).
@@ -5775,6 +5843,15 @@ async def create_chat_completion(
         # a thinking phase — auto-set a thinking_budget so the model exits
         # the reasoning phase and the grammar can activate.
         if compiled_grammar is not None:
+            if reasoning_parser is None and not is_partial:
+                reasoning_parser, reasoning_mode = _template_grammar_reasoning(
+                    engine, prepared_prompt
+                )
+                if reasoning_parser is not None:
+                    compiled_grammar = compile_grammar(
+                        reasoning_parser=reasoning_parser,
+                        reasoning_mode=reasoning_mode,
+                    )
             chat_kwargs["compiled_grammar"] = compiled_grammar
             if reasoning_parser and "thinking_budget" not in chat_kwargs:
                 default_budget = min(max_tokens // 2, 4096)
@@ -5931,8 +6008,10 @@ async def create_chat_completion(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                tools_for_template,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
@@ -6379,10 +6458,49 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
+    if reasoning_parser is None and engine.model_type in MUSE_GLIMMER_MODEL_TYPES:
+        return "muse_glimmer"
     return reasoning_parser
 
 
-_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2"})
+_TEMPLATE_GRAMMAR_PARSERS = {
+    model_type: parser
+    for parser, model_types in (
+        ("qwen_3", "qwen3 qwen3_moe qwen3_next qwen3_vl qwen3_vl_moe"),
+        ("qwen_3_5", "qwen3_5 qwen3_5_text qwen3_5_moe qwen3_5_moe_text"),
+        ("glm_4_7", "glm4_moe glm4_moe_lite glm_moe_dsa glm5_next glm5_next_text"),
+        ("deepseek_r1", "deepseek_v3"),
+        ("deepseek_v3_2", "deepseek_v32"),
+        ("deepseek_v4", "deepseek_v4"),
+        ("deepseek_v4_1", "deepseek_v41"),
+        ("minimax", "minimax_m2"),
+        ("minimax_m3", "minimax_m3 minimax_m3_vl"),
+        ("kimi", "kimi_k25"),
+        ("gemma_4", "gemma4 gemma4_text gemma4_unified"),
+    )
+    for model_type in model_types.split()
+}
+
+
+def _template_grammar_reasoning(
+    engine, prepared_prompt: tuple[str, list[int]]
+) -> tuple[str | None, str | None]:
+    parser = _TEMPLATE_GRAMMAR_PARSERS.get(engine.model_type)
+    if parser is None:
+        return None, None
+    prompt, token_ids = prepared_prompt[:2]
+    if parser == "minimax_m3":
+        if prompt.endswith("</mm:think>"):
+            return None, None
+        return parser, "enabled" if prompt.endswith("<mm:think>") else "auto"
+    if prompt_opens_thinking(engine.tokenizer, prompt, token_ids)[0]:
+        return parser, "enabled"
+    if parser == "gemma_4" and "<|think|>" in prompt:
+        return parser, "auto"
+    return None, None
+
+
+_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2", "muse_glimmer"})
 
 
 def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | None:
@@ -6400,6 +6518,7 @@ def _compile_with_structural_tag(
     fmt: dict,
     reasoning_parser: str,
     chat_template_kwargs: dict | None,
+    reasoning_mode: str | None = None,
     *,
     tools=None,
 ):
@@ -6439,7 +6558,16 @@ def _compile_with_structural_tag(
         return compile_mistral5_grammar(
             compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
-    if reasoning_parser == "minimax_m3":
+    if reasoning_parser == "muse_glimmer":
+        return compile_muse_glimmer_grammar(
+            compiler,
+            fmt,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            tools=tools,
+        )
+    if reasoning_mode is not None:
+        reasoning = reasoning_mode
+    elif reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
     else:
         reasoning = ct_kwargs.get("enable_thinking") is not False
@@ -6447,7 +6575,11 @@ def _compile_with_structural_tag(
     tag_dict = tag.model_dump()
     _allow_reasoning_opener(tag_dict)
     if fmt["type"] == "json_schema":
-        fmt = {**fmt, "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT}
+        fmt = {
+            **fmt,
+            "json_schema": fmt["json_schema"] or JSON_CONTAINER_SCHEMA,
+            "max_whitespace_cnt": _JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        }
     if reasoning_parser == "harmony":
         _end_harmony_final_on_stop(tag_dict)
     # Compiling the tag without the user grammar would leave the answer
@@ -6570,6 +6702,7 @@ def _compile_grammar_for_request(
     chat_template_kwargs=None,
     reasoning_parser=None,
     tools=None,
+    reasoning_mode: str | None = None,
 ):
     """Compile a grammar from structured_outputs or response_format.
 
@@ -6632,6 +6765,7 @@ def _compile_grammar_for_request(
                 fmt,
                 reasoning_parser,
                 chat_template_kwargs,
+                reasoning_mode,
                 tools=tools,
             )
         return _compile_bare_grammar(compiler, fmt)
@@ -7516,6 +7650,20 @@ async def stream_chat_completion(
                             continue
                         if not stream_tool_sequence_safe:
                             continue
+                        end = segment.start + len(segment.text)
+                        raw_start = thinking_parser.input_offset(segment.start)
+                        raw_end = thinking_parser.input_offset(end - 1) + 1
+                        raw = accumulated_text[raw_start:raw_end]
+                        if raw != segment.text and raw != mask_call_think_tags(
+                            raw,
+                            engine.tokenizer,
+                            kwargs.get("tools"),
+                            thinking_removed=(
+                                accumulated_text.find("<think>", 0, raw_start) >= 0
+                            ),
+                        ):
+                            stream_tool_sequence_safe = False
+                            continue
                         for tc in completed_calls:
                             index = len(streamed_tool_calls)
                             streamed_tool_calls.append(tc)
@@ -7652,8 +7800,10 @@ async def stream_chat_completion(
     elif has_tools:
         # Separate thinking from content, then parse tool calls from content
         # (falls back to thinking content for small models)
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            kwargs.get("tools"),
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
@@ -8273,8 +8423,10 @@ async def stream_anthropic_messages(
     elif kwargs.get("tools"):
         # Non-Harmony: separate thinking, then parse tool calls from content
         # (falls back to thinking content for small models)
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            kwargs.get("tools"),
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
@@ -8686,7 +8838,7 @@ async def create_anthropic_message(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
 
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
@@ -8751,6 +8903,7 @@ async def create_anthropic_message(
             # Claude Code sends no thinking field here for non-Claude model
             # names. Bound reasoning to its deadline, but do not turn it on.
             chat_kwargs["thinking_budget"] = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
+            chat_kwargs["max_tokens"] += _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
 
         if internal_tools and getattr(request.tool_choice, "type", None) == "none":
             chat_kwargs["uncallable_tools"] = internal_tools
@@ -8864,8 +9017,10 @@ async def create_anthropic_message(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                internal_tools,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
@@ -9316,7 +9471,7 @@ async def create_response(
     )
 
     load_start = time.perf_counter()
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
@@ -9438,7 +9593,12 @@ async def create_response(
 
         effective_tools = None if tools_disabled else openai_tools
         tools_for_template = (
-            convert_tools_for_template(effective_tools) if effective_tools else None
+            convert_tools_for_template(
+                effective_tools,
+                keep_strict=getattr(engine, "enforces_strict_tools", False),
+            )
+            if effective_tools
+            else None
         )
 
         # Handle text.format (structured output)
@@ -9477,12 +9637,15 @@ async def create_response(
                         engine, reasoning_parser
                     )
                     rf = ResponseFormat(**response_format)
-                    compiled_grammar = _compile_grammar_for_request(
+                    compile_grammar = partial(
+                        _compile_grammar_for_request,
                         engine,
                         response_format=rf,
                         chat_template_kwargs=merged_ct_kwargs or None,
-                        reasoning_parser=reasoning_parser,
                         tools=callable_tools or tools_for_template,
+                    )
+                    compiled_grammar = compile_grammar(
+                        reasoning_parser=reasoning_parser
                     )
                     if compiled_grammar is None:
                         response_format_warning = _response_format_warning_header(rf)
@@ -9601,6 +9764,15 @@ async def create_response(
 
         # Add compiled grammar for logit-level structured output.
         if compiled_grammar is not None:
+            if reasoning_parser is None:
+                reasoning_parser, reasoning_mode = _template_grammar_reasoning(
+                    engine, prepared_prompt
+                )
+                if reasoning_parser is not None:
+                    compiled_grammar = compile_grammar(
+                        reasoning_parser=reasoning_parser,
+                        reasoning_mode=reasoning_mode,
+                    )
             chat_kwargs["compiled_grammar"] = compiled_grammar
             if reasoning_parser and "thinking_budget" not in chat_kwargs:
                 default_budget = min(max_tokens // 2, 4096)
@@ -9730,8 +9902,10 @@ async def create_response(
 
             # Process output text
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                parser_tools,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
@@ -10302,8 +10476,10 @@ async def stream_responses_api(
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
         cleaned_text = ""
     elif has_tools:
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            parser_tools,
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )

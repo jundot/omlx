@@ -176,7 +176,7 @@ def quantize_paired_swiglu_activation(pair, weights, dtype, limit):
 # x as [B, ROW / D, L, D] (the native attention output) without a transposing copy.
 _ROPE_SOURCE = r"""
     const uint i = thread_position_in_grid.x * 8;
-    if (i >= uint(N)) return;
+    const uint L = ONE ? 1 : cosv_shape[0];
     uint src = i;
     if (HEADS_MAJOR) {
         const uint h = (i / D) % (ROW / D), l = (i / ROW) % L, b = i / (ROW * L);
@@ -219,7 +219,7 @@ _ROPE_SOURCE = r"""
 
 _ROPE_GROUPED_SOURCE = r"""
     const uint i = thread_position_in_grid.x * 8;
-    if (i >= uint(N)) return;
+    const uint L = ONE ? 1 : cosv_shape[0];
     const uint d = i % D;
     const uint g_row = (H / G) * D;
     const uint hg = (i / D) % (H / G);
@@ -289,10 +289,9 @@ def rope_activation(
             inputs=[x, cos, sin],
             template=[
                 ("T", x.dtype),
-                ("N", x.size),
                 ("D", dim),
                 ("RD", rd),
-                ("L", length),
+                ("ONE", length == 1),
                 ("H", heads),
                 ("G", groups),
                 ("INVERSE", bool(inverse)),
@@ -309,10 +308,9 @@ def rope_activation(
         inputs=[x, cos, sin],
         template=[
             ("T", x.dtype),
-            ("N", x.size),
             ("D", x.shape[-1]),
             ("RD", rd),
-            ("L", length),
+            ("ONE", length == 1),
             ("ROW", x.size // (x.shape[0] * length)),
             ("INVERSE", bool(inverse)),
             ("QUANT", bool(quantize)),

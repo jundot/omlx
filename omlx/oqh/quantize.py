@@ -66,6 +66,7 @@ def stored_basis(w: mx.array, ineg: np.ndarray, oneg: np.ndarray) -> mx.array:
 
 
 def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    h = h.astype(np.float64)
     d = np.diagonal(h).copy()
     dead = d <= 0
     if dead.all():
@@ -91,7 +92,7 @@ def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.nd
     k = grams.shape[-1]
     g = _rotate(grams.astype(mx.float32), ineg, rot_in_for(k))
     g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
-    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
+    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5)
     parts = list(_POOL.map(_factor, list(g)))
     u = np.stack([p[0] for p in parts])
     dead = np.stack([p[1] for p in parts])
@@ -242,6 +243,9 @@ class Engine:
 
     def pending_tiles(self) -> int:
         return sum(j.tiles for j in self.jobs)
+
+    def pending_bytes(self) -> int:
+        return sum(4 * j.e * j.k * (j.n + j.k) for j in self.jobs)
 
     def step(self) -> None:
         by_code: dict[str, list[Job]] = {}

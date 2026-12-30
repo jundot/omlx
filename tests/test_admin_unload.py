@@ -119,21 +119,32 @@ async def test_public_unload_of_active_model_aborts_requests_first():
 
 
 @pytest.mark.asyncio
-async def test_public_unload_rejects_a_model_that_is_still_loading():
+@pytest.mark.parametrize("route", ["public", "admin"])
+@pytest.mark.parametrize("engine", [None, object()])
+async def test_unload_rejects_a_model_that_is_still_loading(route, engine):
     entry = MagicMock()
-    entry.engine = object()
+    entry.engine = engine
     entry.is_loading = True
     pool = MagicMock()
     pool.get_entry.return_value = entry
     pool.request_unload = AsyncMock()
 
-    with (
-        patch.object(server._server_state, "engine_pool", pool),
-        pytest.raises(HTTPException) as exc_info,
-    ):
-        await server.unload_model("model-a", _=True)
+    if route == "public":
+        context = patch.object(server._server_state, "engine_pool", pool)
+        unload = server.unload_model
+        kwargs = {"_": True}
+    else:
+        context = patch.object(
+            admin_routes, "_get_engine_pool", return_value=pool
+        )
+        unload = admin_routes.unload_model
+        kwargs = {"is_admin": True}
+
+    with context, pytest.raises(HTTPException) as exc_info:
+        await unload("model-a", **kwargs)
 
     assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == "Model still loading: model-a"
     pool.request_unload.assert_not_awaited()
 
 

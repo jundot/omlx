@@ -15,6 +15,8 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from ..moe_verify_gather import ExpertReads
+from ..qwen35_verify_sdpa_split import ChainKVCache
+from . import kv_affine8
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import (
@@ -271,7 +273,11 @@ class MistralLarge5Model(nn.Module):
             mx.expand_dims(h, axis=-2),
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
-        if expert_batch_step:
+        if expert_batch_step and all(
+            hasattr(layer.mlp.switch_mlp, "prefill")
+            for layer in self.layers
+            if layer.spec.is_moe
+        ):
             return self._wide_prefill(streams, layer_caches, expert_batch_step)
 
         fa_mask: Any | None = None
@@ -391,6 +397,17 @@ class LanguageModel(nn.Module):
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)
+
+    def configure_kv_affine8(self, enabled: bool) -> None:
+        """Cache the trunk's sparse-attention K/V as 8-bit rows (``kv_affine8``)."""
+        if self.config.head_dim % kv_affine8.GROUP or (
+            self.config.v_head_dim % kv_affine8.GROUP
+        ):
+            raise ValueError("8-bit K/V rows need head dims that are multiples of 64")
+        self.config.kv_affine8 = enabled
+        for layer in self.model.layers:
+            if not layer.is_linear_attention:
+                layer.self_attn.kv_affine8 = enabled
 
     def get_mtp_module(self) -> MistralLarge5MTP | None:
         if self._omlx_mtp_decode_enabled and "mtp" in self:
@@ -591,6 +608,13 @@ class LanguageModel(nn.Module):
         return (logits, out_h) if return_hidden else logits
 
     mtp_forward._omlx_draft_candidates = True
+
+    def mtp_chain_caches(self, cache: list[KVCache]) -> list[ChainKVCache] | None:
+        """Return tails that keep draft-chain rows out of the head cache."""
+        indexer = self.mtp.layers[0].self_attn.indexer
+        if indexer is None or cache[0].offset < indexer.index_topk:
+            return None
+        return [ChainKVCache(c) for c in cache]
 
     def rollback_speculative_cache(
         self,

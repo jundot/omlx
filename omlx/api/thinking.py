@@ -11,6 +11,7 @@ their chain-of-thought reasoning in <think>...</think> tags.
 
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
@@ -363,6 +364,19 @@ class ThinkingParser:
         self._close_seen: bool = False
         self._thinking_accumulated: List[str] = []
         self._content_emitted: bool = False
+        self._fed_len = 0
+        self._content_len = 0
+        self._content_resumes: list[tuple[int, int]] = []
+
+    def input_offset(self, content_offset: int) -> int:
+        """Return where the character at ``content_offset`` was in the input."""
+        index = bisect_right(
+            self._content_resumes, content_offset, key=lambda resume: resume[0]
+        )
+        if not index:
+            return content_offset
+        content_start, input_start = self._content_resumes[index - 1]
+        return input_start + content_offset - content_start
 
     def feed(self, text: str) -> Tuple[str, str]:
         """Feed a text chunk, return (thinking_delta, content_delta).
@@ -376,6 +390,7 @@ class ThinkingParser:
         if not text:
             return ("", "")
 
+        self._fed_len += len(text)
         # Prepend any buffered partial tag content
         text = self._buffer + text
         self._buffer = ""
@@ -408,13 +423,13 @@ class ThinkingParser:
 
                 # Try to match </think>
                 if remaining.startswith(_CLOSE_TAG):
-                    self._close_thinking()
                     i += _CLOSE_LEN
+                    self._close_thinking(len(content_out), len(text) - i)
                     continue
 
                 if remaining.startswith(_HY3_CLOSE_TAG):
-                    self._close_thinking()
                     i += len(_HY3_CLOSE_TAG)
+                    self._close_thinking(len(content_out), len(text) - i)
                     continue
 
                 # Check if it could be a partial tag (not enough chars yet)
@@ -449,9 +464,13 @@ class ThinkingParser:
             self._thinking_accumulated.append(thinking_delta)
         if content_delta:
             self._content_emitted = True
+            self._content_len += len(content_delta)
         return (thinking_delta, content_delta)
 
-    def _close_thinking(self) -> None:
+    def _close_thinking(self, content_out_len: int, text_left: int) -> None:
+        self._content_resumes.append(
+            (self._content_len + content_out_len, self._fed_len - text_left)
+        )
         self._in_thinking = False
         self._close_seen = True
         if self._leading_only:
@@ -653,6 +672,10 @@ class ThinkingBudgetProcessor:
 
     def __call__(self, tokens, logits):
         """mlx-lm logits processor: (tokens, logits) -> logits."""
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            self._accepted_up_to = len(tokens)
+            return logits
+
         import mlx.core as mx
 
         # In new mlx-lm API, tokens is the full history list.
@@ -835,6 +858,8 @@ class ThinkingBudgetProcessor:
         """Whether the next ``positions`` calls leave every logit unchanged."""
         if self._forcing or self._waiting_utf8:
             return False
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            return True
         if self._done:
             # A re-entry into thinking restarts the count at zero.
             return positions < self._budget

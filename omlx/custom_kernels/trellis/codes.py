@@ -190,25 +190,38 @@ def threadgroup_centre(code: str, halves: bool) -> float:
     return CENTRE[code] + (0.0 if halves else 256.0)
 
 
-def group_to_threadgroup(code: str, row_stride: int, halves: bool) -> str:
+def group_to_threadgroup(
+    code: str, row_stride: int, halves: bool, looped: bool = False
+) -> str:
     """``group_store``: decode one group (or, with ``halves``, half of it chosen
     by ``h``) into threadgroup fp16 values, rows ``row_stride`` halves apart.
 
     A half group is stored as its bytes. A whole group is stored as
     ``256 + byte``, built from the fp16 bit pattern (exponent 2^8, the byte in
-    the top mantissa bits) without an integer conversion."""
+    the top mantissa bits) without an integer conversion. ``looped`` writes a whole
+    ``t3`` group in two passes of the same 8 quads."""
     if not halves:
         out = [
             "__attribute__((always_inline)) inline void group_store(uint pv, uint4 c, thread const uint* e, threadgroup half* o) {"
         ]
-        for ql in range(16):
+        if looped:
+            out.append("  uint w0 = pv, w1 = c.x, w2 = c.y, w3 = c.z;")
+            out.append("  #pragma clang loop unroll(disable)")
+            out.append(f"  for (int j = 0; j < 2; ++j, o += {2 * row_stride}) {{")
+        for ql in range(8 if looped else 16):
             f, i = ql >> 2, 4 * (ql & 3)
+            quad = quad_d(code, ql)
+            if looped:
+                for n, word in enumerate(("pv", "c.x", "c.y", "c.z")):
+                    quad = quad.replace(word, f"w{n}")
             out.append(
-                f"  {{ {quad_d(code, ql)} "
+                f"  {{ {quad} "
                 "const half2 l = as_type<half2>(((d << 2u) & 0x03FC03FCu) | 0x5C005C00u); "
                 "const half2 h = as_type<half2>(((d >> 6u) & 0x03FC03FCu) | 0x5C005C00u); "
                 f"*(threadgroup half4*)(o + {f} * {row_stride} + {i}) = half4(l.x, h.x, l.y, h.y); }}"
             )
+        if looped:
+            out.append("  w0 = c.z; w1 = c.w; w2 = e[0]; w3 = e[1]; }")
         out.append("}")
         return "\n".join(out)
     out = [
@@ -225,6 +238,21 @@ def group_to_threadgroup(code: str, row_stride: int, halves: bool) -> str:
                 "= half4(as_type<uchar4>(d)); }"
             )
     out.append("  }")
+    out.append("}")
+    return "\n".join(out)
+
+
+def group_to_bytes(code: str, row_stride: int) -> str:
+    """``group_store`` of a whole group as int8 values ``byte - 128``, rows
+    ``row_stride`` bytes apart."""
+    out = [
+        "__attribute__((always_inline)) inline void group_store(uint pv, uint4 c, thread const uint* e, threadgroup int8_t* o) {"
+    ]
+    for ql in range(16):
+        at = (ql >> 2) * row_stride + 4 * (ql & 3)
+        out.append(
+            f"  {{ {quad_d(code, ql)} *(threadgroup uint*)(o + {at}) = d ^ 0x80808080u; }}"
+        )
     out.append("}")
     return "\n".join(out)
 

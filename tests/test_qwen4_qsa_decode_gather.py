@@ -1125,11 +1125,13 @@ def test_a_few_prompt_rows_past_the_budget_attend_like_single_rows(rows):
     assert mx.array_equal(together, alone).item()
 
 
-def test_selected_blocks_match_a_stable_sort():
-    past, rows, blocks = 8190, 4, 2048
+@pytest.mark.parametrize("blocks, part", [(2048, 12288), (50001, 12288), (1024, 512)])
+def test_selected_blocks_match_a_stable_sort(monkeypatch, blocks, part):
+    monkeypatch.setattr(qsa_rows, "_PART_BLOCKS", part)
+    past, rows = blocks * RATIO - 2, 4
     queries = mx.random.normal((1, 4, rows, HEAD_DIM)).astype(mx.bfloat16)
     pooled = mx.random.normal((1, blocks, HEAD_DIM)).astype(mx.bfloat16)
-    pooled = pooled * (mx.arange(blocks)[:, None] % 7 == 0)
+    pooled = pooled * (mx.arange(blocks)[:, None] % (blocks // 292) == 0)
     selected = np.array(qsa_rows.select_blocks(queries, pooled, past, TOPK))
     scores = queries.astype(mx.float32) @ pooled[:, None].astype(mx.float32).mT
     scores = np.array(mx.maximum(scores, 0).sum(axis=1)[0])

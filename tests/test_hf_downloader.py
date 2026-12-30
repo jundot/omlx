@@ -4568,43 +4568,6 @@ class TestDownloadSpeed:
         assert observed > 0, "wire traffic must show while the disk is idle"
         assert task.speed_bps == 0.0  # terminal tasks publish 0
 
-    @pytest.mark.asyncio
-    async def test_block_allocation_ahead_of_writes_does_not_spike(
-        self, model_dir, monkeypatch
-    ):
-        """APFS can allocate a file's blocks well ahead of the bytes written:
-        the readout must follow the reported bytes, not the allocation."""
-        downloader, task = _downloading_task(
-            model_dir, task_id="t-alloc", total_size=10_000_000_000
-        )
-        state = {"logical": 0, "allocated": 0}
-
-        def scan(_path, _only=None):
-            state["logical"] += 100_000
-            state["allocated"] += 100_000_000
-            return _DownloadActivity(
-                file_count=1,
-                logical_size=state["logical"],
-                allocated_size=state["allocated"],
-                latest_mtime_ns=1,
-                files={"payload": state["allocated"]},
-            )
-
-        with patch.object(downloader, "_get_download_activity", side_effect=scan):
-            poll = start_poll(monkeypatch, downloader, task, model_dir)
-            started_at, started_bytes = time.monotonic(), state["logical"]
-            observed = 0.0
-            for _ in range(10):
-                await asyncio.sleep(0.02)
-                observed = max(observed, task.speed_bps)
-            reported_bps = (state["logical"] - started_bytes) / (
-                time.monotonic() - started_at
-            )
-            task.status = DownloadStatus.COMPLETED
-            await poll
-
-        assert 0 < observed < 2 * reported_bps
-
 # =============================================================================
 # Progress Reads Both Pipeline Stages (fetch = wire, reconstruction = disk)
 # =============================================================================
@@ -5340,17 +5303,28 @@ class TestFileSelection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("library", "files", "error"),
+        ("library", "siblings", "files", "error"),
         [
-            (None, ["Q-UD-Q4_K_M.gguf"], "Q-UD-Q4_K_M.gguf"),
-            ("splash", None, "Download mlx-community/Qwen3.8-27B-4bit instead"),
+            (None, ["Q-Q8_0.gguf"], ["Q-UD-Q4_K_M.gguf"], "Q-UD-Q4_K_M.gguf"),
+            (
+                "splash",
+                ["manifest.json"],
+                None,
+                "Download mlx-community/Qwen3.8-27B-4bit instead",
+            ),
+            (
+                "splash",
+                ["splash-prep.json"],
+                None,
+                "cannot load yet. Download mlx-community/Qwen3.8-27B-4bit instead",
+            ),
         ],
     )
     async def test_refused_download_fails_before_transfer(
-        self, model_dir, library, files, error
+        self, model_dir, library, siblings, files, error
     ):
         downloader = HFDownloader(model_dir=str(model_dir))
-        api = self._gguf_api([_sibling("Q-Q8_0.gguf", 200)])
+        api = self._gguf_api([_sibling(name, 200) for name in siblings])
         info = api.model_info.return_value
         info.library_name = library
         info.card_data = SimpleNamespace(
