@@ -246,4 +246,5 @@ def test_muse_glimmer_later_turn_encodes_only_the_new_image(cache, monkeypatch):
     assert processed == [(8, 4), (4, 8), (8, 8)]
     assert mx.allclose(embeds, uncached[1], atol=1e-3).item()
     first_patches = [i + 1 for i, token in enumerate(token_ids) if token == 8]
-    assert key_ranges == list(zip(first_patches, image_hash_prefixes(images)))
+    keys = [f"{h}:max_image_tokens=4096" for h in image_hash_prefixes(images)]
+    assert key_ranges == list(zip(first_patches, keys))
