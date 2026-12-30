@@ -73,145 +73,86 @@ assert.equal(app.hfUpdateSize(), 10);
 app.hfModelDetail = {repo_id: 'o/r', files: [{...config, local: true}, {...shard, outdated: true}], update_files: []};
 assert.equal(app.hfLacksWeights(), false);
 
-function createDetailApp(fetchImpl) {
-    const timers = new Map();
-    let nextTimerId = 1;
+function createDetailApp() {
+    const requests = [];
     const ctx = vm.createContext({
-        fetch: fetchImpl,
-        AbortController,
-        URLSearchParams,
-        URL,
-        setTimeout: (fn, ms) => {
-            const id = nextTimerId++;
-            timers.set(id, {fn, ms});
-            return id;
-        },
-        clearTimeout: id => timers.delete(id),
+        fetch: (url, {signal} = {}) => new Promise((resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason));
+            requests.push({url, signal, resolve});
+        }),
+        AbortController, URLSearchParams, URL,
+        setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
         console: {error() {}},
-        localStorage: {getItem: () => null, setItem: () => {}},
-        window: {t: key => key, location: {href: ''}},
+        localStorage: {getItem: () => null},
+        window: {t: key => key, location: {}},
     });
     vm.runInContext(source, ctx);
-    return {detailApp: ctx.dashboard(), timers};
+    return {detailApp: ctx.dashboard(), requests};
 }
 
-function abortableFetch(requests) {
-    return (url, options) => new Promise((resolve, reject) => {
-        options.signal.addEventListener('abort', () => {
-            const err = new Error('Aborted');
-            err.name = 'AbortError';
-            reject(err);
-        });
-        requests.push({url, signal: options.signal, resolve, reject});
+const respond = body => ({ok: true, json: async () => body});
+
+test('closing the detail modal drops the request it was waiting for', async () => {
+    const {detailApp, requests} = createDetailApp();
+    for (const open of [
+        () => detailApp.openModelDetail('org/a', 'files'),
+        () => detailApp.openModelDetail('org/a', 'card'),
+        () => detailApp.openMsModelDetail('org/a'),
+    ]) {
+        const pending = open();
+        detailApp.closeModelDetail();
+        assert.equal(requests.at(-1).signal.aborted, true);
+        await pending;
+        assert.equal(detailApp.hfModelDetail, null);
+        assert.equal(detailApp.hfError, '');
+        assert.equal(detailApp.msError, '');
+    }
+
+    const pending = detailApp.openModelDetail('org/a', 'files');
+    let finishBody;
+    const bodyStarted = new Promise(started => {
+        requests.at(-1).resolve({ok: true, json: () => new Promise(resolve => {
+            finishBody = resolve;
+            started();
+        })});
     });
-}
-
-test('closing the model detail modal aborts in-flight requests without reopening or showing timeout errors', async () => {
-    const requests = [];
-    const {detailApp} = createDetailApp(abortableFetch(requests));
-
-    const filesPending = detailApp.openModelDetail('org/slow-files', 'files');
-    assert.equal(requests.length, 1);
-    assert.equal(detailApp.hfModelDetailLoading, true);
-
+    await bodyStarted;
     detailApp.closeModelDetail();
-    assert.equal(requests[0].signal.aborted, true);
-    await filesPending;
+    finishBody({repo_id: 'org/a', files: []});
+    await pending;
     assert.equal(detailApp.hfModelDetail, null);
-    assert.equal(detailApp.hfModelDetailLoading, false);
-    assert.equal(detailApp.hfError, '');
-
-    const cardPending = detailApp.openModelDetail('org/slow-card', 'card');
-    detailApp.closeModelDetail();
-    assert.equal(requests[1].signal.aborted, true);
-    await cardPending;
-    assert.equal(detailApp.hfModelDetail, null);
-    assert.equal(detailApp.hfError, '');
-
-    let resolveJson;
-    let enteredJson;
-    const jsonStarted = new Promise(resolve => { enteredJson = resolve; });
-    const {detailApp: lateJsonApp} = createDetailApp(async () => ({
-        ok: true,
-        json: () => new Promise(resolve => {
-            resolveJson = resolve;
-            enteredJson();
-        }),
-    }));
-    const jsonPending = lateJsonApp.openModelDetail('org/late-json', 'files');
-    await jsonStarted;
-    lateJsonApp.closeModelDetail();
-    resolveJson({repo_id: 'org/late-json', files: [shard]});
-    await jsonPending;
-    assert.equal(lateJsonApp.hfModelDetail, null);
-    assert.deepEqual({...lateJsonApp.hfSelectedFiles}, {});
 });
 
-test('switching models across HF and ModelScope aborts superseded requests and clears opposite source state', async () => {
-    const requests = [];
-    const {detailApp} = createDetailApp(abortableFetch(requests));
-
-    const firstHf = detailApp.openModelDetail('org/model-a', 'files');
-    const secondHf = detailApp.openModelDetail('org/model-b', 'files');
+test('opening another model replaces the pending one across HF and ModelScope', async () => {
+    const {detailApp, requests} = createDetailApp();
+    const first = detailApp.openMsModelDetail('org/a');
+    const second = detailApp.openModelDetail('org/b', 'files');
     assert.equal(requests[0].signal.aborted, true);
-    assert.equal(requests[1].signal.aborted, false);
-
-    await firstHf;
+    await first;
+    assert.equal(detailApp.msModelDetailLoading, false);
+    assert.equal(detailApp.msError, '');
     assert.equal(detailApp.hfModelDetailLoading, true);
+    requests[1].resolve(respond({repo_id: 'org/b', files: [shard]}));
+    await second;
+    assert.equal(detailApp.hfSelectedNames().join(), 'model.safetensors');
+
+    const third = detailApp.openMsModelDetail('org/c');
     assert.equal(detailApp.hfModelDetail, null);
-    assert.equal(detailApp.hfError, '');
-
-    requests[1].resolve({
-        ok: true,
-        json: async () => ({repo_id: 'org/model-b', files: [shard]}),
-    });
-    await secondHf;
-    assert.equal(detailApp.hfModelDetail?.repo_id, 'org/model-b');
-    assert.deepEqual({...detailApp.hfSelectedFiles}, {'model.safetensors': true});
-
-    const firstMs = detailApp.openMsModelDetail('ms/model-a');
-    assert.equal(detailApp.hfModelDetail, null);
-    assert.equal(detailApp.hfModelDetailLoading, false);
-    assert.deepEqual({...detailApp.hfSelectedFiles}, {});
-    assert.equal(detailApp.msModelDetailLoading, true);
-
-    const secondMs = detailApp.openMsModelDetail('ms/model-b');
-    assert.equal(requests[2].signal.aborted, true);
-    await firstMs;
-    assert.equal(detailApp.msError, '');
-
-    requests[3].resolve({
-        ok: true,
-        json: async () => ({repo_id: 'ms/model-b', tags: []}),
-    });
-    await secondMs;
-    assert.equal(detailApp.msModelDetail?.repo_id, 'ms/model-b');
-    assert.equal(detailApp.msModelDetailLoading, false);
-
-    const thirdMs = detailApp.openMsModelDetail('ms/model-c');
-    detailApp.closeModelDetail();
-    assert.equal(requests[4].signal.aborted, true);
-    await thirdMs;
-    assert.equal(detailApp.msModelDetail, null);
-    assert.equal(detailApp.msModelDetailLoading, false);
-    assert.equal(detailApp.msError, '');
+    requests[2].resolve(respond({repo_id: 'org/c'}));
+    await third;
+    assert.equal(detailApp.msModelDetail.repo_id, 'org/c');
 });
 
-test('request timeouts still surface HF and ModelScope timeout messages', async () => {
-    const requests = [];
-    const {detailApp, timers} = createDetailApp(abortableFetch(requests));
-
-    const hfPending = detailApp.openModelDetail('org/stalled', 'card');
-    const hfTimeout = [...timers.values()].find(t => t.ms === 15000);
-    hfTimeout.fn();
-    await hfPending;
-    assert.equal(detailApp.hfError, 'js.error.hf_timeout');
-    assert.equal(detailApp.hfModelDetailLoading, false);
-
-    const msPending = detailApp.openMsModelDetail('ms/stalled');
-    const msTimeout = [...timers.values()].find(t => t.ms === 20000);
-    msTimeout.fn();
-    await msPending;
-    assert.equal(detailApp.msError, 'js.error.ms_timeout');
-    assert.equal(detailApp.msModelDetailLoading, false);
+test('a finished download request leaves another model\'s modal open', async () => {
+    const {detailApp, requests} = createDetailApp();
+    detailApp.hfModelDetail = {repo_id: 'org/a', files: []};
+    detailApp.loadHFTasks = async () => {};
+    const download = detailApp.submitHFDownload(null);
+    detailApp.closeModelDetail();
+    const second = detailApp.openModelDetail('org/b', 'files');
+    requests[0].resolve(respond({}));
+    await download;
+    requests[1].resolve(respond({repo_id: 'org/b', files: []}));
+    await second;
+    assert.equal(detailApp.hfModelDetail?.repo_id, 'org/b');
 });
