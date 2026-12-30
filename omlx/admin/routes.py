@@ -885,6 +885,7 @@ class GlobalSettingsRequest(BaseModel):
     ssd_cache_dir: str | None = None
     ssd_cache_max_size: str | None = None
     hot_cache_only: bool | None = None
+    cache_compression: bool | None = None
     hot_cache_write_through: bool | None = None
     ane_compile_cache: bool | None = None
     gdn_snapshot_storage: str | None = None
@@ -1719,6 +1720,9 @@ async def _apply_cache_settings_runtime(
     # These settings all affect objects constructed with each scheduler. Keep
     # the pool template synchronized before unloading existing engines.
     pool._scheduler_config.hot_cache_only = global_settings.cache.hot_cache_only
+    pool._scheduler_config.cache_compression = (
+        global_settings.cache.cache_compression
+    )
     pool._scheduler_config.hot_cache_write_through = (
         global_settings.cache.hot_cache_write_through
     )
@@ -5402,6 +5406,7 @@ def _global_settings_response(global_settings):
             "ssd_cache_max_size": global_settings.cache.ssd_cache_max_size,
             "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(Path(cache_dir)),
             "hot_cache_only": global_settings.cache.hot_cache_only,
+            "cache_compression": global_settings.cache.cache_compression,
             "hot_cache_write_through": global_settings.cache.hot_cache_write_through,
             "ane_compile_cache": global_settings.cache.ane_compile_cache,
             "gdn_snapshot_storage": global_settings.cache.get_gdn_snapshot_storage(),
@@ -6124,6 +6129,10 @@ async def update_global_settings(
     if request.hot_cache_only is not None:
         if request.hot_cache_only != global_settings.cache.hot_cache_only:
             global_settings.cache.hot_cache_only = request.hot_cache_only
+            cache_changed = True
+    if request.cache_compression is not None:
+        if request.cache_compression != global_settings.cache.cache_compression:
+            global_settings.cache.cache_compression = request.cache_compression
             cache_changed = True
     if request.hot_cache_write_through is not None:
         if (

@@ -353,6 +353,17 @@ private struct CacheSection: View {
                 RowSwitch(isOn: $vm.cacheEnabled)
             }
             Row(
+                label: String(localized: "performance.cache.compression",
+                              defaultValue: "Lossless Cache Compression",
+                              comment: "Row label for the cache compression toggle"),
+                sublabel: String(localized: "performance.cache.compression.sub",
+                                 defaultValue: "Compresses the stored cache. Writes about 15–30% less to the SSD and fits more in the hot cache, but loading a cached prompt takes about 0.1–0.2 s longer per GB.",
+                                 comment: "Sublabel for the cache compression toggle")
+            ) {
+                RowSwitch(isOn: $vm.cacheCompression)
+                    .disabled(!vm.cacheEnabled)
+            }
+            Row(
                 label: String(localized: "performance.cache.hot_only",
                               defaultValue: "Hot Cache Only",
                               comment: "Row label for the hot cache only toggle"),

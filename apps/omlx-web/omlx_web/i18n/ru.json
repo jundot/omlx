@@ -757,6 +757,8 @@
   "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.cache.section_label": "Кэш",
   "settings.cache.enabled": "Кэш включен",
+  "settings.cache.compression": "Сжатие кэша без потерь",
+  "settings.cache.compression_hint": "Сжимает сохранённый кэш. На SSD записывается примерно на 15–30% меньше, и в горячий кэш помещается больше, но загрузка кэшированного промпта занимает примерно на 0,1–0,2 с дольше на каждый ГБ.",
   "settings.cache.hot_cache_only": "Только горячий кэш",
   "settings.cache.hot_cache_only_hint": "Храните KV-кэш только в RAM. Без записи на SSD, кэш очищается при перезагрузке.",
   "settings.cache.ssd_directory": "Каталог SSD-кэша",

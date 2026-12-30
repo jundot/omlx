@@ -22522,6 +22522,78 @@
         }
       }
     },
+    "performance.cache.compression" : {
+      "comment" : "Row label for the cache compression toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verlustfreie Cache-Komprimierung"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lossless Cache Compression"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compressione cache senza perdita"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сжатие кэша без потерь"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无损缓存压缩"
+          }
+        }
+      }
+    },
+    "performance.cache.compression.sub" : {
+      "comment" : "Sublabel for the cache compression toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Komprimiert den gespeicherten Cache. Schreibt etwa 15–30 % weniger auf die SSD und bringt mehr im Hot-Cache unter, aber das Laden eines gecachten Prompts dauert pro GB etwa 0,1–0,2 s länger."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compresses the stored cache. Writes about 15–30% less to the SSD and fits more in the hot cache, but loading a cached prompt takes about 0.1–0.2 s longer per GB."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comprime la cache salvata. Scrive circa il 15–30% in meno sull'SSD e la cache hot contiene di più, ma il caricamento di un prompt in cache richiede circa 0,1–0,2 s in più per GB."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сжимает сохранённый кэш. На SSD записывается примерно на 15–30% меньше, и в горячий кэш помещается больше, но загрузка кэшированного промпта занимает примерно на 0,1–0,2 с дольше на каждый ГБ."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "压缩已存储的缓存。SSD 写入量减少约 15–30%，热缓存也能容纳更多内容，但加载已缓存的提示词时每 GB 约多花 0.1–0.2 秒。"
+          }
+        }
+      }
+    },
     "performance.cache.enabled" : {
       "comment" : "Row label for the master cache enable toggle",
       "extractionState" : "manual",
