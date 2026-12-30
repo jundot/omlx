@@ -802,3 +802,85 @@ def test_non_batchable_model_never_reports_continuous_batching_active():
         assert batching["enabled"] is True
         assert batching["active"] is False
         assert "sequentially" in batching["reason"]
+
+
+def test_performance_worker_weight_bank_count_exceeds_slc_and_caps_small_widths():
+    from omlx.cluster.performance_worker import (
+        _DEFAULT_MATRIX_WIDTH,
+        _DEFAULT_WORKING_SET_BYTES,
+        _MAX_WEIGHT_BANKS,
+        _weight_bank_count,
+        build_parser,
+    )
+
+    defaults = build_parser().parse_args([])
+    assert defaults.matrix_width == _DEFAULT_MATRIX_WIDTH
+    assert defaults.working_set_bytes == _DEFAULT_WORKING_SET_BYTES
+    # 4096x4096 fp16 = 32 MiB per bank -> 8 banks = 256 MiB (> Apple Silicon SLC).
+    assert _weight_bank_count(4096, 256 * 1024**2) == 8
+    assert _weight_bank_count(2048, 256 * 1024**2) == 32
+    assert _weight_bank_count(4096, 0) == 1
+    assert _weight_bank_count(128, 256 * 1024**2) == _MAX_WEIGHT_BANKS
+    # Floor division guarantees allocated weights never exceed the requested cap.
+    banks_8191 = _weight_bank_count(8191, 1024**3)
+    assert banks_8191 * 8191 * 8191 * 2 <= 1024**3
+    # Positive budgets smaller than one matrix must fail rather than exceed the cap.
+    with pytest.raises(ValueError, match="smaller than one"):
+        _weight_bank_count(8192, 1024**2)
+
+
+def test_performance_worker_main_rejects_budget_smaller_than_one_matrix():
+    from omlx.cluster import performance_worker
+
+    with pytest.raises(SystemExit, match="single-matrix mode"):
+        performance_worker.main(
+            ["--matrix-width", "8192", "--working-set-bytes", str(1024**2)]
+        )
+
+
+def test_performance_worker_weight_rate_clears_cache_on_eval_failure(monkeypatch):
+    from omlx.cluster import performance_worker
+
+    cleared = []
+
+    def boom(_mx, _value):
+        raise RuntimeError("simulated eval failure")
+
+    monkeypatch.setattr(performance_worker, "_evaluate", boom)
+    monkeypatch.setattr(mx, "clear_cache", lambda: cleared.append(True))
+
+    with pytest.raises(RuntimeError, match="simulated eval failure"):
+        performance_worker._weight_rate(
+            mx, rows=1, width=128, warmup=0, iterations=1, working_set_bytes=128 * 128 * 2
+        )
+    assert cleared == [True]
+
+
+def test_performance_worker_weight_rate_materializes_bank_and_clears_cache(monkeypatch):
+    from omlx.cluster import performance_worker
+
+    eval_batches = []
+    cleared = []
+
+    monkeypatch.setattr(
+        performance_worker,
+        "_evaluate",
+        lambda _mx, value: eval_batches.append(value),
+    )
+    monkeypatch.setattr(mx, "clear_cache", lambda: cleared.append(True))
+
+    rate = performance_worker._weight_rate(
+        mx,
+        rows=1,
+        width=128,
+        warmup=0,
+        iterations=2,
+        working_set_bytes=128 * 128 * 2 * 4,
+    )
+    assert rate > 0
+    # 1 pre-timing materialization (4 weights + 1 input) + 2 timed iterations (4 outputs each).
+    assert len(eval_batches) == 3
+    assert len(eval_batches[0]) == 5
+    assert len(eval_batches[1]) == 4
+    assert len(eval_batches[2]) == 4
+    assert cleared == [True]
