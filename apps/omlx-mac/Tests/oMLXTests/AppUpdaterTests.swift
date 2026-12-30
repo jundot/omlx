@@ -86,6 +86,78 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: dest), payload)
     }
 
+    func testProgressIsReportedWhenContentLengthIsMissing() async throws {
+        let payload = Data((0..<400_000).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+        UnknownLengthStubProtocol.payload = payload
+        UnknownLengthStubProtocol.requests = []
+        UnknownLengthStubProtocol.chunkSize = 100_000
+        UnknownLengthStubProtocol.truncatesFirstResponseAt = nil
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UnknownLengthStubProtocol.self]
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-update-test-\(UUID().uuidString).dmg")
+        defer { try? FileManager.default.removeItem(at: dest) }
+
+        let recorder = ProgressRecorder()
+        let updater = AppUpdater(
+            dmgURL: URL(string: "https://stub.test/oMLX.dmg")!,
+            version: "9.9.9",
+            expectedSize: Int64(payload.count),
+            allowsMeteredNetwork: true,
+            onProgress: { step in
+                if case .downloading(let pct, let received, let total) = step {
+                    recorder.record((pct, received, total))
+                }
+            },
+            onError: { error in XCTFail("unexpected error: \(error)") },
+            onReady: {}
+        )
+
+        try await updater.downloadDMG(to: dest, configuration: config)
+        let progress = await recorder.waitForCount(4)
+
+        XCTAssertEqual(UnknownLengthStubProtocol.requests.count, 1)
+        XCTAssertEqual(progress.map(\.0), [25, 50, 75, 100])
+        XCTAssertEqual(progress.last?.1, Int64(payload.count))
+        XCTAssertEqual(progress.last?.2, Int64(payload.count))
+        XCTAssertEqual(try Data(contentsOf: dest), payload)
+    }
+
+    func testProgressIsReportedOnResumedResponseWithContentRange() async throws {
+        let payload = Data((0..<600_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        UnknownLengthStubProtocol.payload = payload
+        UnknownLengthStubProtocol.requests = []
+        UnknownLengthStubProtocol.chunkSize = 100_000
+        UnknownLengthStubProtocol.truncatesFirstResponseAt = 250_000
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UnknownLengthStubProtocol.self]
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-update-test-\(UUID().uuidString).dmg")
+        defer { try? FileManager.default.removeItem(at: dest) }
+
+        let recorder = ProgressRecorder()
+        let updater = AppUpdater(
+            dmgURL: URL(string: "https://stub.test/oMLX.dmg")!,
+            version: "9.9.9",
+            allowsMeteredNetwork: true,
+            onProgress: { step in
+                if case .downloading(let pct, let received, let total) = step {
+                    recorder.record((pct, received, total))
+                }
+            },
+            onError: { error in XCTFail("unexpected error: \(error)") },
+            onReady: {}
+        )
+
+        try await updater.downloadDMG(to: dest, configuration: config)
+        let progress = await recorder.waitForCount(4)
+
+        XCTAssertEqual(UnknownLengthStubProtocol.requests, [nil, "bytes=250000-"])
+        XCTAssertEqual(progress.map(\.0), [58, 75, 91, 100])
+        XCTAssertEqual(progress.last?.2, Int64(payload.count))
+        XCTAssertEqual(try Data(contentsOf: dest), payload)
+    }
+
     // MARK: - Staged-app signature verification
 
     /// Builds a minimal .app bundle (plist + tiny executable) at path.
@@ -209,5 +281,70 @@ private final class RangeStubProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Self.ranges.count == 1 ? body.prefix(250_000) : body)
         client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+private final class ProgressRecorder {
+    private var entries: [(Int, Int64, Int64)] = []
+
+    func record(_ entry: (Int, Int64, Int64)) {
+        entries.append(entry)
+    }
+
+    func waitForCount(_ count: Int) async -> [(Int, Int64, Int64)] {
+        for _ in 0..<200 where entries.count < count {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        return entries
+    }
+}
+
+/// Serves a chunked body with no `Content-Length` header, so
+/// `URLResponse.expectedContentLength` is `NSURLResponseUnknownLength` (-1).
+private final class UnknownLengthStubProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var payload = Data()
+    nonisolated(unsafe) static var requests: [String?] = []
+    nonisolated(unsafe) static var chunkSize = 100_000
+    nonisolated(unsafe) static var truncatesFirstResponseAt: Int?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let range = request.value(forHTTPHeaderField: "Range")
+        Self.requests.append(range)
+        let isFirst = Self.requests.count == 1
+        let start = range.flatMap { Int($0.dropFirst(6).dropLast()) } ?? 0
+        let body = Self.payload[start...]
+        let limit = isFirst ? (Self.truncatesFirstResponseAt ?? body.count) : body.count
+        let delivered = Data(body.prefix(limit))
+        let statusCode = start > 0 ? 206 : 200
+        var headers = ["ETag": "\"v1\""]
+        if statusCode == 206 {
+            headers["Content-Range"] = "bytes \(start)-\(start + delivered.count - 1)/\(Self.payload.count)"
+        }
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        DispatchQueue.global().async {
+            var offset = 0
+            while offset < delivered.count {
+                let end = min(offset + Self.chunkSize, delivered.count)
+                self.client?.urlProtocol(self, didLoad: delivered[offset..<end])
+                offset = end
+                usleep(2000)
+            }
+            if isFirst, Self.truncatesFirstResponseAt != nil {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            } else {
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+        }
     }
 }
