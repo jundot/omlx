@@ -96,6 +96,7 @@ from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
+    grow_kv_capacity,
     take_early_kv_growth,
 )
 from .prefill.packed import (
@@ -1916,21 +1917,6 @@ def _reserved_spare_bytes(caches: Any, tokens: int | None = None) -> int:
             hook = getattr(c, "prefill_spare_bytes", None)
             spare += int(hook()) if callable(hook) else 0
     return spare
-
-
-def _grow_kv_capacity(cache_obj: Any, capacity: int) -> list[mx.array]:
-    """Move a plain KV cache into buffers of ``capacity`` tokens."""
-    offset = cache_obj.offset
-    grown = []
-    for name in ("keys", "values"):
-        old = getattr(cache_obj, name)
-        # Writing into a fresh zeros buffer reuses it in place, so the grow
-        # allocates one buffer per array instead of a pad plus a concat.
-        new = mx.zeros((*old.shape[:2], capacity, old.shape[3]), dtype=old.dtype)
-        new[..., :offset, :] = old[..., :offset, :]
-        setattr(cache_obj, name, new)
-        grown.append(new)
-    return grown
 
 
 # Holds the restored TurboQuant cache on the dense layer that replaces it
@@ -6504,7 +6490,7 @@ class Scheduler:
         with mx.stream(self._stream):
             for c, capacity in plans:
                 if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
-                    mx.eval(_grow_kv_capacity(c, capacity))
+                    mx.eval(grow_kv_capacity(c, capacity))
                 else:
                     mx.eval(c.reserve_prefill_capacity(capacity))
                 # Return each replaced buffer before growing the next cache,
