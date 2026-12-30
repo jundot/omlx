@@ -172,6 +172,26 @@ class _OnMPS:
         record_mps_memory()
 
 
+def _config_hidden_size(config) -> int:
+    # Composite configs (e.g. Mistral3Config) declare the width only on
+    # text_config; fail loudly when neither place has one.
+    hidden_size = getattr(config, "hidden_size", None)
+    if hidden_size is not None:
+        return hidden_size
+    text_config = getattr(config, "text_config", None)
+    hidden_size = (
+        text_config.get("hidden_size")
+        if isinstance(text_config, dict)
+        else getattr(text_config, "hidden_size", None)
+    )
+    if hidden_size is not None:
+        return hidden_size
+    raise AttributeError(
+        "model config declares no hidden_size (checked the top-level "
+        "config and its text_config)"
+    )
+
+
 class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
     """Embedding model served by Hugging Face Transformers on PyTorch MPS.
 
@@ -190,7 +210,7 @@ class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
         head = torch.nn.Sequential(*_dense_modules(Path(self.model_name)))
         self.model = _load_on_mps(AutoModel, self.model_name, self.trust_remote_code)
         self._head = head.to("mps")
-        self._hidden_size = self.model.config.hidden_size
+        self._hidden_size = _config_hidden_size(self.model.config)
         self._loaded = True
         logger.info(
             "Embedding model loaded via Transformers: %s (dtype=%s, pooling=%s, "
