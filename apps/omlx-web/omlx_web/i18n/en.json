@@ -1572,7 +1572,7 @@
   "modal.model_settings.hot_cache_max_gb": "Hot Cache Limit (GB)",
   "modal.model_settings.hot_cache_max_gb_hint": "Memory for this model's cached prefixes. Empty = the global default, 0 = off.",
   "modal.model_settings.keep_hot_cache_on_unload": "Keep Hot Cache When Unloaded",
-  "modal.model_settings.keep_hot_cache_on_unload_hint": "Keeps this model's cached prefixes in memory after it unloads, so the next load starts warm. Memory pressure frees them first.",
+  "modal.model_settings.keep_hot_cache_on_unload_hint": "Keeps this model's cached prefixes in memory after it unloads, so the next load starts warm. They are freed when memory runs low.",
   "modal.model_settings.chat_template_kwargs": "Chat Template Kwargs",
   "modal.model_settings.chat_template_kwargs_hint": "Parameters passed to chat template",
   "modal.model_settings.add_kwarg": "+ Add",

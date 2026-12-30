@@ -1572,7 +1572,7 @@
   "modal.model_settings.hot_cache_max_gb": "Limite cache hot (GB)",
   "modal.model_settings.hot_cache_max_gb_hint": "Memoria per i prefissi in cache di questo modello. Vuoto = valore globale predefinito, 0 = disattivata.",
   "modal.model_settings.keep_hot_cache_on_unload": "Conserva la cache hot dopo lo scaricamento",
-  "modal.model_settings.keep_hot_cache_on_unload_hint": "Mantiene in memoria i prefissi in cache di questo modello dopo lo scaricamento, così il caricamento successivo parte con la cache pronta. In caso di memoria insufficiente vengono liberati per primi.",
+  "modal.model_settings.keep_hot_cache_on_unload_hint": "Mantiene in memoria i prefissi in cache di questo modello dopo lo scaricamento, così il caricamento successivo parte con la cache pronta. In caso di memoria insufficiente vengono liberati.",
   "modal.model_settings.chat_template_kwargs": "Kwargs del template di chat",
   "modal.model_settings.chat_template_kwargs_hint": "Parametri passati al template di chat",
   "modal.model_settings.add_kwarg": "+ Aggiungi",

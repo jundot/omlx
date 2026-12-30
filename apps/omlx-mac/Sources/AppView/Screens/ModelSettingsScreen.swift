@@ -1832,7 +1832,7 @@ private struct MemorySavingSection: View {
                                   defaultValue: "Keep Hot Cache When Unloaded",
                                   comment: "Row label for the toggle that keeps a model's hot cache after it unloads"),
                     sublabel: String(localized: "settings.memory.keep_hot_cache.sub",
-                                     defaultValue: "Keeps cached prefixes in memory after an unload, so the next load starts warm. Memory pressure frees them first.",
+                                     defaultValue: "Keeps cached prefixes in memory after an unload, so the next load starts warm. They are freed when memory runs low.",
                                      comment: "Sublabel for the keep hot cache toggle")) {
                     RowSwitch(isOn: vm.bind($vm.keepHotCacheOnUnload, save: {
                         Task { await vm.save(.keepHotCacheOnUnload, client: client) }

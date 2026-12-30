@@ -44148,31 +44148,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Das Hot-Cache-Limit muss 0 GB oder mehr betragen oder leer sein."
+            "value" : "Die Hot-Cache-Größe muss 0 GB oder mehr betragen oder leer sein."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hot Cache Limit must be 0 or more GB, or empty."
+            "value" : "Hot Cache Size must be 0 or more GB, or empty."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il limite della cache hot deve essere pari o superiore a 0 GB, oppure vuoto."
+            "value" : "La dimensione della cache hot deve essere pari o superiore a 0 GB, oppure vuota."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Лимит горячего кэша должен быть не меньше 0 ГБ или пустым."
+            "value" : "Размер горячего кэша должен быть не меньше 0 ГБ или пустым."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "热缓存限制必须为 0 GB 或更大，或留空。"
+            "value" : "热缓存大小必须为 0 GB 或更大，或留空。"
           }
         }
       }
@@ -44220,31 +44220,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Behält gecachte Präfixe nach dem Entladen im Arbeitsspeicher, sodass das nächste Laden mit gefülltem Cache beginnt. Bei Speicherdruck werden sie zuerst freigegeben."
+            "value" : "Behält gecachte Präfixe nach dem Entladen im Arbeitsspeicher, sodass das nächste Laden mit gefülltem Cache beginnt. Bei Speicherdruck werden sie freigegeben."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keeps cached prefixes in memory after an unload, so the next load starts warm. Memory pressure frees them first."
+            "value" : "Keeps cached prefixes in memory after an unload, so the next load starts warm. They are freed when memory runs low."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mantiene in memoria i prefissi in cache dopo lo scaricamento, così il caricamento successivo parte con la cache pronta. In caso di memoria insufficiente vengono liberati per primi."
+            "value" : "Mantiene in memoria i prefissi in cache dopo lo scaricamento, così il caricamento successivo parte con la cache pronta. In caso di memoria insufficiente vengono liberati."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Оставляет кэшированные префиксы в памяти после выгрузки, чтобы следующая загрузка началась с готовым кэшем. При нехватке памяти они освобождаются первыми."
+            "value" : "Оставляет кэшированные префиксы в памяти после выгрузки, чтобы следующая загрузка началась с готовым кэшем. При нехватке памяти они освобождаются."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "卸载后仍在内存中保留已缓存的前缀，下次加载即可直接使用。内存紧张时会最先释放。"
+            "value" : "卸载后仍在内存中保留已缓存的前缀，下次加载即可直接使用。内存紧张时会释放。"
           }
         }
       }

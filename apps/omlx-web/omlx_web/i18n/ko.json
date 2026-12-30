@@ -1572,7 +1572,7 @@
   "modal.model_settings.hot_cache_max_gb": "Hot cache 한도 (GB)",
   "modal.model_settings.hot_cache_max_gb_hint": "이 모델의 캐시된 프리픽스에 사용할 메모리입니다. 비워 두면 전역 기본값, 0 = 끔.",
   "modal.model_settings.keep_hot_cache_on_unload": "언로드 후 Hot cache 유지",
-  "modal.model_settings.keep_hot_cache_on_unload_hint": "언로드한 뒤에도 이 모델의 캐시된 프리픽스를 메모리에 유지하여 다음 로드 때 바로 사용합니다. 메모리가 부족하면 가장 먼저 해제됩니다.",
+  "modal.model_settings.keep_hot_cache_on_unload_hint": "언로드한 뒤에도 이 모델의 캐시된 프리픽스를 메모리에 유지하여 다음 로드 때 바로 사용합니다. 메모리가 부족하면 해제됩니다.",
   "modal.model_settings.chat_template_kwargs": "채팅 템플릿 피라미터 설정",
   "modal.model_settings.chat_template_kwargs_hint": "채팅 템플릿에 전달되는 파라미터",
   "modal.model_settings.add_kwarg": "+ 추가",

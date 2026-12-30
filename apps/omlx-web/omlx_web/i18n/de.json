@@ -1572,7 +1572,7 @@
   "modal.model_settings.hot_cache_max_gb": "Hot-Cache-Limit (GB)",
   "modal.model_settings.hot_cache_max_gb_hint": "Arbeitsspeicher für die gecachten Präfixe dieses Modells. Leer = globaler Standard, 0 = aus.",
   "modal.model_settings.keep_hot_cache_on_unload": "Hot-Cache nach dem Entladen behalten",
-  "modal.model_settings.keep_hot_cache_on_unload_hint": "Behält die gecachten Präfixe dieses Modells nach dem Entladen im Arbeitsspeicher, sodass das nächste Laden mit gefülltem Cache beginnt. Bei Speicherdruck werden sie zuerst freigegeben.",
+  "modal.model_settings.keep_hot_cache_on_unload_hint": "Behält die gecachten Präfixe dieses Modells nach dem Entladen im Arbeitsspeicher, sodass das nächste Laden mit gefülltem Cache beginnt. Bei Speicherdruck werden sie freigegeben.",
   "modal.model_settings.chat_template_kwargs": "Chat-Vorlagen-Argumente",
   "modal.model_settings.chat_template_kwargs_hint": "Parameter, die an die Chat-Vorlage übergeben werden",
   "modal.model_settings.add_kwarg": "+ Hinzufügen",

@@ -970,7 +970,7 @@ final class ModelSettingsScreenVM {
                 patch.hotCacheMaxSize = "\(text)GB"
             } else {
                 lastError = String(localized: "settings.memory.hot_cache_limit.error",
-                                   defaultValue: "Hot Cache Limit must be 0 or more GB, or empty.",
+                                   defaultValue: "Hot Cache Size must be 0 or more GB, or empty.",
                                    comment: "Error when the per-model hot cache limit is not a valid number")
                 return
             }

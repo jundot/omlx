@@ -1572,7 +1572,7 @@
   "modal.model_settings.hot_cache_max_gb": "ホットキャッシュ上限 (GB)",
   "modal.model_settings.hot_cache_max_gb_hint": "このモデルのキャッシュ済みプレフィックスに使うメモリ。空欄 = グローバルの既定値、0 = オフ。",
   "modal.model_settings.keep_hot_cache_on_unload": "アンロード後もホットキャッシュを保持",
-  "modal.model_settings.keep_hot_cache_on_unload_hint": "アンロード後もこのモデルのキャッシュ済みプレフィックスをメモリに残し、次回のロード直後から利用できます。メモリ逼迫時は最初に解放されます。",
+  "modal.model_settings.keep_hot_cache_on_unload_hint": "アンロード後もこのモデルのキャッシュ済みプレフィックスをメモリに残し、次回のロード直後から利用できます。メモリ逼迫時は解放されます。",
   "modal.model_settings.chat_template_kwargs": "チャットテンプレート引数",
   "modal.model_settings.chat_template_kwargs_hint": "チャットテンプレートに渡すパラメータ",
   "modal.model_settings.add_kwarg": "+ 追加",
