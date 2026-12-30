@@ -34,6 +34,7 @@ _NATIVE_REASONING_MODEL_TYPES = {
     "muse_spark",
     # K2 requires a reasoning field for every assistant turn.
     "k2_horizon",
+    "dory2",
     # GLM-5.3's chat template renders history reasoning_content into <think> blocks.
     "glm5_next",
     # Hy4 templates apply their own native markers and history-retention policy.

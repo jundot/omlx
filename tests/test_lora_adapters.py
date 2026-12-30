@@ -25,6 +25,7 @@ from omlx.patches.mlx_vlm_minimax_m3_compat import (  # noqa: E402
     apply_mlx_vlm_minimax_m3_compat_patch,
 )
 from tests import (  # noqa: E402
+    test_dory2_patch,
     test_hy_v4,
     test_inkling_vlm_mtp,
     test_mistral_large5,
@@ -543,6 +544,13 @@ def _kimi():
     return model, [("layers.0.self_attn.o_proj", 64, 64)]
 
 
+def _dory2():
+    config = test_dory2_patch.small_config()
+    model = test_dory2_patch.Model(test_dory2_patch.ModelArgs.from_dict(config))
+    model.eval()
+    return model, [("layers.3.loop_conditioning.gamma_head", 8, 16)]
+
+
 def _write_random_adapter(path, seed, name, in_dims, out_dims):
     keys = mx.random.split(mx.random.key(seed))
     a = mx.random.normal((RANK, in_dims), key=keys[0])
@@ -553,6 +561,7 @@ def _write_random_adapter(path, seed, name, in_dims, out_dims):
 @pytest.mark.parametrize(
     "build",
     [
+        _dory2,
         _mistral,
         _glm,
         _glm_quantized,
