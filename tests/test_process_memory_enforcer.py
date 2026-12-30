@@ -1226,11 +1226,15 @@ class TestUsageAfterPoolRelease:
                 "omlx.process_memory_enforcer.get_phys_footprint",
                 return_value=40 * gb,
             ),
+            patch(
+                "omlx.utils.metal_sync.get_graphics_footprint",
+                return_value=30 * gb,
+            ),
             patch("omlx.utils.metal_sync.time.monotonic", return_value=100.0),
         ):
-            metal_sync._last_unreleased = (99.0, 8 * gb)
+            metal_sync._last_unreleased = (99.0, 8 * gb, 22 * gb)
             assert enforcer._current_usage_bytes() == 32 * gb
-            metal_sync._last_unreleased = (90.0, 8 * gb)
+            metal_sync._last_unreleased = (90.0, 8 * gb, 22 * gb)
             assert enforcer._current_usage_bytes() == 40 * gb
 
 

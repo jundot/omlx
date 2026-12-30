@@ -279,6 +279,24 @@ def test_current_usage_counts_a_kept_turn_until_its_store_releases_it():
         assert scheduler._current_usage_bytes() == 6 * gb
 
 
+def test_route_preflight_usage_does_not_double_subtract_settled_metal_lag():
+    gb = 1024**3
+    scheduler = _make_scheduler()
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=22 * gb),
+        patch("omlx.scheduler.mx.get_cache_memory", side_effect=[8 * gb, 0]),
+        patch("omlx.scheduler.get_phys_footprint", return_value=40 * gb) as phys,
+        patch(
+            "omlx.utils.metal_sync.get_graphics_footprint", return_value=30 * gb
+        ) as graphics,
+    ):
+        scheduler._current_usage_bytes()
+        assert scheduler._current_usage_bytes() == 32 * gb
+        phys.return_value = 32 * gb
+        graphics.return_value = 22 * gb
+        assert scheduler._current_usage_bytes(refresh_mlx_active=False) == 32 * gb
+
+
 def test_current_usage_falls_back_to_local_hot_cache_counter():
     scheduler = _make_scheduler()
 
