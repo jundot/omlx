@@ -627,6 +627,7 @@ class TestCacheSettings:
         assert result == {
             "enabled": False,
             "hot_cache_only": False,
+            "cache_compression": False,
             "gdn_ssd_split_enabled": False,
             "gdn_snapshot_storage": "auto",
             "gdn_ssd_pending_max_size": "512MB",
