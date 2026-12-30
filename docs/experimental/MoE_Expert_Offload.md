@@ -116,7 +116,7 @@ In decode, a slow read no longer leaves the GPU idle. The routing readback class
 
 ## Supported models
 
-The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, and `flint` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
+The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, `ernie5_5_moe`, and `flint` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
 
 For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, RecursiveSI Flint and Mistral Large 5 (NemoChonk). The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers; Mistral Large 5 needs every routed backbone layer trellis coded. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
 
@@ -127,6 +127,8 @@ Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, qua
 On Nano with equally sized experts, the fraction sets the total budget across the 28 routed layers. At 50%, the first nine routed layers keep all 512 experts, fourteen keep 135 each, and five keep 134 each. That is 7,168 slots, the same as 256 per layer. The memory guard can still release slots from any of these layers.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
+
+ERNIE 5.5 Flash streams routed experts from MLX-converted builds with stacked quantized `switch_mlp` projections (oQ, oQe and equivalent conversions; oQh v2 builds stream through the trellis path). Lightning MTP cannot be combined with offload for this family.
 
 The common adapter supports stacked `[num_experts, ...]` quantized
 `SwitchGLU` projections and the per-expert layout used by OLMoE conversions.

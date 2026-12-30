@@ -497,3 +497,109 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, kind, flat):
     assert "switch_mlp.gate_proj.weight" in reason
     full = checkpoint.stat().st_size
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full
+
+
+def _ernie_checkpoint(path, mode, experts=16, layers=3):
+    """ERNIE oQ stacked experts at real projection widths, no quantizer run.
+
+    ``affine`` is the oQ>=5 shape (flat default spec, no per-key expert
+    entries); ``mxfp4`` is the oQ4 shape (per-key entries over the default).
+    Layer 0 is dense: ``first_k_dense_replace``.
+    """
+    raw = {
+        "model_type": "ernie5_5_moe",
+        "num_hidden_layers": layers,
+        "hidden_size": 4096,
+        "n_routed_experts": experts,
+        "num_experts_per_tok": 2,
+        "moe_layer_freq": 1,
+        "first_k_dense_replace": 1,
+        "moe_latent_size": 2048,
+        "moe_intermediate_size": 2048,
+    }
+    quant = {"bits": 6, "group_size": 64, "mode": "affine"}
+    ones = mx.ones((experts, 2048, 2048))
+    if mode == "affine":
+        fields = ("weight", "scales", "biases")
+        packed = mx.quantize(ones, group_size=64, bits=6)
+    else:
+        fields = ("weight", "scales")
+        packed = mx.quantize(ones, group_size=32, mode="mxfp4")
+    tensors = {}
+    for layer in range(1, layers):
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            key = f"language_model.model.layers.{layer}.ffn.switch_mlp.{proj}"
+            if mode != "affine":
+                quant[key] = {"bits": 4, "group_size": 32, "mode": mode}
+            for field, value in zip(fields, packed):
+                tensors[f"{key}.{field}"] = value
+    raw["quantization"] = quant
+    (path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(str(path / "model.safetensors"), tensors)
+    return tensors
+
+
+@pytest.mark.parametrize("mode", ["affine", "mxfp4"])
+def test_ernie_oq_stacked_layouts_use_headers_only(tmp_path, monkeypatch, mode):
+    _ernie_checkpoint(tmp_path, mode)
+    monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+
+
+def test_ernie_release_config_is_refused_until_repacked(tmp_path):
+    _ernie_checkpoint(tmp_path, "affine")
+    path = tmp_path / "config.json"
+    raw = json.loads(path.read_text())
+    del raw["quantization"]
+    raw["quantization_config"] = {
+        "quant_method": "fp8",
+        "expert_dtype": "mxfp4",
+        "weight_block_size": [128, 128],
+    }
+    path.write_text(json.dumps(raw))
+    ok, reason = moe_offload_compatibility(tmp_path)
+    assert ok is False and "MLX quantized" in reason
+
+
+def test_ernie_oqh_v1_is_refused_before_the_geometry_check(tmp_path):
+    _ernie_checkpoint(tmp_path, "affine")
+    path = tmp_path / "config.json"
+    raw = json.loads(path.read_text())
+    raw["omlx_oqh"] = {"version": 1, "tensors": {"x": {"bits": 3, "block": 256}}}
+    path.write_text(json.dumps(raw))
+    assert moe_offload_compatibility(tmp_path) == (
+        False,
+        "MoE expert offload does not read oQh experts of this model type.",
+    )
+
+
+def test_ernie_missing_routed_layer_is_refused(tmp_path):
+    tensors = _ernie_checkpoint(tmp_path, "affine")
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    del tensors["language_model.model.layers.1.ffn.switch_mlp.down_proj.scales"]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    ok, reason = moe_offload_compatibility(tmp_path)
+    assert ok is False and "layers.1" in reason
+
+
+def test_ernie_admin_toggle_follows_the_gate(tmp_path):
+    from omlx.admin.routes import _validate_model_settings
+    from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
+
+    tensors = _ernie_checkpoint(tmp_path, "mxfp4")
+    entry = SimpleNamespace(model_path=str(tmp_path), config_model_type="ernie5_5_moe")
+    _validate_model_settings(entry, {"moe_expert_offload_enabled": True})
+    # The dense prefix carries no stacks; 8 of 16 experts stay resident.
+    checkpoint = tmp_path / "model.safetensors"
+    full = checkpoint.stat().st_size
+    expert_bytes = sum(v.nbytes for v in tensors.values())
+    assert (
+        estimate_offload_admission_bytes(tmp_path, full, 0.5)
+        == full - expert_bytes // 2
+    )
+    with pytest.raises(HTTPException) as error:
+        _validate_model_settings(
+            entry,
+            {"moe_expert_offload_enabled": True, "mtp_enabled": True},
+        )
+    assert error.value.status_code == 400
