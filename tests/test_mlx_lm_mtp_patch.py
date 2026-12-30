@@ -321,9 +321,9 @@ class TestMtpBoundaryCommit:
         assert len(batch.tokens[0]) == 4
         assert cache.offset == 4
 
-    @pytest.mark.parametrize("hist_offset, published", [(3, True), (2, False)])
-    def test_boundary_emit_publishes_full_head_history(
-        self, monkeypatch, hist_offset, published
+    @pytest.mark.parametrize("hist_offset, head_len", [(3, 3), (2, 2), (0, None)])
+    def test_boundary_emit_publishes_head_history(
+        self, monkeypatch, hist_offset, head_len
     ):
         from omlx.patches.mlx_lm_mtp import batch_generator as bg
 
@@ -337,8 +337,10 @@ class TestMtpBoundaryCommit:
         head = Head()
         calls = []
 
-        def publish(target, tokens, mtp_cache, pending):
-            calls.append((target, list(tokens), mtp_cache[0].offset, pending.shape))
+        def publish(target, tokens, mtp_cache, pending, head_len=None):
+            calls.append(
+                (target, list(tokens), mtp_cache[0].offset, pending.shape, head_len)
+            )
             return True
 
         monkeypatch.setattr(bg._prompt_priming, "publish_decode_boundary", publish)
@@ -357,21 +359,21 @@ class TestMtpBoundaryCommit:
         )
 
         assert head.offset == hist_offset
-        if published:
-            assert calls == [("target", [0, 1, 1, 20], 3, (1, 1, 8))]
+        if head_len is not None:
+            assert calls == [("target", [0, 1, 1, 20], hist_offset, (1, 1, 8), head_len)]
         else:
             assert calls == []
 
-    @pytest.mark.parametrize("hist_offset, published", [(4, True), (3, False)])
-    def test_verify_on_boundary_publishes_full_head_history(
-        self, monkeypatch, hist_offset, published
+    @pytest.mark.parametrize("hist_offset, head_len", [(4, 3), (3, 2), (1, None)])
+    def test_verify_on_boundary_publishes_head_history(
+        self, monkeypatch, hist_offset, head_len
     ):
         from omlx.patches.mlx_lm_mtp import batch_generator as bg
 
         calls = []
 
-        def publish(target, tokens, mtp_cache, pending):
-            calls.append((target, list(tokens), pending.shape))
+        def publish(target, tokens, mtp_cache, pending, head_len=None):
+            calls.append((target, list(tokens), pending.shape, head_len))
             return True
 
         monkeypatch.setattr(bg._prompt_priming, "publish_decode_boundary", publish)
@@ -392,8 +394,8 @@ class TestMtpBoundaryCommit:
         )
 
         assert cache.offset == 4 and not state.boundary_emit_pending
-        if published:
-            assert calls == [("target", [0, 1, 1, 2], (1, 1, 8))]
+        if head_len is not None:
+            assert calls == [("target", [0, 1, 1, 2], (1, 1, 8), head_len)]
         else:
             assert calls == []
 

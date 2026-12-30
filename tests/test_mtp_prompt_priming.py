@@ -650,6 +650,63 @@ class TestCaptureFold:
             assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
         prompt_priming.drop_ctx(model)
 
+    def test_partial_head_history_carries_across_turns(self, strict_model):
+        """A timeline primed after a restore without a snapshot keeps its newer
+        history: its prompt tail and decode boundary publish the pairs it has,
+        and the next turn restores exactly those."""
+        model = strict_model
+        cached, prompt, boundary = 5, 13, 16
+        timeline = _tokens(boundary + 3, seed=60)
+        tokens = timeline[:prompt]
+        sidecar = _MemoryMtpPrefixCache(block_size=8)
+
+        cache = _make_cache(model)
+        with prompt_priming.suppress_capture():
+            model(tokens[:cached][None, :], cache=cache)
+        assert not prompt_priming.prepare_prefix_context(
+            model,
+            request_id="turn1",
+            prompt_tokens=tokens.tolist(),
+            cached_tokens=cached,
+            prefix_cache=sidecar,
+        )
+        _chunked_prefill(model, cache, tokens[cached:], [prompt - cached])
+        prompt_priming.capture_tail_boundary(model, "turn1", prompt)
+        main_tok = timeline[prompt : prompt + 1]
+        _, hidden = model(main_tok[None, :], cache=cache, return_hidden=True)
+        head, hist_offset = prompt_priming.take_primed(model, cache, main_tok)
+        target = prompt_priming.pop_history_target()
+        assert hist_offset == prompt - cached
+        tail = sidecar.snapshots[(tuple(tokens.tolist()), prompt)]
+        assert tail.head_len == prompt - cached - 1
+
+        rows = timeline[prompt + 1 : boundary]
+        _, decode_hidden = model(rows[None, :], cache=cache, return_hidden=True)
+        normed = model.model.norm(mx.concatenate([hidden, decode_hidden], axis=1))
+        model.mtp_forward(
+            normed[:, :-1], rows[None, :].astype(mx.uint32), head, logits_keep=1
+        )
+        hist_offset += int(rows.shape[0])
+        assert hist_offset == boundary - 1 - cached
+        expected = [(k + 0, v + 0) for k, v in _kv_entries(head)]
+        mx.eval(expected)
+        assert prompt_priming.publish_decode_boundary(
+            target, timeline[:boundary].tolist(), head, normed[:, -1:], hist_offset
+        )
+
+        assert prompt_priming.prepare_prefix_context(
+            model,
+            request_id="turn2",
+            prompt_tokens=timeline.tolist(),
+            cached_tokens=boundary,
+            prefix_cache=sidecar,
+        )
+        warm = prompt_priming._find_ctx(model)
+        assert warm.folded == hist_offset and warm.expected_offset == boundary
+        for (k, v), (rk, rv) in zip(_kv_entries(warm.mtp_cache), expected):
+            assert mx.array_equal(k, rk).item() and mx.array_equal(v, rv).item()
+        prompt_priming.drop_ctx(model)
+
     def test_decode_boundary_history_needs_full_history(self, strict_model):
         model = strict_model
         target = prompt_priming.HistoryTarget(

@@ -6161,12 +6161,12 @@ def _publish_boundary_history(
 
     ``hidden`` is the trunk hidden of the boundary token (position
     ``boundary - 1``) and ``history`` the committed head entries before that
-    token's own pair, which must count every earlier position: only a
-    history primed from position 0 matches the backbone boundary.
+    token's own pair: the newest ``history`` positions of the timeline, all
+    of them when the head was primed from position 0.
     """
     if state.history_target is None or state.head_clone or not state.mtp_cache:
         return
-    if history != boundary - 1:
+    if not 1 <= history <= boundary - 1:
         return
     tokens = list(gen_batch.tokens[0]) + [entry[0] for entry in state.queue]
     if len(tokens) < boundary:
@@ -6176,6 +6176,7 @@ def _publish_boundary_history(
         tokens[:boundary],
         state.mtp_cache,
         _head_input(gen_batch.model, hidden),
+        head_len=history,
     )
 
 

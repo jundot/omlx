@@ -137,6 +137,9 @@ class _MtpPrefixSnapshot:
     boundary_tokens: int
     mtp_cache: List[Any]
     pending_hidden: Any
+    # Pairs in ``mtp_cache``: the newest history before the boundary. None
+    # means the whole timeline (``boundary_tokens - 1`` pairs).
+    head_len: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -162,6 +165,8 @@ class _MtpBoundaryCandidate:
     pending_hidden: Any
     # Head copy at C-1, kept only for pooled heads.
     mtp_cache: list[Any] | None = None
+    # Pairs the head holds before the boundary (see _MtpPrefixSnapshot).
+    head_len: Optional[int] = None
 
 
 def _read_offset(entry: Any) -> Optional[int]:
@@ -725,6 +730,10 @@ def _prepare_prefix_context(
         return False
 
     target_offset = cached_tokens - 1
+    if snapshot.head_len is not None:
+        if not 1 <= snapshot.head_len < target_offset:
+            return False
+        target_offset = snapshot.head_len
     try:
         restored_cache = _cache_at_offset(snapshot.mtp_cache, target_offset)
         if restored_cache is None or snapshot.pending_hidden is None:
@@ -812,7 +821,11 @@ def _capture_boundary_candidate(
     # A backbone boundary at C tokens needs MTP pairs through C-1 and keeps
     # hidden(token[C-1]) pending for the next token.  ``normed`` spans
     # [seq_start, seq_end), so the boundary row is available without replay.
-    if boundary <= 1 or ctx.folded < boundary - 1:
+    # The head may hold only the newest part of that history (a timeline
+    # primed after a prefix restore without a snapshot): its pairs end at
+    # seq_end - 2, so head_len of them reach C - 2.
+    head_len = boundary - seq_end + ctx.folded
+    if boundary <= 1 or head_len < 1 or head_len > boundary - 1:
         return
     row = boundary - seq_start - 1
     if row < 0 or row >= int(normed.shape[1]):
@@ -824,6 +837,8 @@ def _capture_boundary_candidate(
         if any(_pooled(e) for e in _flat_cache_entries(ctx.mtp_cache)):
             # A pooled head cannot rewind to C-1 after the seam, so copy it
             # now or keep the previous candidate.
+            if head_len != boundary - 1:
+                return
             head = _cache_at_offset(ctx.mtp_cache, boundary - 1)
             if head is None:
                 return
@@ -831,6 +846,7 @@ def _capture_boundary_candidate(
             boundary_tokens=boundary,
             pending_hidden=normed[:, row : row + 1] + 0,
             mtp_cache=head,
+            head_len=None if head_len == boundary - 1 else head_len,
         )
         mx.async_eval(
             [candidate.pending_hidden] if head is None else _snapshot_arrays(candidate)
@@ -853,8 +869,10 @@ def _publish_boundary_candidate(
     if not isinstance(candidate, _MtpBoundaryCandidate) or not callable(store):
         return
     try:
+        head_len = candidate.head_len
         snapshot_cache = candidate.mtp_cache or _cache_at_offset(
-            ctx.mtp_cache, candidate.boundary_tokens - 1
+            ctx.mtp_cache,
+            candidate.boundary_tokens - 1 if head_len is None else head_len,
         )
         if snapshot_cache is None:
             return
@@ -862,6 +880,7 @@ def _publish_boundary_candidate(
             boundary_tokens=candidate.boundary_tokens,
             mtp_cache=snapshot_cache,
             pending_hidden=candidate.pending_hidden,
+            head_len=head_len,
         )
         arrays = _snapshot_arrays(snapshot)
         if arrays:
@@ -1380,15 +1399,17 @@ def publish_decode_boundary(
     tokens: list[int],
     mtp_cache: Optional[List[Any]],
     pending_hidden: Any,
+    head_len: Optional[int] = None,
 ) -> bool:
     """Keep the head history at a block boundary that decoding just reached.
 
     ``tokens`` is the whole timeline through the boundary, whose last token
     the backbone has just processed; ``pending_hidden`` is its head-input
     hidden and ``mtp_cache`` holds the committed pairs before it (plus any
-    speculative tail, which the snapshot drops).  The next turn of the
-    conversation then restores the head at this boundary instead of priming
-    only its new suffix.
+    speculative tail, which the snapshot drops): the whole timeline, or with
+    ``head_len`` only its newest pairs.  The next turn of the conversation
+    then restores the head at this boundary instead of priming only its new
+    suffix.
     """
     boundary = len(tokens)
     prefix_cache = getattr(target, "prefix_cache", None)
@@ -1399,14 +1420,19 @@ def publish_decode_boundary(
     prompt = target.prompt_tokens
     if boundary <= len(prompt) or tuple(tokens[: len(prompt)]) != prompt:
         return False
+    if head_len == boundary - 1:
+        head_len = None
+    if head_len is not None and not 1 <= head_len < boundary - 1:
+        return False
     try:
-        head = _cache_at_offset(mtp_cache, boundary - 1)
+        head = _cache_at_offset(mtp_cache, boundary - 1 if head_len is None else head_len)
         if head is None:
             return False
         snapshot = _MtpPrefixSnapshot(
             boundary_tokens=boundary,
             mtp_cache=head,
             pending_hidden=pending_hidden + 0,
+            head_len=head_len,
         )
         mx.async_eval(_snapshot_arrays(snapshot))
         stored = store(
