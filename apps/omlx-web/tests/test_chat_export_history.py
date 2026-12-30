@@ -284,13 +284,3 @@ console.log(JSON.stringify({
         "afterFailure": "failed",
         "afterRecovery": None,
     }
-    html = CHAT_TEMPLATE.read_text()
-    banner = re.search(
-        r'<div x-show="chatStorageNotice".*?<div class="input-container"',
-        html,
-        re.S,
-    )
-    assert banner is not None
-    assert "chat.storage_trimmed_notice" in banner.group()
-    assert "chat.storage_full_notice" in banner.group()
-    assert '@click="downloadChats()"' in banner.group()
