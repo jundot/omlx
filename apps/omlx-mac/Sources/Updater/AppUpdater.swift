@@ -59,6 +59,7 @@ final class AppUpdater {
 
     private let dmgURL: URL
     private let version: String
+    private let expectedSize: Int64?
     private let allowsMeteredNetwork: Bool
     private let onProgress: @MainActor (Progress) -> Void
     private let onError: @MainActor (UpdateError) -> Void
@@ -73,6 +74,7 @@ final class AppUpdater {
     init(
         dmgURL: URL,
         version: String,
+        expectedSize: Int64? = nil,
         allowsMeteredNetwork: Bool,
         onProgress: @escaping @MainActor (Progress) -> Void,
         onError: @escaping @MainActor (UpdateError) -> Void,
@@ -80,6 +82,7 @@ final class AppUpdater {
     ) {
         self.dmgURL = dmgURL
         self.version = version
+        self.expectedSize = expectedSize
         self.allowsMeteredNetwork = allowsMeteredNetwork
         self.onProgress = onProgress
         self.onError = onError
@@ -272,7 +275,7 @@ final class AppUpdater {
         config.timeoutIntervalForRequest = 30
         config.allowsConstrainedNetworkAccess = allowsMeteredNetwork
         config.allowsExpensiveNetworkAccess = allowsMeteredNetwork
-        let delegate = try DMGDownloadDelegate(destination: dest) { [weak self] pct, received, total in
+        let delegate = try DMGDownloadDelegate(destination: dest, expectedSize: expectedSize) { [weak self] pct, received, total in
             Task { @MainActor [weak self] in
                 guard let self, !self.cancelled else { return }
                 self.onProgress(.downloading(percent: pct, receivedBytes: received, totalBytes: total))
@@ -318,6 +321,7 @@ final class AppUpdater {
 
     private final class DMGDownloadDelegate: NSObject, URLSessionDataDelegate {
         let file: FileHandle
+        let expectedSize: Int64?
         let onProgress: @Sendable (Int, Int64, Int64) -> Void
         var continuation: CheckedContinuation<Void, Error>?
         private(set) var received: Int64 = 0
@@ -329,10 +333,12 @@ final class AppUpdater {
 
         init(
             destination: URL,
+            expectedSize: Int64?,
             onProgress: @escaping @Sendable (Int, Int64, Int64) -> Void
         ) throws {
             FileManager.default.createFile(atPath: destination.path, contents: nil)
             file = try FileHandle(forWritingTo: destination)
+            self.expectedSize = expectedSize
             self.onProgress = onProgress
         }
 
@@ -354,10 +360,24 @@ final class AppUpdater {
                 return
             }
             if received == 0 {
-                total = response.expectedContentLength
+                let contentRangeTotal = http?.value(forHTTPHeaderField: "Content-Range")
+                    .flatMap(Self.contentRangeTotal)
+                total = response.expectedContentLength > 0
+                    ? response.expectedContentLength
+                    : (contentRangeTotal ?? expectedSize ?? 0)
                 self.etag = etag
+            } else if total <= 0 {
+                let contentRangeTotal = http?.value(forHTTPHeaderField: "Content-Range")
+                    .flatMap(Self.contentRangeTotal)
+                total = contentRangeTotal ?? expectedSize ?? 0
             }
             completionHandler(.allow)
+        }
+
+        private static func contentRangeTotal(_ header: String) -> Int64? {
+            guard let slash = header.lastIndex(of: "/") else { return nil }
+            let suffix = header[header.index(after: slash)...]
+            return suffix == "*" ? nil : Int64(suffix)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -370,7 +390,7 @@ final class AppUpdater {
             }
             received += Int64(data.count)
             guard total > 0 else { return }
-            let pct = Int(received * 100 / total)
+            let pct = min(100, Int(received * 100 / total))
             lock.lock()
             let shouldReport = pct != lastReportedPct
             if shouldReport { lastReportedPct = pct }
