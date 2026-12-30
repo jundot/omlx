@@ -3384,53 +3384,30 @@ def test_later_turn_encodes_only_the_new_image() -> None:
     assert mx.array_equal(embeds, expected).item()
 
 
-def test_mtp_chain_tails_match_head_cache_writes() -> None:
-    from omlx.patches.mistral_large5.mtp_chain import ChainTail
-
+@pytest.mark.parametrize("topk, index_dim", [(8, 16), (512, 128)])
+def test_mtp_chain_tails_match_head_cache_writes(topk: int, index_dim: int) -> None:
     mx.random.seed(29)
-    lm = Model(_tiny_config(index_topk=8)).language_model
+    cfg = _tiny_config(index_topk=topk)
+    cfg.text_config.mtp_config["dsa"].update(n_heads=4, head_dim=index_dim)
+    lm = Model(cfg).language_model
     lm.attach_mtp()
+    lm.set_dtype(mx.bfloat16)
     lm.eval()
-    mx.eval(lm.parameters())
-    width = lm.config.hidden_size
+    history = topk + 32
+    cache = lm.make_mtp_cache()
+    prompt = mx.random.normal((1, history, 64)).astype(mx.bfloat16)
+    lm.mtp_forward(prompt, mx.arange(history)[None] % 128, cache)
 
-    short = lm.mtp.make_cache()
-    lm.mtp(
-        mx.random.normal((1, 5, width)).astype(mx.bfloat16),
-        mx.array([[1, 2, 3, 4, 5]]),
-        lm.model.embed_tokens,
-        short,
-    )
-    assert lm.mtp_chain_caches(short) is None  # under the top-k size
-
-    cache = lm.mtp.make_cache()
-    prompt = mx.random.normal((1, 40, width)).astype(mx.bfloat16)
-    lm.mtp(prompt, mx.arange(40).reshape(1, 40) % 128, lm.model.embed_tokens, cache)
-    mx.eval([c.keys for c in cache])
-
-    def chain(tails: bool) -> list:
-        base = [c.offset for c in cache]
-        rows = mx.random.normal((1, 3, width), key=mx.random.key(7)).astype(mx.bfloat16)
-        logits, out_h = lm.mtp_forward(
-            rows, mx.array([[9, 10, 11]]), cache, return_hidden=True, logits_keep=1
-        )
-        steps = lm.mtp_chain_caches(cache) if tails else cache
-        if tails:
-            assert all(type(c) is ChainTail for c in steps)
-        outs = [logits, out_h]
-        h = out_h[:, -1:]
+    def chain(steps: list) -> list:
+        h, tok, outs = prompt[:, :1], mx.array([[9]]), []
         for _ in range(3):
-            tok = mx.argmax(logits[:, -1, :], axis=-1).reshape(1, 1)
-            logits, out_h = lm.mtp_forward(h, tok, steps, return_hidden=True)
-            h = out_h[:, -1:]
-            outs += [logits, out_h]
+            logits, h = lm.mtp_forward(h, tok, steps, return_hidden=True)
+            tok = mx.argmax(logits, axis=-1)
+            outs += [logits, h]
         mx.eval(outs)
-        if tails:
-            # Chain rows never reach the head's cache.
-            assert [c.offset for c in cache] == [b + 3 for b in base]
-        for c, b in zip(cache, base):
-            c.trim(c.offset - b)
         return outs
 
-    for a, b in zip(chain(False), chain(True)):
-        assert mx.array_equal(a, b).item()
+    tails = chain(lm.mtp_chain_caches(cache))
+    assert [c.offset for c in cache] == [history, history]
+    for got, want in zip(tails, chain(cache)):
+        assert mx.array_equal(got, want).item()

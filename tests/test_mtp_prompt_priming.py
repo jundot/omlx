@@ -240,6 +240,35 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     assert not cache._prefix_index
 
 
+def test_long_reply_keeps_other_conversation_snapshot():
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    cache = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    cache.block_size = 4
+    cache.paged_cache = SimpleNamespace(
+        model_name="tiny-mtp-long-reply-test",
+        cache_revision=None,
+        cached_block_hash_to_block=SimpleNamespace(get_block=lambda tip: tip),
+        is_shared_tail=lambda tip: False,
+    )
+    cache._mtp_prefix_snapshots = OrderedDict()
+    cache._mtp_prefix_snapshot_lock = threading.RLock()
+    other = list(range(8))
+    assert cache.store_mtp_prefix_snapshot(other, 8, object())
+
+    timeline = list(range(100, 128))
+    plan = prompt_priming._PrimePlan("reply", tuple(timeline[:8]), 4, cache)
+    head = KVCache()
+    head.update_and_fetch(mx.zeros((1, 1, 28, 1)), mx.zeros((1, 1, 28, 1)))
+    for boundary in range(12, 29, 4):
+        assert prompt_priming.publish_decode_boundary(
+            plan, timeline[:boundary], [head], mx.zeros((1, 1, 4)), boundary - 1
+        )
+    assert cache.restore_mtp_prefix_snapshot(other, 8) is not None
+    assert cache.restore_mtp_prefix_snapshot(timeline, 28).head_len == 27
+    assert cache.restore_mtp_prefix_snapshot(timeline, 24) is None
+
+
 POOL_TOKENS = list(range(100, 140))
 
 
@@ -580,89 +609,17 @@ class TestCaptureFold:
             assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
 
 
-    def test_decode_boundary_history_restores_next_turn(self, strict_model):
-        """A block boundary reached while decoding publishes the head history,
-        so the next turn restored at that boundary is primed in full."""
+    @pytest.mark.parametrize("cached", [0, 5])
+    def test_decode_boundary_history_carries_to_next_turn(self, strict_model, cached):
         model = strict_model
-        prompt, boundary = 11, 16
-        timeline = _tokens(boundary + 3, seed=50)
-        tokens = timeline[:prompt]
-        sidecar = _MemoryMtpPrefixCache(block_size=8)
-
-        assert not prompt_priming.prepare_prefix_context(
-            model,
-            request_id="turn1",
-            prompt_tokens=tokens.tolist(),
-            cached_tokens=0,
-            prefix_cache=sidecar,
-        )
-        cache = _make_cache(model)
-        _chunked_prefill(model, cache, tokens, [prompt])
-        main_tok = timeline[prompt : prompt + 1]
-        _, hidden = model(main_tok[None, :], cache=cache, return_hidden=True)
-        primed = prompt_priming.take_primed(model, cache, main_tok)
-        assert primed is not None
-        head, hist_offset = primed
-        target = prompt_priming.pop_history_target()
-        assert target is not None and target.prompt_tokens == tuple(tokens.tolist())
-        assert prompt_priming.pop_history_target() is None
-
-        # Decode commits through the boundary token, folding each committed
-        # (hidden, next token) pair, and leaves a speculative chain entry.
-        rows = timeline[prompt + 1 : boundary]
-        _, decode_hidden = model(rows[None, :], cache=cache, return_hidden=True)
-        normed = model.model.norm(mx.concatenate([hidden, decode_hidden], axis=1))
-        model.mtp_forward(
-            normed[:, :-1], rows[None, :].astype(mx.uint32), head, logits_keep=1
-        )
-        hist_offset += int(rows.shape[0])
-        assert hist_offset == boundary - 1
-        model.mtp_forward(normed[:, -1:], _tokens(1, seed=51)[None, :], head)
-        pending = normed[:, -1:]
-        through = timeline[:boundary].tolist()
-
-        assert not prompt_priming.publish_decode_boundary(
-            target, through[:-1], head, pending
-        )
-        assert not prompt_priming.publish_decode_boundary(
-            target, [through[0] + 1] + through[1:], head, pending
-        )
-        assert prompt_priming.publish_decode_boundary(target, through, head, pending)
-        assert head[0].offset == boundary  # the live head is left alone
-
-        assert prompt_priming.prepare_prefix_context(
-            model,
-            request_id="turn2",
-            prompt_tokens=timeline.tolist(),
-            cached_tokens=boundary,
-            prefix_cache=sidecar,
-        )
-        warm = prompt_priming._find_ctx(model)
-        assert warm.folded == boundary - 1 and warm.expected_offset == boundary
-        assert mx.array_equal(warm.pending_hidden, pending).item()
-        ref_cache = _reference_head_cache(model, timeline[:boundary])
-        mx.eval([c.state for c in warm.mtp_cache])
-        for (k, v), (rk, rv) in zip(
-            _kv_entries(warm.mtp_cache), _kv_entries(ref_cache)
-        ):
-            assert k.shape == rk.shape
-            assert mx.allclose(k, rk, rtol=1e-4, atol=1e-4)
-            assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
-        prompt_priming.drop_ctx(model)
-
-    def test_partial_head_history_carries_across_turns(self, strict_model):
-        """A timeline primed after a restore without a snapshot keeps its newer
-        history: its prompt tail and decode boundary publish the pairs it has,
-        and the next turn restores exactly those."""
-        model = strict_model
-        cached, prompt, boundary = 5, 13, 16
+        prompt, boundary = 13, 16
         timeline = _tokens(boundary + 3, seed=60)
         tokens = timeline[:prompt]
         sidecar = _MemoryMtpPrefixCache(block_size=8)
-
         cache = _make_cache(model)
-        with prompt_priming.suppress_capture():
-            model(tokens[:cached][None, :], cache=cache)
+        if cached:
+            with prompt_priming.suppress_capture():
+                model(tokens[:cached][None, :], cache=cache)
         assert not prompt_priming.prepare_prefix_context(
             model,
             request_id="turn1",
@@ -675,24 +632,22 @@ class TestCaptureFold:
         main_tok = timeline[prompt : prompt + 1]
         _, hidden = model(main_tok[None, :], cache=cache, return_hidden=True)
         head, hist_offset = prompt_priming.take_primed(model, cache, main_tok)
-        target = prompt_priming.pop_history_target()
+        plan = prompt_priming.pop_history_target()
         assert hist_offset == prompt - cached
-        tail = sidecar.snapshots[(tuple(tokens.tolist()), prompt)]
+        tail = sidecar.snapshots[sidecar._key(tokens.tolist(), prompt)]
         assert tail.head_len == prompt - cached - 1
 
         rows = timeline[prompt + 1 : boundary]
         _, decode_hidden = model(rows[None, :], cache=cache, return_hidden=True)
         normed = model.model.norm(mx.concatenate([hidden, decode_hidden], axis=1))
-        model.mtp_forward(
-            normed[:, :-1], rows[None, :].astype(mx.uint32), head, logits_keep=1
-        )
-        hist_offset += int(rows.shape[0])
-        assert hist_offset == boundary - 1 - cached
+        model.mtp_forward(normed[:, :-1], rows[None, :], head, logits_keep=1)
+        head_len = boundary - 1 - cached
         expected = [(k + 0, v + 0) for k, v in _kv_entries(head)]
-        mx.eval(expected)
+        model.mtp_forward(normed[:, -1:], rows[None, -1:], head, logits_keep=1)
         assert prompt_priming.publish_decode_boundary(
-            target, timeline[:boundary].tolist(), head, normed[:, -1:], hist_offset
+            plan, timeline[:boundary].tolist(), head, normed[:, -1:], head_len
         )
+        assert head[0].offset == head_len + 1
 
         assert prompt_priming.prepare_prefix_context(
             model,
@@ -702,27 +657,11 @@ class TestCaptureFold:
             prefix_cache=sidecar,
         )
         warm = prompt_priming._find_ctx(model)
-        assert warm.folded == hist_offset and warm.expected_offset == boundary
+        assert warm.folded == head_len and warm.expected_offset == boundary
+        assert mx.array_equal(warm.pending_hidden, normed[:, -1:]).item()
         for (k, v), (rk, rv) in zip(_kv_entries(warm.mtp_cache), expected):
             assert mx.array_equal(k, rk).item() and mx.array_equal(v, rv).item()
         prompt_priming.drop_ctx(model)
-
-    def test_decode_boundary_history_needs_full_history(self, strict_model):
-        model = strict_model
-        target = prompt_priming.HistoryTarget(
-            prefix_cache=_MemoryMtpPrefixCache(block_size=8),
-            prompt_tokens=tuple(range(5)),
-        )
-        head = model.make_mtp_cache()
-        model.mtp_forward(
-            mx.zeros((1, 3, TINY_CONFIG["hidden_size"])),
-            _tokens(3, seed=52)[None, :],
-            head,
-        )
-        assert not prompt_priming.publish_decode_boundary(
-            target, list(range(8)), head, mx.zeros((1, 1, TINY_CONFIG["hidden_size"]))
-        )
-        assert not target.prefix_cache.snapshots
 
 
 class TestCaptureSkips:
@@ -1178,6 +1117,7 @@ def parked_batch():
             hist_offset=offset,
             head_history_primed=True,
             mtp_cache=[SimpleNamespace(pairs=[])],
+            history_target=prompt_priming._PrimePlan(str(uid), (1,), 8, object()),
         )
         for uid, offset in [(3, 10), (7, 30)]
     }
@@ -1217,6 +1157,8 @@ def test_retained_cache_survives_handoff_without_duplicate_pair():
             ((offset + 1) * 10, offset + 2),
         ]
         assert result[1] == offset + 2
+        target = prompt_priming.pop_history_target()
+        assert target is owner.states[uid].history_target
     assert owned.uids == {}
 
 
@@ -1224,9 +1166,10 @@ def test_parked_singleton_reenters_with_its_head_history():
     """A park keeps the head cache; parked tokens fold in at the re-entry probe."""
     host = RecordingHead()
     head = [SimpleNamespace(pairs=[])]
+    plan = prompt_priming._PrimePlan("parked", (1,), 8, object())
     # The park handoff fed token 10 (head input 100); the cache is now at 11.
     prompt_priming.retain_parked_head_history(
-        host, 3, head, 10, mx.array([[[100]]]), [SimpleNamespace(offset=11)]
+        host, 3, head, 10, mx.array([[[100]]]), [SimpleNamespace(offset=11)], plan
     )
     with prompt_priming.decode_scope(host, [3]):
         for token in (11, 12):
@@ -1240,6 +1183,7 @@ def test_parked_singleton_reenters_with_its_head_history():
     assert result[0] is head
     assert head[0].pairs == [(100, 11), (110, 12), (120, 13)]
     assert result[1] == 13
+    assert prompt_priming.pop_history_target() is plan
 
 
 @pytest.mark.parametrize("failure", ["queued", "owned"])

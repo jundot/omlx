@@ -5699,6 +5699,7 @@ class BlockAwarePrefixCache(CacheManager):
         extra_keys: tuple[Any, ...] | None = None,
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+        replaces: int = 0,
     ) -> bool:
         """Keep an exact Lightning-MTP history at one backbone cache boundary.
 
@@ -5706,6 +5707,8 @@ class BlockAwarePrefixCache(CacheManager):
         versioned serialization contract for every model family's MTP cache;
         an unsupported or stale sidecar must merely fall back to unprimed MTP,
         never make the target model consume an invented history.
+        ``replaces`` names an earlier boundary of ``tokens`` whose snapshot this
+        one supersedes.
         """
         tip = self._mtp_prefix_chain_tip(
             tokens,
@@ -5716,8 +5719,10 @@ class BlockAwarePrefixCache(CacheManager):
         )
         if tip is None or snapshot is None:
             return False
+        replaced = self._mtp_prefix_chain_tip(tokens, replaces, extra_keys=extra_keys)
         with self._mtp_prefix_snapshot_lock:
             snapshots = self._mtp_prefix_snapshots
+            snapshots.pop(replaced, None)
             snapshots[tip] = (int(boundary_tokens), snapshot)
             snapshots.move_to_end(tip)
             # As in the tail index, sidecars of shared tails have their own cap.

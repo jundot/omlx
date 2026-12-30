@@ -321,83 +321,46 @@ class TestMtpBoundaryCommit:
         assert len(batch.tokens[0]) == 4
         assert cache.offset == 4
 
-    @pytest.mark.parametrize("hist_offset, head_len", [(3, 3), (2, 2), (0, None)])
-    def test_boundary_emit_publishes_head_history(
-        self, monkeypatch, hist_offset, head_len
-    ):
-        from omlx.patches.mlx_lm_mtp import batch_generator as bg
-
-        class Head:
-            offset = 6
-
-            def trim(self, n):
-                self.offset -= n
-                return n
-
-        head = Head()
+    @staticmethod
+    def _record_boundary_history(monkeypatch, hist_offset, head):
         calls = []
+        original_state = bg._MtpState
 
-        def publish(target, tokens, mtp_cache, pending, head_len=None):
-            calls.append(
-                (target, list(tokens), mtp_cache[0].offset, pending.shape, head_len)
+        def publish(plan, tokens, mtp_cache, pending, head_len):
+            calls.append((plan, tokens, mtp_cache[0].offset, pending.shape, head_len))
+
+        def state_factory(**kwargs):
+            kwargs.update(
+                mtp_cache=[head], hist_offset=hist_offset, history_target="plan"
             )
-            return True
+            return original_state(**kwargs)
 
         monkeypatch.setattr(bg._prompt_priming, "publish_decode_boundary", publish)
         monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: hidden)
-        original_state = bg._MtpState
-
-        def state_factory(**kwargs):
-            kwargs.update(mtp_cache=[head], hist_offset=hist_offset)
-            state = original_state(**kwargs)
-            state.history_target = "target"
-            return state
-
         monkeypatch.setattr(bg, "_MtpState", state_factory)
-        _batch, state, _cache = self._run_full_accept_cycle(
-            monkeypatch, emitted=2, drafts=1
-        )
+        return calls
 
-        assert head.offset == hist_offset
-        if head_len is not None:
-            assert calls == [("target", [0, 1, 1, 20], hist_offset, (1, 1, 8), head_len)]
-        else:
-            assert calls == []
+    def test_boundary_emit_publishes_head_history(self, monkeypatch):
+        head = KVCache()
+        head.update_and_fetch(mx.zeros((1, 1, 6, 1)), mx.zeros((1, 1, 6, 1)))
+        calls = self._record_boundary_history(monkeypatch, 3, head)
+        self._run_full_accept_cycle(monkeypatch, emitted=2, drafts=1)
+        assert calls == [("plan", [0, 1, 1, 20], 3, (1, 1, 8), 3)]
 
-    @pytest.mark.parametrize("hist_offset, head_len", [(4, 3), (3, 2), (1, None)])
-    def test_verify_on_boundary_publishes_head_history(
-        self, monkeypatch, hist_offset, head_len
-    ):
-        from omlx.patches.mlx_lm_mtp import batch_generator as bg
-
-        calls = []
-
-        def publish(target, tokens, mtp_cache, pending, head_len=None):
-            calls.append((target, list(tokens), pending.shape, head_len))
-            return True
-
-        monkeypatch.setattr(bg._prompt_priming, "publish_decode_boundary", publish)
-        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: hidden)
-        original_state = bg._MtpState
-
-        def state_factory(**kwargs):
-            kwargs.update(mtp_cache=[object()], hist_offset=hist_offset)
-            state = original_state(**kwargs)
-            state.history_target = "target"
-            return state
-
-        monkeypatch.setattr(bg, "_MtpState", state_factory)
-        # Two emitted tokens and three accepted drafts: the boundary at 4
-        # clamps the cycle to two drafts, and the verify ends on it.
-        _batch, state, cache = self._run_full_accept_cycle(
-            monkeypatch, emitted=2, drafts=3
-        )
-
-        assert cache.offset == 4 and not state.boundary_emit_pending
-        if head_len is not None:
-            assert calls == [("target", [0, 1, 1, 2], (1, 1, 8), head_len)]
-        else:
-            assert calls == []
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_verify_on_boundary_publishes_head_history(self, monkeypatch, lazy):
+        head = KVCache()
+        head.update_and_fetch(mx.zeros((1, 1, 6, 1)), mx.zeros((1, 1, 6, 1)))
+        calls = self._record_boundary_history(monkeypatch, 4, head)
+        if lazy:
+            drafted = SimpleNamespace(
+                drafts=mx.array([5]), draft_lps=[], draft_accept_lps=[]
+            )
+            cycle = bg._LazyCycle(drafted, mx.array([20]), None, 2)
+            monkeypatch.setattr(bg, "_lazy_cycle_ready", lambda *_: True)
+            monkeypatch.setattr(bg, "_queue_lazy_cycle", lambda *_: cycle)
+        self._run_full_accept_cycle(monkeypatch, emitted=3, drafts=1)
+        assert calls == [("plan", [0, 1, 2, 1], 4, (1, 1, 8), 3)]
 
     def test_accepted_drafts_report_target_rows(self, monkeypatch):
         _, state, _ = self._run_full_accept_cycle(monkeypatch, emitted=2, drafts=2)
