@@ -802,9 +802,10 @@ async def test_oqh_checkpoint_refuses_a8_and_ane_prefill(tmp_path, field):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_type,expected", [("qwen3_5", True), ("qwen3_5_moe", False)]
+    "model_type,expected",
+    [("qwen3_5", True), ("deepseek_v41", True), ("qwen3_5_moe", False)],
 )
-async def test_only_dense_trellis_checkpoints_accept_a8_prefill(
+async def test_only_trellis_checkpoints_with_a8_kernels_accept_a8_prefill(
     tmp_path, model_type, expected
 ):
     (tmp_path / "config.json").write_text(

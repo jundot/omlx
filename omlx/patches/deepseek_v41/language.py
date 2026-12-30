@@ -886,7 +886,9 @@ class MoE(nn.Module):
         if isinstance(self.experts, TrellisExperts):
             block = self.trellis_block()
             if block is not None:
-                return block(x, idx, weights)
+                least = self._a8_min_tokens
+                a8 = least is not None and x.shape[1] >= least
+                return block(x, idx, weights, a8=a8)
             routed = self.experts(x, idx, scores=weights, weighted_sum=True)
             shared = self.shared_experts(x)
             return (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(
