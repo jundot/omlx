@@ -549,14 +549,6 @@ class TestBuildJsonSystemPrompt:
 class TestConvertToolsForTemplate:
     """Tests for convert_tools_for_template function."""
 
-    @pytest.mark.parametrize("strict", [True, False])
-    def test_preserves_function_strict(self, strict):
-        tool = ToolDefinition(function={"name": "read", "strict": strict})
-
-        converted = convert_tools_for_template([tool])
-
-        assert converted[0]["function"]["strict"] is strict
-
     @pytest.mark.parametrize("render_properties", [False, True])
     def test_schema_key_order_does_not_change_rendered_tools(self, render_properties):
         """Reordered schema keywords must produce the same prompt prefix."""

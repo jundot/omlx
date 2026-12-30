@@ -44,6 +44,7 @@ from omlx.api.openai_models import (
 from omlx.api.responses_utils import ResponseStore
 from omlx.engine import splash as splash_mod
 from omlx.engine.base import GenerationOutput
+from omlx.engine.batched import BatchedEngine
 from omlx.engine.splash import (
     SplashBinary,
     SplashEngine,
@@ -2938,6 +2939,32 @@ class TestNativeResponseFormat:
             assert "Warning" not in response.headers
         else:
             assert "response_format" not in captured
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("engine_class", [SplashEngine, BatchedEngine])
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    def test_only_splash_receives_tool_strict(
+        self, serve_engine, path, engine_class, strict
+    ):
+        engine = MagicMock(
+            enforces_strict_tools=getattr(engine_class, "enforces_strict_tools", False)
+        )
+        engine.preflight_chat = AsyncMock(side_effect=HTTPException(status_code=418))
+        function = {"name": "read", "strict": strict}
+        if path == "/v1/responses":
+            body = {"input": "hi", "tools": [{"type": "function", **function}]}
+        else:
+            body = {
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": function}],
+            }
+        with serve_engine(engine) as client:
+            response = client.post(path, json={"model": "m", **body})
+
+        assert response.status_code == 418
+        (tool,) = engine.preflight_chat.call_args.kwargs["tools"]
+        expected = strict if engine_class is SplashEngine else None
+        assert tool["function"].get("strict") is expected
 
     @pytest.mark.parametrize("stream", [True, False])
     def test_responses_api(self, serve_engine, stream):

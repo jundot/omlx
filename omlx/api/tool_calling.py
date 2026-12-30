@@ -4314,7 +4314,9 @@ class ToolCallStreamFilter:
         return recovered + buf
 
 
-def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
+def convert_tools_for_template(
+    tools: Optional[List], *, keep_strict: bool = False
+) -> Optional[List[dict]]:
     """
     Convert OpenAI tools format to format expected by tokenizer.apply_chat_template.
 
@@ -4326,6 +4328,7 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
 
     Args:
         tools: List of ToolDefinition objects or dicts in OpenAI format
+        keep_strict: Keep function.strict for an engine that enforces it
 
     Returns:
         List of tool definitions in template format, or None if no tools
@@ -4368,7 +4371,11 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
                     "type": "function",
                     "function": {
                         "name": func_name,
-                        **({"strict": strict} if isinstance(strict, bool) else {}),
+                        **(
+                            {"strict": strict}
+                            if keep_strict and isinstance(strict, bool)
+                            else {}
+                        ),
                         "description": _template_safe_description(func_desc),
                         "parameters": _copy_schema_with_template_defaults(
                             func_params, is_schema=False
