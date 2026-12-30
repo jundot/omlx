@@ -64,7 +64,8 @@ class TestMCPServerConfig:
         assert config.args == ["-m", "mcp_server"]
         assert config.env == {"API_KEY": "secret"}
         assert config.enabled is True
-        assert config.timeout == 30.0
+        # Unset means inherit the manager-wide default_timeout.
+        assert config.timeout is None
 
     def test_sse_config_valid(self):
         """Test valid SSE transport configuration."""

@@ -44,7 +44,9 @@ class MCPServerConfig:
 
     # Common options
     enabled: bool = True
-    timeout: float = 30.0
+    # None means inherit the manager-wide default_timeout; a value here
+    # is this server's own call budget and wins over that default.
+    timeout: Optional[float] = None
 
     # Working directory for the spawned stdio MCP subprocess, passed through
     # to the MCP SDK's StdioServerParameters. Common in configs ported from
