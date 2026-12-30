@@ -1295,20 +1295,29 @@ def test_rebuild_codecs_mse():
 
 
 @pytest.mark.parametrize(
-    "key_dim,value_dim,bits",
-    [(64, 64, 3.5), (192, 128, 3.5), (80, 80, 2.5)],
+    "key_dim,value_dim,bits,key_bits,value_bits",
+    [
+        (64, 64, 3.5, None, None),
+        (192, 128, 3.5, None, None),
+        (80, 80, 2.5, None, None),
+        (128, 128, 3.5, 4.0, 3.0),
+    ],
 )
-def test_rebuild_codecs_fractional_bits(key_dim, value_dim, bits):
+def test_rebuild_codecs_fractional_bits(
+    key_dim, value_dim, bits, key_bits, value_bits
+):
     """Rebuild codecs with fractional bits (3.5 → key=3bit, value=4bit)."""
     keys = mx.random.normal((1, 2, 16, key_dim))
     values = mx.random.normal((1, 2, 16, value_dim))
 
-    tq = TurboQuantKVCache(bits=bits, seed=42)
+    tq = TurboQuantKVCache(bits=bits, seed=42, key_bits=key_bits, value_bits=value_bits)
     tq.update_and_fetch(keys, values)
     expected_k, expected_v = tq.dequantize()
 
     ks, vs = tq.state
-    tq2 = TurboQuantKVCache(bits=bits, seed=42)
+    tq2 = TurboQuantKVCache(
+        bits=bits, seed=42, key_bits=key_bits, value_bits=value_bits
+    )
     tq2.keys = ks
     tq2.values = vs
     tq2.offset = 16

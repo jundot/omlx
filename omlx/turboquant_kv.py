@@ -69,16 +69,8 @@ TurboQuantKVCache.from_cache = _from_cache
 
 def _tq_meta_state(cache):
     offset = cache._idx if isinstance(cache.offset, mx.array) else cache.offset
-    key_dim = (
-        cache.key_codec.dim
-        if cache.key_codec is not None
-        else getattr(cache, "_key_dim", 0)
-    )
-    value_dim = (
-        cache.value_codec.dim
-        if cache.value_codec is not None
-        else getattr(cache, "_value_dim", 0)
-    )
+    key_dim = cache.key_codec.dim if cache.key_codec is not None else 0
+    value_dim = cache.value_codec.dim if cache.value_codec is not None else 0
     return tuple(
         map(
             str,
@@ -93,29 +85,6 @@ def _tq_meta_state(cache):
             ),
         )
     )
-
-
-def _set_tq_meta_state(cache, value):
-    cache.offset = int(value[0])
-    cache.bits = float(value[1])
-    cache.seed = int(value[2])
-    cache.bits, cache.key_bits, cache.value_bits = resolve_kv_bits(
-        cache.bits,
-        float(value[3]) if len(value) > 3 else None,
-        float(value[4]) if len(value) > 4 else None,
-    )
-    if len(value) >= 7:
-        key_dim, value_dim = int(value[5]), int(value[6])
-        if key_dim < 0 or value_dim < 0:
-            raise ValueError("Invalid TurboQuant cache dimensions")
-        cache._key_dim = key_dim
-        cache._value_dim = value_dim
-    else:
-        cache._key_dim = 0
-        cache._value_dim = 0
-
-
-TurboQuantKVCache.meta_state = property(_tq_meta_state, _set_tq_meta_state)
 
 
 __all__ = [
@@ -153,12 +122,19 @@ def _packed_state_width(state, bits: int) -> tuple[int, int]:
     raise TypeError(f"Cannot infer head_dim from state type: {type(state).__name__}")
 
 
-def _tq_bits_pair(bits: float) -> tuple[int, int]:
-    fractional = not math.isclose(bits, round(bits), abs_tol=1e-6)
-    return (
-        int(math.floor(bits) if fractional else bits),
-        int(math.ceil(bits) if fractional else bits),
-    )
+def _resolved_kv_bits(
+    bits: float,
+    key_bits: float | None = None,
+    value_bits: float | None = None,
+) -> tuple[int, int]:
+    _, resolved_k, resolved_v = resolve_kv_bits(bits, key_bits, value_bits)
+    if not math.isclose(
+        resolved_k, round(resolved_k), abs_tol=1e-6
+    ) or not math.isclose(resolved_v, round(resolved_v), abs_tol=1e-6):
+        raise ValueError(
+            f"Unsupported fractional TurboQuant K/V bits: ({resolved_k}, {resolved_v})"
+        )
+    return int(round(resolved_k)), int(round(resolved_v))
 
 
 def _infer_head_dim(state, bits: int, explicit_dim: int | None = None) -> int:
@@ -179,11 +155,17 @@ def _infer_head_dim(state, bits: int, explicit_dim: int | None = None) -> int:
 
 
 def _tq_state_matches_dims(
-    key_state, value_state, bits: float, key_dim: int, value_dim: int
+    key_state,
+    value_state,
+    bits: float,
+    key_dim: int,
+    value_dim: int,
+    key_bits: float | None = None,
+    value_bits: float | None = None,
 ) -> bool:
-    key_bits, val_bits = _tq_bits_pair(bits)
-    k_width, k_eff = _packed_state_width(key_state, key_bits)
-    v_width, v_eff = _packed_state_width(value_state, val_bits)
+    k_bits, v_bits = _resolved_kv_bits(bits, key_bits, value_bits)
+    k_width, k_eff = _packed_state_width(key_state, k_bits)
+    v_width, v_eff = _packed_state_width(value_state, v_bits)
     return (
         k_width == (key_dim * k_eff + 31) // 32
         and v_width == (value_dim * v_eff + 31) // 32
@@ -204,7 +186,9 @@ def _rebuild_codecs(
     This allows rebuilding codecs without the original fp16 tensors,
     which is needed when reconstructing from SSD cache.
     """
-    key_bits, val_bits = _tq_bits_pair(tq_cache.bits)
+    key_bits, val_bits = _resolved_kv_bits(
+        tq_cache.bits, tq_cache.key_bits, tq_cache.value_bits
+    )
     seed = tq_cache.seed
 
     resolved_key_dim = _infer_head_dim(key_state, key_bits, key_dim)

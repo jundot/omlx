@@ -4542,13 +4542,25 @@ class TestTurboQuantMixedPayloadReconstruction:
         """Unwrap a _QuantizedStateProxy to the raw NamedTuple state."""
         return state._state if hasattr(state, "_state") else state
 
-    def _tq_quantize(self, mx, tq_mod, keys, values, bits=4.0, seed=0):
+    def _tq_quantize(
+        self,
+        mx,
+        tq_mod,
+        keys,
+        values,
+        bits=4.0,
+        seed=0,
+        key_bits=None,
+        value_bits=None,
+    ):
         """Quantize (keys, values) with a real TurboQuantKVCache.
 
         Returns (tq_cache, ks_state, vs_state, ref_keys, ref_values) where
         ref_* is the full-state dequantized reference.
         """
-        tq = tq_mod.TurboQuantKVCache(bits=bits, seed=seed)
+        tq = tq_mod.TurboQuantKVCache(
+            bits=bits, seed=seed, key_bits=key_bits, value_bits=value_bits
+        )
         tq.update_and_fetch(keys, values)
         ks = self._unwrap(tq.keys)
         vs = self._unwrap(tq.values)
@@ -4980,11 +4992,24 @@ class TestTurboQuantMixedPayloadReconstruction:
         assert cache.reconstruct_cache(block_table) is None
 
     @pytest.mark.parametrize(
-        "key_dim,value_dim,bits",
-        [(80, 80, 3.5), (257, 257, 4.0), (192, 128, 3.5)],
+        "key_dim,value_dim,bits,key_bits,value_bits",
+        [
+            (80, 80, 3.5, None, None),
+            (257, 257, 4.0, None, None),
+            (192, 128, 3.5, None, None),
+            (128, 128, 3.5, 4.0, 3.0),
+        ],
     )
     def test_tq_ssd_roundtrip_preserves_head_dims(
-        self, mx, tq_mod, tmp_path, key_dim, value_dim, bits
+        self,
+        mx,
+        tq_mod,
+        tmp_path,
+        key_dim,
+        value_dim,
+        bits,
+        key_bits,
+        value_bits,
     ):
         from omlx.cache.type_registry import CacheTypeRegistry
 
@@ -4997,7 +5022,14 @@ class TestTurboQuantMixedPayloadReconstruction:
             mx.float32
         )
         tq, ks, vs, ref_keys, ref_values = self._tq_quantize(
-            mx, tq_mod, keys, values, bits=bits, seed=7
+            mx,
+            tq_mod,
+            keys,
+            values,
+            bits=bits,
+            seed=7,
+            key_bits=key_bits,
+            value_bits=value_bits,
         )
         layer_data = [
             {
@@ -5075,6 +5107,7 @@ class TestTurboQuantMixedPayloadReconstruction:
         [
             ("4", "3.5", "0", "3.0", "4.0", "0", "80"),
             ("4", "3.5", "0", "3.0", "4.0", "128", "80"),
+            ("4", "3.5", "0", "3.0", "4.0", "80"),
         ],
     )
     def test_tq_chain_mismatched_dim_metadata_rejected(self, mx, tq_mod, bad_meta):
