@@ -640,6 +640,10 @@ class TestMuseGlimmerStructuralTag:
         for token in tokens:
             assert matcher.accept_token(self._VOCAB.index(token)), token
 
+    def test_text_only_model_type_uses_muse_parser(self):
+        engine = SimpleNamespace(model_type="muse_glimmer_text")
+        assert _grammar_reasoning_parser(engine, None) == "muse_glimmer"
+
     @requires_xgrammar
     @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_spark"])
     @pytest.mark.parametrize("lead", [" to", "to"])
