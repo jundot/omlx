@@ -39,6 +39,7 @@ from transformers import (
 )
 from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
 
+from ..adapter.muse_glimmer import MUSE_GLIMMER_MODEL_TYPES
 from ..adapter.output_parser import detect_output_parser, repair_tool_parser
 from ..api.thinking import final_turn_start
 from ..api.tool_calling import convert_tools_for_template
@@ -1451,6 +1452,9 @@ class TransformersLLMEngine(BatchedEngine):
         )
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
+        if checkpoint_config.get("model_type") in MUSE_GLIMMER_MODEL_TYPES:
+            # mlx-lm: its Muse parser also reads calls quoted in notes and answers.
+            self._tokenizer._tool_call_start = None
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
         auto_class = AutoModelForCausalLM
         if (

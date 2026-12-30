@@ -46,6 +46,8 @@ try:
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
+    from omlx.patches.dory2 import apply_dory2_patch
+    from omlx.patches.dory2 import oq_layout as dory2_layout
     from omlx.patches.ernie5_5 import oq as ernie5_5_oq
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
@@ -78,6 +80,7 @@ from omlx.model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
     _has_vision_subconfig,
     decision_kind,
+    is_unsupported_pplx,
 )
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
@@ -4188,6 +4191,21 @@ def _estimate_mtp_donor_bytes(source: Path, config: dict, donor: Path) -> int:
     return sum(index[key][3] - index[key][2] for key in mapping)
 
 
+def _check_decision_source(source: Path, config: dict, text_only: bool) -> str | None:
+    if is_unsupported_pplx(source, config):
+        raise ValueError(
+            "oQ supports only Perplexity Decider v1.3 on a dense Qwen3.5 backbone"
+        )
+    kind = decision_kind(source, config)
+    if text_only and kind in {"d3", "pplx"}:
+        name = "Decision 3.0" if kind == "d3" else "Perplexity Decider"
+        raise ValueError(
+            f"{name} reads images with its vision tower; text-only output is "
+            "not supported"
+        )
+    return kind
+
+
 def estimate_bpw_and_size(
     model_path: str,
     oq_level: int,
@@ -4230,8 +4248,7 @@ def estimate_bpw_and_size(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if text_only and decision_kind(source, config) == "d3":
-        raise ValueError("Decision 3.0 requires its vision encoder")
+    _check_decision_source(source, config, text_only)
     if text_only and config.get("model_type") == LING_VL_MODEL_TYPE:
         raise ValueError("oQ has no text-only output for Ling 3.2 Flash")
 
@@ -5404,6 +5421,9 @@ def _build_model_sanitizer(
         if config.get("model_type") == LING_VL_MODEL_TYPE:
             apply_ling_vl_patch()
 
+        if config.get("model_type") == "dory2":
+            apply_dory2_patch()
+
         # Apply mlx-lm MTP patch so the patched __init__/sanitize handle
         # mtp.* tensors correctly. Idempotent — apply() is a no-op once
         # patched.
@@ -5473,6 +5493,7 @@ _SIDECAR_PATTERNS = (
     "added_tokens.json",
     "merges.txt",
     "vocab.json",
+    "config_sentence_transformers.json",
 )
 
 # Processor configs describe image / audio preprocessing. A text-only
@@ -7731,17 +7752,12 @@ def quantize_oq_streaming(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    kind = decision_kind(source, config)
+    kind = _check_decision_source(source, config, text_only)
     if kind == "d3":
-        if text_only:
-            raise ValueError(
-                "Decision 3.0 reads images with its vision tower; text-only "
-                "output is not supported"
-            )
         d3_config = json.loads((source / D3_DECISION_CONFIG).read_text())
         if d3_config.get("attention_mode") == "noncausal_full_attention":
             config["_oq_noncausal_attention"] = True
-    elif kind == "nemotron":
+    elif kind in {"nemotron", "pplx"}:
         config["_oq_noncausal_attention"] = True
     static_sensitivity_map = _normalize_sensitivity_map_override(
         config, sensitivity_map_override
@@ -9119,6 +9135,8 @@ def _find_model_layers(model):
         return model.model.language_model.embed, model.layers
     if inkling2_layout.is_inkling2_model(model):
         return inkling2_layout.embed_fn(model), inkling2_layout.walk_layers(model)
+    if dory2_layout.is_dory2_model(model):
+        return model.model.embed_tokens, dory2_layout.walk_layers(model)
     if getattr(model, "model_type", None) == "deepseek_v41":
         return model.language_model.embed, model.language_model.layers
     if getattr(model, "model_type", None) == "spark2_5":
@@ -9173,6 +9191,7 @@ _DEEPSEEK_V4_LAYER_STATE_KIND = "deepseek_v4"
 _KIMI_K3_LAYER_STATE_KIND = "kimi_k3"
 _LLAMA4_SCALED_LAYER_STATE_KIND = "llama4_attn_scale"
 _INKLING2_LAYER_STATE_KIND = "inkling2"
+_DORY2_LAYER_STATE_KIND = "dory2"
 
 
 def _find_layer_model(model, layers):
@@ -9509,7 +9528,7 @@ def _commit_layer_forward_aux(state, layer_idx: int, aux, fallback=None) -> None
         state["prev_topk_indices"] = aux if aux is not None else fallback
     elif state.get("kind") == _KIMI_K3_LAYER_STATE_KIND:
         state["blocks"] = aux
-    elif state.get("kind") == _INKLING2_LAYER_STATE_KIND:
+    elif state.get("kind") in (_INKLING2_LAYER_STATE_KIND, _DORY2_LAYER_STATE_KIND):
         state.update(aux)
 
 
@@ -9620,6 +9639,11 @@ def _forward_layer_result(block, inputs, mask, position_ids, layer_idx=None):
             raise RuntimeError(
                 f"Inkling 2 calibration forward failed at layer {layer_idx}: {e}"
             ) from e
+    if (
+        isinstance(position_ids, dict)
+        and position_ids.get("kind") == _DORY2_LAYER_STATE_KIND
+    ):
+        return dory2_layout.walk_step(block, position_ids, layer_idx, inputs)
     if (
         isinstance(position_ids, dict)
         and position_ids.get("kind") == _LLAMA4_SCALED_LAYER_STATE_KIND
@@ -9890,6 +9914,9 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
             "kind": _INKLING2_LAYER_STATE_KIND,
             **inkling2_layout.walk_state(model),
         }
+        return inputs, [None] * len(layers), state
+    if dory2_layout.is_dory2_model(model):
+        state = {"kind": _DORY2_LAYER_STATE_KIND, "model": model}
         return inputs, [None] * len(layers), state
     gemma4_inputs = _prepare_gemma4_layer_inputs(model, layers, calib_data, inputs)
     if gemma4_inputs is not None:
@@ -10315,6 +10342,10 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
+    if model_type == "dory2":
+        return _collect_untied_lm_head_imatrix(
+            model.model, hidden, collector, "lm_head"
+        )
     if model_type not in (
         "glm5_next",
         "flint",

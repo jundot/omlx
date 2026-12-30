@@ -33,7 +33,11 @@ from jsonschema.exceptions import UndefinedTypeCheck
 
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
-from .thinking import extract_thinking, leading_thinking_only
+from .thinking import (
+    extract_thinking,
+    leading_thinking_only,
+    normalize_think_tags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2315,9 +2319,15 @@ def _parse_tool_calls_impl(
         # Only a leading block is thinking; later tags are answer text.
         cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
     else:
+        if "<think>" in cleaned_text:
+            cleaned_text = mask_call_think_tags(
+                cleaned_text, tokenizer, tools, thinking_removed=True
+            )
         cleaned_text = re.sub(
             r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
         ).strip()
+        if _MASK_CHAR not in text:
+            cleaned_text = cleaned_text.replace(_MASKED_LT, "<")
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
@@ -3066,6 +3076,7 @@ class ToolCallStreamSegment:
 
     kind: str
     text: str
+    start: int = 0
 
 
 class ToolCallStreamFilter:
@@ -3198,6 +3209,7 @@ class ToolCallStreamFilter:
         self._completed_envelope_overflowed = False
         self._capture_ordered_segments = bool(capture_ordered_segments)
         self._ordered_segments: List[ToolCallStreamSegment] = []
+        self._fed_len = 0
         # IFM groups are parsed together at EOF. Hold from the first opener
         # so failed parsing can return the exact suffix in its original order,
         # including prose between groups, without repeating streamed content.
@@ -3343,7 +3355,11 @@ class ToolCallStreamFilter:
         self._completed_envelope_bytes += len(completed)
         if self._capture_ordered_segments:
             self._ordered_segments.append(
-                ToolCallStreamSegment("envelope", completed)
+                ToolCallStreamSegment(
+                    "envelope",
+                    completed,
+                    self._fed_len - len(self._buffer) - len(completed),
+                )
             )
 
     def _clear_pending_envelope(self) -> None:
@@ -4099,6 +4115,7 @@ class ToolCallStreamFilter:
         if not self.active:
             return text
 
+        self._fed_len += len(text)
         out: List[str] = []
         # Prose fast path: no marker can begin, so skip the scan below.
         if (
@@ -4203,8 +4220,8 @@ class ToolCallStreamFilter:
                 )
                 if self._pending_start_marker == _XML_FUNCTION_OPEN:
                     self._after_naked_function = True
-                self._record_completed_envelope(completed)
                 self._buffer = self._buffer[end_idx + len(self._suppressing_until) :]
+                self._record_completed_envelope(completed)
                 self._suppressing_until = None
                 self._clear_pending_envelope()
                 continue
@@ -4314,7 +4331,159 @@ class ToolCallStreamFilter:
         return recovered + buf
 
 
-def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
+_THINK_TAG_RE = re.compile(r"<(/?)(think(?::opensource)?)>")
+_THINK_OPEN_RE = re.compile(r"<think(?::opensource)?>")
+_THINK_CLOSE_RE = re.compile(r"</think(?::opensource)?>")
+_INNER_CALL_HEAD_RE = re.compile(r"\s*<(?:function|invoke)\b")
+_MASK_CHAR = "\ue000"
+_MASKED_LT = f"<{_MASK_CHAR}"
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>|</?think>", re.DOTALL)
+_RESTRICTED_SCHEMA_RE = re.compile(
+    r'"(?:enum|const|\$ref|pattern|format|maxLength)"'
+)
+
+
+def _tagged_names_and_untagged_text(call: ToolCall) -> tuple[list[str], str]:
+    arguments = call.function.arguments
+    tagged_names: list[str] = []
+    json.loads(
+        arguments,
+        object_pairs_hook=lambda pairs: tagged_names.extend(
+            name for name, _ in pairs if _MASKED_LT in name
+        ),
+    )
+    text = _THINK_BLOCK_RE.sub("", arguments.replace(_MASKED_LT, "<"))
+    return tagged_names, re.sub(r"(?:\\[nrt]|\s)+", "", text)
+
+
+def _has_tagged_restricted_value(call: ToolCall, tools: list) -> bool:
+    properties = _tool_param_properties(call.function.name, tools)
+    return any(
+        _MASKED_LT in json.dumps(value, ensure_ascii=False)
+        and _RESTRICTED_SCHEMA_RE.search(json.dumps(properties.get(name), default=str))
+        for name, value in json.loads(call.function.arguments).items()
+    )
+
+
+def mask_call_think_tags(
+    text: str,
+    tokenizer: Any,
+    tools: list | None,
+    *,
+    truncated: bool = False,
+    thinking_removed: bool = False,
+) -> str:
+    """Mask the think tags that can only be argument text of a closed call.
+
+    Stops at the first call that can be read another way.
+    """
+    if (
+        not tools
+        or _MASK_CHAR in text
+        or "mm:think>" in text
+        or not _THINK_TAG_RE.search(text)
+    ):
+        return text
+    calls = ToolCallStreamFilter(tokenizer, tools=tools)
+    first_open = text.find("<think>")
+    last_close = max((m.start() for m in _THINK_CLOSE_RE.finditer(text)), default=-1)
+    cache: dict[Any, Any] = {}
+    parts: list[str] = []
+    copied = pos = 0
+    first_call = len(text)
+    while found := calls._find_start_envelope(text, pos, cache):
+        index, consume_len, close = found
+        thought = _THINK_OPEN_RE.search(text, pos, index)
+        if thought and thought.start() < last_close:
+            pos = _THINK_CLOSE_RE.search(text, thought.end()).end()
+            continue
+        start = index + consume_len
+        span: tuple[int, int] | None
+        if close is None:
+            span = (start, start)
+        elif close == _XML_FUNCTION_CLOSE:
+            end = _naked_function_end(text, start)
+            span = None if end is None else (end - len(close), end)
+        else:
+            span = _find_marker_span_end(text, start, close)
+        if span is None:
+            break
+        payload_end, pos = span
+        first_call = min(first_call, index)
+        tags = list(_THINK_TAG_RE.finditer(text, index, pos))
+        if not tags:
+            continue
+        if any(match[2] != "think" for match in tags):
+            break
+        if tags[0][1] and not (thinking_removed or 0 <= first_open < index):
+            break
+        depth = 0
+        for match in tags:
+            depth = max(depth - 1, 0) if match[1] else depth + 1
+        if depth and (truncated or last_close >= pos):
+            break
+        head = _INNER_CALL_HEAD_RE.match(text, start)
+        nested = calls._find_start_envelope(text, head.end() if head else start, cache)
+        if nested and nested[0] < payload_end:
+            break
+        masked, count = _THINK_TAG_RE.subn(rf"{_MASKED_LT}\1think>", text[index:pos])
+        untagged = _THINK_BLOCK_RE.sub("", text[index:pos])
+        if "<think>" in untagged:
+            break
+        bare = masked.startswith(_XML_FUNCTION_OPEN)
+        wrapper = "<tool_call>{}</tool_call>" if bare else "{}"
+        _, parsed = parse_tool_calls(wrapper.format(masked), tokenizer, tools)
+        if count != sum(
+            call.function.arguments.count(_MASKED_LT) for call in parsed or ()
+        ):
+            break
+        _, plain = parse_tool_calls(wrapper.format(untagged), tokenizer, tools)
+        if [_tagged_names_and_untagged_text(call) for call in plain or ()] != [
+            _tagged_names_and_untagged_text(call) for call in parsed or ()
+        ]:
+            break
+        if any(_has_tagged_restricted_value(call, tools) for call in parsed or ()):
+            break
+        parts += text[copied:index], masked
+        copied = pos
+    masked = "".join(parts) + text[copied:]
+    rest = normalize_think_tags(masked[first_call:])
+    rest = re.sub(r"<think>.*?</think>", "", rest, flags=re.DOTALL)
+    return text if "</think>" in rest else masked
+
+
+def extract_thinking_outside_calls(
+    text: str,
+    tokenizer: Any,
+    tools: list | None,
+    *,
+    truncated: bool = False,
+    start_in_thinking: bool = False,
+    leading_only: bool = False,
+) -> tuple[str, str]:
+    """Run ``extract_thinking`` but keep think tags inside tool-call arguments."""
+    masked = text
+    if not leading_only:
+        opened = normalize_think_tags(text).lstrip().startswith("<think>")
+        if start_in_thinking and not opened:
+            text = "<think>" + text
+        masked = mask_call_think_tags(text, tokenizer, tools, truncated=truncated)
+        if _THINK_OPEN_RE.split(masked, 1)[0] != _THINK_OPEN_RE.split(text, 1)[0]:
+            masked = "<think></think>" + masked
+    thinking, content = extract_thinking(
+        masked,
+        truncated=truncated,
+        start_in_thinking=start_in_thinking,
+        leading_only=leading_only,
+    )
+    if _MASK_CHAR in text:
+        return thinking, content
+    return thinking.replace(_MASKED_LT, "<"), content.replace(_MASKED_LT, "<")
+
+
+def convert_tools_for_template(
+    tools: Optional[List], *, keep_strict: bool = False
+) -> Optional[List[dict]]:
     """
     Convert OpenAI tools format to format expected by tokenizer.apply_chat_template.
 
@@ -4326,6 +4495,7 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
 
     Args:
         tools: List of ToolDefinition objects or dicts in OpenAI format
+        keep_strict: Keep function.strict for an engine that enforces it
 
     Returns:
         List of tool definitions in template format, or None if no tools
@@ -4346,12 +4516,14 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
         if tool_type == "function" and tool_func:
             # Handle function as dict or Pydantic model
             if isinstance(tool_func, dict):
+                strict = tool_func.get("strict")
                 func_name = tool_func.get("name", "")
                 func_desc = tool_func.get("description", "")
                 func_params = tool_func.get(
                     "parameters", {"type": "object", "properties": {}}
                 )
             else:
+                strict = getattr(tool_func, "strict", None)
                 func_name = getattr(tool_func, "name", "")
                 func_desc = getattr(tool_func, "description", "")
                 func_params = getattr(
@@ -4366,6 +4538,11 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
                     "type": "function",
                     "function": {
                         "name": func_name,
+                        **(
+                            {"strict": strict}
+                            if keep_strict and isinstance(strict, bool)
+                            else {}
+                        ),
                         "description": _template_safe_description(func_desc),
                         "parameters": _copy_schema_with_template_defaults(
                             func_params, is_schema=False

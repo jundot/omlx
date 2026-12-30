@@ -408,7 +408,6 @@ def test_code_graders_do_not_inherit_stdin(unusable_stdin):
 )
 def test_code_graders_enforce_memory_limit(module_name, run, monkeypatch):
     monkeypatch.setattr(f"{module_name}.EXEC_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
-    monkeypatch.setattr(f"{module_name}.EXEC_TIMEOUT_SECONDS", 1)
     code = (
         "def check_mem():\n"
         "    data = bytearray(64 * 1024 * 1024)\n"

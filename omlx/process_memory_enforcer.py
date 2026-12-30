@@ -1215,6 +1215,8 @@ class ProcessMemoryEnforcer:
         if max_bytes <= 0:
             return 0
         used = self._hot_cache_used_bytes()
+        if used <= 0:
+            return 0
         return min(max_bytes, used + _HOT_CACHE_RESERVATION_SLACK_BYTES)
 
     def _scheduler_limit_bytes(

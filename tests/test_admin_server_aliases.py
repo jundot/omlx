@@ -410,6 +410,16 @@ class TestServerInfoEndpoint:
         assert "localhost" in result["aliases"]
         assert "127.0.0.1" in result["aliases"]
 
+    def test_reports_a_dmg_without_nax_kernels(self, monkeypatch):
+        monkeypatch.setattr(admin_routes, "mlx_lacks_nax_kernels", lambda: True)
+        monkeypatch.setattr(admin_routes, "get_install_method", lambda: "dmg")
+        gs = _make_global_settings(server_aliases=["localhost"], host="127.0.0.1")
+        with _patched_global_settings(gs):
+            result = asyncio.run(admin_routes.get_server_info(is_admin=True))
+
+        assert result["nax_kernels_missing"] is True
+        assert result["install_method"] == "dmg"
+
     def test_returns_503_when_settings_unavailable(self):
         with _patched_global_settings(None):
             with pytest.raises(HTTPException) as exc_info:

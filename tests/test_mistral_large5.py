@@ -512,6 +512,41 @@ def test_decode_logits_match_fp32_quantized_head(
 
 
 @needs_metal
+def test_bf16_head_logits_skip_the_float32_weight_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config()).language_model
+    head = nn.Linear(3072, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    lm.lm_head = head
+    lm.eval()
+    h = mx.random.normal((1, 8, 3072), key=mx.random.key(29)).astype(mx.bfloat16)
+    serial = mx.concatenate(
+        [h[:, i : i + 1].astype(mx.float32) @ head.weight.T for i in range(8)], axis=1
+    )
+    mx.eval(serial)
+
+    head_calls = []
+    linear_call = nn.Linear.__call__
+
+    def record_head_call(layer, x):
+        if layer is head:
+            head_calls.append(x.shape)
+        return linear_call(layer, x)
+
+    monkeypatch.setattr(nn.Linear, "__call__", record_head_call)
+    for n in range(1, 9):
+        assert mx.array_equal(lm._project_logits(h[:, :n]), serial[:, :n]).item()
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        for n in range(2, 9):
+            assert mx.array_equal(lm._project_logits(h[:, :n]), serial[:, :n]).item()
+    finally:
+        set_verify_qmm_armed(False)
+    assert head_calls == []
+
+
+@needs_metal
 def test_decode_switch_mlp_matches_stock_expert_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
