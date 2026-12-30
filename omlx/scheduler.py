@@ -770,7 +770,6 @@ class _SsdPrefetch:
 
 def _run_ssd_prefetch_subprocess(
     files: list[tuple[Path, int]],
-    skip_superseded_recurrent: bool,
     stop: threading.Event,
 ) -> tuple[int, int]:
     """Warm block-file pages in a subprocess.
@@ -786,10 +785,7 @@ def _run_ssd_prefetch_subprocess(
         stdout=subprocess.PIPE,
     )
     payload = json.dumps(
-        {
-            "files": [[str(path), size] for path, size in files],
-            "skip_superseded_recurrent": skip_superseded_recurrent,
-        }
+        {"files": [[str(path), size] for path, size in files]}
     ).encode()
     try:
         proc.stdin.write(payload)
@@ -11883,7 +11879,6 @@ class Scheduler:
             future=self._ssd_prefetch_executor.submit(
                 _run_ssd_prefetch_subprocess,
                 files,
-                not self.config.hot_cache_max_size,
                 self._ssd_prefetch_stop,
             ),
             started_s=time.monotonic(),

@@ -935,7 +935,7 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
     release = threading.Event()
 
-    def held_prefetch(files, skip_superseded_recurrent, stop):
+    def held_prefetch(files, stop):
         assert release.wait(30)
         return len(files), sum(size for _path, size in files)
 
