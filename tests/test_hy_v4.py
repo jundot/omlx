@@ -430,6 +430,42 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
         row = accepted
 
 
+@pytest.mark.parametrize("rows", [16, 128])
+def test_wide_copy_rolls_back_to_the_accepted_prefix(rows):
+    cache_rollback.apply()
+    config = _with_dfly21(_flash_config())
+    config["text_config"].update(sliding_window=512, index_topk=128)
+    model = _model(config)
+    lm = model.language_model
+    lm.configure_mtp(True, 3)
+    prompt = 700
+    ids = mx.array(_ids(7, n=prompt + rows + 20)[None])
+    for accepted in (0, rows // 2, rows - 1):
+        cache = model.make_cache()
+        lm(ids[:, :prompt], cache=cache, skip_logits=True)
+        cache_rollback.set_undo_armed(True)
+        try:
+            wide = lm(ids[:, prompt : prompt + rows], cache=cache).logits
+            mx.eval(wide)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        assert lm.mtp_partial_rollback(cache, accepted, rows - 1)
+
+        kept = prompt + accepted + 1
+        clean = model.make_cache()
+        lm(ids[:, :prompt], cache=clean, skip_logits=True)
+        serial = [
+            lm(ids[:, i : i + 1], cache=clean).logits for i in range(prompt, kept)
+        ]
+        want = mx.concatenate(serial, axis=1)
+        assert mx.allclose(wide[:, : accepted + 1], want, atol=2e-3).item()
+        for i in range(kept, kept + 20):
+            token = ids[:, i : i + 1]
+            after = lm(token, cache=cache).logits
+            expected = lm(token, cache=clean).logits
+            assert mx.allclose(after, expected, atol=2e-3).item()
+
+
 def _quantized_model(kind, bits, dfly=False, calm=False, dtype=mx.bfloat16):
     config = _hy4_config() if kind == "hy4" else _flash_config()
     if calm:
@@ -945,6 +981,29 @@ def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
     _generate(model, [_ids(11, n=26), _ids(12, n=19)], 10, use_mtp=True)
     assert len(widths) > 4
     assert set(widths) == {768}
+
+
+def test_wide_copy_keeps_its_width_beside_another_request(monkeypatch):
+    assert apply_mlx_lm_mtp_patch()
+    model = _quantized_model("flash", None, dfly=True, calm=True, dtype=mx.float32)
+    prompts = [_ids(11, n=26), _ids(12, n=19)]
+    expected = [_generate(model, [p], 60, use_mtp=False)[0] for p in prompts]
+    copy = expected[0][:40]
+    widths = set()
+    verify = bg._run_verify_cycle
+
+    def proposed(self, limit, wide_limit=None):
+        return copy if self._ids[0] == prompts[0][0] else []
+
+    def tracked(row, state):
+        if state.batch_rows == 2 and state.copy_drafts:
+            widths.add(state.drafts.shape[0])
+        verify(row, state)
+
+    monkeypatch.setattr(bg._context_copy.ContextCopy, "propose", proposed)
+    monkeypatch.setattr(bg, "_run_verify_cycle", tracked)
+    assert _generate(model, prompts, 60, use_mtp=True) == expected
+    assert widths == {40}
 
 
 def _checkpoint(path, cfg, model):
