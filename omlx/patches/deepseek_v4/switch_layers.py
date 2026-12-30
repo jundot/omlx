@@ -86,6 +86,8 @@ def _scatter_unsort(x, inv_order, shape=None):
 def _mxfp4_block_builder(num_experts: int, bm: int):
     source = r"""
         const uint expert = thread_index_in_threadgroup;
+        const int M = indices_shape[0];
+        const int MAX_BLOCKS = (M + BM - 1) / BM + NUM_EXPERTS;
 
         threadgroup atomic_int local_count;
         if (expert == 0) {
@@ -156,8 +158,6 @@ def _build_mxfp4_blocks(indices: mx.array, num_experts: int, bm: int):
         template=[
             ("NUM_EXPERTS", num_experts),
             ("BM", bm),
-            ("M", indices.size),
-            ("MAX_BLOCKS", max_blocks),
         ],
         grid=(num_experts, 1, 1),
         threadgroup=(num_experts, 1, 1),
