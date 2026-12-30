@@ -40,6 +40,7 @@ from mlx_vlm.turboquant import (
     _state_nbytes,
     _validate_bits,
     _write_state,
+    resolve_kv_bits,
     turboquant_enabled,
 )
 
@@ -64,6 +65,57 @@ def _from_cache(cls, cache, bits, seed=0):
 
 
 TurboQuantKVCache.from_cache = _from_cache
+
+
+def _tq_meta_state(cache):
+    offset = cache._idx if isinstance(cache.offset, mx.array) else cache.offset
+    key_dim = (
+        cache.key_codec.dim
+        if cache.key_codec is not None
+        else getattr(cache, "_key_dim", 0)
+    )
+    value_dim = (
+        cache.value_codec.dim
+        if cache.value_codec is not None
+        else getattr(cache, "_value_dim", 0)
+    )
+    return tuple(
+        map(
+            str,
+            (
+                offset,
+                cache.bits,
+                cache.seed,
+                cache.key_bits,
+                cache.value_bits,
+                key_dim,
+                value_dim,
+            ),
+        )
+    )
+
+
+def _set_tq_meta_state(cache, value):
+    cache.offset = int(value[0])
+    cache.bits = float(value[1])
+    cache.seed = int(value[2])
+    cache.bits, cache.key_bits, cache.value_bits = resolve_kv_bits(
+        cache.bits,
+        float(value[3]) if len(value) > 3 else None,
+        float(value[4]) if len(value) > 4 else None,
+    )
+    if len(value) >= 7:
+        key_dim, value_dim = int(value[5]), int(value[6])
+        if key_dim < 0 or value_dim < 0:
+            raise ValueError("Invalid TurboQuant cache dimensions")
+        cache._key_dim = key_dim
+        cache._value_dim = value_dim
+    else:
+        cache._key_dim = 0
+        cache._value_dim = 0
+
+
+TurboQuantKVCache.meta_state = property(_tq_meta_state, _set_tq_meta_state)
 
 
 __all__ = [
@@ -93,25 +145,58 @@ def _quantization_config(cache):
 # ---------------------------------------------------------------------------
 
 
-def _infer_head_dim(state, bits: int) -> int:
-    """Infer head_dim from a TQ quantized state's packed tensor width.
-
-    MSEState.indices has shape (..., packed_width) where
-    packed_width = ceil(head_dim * bits / 32).
-    """
+def _packed_state_width(state, bits: int) -> tuple[int, int]:
     if isinstance(state, TurboQuantMSEState):
-        packed_width = state.indices.shape[-1]
-    elif isinstance(state, TurboQuantProdState):
-        packed_width = state.mse_indices.shape[-1]
-        bits = max(bits - 1, 1)
-    else:
-        raise TypeError(
-            f"Cannot infer head_dim from state type: {type(state).__name__}"
+        return state.indices.shape[-1], bits
+    if isinstance(state, TurboQuantProdState):
+        return state.mse_indices.shape[-1], max(bits - 1, 1)
+    raise TypeError(f"Cannot infer head_dim from state type: {type(state).__name__}")
+
+
+def _tq_bits_pair(bits: float) -> tuple[int, int]:
+    fractional = not math.isclose(bits, round(bits), abs_tol=1e-6)
+    return (
+        int(math.floor(bits) if fractional else bits),
+        int(math.ceil(bits) if fractional else bits),
+    )
+
+
+def _infer_head_dim(state, bits: int, explicit_dim: int | None = None) -> int:
+    """Resolve head_dim from explicit metadata or a TQ state's packed width."""
+    packed_width, effective_bits = _packed_state_width(state, bits)
+    if explicit_dim is None:
+        return packed_width * 32 // effective_bits
+    if explicit_dim <= 0:
+        raise ValueError(f"Invalid TurboQuant head_dim: {explicit_dim}")
+    expected_width = (explicit_dim * effective_bits + 31) // 32
+    if packed_width != expected_width:
+        raise ValueError(
+            f"TurboQuant packed width {packed_width} disagrees with "
+            f"head_dim={explicit_dim} at {effective_bits} bits "
+            f"(expected {expected_width})"
         )
-    return packed_width * 32 // bits
+    return explicit_dim
 
 
-def _rebuild_codecs(tq_cache: TurboQuantKVCache, key_state, value_state) -> None:
+def _tq_state_matches_dims(
+    key_state, value_state, bits: float, key_dim: int, value_dim: int
+) -> bool:
+    key_bits, val_bits = _tq_bits_pair(bits)
+    k_width, k_eff = _packed_state_width(key_state, key_bits)
+    v_width, v_eff = _packed_state_width(value_state, val_bits)
+    return (
+        k_width == (key_dim * k_eff + 31) // 32
+        and v_width == (value_dim * v_eff + 31) // 32
+    )
+
+
+def _rebuild_codecs(
+    tq_cache: TurboQuantKVCache,
+    key_state,
+    value_state,
+    key_dim: int | None = None,
+    value_dim: int | None = None,
+) -> None:
     """Rebuild TQ codecs deterministically from (head_dim, bits, seed).
 
     TQ codecs (rotation matrices, codebooks) are fully determined by
@@ -119,17 +204,25 @@ def _rebuild_codecs(tq_cache: TurboQuantKVCache, key_state, value_state) -> None
     This allows rebuilding codecs without the original fp16 tensors,
     which is needed when reconstructing from SSD cache.
     """
-    bits = tq_cache.bits
+    key_bits, val_bits = _tq_bits_pair(tq_cache.bits)
     seed = tq_cache.seed
-    fractional = not math.isclose(bits, round(bits), abs_tol=1e-6)
-    key_bits = int(math.floor(bits) if fractional else bits)
-    val_bits = int(math.ceil(bits) if fractional else bits)
 
-    head_dim = _infer_head_dim(key_state, key_bits)
+    resolved_key_dim = _infer_head_dim(key_state, key_bits, key_dim)
+    if value_dim is None:
+        v_width, v_eff = _packed_state_width(value_state, val_bits)
+        if v_width == (resolved_key_dim * v_eff + 31) // 32:
+            resolved_value_dim = resolved_key_dim
+        else:
+            resolved_value_dim = v_width * 32 // v_eff
+    else:
+        resolved_value_dim = _infer_head_dim(value_state, val_bits, value_dim)
 
-    dummy = mx.zeros((1, 1, 1, head_dim))
-    tq_cache.key_codec = _build_codec(dummy, key_bits, mode="mse", seed=seed)
-    tq_cache.value_codec = _build_codec(dummy, val_bits, mode="mse", seed=seed + 1)
+    tq_cache.key_codec = _build_codec(
+        mx.zeros((1, 1, 1, resolved_key_dim)), key_bits, mode="mse", seed=seed
+    )
+    tq_cache.value_codec = _build_codec(
+        mx.zeros((1, 1, 1, resolved_value_dim)), val_bits, mode="mse", seed=seed + 1
+    )
 
 
 def _concat_state_token_axis(states):

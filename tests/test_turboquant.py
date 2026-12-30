@@ -414,6 +414,12 @@ def test_batch_tq_state_property():
 
 
 def test_batch_tq_meta_state_round_trip():
+    from mlx_vlm.turboquant import (
+        BatchTurboQuantKVCache as UpstreamBatchTurboQuantKVCache,
+    )
+
+    from omlx.cache.type_registry import CacheTypeRegistry
+
     batch = BatchTurboQuantKVCache([0], bits=3.5, seed=42)
     batch.update_and_fetch(
         mx.random.normal((1, 2, 4, 32)), mx.random.normal((1, 2, 4, 32))
@@ -424,6 +430,21 @@ def test_batch_tq_meta_state_round_trip():
     batch2.meta_state = ms
     assert batch2.bits == pytest.approx(3.5)
     assert batch2.seed == 42
+
+    upstream_batch = UpstreamBatchTurboQuantKVCache([0, 1], bits=3.5, seed=7)
+    upstream_batch.update_and_fetch(
+        mx.random.normal((2, 2, 4, 80)), mx.random.normal((2, 2, 4, 48))
+    )
+    handler = CacheTypeRegistry.get_handler_by_class_name("BatchTurboQuantKVCache")
+    assert handler.serialize_meta_state(upstream_batch) == (
+        "4",
+        "3.5",
+        "7",
+        "3.0",
+        "4.0",
+        "80",
+        "48",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1273,25 +1294,29 @@ def test_rebuild_codecs_mse():
     assert mx.allclose(expected_v, rebuilt_v, atol=1e-5).item()
 
 
-def test_rebuild_codecs_fractional_bits():
+@pytest.mark.parametrize(
+    "key_dim,value_dim,bits",
+    [(64, 64, 3.5), (192, 128, 3.5), (80, 80, 2.5)],
+)
+def test_rebuild_codecs_fractional_bits(key_dim, value_dim, bits):
     """Rebuild codecs with fractional bits (3.5 → key=3bit, value=4bit)."""
-    keys = mx.random.normal((1, 2, 16, 64))
-    values = mx.random.normal((1, 2, 16, 64))
+    keys = mx.random.normal((1, 2, 16, key_dim))
+    values = mx.random.normal((1, 2, 16, value_dim))
 
-    tq = TurboQuantKVCache(bits=3.5, seed=42)
+    tq = TurboQuantKVCache(bits=bits, seed=42)
     tq.update_and_fetch(keys, values)
     expected_k, expected_v = tq.dequantize()
 
     ks, vs = tq.state
-    tq2 = TurboQuantKVCache(bits=3.5, seed=42)
+    tq2 = TurboQuantKVCache(bits=bits, seed=42)
     tq2.keys = ks
     tq2.values = vs
     tq2.offset = 16
     _rebuild_codecs(tq2, ks, vs)
     rebuilt_k, rebuilt_v = tq2.dequantize()
 
-    assert mx.allclose(expected_k, rebuilt_k, atol=1e-5).item()
-    assert mx.allclose(expected_v, rebuilt_v, atol=1e-5).item()
+    assert mx.array_equal(expected_k, rebuilt_k).item()
+    assert mx.array_equal(expected_v, rebuilt_v).item()
 
 
 def test_infer_head_dim():

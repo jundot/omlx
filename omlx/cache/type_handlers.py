@@ -276,6 +276,10 @@ class CacheTypeHandler(ABC):
                 cache_obj.offset,
                 cache_obj._idx,
             )
+        if type(cache_obj).__name__ in ("TurboQuantKVCache", "BatchTurboQuantKVCache"):
+            from ..turboquant_kv import _tq_meta_state
+
+            return _tq_meta_state(cache_obj)
         meta_state = getattr(cache_obj, "meta_state", ())
         if meta_state in (None, ""):
             return ()
