@@ -2792,7 +2792,7 @@ class VLMBatchedEngine(BaseEngine):
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
                 max_memory_entries=4096,
                 max_memory_bytes=1024**3,
-                numerics=numerics_revision_for_model(self._vlm_model),
+                numerics=numerics_revision_for_model(self._vlm_model, self._model_name),
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",

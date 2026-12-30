@@ -18341,7 +18341,7 @@ class Scheduler:
                 )
             return None
         layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
-        numerics = numerics_revision_for_model(self.model)
+        numerics = numerics_revision_for_model(self.model, self.config.model_path)
 
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
