@@ -10314,6 +10314,34 @@ class TestSchedulerAdapterGrouping:
             assert request.cached_tokens == 16
             scheduler.shutdown()
 
+    def test_replaced_weights_do_not_reuse_ssd_blocks(self, make_scheduler, tmp_path):
+        model_path = tmp_path / "model"
+        model_path.mkdir()
+        weights = model_path / "model.safetensors"
+        (model_path / "consolidated.safetensors").symlink_to(tmp_path / "deleted")
+
+        def cached_tokens(request_id):
+            scheduler = make_scheduler(
+                model_name="marker",
+                model_path=str(model_path),
+                paged_ssd_cache_dir=str(tmp_path / "ssd"),
+                paged_cache_block_size=8,
+                paged_ssd_cache_max_size=16 << 20,
+            )
+            scheduler.refresh_ssd_layer_signature()
+            request = self._enqueue(scheduler, request_id, None)
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            scheduler.shutdown()
+            return request.cached_tokens
+
+        weights.write_bytes(b"old")
+        assert cached_tokens("fill") == 0
+        assert cached_tokens("same-files") == 16
+        weights.write_bytes(b"replaced")
+        assert cached_tokens("replaced") == 0
+        assert cached_tokens("replaced-again") == 16
+
     def test_deferred_prefix_keeps_its_place_across_adapters(
         self, make_scheduler, tmp_path
     ):

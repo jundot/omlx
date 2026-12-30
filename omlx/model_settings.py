@@ -411,6 +411,7 @@ class ModelSettings:
         chat_template_kwargs: Extra chat template keyword arguments.
         forced_ct_kwargs: Keys in chat_template_kwargs that cannot be overridden.
         ttl_seconds: Auto-unload after idle seconds (None = no TTL).
+        max_concurrent_requests: Requests this model serves at once (None = global).
         model_type_override: "llm", "vlm", "embedding", "reranker", "decision",
             or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
@@ -550,6 +551,7 @@ class ModelSettings:
         None  # Keys that cannot be overridden by API requests
     )
     ttl_seconds: Optional[int] = None  # Auto-unload after idle seconds (None = no TTL)
+    max_concurrent_requests: int | None = None
     model_type_override: Optional[str] = (
         None  # "llm", "vlm", "embedding", "reranker", "decision", or None (auto)
     )
@@ -759,6 +761,11 @@ class ModelSettings:
             parse_size(self.hot_cache_max_size) < 0
         ):
             raise ValueError("hot_cache_max_size must be '0' or a positive size")
+        if (
+            self.max_concurrent_requests is not None
+            and self.max_concurrent_requests < 1
+        ):
+            raise ValueError("max_concurrent_requests must be at least 1")
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping

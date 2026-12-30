@@ -534,6 +534,31 @@ async def test_gpu_power_limit_saves_without_reload():
 
 
 @pytest.mark.asyncio
+async def test_max_concurrent_requests_applies_without_reload():
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    pool.apply_model_concurrency_limit = AsyncMock()
+    settings = ModelSettings()
+
+    def request(limit):
+        return admin_routes.ModelSettingsRequest(max_concurrent_requests=limit)
+
+    result = await _update_settings(pool, settings, request(1))
+    assert settings.max_concurrent_requests == 1
+    assert result["requires_reload"] is False
+    pool.apply_model_concurrency_limit.assert_awaited_once_with(entry.model_id)
+    pool._unload_engine.assert_not_awaited()
+
+    await _update_settings(pool, settings, request(None))
+    assert settings.max_concurrent_requests is None
+
+    with pytest.raises(pydantic.ValidationError):
+        request(0)
+
+
+@pytest.mark.asyncio
 async def test_qwen_ane_prefill_change_unloads_a_loaded_engine():
     pool, entry = _failed_pool()
     entry.config_model_type = "qwen3_5"

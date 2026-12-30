@@ -156,6 +156,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let ttlSeconds: Int?
     var hotCacheMaxSize: String? = nil
     var keepHotCacheOnUnload: Bool? = nil
+    var maxConcurrentRequests: Int? = nil
     let isPinned: Bool?
     let isDefault: Bool?
     let isFavorite: Bool?
@@ -250,6 +251,7 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var ttlSeconds: Int? = nil
     var hotCacheMaxSize: String?? = nil // .some(nil) sends JSON null (global limit).
     var keepHotCacheOnUnload: Bool? = nil
+    var maxConcurrentRequests: Int?? = nil
     var enableThinking: Bool?? = nil // nil omits the key. .some(nil) sends JSON null.
     var qwen4PleSsdOffload: Bool? = nil
     var activationFp16Enabled: Bool? = nil

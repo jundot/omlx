@@ -491,6 +491,7 @@ class ModelSettingsRequest(BaseModel):
     chat_template_kwargs: dict[str, Any] | None = None
     forced_ct_kwargs: list[str] | None = None
     ttl_seconds: int | None = None
+    max_concurrent_requests: int | None = Field(default=None, ge=1)
     index_cache_freq: int | None = None
     enable_thinking: bool | None = None
     # Keep  thinking blocks in historical turns (None = auto, True when the
@@ -3494,6 +3495,8 @@ async def update_model_settings(
         current_settings.forced_ct_kwargs = request.forced_ct_kwargs
     if "ttl_seconds" in sent:
         current_settings.ttl_seconds = request.ttl_seconds
+    if "max_concurrent_requests" in sent:
+        current_settings.max_concurrent_requests = request.max_concurrent_requests
     if "index_cache_freq" in sent:
         # 0 means disable (reset to None)
         current_settings.index_cache_freq = (
@@ -3956,6 +3959,8 @@ async def update_model_settings(
         )
     if stops_keeping_cache:
         await asyncio.to_thread(engine_pool.close_kept_caches, {model_id})
+    if "max_concurrent_requests" in sent:
+        await engine_pool.apply_model_concurrency_limit(model_id)
     if request.is_pinned is not None:
         entry.is_pinned = request.is_pinned
     if request.is_default is not None and server_state:

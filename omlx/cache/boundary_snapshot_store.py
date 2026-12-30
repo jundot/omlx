@@ -31,6 +31,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..utils.fatal import is_command_buffer_error
 from ..utils.gpu_power import _pid_alive
 from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .paged_ssd_cache import (
@@ -403,6 +404,8 @@ class BoundarySnapshotSSDStore:
             return True
 
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug("Failed to save boundary snapshot: %s", e)
             return False
 

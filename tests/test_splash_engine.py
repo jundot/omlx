@@ -2921,7 +2921,9 @@ class TestNativeResponseFormat:
             captured.update(kwargs)
             raise HTTPException(status_code=418, detail="Captured")
 
-        engine = MagicMock(supports_native_response_format=native)
+        engine = MagicMock(
+            supports_native_response_format=native, grammar_compiler=None
+        )
         engine.preflight_chat = AsyncMock(side_effect=preflight)
         with serve_engine(engine) as client:
             response = client.post(

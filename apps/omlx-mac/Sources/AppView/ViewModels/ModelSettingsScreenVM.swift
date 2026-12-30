@@ -45,6 +45,7 @@ final class ModelSettingsScreenVM {
         case limitToolResults, toolResultLimitTokens
         case limitGpuPower, gpuPowerLimitWatts
         case hotCacheMaxGb, keepHotCacheOnUnload
+        case maxConcurrentRequests
         case forceSampling, isPinned, isFavorite
         case trustRemoteCode, externalEngine
         case embeddingAudioEnabled, embeddingAudioMaxSeconds
@@ -223,6 +224,8 @@ final class ModelSettingsScreenVM {
     var keepHotCacheOnUnload: Bool = false
     private(set) var defaultHotCacheMaxGb: String = ""
     private(set) var hotCacheIsPerModel: Bool = false
+    var maxConcurrentRequests: String = ""
+    private(set) var defaultMaxConcurrentRequests: String = ""
 
     // Advanced
     var enableThinking: Bool = true
@@ -577,7 +580,7 @@ final class ModelSettingsScreenVM {
             return true
         case .hotCacheMaxGb, .keepHotCacheOnUnload:
             return true
-        case .limitGpuPower, .gpuPowerLimitWatts:
+        case .limitGpuPower, .gpuPowerLimitWatts, .maxConcurrentRequests:
             return false
         case .forceSampling, .reasoningParser:
             return true
@@ -740,6 +743,7 @@ final class ModelSettingsScreenVM {
                 self.ttlSeconds = s?.ttlSeconds.map(String.init) ?? ""
                 self.hotCacheMaxGb = Self.hotCacheGigabytes(s?.hotCacheMaxSize)
                 self.keepHotCacheOnUnload = s?.keepHotCacheOnUnload ?? false
+                self.maxConcurrentRequests = s?.maxConcurrentRequests.map(String.init) ?? ""
                 self.enableThinking = s?.enableThinking ?? true
                 self.qwen4PleSsdOffloadForced =
                     m.qwen4PleSsdOffloadForced ?? false
@@ -850,6 +854,7 @@ final class ModelSettingsScreenVM {
             self.serverDefaultSampling = globalSettings.sampling
             self.hotCacheIsPerModel = globalSettings.cache?.hotCacheMode == "per_model"
             self.defaultHotCacheMaxGb = Self.hotCacheGigabytes(globalSettings.cache?.hotCacheMaxSize)
+            self.defaultMaxConcurrentRequests = globalSettings.scheduler.map { String($0.maxConcurrentRequests) } ?? ""
             self.loraAdapters = adapters
             // Resolve display scope from the source_template of the active
             // model profile (if any) — so applying the "Balanced" preset
@@ -921,6 +926,16 @@ final class ModelSettingsScreenVM {
             case .failure(let e): self.lastError = e.message; return
             }
         case .ttl:                     patch.ttlSeconds = Int(ttlSeconds)
+        case .maxConcurrentRequests:
+            let text = maxConcurrentRequests.trimmingCharacters(in: .whitespaces)
+            let limit = Int(text)
+            guard text.isEmpty || (limit ?? 0) >= 1 else {
+                lastError = String(localized: "settings.basic.max_concurrent.error",
+                                   defaultValue: "Max Concurrent Requests must be a whole number of 1 or more, or empty.",
+                                   comment: "Error when the per-model request limit is not a whole number of 1 or more")
+                return
+            }
+            patch.maxConcurrentRequests = .some(limit)
         case .enableThinking:          patch.enableThinking = enableThinking
         case .ssdNgramOffload:
             // A forced offload is a runtime decision, so sending nothing
