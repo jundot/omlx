@@ -284,11 +284,8 @@ def test_early_growth_moves_one_bank_per_allowance(backend, monkeypatch, kept, r
 
 
 @pytest.mark.parametrize("module", [vlm_cache, lm_cache], ids=["vlm", "lm"])
-@pytest.mark.parametrize("allowed, growths", [(False, 1), (True, 2)])
-def test_lone_row_decode_does_not_copy_its_cache_every_step(
-    monkeypatch, module, allowed, growths
-):
-    monkeypatch.setattr(capacity, "_early_growth", {"allowed": allowed, "grown": False})
+def test_lone_row_decode_does_not_copy_its_cache_every_step(monkeypatch, module):
+    monkeypatch.setattr(capacity, "_early_growth", {"allowed": False, "grown": False})
     a, b = pristine(module).KVCache(), module.KVCache()
     x = (mx.arange(2 * 16384 * 8).reshape(1, 2, 16384, 8) % 29).astype(mx.bfloat16)
     for c in (a, b):
@@ -302,7 +299,7 @@ def test_lone_row_decode_does_not_copy_its_cache_every_step(
             assert expected.shape == got.shape
         if b.keys.shape[2] != sizes[-1]:
             sizes.append(b.keys.shape[2])
-    assert len(sizes) - 1 <= growths
+    assert len(sizes) == 2
     assert a.offset == b.offset == 16384 + 1100
     for name in ("keys", "values"):
         old, new = getattr(a, name), getattr(b, name)

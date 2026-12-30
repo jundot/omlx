@@ -35,6 +35,7 @@ _MOVE_CHUNK_BYTES = 512 * 1024**2
 _EARLY_GROWTH_MIN_BYTES = 256 * 1024**2
 _early_growth = {"allowed": False, "grown": False}
 _replaced = {"bytes": 0}
+_LONE_LADDER_MIN_STEPS = 32
 
 # mlx: a pending read makes the next write copy the bank; a copy this small costs less than an eval.
 _COPIED_BANK_BYTES = 64 * 1024**2
@@ -53,7 +54,6 @@ def take_early_kv_growth() -> bool:
 
 
 def _note_replaced(nbytes: int) -> None:
-    """Count buffers a growth left in the MLX pool and ask for a clear once they add up."""
     _replaced["bytes"] += nbytes
     if _replaced["bytes"] >= _EARLY_GROWTH_MIN_BYTES:
         _replaced["bytes"] = 0
@@ -67,8 +67,6 @@ def grow_kv_capacity(cache, capacity: int) -> list[mx.array]:
     grown = []
     for name in ("keys", "values"):
         old = getattr(cache, name)
-        # Writing into a fresh zeros buffer reuses it in place, so the grow
-        # allocates one buffer per array instead of a pad plus a concat.
         new = mx.zeros((*old.shape[:2], capacity, old.shape[3]), dtype=old.dtype)
         new[..., :offset, :] = old[..., :offset, :]
         setattr(cache, name, new)
@@ -694,11 +692,9 @@ def install_capacity_methods(cls) -> None:
 
 
 def _reserve_decode_columns(cache, count: int) -> None:
-    """Grow a lone row's cache on the ladder, before it is full when the pool allows.
-
-    The stock class adds 256 columns at a time, and each step copies the whole cache.
-    """
     needed = cache.offset + count
+    if needed < _LONE_LADDER_MIN_STEPS * cache.step:
+        return
     capacity = int(cache.keys.shape[2])
     spare = capacity - needed
     if spare >= 0 and (
