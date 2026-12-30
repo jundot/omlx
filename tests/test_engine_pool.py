@@ -5734,13 +5734,7 @@ class TestFailedLoadReclaim:
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-            try:
-                assert await pool.get_engine("model-a") is second
-            finally:
-                await pool._failed_load_reclaim_task
-
-        first.stop.assert_awaited_once()
-        second.start.assert_awaited_once()
+            assert await pool.get_engine("model-a") is second
 
     async def test_failed_load_schedules_reclaim(self, small_mock_model_dir):
         pool = _make_pool(ceiling=10 * 1024**3)

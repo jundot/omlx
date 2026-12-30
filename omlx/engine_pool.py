@@ -3117,13 +3117,6 @@ class EnginePool:
         if ready is not None:
             return ready
         async with self._lock:
-            # A cancelled load can still own weights until deferred reclaim runs.
-            # Cancelling this waiter must not cancel the pool's reclaim tasks.
-            if self._failed_load_reclaim_tasks:
-                await asyncio.wait(self._failed_load_reclaim_tasks)
-                if self._shutting_down:
-                    raise asyncio.CancelledError
-
             if model_id in self._unloading_models:
                 await self._unload_engine(model_id)
             entry = self._entries.get(model_id)
@@ -3318,6 +3311,9 @@ class EnginePool:
                     projected = current + admission_size
                     if projected <= evict_target:
                         break
+                    if self._failed_load_reclaim_tasks:
+                        await asyncio.wait(self._failed_load_reclaim_tasks)
+                        continue
                     if not kept_turns_released:
                         kept_turns_released = True
                         if await self._release_kept_turn_caches(model_id):
