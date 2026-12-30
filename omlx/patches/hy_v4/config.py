@@ -14,7 +14,6 @@ from typing import Any
 from mlx_vlm.models.base import BaseModelConfig
 
 FLASH_TEXT_MODEL_TYPES = frozenset({"hy_v4_flash", "hy_v4_flash_text"})
-MODEL_TYPES = frozenset({"hy_v4_vl", "hy_v4_flash"})
 
 _SPARSE = frozenset({"deepseek_sparse_attention", "indexed_attention"})
 _SLIDING = frozenset({"sliding_attention"})

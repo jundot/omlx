@@ -27,6 +27,8 @@ def prepare_case(
     engine._processor = MagicMock()
     engine._processor.image_processor.merge_size = 2
     engine._processor.image_processor.min_pixels = min_pixels
+    engine._processor.image_token_id = 99
+    engine._processor.image_break_token_id = 98
     engine._processor.apply_chat_template.side_effect = lambda messages, **kwargs: str(
         len(messages)
     )
@@ -144,6 +146,22 @@ def test_deepseek_v41_spans_avoid_prefix_processor_calls():
     assert result[5] == [
         (4, compute_image_hash(images[:2])),
         (16, compute_image_hash(images)),
+    ]
+
+
+def test_mistral_image_rows_avoid_prefix_processor_calls():
+    image = [99, 99, 98, 99, 99, 97]
+    full = [1] * 4 + image * 2 + [2] * 4 + image + [3] * 4
+    result, images, calls = prepare_case(
+        full,
+        {1: full[:4], 3: full[:20]},
+        counts=(2, 1),
+        model_type="mistral3",
+    )
+    assert calls == 1
+    assert result[5] == [
+        (4, compute_image_hash(images[:2])),
+        (20, compute_image_hash(images)),
     ]
 
 

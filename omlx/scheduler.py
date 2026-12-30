@@ -2814,6 +2814,7 @@ class Scheduler:
         # "RuntimeError: Already borrowed" from the HuggingFace tokenizers
         # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
         self.tokenizer = copy.deepcopy(tokenizer)
+        self.model._omlx_copy_tokenizer = self.tokenizer
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
         serial_model_type = _serial_model_type(model)
@@ -5801,6 +5802,25 @@ class Scheduler:
         if any(rid != request_id for rid in getattr(self, "running", {})):
             return False
         return releasable() > 0
+
+    def _releasable_offload_bytes(self) -> int:
+        releasable = self.moe_offload_releasable
+        return releasable() if releasable is not None else 0
+
+    def _waits_for_offload_slots(self, request: "Request") -> bool:
+        if self.running and self._moe_offload_slots_released:
+            return True
+        return (
+            request.prefill_eviction_retries >= self._MAX_PREFILL_EVICTION_RETRIES
+            and not getattr(request, "_prefill_resumed", False)
+            and self._num_admitted_requests() > 0
+            and self._releasable_offload_bytes() > 0
+            and self.preflight_eviction_request(
+                num_prompt_tokens=request.num_prompt_tokens,
+                cached_tokens=request.cached_tokens,
+            )
+            is not None
+        )
 
     def _raise_prefill_eviction_if_available(
         self,
@@ -10930,6 +10950,8 @@ class Scheduler:
                 return None
             return extracted_cache, model_cache_config
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug(
                 "Failed to extract live cache for parser-stop cache store %s: %s",
                 request_id,
@@ -13997,8 +14019,8 @@ class Scheduler:
                     e,
                 )
 
-    def fail_all_requests(self) -> list[str]:
-        """Remove all running and waiting requests after unrecoverable error.
+    def fail_all_requests(self, keep_waiting: bool = False) -> list[str]:
+        """Remove running and waiting requests after unrecoverable error.
 
         Used as a safety net by engine_core when step() raises an
         unexpected exception, to prevent infinite loops.
@@ -14007,9 +14029,25 @@ class Scheduler:
         is called for non-corruption errors — corruption is already
         handled inside step().
 
+        Args:
+            keep_waiting: Leave queued requests that never started a prefill
+                or decode. At least one request is removed either way.
+
         Returns:
             List of failed request IDs.
         """
+        kept: list[Request] = []
+        if keep_waiting:
+            kept = [
+                request
+                for request in self.waiting
+                if request.prefill_started_at is None
+                and request.generation_started_at is None
+            ]
+            unfinished = self.requests.keys() - self._inflight_store_futures.keys()
+            if unfinished.issubset(request.request_id for request in kept):
+                del kept[:1]
+        kept_ids = {request.request_id for request in kept}
         failed_ids: list[str] = []
         for request_id in list(self.running):
             failed_ids.append(request_id)
@@ -14029,6 +14067,8 @@ class Scheduler:
         self.prefilling.clear()
         self._prefill_states.clear()
         for request in list(self.waiting):
+            if request.request_id in kept_ids:
+                continue
             failed_ids.append(request.request_id)
             req = self.requests.pop(request.request_id, None)
             self._clear_request_admission_bookkeeping(request.request_id)
@@ -14036,6 +14076,7 @@ class Scheduler:
                 req._extracted_cache = None
                 req.prompt_cache = None
         self.waiting.clear()
+        self.waiting.extend(kept)
         # Catch in-flight orphans: a request popped from self.waiting but
         # not yet added to self.running (or self.prefilling) sits as a
         # local in _schedule_waiting. If _do_external_prefill raises, the
@@ -14053,7 +14094,7 @@ class Scheduler:
         # success for non-streaming ``generate()`` callers (engine_core
         # returns the last queued output).
         for request_id in list(self.requests):
-            if request_id in self._inflight_store_futures:
+            if request_id in self._inflight_store_futures or request_id in kept_ids:
                 continue
             failed_ids.append(request_id)
             req = self.requests.pop(request_id, None)
@@ -14107,11 +14148,6 @@ class Scheduler:
         tracker = get_prefill_tracker()
         for rid in failed_ids:
             tracker.remove(rid)
-        # Republish the admin snapshot now that the queues are empty. The
-        # snapshot is normally published at the end of a successful step();
-        # when step() raises, the last published snapshot still lists the
-        # failed requests, so the dashboard and the macOS app keep showing
-        # them as "generating" until the next successful step (#2126).
         self._publish_admin_snapshot()
         return failed_ids
 
@@ -14405,11 +14441,13 @@ class Scheduler:
 
             request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
 
-        hot_cache_credit = self._releasable_hot_cache_credit(
+        # Invariant: slots return at the next decode step, so they lend no room to KV.
+        credit = min(self._releasable_offload_bytes(), est.transient)
+        credit += self._releasable_hot_cache_credit(
             self._cached_prefix_bytes(cached_tokens)
         )
         admission_limit = self._admission_limit_bytes()
-        if est.estimated - hot_cache_credit > admission_limit:
+        if est.estimated - credit > admission_limit:
             message = self._format_rejection_message(
                 estimated=est.estimated,
                 current=current,
@@ -14434,7 +14472,7 @@ class Scheduler:
         safety_rejection = self._preflight_safety_rejection(
             est=est,
             current_usage_bytes=current,
-            hot_cache_credit=hot_cache_credit,
+            hot_cache_credit=credit,
         )
         if safety_rejection is None:
             return
@@ -14726,6 +14764,8 @@ class Scheduler:
                 break
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
+            if self._waits_for_offload_slots(request):
+                break
             if self._should_defer_for_cache_freshness(request):
                 break
             if (
@@ -15108,12 +15148,13 @@ class Scheduler:
                     self._cleanup_prefill_abort_request(request)
                     continue
                 except Exception as e:
-                    if is_command_buffer_error(e):
-                        raise
                     from .patches.specprefill import cleanup_rope
 
-                    logger.error(f"SpecPrefill sparse prefill failed: {e}")
                     cleanup_rope(self.model)
+                    if is_command_buffer_error(e):
+                        raise
+
+                    logger.error(f"SpecPrefill sparse prefill failed: {e}")
                     request.specprefill_indices = None
                     tracker.remove(request.request_id)
                     if cache_to_use is not None:
@@ -16332,6 +16373,8 @@ class Scheduler:
                                 )
                             self.block_aware_cache.clear_request_entry(request_id)
                         except Exception as e:
+                            if is_command_buffer_error(e):
+                                raise
                             logger.debug(
                                 f"Failed to submit async store for {request_id}: {e}"
                             )

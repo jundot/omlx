@@ -1,0 +1,17 @@
+<div x-show="naxKernelsMissing" x-cloak
+     class="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+    <div class="flex items-center gap-3 min-w-0">
+        <span class="w-9 h-9 shrink-0 rounded-xl bg-white border border-amber-200 text-amber-700 grid place-items-center">
+            <i data-lucide="triangle-alert" class="w-5 h-5"></i>
+        </span>
+        <div class="min-w-0">
+            <div class="text-sm font-semibold text-neutral-900">{{ t('nax_build.title') }}</div>
+            <div x-show="installMethod === 'dmg'" class="text-sm text-neutral-600">{{ t('nax_build.body_dmg') }}</div>
+            <div x-show="installMethod !== 'dmg'" class="text-sm text-neutral-600">{{ t('nax_build.body_wheel') }}</div>
+        </div>
+    </div>
+    <a x-show="installMethod === 'dmg'" href="https://github.com/jundot/omlx/releases/tag/v{{ version }}" target="_blank" rel="noopener"
+       class="px-4 py-2 shrink-0 text-sm font-medium text-center rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors">
+        {{ t('nax_build.cta') }}
+    </a>
+</div>

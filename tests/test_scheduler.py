@@ -4300,6 +4300,33 @@ class TestSchedulerBoundarySnapshots:
                 scheduler._step_counter + Scheduler._DEFERRED_CLEAR_DELAY
             )
 
+    def test_cleanup_finished_re_raises_command_buffer_error(
+        self, mock_model, mock_tokenizer
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.batch_generator = MagicMock()
+        request = Request("req-oom", prompt="hello", sampling_params=SamplingParams())
+        request.prompt_token_ids = [1, 2, 3, 4]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [5]
+        request._extracted_cache = [{"state": "cache"}]
+        scheduler.running["req-oom"] = scheduler.requests["req-oom"] = request
+        error = RuntimeError("[METAL] Command buffer execution failed: Out of Memory")
+
+        with (
+            patch("omlx.scheduler.mx") as mock_mx,
+            patch.object(
+                scheduler, "_collect_arrays_from_extracted_cache", return_value=[1]
+            ),
+            pytest.raises(RuntimeError, match="Command buffer"),
+        ):
+            mock_mx.eval.side_effect = error
+            scheduler._cleanup_finished({"req-oom"})
+
+        assert scheduler.fail_all_requests() == ["req-oom"]
+
     def test_prefill_boundary_snapshot_records_rotating_cache(
         self, mock_model, mock_tokenizer
     ):
@@ -6043,6 +6070,37 @@ class TestSpecPrefillCaches:
             assert batch_generator.insert.call_args.kwargs["caches"] == [
                 fresh_cache
             ]
+        finally:
+            scheduler.shutdown()
+
+    def test_sparse_prefill_command_buffer_error_restores_rope(
+        self, mock_model, mock_tokenizer
+    ):
+        rope = object()
+        attention = SimpleNamespace(rope=_OffsetAdjustedRoPE(rope, 3))
+        mock_model.layers = [SimpleNamespace(self_attn=attention)]
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._ensure_batch_generator = MagicMock()
+        scheduler.batch_generator = MagicMock()
+        request = Request(
+            request_id="specprefill-oom",
+            prompt=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_tokens=4),
+            specprefill_indices=mx.array([0]),
+        )
+        scheduler.add_request(request)
+        message = "Command buffer execution failed: Insufficient Memory"
+
+        try:
+            with (
+                patch(
+                    "omlx.specprefill.target.run_specprefill_target_prefill",
+                    side_effect=RuntimeError(message),
+                ),
+                pytest.raises(RuntimeError, match=message),
+            ):
+                scheduler._schedule_waiting()
+            assert attention.rope is rope
         finally:
             scheduler.shutdown()
 

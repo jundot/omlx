@@ -75,6 +75,9 @@ _GPU_SERIAL_TESTS = {
         "test_wrap_and_release_return_descriptors_to_baseline",
         "test_wrap_replaces_module_and_keeps_only_slots",
     },
+    "test_ernie5_5.py": {
+        "test_mtp_generation_matches_greedy",
+    },
     "test_glm5_next_mtp.py": {
         "test_vector_restore_and_continuation_match_scalar",
     },
@@ -85,6 +88,7 @@ _GPU_SERIAL_TESTS = {
         "test_context_copy_drafts_keep_greedy_output",
         "test_copied_drafts_preserve_filtered_target_marginal",
         "test_multi_request_mtp_or_singleton_only_matches_standard",
+        "test_packed_steps_with_uneven_rows_match_each_request_alone",
         "test_qwen_late_join_as_batch_row_finishes_skips_history_replay",
         "test_shared_verify_boundary_emit_uses_private_row_cache",
         "test_singleton_mtp_rebinds_positions_after_prefill_clear",
@@ -102,6 +106,9 @@ _GPU_SERIAL_TESTS = {
     "test_moe_expert_offload.py": {
         "test_overlap_matches_serial_cache_state",
     },
+    "test_qwen35_gdn_prework.py": {
+        "test_wide_verify_commits_the_state_of_the_kept_rows",
+    },
     "test_qwen35_moe_routed_decode.py": {
         "test_bf16_shared_expert_stays_composed_and_bit_identical",
         "test_experts_past_the_bound_view_are_read_from_the_stacked_weights",
@@ -115,6 +122,7 @@ _GPU_SERIAL_TESTS = {
         "test_kernel_failure_falls_back_to_the_composed_verifier",
         "test_quantized_router_window_rows_equal_one_token_decode",
         "test_router_ties_and_high_experts",
+        "test_row_exact_windows_and_odd_widths_keep_the_one_row_kernels",
         "test_top8_window_and_batched_rows_equal_one_token_decode",
         "test_window_rows_equal_one_token_decode",
     },
@@ -587,8 +595,8 @@ def _hermetic_metal_release_accounting(monkeypatch):
     metal_sync = sys.modules.get("omlx.utils.metal_sync")
     if metal_sync is not None:
         metal_sync._residuals.clear()
-        metal_sync._last_unreleased = (0.0, 0)
+        metal_sync._last_unreleased = (0.0, 0, 0)
     yield
     if metal_sync is not None:
         metal_sync._residuals.clear()
-        metal_sync._last_unreleased = (0.0, 0)
+        metal_sync._last_unreleased = (0.0, 0, 0)

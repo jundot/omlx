@@ -59,6 +59,7 @@ from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Optional, Union
+from urllib.parse import quote
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -112,6 +113,7 @@ from .api.embedding_utils import (
     find_non_finite_embeddings,
     normalize_embedding_items,
     normalize_input,
+    resolve_embedding_prompt,
     truncate_embedding,
 )
 from .api.grammar import (
@@ -4512,10 +4514,10 @@ async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+    if entry.engine is None:
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
 
     # _unload_engine alone leaves active streams open; abort them first.
     unloaded = await _server_state.engine_pool.request_unload(
@@ -4632,10 +4634,21 @@ async def create_embeddings(
         start_time = time.perf_counter()
         try:
             async with acquire_embedding_engine(request.model, http_request) as engine:
+                settings = (
+                    get_model_settings_for_request(request.model) or ModelSettings()
+                )
+                prompt = resolve_embedding_prompt(
+                    request.input_type,
+                    request.prompt_name,
+                    engine.prompts,
+                    query_prompt=settings.embedding_query_prompt,
+                    document_prompt=settings.embedding_document_prompt,
+                )
                 output = await engine.embed(
                     embedding_inputs,
                     max_length=max_length,
                     truncation=request.truncation,
+                    prompt=prompt,
                 )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -4870,9 +4883,13 @@ async def create_systemone(
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease(http_request=http_request)
     reads_text = any(question.type == "text" for question in request.questions.values())
+    headers = None
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if engine.kind == "hindsight":
+                serving_model = _serving_model_id(lease, request.model)
+                headers = {"x-hindsight-decision-model": quote(serving_model)}
             if reads_text and engine.kind != "d1":
                 raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
@@ -4914,7 +4931,10 @@ async def create_systemone(
                     raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
+            http_request,
+            _systemone_body(request, _decide(), lease),
+            headers=headers,
+            lease=lease,
         )
     except BaseException:
         await lease.release()
@@ -5523,13 +5543,17 @@ def _resolve_template_tools(
         )
         effective_tools = _server_state.mcp_manager.get_merged_tools(user_tools_dicts)
 
-    return _tools_for_template(effective_tools, resolved_model)
+    return _tools_for_template(
+        effective_tools,
+        resolved_model,
+        keep_strict=getattr(engine, "enforces_strict_tools", False),
+    )
 
 
 def _tools_for_template(
-    tools: list | None, resolved_model: str | None
+    tools: list | None, resolved_model: str | None, *, keep_strict: bool = False
 ) -> list[dict] | None:
-    tools_for_template = convert_tools_for_template(tools)
+    tools_for_template = convert_tools_for_template(tools, keep_strict=keep_strict)
     # Gemma 4 drops required params that lack descriptions — enrich them
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
@@ -9487,7 +9511,12 @@ async def create_response(
 
         effective_tools = None if tools_disabled else openai_tools
         tools_for_template = (
-            convert_tools_for_template(effective_tools) if effective_tools else None
+            convert_tools_for_template(
+                effective_tools,
+                keep_strict=getattr(engine, "enforces_strict_tools", False),
+            )
+            if effective_tools
+            else None
         )
 
         # Handle text.format (structured output)

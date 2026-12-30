@@ -2497,6 +2497,43 @@ class TestHfCacheDiscovery:
                 False,
             ),
             (
+                "tencent",
+                "Hy4.1-flash-INT4",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "mixed-precision",
+                    },
+                },
+                True,
+            ),
+            (
+                "tencent",
+                "Hy4-FP8",
+                {
+                    "model_type": "hy_v4_vl",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "float-quantized",
+                    },
+                },
+                True,
+            ),
+            ("tencent", "Hy4.1-flash", {"model_type": "hy_v4_flash"}, True),
+            (
+                "acme",
+                "Hy4.1-flash-W4A16",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "pack-quantized",
+                    },
+                },
+                False,
+            ),
+            (
                 "deepseek-ai",
                 "DeepSeek-V4-Flash-DSpark",
                 {
