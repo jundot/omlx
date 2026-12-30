@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Paired BF16 rows for Mistral Large 5 Nano prefill on M3 Ultra."""
+"""Paired BF16 rows for Mistral Large 5 Nano prefill on M3 Ultra and M4 Max."""
 
 from functools import cache
 
@@ -9,18 +9,18 @@ from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
 from ..deepseek_v4.switch_layers import _build_mxfp4_blocks
 
-_M3_ULTRA = (
-    mx.metal.is_available() and mx.device_info()["device_name"] == "Apple M3 Ultra"
-)
+_CHIP = mx.device_info()["device_name"] if mx.metal.is_available() else ""
+# The M4 Max minimum stays above the 256-row MTP verify windows.
+_MIN_ROWS = {"Apple M3 Ultra": 1536, "Apple M4 Max": 257}
 
 
 def eligible(x):
     """Whether a single long prefill tile can use the paired layout."""
     return (
-        _M3_ULTRA
+        _CHIP in _MIN_ROWS
         and x.ndim == 3
         and x.shape[0] == 1
-        and 1536 <= x.shape[1] <= 2048
+        and _MIN_ROWS[_CHIP] <= x.shape[1] <= 2048
         and x.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu
     )

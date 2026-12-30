@@ -110,9 +110,10 @@ needs_metal = pytest.mark.skipif(
     reason="requires Metal",
 )
 
-needs_m3_ultra = pytest.mark.skipif(
-    not mistral5_prefill._M3_ULTRA or mx.default_device() != mx.gpu,
-    reason="requires M3 Ultra",
+needs_paired_rows = pytest.mark.skipif(
+    mistral5_prefill._CHIP not in mistral5_prefill._MIN_ROWS
+    or mx.default_device() != mx.gpu,
+    reason="requires M3 Ultra or M4 Max",
 )
 
 needs_nax = pytest.mark.skipif(
@@ -599,20 +600,35 @@ def test_decode_switch_mlp_matches_stock_expert_order(
 
 
 @needs_metal
-def test_nano_paired_prefill_eligibility(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mistral5_prefill, "_M3_ULTRA", True)
+@pytest.mark.parametrize(
+    ("chip", "min_rows"), [("Apple M3 Ultra", 1536), ("Apple M4 Max", 257)]
+)
+def test_nano_paired_prefill_eligibility(
+    monkeypatch: pytest.MonkeyPatch, chip: str, min_rows: int
+) -> None:
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
     x = mx.zeros((1, 2049, 768), dtype=mx.bfloat16)
-    assert mistral5_prefill.eligible(x[:, :1536])
+    assert mistral5_prefill.eligible(x[:, :min_rows])
     assert mistral5_prefill.eligible(x[:, :2048])
-    assert not mistral5_prefill.eligible(x[:, :1535])
+    assert not mistral5_prefill.eligible(x[:, : min_rows - 1])
     assert not mistral5_prefill.eligible(x)
     assert not mistral5_prefill.eligible(mx.broadcast_to(x[:, :2048], (2, 2048, 768)))
     assert not mistral5_prefill.eligible(x[:, :2048].astype(mx.float16))
-    monkeypatch.setattr(mistral5_prefill, "_M3_ULTRA", False)
-    assert not mistral5_prefill.eligible(x[:, :2048])
 
 
-@needs_m3_ultra
+@needs_metal
+@pytest.mark.parametrize(
+    "chip", ["Apple M2 Max", "Apple M4", "Apple M4 Pro", "Apple M5 Max"]
+)
+def test_nano_paired_prefill_stays_off_on_other_chips(
+    monkeypatch: pytest.MonkeyPatch, chip: str
+) -> None:
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
+    x = mx.zeros((1, 2048, 768), dtype=mx.bfloat16)
+    assert not mistral5_prefill.eligible(x)
+
+
+@needs_paired_rows
 def test_nano_paired_projection_preserves_bf16_and_declines_other_formats() -> None:
     layer = nn.Linear(768, 3072, bias=False)
     layer.set_dtype(mx.bfloat16)
@@ -628,7 +644,7 @@ def test_nano_paired_projection_preserves_bf16_and_declines_other_formats() -> N
     assert mx.array_equal(mistral5_moe.project(q4, x), q4(x)).item()
 
 
-@needs_m3_ultra
+@needs_paired_rows
 def test_nano_paired_q8_preserves_odd_tail_and_a8_dispatch() -> None:
     mx.random.seed(253)
     ffn = mistral5_moe.ClampedReLU2FeedForward(3072, 4096, 16.0)
@@ -646,7 +662,7 @@ def test_nano_paired_q8_preserves_odd_tail_and_a8_dispatch() -> None:
     assert mx.array_equal(ffn(x), h[..., :3072]).item()
 
 
-@needs_m3_ultra
+@needs_paired_rows
 def test_nano_paired_experts_keep_partial_blocks_separate() -> None:
     mx.random.seed(129)
     switch = SwitchClampedReLU2MLP(768, 4096, 32, clamp_scale=16.0)
