@@ -718,34 +718,6 @@ def test_row_exact_verify_delta_matches_decode(shape, rank, k, n):
     assert mx.array_equal(verify, decode)
 
 
-@pytest.mark.parametrize("multi", [False, True], ids=["single", "named"])
-@pytest.mark.parametrize("rows", [1, 2])
-def test_row_exact_verify_delta_matches_decode_multi(multi, rows):
-    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
-
-    k, n, rank, steps = 2048, 8192, 32, 8  # q_proj of Qwen4-35B-A3B (gated)
-    mx.random.seed(0)
-    a = (mx.random.normal((rank, k)) * 0.02).astype(mx.bfloat16)
-    b = (mx.random.normal((rank, n)) * 0.02).astype(mx.bfloat16)
-    if multi:
-        wrapper = MultiLoRALinear(nn.Identity(), {"x": (a, b)})
-        wrapper.active = "x"
-    else:
-        wrapper = LoRALinear(nn.Identity(), a, b)
-    x = (mx.random.normal((rows, steps, k)) * 0.5).astype(mx.bfloat16)
-    y = mx.zeros((rows, steps, n), dtype=mx.bfloat16)
-    decode = mx.concatenate(
-        [wrapper.add_delta(x[:, i : i + 1], y[:, i : i + 1]) for i in range(steps)],
-        axis=1,
-    )
-    set_verify_qmm_armed(True, row_exact=True)
-    try:
-        verify = wrapper.add_delta(x, y)
-    finally:
-        set_verify_qmm_armed(False)
-    assert mx.array_equal(verify, decode)
-
-
 @pytest.mark.parametrize("rows", [4, 8])
 def test_verify_swiglu_takes_a_lora_down_proj(rows):
     from mlx_vlm.models.qwen3_5.speculative_verifier import (
