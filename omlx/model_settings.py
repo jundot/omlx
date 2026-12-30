@@ -734,6 +734,9 @@ class ModelSettings:
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
 
+    embedding_query_prompt: Optional[str] = None
+    embedding_document_prompt: Optional[str] = None
+
     # Metadata
     display_name: Optional[str] = None
     description: Optional[str] = None

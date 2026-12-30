@@ -8758,7 +8758,11 @@ class TestTextOnlyMultimodalMetadata:
 
         src = self._make_source(
             tmp_path,
-            **{"tiktoken.model": "", "video_preprocessor_config.json": "{}"},
+            **{
+                "tiktoken.model": "",
+                "video_preprocessor_config.json": "{}",
+                "config_sentence_transformers.json": "{}",
+            },
         )
         out = tmp_path / "out"
         out.mkdir()
@@ -8769,6 +8773,7 @@ class TestTextOnlyMultimodalMetadata:
         assert (out / "processor_config.json").exists()
         assert (out / "video_preprocessor_config.json").exists()
         assert (out / "tiktoken.model").exists()
+        assert (out / "config_sentence_transformers.json").exists()
 
     @pytest.mark.skipif(
         not hasattr(os, "chflags"), reason="file flags are a BSD/macOS feature"
