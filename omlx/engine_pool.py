@@ -37,7 +37,11 @@ if TYPE_CHECKING:
 import mlx.core as mx
 
 from . import gguf
-from .cache.paged_ssd_cache import ModelHotCacheBudgets, SharedHotCacheBudget
+from .cache.paged_ssd_cache import (
+    ModelHotCacheBudgets,
+    SharedHotCacheBudget,
+    weights_revision,
+)
 from .config import parse_size
 from .engine import BaseEngine, BatchedEngine
 from .engine.decision import DecisionEngine
@@ -360,19 +364,6 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
         generator.completion_batch_size = max(value, generator.prefill_batch_size)
     except Exception:
         logger.warning("Live decode cap update failed", exc_info=True)
-
-
-def _model_files_key(model_path: str) -> tuple:
-    """Identify the weights and config a model loads, to notice replaced files."""
-    path = Path(model_path)
-    key = []
-    for file in sorted(path.iterdir()) if path.is_dir() else [path]:
-        if file.suffix not in (".safetensors", ".gguf") and file.name != "config.json":
-            continue
-        if file.exists():
-            stat = file.stat()
-            key.append((file.name, stat.st_size, stat.st_mtime_ns))
-    return tuple(key)
 
 
 def _clear_traceback_locals(exc: BaseException) -> None:
@@ -4762,12 +4753,12 @@ class EnginePool:
             # right values when it builds `SchedulerConfig` internally.
             self._scheduler_config.model_name = model_id
             self._scheduler_config.model_path = entry.model_path
-            files = await asyncio.to_thread(_model_files_key, entry.model_path)
+            weights = await asyncio.to_thread(weights_revision, entry.model_path)
             self._scheduler_config.paged_ssd_cache_keeper = partial(
-                self._keep_ssd_cache, model_id, files
+                self._keep_ssd_cache, model_id, weights
             )
             self._scheduler_config.paged_ssd_cache_taker = partial(
-                self._take_kept_ssd_cache, model_id, files
+                self._take_kept_ssd_cache, model_id, weights
             )
 
             # Native MTP forces LM-only dispatch even for VLM models. Vision
@@ -5428,26 +5419,28 @@ class EnginePool:
         )
 
     def _keep_ssd_cache(
-        self, model_id: str, files: tuple, manager: Any, key: Any
+        self, model_id: str, weights: str | None, manager: Any, key: Any
     ) -> bool:
         """Scheduler shutdown hook: take the manager when the unload keeps it."""
         if key is None or not self._keeps_cache_on_unload(model_id):
             return False
         with self._kept_ssd_caches_lock:
             previous = self._kept_ssd_caches.pop(model_id, None)
-            self._kept_ssd_caches[model_id] = ((files, key), manager)
+            self._kept_ssd_caches[model_id] = ((weights, key), manager)
         if previous is not None:
             previous[1].close()
         return True
 
-    def _take_kept_ssd_cache(self, model_id: str, files: tuple, key: Any) -> Any | None:
+    def _take_kept_ssd_cache(
+        self, model_id: str, weights: str | None, key: Any
+    ) -> Any | None:
         """Scheduler init hook: hand back a kept manager with the same cache key."""
         with self._kept_ssd_caches_lock:
             kept = self._kept_ssd_caches.pop(model_id, None)
         if kept is None:
             return None
         kept_key, manager = kept
-        if kept_key != (files, key):
+        if kept_key != (weights, key):
             logger.info(
                 "Dropping the kept cache for %s: its files or cache layout changed",
                 model_id,
