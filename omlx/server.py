@@ -7280,10 +7280,8 @@ def _nonstream_recovery_text(
         return None, False
     # Judge the text the stream filter would see, before special tokens are
     # cleaned out of it.
-    _, generated = extract_thinking_outside_calls(
+    _, generated = extract_thinking(
         output.text or "",
-        tokenizer,
-        tools,
         truncated=output.finish_reason == "length",
         start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
@@ -7652,7 +7650,6 @@ async def stream_chat_completion(
                             continue
                         if not stream_tool_sequence_safe:
                             continue
-                        # The live parser cuts think tags out of arguments.
                         end = segment.start + len(segment.text)
                         raw_start = thinking_parser.input_offset(segment.start)
                         raw_end = thinking_parser.input_offset(end - 1) + 1

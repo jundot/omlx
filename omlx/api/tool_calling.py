@@ -4335,10 +4335,12 @@ _THINK_TAG_RE = re.compile(r"<(/?)(think(?::opensource)?)>")
 _THINK_OPEN_RE = re.compile(r"<think(?::opensource)?>")
 _THINK_CLOSE_RE = re.compile(r"</think(?::opensource)?>")
 _INNER_CALL_HEAD_RE = re.compile(r"\s*<(?:function|invoke)\b")
-# A private-use character stays valid inside a JSON string.
 _MASK_CHAR = "\ue000"
 _MASKED_LT = f"<{_MASK_CHAR}"
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>|</?think>", re.DOTALL)
+_RESTRICTED_SCHEMA_RE = re.compile(
+    r'"(?:enum|const|\$ref|pattern|format|maxLength)"'
+)
 
 
 def _tagged_names_and_untagged_text(call: ToolCall) -> tuple[list[str], str]:
@@ -4351,8 +4353,16 @@ def _tagged_names_and_untagged_text(call: ToolCall) -> tuple[list[str], str]:
         ),
     )
     text = _THINK_BLOCK_RE.sub("", arguments.replace(_MASKED_LT, "<"))
-    # Parsers strip a value, so a removed block can change its outer whitespace.
     return tagged_names, re.sub(r"(?:\\[nrt]|\s)+", "", text)
+
+
+def _has_tagged_restricted_value(call: ToolCall, tools: list) -> bool:
+    properties = _tool_param_properties(call.function.name, tools)
+    return any(
+        _MASKED_LT in json.dumps(value, ensure_ascii=False)
+        and _RESTRICTED_SCHEMA_RE.search(json.dumps(properties.get(name), default=str))
+        for name, value in json.loads(call.function.arguments).items()
+    )
 
 
 def mask_call_think_tags(
@@ -4417,24 +4427,28 @@ def mask_call_think_tags(
         if nested and nested[0] < payload_end:
             break
         masked, count = _THINK_TAG_RE.subn(rf"{_MASKED_LT}\1think>", text[index:pos])
-        _, parsed = parse_tool_calls(masked, tokenizer, tools)
+        untagged = _THINK_BLOCK_RE.sub("", text[index:pos])
+        if "<think>" in untagged:
+            break
+        bare = masked.startswith(_XML_FUNCTION_OPEN)
+        wrapper = "<tool_call>{}</tool_call>" if bare else "{}"
+        _, parsed = parse_tool_calls(wrapper.format(masked), tokenizer, tools)
         if count != sum(
             call.function.arguments.count(_MASKED_LT) for call in parsed or ()
         ):
             break
-        _, plain = parse_tool_calls(
-            _THINK_BLOCK_RE.sub("", text[index:pos]), tokenizer, tools
-        )
+        _, plain = parse_tool_calls(wrapper.format(untagged), tokenizer, tools)
         if [_tagged_names_and_untagged_text(call) for call in plain or ()] != [
             _tagged_names_and_untagged_text(call) for call in parsed or ()
         ]:
+            break
+        if any(_has_tagged_restricted_value(call, tools) for call in parsed or ()):
             break
         parts += text[copied:index], masked
         copied = pos
     masked = "".join(parts) + text[copied:]
     rest = normalize_think_tags(masked[first_call:])
     rest = re.sub(r"<think>.*?</think>", "", rest, flags=re.DOTALL)
-    # An unpaired close tag may end reasoning that holds the first call.
     return text if "</think>" in rest else masked
 
 
@@ -4454,6 +4468,8 @@ def extract_thinking_outside_calls(
         if start_in_thinking and not opened:
             text = "<think>" + text
         masked = mask_call_think_tags(text, tokenizer, tools, truncated=truncated)
+        if _THINK_OPEN_RE.split(masked, 1)[0] != _THINK_OPEN_RE.split(text, 1)[0]:
+            masked = "<think></think>" + masked
     thinking, content = extract_thinking(
         masked,
         truncated=truncated,

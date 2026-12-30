@@ -366,7 +366,6 @@ class ThinkingParser:
         self._content_emitted: bool = False
         self._fed_len = 0
         self._content_len = 0
-        # (content offset, input offset) where content resumes after a tag.
         self._content_resumes: list[tuple[int, int]] = []
 
     def input_offset(self, content_offset: int) -> int:

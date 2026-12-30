@@ -5489,6 +5489,39 @@ def test_think_tags_in_ambiguous_calls_stay_reasoning(
     assert [json.loads(c.function.arguments)["content"] for c in calls] == contents
 
 
+@pytest.mark.parametrize(
+    "before,value,after",
+    [
+        ("", "<think></think>", f"{_WRITE_OPEN}<think> <tool_call>{_WRITE_CLOSE}"),
+        ("The </think> tag. ", "<think></think>", ""),
+        ("<think>Unclosed plan.", "<think> </thinking>", ""),
+    ],
+)
+def test_tagged_call_leaves_the_rest_of_the_reply_alone(
+    final_qwen_parser, before, value, after
+):
+    raw = f"{before}{_WRITE_OPEN}{value}{_WRITE_CLOSE}{after}"
+    expected = ("", raw.removeprefix("<think>"))
+    assert extract_thinking_outside_calls(raw, *final_qwen_parser) == expected
+
+
+@pytest.mark.parametrize(
+    "spec,opener,closer",
+    [
+        ({"type": "string", "enum": ["fast"]}, "<tool_call>", f"fast{_WRITE_CLOSE}"),
+        ({"$ref": "#/$defs/Mode"}, "<tool_call>", f"fast{_WRITE_CLOSE}"),
+        ({"type": "boolean"}, "", "true</parameter></parameter></function>"),
+    ],
+)
+def test_thinking_before_a_typed_value_stays_reasoning(
+    final_qwen_parser, spec, opener, closer
+):
+    tok, tools = final_qwen_parser
+    tools[0]["function"]["parameters"]["properties"]["content"] = spec
+    raw = f"{opener}<function=write><parameter=content><think>b</think>{closer}"
+    assert extract_thinking_outside_calls(raw, tok, tools)[0] == "b"
+
+
 def test_think_block_between_parameters_stays_reasoning(final_qwen_parser):
     _, tools = final_qwen_parser
     tok = SimpleNamespace(has_tool_calling=False)
