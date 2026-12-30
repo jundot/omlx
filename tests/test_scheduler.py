@@ -6046,6 +6046,37 @@ class TestSpecPrefillCaches:
         finally:
             scheduler.shutdown()
 
+    def test_sparse_prefill_command_buffer_error_restores_rope(
+        self, mock_model, mock_tokenizer
+    ):
+        rope = object()
+        attention = SimpleNamespace(rope=_OffsetAdjustedRoPE(rope, 3))
+        mock_model.layers = [SimpleNamespace(self_attn=attention)]
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._ensure_batch_generator = MagicMock()
+        scheduler.batch_generator = MagicMock()
+        request = Request(
+            request_id="specprefill-oom",
+            prompt=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_tokens=4),
+            specprefill_indices=mx.array([0]),
+        )
+        scheduler.add_request(request)
+        message = "Command buffer execution failed: Insufficient Memory"
+
+        try:
+            with (
+                patch(
+                    "omlx.specprefill.target.run_specprefill_target_prefill",
+                    side_effect=RuntimeError(message),
+                ),
+                pytest.raises(RuntimeError, match=message),
+            ):
+                scheduler._schedule_waiting()
+            assert attention.rope is rope
+        finally:
+            scheduler.shutdown()
+
     def test_rejected_cache_hit_falls_back_to_dense_full_prefill(
         self, mock_model, mock_tokenizer
     ):

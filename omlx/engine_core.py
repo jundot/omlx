@@ -769,9 +769,6 @@ class EngineCore:
                 import traceback
 
                 logger.error(f"Engine loop error: {e}\n{traceback.format_exc()}")
-                # Fail requests and remove them from the scheduler to prevent
-                # an infinite loop. A Metal memory error keeps the requests
-                # that never started, but still removes at least one.
                 out_of_memory = is_metal_out_of_memory(e)
                 pending_ids = self._output_collectors.keys() - self._finished_at.keys()
                 failed_ids = await loop.run_in_executor(

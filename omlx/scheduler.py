@@ -14022,10 +14022,8 @@ class Scheduler:
                 if request.prefill_started_at is None
                 and request.generation_started_at is None
             ]
-            unstarted = {request.request_id for request in kept}
-            # Removing nothing would repeat a persistent error forever.
-            removable = self.requests.keys() - unstarted
-            if not removable - self._inflight_store_futures.keys():
+            unfinished = self.requests.keys() - self._inflight_store_futures.keys()
+            if unfinished.issubset(request.request_id for request in kept):
                 del kept[:1]
         kept_ids = {request.request_id for request in kept}
         failed_ids: list[str] = []
@@ -14128,11 +14126,6 @@ class Scheduler:
         tracker = get_prefill_tracker()
         for rid in failed_ids:
             tracker.remove(rid)
-        # Republish the admin snapshot now that the queues changed. The
-        # snapshot is normally published at the end of a successful step();
-        # when step() raises, the last published snapshot still lists the
-        # failed requests, so the dashboard and the macOS app keep showing
-        # them as "generating" until the next successful step (#2126).
         self._publish_admin_snapshot()
         return failed_ids
 
@@ -15129,12 +15122,13 @@ class Scheduler:
                     self._cleanup_prefill_abort_request(request)
                     continue
                 except Exception as e:
-                    if is_command_buffer_error(e):
-                        raise
                     from .patches.specprefill import cleanup_rope
 
-                    logger.error(f"SpecPrefill sparse prefill failed: {e}")
                     cleanup_rope(self.model)
+                    if is_command_buffer_error(e):
+                        raise
+
+                    logger.error(f"SpecPrefill sparse prefill failed: {e}")
                     request.specprefill_indices = None
                     tracker.remove(request.request_id)
                     if cache_to_use is not None:
