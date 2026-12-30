@@ -14,7 +14,8 @@ the expert it serves.
 Prefill rotates each token row once, sorts the (token, expert) pairs by expert,
 and runs one gather GEMM each for gate+up (reading token rows through the
 sorted pairs) and down over tiles of one expert's rows; the shared expert is
-expert ``NE`` in the pair list.
+expert ``NE`` in the pair list. With ``a8`` both read their rotated rows as int8
+(``gemm.quantize_rows``) and multiply them by the code bytes (``GEMM_A8``).
 """
 
 from __future__ import annotations
@@ -625,6 +626,111 @@ GEMM_NAX = r"""
     }
 """
 
+
+def _between(source: str, start: str, end: str) -> str:
+    a = source.index(start)
+    return source[a : source.index(end, a)]
+
+
+GEMM_A8 = (
+    r"""
+    using namespace omlx_nax;
+    constexpr int BM = 32, BN = 128, BK = 64, BKP = BK + 8;
+    constexpr int W4 = W / 4, NB = W4 - 4;
+    #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
+    threadgroup float Cs[BM * BN];
+    threadgroup int8_t* Ws = (threadgroup int8_t*)Cs;
+    threadgroup float xsr_t[BM];
+"""
+    + _between(GEMM_NAX, "    const uint lid =", "    const short tm =")
+    + r"""
+    const short2 fc = BaseNAXFrag::get_coord();
+    const int tn = 32 * int(sgid);
+    int xrow[4];
+    const device uint4* xq[4];
+    OMLX_NAX_UNROLL
+    for (int r = 0; r < 4; ++r) {
+        const int pr = start + min(8 * r + fc.y, len - 1);
+        xrow[r] = DN ? pr : int(order[pr]) / TOPK1;
+        xq[r] = (const device uint4*)(x + size_t(xrow[r]) * K + 4 * fc.x);
+    }
+    const threadgroup char4* wq = (const threadgroup char4*)(Ws + (tn + fc.y) * BKP) + fc.x;
+"""
+    + _between(
+        GEMM_NAX, "    const device uint4* wb =", "    NAXTile<float, TM, TN> Dtile;"
+    )
+    + r"""
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    using CA = metal::remove_addrspace_t<decltype(ct_a)>;
+    using CB = metal::remove_addrspace_t<decltype(ct_b)>;
+    auto acc0 = op.template get_destination_cooperative_tensor<CA, CB, int32_t>();
+    auto acc1 = op.template get_destination_cooperative_tensor<CA, CB, int32_t>();
+    float sums[2][16];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 16; ++i) {
+        acc0[i] = acc1[i] = 0;
+        sums[0][i] = sums[1][i] = 0.0f;
+    }
+"""
+    + _between(
+        GEMM_NAX,
+        "    for (int k = 0; k < K; k += BK) {",
+        "        if (int(tm) >= len) continue;",
+    )
+    + r"""
+        uint4 rows[4];
+        OMLX_NAX_UNROLL
+        for (int r = 0; r < 4; ++r) rows[r] = xq[r][k / 16];
+        OMLX_NAX_UNROLL
+        for (int s = 0; s < 4; s += 2) {
+            OMLX_NAX_UNROLL
+            for (int q = 0; q < 8; ++q) {
+                const char4 v = wq[(q % 4) * (2 * BKP) + s + q / 4];
+                OMLX_NAX_UNROLL
+                for (int j = 0; j < 4; ++j) ct_b[4 * q + j] = v[j];
+            }
+            OMLX_NAX_UNROLL
+            for (int h = 0; h < 2; ++h) {
+                OMLX_NAX_UNROLL
+                for (int q = 0; q < 4; ++q) {
+                    const char4 v = as_type<char4>(rows[2 * h + q % 2][s + q / 2]);
+                    OMLX_NAX_UNROLL
+                    for (int j = 0; j < 4; ++j) ct_a[4 * q + j] = v[j];
+                }
+                if (h == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
+            }
+        }
+        if ((k + BK) % XG != 0) continue;
+        float scale[4];
+        OMLX_NAX_UNROLL
+        for (int r = 0; r < 4; ++r) scale[r] = xs[size_t(xrow[r]) * (K / XG) + k / XG];
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 16; ++i) {
+            sums[0][i] = fma(float(acc0[i]), scale[(i / 4) % 2], sums[0][i]);
+            sums[1][i] = fma(float(acc1[i]), scale[2 + (i / 4) % 2], sums[1][i]);
+            acc0[i] = acc1[i] = 0;
+        }
+    }
+
+"""
+    + _between(GEMM_NAX, "    const float cen =", "    for (int part = 0;")
+    + r"""
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 32; ++i) {
+        const int r = 16 * (i / 16) + fc.y + 8 * ((i / 4) % 2), cc = tn + 16 * ((i / 8) % 2) + fc.x + i % 4;
+        Cs[r * BN + cc] = (sums[i / 16][i % 16] - xsr_t[r]) * rsp[y_col + cc];
+    }
+    constexpr int SM = BM, part = 0;
+    {
+"""
+    + GEMM_NAX[GEMM_NAX.rindex("        threadgroup_barrier(") :]
+)
+
 ACT_ROTATE_512 = r"""
     const uint lane = thread_index_in_simdgroup;
     const int p = int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup);
@@ -689,9 +795,9 @@ ACT_ROTATE = r"""
 
 ACT_ROTATE_SMALL = r"""
     constexpr int T = ROT / 16;
-    const uint tid = thread_position_in_threadgroup.x;
-    const int m = int(threadgroup_position_in_grid.x);
-    const int b = int(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_grid.x % T;
+    const int block = int(thread_position_in_grid.x / T);
+    const int m = block / (K / ROT), b = block % (K / ROT);
     const int rb = b * ROT;
     const int ex = int(flat[order[m]]);
     const device uint* isp = isx + size_t(ex) * (K / 32);
@@ -834,21 +940,21 @@ def _renamed(source: str, name: str) -> str:
 
 
 @cache
-def _gemm_kernel(code: str, shared_code: str, nax: bool):
-    stride, halves = (72, False) if nax else (40, True)
-    header = (
-        (NAX_TILE_HEADER if nax else "")
-        + codes.HELPERS
-        + codes.group_to_threadgroup(code, stride, halves)
-    )
-    source = GEMM_NAX if nax else GEMM_SIMD
+def _gemm_kernel(code: str, shared_code: str, nax: bool, a8: bool = False):
+    def store(name):
+        if a8:
+            return codes.group_to_bytes(name, 72)
+        # Metal: 64-row tiles run 9% slower with all 16 quads of t3 unrolled.
+        looped = nax and name == "t3"
+        return codes.group_to_threadgroup(name, 72 if nax else 40, not nax, looped)
+
+    header = (NAX_TILE_HEADER if nax else "") + codes.HELPERS + store(code)
+    source = GEMM_A8 if a8 else GEMM_NAX if nax else GEMM_SIMD
     if shared_code != code:
-        header += "\n" + _renamed(
-            codes.group_to_threadgroup(shared_code, stride, halves), "group_store"
-        )
+        header += "\n" + _renamed(store(shared_code), "group_store")
         source = _gemm_source(source)
     return mx.fast.metal_kernel(
-        name=f"omlx_trellis_moe_gemm_{'nax' if nax else 'simd'}_{code}_{shared_code}",
+        name=f"omlx_trellis_moe_gemm_{'a8' if a8 else 'nax' if nax else 'simd'}_{code}_{shared_code}",
         input_names=[
             "w",
             "wsh",
@@ -863,6 +969,7 @@ def _gemm_kernel(code: str, shared_code: str, nax: bool):
             "order",
             "scores",
             "sgl",
+            *(["xs"] if a8 else []),
         ],
         output_names=["y"],
         header=header,
@@ -1090,11 +1197,10 @@ class MoEBlock:
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
         self.nax = is_nax_available()
-        centres = [
-            codes.threadgroup_centre(c, halves=not self.nax)
-            for c in (code, self.shared_code)
-        ]
+        pair = (code, self.shared_code)
+        centres = [codes.threadgroup_centre(c, halves=not self.nax) for c in pair]
         self.cf_prefill = mx.array(centres, dtype=mx.float32)
+        self.cf_a8 = mx.array([codes.CENTRE[c] - 128.0 for c in pair], mx.float32)
         self._tmpl_gu = self._tmpl(hidden, self.kr, self.rot_gu, self.n_gu)
         self._tmpl_dn = self._tmpl(inter, self.kr_dn, self.rot_dn, hidden) + [
             ("NSPG", hidden // self.kr)
@@ -1127,6 +1233,7 @@ class MoEBlock:
         mx.eval(
             *(getattr(self, name) for name in names),
             self.cf_prefill,
+            self.cf_a8,
         )
 
     def _bm(self, m: int) -> int:
@@ -1268,10 +1375,16 @@ class MoEBlock:
         parts, inds, scores = self._gate_up(x, logits, "gu_route")
         return self._summed(x, parts, inds, scores, residual, x.dtype)
 
-    def _prefill_contributions(self, x, inds, scores):
+    def _operand(self, rows, sums, group, a8) -> list[mx.array]:
+        if a8:
+            rows, scale, sums = gemm.quantize_rows(rows, group)
+            return [rows, sums, scale]
+        return [rows, sums]
+
+    def _prefill_contributions(self, x, inds, scores, a8=False):
         h, i, e = self.hidden, self.inter, self.n_experts
         m, t1 = x.shape[0], self.nsel
-        bm = self._bm(m)
+        bm = 32 if a8 else self._bm(m)
         cols = [inds.astype(mx.uint32)]
         if self.has_sh:
             cols.append(mx.full((m, 1), e, dtype=mx.uint32))
@@ -1299,12 +1412,14 @@ class MoEBlock:
         xr, xs = gemm.rotate_kernel(ro < 512)(
             inputs=[x.view(mx.uint16), self.isg],
             template=[("K", h), ("ROT", ro)],
-            grid=(m * (ro // 16), h // ro, 1),
-            threadgroup=(ro // 16, 1, 1),
+            **gemm.rotation_launch(m, h, ro),
             output_shapes=[(m, h), (m * (h // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )
-        gemm_k = _gemm_kernel(self.code, self.shared_code, self.nax)
+        gemm_k = _gemm_kernel(self.code, self.shared_code, self.nax, a8)
+        cf = self.cf_a8 if a8 else self.cf_prefill
+        group = min(ro, 512)
+        xr, xs, *scale = self._operand(xr, xs, group, a8)
         common = [
             ("W", codes.SPEC[self.code]["W"]),
             ("WS", codes.SPEC[self.shared_code]["W"]),
@@ -1323,14 +1438,15 @@ class MoEBlock:
                 self.prssh_gu,
                 self.os_gu,
                 self.ossh_gu,
-                self.cf_prefill,
+                cf,
                 tiles,
                 order,
                 scores,
                 sgl,
+                *scale,
             ],
             template=[("N", self.n_gu), ("K", h), ("DN", 0)]
-            + [("REM", h // 16 % 32), ("XG", min(ro, 512))]
+            + [("REM", h // 16 % 32), ("XG", group)]
             + common,
             grid=(self.n_gu // 128 * 128, tmax, 1),
             threadgroup=(128, 1, 1),
@@ -1339,7 +1455,8 @@ class MoEBlock:
         )
         rd = self.rot_dn
         args = [gu.view(mx.bfloat16), order, flat, self.isd_dn]
-        outputs = [(p + pad, i), ((p + pad) * (i // min(rd, 512)),)]
+        group = min(rd, 512)
+        outputs = [(p + pad, i), ((p + pad) * (i // group),)]
         if i == 512:
             hr, hs = _act_rotate_kernel(self.activation, "512")(
                 inputs=args + [sizes],
@@ -1360,11 +1477,11 @@ class MoEBlock:
                     ("NE", e),
                     ("HAS_SH", int(self.has_sh)),
                 ],
-                grid=(p * (rd // 16), i // rd, 1),
-                threadgroup=(rd // 16, 1, 1),
+                **gemm.rotation_launch(p, i, rd),
                 output_shapes=outputs,
                 output_dtypes=[mx.float16, mx.float32],
             )
+        hr, hs, *scale = self._operand(hr, hs, group, a8)
         (contrib,) = gemm_k(
             inputs=[
                 self.v_dn,
@@ -1375,14 +1492,15 @@ class MoEBlock:
                 self.prssh_dn,
                 self.os_dn,
                 self.ossh_dn,
-                self.cf_prefill,
+                cf,
                 tiles,
                 order,
                 scores,
                 sgl,
+                *scale,
             ],
             template=[("N", h), ("K", i), ("DN", 1)]
-            + [("REM", i // 16 % 32), ("XG", min(rd, 512))]
+            + [("REM", i // 16 % 32), ("XG", group)]
             + common,
             grid=(h // 128 * 128, tmax, 1),
             threadgroup=(128, 1, 1),
@@ -1391,11 +1509,11 @@ class MoEBlock:
         )
         return contrib.view(mx.bfloat16), inv
 
-    def prefill(self, x, inds, scores, residual, dtype=mx.bfloat16):
+    def prefill(self, x, inds, scores, residual, dtype=mx.bfloat16, a8=False):
         """Any number of rows: ``x`` [M, hidden], ``inds`` / ``scores`` [M, top_k].
 
-        The output has ``dtype``."""
-        contrib, inv = self._prefill_contributions(x, inds, scores)
+        The output has ``dtype``. ``a8`` multiplies the rows as int8."""
+        contrib, inv = self._prefill_contributions(x, inds, scores, a8)
         return self.combine(residual, contrib, inv, self.nsel, dtype)
 
     @staticmethod
@@ -1417,7 +1535,7 @@ class MoEBlock:
         )
         return y
 
-    def __call__(self, x, inds, scores, residual=None):
+    def __call__(self, x, inds, scores, residual=None, a8=False):
         rows = x.size // self.hidden
         dtype = x.dtype
         if rows == 0:
@@ -1432,6 +1550,7 @@ class MoEBlock:
             scores.reshape(rows, -1),
             res.reshape(rows, self.hidden),
             dtype,
+            a8,
         ).reshape(x.shape)
 
     def slots(self, x, inds):
