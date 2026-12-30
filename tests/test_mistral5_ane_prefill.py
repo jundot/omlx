@@ -1123,3 +1123,110 @@ def test_configure_scheduler_realigns_block_size_and_monitor_transient_bytes(mon
     assert stub._qwen35_prefill_floor == 8192
     assert stub.config.paged_cache_block_size == 8192
     disable_mistral5_ane_prefill(model)
+
+
+# ---------------------------------------------------------------------------
+# M4 Max: two staggered tiles on one Neural Engine
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("chip", "enabled"),
+    [
+        ("Apple M4 Max", True),
+        ("Apple M4", False),
+        ("Apple M4 Pro", False),
+        ("Apple M2 Max", False),
+        ("Apple M5 Max", False),
+        ("Apple M3 Ultra", False),
+    ],
+)
+def test_ane_pair_pipeline_builds_only_on_m4_max(monkeypatch, chip, enabled):
+    from omlx.patches.mistral_large5 import ane_pair, prefill_m3
+
+    _install_fake_ane(monkeypatch)
+    monkeypatch.setattr(prefill_m3, "_CHIP", chip)
+    monkeypatch.setattr(ane_pair, "_eligible", lambda layers: True)
+    model = _tiny_mistral5_model()
+    assert enable_mistral5_ane_prefill(model, causal_pipeline=True) > 0
+    config = model.model._omlx_ane_causal_pipeline_config
+    assert isinstance(config, ane_pair.AnePairPipeline) is enabled
+    assert mistral5_ane_prefill_transient_bytes(model) > 0
+    disable_mistral5_ane_prefill(model)
+
+
+def test_ane_pair_pipeline_declines_other_model_sizes(monkeypatch):
+    from omlx.patches.mistral_large5 import ane_pair, prefill_m3
+
+    _install_fake_ane(monkeypatch)
+    monkeypatch.setattr(prefill_m3, "_CHIP", "Apple M4 Max")
+    assert ane_pair.build(_tiny_mistral5_model().model.layers) is None
+
+
+@pytest.mark.parametrize("tiles", [1, 2])
+def test_ane_pair_order_keeps_dependencies_and_slots(tiles):
+    from omlx.patches.mistral_large5 import ane_pair
+
+    kinds = [(True, "dense")] * 2 + [(True, None), (False, "moe"), (True, "moe")] * 8
+    ops = ane_pair._operations(kinds, tiles)
+    order = ane_pair.plan_order(kinds, tiles)
+    position = {name: i for i, name in enumerate(order)}
+    assert len(position) == len(order) == len(ops)
+    launches = [name for name in order if ops[name][0] == "ane"]
+    consumed = {}
+    for name, (_, _, needs) in ops.items():
+        for need in needs:
+            assert position[need] < position[name]
+            consumed[need] = position[name]
+    # A slot's surfaces must be read before the same slot is written again.
+    for i, name in enumerate(launches[: -ane_pair._SLOTS]):
+        assert consumed[name] < position[launches[i + ane_pair._SLOTS]]
+
+
+@pytest.mark.parametrize("rows", [128, 127, 112, 200, 300])
+def test_ane_pair_pipeline_matches_gpu_and_leaves_exact_cache_shapes(monkeypatch, rows):
+    from omlx.patches.mistral_large5 import ane_pair, prefill_m3
+
+    log = _install_fake_ane(monkeypatch)
+    monkeypatch.setattr(prefill_m3, "_CHIP", "Apple M4 Max")
+    monkeypatch.setattr(ane_pair, "_eligible", lambda layers: True)
+    monkeypatch.setattr(ane_pair, "TILE", 64)
+    monkeypatch.setattr(ane_pair, "_MIN_SINGLE", 56)
+    monkeypatch.setattr(ane_pair, "_MIN_SECOND", 32)
+    mx.random.seed(0)
+    model = _tiny_mistral5_model(continuous=True)
+    tokens = mx.random.randint(0, 256, (1, rows))
+    token = mx.array([[42]], dtype=mx.int32)
+    expected_cache, actual_cache = model.make_cache(), model.make_cache()
+    expected = [model(t, cache=expected_cache).logits for t in (tokens, token)]
+    mx.eval(expected)
+
+    enable_mistral5_ane_prefill(model, causal_pipeline=True)
+    actual = [model(t, cache=actual_cache).logits for t in (tokens, token)]
+    mx.eval(actual)
+    assert log["launch_slots"]
+    assert len(log["launch_slots"]) == len(log["consume_slots"])
+    for a, b in zip(actual, expected, strict=True):
+        assert a.shape == b.shape
+        assert mx.abs(a.astype(mx.float32) - b.astype(mx.float32)).mean().item() < 2e-2
+    for a, b in zip(actual_cache, expected_cache, strict=True):
+        assert [s.shape for s in _arrays(a.state)] == [
+            s.shape for s in _arrays(b.state)
+        ]
+
+    # Short tiles and row-exact verification stay on the GPU.
+    launches = len(log["launch_slots"])
+    mx.eval(model(tokens[:, :55], cache=model.make_cache()).logits)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        mx.eval(model(tokens, cache=model.make_cache()).logits)
+    finally:
+        set_verify_qmm_armed(False)
+    assert len(log["launch_slots"]) == launches
+    disable_mistral5_ane_prefill(model)
+
+
+def _arrays(state):
+    from mlx.utils import tree_flatten
+
+    return [a for _, a in tree_flatten(state) if isinstance(a, mx.array)]

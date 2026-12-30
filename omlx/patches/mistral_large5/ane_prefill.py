@@ -1606,6 +1606,24 @@ def enable_mistral5_ane_prefill(
         _record_status(model, sequence_length=sequence_length)
         return 0
 
+    if causal_pipeline and gdn and sequence_length == 2048:
+        from . import ane_pair
+
+        pipeline = ane_pair.build(layers)
+        if pipeline is not None:
+            shared = sum(isinstance(layer.mlp, MistralLatentMoE) for layer in layers)
+            _record_status(
+                model,
+                mlp_count=shared,
+                gdn_count=len(layers),
+                shared_count=shared,
+                resident_programs=pipeline.programs,
+                sequence_length=sequence_length,
+                tail_padding_min_tokens=eff_tail_pad,
+                causal_pipeline=pipeline,
+            )
+            return shared + len(layers)
+
     fw_events = ane_fast.ane_fw_events_available()
     use_dual = bool(dual_ane and ane_fast.has_symbol("ane_dual_affine_qmm_t"))
     want_causal = bool(

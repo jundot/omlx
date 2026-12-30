@@ -434,8 +434,8 @@ def can_pair_experts(layer, x, indices):
     )
 
 
-def experts(layer, tokens, row_map, ids):
-    """Return the sorted MXFP4 expert outputs without padding between experts."""
+def experts_up(layer, tokens, row_map, ids):
+    """Run routed W1 and its activation. Return paired rows and their blocks."""
     num_experts = layer.w1.num_experts
     blocks, count = _build_mxfp4_blocks(ids, num_experts, 32)
     rows = ids.size + num_experts
@@ -448,4 +448,14 @@ def experts(layer, tokens, row_map, ids):
     )[0]
     limit = mx.array([layer.clamp_scale], mx.float32)
     h = _expert_projection(x, layer.w1, blocks, count, limit, rows, True)
-    return _expert_projection(h, layer.w2, blocks, count, limit, ids.size, False)
+    return h, (blocks, count, limit, ids.size)
+
+
+def experts_down(layer, h, blocks):
+    """Return the sorted MXFP4 expert outputs without padding between experts."""
+    return _expert_projection(h, layer.w2, *blocks, False)
+
+
+def experts(layer, tokens, row_map, ids):
+    """Run both routed projections back to back."""
+    return experts_down(layer, *experts_up(layer, tokens, row_map, ids))

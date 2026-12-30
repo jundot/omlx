@@ -350,6 +350,12 @@ class MistralLarge5Model(nn.Module):
             and ssm_mask is None
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
+            if hasattr(causal_cfg, "run"):
+                if causal_cfg.accepts(streams.shape[1]) and cache is not None:
+                    streams = causal_cfg.run(self, streams, h, layer_caches)
+                    return self.wide_residual_readout.read_normed(streams, self.norm)
+                causal_cfg = None
+                ane_seq = 0
             eff_seq = (
                 causal_cfg.sequence_length
                 if causal_cfg is not None and causal_cfg.active
