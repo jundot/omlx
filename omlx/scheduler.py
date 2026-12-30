@@ -12911,7 +12911,8 @@ class Scheduler:
 
         # Cap the waiting queue so client-side polling can't accumulate
         # unbounded work and the scheduler can apply backpressure via 503.
-        max_waiting = max(self.config.max_num_seqs * 4, 32)
+        # Agent clients give up on a 503 but wait through a queue.
+        max_waiting = max(self.config.max_num_seqs * 4, 128)
         if len(self.waiting) >= max_waiting:
             from .exceptions import SchedulerQueueFullError
 
