@@ -3892,7 +3892,7 @@ class Scheduler:
             self.config.paged_cache_block_size = block_size
 
     def _detect_qwen35_ane_causal_prefill_floor(self) -> int:
-        """Return 2 * sequence_length when Qwen ANE causal 2-chunk pipelining is active."""
+        """Return the chunk width of an active ANE causal pipeline (two tiles or more)."""
         for candidate in (
             self.model,
             getattr(self.model, "_vlm_model", None),
@@ -3902,7 +3902,7 @@ class Scheduler:
             pipeline = getattr(candidate, "_omlx_ane_causal_pipeline_config", None)
             if getattr(pipeline, "active", False) is True:
                 self._qwen35_ane_pipeline = pipeline
-                return 2 * pipeline.sequence_length
+                return getattr(pipeline, "tiles", 2) * pipeline.sequence_length
         return 0
 
     def _detect_qwen35_prefill_floor(self) -> int:

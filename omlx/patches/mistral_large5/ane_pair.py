@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Two staggered Nano prefill tiles on the M4 Max GPU and its one Neural Engine.
+"""Three staggered Nano prefill tiles on the M4 Max GPU and its one Neural Engine.
 
 The Neural Engine runs every attention input projection and both shared-expert
 projections. The GPU runs the routed experts and everything else. Within one
-tile these mostly wait for each other, so two consecutive 2048-token tiles run
-half a layer apart: while the GPU works on one, the Neural Engine serves the
-other. The operation order comes from list scheduling with measured durations.
+tile these mostly wait for each other, so up to three consecutive 2048-token
+tiles run part of a layer apart: while the GPU works on one, the Neural Engine
+serves another. The operation order comes from list scheduling with measured durations.
 """
 
 from __future__ import annotations
@@ -34,7 +34,8 @@ logger = logging.getLogger(__name__)
 TILE = 2048
 # Shorter tiles are faster on the GPU alone.
 _MIN_SINGLE = 1792
-_MIN_SECOND = 1024
+_MIN_LAST = 1024
+_MAX_TILES = 3
 _SLOTS = 4
 # clamped_relu2 reaches 16**2, which W2 sums would carry out of FP16 range.
 _W2_SCALE = 16.0
@@ -72,7 +73,7 @@ def _operations(kinds, tiles):
             ops["attn_in", *at] = ("ane", cost["wqkv" if linear else "qkv"], previous)
             needs = [("attn_in", *at), *previous]
             if tile:
-                # The second tile reads the cache the first one leaves behind.
+                # Each tile reads the cache the previous one leaves behind.
                 needs.append(("attn", tile - 1, i))
             ops["attn", *at] = ("gpu", cost["gdp" if linear else "mqa"], needs)
             last = ("attn", *at)
@@ -111,11 +112,27 @@ def plan_order(kinds, tiles):
     waiting = {name: len(needs) for name, (_, _, needs) in ops.items()}
     ready = {name: 0.0 for name, count in waiting.items() if not count}
     free, end, picked = {"gpu": 0.0, "ane": 0.0}, {}, []
+    launches = []
+
+    def slot_free(name):
+        """When the slot of the next launch has been read, or None."""
+        if ops[name][0] == "gpu" or len(launches) < _SLOTS:
+            return 0.0
+        return end.get(followers[launches[-_SLOTS]][0])
+
     while ready:
-        name = min(ready, key=lambda n: (max(ready[n], free[ops[n][0]]), -rank[n]))
+        starts = {}
+        for name, at in ready.items():
+            slot = slot_free(name)
+            if slot is not None:
+                starts[name] = max(at, free[ops[name][0]], slot)
+        name = min(starts, key=lambda n: (starts[n], -rank[n]))
         unit, duration, _ = ops[name]
-        end[name] = free[unit] = max(ready.pop(name), free[unit]) + duration
+        end[name] = free[unit] = starts[name] + duration
+        del ready[name]
         picked.append(name)
+        if unit == "ane":
+            launches.append(name)
         for follower in followers[name]:
             waiting[follower] -= 1
             if not waiting[follower]:
@@ -123,12 +140,19 @@ def plan_order(kinds, tiles):
 
     # A launch packs its input on the GPU queue, so encode it as soon as its
     # own inputs are encoded, without changing the Neural Engine order.
-    launches = [name for name in picked if ops[name][0] == "ane"]
     order, done = [], set()
+    started = 0
 
     def launch():
-        while launches and all(need in done for need in ops[launches[0]][2]):
-            order.append(launches.pop(0))
+        nonlocal started
+        while started < len(launches):
+            needs = list(ops[launches[started]][2])
+            if started >= _SLOTS:
+                needs += followers[launches[started - _SLOTS]]
+            if not all(need in done for need in needs):
+                return
+            order.append(launches[started])
+            started += 1
 
     launch()
     for name in picked:
@@ -155,12 +179,13 @@ class AnePairPipeline:
 
     active = True
     sequence_length = TILE
+    tiles = _MAX_TILES
 
     def __init__(self, layers):
         self.pairs = 0
         self._slot = 0
         kinds = [(layer.is_linear_attention, _mlp_kind(layer)) for layer in layers]
-        self._orders = {tiles: plan_order(kinds, tiles) for tiles in (1, 2)}
+        self._orders = {n: plan_order(kinds, n) for n in range(1, _MAX_TILES + 1)}
         first, second, keys = [], [], []
         for i, layer in enumerate(layers):
             linears = [("attn_in", _attention_linear(layer))]
@@ -204,7 +229,8 @@ class AnePairPipeline:
         """Run a prompt chunk of at least ``_MIN_SINGLE`` tokens through all layers."""
         done, out = 0, []
         while (left := streams.shape[1] - done) >= _MIN_SINGLE:
-            rows = min(left, 2 * TILE if left >= TILE + _MIN_SECOND else TILE)
+            tiles = min(max(1, (left + TILE - _MIN_LAST) // TILE), _MAX_TILES)
+            rows = min(left, tiles * TILE)
             cut = slice(done, done + rows)
             out.append(
                 self._run_tiles(inner.layers, streams[:, cut], hidden[:, cut], caches)
@@ -217,7 +243,7 @@ class AnePairPipeline:
         return out[0] if len(out) == 1 else mx.concatenate(out, axis=1)
 
     def _run_tiles(self, layers, streams, hidden, caches):
-        cuts = [TILE] if streams.shape[1] > TILE else []
+        cuts = list(range(TILE, streams.shape[1], TILE))
         states = [mx.contiguous(x) for x in mx.split(streams, cuts, axis=1)]
         embeds = mx.split(hidden, cuts, axis=1)
         mx.async_eval(states)
@@ -226,21 +252,9 @@ class AnePairPipeline:
         for name, tile, i in self._orders[len(states)]:
             layer, cache = layers[i], caches[i]
             w = work.setdefault((tile, i), {})
+            if name in ("attn_in", "up") and "x" not in w:
+                w["x"], w["routed_in"] = _read_inputs(layer, states[tile])
             if name == "attn_in":
-                if isinstance(layer.mlp, MistralLatentMoE):
-                    x, w["routed_in"] = wide_read2_rms_norm(
-                        states[tile],
-                        layer.attention_wide_residual.read_logit,
-                        layer.input_layernorm.weight,
-                        layer.mlp.shortcut_wide_residual.read_logit,
-                        layer.mlp.shortcut_norm.weight,
-                        layer.input_layernorm.eps,
-                    )
-                else:
-                    x = layer.attention_wide_residual.read_normed(
-                        states[tile], layer.input_layernorm
-                    )
-                w["x"] = mx.contiguous(x)
                 w[name] = self._launch((name, i), w["x"])
             elif name == "up":
                 w[name] = _experts_up(layer.mlp, w.pop("routed_in"))
@@ -250,7 +264,8 @@ class AnePairPipeline:
                 mx.async_eval(w[name])
             elif name == "attn":
                 projected = self._take(w.pop("attn_in"))
-                x, attn = w.pop("x"), layer.self_attn
+                # Keep the key: "up" may follow and must not read the new state.
+                x, w["x"], attn = w["x"], None, layer.self_attn
                 if layer.is_linear_attention:
                     y = attn._forward_from_projections(
                         projected, attn.w_decay_beta(x), cache=cache
@@ -300,6 +315,22 @@ class AnePairPipeline:
             return states[0]
         self.pairs += 1
         return mx.concatenate(states, axis=1)
+
+
+def _read_inputs(layer, state):
+    """Return the attention input and, with routed experts, theirs."""
+    if not isinstance(layer.mlp, MistralLatentMoE):
+        x = layer.attention_wide_residual.read_normed(state, layer.input_layernorm)
+        return mx.contiguous(x), None
+    x, routed_in = wide_read2_rms_norm(
+        state,
+        layer.attention_wide_residual.read_logit,
+        layer.input_layernorm.weight,
+        layer.mlp.shortcut_wide_residual.read_logit,
+        layer.mlp.shortcut_norm.weight,
+        layer.input_layernorm.eps,
+    )
+    return mx.contiguous(x), routed_in
 
 
 def _experts_up(moe, shortcut_in):

@@ -1126,7 +1126,7 @@ def test_configure_scheduler_realigns_block_size_and_monitor_transient_bytes(mon
 
 
 # ---------------------------------------------------------------------------
-# M4 Max: two staggered tiles on one Neural Engine
+# M4 Max: staggered tiles on one Neural Engine
 # ---------------------------------------------------------------------------
 
 
@@ -1143,6 +1143,7 @@ def test_configure_scheduler_realigns_block_size_and_monitor_transient_bytes(mon
 )
 def test_ane_pair_pipeline_builds_only_on_m4_max(monkeypatch, chip, enabled):
     from omlx.patches.mistral_large5 import ane_pair, prefill_m3
+    from omlx.scheduler import Scheduler
 
     _install_fake_ane(monkeypatch)
     monkeypatch.setattr(prefill_m3, "_CHIP", chip)
@@ -1151,6 +1152,10 @@ def test_ane_pair_pipeline_builds_only_on_m4_max(monkeypatch, chip, enabled):
     assert enable_mistral5_ane_prefill(model, causal_pipeline=True) > 0
     config = model.model._omlx_ane_causal_pipeline_config
     assert isinstance(config, ane_pair.AnePairPipeline) is enabled
+    stub = Scheduler.__new__(Scheduler)
+    stub.model = model
+    width = stub._detect_qwen35_ane_causal_prefill_floor()
+    assert width == (3 if enabled else 2) * config.sequence_length
     assert mistral5_ane_prefill_transient_bytes(model) > 0
     disable_mistral5_ane_prefill(model)
 
@@ -1163,7 +1168,7 @@ def test_ane_pair_pipeline_declines_other_model_sizes(monkeypatch):
     assert ane_pair.build(_tiny_mistral5_model().model.layers) is None
 
 
-@pytest.mark.parametrize("tiles", [1, 2])
+@pytest.mark.parametrize("tiles", [1, 2, 3])
 def test_ane_pair_order_keeps_dependencies_and_slots(tiles):
     from omlx.patches.mistral_large5 import ane_pair
 
@@ -1183,7 +1188,7 @@ def test_ane_pair_order_keeps_dependencies_and_slots(tiles):
         assert consumed[name] < position[launches[i + ane_pair._SLOTS]]
 
 
-@pytest.mark.parametrize("rows", [128, 127, 112, 200, 300])
+@pytest.mark.parametrize("rows", [64, 95, 128, 127, 112, 192, 200, 300])
 def test_ane_pair_pipeline_matches_gpu_and_leaves_exact_cache_shapes(monkeypatch, rows):
     from omlx.patches.mistral_large5 import ane_pair, prefill_m3
 
@@ -1192,7 +1197,7 @@ def test_ane_pair_pipeline_matches_gpu_and_leaves_exact_cache_shapes(monkeypatch
     monkeypatch.setattr(ane_pair, "_eligible", lambda layers: True)
     monkeypatch.setattr(ane_pair, "TILE", 64)
     monkeypatch.setattr(ane_pair, "_MIN_SINGLE", 56)
-    monkeypatch.setattr(ane_pair, "_MIN_SECOND", 32)
+    monkeypatch.setattr(ane_pair, "_MIN_LAST", 32)
     mx.random.seed(0)
     model = _tiny_mistral5_model(continuous=True)
     tokens = mx.random.randint(0, 256, (1, rows))
