@@ -47,6 +47,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx_lm.models.switch_layers import (
     SwitchGLU,
+    SwitchMLP,
     _gather_sort,
     _scatter_unsort,
 )
@@ -75,6 +76,7 @@ from .moe_slot_cache import SCORE_DECAY, SCORE_DECAY_EVERY, SlotCache
 logger = logging.getLogger(__name__)
 
 _PROJS = ("gate_proj", "up_proj", "down_proj")
+_MLP_PROJS = ("fc1", "fc2")
 
 _PER_EXPERT_PROJ_RE = re.compile(
     r"^(?P<parent>.+)\.experts\.(?P<idx>\d+)\."
@@ -1221,6 +1223,21 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         return _combine_experts(out, scores)
 
 
+class OffloadSwitchMLP(OffloadSwitchGLU):
+    """SwitchMLP (Nemotron-H) with the shared slot and route scheduler."""
+
+    def __init__(self, mlp: SwitchMLP, capacity, disk, floor=1):
+        nn.Module.__init__(self)
+        self.cache = ExpertCache(mlp, capacity, disk, floor, projs=_MLP_PROJS)
+        self.activation = mlp.activation
+        self._overlap = True
+
+    def _glu(self, x, slots, do_sort=False):
+        c = self.cache
+        hidden = self.activation(c.qmm("fc1", x, slots, do_sort))
+        return c.qmm("fc2", hidden, slots, do_sort)
+
+
 def _resolve_model_dir(model_path: str | Path) -> Path | None:
     """Resolve a model name to its local checkpoint directory.
 
@@ -1279,6 +1296,10 @@ def _is_stock_switch_glu(obj) -> bool:
     )
 
 
+def _switch_projs(module) -> tuple[str, ...]:
+    return _MLP_PROJS if type(module) is SwitchMLP else _PROJS
+
+
 def _is_quantized_switch_linear(lin) -> bool:
     return type(lin).__name__ == "QuantizedSwitchLinear" and all(
         hasattr(lin, a) for a in ("group_size", "bits", "mode")
@@ -1286,7 +1307,7 @@ def _is_quantized_switch_linear(lin) -> bool:
 
 
 def _iter_switch_glus(model):
-    """Yield ``(parent, key, module, tree_path)`` for every stock SwitchGLU.
+    """Yield ``(parent, key, module, tree_path)`` for every stock expert module.
 
     mlx ``nn.Module`` subclasses ``dict`` — children are dict items, not
     attributes — so this walks ``.items()`` and list entries, building the
@@ -1299,7 +1320,7 @@ def _iter_switch_glus(model):
         if id(obj) in seen:
             return
         seen.add(id(obj))
-        if _is_stock_switch_glu(obj):
+        if _is_stock_switch_glu(obj) or type(obj) is SwitchMLP:
             yield (parent, key, obj, path)
             return
         if isinstance(obj, dict):  # includes nn.Module
@@ -1345,8 +1366,9 @@ def _resolve_store_view(
             "custom weighted expert kernels require a dedicated offload adapter",
         )
     n = None
+    projs = _switch_projs(glu)
     fields_of: dict[str, list[str]] = {}
-    for proj in _PROJS:
+    for proj in projs:
         lin = getattr(glu, proj, None)
         if lin is None or not _is_quantized_switch_linear(lin):
             return None, f"{proj} is not a QuantizedSwitchLinear"
@@ -1364,11 +1386,11 @@ def _resolve_store_view(
     parent = path.rsplit(".", 1)[0] if "." in path else ""
     view = (
         stacked
-        if stacked.has("gate_proj", "weight")
+        if stacked.has(projs[0], "weight")
         else _GLUStoreView(store, parent, per_expert=True)
     )
 
-    for proj in _PROJS:
+    for proj in projs:
         lin = getattr(glu, proj)
         for field in fields_of[proj]:
             module_shape = tuple(lin[field].shape)
@@ -1550,11 +1572,12 @@ def apply_moe_expert_offload(
         if view is None:
             logger.info("moe expert offload: skipping %s (%s)", path, reason)
             continue
-        n_experts = glu.gate_proj["weight"].shape[0]
+        projs = _switch_projs(glu)
+        n_experts = glu[projs[0]]["weight"].shape[0]
         capacity = min(n_experts, max(minimum, round(n_experts * resident_fraction)))
         layer_bytes = sum(
             int(np.prod(lin[f].shape)) * lin[f].dtype.size
-            for p in _PROJS
+            for p in projs
             for lin in (getattr(glu, p),)
             for f in (
                 ["weight", "scales"]
@@ -1563,11 +1586,12 @@ def apply_moe_expert_offload(
         )
         total_bytes += layer_bytes
         resident_bytes += layer_bytes * capacity // n_experts
-        new = OffloadSwitchGLU(glu, capacity, view, minimum)
+        offloaded = OffloadSwitchMLP if projs is _MLP_PROJS else OffloadSwitchGLU
+        new = offloaded(glu, capacity, view, minimum)
         # Keep children the model reads beside the projections (mlx-lm's Muse
         # Spark holds its post-expert norm on the experts module).
         for name, child in glu.children().items():
-            if name not in (*_PROJS, "activation"):
+            if name not in (*projs, "activation"):
                 setattr(new, name, child)
         if staging_requested:
             staging_sizes |= Counter(p.nbytes for _, _, p in new.cache._plans(0))
@@ -1650,6 +1674,8 @@ def estimate_offload_admission_bytes(
                 return full_size - saved
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
+            if kind == "nemotron_h":
+                projs = _MLP_PROJS
             if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
