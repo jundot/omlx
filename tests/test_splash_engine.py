@@ -2913,6 +2913,11 @@ class TestNativeResponseFormat:
 
         return install
 
+    def test_template_grammar_reasoning_without_prepared_prompt(self):
+        engine = MagicMock(model_type="qwen3_5")
+
+        assert srv._template_grammar_reasoning(engine, None) == (None, None)
+
     @pytest.mark.parametrize("native", [True, False])
     def test_chat_completions(self, serve_engine, native):
         captured = {}
