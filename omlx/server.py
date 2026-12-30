@@ -59,6 +59,7 @@ from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Optional, Union
+from urllib.parse import quote
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -4875,14 +4876,8 @@ async def create_systemone(
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
             if engine.kind == "hindsight":
-                # Hindsight rejects self-hosted decision responses that do
-                # not carry this identity header (#6645).
-                headers = {
-                    "x-hindsight-decision-model": _serving_model_id(
-                        lease, request.model
-                    )
-                    or request.model
-                }
+                serving_model = _serving_model_id(lease, request.model)
+                headers = {"x-hindsight-decision-model": quote(serving_model)}
             if reads_text and engine.kind != "d1":
                 raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
