@@ -3341,7 +3341,8 @@ class EnginePool:
                         continue
                     if not kept_turns_released:
                         kept_turns_released = True
-                        if await self._release_kept_turn_caches(model_id):
+                        dropped = self._drop_engram_codes()
+                        if await self._release_kept_turn_caches(model_id) or dropped:
                             continue
                     victim = self._find_lru_victim()
                     if victim is not None:
@@ -3698,6 +3699,7 @@ class EnginePool:
         evicted_any = False
         evicted_count = 0
         reclaim_attempted = False
+        codes_dropped = False
         slots_exhausted = False
         slots_freed = 0
         ane_release_attempted = False
@@ -3717,6 +3719,8 @@ class EnginePool:
                     action = "release_ane"
                 elif slots_freed:
                     action = "release_offload_slots"
+                elif codes_dropped:
+                    action = "drop_ngram_codes"
                 elif reclaim_attempted:
                     action = "reclaim_pool"
                 elif evicted_any:
@@ -3760,6 +3764,7 @@ class EnginePool:
                     return (
                         evicted_any
                         or reclaim_attempted
+                        or codes_dropped
                         or slots_freed > 0
                         or ane_release_attempted
                         or hot_cache_released
@@ -3777,6 +3782,10 @@ class EnginePool:
                     await self._reclaim_pooled_buffers_for_prefill(
                         exclude_model_id, request_id
                     )
+                    continue
+
+                if not codes_dropped and self._drop_engram_codes():
+                    codes_dropped = True
                     continue
 
                 if not slots_exhausted:
@@ -4028,6 +4037,11 @@ class EnginePool:
             )
             await self._reclaim_pooled_buffers_for_prefill(model_id, requester)
         return bool(holders)
+
+    def _drop_engram_codes(self) -> bool:
+        models = [getattr(e.engine, "_vlm_model", None) for e in self._entries.values()]
+        drops = [getattr(model, "drop_engram_codes", None) for model in models]
+        return any([drop() for drop in drops if drop is not None])
 
     async def _release_offload_slots_for_headroom(
         self, model_id: str, request_id: str, shortfall: int
@@ -5186,6 +5200,15 @@ class EnginePool:
                 f"full model: {format_size(entry.estimated_size)}, "
                 f"total: {format_size(self._current_model_memory)})"
             )
+            code_scales = getattr(
+                getattr(engine, "_vlm_model", None), "code_engram_scales", None
+            )
+            enforcer = self._process_memory_enforcer
+            if code_scales is not None and enforcer is not None:
+                scheduler = self._resolve_engine_core_from_engine(engine).scheduler
+                used = mx.get_active_memory() + enforcer._cpu_footprint_bytes()
+                room = scheduler._memory_limit_bytes - used
+                code_scales(room - scheduler.full_chunk_bytes())
         except asyncio.CancelledError:
             if not load_completed:
                 self._schedule_failed_load_reclaim(model_id, pre_load_memory)

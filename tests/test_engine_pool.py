@@ -535,6 +535,25 @@ class TestEnginePoolErrors:
             assert fit == {**expected, "reserve_bytes": reserve}
         assert settings.moe_expert_offload_enabled is False
 
+    def test_loaded_model_codes_ngram_scales_in_the_room_a_prompt_leaves(
+        self, small_mock_model_dir
+    ):
+        pool = _make_pool(ceiling=100_000)
+        pool._process_memory_enforcer = MagicMock()
+        pool._process_memory_enforcer._cpu_footprint_bytes.return_value = 10_000
+        pool.discover_models(str(small_mock_model_dir))
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        engine.scheduler._memory_limit_bytes = 81_000
+        engine.scheduler.full_chunk_bytes.return_value = 1000
+        with (
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=20_000),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=90_000),
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+        ):
+            asyncio.run(pool.get_engine("model-a"))
+        engine._vlm_model.code_engram_scales.assert_called_once_with(50_000)
+
     def test_moe_offload_fit_prefers_resident_table(self, tmp_path):
         """A Qwen4 PLE table the load forces to mmap shrinks larger percents.
         The hint keeps the table where the settings put it when that fits,
@@ -3031,9 +3050,10 @@ class TestEnginePoolEviction:
                 await pool.get_engine("model-b")
 
 
+    @pytest.mark.parametrize("holder", ["kept turn", "n-gram codes"])
     @pytest.mark.asyncio
-    async def test_load_releases_a_kept_turn_cache_of_a_pinned_model(
-        self, small_mock_model_dir
+    async def test_load_releases_what_a_pinned_model_can_spare(
+        self, small_mock_model_dir, holder
     ):
         pool = _make_pool(ceiling=3500)
         pool.discover_models(str(small_mock_model_dir))
@@ -3041,9 +3061,11 @@ class TestEnginePoolEviction:
         kept = [0]
         engine = MagicMock()
         engine.start = AsyncMock()
-        engine.scheduler._reclaim_prefill_headroom.side_effect = lambda: (
-            kept.__setitem__(0, 0)
-        )
+        spare = {
+            "kept turn": engine.scheduler._reclaim_prefill_headroom,
+            "n-gram codes": engine._vlm_model.drop_engram_codes,
+        }[holder]
+        spare.side_effect = lambda: kept.__setitem__(0, 0) or 500
 
         with (
             concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
@@ -3057,7 +3079,7 @@ class TestEnginePoolEviction:
             engine._mlx_executor = executor
             await pool.get_engine("model-a")
             kept[0] = 500
-            engine.scheduler.holds_kept_turn_cache = True
+            engine.scheduler.holds_kept_turn_cache = holder == "kept turn"
             await pool.get_engine("model-b")
 
         assert pool._entries["model-a"].engine is not None
@@ -3283,6 +3305,7 @@ class TestEnginePoolPrefillEviction:
         engine.has_active_requests.return_value = active
         engine.scheduler = scheduler
         engine._engine = None
+        engine._vlm_model = None
         engine._mlx_executor = executor
         return EngineEntry(
             model_id=model_id,
@@ -3344,13 +3367,15 @@ class TestEnginePoolPrefillEviction:
         assert unloaded == ["idle-a", "idle-b"]
         assert pool._entries["target"].engine is not None
 
+    @pytest.mark.parametrize("codes", [False, True])
     @pytest.mark.asyncio
-    async def test_prefill_releases_a_kept_turn_cache_before_an_idle_model(self):
+    async def test_prefill_releases_kept_memory_before_an_idle_model(self, codes):
         gb = 1024**3
         pool = _make_pool(ceiling=0)
         phys = [35 * gb]
-        scheduler = self._reclaim_scheduler(lambda: phys.__setitem__(0, 25 * gb))
-        scheduler.holds_kept_turn_cache = True
+        release = MagicMock(side_effect=lambda: phys.__setitem__(0, 25 * gb) or 1)
+        scheduler = self._reclaim_scheduler(release)
+        scheduler.holds_kept_turn_cache = not codes
         scheduler.running = scheduler.waiting = scheduler.prefilling = ()
         scheduler.requests = {}
         busy_scheduler = self._reclaim_scheduler(lambda: None)
@@ -3380,10 +3405,14 @@ class TestEnginePoolPrefillEviction:
                 ),
                 "target": self._entry("target", 15 * gb),
             }
+            if codes:
+                pool._entries["target"].engine._vlm_model = SimpleNamespace(
+                    drop_engram_codes=release
+                )
             admitted = await pool._evict_idle_lru_for_prefill("target", req)
 
         assert admitted is True
-        scheduler._reclaim_prefill_headroom.assert_called_once()
+        release.assert_called_once()
         busy_scheduler._reclaim_prefill_headroom.assert_not_called()
 
     @pytest.mark.asyncio

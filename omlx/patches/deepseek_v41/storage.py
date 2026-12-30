@@ -9,6 +9,7 @@ Resident tables retain their packed bytes; prefetch workers only copy CPU rows.
 import ctypes
 import fcntl
 import json
+import logging
 import math
 import mmap
 import os
@@ -24,6 +25,8 @@ import mlx.nn as nn
 import numpy as np
 
 from omlx.custom_kernels.quant_matmul import fast as quant_kernels
+
+logger = logging.getLogger(__name__)
 
 RESIDENT_READ_BYTES = 8 * 1024 * 1024
 # safetensors dtype tag -> numpy transport dtype (bf16 travels as raw uint16).
@@ -63,6 +66,11 @@ ROW_READ_RETRY_SECONDS = 60.0
 # Lookups up to this many rows (16 decode or verify tokens of 24 rows) advise
 # their pages, then copy from the mapping: missing pages read all at once.
 ADVISE_MAX_ROWS = 384
+
+IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_UTILITY = 0, 1, 4
+CODE_WORKERS = 4
+CODE_ROWS = 1 << 19
+CODE_SAMPLES, CODE_SAMPLE_ROWS = 64, 16384
 
 # mincore observes the file cache without faulting the mapping into memory.
 _MINCORE = ctypes.CDLL(None).mincore
@@ -421,6 +429,20 @@ def decode_rows(data, shape, bits, group_size, scaled):
     return values.reshape(*shape, values.shape[-1]).astype(mx.bfloat16)
 
 
+def _pair_codes(scales, biases):
+    found, seen = np.unique(scales.astype(np.uint32) << 16 | biases, return_counts=True)
+    found = found[np.argsort(-seen)[:255]]
+    scale, bias = found >> 16, found & 0xFFFF
+    row_of, column_of = np.zeros((2, 1 << 16), dtype=np.uint16)
+    row_of[scale] = (np.unique(scale, return_inverse=True)[1] + 1) << 8
+    column_of[bias] = np.unique(bias, return_inverse=True)[1] + 1
+    code_of = np.zeros(1 << 16, dtype=np.uint8)
+    code_of[row_of[scale] + column_of[bias]] = np.arange(1, found.size + 1)
+    pairs = np.zeros(256, dtype=np.uint32)
+    pairs[1 : found.size + 1] = found
+    return pairs, lambda scales, biases: code_of[row_of[scales] + column_of[biases]]
+
+
 # Engram inputs of several requests with at most this many rows (batched decode, verify
 # blocks) are projected row by row in input order.
 DECODE_ROWS = 16
@@ -485,6 +507,8 @@ class DiskEngramEmbedding(nn.Module):
         self._resident = None
         self._prefetched = None
         self._started = None
+        self._codes = None
+        self._pairs = np.zeros(256, dtype=np.uint32)
 
     def make_resident(self):
         """Keep packed tensors in Metal-managed RAM with shared CPU views."""
@@ -512,18 +536,92 @@ class DiskEngramEmbedding(nn.Module):
         keys = (self._scale_key, self._bias_key)
         return [(self._scales, key) for key in keys if key is not None]
 
+    def _tensors(self):
+        return [(self._weights, self._weight_key), *self.scale_tensors()]
+
+    def code_bytes(self):
+        """RAM that ``code_scales`` takes, 0 if this table has no use for it."""
+        types = {file.header[key]["dtype"] for file, key in self.scale_tensors()}
+        if self._resident is not None or self._bias_key is None or types != {"BF16"}:
+            return 0
+        return math.prod(self._scales.header[self._scale_key]["shape"])
+
+    def code_scales(self):
+        """Keep every (scale, bias) pair in RAM as one byte, so that a row takes one
+        read. A thread fills the codes in. Pairs without a code stay in the file."""
+        shape = self._scales.header[self._scale_key]["shape"]
+        self._codes = np.zeros(shape, dtype=np.uint8)
+        Thread(
+            target=self._code, args=shape, name="v41-engram-codes", daemon=True
+        ).start()
+
+    def drop_codes(self):
+        """Give the RAM of the codes back and end their thread. Return the bytes."""
+        codes, self._codes = self._codes, None
+        return 0 if codes is None else codes.nbytes
+
+    def _store_codes(self, first, values):
+        codes = self._codes
+        if codes is not None:
+            codes[first : first + CODE_ROWS] = values
+        return codes is not None
+
+    def _code(self, rows, groups):
+        began = time.perf_counter()
+        for first in range(0, rows, CODE_ROWS):
+            self._store_codes(first, 0)
+        starts = [
+            self._scales._start + file.header[key]["data_offsets"][0]
+            for file, key in self.scale_tensors()
+        ]
+        with open(self._scales._file.name, "rb") as file:
+            fcntl.fcntl(file.fileno(), fcntl.F_NOCACHE, 1)
+
+            def read(first, count):
+                size, at = count * groups * 2, first * groups * 2
+                parts = [os.pread(file.fileno(), size, start + at) for start in starts]
+                return [np.frombuffer(p, np.uint16).reshape(count, groups) for p in parts]
+
+            count = min(rows, CODE_SAMPLE_ROWS)
+            places = np.linspace(0, rows - count, CODE_SAMPLES, dtype=int).tolist()
+            samples = zip(*(read(place, count) for place in places))
+            self._pairs, encode = _pair_codes(*map(np.concatenate, samples))
+
+            def fill(worker):
+                ctypes.CDLL(None).setiopolicy_np(
+                    IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_UTILITY
+                )
+                for first in range(worker * CODE_ROWS, rows, CODE_WORKERS * CODE_ROWS):
+                    values = encode(*read(first, min(rows - first, CODE_ROWS)))
+                    if not self._store_codes(first, values):
+                        return
+
+            workers = [
+                Thread(target=fill, args=(worker,), daemon=True)
+                for worker in range(CODE_WORKERS)
+            ]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+        if self._codes is not None:
+            logger.info(
+                "Read the scales of %d n-gram rows into %.2f GB of codes in %.1f s",
+                rows,
+                rows * groups / 1024**3,
+                time.perf_counter() - began,
+            )
+
+    def _coded_scales(self, codes):
+        pairs = self._pairs[codes]
+        parts = (pairs >> 16).astype(np.uint16), pairs.astype(np.uint16)
+        return [(part, "BF16") for part in parts], np.flatnonzero((codes == 0).any(1))
+
     def selected_bytes(self, rows):
-        total = 0
-        for reader, key in (
-            (self._weights, self._weight_key),
-            (self._scales, self._scale_key),
-            (self._scales, self._bias_key),
-        ):
-            if key is not None:
-                entry = reader.header[key]
-                start, end = entry["data_offsets"]
-                total += (end - start) // entry["shape"][0] * rows
-        return total
+        return sum(
+            file.tensor_bytes(key) // file.header[key]["shape"][0] * rows
+            for file, key in self._tensors()
+        )
 
     def start(self, ids):
         """Start reading a decode-sized lookup for the next __call__ with the same ids, which
@@ -535,45 +633,43 @@ class DiskEngramEmbedding(nn.Module):
             if self._closed or self._resident is not None:
                 return False
             if self._started is None or not np.array_equal(self._started[0], host):
-                pairs = (
-                    (self._weights, self._weight_key),
-                    (self._scales, self._scale_key),
-                    (self._scales, self._bias_key),
-                )
-                pairs = [(reader, key) for reader, key in pairs if key is not None]
-                raw = _READ_ROWS([reader.row_offsets(key, host) for reader, key in pairs])
+                tensors, scales, codes = self._tensors(), [], self._codes
+                if codes is not None:
+                    coded, uncoded = self._coded_scales(codes[host.reshape(-1)])
+                    if not uncoded.size:
+                        tensors = tensors[:1]
+                        scales = [(mx.array(part), tag) for part, tag in coded]
+                raw = _READ_ROWS([file.row_offsets(key, host) for file, key in tensors])
                 mx.async_eval(raw)
-                tags = [reader.header[key]["dtype"] for reader, key in pairs]
-                self._started = host, list(zip(raw, tags))
+                tags = [file.header[key]["dtype"] for file, key in tensors]
+                self._started = host, [*zip(raw, tags), *scales]
             return True
 
     def _read_rows(self, host):
         with self._lock:
             if self._closed:
                 raise RuntimeError("Engram embedding is closed")
-            pairs = (
-                (self._weights, self._weight_key),
-                (self._scales, self._scale_key),
-                (self._scales, self._bias_key),
-            )
-            if self._resident is None and host.size <= ADVISE_MAX_ROWS:
-                # Start every page of all three tensors before copying any.
-                for reader, key in pairs:
-                    if key is not None:
-                        reader.advise_rows(key, host)
-            result = []
-            for reader, key in pairs:
-                if key is None:
-                    continue
-                if self._resident is None:
-                    result.append(reader.read(key, host.reshape(-1)))
-                else:
+            rows, tensors, codes = host.reshape(-1), self._tensors(), self._codes
+            if self._resident is not None:
+                result = []
+                for _, key in tensors:
                     raw, dtype = self._resident[key]
-                    rows = host.reshape(-1)
                     if rows.size and (rows.min() < 0 or rows.max() >= raw.shape[0]):
                         raise IndexError("Engram row outside table")
                     result.append((raw[rows], dtype))
-            return result
+                return result
+            lookups, scales = [(*tensor, rows) for tensor in tensors], []
+            if codes is not None:
+                codes = codes[rows]
+                scales, uncoded = self._coded_scales(codes)
+                lookups[1:] = [(*tensor, rows[uncoded]) for tensor in tensors[1:]]
+            if rows.size <= ADVISE_MAX_ROWS:
+                for file, key, wanted in lookups:
+                    file.advise_rows(key, wanted)
+            stored = [file.read(key, wanted) for file, key, wanted in lookups]
+            for (part, _), (raw, _) in zip(scales, stored[1:]):
+                part[uncoded] = raw
+            return stored[:1] + scales if scales else stored
 
     def read_packed(self, host):
         """Packed rows of ``host`` and the ``decode_rows`` settings for them."""
@@ -601,6 +697,7 @@ class DiskEngramEmbedding(nn.Module):
         with self._lock:
             self._closed = True
             self._resident = None
+            self.drop_codes()
             self._weights.close()
             if self._scales is not self._weights:
                 self._scales.close()

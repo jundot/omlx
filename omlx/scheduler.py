@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -5635,6 +5636,11 @@ class Scheduler:
             + recent_reclaim
         )
         return max(base_prediction, reallocation_prediction)
+
+    def full_chunk_bytes(self) -> int:
+        """Memory the prefill guard predicts for one chunk of the full size."""
+        step = self._base_prefill_step_size(0, sys.maxsize)
+        return int(self._predicted_chunk_transient(step, step))
 
     def _admission_transient_bound(
         self, n_tokens: int, kv_len: int, *, gathered_core: bool = False

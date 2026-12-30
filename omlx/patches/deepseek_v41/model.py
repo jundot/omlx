@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """V4.1 text/vision model exposing the mlx-vlm embedding adapter contract."""
 
+import logging
+
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.base import InputEmbeddingsFeatures
@@ -8,6 +10,8 @@ from mlx_vlm.models.base import InputEmbeddingsFeatures
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import Aligner, ViT
+
+logger = logging.getLogger(__name__)
 
 
 class Model(nn.Module):
@@ -82,6 +86,30 @@ class Model(nn.Module):
                 if k in kwargs
             },
         )
+
+    def _engram_tables(self):
+        layers = self.language_model.pipeline_layers
+        embeds = [layer.engram.embed for layer in layers if "engram" in layer]
+        return [embed for embed in embeds if hasattr(embed, "code_scales")]
+
+    def code_engram_scales(self, free_bytes):
+        """Keep the scales of n-gram tables on the SSD in RAM, for as many as fit."""
+        for table in self._engram_tables():
+            needed = table.code_bytes()
+            if needed > free_bytes:
+                logger.info(
+                    "The scales of an n-gram table stay on the SSD: they take %.1f GB "
+                    "of RAM, %.1f GB is free below the memory guard's soft limit",
+                    needed / 1024**3,
+                    max(0, free_bytes) / 1024**3,
+                )
+            elif needed:
+                table.code_scales()
+                free_bytes -= needed
+
+    def drop_engram_codes(self):
+        """Give that RAM back. Return the bytes."""
+        return sum(table.drop_codes() for table in self._engram_tables())
 
     def close(self):
         closers = []
