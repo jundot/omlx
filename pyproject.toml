@@ -116,6 +116,7 @@ dependencies = [
     # mlx-vlm requires mlx-audio>=0.6.2 in the shared runtime.
     "mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio@a6fd88e302b25cbb65bba75fa95b62f9fe431e56",
     "Pillow>=9.0.0",
+    "zstandard>=0.23.0",
     "markitdown[pdf,docx,pptx]==0.1.9",
     # lxml: 6.2.0 stops passing nsmap to BeautifulSoup's parser target, so markitdown fails on every DOCX
     "lxml!=6.2.0",
@@ -202,7 +203,6 @@ bundle = [
     "phonemizer-fork>=3.3.2",
     "espeakng-loader>=0.2.4",
     "webrtcvad>=2.0.10",
-    "zstandard>=0.23.0",
     # [audio] extra on top of pyproject's plain mistral-common>=1.10
     "mistral-common[audio]>=1.10",
     # realtime STT WebSocket endpoint

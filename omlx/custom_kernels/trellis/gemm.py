@@ -118,9 +118,9 @@ ROTATE = _ROTATE_INPUT + _ROTATE_SUM
 
 ROTATE_SMALL = r"""
     constexpr int T = ROT / 16;
-    const uint tid = thread_position_in_threadgroup.x;
-    const int m = int(threadgroup_position_in_grid.x);
-    const int b = int(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_grid.x % T;
+    const int block = int(thread_position_in_grid.x / T);
+    const int m = block / (K / ROT), b = block % (K / ROT);
     const int rb = b * ROT;
     const device uint16_t* xm = (const device uint16_t*)x + size_t(m) * K + rb;
     device half* om = (device half*)y + size_t(m) * K + rb;
@@ -184,7 +184,8 @@ SPLIT_SUM = r"""
     }
 """
 
-GEMM_NAX = r"""
+GEMM_NAX = (
+    r"""
     using namespace omlx_nax;
     constexpr int BM = BMT, BN = 128, BK = 64, WM = BM / 16, WN = 4 / WM;
     constexpr int BKP = BK + 8;
@@ -282,9 +283,12 @@ GEMM_NAX = r"""
             }
         }
     }
-""" + SPLIT_SUM
+"""
+    + SPLIT_SUM
+)
 
-GEMM_SIMD = r"""
+GEMM_SIMD = (
+    r"""
     constexpr int BM = 32, BN = 128, BK = 32;
     constexpr int BKP = BK + 8;
     constexpr int W4 = W / 4, NB = W4 - 4;
@@ -382,7 +386,9 @@ GEMM_SIMD = r"""
             o[1] = f2bf(z[2]) | (f2bf(z[3]) << 16);
         }
     }
-""" + SPLIT_SUM
+"""
+    + SPLIT_SUM
+)
 
 EXPAND = r"""
     constexpr int BN = 128, BK = 64, BKP = BK + 8;
@@ -489,9 +495,9 @@ UNROTATE = r"""
 
 UNROTATE_SMALL = r"""
     constexpr int T = ROT / 16;
-    const uint tid = thread_position_in_threadgroup.x;
-    const int n = int(threadgroup_position_in_grid.x);
-    const int rb = int(threadgroup_position_in_grid.y) * ROT;
+    const uint tid = thread_position_in_grid.x % T;
+    const int block = int(thread_position_in_grid.x / T);
+    const int n = block / (K / ROT), rb = block % (K / ROT) * ROT;
     const device half4* xp = (const device half4*)(x + size_t(n) * K + rb + tid * 16);
     float v[16];
     #pragma unroll
@@ -616,7 +622,7 @@ _GATED_ROTATE = (
     + _ROTATE_SUM
 )
 
-QUANTIZE = (
+_QUANTIZE_PACKED = (
     "    const uint2 pos = threadgroup_position_in_grid.xy;\n"
     + _ROTATE_512
     + r"""
@@ -660,6 +666,35 @@ QUANTIZE = (
     }
 """
 )
+
+QUANTIZE = r"""
+    constexpr int V = G / 128;
+    const uint lane = thread_index_in_simdgroup;
+    const size_t group = thread_position_in_grid.x / 32;
+    const device half4* p = (const device half4*)x + (group * 32 + lane) * V;
+    half4 v[V];
+    half top = 0.0h;
+    #pragma unroll
+    for (int i = 0; i < V; ++i) {
+        v[i] = p[i];
+        const half4 a = abs(v[i]);
+        top = max(top, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    const float scale = max(float(simd_max(top)), 1e-8f) / 127.0f;
+    device char4* o = (device char4*)q + (group * 32 + lane) * V;
+    int sum = 0;
+    #pragma unroll
+    for (int i = 0; i < V; ++i) {
+        const int4 c = int4(rint(float4(v[i]) / scale));
+        sum += c.x + c.y + c.z + c.w;
+        o[i] = char4(c);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        qs[group] = scale;
+        qsum[group] = scale * float(sum);
+    }
+"""
 
 GEMM_A8 = r"""
     using namespace omlx_nax;
@@ -776,6 +811,13 @@ def rotate_kernel(small: bool, gated: bool = False):
     return _KERNELS[key]
 
 
+def rotation_launch(rows: int, k: int, rot: int) -> dict:
+    """The threads that rotate ``rows`` rows of ``k`` columns in blocks of ``rot``."""
+    if rot < 512:
+        return dict(grid=(rows * k // 16, 1, 1), threadgroup=(256, 1, 1))
+    return dict(grid=(rows * (rot // 16), k // rot, 1), threadgroup=(rot // 16, 1, 1))
+
+
 def _expand_kernel(code: str):
     key = ("expand", code)
     if key not in _KERNELS:
@@ -853,6 +895,26 @@ def _bytes_kernel(code: str):
     return _KERNELS[key]
 
 
+def quantize_rows(x: mx.array, group: int) -> tuple[mx.array, mx.array, mx.array]:
+    """fp16 rows [M, K] as int8, with a scale and a scaled sum per ``group`` columns."""
+    if "quantize" not in _KERNELS:
+        _KERNELS["quantize"] = mx.fast.metal_kernel(
+            name="omlx_trellis_quantize_rows",
+            input_names=["x"],
+            output_names=["q", "qs", "qsum"],
+            source=QUANTIZE,
+        )
+    m, k = x.shape
+    return _KERNELS["quantize"](
+        inputs=[x],
+        template=[("G", group)],
+        grid=(x.size // group * 32, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(m, k), (m, k // group), (m, k // group)],
+        output_dtypes=[mx.int8, mx.float32, mx.float32],
+    )
+
+
 @functools.cache
 def _silu_table(normalized: bool) -> mx.array:
     # MLX computes the GDN gate in fp32, but rounds the MLP gate to bf16.
@@ -877,7 +939,7 @@ def _quantize_kernel(gated: bool, normalized: bool):
         input_names=names,
         output_names=["q", "qs", "qsum"],
         header=codes.HELPERS,
-        source=QUANTIZE.replace("ACTIVATE", activation),
+        source=_QUANTIZE_PACKED.replace("ACTIVATE", activation),
     )
 
 
@@ -960,8 +1022,7 @@ class DensePrefill:
         (w,) = _unrotate_kernel(ro < 512)(
             inputs=[t, self.isign],
             template=[("K", self.k), ("ROT", ro)],
-            grid=(self.n * (ro // 16), self.k // ro, 1),
-            threadgroup=(ro // 16, 1, 1),
+            **rotation_launch(self.n, self.k, ro),
             output_shapes=[(self.n, self.k)],
             output_dtypes=[mx.bfloat16],
         )
@@ -1036,15 +1097,14 @@ class DensePrefill:
         mp = (m + bm - 1) // bm * bm
         if gate is None:
             inputs = [x.view(mx.uint16), self.isign]
-            grid = (m * (ro // 16), self.k // ro, 1)
+            launch = rotation_launch(m, self.k, ro)
         else:
             inputs = [x, self.isign, gate, _silu_table(False)]
-            grid = (self.k // 16, m, 1)
+            launch = dict(grid=(self.k // 16, m, 1), threadgroup=(ro // 16, 1, 1))
         return rotate_kernel(ro < 512, gate is not None)(
             inputs=inputs,
             template=[("K", self.k), ("ROT", ro)],
-            grid=grid,
-            threadgroup=(ro // 16, 1, 1),
+            **launch,
             output_shapes=[(mp, self.k), (mp * (self.k // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )

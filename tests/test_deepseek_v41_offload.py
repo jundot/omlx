@@ -3,11 +3,14 @@
 
 import json
 import os
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
+from threading import enumerate as live_threads
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from test_deepseek_v41 import raw_safetensors, write_checkpoint
@@ -1076,6 +1079,105 @@ def test_decode_lookup_advises_every_page_before_copying(tmp_path, monkeypatch):
         assert not reads
         assert [kind for kind, _ in events] == ["advise"] * 3 + ["read"] * 3
     finally:
+        embed.close()
+
+
+def codable_table(tmp_path):
+    rng = np.random.default_rng(5)
+    kind = rng.integers(1000, size=(8192, 8), dtype=np.uint16)
+    kind[rng.random(kind.shape) > 0.01] %= 150
+    weights = rng.integers(1 << 30, size=(8192, 32), dtype=np.uint32)
+    stored = [weights, 0x3C00 + kind, 0xBC00 + kind // 3]
+    tensors = dict(zip("wsb", zip(stored, ("U32", "BF16", "BF16"))))
+    raw_safetensors(tmp_path / "scales.safetensors", tensors)
+    path = tmp_path / "scales.safetensors"
+    return DiskEngramEmbedding(path, "w", "s", bias_key="b", bits=4), stored
+
+
+def test_coded_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
+    embed, stored = codable_table(tmp_path)
+    first_scale = embed._scales._start + stored[0].nbytes
+    pread, offsets = storage.os.pread, []
+
+    def counted(fd, count, offset):
+        offsets.append(offset)
+        return pread(fd, count, offset)
+
+    def check(rows):
+        for (part, _), whole in zip(embed._read_rows(rows), stored, strict=True):
+            np.testing.assert_array_equal(part, whole[rows])
+
+    no_room = SimpleNamespace(code_bytes=lambda: 1, code_scales=None)
+    no_room.drop_codes = lambda: 0
+    layers = [nn.Module() for _ in range(4)]
+    for layer, table in zip(layers[1:], (nn.Embedding(1, 1), embed, no_room)):
+        layer.engram = nn.Module()
+        layer.engram.embed = table
+    model = loading.Model.__new__(loading.Model)
+    nn.Module.__init__(model)
+    model.language_model = SimpleNamespace(pipeline_layers=layers)
+    monkeypatch.setattr(storage, "CODE_ROWS", 500)
+    try:
+        model.code_engram_scales(0)
+        assert embed._codes is None
+        model.code_engram_scales(8192 * 8)
+        for thread in live_threads():
+            if thread.name == "v41-engram-codes":
+                thread.join()
+        rare = (embed._codes == 0).any(axis=1)
+        assert 0 < rare.sum() < 1024
+        monkeypatch.setattr(storage.os, "pread", counted)
+        check(np.flatnonzero(~rare))
+        assert offsets and max(offsets) < first_scale
+        check(np.arange(8192))
+        for rows in (np.flatnonzero(rare)[:3], np.flatnonzero(~rare)[:3]):
+            expected = storage.decode_rows(
+                embed._read_rows(rows), rows.shape, 4, 32, True
+            )
+            embed.start(rows)
+            assert mx.array_equal(embed(mx.array(rows)), expected).item()
+        assert model.drop_engram_codes() == 8192 * 8
+        check(np.arange(8192))
+    finally:
+        embed.close()
+
+
+@pytest.mark.parametrize("end", ["drop_codes", "close"])
+def test_rows_read_while_scales_are_coded_match_and_ending_does_not_wait(
+    tmp_path, monkeypatch, end
+):
+    embed, stored = codable_table(tmp_path)
+    pread = storage.os.pread
+    half, more = Event(), Event()
+    blocks = []
+
+    def paused(fd, count, offset):
+        if count == 500 * 16:
+            blocks.append(offset)
+            if len(blocks) > 16:
+                half.set()
+                assert more.wait(5)
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(storage, "CODE_ROWS", 500)
+    monkeypatch.setattr(storage, "CODE_WORKERS", 1)
+    monkeypatch.setattr(storage.os, "pread", paused)
+    rows = np.arange(8192)
+    try:
+        embed.code_scales()
+        (coding,) = (t for t in live_threads() if t.name == "v41-engram-codes")
+        assert half.wait(5)
+        assert 0 < (embed._codes != 0).any(axis=1).sum() < 8192
+        for (part, _), whole in zip(embed._read_rows(rows), stored, strict=True):
+            np.testing.assert_array_equal(part, whole)
+        codes = weakref.ref(embed._codes)
+        getattr(embed, end)()
+        assert coding.is_alive() and codes() is None
+        more.set()
+        coding.join(5)
+        assert not coding.is_alive() and len(blocks) == 18
+    finally:
+        more.set()
         embed.close()
 
 

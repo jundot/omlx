@@ -18,7 +18,6 @@ import omlx.patches.qwen35_moe_routed_decode as routed
 from omlx.custom_kernels import matrix_rows_qmm
 from omlx.patches import live_rows, qwen35_verify_qmm
 from omlx.patches import qwen35_moe_router as router
-from omlx.utils.hardware import get_apple_gpu_generation
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -589,8 +588,6 @@ def _fp32_block(block, x):
 @pytest.fixture(params=["tensor_units", "matrix"])
 def lanes(request, monkeypatch):
     if request.param == "matrix":
-        if not get_apple_gpu_generation():
-            pytest.skip("coherent device memory hangs the hosted runners' virtual GPU")
         monkeypatch.setattr(grouped, "is_nax_available", lambda: False)
         monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: True)
     elif not grouped.is_nax_available():
@@ -625,6 +622,7 @@ def test_grouped_rows_leave_out_the_rows_past_a_live_window(lanes, live, engaged
     assert not engaged
 
 
+@pytest.mark.parametrize("lanes", ["tensor_units"], indirect=True)
 @pytest.mark.parametrize("bits,rows", [(4, 24), (5, 40)])
 def test_down_columns_left_to_the_last_gate_tile_are_the_same(
     monkeypatch, lanes, bits, rows

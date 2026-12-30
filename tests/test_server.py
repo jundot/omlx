@@ -1748,6 +1748,7 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
     }
     kwargs = _anthropic_preflight_kwargs(monkeypatch, body)
     assert kwargs["thinking_budget"] == 256
+    assert kwargs["max_tokens"] == 64 + 256
     assert "enable_thinking" not in (kwargs.get("chat_template_kwargs") or {})
 
     kwargs = _anthropic_preflight_kwargs(monkeypatch, {**body, "stream": True})
