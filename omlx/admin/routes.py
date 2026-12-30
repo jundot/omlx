@@ -47,6 +47,7 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
+from ..custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -144,6 +145,7 @@ from ..utils.hardware import (
     get_total_memory_gb,
     parse_chip_info,
 )
+from ..utils.install import get_install_method
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
@@ -5009,10 +5011,12 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
 
     Provides the configured host, port, and the list of user-facing
     aliases (hostnames/IPs) that the dashboard can use to render
-    selectable API URL hints.
+    selectable API URL hints. Also reports how oMLX was installed and
+    whether its MLX lacks the NAX kernels this Mac's GPU can use.
 
     Returns:
-        JSON object with ``host``, ``port``, and ``aliases``.
+        JSON object with ``host``, ``port``, ``aliases``, ``install_method``
+        and ``nax_kernels_missing``.
 
     Raises:
         HTTPException: 401 if not authenticated, 503 if server not initialized.
@@ -5034,6 +5038,8 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
         "host": global_settings.server.host,
         "port": global_settings.server.port,
         "aliases": aliases,
+        "install_method": get_install_method(),
+        "nax_kernels_missing": mlx_lacks_nax_kernels(),
     }
 
 
