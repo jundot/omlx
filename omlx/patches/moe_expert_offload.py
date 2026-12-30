@@ -1728,8 +1728,6 @@ def materialize_offload_state(model) -> int:
     ``apply_moe_expert_offload``; returns the number of layers materialized.
     """
     caches = moe_offload_caches(model)
-    # Fully resident layers can still be lazy checkpoint reads. A single
-    # Metal command buffer spanning all those reads can hit the GPU watchdog.
     for cache in caches:
         mx.eval(cache.map, cache.resident)
     return len(caches)
