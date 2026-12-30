@@ -231,6 +231,9 @@ class PagedSSDCacheStats(BaseCacheStats):
     hot_cache_evictions: int = 0
     hot_cache_promotions: int = 0
     hot_cache_promotion_failures: int = 0
+    ssd_cache_auto_size: bool = False
+    ssd_cache_auto_ratio: float = 0.5
+    ssd_cache_min_free_bytes: int = 0
 
     @property
     def save_rate(self) -> float:

@@ -73,6 +73,8 @@ def _has_cli_overrides(args) -> bool:
         "memory_guard_gb",
         "paged_ssd_cache_dir",
         "paged_ssd_cache_max_size",
+        "paged_ssd_cache_auto_ratio",
+        "paged_ssd_cache_min_free_size",
         "hot_cache_max_size",
         "hot_cache_write_through",
         "initial_cache_blocks",
@@ -1453,7 +1455,16 @@ Example directory structure:
         "--paged-ssd-cache-max-size",
         type=str,
         default=None,
-        help="Maximum paged SSD cache size (e.g., '100GB', '50GB'). Default: 100GB",
+        help="Maximum paged SSD cache size (e.g., '100GB'). Default: auto",
+    )
+    serve_parser.add_argument(
+        "--paged-ssd-cache-auto-ratio",
+        type=float,
+        help="Fraction of free plus tracked SSD space in auto mode (0, 1]. Default: 0.5",
+    )
+    serve_parser.add_argument(
+        "--paged-ssd-cache-min-free-size",
+        help="Free space to reserve in SSD auto mode (e.g., '20GB'). Default: 0",
     )
     serve_parser.add_argument(
         "--hot-cache-max-size",
