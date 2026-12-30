@@ -419,7 +419,10 @@ def test_waiting_and_inflight_prefills_both_progress_under_decode_load(
     assert all(f"waiting-{index}" in scheduler.running for index in range(3))
 
 
-@pytest.mark.parametrize("blocker", ["capacity", "memory", "store", "freshness"])
+@pytest.mark.parametrize(
+    "blocker",
+    ["capacity", "memory", "store", "freshness", "slots_out", "slots_in_use"],
+)
 def test_admission_turn_keeps_guards_and_allows_inflight_progress(clock, blocker):
     scheduler = make_scheduler()
     scheduler.running["decoder"] = make_request("decoder")
@@ -444,6 +447,13 @@ def test_admission_turn_keeps_guards_and_allows_inflight_progress(clock, blocker
             scheduler._store_cache_gate = SimpleNamespace(
                 has_capacity=False, in_flight=2, cap=2
             )
+        elif blocker == "slots_out":
+            scheduler._moe_offload_slots_released = True
+            scheduler.moe_offload_restore = MagicMock()
+        elif blocker == "slots_in_use":
+            waiting.prefill_eviction_retries = 2
+            scheduler.moe_offload_releasable = lambda: 1
+            scheduler.preflight_eviction_request = MagicMock()
         else:
             scheduler._should_defer_for_cache_freshness = lambda request: True
         scheduler.step()

@@ -118,6 +118,26 @@ final class ReleasesCheckerTests: XCTestCase {
         )
     }
 
+    func testCheckReturnsInstalledReleaseOnlyWhenAsked() async throws {
+        let major = ReleasesChecker.currentMacOSMajor()
+        ReleasesStubProtocol.body = Data("""
+        [{"tag_name": "v0.8.9", "html_url": "https://example.com/v0.8.9", "prerelease": false, "draft": false, "assets": [
+          {"name": "oMLX-0.8.9-macos1-old.dmg", "browser_download_url": "https://example.com/old.dmg", "size": 1},
+          {"name": "oMLX-0.8.9-macos\(major)-\(major + 1).dmg", "browser_download_url": "https://example.com/this.dmg", "size": 2}]}]
+        """.utf8)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ReleasesStubProtocol.self]
+        let session = URLSession(configuration: configuration)
+
+        let update = try await ReleasesChecker.check(
+            currentVersion: "0.8.9", channel: .stable, session: session)
+        XCTAssertNil(update)
+
+        let installed = try await ReleasesChecker.check(
+            currentVersion: "0.8.9", channel: .stable, includesCurrent: true, session: session)
+        XCTAssertEqual(installed?.dmgURL, URL(string: "https://example.com/this.dmg"))
+    }
+
     private func release(
         _ tag: String,
         prerelease: Bool = false,
@@ -141,6 +161,22 @@ final class ReleasesCheckerTests: XCTestCase {
             size: 123
         )
     }
+}
+
+private final class ReleasesStubProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var body = Data()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 @MainActor

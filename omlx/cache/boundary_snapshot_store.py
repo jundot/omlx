@@ -31,19 +31,25 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..utils.fatal import is_command_buffer_error
 from ..utils.gpu_power import _pid_alive
 from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .paged_ssd_cache import (
     HAS_MLX,
+    _compress_block_tensors,
+    _decompress_arrays,
     _encode_shape,
     _extract_tensor_bytes,
     _fsync_parent_dir,
     _has_zero_dim,
     _restore_tensor_from_bytes,
     _unique_tmp_path,
+    _with_layout,
     _write_safetensors_no_mx,
 )
 from .pooling_delta import compact_pooling_cache_snapshot
+from .tensor_compression import compress_tensors
+from .type_registry import CacheTypeRegistry
 
 if HAS_MLX:
     import mlx.core as mx
@@ -55,6 +61,8 @@ _MAX_PENDING_WRITES = 128
 _DEFAULT_PENDING_MAX_BYTES = 512 * 1024 * 1024
 _PENDING_RESERVATION_TIMEOUT_S = 2.0
 _GDN_SIDECAR_FORMAT_VERSION = "2"
+_COMPRESSED_SNAPSHOT_FORMAT_VERSION = "3"
+_BLOCK_HEADER_BYTES = 128 * 1024
 _GDN_STATE_DTYPES = frozenset(
     {"fp32", "bf16", "int8", "rht_int8", "rht_int16"}
 )
@@ -168,7 +176,11 @@ class BoundarySnapshotSSDStore:
         *,
         pending_max_bytes: int = _DEFAULT_PENDING_MAX_BYTES,
         gdn_sidecar_state_dtype: str = "fp32",
+        compression: bool = False,
+        gdn_ssd_split_enabled: bool = True,
     ) -> None:
+        self._compression = compression
+        self._gdn_ssd_split_enabled = gdn_ssd_split_enabled
         state_dtype = str(gdn_sidecar_state_dtype).lower()
         if state_dtype not in _GDN_STATE_DTYPES:
             raise ValueError(
@@ -392,6 +404,8 @@ class BoundarySnapshotSSDStore:
             return True
 
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug("Failed to save boundary snapshot: %s", e)
             return False
 
@@ -448,6 +462,7 @@ class BoundarySnapshotSSDStore:
                 arrays, metadata = data
             else:
                 return None
+            arrays = _decompress_arrays(arrays, metadata)
             reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
             if reconstructed is None:
                 return None
@@ -487,6 +502,7 @@ class BoundarySnapshotSSDStore:
             if not (isinstance(data, tuple) and len(data) == 2):
                 return None
             arrays, metadata = data
+            arrays = _decompress_arrays(arrays, metadata)
             reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
             if reconstructed is None:
                 return None
@@ -976,6 +992,30 @@ class BoundarySnapshotSSDStore:
             if not req_files:
                 self._file_registry.pop(request_id, None)
 
+    def _write_snapshot_file(
+        self, path: Path, tensors_raw: dict, metadata: dict[str, str]
+    ) -> None:
+        kinds = [layer["cache_type"] for layer in json.loads(metadata["layer_info"])]
+        becomes_sidecar = (
+            self._gdn_ssd_split_enabled
+            and CacheTypeRegistry.supports_recurrent_sidecar(kinds)
+        )
+        layout = {}
+        if self._compression and becomes_sidecar:
+            tensors_raw, layout = compress_tensors(tensors_raw)
+        elif self._compression:
+            tensors_raw, layout = _compress_block_tensors(tensors_raw, kinds)
+        _write_safetensors_no_mx(
+            str(path),
+            tensors_raw,
+            _with_layout(
+                metadata,
+                layout,
+                gdn_sidecar_format_version=_COMPRESSED_SNAPSHOT_FORMAT_VERSION,
+            ),
+            header_capacity=0 if becomes_sidecar else _BLOCK_HEADER_BYTES,
+        )
+
     def _write_inline(
         self,
         pw_key: tuple[str, int],
@@ -1024,7 +1064,7 @@ class BoundarySnapshotSSDStore:
                         file_path,
                     )
                     return False
-                _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+                self._write_snapshot_file(temp_path, tensors_raw, metadata)
                 if self._is_cancelled(pw_key[0]):
                     with suppress(OSError):
                         temp_path.unlink()
@@ -1171,7 +1211,7 @@ class BoundarySnapshotSSDStore:
                     file_path,
                 )
                 return
-            _write_safetensors_no_mx(str(temp_path), pending["tensors_raw"], metadata)
+            self._write_snapshot_file(temp_path, pending["tensors_raw"], metadata)
 
             # Request may have been cleaned up while serializing.
             if self._is_cancelled(pw_key[0]):
@@ -1947,7 +1987,7 @@ class BoundarySnapshotSSDStore:
             layer_info = json.loads(metadata["layer_info"])
         except (KeyError, ValueError, json.JSONDecodeError):
             return None
-        if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2"}:
+        if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2", "3"}:
             return None
 
         result: list[dict[str, Any]] = []

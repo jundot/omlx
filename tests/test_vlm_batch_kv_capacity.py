@@ -283,6 +283,48 @@ def test_early_growth_moves_one_bank_per_allowance(backend, monkeypatch, kept, r
     equal(a, other)
 
 
+@pytest.mark.parametrize("module", [vlm_cache, lm_cache], ids=["vlm", "lm"])
+def test_lone_row_decode_does_not_copy_its_cache_every_step(monkeypatch, module):
+    monkeypatch.setattr(capacity, "_early_growth", {"allowed": False, "grown": False})
+    a, b = pristine(module).KVCache(), module.KVCache()
+    x = (mx.arange(2 * 16384 * 8).reshape(1, 2, 16384, 8) % 29).astype(mx.bfloat16)
+    for c in (a, b):
+        c.update_and_fetch(x, x / 4)
+    sizes = [b.keys.shape[2]]
+    for step in range(1100):
+        token = mx.full((1, 2, 1, 8), step % 31, mx.bfloat16)
+        for expected, got in zip(
+            a.update_and_fetch(token, token), b.update_and_fetch(token, token)
+        ):
+            assert expected.shape == got.shape
+        if b.keys.shape[2] != sizes[-1]:
+            sizes.append(b.keys.shape[2])
+    assert len(sizes) == 2
+    assert a.offset == b.offset == 16384 + 1100
+    for name in ("keys", "values"):
+        old, new = getattr(a, name), getattr(b, name)
+        assert mx.array_equal(old[..., : a.offset, :], new[..., : b.offset, :]).item()
+
+
+def test_large_lone_row_layers_grow_one_per_clear(monkeypatch):
+    monkeypatch.setattr(capacity, "_EARLY_GROWTH_MIN_BYTES", 0)
+    monkeypatch.setattr(capacity, "_early_growth", {"allowed": True, "grown": False})
+    layers = [lm_cache.KVCache() for _ in range(3)]
+    x = mx.ones((1, 2, 16384 - 100, 8), mx.bfloat16)
+    token = mx.ones((1, 2, 1, 8), mx.bfloat16)
+    for c in layers:
+        c.update_and_fetch(x, x)
+    for grown in (1, 2, 3):
+        for _ in range(5):
+            for c in layers:
+                c.update_and_fetch(token, token)
+        assert [c.keys.shape[2] > 16384 for c in layers] == [
+            row < grown for row in range(3)
+        ]
+        assert capacity.take_early_kv_growth()
+        capacity.allow_early_kv_growth(True)
+
+
 @pytest.mark.parametrize("copied_bytes, waits", [(0, True), (2**20, False)])
 def test_finish_of_the_longest_row_drops_the_padding_in_place(
     backend, monkeypatch, copied_bytes, waits

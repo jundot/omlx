@@ -1479,6 +1479,8 @@ _PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
 _GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
 
+_MISTRAL_VISION_MODELS = {"mistral3", "mistral_large5", "pixtral"}
+
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
 # excluded: their audio-aware pipeline owns input assembly.
@@ -1524,6 +1526,17 @@ def _grid_image_token_starts(
         starts.append(start)
         offset += count
     return starts
+
+
+def _mistral_image_token_starts(
+    token_ids: list[int], image_token_id: int, break_token_id: int
+) -> list[int]:
+    image_row = (image_token_id, break_token_id)
+    return [
+        i
+        for i, (previous, token) in enumerate(itertools.pairwise(token_ids), 1)
+        if token == image_token_id and previous not in image_row
+    ]
 
 
 def _splice_media_token_ids(
@@ -2779,7 +2792,7 @@ class VLMBatchedEngine(BaseEngine):
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
                 max_memory_entries=4096,
                 max_memory_bytes=1024**3,
-                numerics=numerics_revision_for_model(self._vlm_model),
+                numerics=numerics_revision_for_model(self._vlm_model, self._model_name),
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",
@@ -3195,6 +3208,11 @@ class VLMBatchedEngine(BaseEngine):
         if draft_path:
             await loop.run_in_executor(
                 get_mlx_executor(), attach_specprefill_draft, self, draft_path
+            )
+
+        if self.model_type == "deepseek_v41":
+            await loop.run_in_executor(
+                get_mlx_executor(), self._vlm_model.language_model.compile_step_kernels
             )
 
         # Inject mlx-lm tool calling support into VLM tokenizer
@@ -4845,6 +4863,12 @@ class VLMBatchedEngine(BaseEngine):
                         inputs["image_grid_thw"],
                         self._vlm_model.config.image_token_id,
                         self._processor.image_processor.merge_size,
+                    )
+                elif model_type in _MISTRAL_VISION_MODELS:
+                    image_starts = _mistral_image_token_starts(
+                        token_ids,
+                        self._processor.image_token_id,
+                        self._processor.image_break_token_id,
                     )
                 if image_starts is not None and (
                     len(image_starts) != num_images

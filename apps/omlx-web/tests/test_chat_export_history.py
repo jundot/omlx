@@ -223,3 +223,64 @@ console.log(JSON.stringify({beforeLoad, after: ids()}));
         "beforeLoad": ["chat_a", "chat_b"],
         "after": ["chat_1", "chat_a", "chat_b"],
     }
+
+
+def test_storage_quota_sets_visible_notice_and_clears_when_space_returns():
+    result = _run("""
+const big = 'payload '.repeat(200);
+const makeChat = (id, pinned = false) => ({
+    id,
+    title: id,
+    pinned,
+    messages: [{id: id + '_m', role: 'user', content: big}],
+    updatedAt: '2026-01-01T00:00:00Z',
+});
+app.chatStorageNotice = null;
+app.currentChatId = 'chat_2';
+app.chatHistory = [makeChat('chat_1')];
+app.saveChatHistory();
+const afterCleanSave = app.chatStorageNotice;
+
+const oneChatSize = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY).length;
+localStorage.quota = oneChatSize + 50;
+app.chatHistory = [makeChat('chat_2'), makeChat('chat_1')];
+app.saveChatHistory();
+const afterUnpinnedTrim = app.chatStorageNotice;
+
+app.chatStorageNotice = null;
+app.currentChatId = 'chat_unsaved';
+app.saveChatHistory();
+const afterUnsavedCurrentTrim = app.chatStorageNotice;
+
+app.currentChatId = 'chat_2';
+app.chatHistory = [makeChat('chat_1', true), makeChat('chat_2')];
+app.saveChatHistory();
+const afterPinnedTrim = app.chatStorageNotice;
+
+app.chatStorageNotice = null;
+localStorage.quota = 20;
+app.saveChatHistory();
+const afterFailure = app.chatStorageNotice;
+
+localStorage.quota = Infinity;
+app.chatHistory = [makeChat('chat_2')];
+app.saveChatHistory();
+const afterRecovery = app.chatStorageNotice;
+
+console.log(JSON.stringify({
+    afterCleanSave,
+    afterUnpinnedTrim,
+    afterUnsavedCurrentTrim,
+    afterPinnedTrim,
+    afterFailure,
+    afterRecovery,
+}));
+""")
+    assert result == {
+        "afterCleanSave": None,
+        "afterUnpinnedTrim": "trimmed",
+        "afterUnsavedCurrentTrim": "trimmed",
+        "afterPinnedTrim": "failed",
+        "afterFailure": "failed",
+        "afterRecovery": None,
+    }

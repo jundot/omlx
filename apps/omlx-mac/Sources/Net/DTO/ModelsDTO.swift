@@ -152,6 +152,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     var gpuPowerLimitW: Int? = nil
     let reasoningParser: String?
     let ttlSeconds: Int?
+    var maxConcurrentRequests: Int? = nil
     let isPinned: Bool?
     let isDefault: Bool?
     let isFavorite: Bool?
@@ -244,6 +245,7 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var presencePenalty: Double? = nil
     var repetitionPenalty: Double? = nil
     var ttlSeconds: Int? = nil
+    var maxConcurrentRequests: Int?? = nil
     var enableThinking: Bool?? = nil // nil omits the key. .some(nil) sends JSON null.
     var qwen4PleSsdOffload: Bool? = nil
     var activationFp16Enabled: Bool? = nil

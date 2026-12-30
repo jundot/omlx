@@ -2,7 +2,8 @@
 """
 Decision engine for oMLX.
 
-Serves decision models (Clef, OpenJev, Decision 3.0, d1, Hindsight, Nemotron) through
+Serves decision models (Clef, OpenJev, Decision 3.0, d1, Hindsight, Nemotron,
+Perplexity Decider) through
 ``/v1/systemone``. A request runs prompt forwards and no decoding. The engine
 steps the model's generator one chunk per executor call, so active chat
 decodes get the GPU between chunks.
@@ -27,6 +28,7 @@ from ..models.decision import PrefixCache
 from ..models.hindsight import HindsightModel
 from ..models.nemotron_decision import NemotronDecisionModel
 from ..models.openjev import OpenJevModel
+from ..models.pplx_decider import PplxDeciderModel
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
@@ -40,6 +42,7 @@ _MODEL_CLASSES = {
     "d1": D1Model,
     "hindsight": HindsightModel,
     "nemotron": NemotronDecisionModel,
+    "pplx": PplxDeciderModel,
 }
 DecisionModel = (
     ClefModel
@@ -48,6 +51,7 @@ DecisionModel = (
     | D1Model
     | HindsightModel
     | NemotronDecisionModel
+    | PplxDeciderModel
 )
 
 DECISION_PREFIX_CACHE_BYTES = 1024**3
@@ -99,7 +103,8 @@ class DecisionEngine(BaseNonStreamingEngine):
         if kind is None:
             raise ValueError(
                 f"{self._model_name} is not a supported decision model "
-                "(Clef, OpenJev, Decision 3.0, d1, Hindsight or Nemotron)"
+                "(Clef, OpenJev, Decision 3.0, d1, Hindsight, Nemotron or "
+                "Perplexity Decider)"
             )
         logger.info(f"Starting decision engine ({kind}): {self._model_name}")
         model = _MODEL_CLASSES[kind](

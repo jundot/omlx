@@ -25,6 +25,7 @@ struct StatusScreen: View {
             // expose port/host editors, so Restart just bounces the cached
             // endpoint.
             ServerHeroCard()
+            NaxBuildBanner()
             PrefillLendingBanner()
 
             SectionHeader(String(localized: "status.session_stats",
@@ -793,6 +794,77 @@ private struct UpdatesSection: View {
         return String(localized: "status.updates.last_checked_date",
                       defaultValue: "Last checked \(formatter.string(from: date))",
                       comment: "Last-checked text when the last check was before today; placeholder is the formatted date and time")
+    }
+}
+
+struct NaxBuildBanner: View {
+    @Environment(AppServices.self) private var services
+    @Environment(\.omlxTheme) private var theme
+    @State private var isShown = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if isShown {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(theme.warningText)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(localized: "status.nax_build.title",
+                                    defaultValue: "Models run slower than they should on this Mac",
+                                    comment: "Title of the banner shown when the installed build lacks the GPU kernels this Mac can use"))
+                            .font(.omlxText(12.5, weight: .semibold))
+                            .foregroundStyle(theme.text)
+                        Text(String(localized: "status.nax_build.body",
+                                    defaultValue: "You have the macOS 15 build of oMLX, which has no NAX kernels for this Mac's GPU. Switch to the build for macOS 26 or newer to get full speed.",
+                                    comment: "Body of the banner shown when the installed build lacks the GPU kernels this Mac can use"))
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let error = services.updates.lastError {
+                            Text(error)
+                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.redDot)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    trailing
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.warningBg))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                if let info = try? await services.client.getServerInfo() {
+                    isShown = info.naxKernelsMissing == true && info.installMethod == "dmg"
+                    return
+                }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        if case .downloading(let percent) = services.updates.state {
+            Text(String(localized: "menubar.item.downloading_update",
+                        defaultValue: "Downloading update… \(percent)%",
+                        comment: "Menubar update item while an app update is downloading; placeholder is the percent"))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                .foregroundStyle(theme.textSecondary)
+        } else {
+            Button(String(localized: "status.nax_build.switch",
+                          defaultValue: "Switch & Relaunch",
+                          comment: "Button that downloads the build for this macOS, replaces the app and relaunches it")) {
+                services.updates.switchBuild()
+            }
+            .buttonStyle(.omlx(.primary, size: .small))
+            .disabled(services.updates.state == .checking)
+        }
     }
 }
 

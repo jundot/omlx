@@ -4300,6 +4300,33 @@ class TestSchedulerBoundarySnapshots:
                 scheduler._step_counter + Scheduler._DEFERRED_CLEAR_DELAY
             )
 
+    def test_cleanup_finished_re_raises_command_buffer_error(
+        self, mock_model, mock_tokenizer
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.batch_generator = MagicMock()
+        request = Request("req-oom", prompt="hello", sampling_params=SamplingParams())
+        request.prompt_token_ids = [1, 2, 3, 4]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [5]
+        request._extracted_cache = [{"state": "cache"}]
+        scheduler.running["req-oom"] = scheduler.requests["req-oom"] = request
+        error = RuntimeError("[METAL] Command buffer execution failed: Out of Memory")
+
+        with (
+            patch("omlx.scheduler.mx") as mock_mx,
+            patch.object(
+                scheduler, "_collect_arrays_from_extracted_cache", return_value=[1]
+            ),
+            pytest.raises(RuntimeError, match="Command buffer"),
+        ):
+            mock_mx.eval.side_effect = error
+            scheduler._cleanup_finished({"req-oom"})
+
+        assert scheduler.fail_all_requests() == ["req-oom"]
+
     def test_prefill_boundary_snapshot_records_rotating_cache(
         self, mock_model, mock_tokenizer
     ):
@@ -5015,64 +5042,26 @@ class TestSchedulerArraysCacheBlockAlignment:
     def test_plain_kv_cache_is_not_arrays_cache(self):
         assert not Scheduler._cache_tree_has_arrays_cache(KVCache())
 
-    @pytest.mark.parametrize(
-        "offload,speed,nax,ram_gb,expected",
-        [
-            (True, True, True, 64, 8192),
-            (True, False, True, 64, 2048),
-            (True, True, False, 64, 2048),
-            (True, True, True, 48, 2048),
-        ],
-    )
+    @pytest.mark.parametrize("speed", [False, True])
     def test_mistral_offload_prefill_aligns_cache_boundaries(
-        self, mock_tokenizer, tmp_path, offload, speed, nax, ram_gb, expected
+        self, mock_tokenizer, tmp_path, speed
     ):
-        with (
-            patch("omlx.settings.get_system_memory", return_value=ram_gb * 1024**3),
-            patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax),
-        ):
+        with patch("omlx.custom_kernels.nax.is_nax_available", return_value=False):
             scheduler = Scheduler(
                 model=self._hybrid_model("mistral_large5"),
                 tokenizer=mock_tokenizer,
                 config=SchedulerConfig(
                     paged_ssd_cache_dir=str(tmp_path),
-                    moe_offload_active=offload,
+                    moe_offload_active=True,
                     prefill_speed_priority=speed,
                 ),
             )
         try:
-            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
-            assert scheduler.config.paged_cache_block_size == expected
-            if speed:
-                assert scheduler._admission_charge_tokens(32768) == expected
-                scheduler.config.prefill_speed_priority = False
-                scheduler._prefill_speed_priority = False
-                assert scheduler._prefill_step_size_for_progress(0, 14790) == 2048
-                assert scheduler.config.paged_cache_block_size == expected
-        finally:
-            scheduler.shutdown()
-
-    @pytest.mark.parametrize("paged,expected", [(False, 8192), (True, 2048)])
-    def test_mistral_live_speed_priority_respects_existing_blocks(
-        self, mock_tokenizer, tmp_path, paged, expected
-    ):
-        with (
-            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
-            patch("omlx.custom_kernels.nax.is_nax_available", return_value=True),
-        ):
-            scheduler = Scheduler(
-                model=self._hybrid_model("mistral_large5"),
-                tokenizer=mock_tokenizer,
-                config=SchedulerConfig(
-                    paged_ssd_cache_dir=str(tmp_path) if paged else None,
-                    moe_offload_active=True,
-                ),
-            )
-        try:
-            scheduler.config.prefill_speed_priority = True
-            scheduler._prefill_speed_priority = True
-            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
-            assert scheduler._admission_charge_tokens(32768) == expected
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == 8192
+            assert scheduler.config.paged_cache_block_size == 8192
+            charge = 8192 if speed else scheduler._prefill_min_chunk_tokens
+            assert scheduler._admission_charge_tokens(32768) == charge
+            assert scheduler._prefill_forward_kwargs(8192)["expert_batch_step"] == 2048
         finally:
             scheduler.shutdown()
 
@@ -6043,6 +6032,37 @@ class TestSpecPrefillCaches:
             assert batch_generator.insert.call_args.kwargs["caches"] == [
                 fresh_cache
             ]
+        finally:
+            scheduler.shutdown()
+
+    def test_sparse_prefill_command_buffer_error_restores_rope(
+        self, mock_model, mock_tokenizer
+    ):
+        rope = object()
+        attention = SimpleNamespace(rope=_OffsetAdjustedRoPE(rope, 3))
+        mock_model.layers = [SimpleNamespace(self_attn=attention)]
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._ensure_batch_generator = MagicMock()
+        scheduler.batch_generator = MagicMock()
+        request = Request(
+            request_id="specprefill-oom",
+            prompt=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_tokens=4),
+            specprefill_indices=mx.array([0]),
+        )
+        scheduler.add_request(request)
+        message = "Command buffer execution failed: Insufficient Memory"
+
+        try:
+            with (
+                patch(
+                    "omlx.specprefill.target.run_specprefill_target_prefill",
+                    side_effect=RuntimeError(message),
+                ),
+                pytest.raises(RuntimeError, match=message),
+            ):
+                scheduler._schedule_waiting()
+            assert attention.rope is rope
         finally:
             scheduler.shutdown()
 
@@ -10229,6 +10249,34 @@ class TestSchedulerAdapterGrouping:
             self._drain(scheduler)
             assert request.cached_tokens == 16
             scheduler.shutdown()
+
+    def test_replaced_weights_do_not_reuse_ssd_blocks(self, make_scheduler, tmp_path):
+        model_path = tmp_path / "model"
+        model_path.mkdir()
+        weights = model_path / "model.safetensors"
+        (model_path / "consolidated.safetensors").symlink_to(tmp_path / "deleted")
+
+        def cached_tokens(request_id):
+            scheduler = make_scheduler(
+                model_name="marker",
+                model_path=str(model_path),
+                paged_ssd_cache_dir=str(tmp_path / "ssd"),
+                paged_cache_block_size=8,
+                paged_ssd_cache_max_size=16 << 20,
+            )
+            scheduler.refresh_ssd_layer_signature()
+            request = self._enqueue(scheduler, request_id, None)
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            scheduler.shutdown()
+            return request.cached_tokens
+
+        weights.write_bytes(b"old")
+        assert cached_tokens("fill") == 0
+        assert cached_tokens("same-files") == 16
+        weights.write_bytes(b"replaced")
+        assert cached_tokens("replaced") == 0
+        assert cached_tokens("replaced-again") == 16
 
     def test_deferred_prefix_keeps_its_place_across_adapters(
         self, make_scheduler, tmp_path

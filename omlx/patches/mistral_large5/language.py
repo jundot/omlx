@@ -15,6 +15,7 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from ..moe_verify_gather import ExpertReads
+from ..qwen35_verify_sdpa_split import ChainKVCache
 from . import kv_affine8
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
@@ -607,6 +608,13 @@ class LanguageModel(nn.Module):
         return (logits, out_h) if return_hidden else logits
 
     mtp_forward._omlx_draft_candidates = True
+
+    def mtp_chain_caches(self, cache: list[KVCache]) -> list[ChainKVCache] | None:
+        """Return tails that keep draft-chain rows out of the head cache."""
+        indexer = self.mtp.layers[0].self_attn.indexer
+        if indexer is None or cache[0].offset < indexer.index_topk:
+            return None
+        return [ChainKVCache(c) for c in cache]
 
     def rollback_speculative_cache(
         self,

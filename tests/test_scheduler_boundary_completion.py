@@ -6,7 +6,7 @@ import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import pytest
@@ -151,6 +151,41 @@ def test_completed_hybrid_boundary_reuses_final_response(
                 cold_logits = model(mx.array([extended]), cache=model.make_cache())
                 mx.eval(warm_logits, cold_logits)
             assert mx.allclose(warm_logits[:, -1], cold_logits[:, -1], atol=1e-4)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("hot_cache_only", [True, False], ids=["memory", "ssd"])
+def test_finished_snapshot_metal_error_fails_the_request(
+    mock_tokenizer, tmp_path, hot_cache_only
+):
+    mx.random.seed(7)
+    scheduler = Scheduler(
+        model=_tiny_hybrid_model(),
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(
+            paged_ssd_cache_dir=str(tmp_path),
+            hot_cache_only=hot_cache_only,
+            hot_cache_max_size=1024**2,
+        ),
+    )
+    error = RuntimeError("[METAL] Command buffer execution failed: Out of Memory")
+    capture = scheduler._capture_finished_boundary_snapshot
+
+    def capture_with_error(*args):
+        with patch("mlx.core.eval", side_effect=[error, None]):
+            capture(*args)
+
+    scheduler._capture_finished_boundary_snapshot = capture_with_error
+    prompt = [3] * (scheduler.config.paged_cache_block_size - 1)
+    scheduler.add_request(
+        Request("finished", prompt, sampling_params=SamplingParams(max_tokens=1))
+    )
+    try:
+        with pytest.raises(RuntimeError, match="Command buffer execution failed"):
+            for _ in range(10):
+                scheduler.step()
+        assert scheduler.fail_all_requests() == ["finished"]
     finally:
         scheduler.shutdown()
 
@@ -530,6 +565,13 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, split=False):
         model = LanguageModel(tiny())
         load_reference_weights(model)
         layer_types = ["DeepseekV41Cache"] * len(model.layers)
+    elif kind == "dory2":
+        from test_dory2_patch import small_config
+
+        from omlx.patches.dory2 import dory2_model
+
+        model = dory2_model.Model(dory2_model.ModelArgs.from_dict(small_config()))
+        layer_types = [type(cache).__name__ for cache in model.make_cache()]
     else:
         model = _tiny_rotating_model()
         layer_types = ["RotatingKVCache", "KVCache"]
@@ -871,7 +913,8 @@ def test_client_cancel_keeps_computed_prefix(mock_tokenizer, tmp_path, kind):
 
 
 @pytest.mark.parametrize(
-    "kind,turboquant", [("gdn", False), ("rotating", False), ("gdn", True)]
+    "kind,turboquant",
+    [("gdn", False), ("rotating", False), ("dory2", False), ("gdn", True)],
 )
 def test_client_cancel_keeps_external_prefill_progress(
     mock_tokenizer, tmp_path, kind, turboquant

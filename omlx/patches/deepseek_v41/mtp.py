@@ -3,6 +3,7 @@
 
 import mlx.core as mx
 import numpy as np
+from mlx_lm.generate import wired_limit
 
 from omlx.prefill.packed import packed_batch_of
 
@@ -203,6 +204,47 @@ class DSparkMixin:
         from ..mlx_lm_mtp.deepseek_v4_dspark import take_primed
 
         return take_primed(self, cache, main_token, target_offset=cache_offset)
+
+    def compile_step_kernels(self):
+        """Run a decode or verify step and a draft of every row count once.
+
+        Metal compiles a kernel when it is first launched, which would otherwise
+        stop the first request that reaches it.
+        """
+        most = self.mtp_shared_verify_rows()
+        if not most:
+            return
+        with wired_limit(self):
+            self._run_every_step(most, self._omlx_dspark_decode_enabled)
+        mx.clear_cache()
+
+    def _run_every_step(self, most, drafts):
+        c = self._config
+        whole_index = c.index_topk * max(c.compress_ratios)
+        for length in (1, 2, 3, 4, 7, 8, max(whole_index, c.window_size, most)):
+            cache, ids = self.make_cache(), mx.zeros((1, length), mx.int32)
+            for chunk in (ids, ids[:, :2]):
+                self._omlx_prefill(chunk, cache=cache)
+                mx.eval([item.state for item in cache])
+            step = self(ids[:, :1], cache=cache, return_hidden=drafts)
+            mx.eval(step)
+            if drafts:
+                rings, _ = self.mtp_take_primed(cache, None)
+                for width in range(1, c.dspark_block_size + 1):
+                    mx.eval(self.dspark_forward(step[1], ids[:, :1], rings, draft_length=width))
+        for rows in range(1, most + 1):
+            if not drafts:
+                merged = [type(item).merge([item] * rows) for item in cache]
+                mx.eval(self(ids[:, :rows].T, cache=merged))
+                continue
+            logits, hidden = self(ids[:, :rows], cache=cache, return_hidden=True, n_confirmed=1)
+            block = self.dspark_hidden_rows([hidden[:, :1]] * rows, [ids[:, :1]] * rows, [rings] * rows, draft_length=1)
+            mx.eval(logits, self.dspark_logits(block), self.dspark_markov(ids[0, :rows]))
+            self.mtp_partial_rollback(cache, 0, rows - 1)
+            if rows > 1 and not nax_enabled():
+                mx.eval(self.mtp_verify_rows(ids[:, :rows].T, [cache] * rows)[0])
+        if drafts:
+            mx.eval(self.dspark_prepare_block(None, hidden, ids[0, :1], ids[0, :1], rows - 1, 1, rings)())
 
     def mtp_batch_activation_ok(self, cache, rows):
         return self._batched_decode_ok((rows, 1), cache, cache[0].make_mask(1), None, True, {})

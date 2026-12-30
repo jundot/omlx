@@ -783,7 +783,9 @@ class TestUsesNativeReasoningContent:
             preserve_thinking_default=True,
         )
 
-    @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_spark"])
+    @pytest.mark.parametrize(
+        "model_type", ["muse_glimmer", "muse_glimmer_text", "muse_spark"]
+    )
     def test_detects_muse_family(self, model_type):
         assert uses_native_reasoning_content(
             "any-name",

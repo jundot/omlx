@@ -1035,6 +1035,7 @@ class _MtpState:
     hist_offset: int = 0
     # A consumed priming context proves this request's hidden capture works.
     head_history_primed: bool = False
+    history_target: Optional[_prompt_priming._PrimePlan] = None
     # Cluster: this cycle's verify tokens already came from rank zero (batched cycle).
     cluster_inputs_shared: bool = False
     # Sampler for draft tokens (lazily resolved). For stochastic target
@@ -2203,6 +2204,9 @@ def _chain_tail_caches(model, mtp_cache):
 
     from ..qwen35_verify_sdpa_split import ChainKVCache, install_chain_attention
 
+    own = getattr(_mtp_language_model(model), "mtp_chain_caches", None)
+    if callable(own):
+        return own(mtp_cache)
     if not _drafts_before_commit(model) or not mtp_cache:
         return None
     layers = getattr(getattr(_mtp_language_model(model), "mtp", None), "layers", [])
@@ -3993,6 +3997,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
         if primed is not None:
             state.mtp_cache, state.hist_offset = primed
             state.head_history_primed = True
+            state.history_target = _prompt_priming.pop_history_target()
         else:
             state.mtp_cache = gen_batch.model.make_mtp_cache()
         state.next_main = _ensure_uint32(next_main_tok)
@@ -4473,6 +4478,7 @@ def _feed_next_main_to_standard(
                 state.hist_offset,
                 _head_input(gen_batch.model, hidden[:, -1:]),
                 gen_batch.prompt_cache,
+                state.history_target,
             )
         last = _apply_processors(procs, prev_buf, logits[:, -1, :])
         lp_2d = _logprobs(last)
@@ -5326,6 +5332,7 @@ def _context_copy_drafts(
                 or _max_verify_rows(gen_batch.model, "_omlx_mtp_wide_after_one_window")
             ),
             block=block,
+            tokenizer=getattr(gen_batch.model, "_omlx_copy_tokenizer", None),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -5971,6 +5978,14 @@ def _run_verify_cycle_chain(
             )
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
+        if draft_jobs is None and 0 < to_boundary == m:
+            _publish_boundary_history(
+                gen_batch,
+                state,
+                hidden_rows[:, m:],
+                len(gen_batch.tokens[0]) + m,
+                state.hist_offset - 1,
+            )
         if copied:
             _draft_from_copy(gen_batch, state, copied, combined_lp.shape[-1])
         state.next_main = next_main
@@ -6116,6 +6131,12 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
     if drafter is not None:
         drafter.draft([(gen_batch, state, captured, next_tok, prev_buf)])
     elif sync is None or sync.is_leader:
+        if not state.head_clone:
+            _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+        boundary = len(gen_batch.tokens[0]) + len(state.queue)
+        _publish_boundary_history(
+            gen_batch, state, hidden[:, -1:], boundary, state.hist_offset
+        )
         # Other cluster ranks receive rank zero's drafts at the next cycle.
         _chain_next_drafts(
             gen_batch,
@@ -6128,6 +6149,21 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
     next_id = int(next_tok.tolist()[0])
     state.next_main = next_tok
     state.queue.append((next_id, next_lp_2d.squeeze(0), "bonus"))
+
+
+def _publish_boundary_history(
+    gen_batch: Any, state: _MtpState, hidden: Any, boundary: int, head_len: int
+) -> None:
+    if state.history_target is None or state.head_clone:
+        return
+    tokens = gen_batch.tokens[0] + [entry[0] for entry in state.queue]
+    _prompt_priming.publish_decode_boundary(
+        state.history_target,
+        tokens[:boundary],
+        state.mtp_cache,
+        _head_input(gen_batch.model, hidden),
+        head_len,
+    )
 
 
 def _chain_rollback(

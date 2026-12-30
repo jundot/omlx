@@ -512,6 +512,41 @@ def test_decode_logits_match_fp32_quantized_head(
 
 
 @needs_metal
+def test_bf16_head_logits_skip_the_float32_weight_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config()).language_model
+    head = nn.Linear(3072, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    lm.lm_head = head
+    lm.eval()
+    h = mx.random.normal((1, 8, 3072), key=mx.random.key(29)).astype(mx.bfloat16)
+    serial = mx.concatenate(
+        [h[:, i : i + 1].astype(mx.float32) @ head.weight.T for i in range(8)], axis=1
+    )
+    mx.eval(serial)
+
+    head_calls = []
+    linear_call = nn.Linear.__call__
+
+    def record_head_call(layer, x):
+        if layer is head:
+            head_calls.append(x.shape)
+        return linear_call(layer, x)
+
+    monkeypatch.setattr(nn.Linear, "__call__", record_head_call)
+    for n in range(1, 9):
+        assert mx.array_equal(lm._project_logits(h[:, :n]), serial[:, :n]).item()
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        for n in range(2, 9):
+            assert mx.array_equal(lm._project_logits(h[:, :n]), serial[:, :n]).item()
+    finally:
+        set_verify_qmm_armed(False)
+    assert head_calls == []
+
+
+@needs_metal
 def test_decode_switch_mlp_matches_stock_expert_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3347,3 +3382,32 @@ def test_later_turn_encodes_only_the_new_image() -> None:
         [56, 28]
     ]
     assert mx.array_equal(embeds, expected).item()
+
+
+@pytest.mark.parametrize("topk, index_dim", [(8, 16), (512, 128)])
+def test_mtp_chain_tails_match_head_cache_writes(topk: int, index_dim: int) -> None:
+    mx.random.seed(29)
+    cfg = _tiny_config(index_topk=topk)
+    cfg.text_config.mtp_config["dsa"].update(n_heads=4, head_dim=index_dim)
+    lm = Model(cfg).language_model
+    lm.attach_mtp()
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    history = topk + 32
+    cache = lm.make_mtp_cache()
+    prompt = mx.random.normal((1, history, 64)).astype(mx.bfloat16)
+    lm.mtp_forward(prompt, mx.arange(history)[None] % 128, cache)
+
+    def chain(steps: list) -> list:
+        h, tok, outs = prompt[:, :1], mx.array([[9]]), []
+        for _ in range(3):
+            logits, h = lm.mtp_forward(h, tok, steps, return_hidden=True)
+            tok = mx.argmax(logits, axis=-1)
+            outs += [logits, h]
+        mx.eval(outs)
+        return outs
+
+    tails = chain(lm.mtp_chain_caches(cache))
+    assert [c.offset for c in cache] == [history, history]
+    for got, want in zip(tails, chain(cache)):
+        assert mx.array_equal(got, want).item()

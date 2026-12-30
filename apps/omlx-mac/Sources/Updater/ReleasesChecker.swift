@@ -72,10 +72,12 @@ enum ReleasesChecker {
     static let releasesURL = URL(string: "https://api.github.com/repos/jundot/omlx/releases?per_page=20")!
 
     /// Fetches recent releases and picks the newest one that beats `currentVersion`
-    /// under the given channel. Returns `nil` if we're already up to date.
+    /// under the given channel. Returns `nil` if we're already up to date,
+    /// unless `includesCurrent` asks for the installed version's own release.
     static func check(
         currentVersion: String,
         channel: UpdateChannel,
+        includesCurrent: Bool = false,
         session: URLSession = .shared
     ) async throws -> AvailableRelease? {
         var request = URLRequest(url: releasesURL, timeoutInterval: 10)
@@ -100,7 +102,8 @@ enum ReleasesChecker {
 
         let latest = best.tagName.trimmingPrefix("v").trimmingPrefix("V")
         let latestStr = String(latest)
-        guard isNewer(latestStr, than: currentVersion) else { return nil }
+        guard isNewer(latestStr, than: currentVersion)
+            || (includesCurrent && latestStr == currentVersion) else { return nil }
 
         let dmg = findMatchingDMG(assets: best.assets)
         return AvailableRelease(
