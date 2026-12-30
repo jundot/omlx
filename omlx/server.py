@@ -215,7 +215,9 @@ from .api.tool_calling import (
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
+    extract_thinking_outside_calls,
     extract_tool_calls_with_thinking,
+    mask_call_think_tags,
     parse_json_output,
     parse_qwen_tool_calls,
     restore_gemma4_param_names,
@@ -6006,8 +6008,10 @@ async def create_chat_completion(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                tools_for_template,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
@@ -7646,6 +7650,20 @@ async def stream_chat_completion(
                             continue
                         if not stream_tool_sequence_safe:
                             continue
+                        end = segment.start + len(segment.text)
+                        raw_start = thinking_parser.input_offset(segment.start)
+                        raw_end = thinking_parser.input_offset(end - 1) + 1
+                        raw = accumulated_text[raw_start:raw_end]
+                        if raw != segment.text and raw != mask_call_think_tags(
+                            raw,
+                            engine.tokenizer,
+                            kwargs.get("tools"),
+                            thinking_removed=(
+                                accumulated_text.find("<think>", 0, raw_start) >= 0
+                            ),
+                        ):
+                            stream_tool_sequence_safe = False
+                            continue
                         for tc in completed_calls:
                             index = len(streamed_tool_calls)
                             streamed_tool_calls.append(tc)
@@ -7782,8 +7800,10 @@ async def stream_chat_completion(
     elif has_tools:
         # Separate thinking from content, then parse tool calls from content
         # (falls back to thinking content for small models)
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            kwargs.get("tools"),
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
@@ -8403,8 +8423,10 @@ async def stream_anthropic_messages(
     elif kwargs.get("tools"):
         # Non-Harmony: separate thinking, then parse tool calls from content
         # (falls back to thinking content for small models)
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            kwargs.get("tools"),
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
@@ -8994,8 +9016,10 @@ async def create_anthropic_message(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                internal_tools,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
@@ -9877,8 +9901,10 @@ async def create_response(
 
             # Process output text
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
+            thinking_content, regular_content = extract_thinking_outside_calls(
                 raw_text,
+                engine.tokenizer,
+                parser_tools,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
                 start_in_thinking=_chat_prompt_opens_thinking(
@@ -10449,8 +10475,10 @@ async def stream_responses_api(
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
         cleaned_text = ""
     elif has_tools:
-        thinking_content, regular_content = extract_thinking(
+        thinking_content, regular_content = extract_thinking_outside_calls(
             accumulated_text,
+            engine.tokenizer,
+            parser_tools,
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
