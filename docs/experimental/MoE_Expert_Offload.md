@@ -128,7 +128,7 @@ On Nano with equally sized experts, the fraction sets the total budget across th
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
 
-ERNIE 5.5 Flash streams routed experts from MLX-converted builds with stacked quantized `switch_mlp` projections (oQ, oQe and equivalent conversions; oQh v2 builds stream through the trellis path). Lightning MTP cannot be combined with offload for this family.
+ERNIE 5.5 Flash streams routed experts from the FP4 release checkpoint (per-expert mxfp4 under the original HF names, fetched as pure byte views) and from MLX-converted builds with stacked quantized `switch_mlp` projections (oQ, oQe and equivalent conversions; oQh v2 builds stream through the trellis path). The FP8 release is not streamable yet. With the toggle on, the release loader skips the expert tables entirely: a 162 GB checkpoint reaches serving state in seconds at 44 GB resident with 25% residency. Lightning MTP cannot be combined with offload for this family.
 
 The common adapter supports stacked `[num_experts, ...]` quantized
 `SwitchGLU` projections and the per-expert layout used by OLMoE conversions.

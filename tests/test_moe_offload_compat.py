@@ -546,19 +546,32 @@ def test_ernie_oq_stacked_layouts_use_headers_only(tmp_path, monkeypatch, mode):
     assert moe_offload_compatibility(tmp_path) == (True, "")
 
 
-def test_ernie_release_config_is_refused_until_repacked(tmp_path):
-    _ernie_checkpoint(tmp_path, "affine")
-    path = tmp_path / "config.json"
+def test_ernie_release_layouts_gate_by_expert_dtype(tmp_path, monkeypatch):
+    import numpy as np
+    from test_ernie5_5 import _release_values, _write_release
+
+    release = _write_release(
+        tmp_path / "fp4",
+        _release_values(np.random.default_rng(0), width=2048, experts=16),
+        fp4_experts=True,
+        width=2048,
+        experts=16,
+    )
+    monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
+    assert moe_offload_compatibility(release) == (True, "")
+    # Admission discounts exactly the streamed share: capacity floors at 8
+    # of 16 experts, half of 2 layers x 16 x 3 x (2 MiB + 128 KiB).
+    from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
+
+    full = sum(f.stat().st_size for f in release.glob("*.safetensors"))
+    savings = 2 * 16 * 3 * (2048 * 1024 + 2048 * 64) // 2
+    assert estimate_offload_admission_bytes(release, full, 0.25) == full - savings
+    path = release / "config.json"
     raw = json.loads(path.read_text())
-    del raw["quantization"]
-    raw["quantization_config"] = {
-        "quant_method": "fp8",
-        "expert_dtype": "mxfp4",
-        "weight_block_size": [128, 128],
-    }
+    del raw["quantization_config"]["expert_dtype"]
     path.write_text(json.dumps(raw))
-    ok, reason = moe_offload_compatibility(tmp_path)
-    assert ok is False and "MLX quantized" in reason
+    ok, reason = moe_offload_compatibility(release)
+    assert ok is False and "FP8 release" in reason
 
 
 def test_ernie_oqh_v1_is_refused_before_the_geometry_check(tmp_path):
@@ -610,8 +623,8 @@ def test_ernie_mxfp4_streams_through_the_generic_ladder(tmp_path, monkeypatch):
     ladder; a loadable oQ4-shaped checkpoint at real kernel widths must
     match the resident model, including the sorted gather variant."""
     from mlx.utils import tree_flatten
-
     from test_ernie5_5 import _TINY
+
     from omlx.patches.ernie5_5 import loading
     from omlx.patches.ernie5_5.config import ModelConfig
     from omlx.patches.ernie5_5.model import Model

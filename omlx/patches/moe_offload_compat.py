@@ -92,6 +92,31 @@ def _inspect(path, signature):
         return True, ""
 
     text = raw.get("text_config", raw)
+    if kind == "ernie5_5_moe" and "quantization" not in raw:
+        from ..model_discovery import is_ernie5_5_release_config
+
+        if is_ernie5_5_release_config(raw):
+            from .ernie5_5.moe_offload import (
+                estimate_expert_savings,
+                is_release_mxfp4,
+            )
+
+            if not is_release_mxfp4(raw):
+                return (
+                    False,
+                    "MoE expert offload does not read the FP8 release layout yet.",
+                )
+            try:
+                if estimate_expert_savings(path, 0.125) > 0:
+                    return True, ""
+            except KeyError as error:
+                return (
+                    False,
+                    f"Could not read the expert layout: missing {error.args[0]}",
+                )
+            except ValueError as error:
+                return False, f"Could not read the expert layout: {error}"
+            return False, "The checkpoint has no offloadable routed experts."
     if kind == "bailing_hybrid":
         count = int(text.get("num_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
