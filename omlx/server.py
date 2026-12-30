@@ -8903,7 +8903,6 @@ async def create_anthropic_message(
             # Claude Code sends no thinking field here for non-Claude model
             # names. Bound reasoning to its deadline, but do not turn it on.
             chat_kwargs["thinking_budget"] = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
-            # Its max_tokens covers the verdict only (64 in the first stage).
             chat_kwargs["max_tokens"] += _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
 
         if internal_tools and getattr(request.tool_choice, "type", None) == "none":

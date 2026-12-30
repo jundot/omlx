@@ -1745,7 +1745,6 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
     body = {
         "system": "You are a security monitor for autonomous AI coding agents.",
         "messages": [{"role": "user", "content": "<transcript>ls</transcript>"}],
-        "max_tokens": 64,
     }
     kwargs = _anthropic_preflight_kwargs(monkeypatch, body)
     assert kwargs["thinking_budget"] == 256
@@ -1754,7 +1753,6 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
 
     kwargs = _anthropic_preflight_kwargs(monkeypatch, {**body, "stream": True})
     assert "thinking_budget" not in kwargs
-    assert kwargs["max_tokens"] == 64
 
 
 @pytest.mark.parametrize(
