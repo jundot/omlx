@@ -25,6 +25,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_map
 from mlx_vlm.utils import load as vlm_load
 
 from ..model_discovery import DECISION_SIDECAR_WEIGHTS, _vision_weight_bytes
@@ -90,52 +91,17 @@ def image_digest(pixel_values: np.ndarray, image_grid_thw: np.ndarray) -> bytes:
     return digest.digest()
 
 
-def clone_cache(cache: list, batch_size: int = 1) -> list:
-    """Return a mutable copy of layer caches trimmed to their filled offset."""
-    cloned = []
-    for layer_cache in cache:
-        cls = type(layer_cache)
-        if hasattr(layer_cache, "keys") and hasattr(layer_cache, "offset"):
-            entry = cls()
-            if layer_cache.keys is not None:
-                k = layer_cache.keys[..., : layer_cache.offset, :]
-                v = layer_cache.values[..., : layer_cache.offset, :]
-                if batch_size > 1:
-                    k = mx.repeat(k, batch_size, axis=0)
-                    v = mx.repeat(v, batch_size, axis=0)
-                entry.keys = k
-                entry.values = v
-                entry.offset = layer_cache.offset
-            cloned.append(entry)
-        elif hasattr(layer_cache, "cache"):
-            entry = cls(len(layer_cache.cache))
-            entry.cache = [
-                None
-                if arr is None
-                else (mx.repeat(arr, batch_size, axis=0) if batch_size > 1 else arr)
-                for arr in layer_cache.cache
-            ]
-            cloned.append(entry)
-        else:
-            if batch_size != 1:
-                raise TypeError(f"unsupported batched cache layer: {cls.__name__}")
-            cloned.append(copy.deepcopy(layer_cache))
+def clone_cache(cache: list, batch_size: int) -> list:
+    """Return a mutable copy of layer caches with each row repeated."""
+    cloned = copy.deepcopy(cache)
+    for layer_cache in cloned:
+        layer_cache.state = tree_map(
+            lambda x: (
+                mx.repeat(x, batch_size, axis=0) if isinstance(x, mx.array) else x
+            ),
+            layer_cache.state,
+        )
     return cloned
-
-
-def cache_nbytes(cache: list) -> int:
-    """Return total tensor bytes held by layer caches."""
-    total = 0
-    for layer_cache in cache:
-        if hasattr(layer_cache, "keys") and hasattr(layer_cache, "offset"):
-            if layer_cache.keys is not None:
-                total += layer_cache.keys[..., : layer_cache.offset, :].nbytes
-                total += layer_cache.values[..., : layer_cache.offset, :].nbytes
-        elif hasattr(layer_cache, "cache"):
-            total += sum(arr.nbytes for arr in layer_cache.cache if arr is not None)
-        else:
-            total += getattr(layer_cache, "nbytes", 0)
-    return total
 
 
 @dataclass

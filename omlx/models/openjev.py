@@ -29,7 +29,6 @@ from .decision import (
     DecisionBackbone,
     DecisionContextLengthError,
     DecisionRequestError,
-    cache_nbytes,
     clone_cache,
     decode_images,
     image_digest,
@@ -50,7 +49,7 @@ NOUL_CLIP = 1e-4
 RAW_IMAGE_MIN_CHARS = 2000
 HISTORY_KEYS = ("previous_actions", "history", "recent_actions")
 SCORE_SUFFIX = " Rate along the ordered levels below (lowest first)."
-_MIN_PREFIX_EXTENSION_TOKENS = 32
+_FORWARD_PASS_TOKENS = 32
 _MAX_TAIL_BATCH = 16
 _TAIL_BATCH_MEMORY_LIMIT = 2 * 1024**3
 
@@ -267,7 +266,6 @@ class OpenJevModel:
             self.noul_bias,
         ) = calibration_for(model_path)
         self._letter_ids: list[int] = []
-        self._letter_weights: mx.array | None = None
         self._vision_end_id: int | None = None
 
     @property
@@ -281,14 +279,9 @@ class OpenJevModel:
         if len(set(letter_ids)) != len(letter_ids):
             raise ValueError("option letters do not map to distinct tokens")
         self._letter_ids = letter_ids
-        self._letter_weights = self.backbone.output_rows(
-            mx.array(letter_ids, dtype=mx.int32)
-        ).astype(mx.float32)
-        mx.eval(self._letter_weights)
         self._vision_end_id = tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
     def close(self) -> None:
-        self._letter_weights = None
         self.backbone.close()
 
     def encode(self, request: dict, truncate: bool = True) -> OpenJevPlan:
@@ -461,7 +454,7 @@ class OpenJevModel:
             images=plan.images,
         )
         last_position = shared.last_position
-        if len(readouts) >= 2 and length - stored >= _MIN_PREFIX_EXTENSION_TOKENS:
+        if (len(readouts) - 1) * (length - stored) >= _FORWARD_PASS_TOKENS:
             tail = reference[stored:length]
             embeds, positions = backbone.embed_continuation(tail, last_position)
             yield from backbone.prefill(
@@ -489,17 +482,12 @@ class OpenJevModel:
                 return 0
         return length
 
-    def _letter_matrix(self, count: int) -> mx.array:
-        if self._letter_weights is not None:
-            return self._letter_weights[:count]
-        return self.backbone.output_rows(
-            mx.array(self._letter_ids[:count], dtype=mx.int32)
-        ).astype(mx.float32)
-
     def _scores_to_probs(
         self, hidden: mx.array, counts: list[int]
     ) -> list[list[float]]:
-        logits = hidden.astype(mx.float32) @ self._letter_matrix(max(counts)).T
+        letter_ids = mx.array(self._letter_ids[: max(counts)])
+        rows = self.backbone.output_rows(letter_ids).astype(mx.float32)
+        logits = hidden.astype(mx.float32) @ rows.T
         table = np.asarray(logits.tolist(), dtype=np.float64)
         probs = []
         for row, count in enumerate(counts):
@@ -515,28 +503,20 @@ class OpenJevModel:
         self,
         indices: list[int],
         readouts: list[np.ndarray],
-        prefix_len: int,
         max_batch: int,
     ) -> list[list[int]]:
-        ordered = sorted(indices, key=lambda i: len(readouts[i]))
         batches: list[list[int]] = []
-        current: list[int] = []
-        current_sum = 0
-        for idx in ordered:
-            tail_len = len(readouts[idx]) - prefix_len
-            next_count = len(current) + 1
-            next_sum = current_sum + tail_len
-            if current and (
-                len(current) >= max_batch or next_count * tail_len > 2 * next_sum
+        previous = 0
+        for idx in sorted(indices, key=lambda i: len(readouts[i])):
+            length = len(readouts[idx])
+            if (
+                not batches
+                or len(batches[-1]) >= max_batch
+                or len(batches[-1]) * (length - previous) > _FORWARD_PASS_TOKENS
             ):
-                batches.append(current)
-                current = [idx]
-                current_sum = tail_len
-            else:
-                current.append(idx)
-                current_sum = next_sum
-        if current:
-            batches.append(current)
+                batches.append([])
+            batches[-1].append(idx)
+            previous = length
         return batches
 
     def _run_readouts(
@@ -567,17 +547,15 @@ class OpenJevModel:
             prefix_len = len(prefix)
             max_batch = min(
                 _MAX_TAIL_BATCH,
-                max(1, _TAIL_BATCH_MEMORY_LIMIT // max(1, cache_nbytes(prefix_cache))),
+                max(1, _TAIL_BATCH_MEMORY_LIMIT // sum(c.nbytes for c in prefix_cache)),
             )
-            for group_indices in self._group_tail_batches(
-                batched, readouts, prefix_len, max_batch
-            ):
+            for group_indices in self._group_tail_batches(batched, readouts, max_batch):
                 tails = [readouts[i][prefix_len:] for i in group_indices]
                 lengths = [len(t) for t in tails]
                 padded = np.zeros((len(tails), max(lengths)), dtype=np.int32)
                 for row, tail in enumerate(tails):
                     padded[row, : len(tail)] = tail
-                cache = clone_cache(prefix_cache, batch_size=len(tails))
+                cache = clone_cache(prefix_cache, len(tails))
                 embeds, positions = backbone.embed_continuations(padded, last_position)
                 hidden = yield from backbone.prefill_batched(
                     padded, lengths, embeds, positions, cache, chunk_size
@@ -594,7 +572,12 @@ class OpenJevModel:
                 ids, plan.pixel_values, plan.image_grid_thw
             )
             hidden = yield from backbone.prefill(
-                ids, embeds, positions, backbone.make_cache(), chunk_size, keep_all=False
+                ids,
+                embeds,
+                positions,
+                backbone.make_cache(),
+                chunk_size,
+                keep_all=False,
             )
             results[idx] = self._scores_to_probs(hidden[None], [counts[idx]])[0]
 

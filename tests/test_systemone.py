@@ -1971,7 +1971,7 @@ def test_nemotron_answers_match_a_forward_that_reads_every_token(tmp_path):
     assert sum(model.run(plan, lambda: 1)) == result["input_tokens"]
 
 
-def test_openjev_batched_uneven_tails_match_sequential_and_skip_tiny_extension(
+def test_openjev_batches_close_tails_and_splits_a_much_longer_one(
     tiny_backbone, monkeypatch
 ):
     monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
@@ -1979,9 +1979,6 @@ def test_openjev_batched_uneven_tails_match_sequential_and_skip_tiny_extension(
     model = openjev.OpenJevModel("tiny")
     model.backbone = tiny_backbone
     model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
-    model._letter_weights = tiny_backbone.output_rows(
-        mx.array(model._letter_ids, dtype=mx.int32)
-    ).astype(mx.float32)
 
     request = {
         "state": {"ticket": "billing duplicate charge on card 4242"},
@@ -1996,11 +1993,8 @@ def test_openjev_batched_uneven_tails_match_sequential_and_skip_tiny_extension(
                     "support": "General account questions and onboarding",
                 },
             },
-            "q3": {
-                "type": "score",
-                "instructions": "Does urgency look high?",
-                "criteria": ["low", "medium", "high"],
-            },
+            "q3": {"type": "noul", "instructions": "Does urgency look high?"},
+            "q4": {"type": "noul", "instructions": "Does it name a card?"},
         },
     }
 
@@ -2022,7 +2016,7 @@ def test_openjev_batched_uneven_tails_match_sequential_and_skip_tiny_extension(
 
     batched = _drain(model.run(model.encode(request), lambda: 2048))
     assert len(prefill_calls) == 1
-    assert len(batched_shapes) == 1 and batched_shapes[0][0] == 3
+    assert [rows for rows, _ in batched_shapes] == [3, 1]
 
     monkeypatch.setattr(model, "_prefill_shared_prefix", lambda *a: (yield from ()))
     independent = _drain(model.run(model.encode(request), lambda: 2048))
