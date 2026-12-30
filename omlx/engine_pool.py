@@ -2613,6 +2613,7 @@ class EnginePool:
             prefix_cache_mem=i.sushi_prefix_cache_mem or None,
             ssd_budget_gb=i.sushi_ssd_budget_gb,
             extra_args=shlex.split(i.sushi_extra_args or ""),
+            max_concurrent=get_global_settings().scheduler.max_concurrent_requests,
             auto_install=bool(i.sushi_auto_install),
             auto_wired_limit=bool(i.sushi_auto_wired_limit),
         )

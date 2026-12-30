@@ -527,6 +527,8 @@ class SushiOptions:
     # Sushi (DeepSeek-V4.1 streams by default on Macs under 192 GB).
     ssd_budget_gb: float | None = None
     extra_args: list[str] = field(default_factory=list)
+    # Parallel request slots; None leaves Sushi at its default of 1.
+    max_concurrent: int | None = None
     # Download Sushi on first use when no binary is found.
     auto_install: bool = True
     # Raise iogpu.wired_limit_mb (admin dialog) when the model needs it.
@@ -807,6 +809,12 @@ class SushiEngine(SplashEngine):
             command += ["--prefix-cache-entries", str(o.prefix_cache_entries)]
         if o.prefix_cache_mem:
             command += ["--prefix-cache-mem", o.prefix_cache_mem]
+        # oMLX's global concurrent-requests setting, unless the extra args
+        # already choose. Sushi takes 1 to 64 slots.
+        if o.max_concurrent and not any(
+            a.split("=", 1)[0] == "--max-concurrent" for a in o.extra_args
+        ):
+            command += ["--max-concurrent", str(min(max(o.max_concurrent, 1), 64))]
         command += list(o.extra_args)
         return command
 

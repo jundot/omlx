@@ -720,3 +720,27 @@ def test_params_json_without_sushi_block_is_not_a_model(tmp_path):
     (model / "params.json").write_text(json.dumps({"dim": 1}))
     assert discover_models(tmp_path / "models") == {}
     assert sushi_mod.read_sushi_config(model) is None
+
+
+@pytest.mark.parametrize(
+    "value, extra, expected",
+    [
+        (None, [], []),
+        (3, [], ["3"]),
+        (200, [], ["64"]),  # Sushi's slot limit
+        (8, ["--max-concurrent", "2"], ["2"]),  # extra args win, no repeat
+        (8, ["--max-concurrent=2"], []),
+    ],
+)
+def test_launch_passes_concurrency(
+    fake_sushi, sushi_pack, tmp_path, value, extra, expected
+):
+    binary, _ = find_sushi_binary(str(fake_sushi))
+    engine = SushiEngine(
+        model_name=str(sushi_pack), model_id="m",
+        target=SushiTarget(binary, "qwen4_exp", True), log_dir=tmp_path,
+        options=SushiOptions(max_concurrent=value, extra_args=extra),
+    )
+    cmd = engine._serve_command(1)
+    got = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--max-concurrent"]
+    assert got == expected
