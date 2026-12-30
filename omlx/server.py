@@ -5523,13 +5523,17 @@ def _resolve_template_tools(
         )
         effective_tools = _server_state.mcp_manager.get_merged_tools(user_tools_dicts)
 
-    return _tools_for_template(effective_tools, resolved_model)
+    return _tools_for_template(
+        effective_tools,
+        resolved_model,
+        keep_strict=getattr(engine, "enforces_strict_tools", False),
+    )
 
 
 def _tools_for_template(
-    tools: list | None, resolved_model: str | None
+    tools: list | None, resolved_model: str | None, *, keep_strict: bool = False
 ) -> list[dict] | None:
-    tools_for_template = convert_tools_for_template(tools)
+    tools_for_template = convert_tools_for_template(tools, keep_strict=keep_strict)
     # Gemma 4 drops required params that lack descriptions — enrich them
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
@@ -9487,7 +9491,12 @@ async def create_response(
 
         effective_tools = None if tools_disabled else openai_tools
         tools_for_template = (
-            convert_tools_for_template(effective_tools) if effective_tools else None
+            convert_tools_for_template(
+                effective_tools,
+                keep_strict=getattr(engine, "enforces_strict_tools", False),
+            )
+            if effective_tools
+            else None
         )
 
         # Handle text.format (structured output)
