@@ -40,6 +40,7 @@ from .patches.mistral_large5.release import (
     MQA_FUSIONS,
     rename,
 )
+from .patches.qwen35_verify_qmm import is_row_exact_armed
 
 CONFIG_FILE = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -53,6 +54,9 @@ _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
 _LM_HEAD = re.compile(r"^(?:language_model\.)?lm_head$")
 # Containers whose "layers.N" is not the language-model decoder stack.
 _NON_DECODER = re.compile(r"vision|visual|audio|image|encoder|projector|mtp")
+
+# mlx: rank 1 and rank 256 batches take another gemv kernel than a single row.
+_BATCHED_GEMV_MAX_RANK = 128
 
 # PEFT options that change the forward beyond base(x) + scale * B(A(x)).
 _PEFT_UNSUPPORTED = {
@@ -129,12 +133,6 @@ class InklingLoRASegment(nn.Module):
         return out if out.dtype == base.dtype else out.astype(base.dtype)
 
 
-def _row_exact_armed() -> bool:
-    from .patches.qwen35_verify_qmm import is_row_exact_armed
-
-    return is_row_exact_armed()
-
-
 class LoRALinear(nn.Module):
     """base(x) + x @ lora_a.T @ lora_b, with the LoRA scale folded into lora_b.
 
@@ -153,29 +151,24 @@ class LoRALinear(nn.Module):
         return self.add_delta(x, self.base(x))
 
     def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
-        """``y + x @ lora_a.T @ lora_b`` in ``y``'s dtype.
-
-        Inside a row-exact verify forward each position must equal its decode
-        step. A matmul over several positions reduces in a different order
-        than the decode matmul, so each position along axis -2 then runs on
-        its own, shaped as in decode: (batch, 1, in), or (1, in) for 2D input.
-        """
-        if x.ndim >= 2 and x.shape[-2] > 1 and _row_exact_armed():
-            out = mx.concatenate(
-                [
-                    mx.addmm(
-                        y[..., i : i + 1, :],
-                        x[..., i : i + 1, :] @ self.lora_a.T,
-                        self.lora_b,
-                    )
-                    for i in range(x.shape[-2])
-                ],
-                axis=-2,
-            )
-        else:
-            # One kernel for the up-projection and the add: decode is launch-bound.
-            out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
+        if x.ndim > 1 and x.shape[-2] > 1 and is_row_exact_armed():
+            return self._add_row_deltas(x, y)
+        # One kernel for the up-projection and the add: decode is launch-bound.
+        out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
+
+    def _add_row_deltas(self, x: mx.array, y: mx.array) -> mx.array:
+        one_request = x.size == x.shape[-2] * x.shape[-1]
+        if one_request and 1 < self.lora_a.shape[0] <= _BATCHED_GEMV_MAX_RANK:
+            # mlx: a batch of matrix-vector products keeps the bits of one-row matmuls.
+            up = self.lora_a @ x[..., None]
+            out = mx.addmm(y[..., None], self.lora_b.T, up).squeeze(-1)
+            return out if out.dtype == y.dtype else out.astype(y.dtype)
+        rows = range(x.shape[-2])
+        return mx.concatenate(
+            [self.add_delta(x[..., i : i + 1, :], y[..., i : i + 1, :]) for i in rows],
+            axis=-2,
+        )
 
 
 def lora_base(module: nn.Module) -> nn.Module:
