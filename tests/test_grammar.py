@@ -1384,7 +1384,22 @@ def test_qwen4_exp_request_grammar_follows_thinking(
 
 _THOUGHT = "Check.</think>\n\n"
 _THINK_OFF = {"chat_template_kwargs": {"enable_thinking": False}}
-_EFFORT_NONE = {"chat_template_kwargs": {"reasoning_effort": "none"}}
+_CHECK_CALL = {"name": "check", "arguments": "{}"}
+_TOOL_TURN = {
+    "messages": [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": _CHECK_CALL}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ],
+    "input": [
+        {"role": "user", "content": "Hi"},
+        {"type": "function_call", "call_id": "c1", **_CHECK_CALL},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+    ],
+}
 
 
 @requires_xgrammar
@@ -1392,7 +1407,6 @@ _EFFORT_NONE = {"chat_template_kwargs": {"reasoning_effort": "none"}}
 @pytest.mark.parametrize(
     "model_type,opener,extra,accepted,rejected,budget",
     [
-        # The template opens the block.
         (
             "qwen3_5",
             "<think>\n",
@@ -1401,20 +1415,25 @@ _EFFORT_NONE = {"chat_template_kwargs": {"reasoning_effort": "none"}}
             [_TOOL_FINAL],
             50,
         ),
-        # The model opens the block and Gemma 4 can budget it.
         (
             "gemma4",
-            "",
+            "<|think|>",
             {},
             ["<|channel>thought\nCheck.<channel|>" + _TOOL_FINAL, _TOOL_FINAL],
             ["Check.<channel|>" + _TOOL_FINAL],
             50,
         ),
-        # The model opens a block that nothing would budget.
+        (
+            "minimax_m3_vl",
+            "<mm:think>",
+            {},
+            ["Check.</mm:think>" + _TOOL_FINAL],
+            [_TOOL_FINAL],
+            50,
+        ),
         ("qwen3", "", {}, [_TOOL_FINAL], ["<think>"], None),
-        # The prompt closes the block.
         ("qwen3_5", "<think>\n", _THINK_OFF, [_TOOL_FINAL], [_THOUGHT], None),
-        ("qwen3", "", _EFFORT_NONE, [_TOOL_FINAL], ["<think>"], None),
+        ("deepseek_v3", "<think>\n", _TOOL_TURN, [_TOOL_FINAL], [_THOUGHT], None),
     ],
 )
 def test_template_thinking_state_selects_request_grammar(
@@ -1431,7 +1450,7 @@ def test_template_thinking_state_selects_request_grammar(
     def apply_chat_template(messages, tools=None, chat_template_kwargs=None, **_):
         if (chat_template_kwargs or {}).get("enable_thinking") is False:
             return "<think>\n\n</think>\n\n"
-        return opener
+        return "" if messages[-1]["role"] == "tool" else opener
 
     engine = _grammar_request_engine(
         monkeypatch,
@@ -1442,6 +1461,7 @@ def test_template_thinking_state_selects_request_grammar(
             {"<think>": 300, "</think>": 301}.get(part, 1)
             for part in re.findall(r"</?think>|.", text, re.DOTALL)
         ],
+        chat_template="{% if role == 'tool' %}{{ tool_calls }}{% endif %}",
         think_start_id=300,
         think_end_id=301,
     )

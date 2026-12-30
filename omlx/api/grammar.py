@@ -60,7 +60,8 @@ def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dic
                 whitespace,
                 {
                     "type": "json_schema",
-                    "json_schema": output_format["json_schema"] or JSON_CONTAINER_SCHEMA,
+                    "json_schema": output_format["json_schema"]
+                    or JSON_CONTAINER_SCHEMA,
                     "max_whitespace_cnt": 32,
                 },
                 whitespace,
