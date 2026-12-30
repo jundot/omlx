@@ -2497,6 +2497,43 @@ class TestHfCacheDiscovery:
                 False,
             ),
             (
+                "tencent",
+                "Hy4.1-flash-INT4",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "mixed-precision",
+                    },
+                },
+                True,
+            ),
+            (
+                "tencent",
+                "Hy4-FP8",
+                {
+                    "model_type": "hy_v4_vl",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "float-quantized",
+                    },
+                },
+                True,
+            ),
+            ("tencent", "Hy4.1-flash", {"model_type": "hy_v4_flash"}, True),
+            (
+                "acme",
+                "Hy4.1-flash-W4A16",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "pack-quantized",
+                    },
+                },
+                False,
+            ),
+            (
                 "deepseek-ai",
                 "DeepSeek-V4-Flash-DSpark",
                 {
@@ -2518,73 +2555,6 @@ class TestHfCacheDiscovery:
         (snapshot / "model.safetensors").write_bytes(b"0" * 64)
 
         assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
-
-    @pytest.mark.parametrize(
-        "name, config, discovered",
-        [
-            (
-                "Hy4.1-flash-INT4",
-                {
-                    "model_type": "hy_v4_flash",
-                    "quantization_config": {
-                        "quant_method": "compressed-tensors",
-                        "format": "mixed-precision",
-                        "config_groups": {"moe_int4": {"format": "pack-quantized"}},
-                    },
-                },
-                True,
-            ),
-            (
-                "Hy4-FP8",
-                {
-                    "model_type": "hy_v4_vl",
-                    "text_config": {"model_type": "hy_v4"},
-                    "quantization_config": {
-                        "quant_method": "compressed-tensors",
-                        "format": "float-quantized",
-                        "config_groups": {
-                            "block_fp8_w8a8": {
-                                "weights": {
-                                    "num_bits": 8,
-                                    "type": "float",
-                                    "strategy": "block",
-                                    "block_structure": [128, 128],
-                                }
-                            }
-                        },
-                    },
-                },
-                True,
-            ),
-            ("Hy4.1-flash", {"model_type": "hy_v4_flash"}, True),
-            (
-                "Hy4",
-                {
-                    "model_type": "hy_v4_vl",
-                    "text_config": {"model_type": "hy_v4"},
-                },
-                True,
-            ),
-            (
-                "Hy4.1-flash-ModelOpt",
-                {
-                    "model_type": "hy_v4_flash",
-                    "quantization_config": {"quant_method": "modelopt"},
-                },
-                False,
-            ),
-            ("Hy4.1-flash-text", {"model_type": "hy_v4_flash_text"}, False),
-        ],
-    )
-    def test_hf_cache_hy4_release_needs_no_mlx_metadata(
-        self, tmp_path, name, config, discovered
-    ):
-        _, snapshot = self._make_hf_cache_entry(tmp_path, "tencent", name)
-        (snapshot / "config.json").write_text(json.dumps(config))
-        (snapshot / "model.safetensors").write_bytes(b"0" * 64)
-
-        assert _is_hf_cache_mlx_compatible(snapshot, f"tencent/{name}") is discovered
-        assert (f"tencent--{name}" in discover_models(tmp_path)) is discovered
 
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""

@@ -1817,6 +1817,7 @@ def is_hy4_release_config(config: dict) -> bool:
             or (
                 isinstance(quantization, dict)
                 and quantization.get("quant_method") == "compressed-tensors"
+                and quantization.get("format") in ("mixed-precision", "float-quantized")
             )
         )
     )
