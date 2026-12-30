@@ -41838,7 +41838,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Max. gleichzeitige Anfragen muss eine ganze Zahl ab 1 oder leer sein."
+            "value" : "Maximale gleichzeitige Anfragen muss eine ganze Zahl ab 1 oder leer sein."
           }
         },
         "en" : {
@@ -41868,7 +41868,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Макс. одновременных запросов: целое число от 1 или пусто."
+            "value" : "Максимум одновременных запросов: целое число от 1 или пусто."
           }
         },
         "zh-Hans" : {
