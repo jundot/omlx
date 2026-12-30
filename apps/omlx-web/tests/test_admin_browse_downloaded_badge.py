@@ -67,6 +67,30 @@ assert.equal(state.isModelDownloaded('someone-else/Qwen3-8B-4bit'), false);
 assert.equal(state.isModelDownloaded('someone/local-only'), false);
 assert.equal(state.isModelDownloaded(undefined), false);
 
+const bundle = 'owner/bundle';
+state.hfModels.push(
+    {name: 'owner--bundle--12GB', repo_id: bundle, checkpoint: '12GB'},
+    {name: 'owner--bundle--16GB', repo_id: bundle, checkpoint: '16GB'},
+);
+assert.equal(state.isModelDownloaded(bundle), false);
+assert.equal(state.taskModelId({repo_id: bundle, files: ['16GB/config.json']}), 'owner--bundle--16GB');
+assert.equal(state.taskModelId({repo_id: bundle, files: null}), null);
+state.hfUpdates = {[bundle]: {files: 2, size: 200, checkpoints: {'12GB': {files: 2, size: 200}}}};
+assert.equal(state.hfUpdateFor(state.hfModels[2]).size, 200);
+assert.equal(state.hfUpdateFor(state.hfModels[3]), undefined);
+state.hfModelDetail = {
+    checkpoints: [{name: '12GB', files: ['12GB/model.safetensors']}],
+    files: [
+        {name: '12GB/model.safetensors', kind: 'weights', required: true},
+        {name: 'model-Q4.gguf', kind: 'gguf'},
+    ],
+};
+const rows = state.hfFilePickerRows();
+assert.equal(rows.length, 1);
+state.toggleHfFile(rows[0]);
+assert.equal(state.hfSelectedNames().join(','), 'model-Q4.gguf');
+
+
 state.hfTasks = [{repo_id: 'mlx-community/Qwen3-8B-4bit', status: 'failed'}];
 assert.equal(state.isModelDownloaded('mlx-community/Qwen3-8B-4bit'), false);
 state.hfTasks.push({repo_id: 'mlx-community/Qwen3-8B-4bit', status: 'completed'});

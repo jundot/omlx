@@ -71,3 +71,25 @@ assert.equal(app.hfUpdateSize(), 10);
 
 app.hfModelDetail = {repo_id: 'o/r', files: [{...config, local: true}, {...shard, outdated: true}], update_files: []};
 assert.equal(app.hfLacksWeights(), false);
+
+// A bundle selects whole variants, initially only the installed variant's updates.
+const small = file('small/model.safetensors', 'weights', {outdated: true});
+const largeConfig = file('large/config.json', 'other');
+const large = file('large/model.safetensors', 'weights');
+app.hfModelDetail = {
+    repo_id: 'o/bundle', files: [small, largeConfig, large],
+    checkpoints: [
+        {name: 'small', files: [small.name]},
+        {name: 'large', files: [largeConfig.name, large.name]},
+    ],
+    update_files: [small.name],
+};
+app.resetHfSelection();
+assert.equal(app.hfSelectedNames().join(), small.name);
+assert.equal(app.hfUpdateNames().join(), small.name);
+assert.equal(app.hfSkipsRequired(), false);
+app.toggleHfCheckpoint(app.hfModelDetail.checkpoints[1], true);
+assert.equal(app.hfSelectedNames().join(), [small.name, largeConfig.name, large.name].join());
+app.toggleHfCheckpoint(app.hfModelDetail.checkpoints[0], false);
+assert.equal(app.hfUpdateNames().length, 0);
+assert.equal(app.hfSelectedNames().join(), [largeConfig.name, large.name].join());
