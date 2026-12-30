@@ -465,6 +465,8 @@
             // Server connectivity info (from /admin/api/server-info)
             serverAliases: [],
             selectedAlias: '',
+            installMethod: '',
+            naxKernelsMissing: false,
 
             // Server-restart state machine (driven by Settings > Server > Restart).
             // status transitions: idle → restarting → waiting → idle (success)
@@ -4283,6 +4285,8 @@
                         const data = await response.json();
                         const aliases = Array.isArray(data.aliases) ? data.aliases : [];
                         this.serverAliases = aliases;
+                        this.installMethod = data.install_method;
+                        this.naxKernelsMissing = data.nax_kernels_missing;
                         // Preserve user selection across reloads if still valid;
                         // otherwise default to the first alias when available.
                         if (this.selectedAlias && !aliases.includes(this.selectedAlias)) {
