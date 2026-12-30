@@ -603,3 +603,84 @@ def test_ernie_admin_toggle_follows_the_gate(tmp_path):
             {"moe_expert_offload_enabled": True, "mtp_enabled": True},
         )
     assert error.value.status_code == 400
+
+
+def test_ernie_mxfp4_streams_through_the_generic_ladder(tmp_path, monkeypatch):
+    """mxfp4 stacked experts have never run through the generic ExpertCache
+    ladder; a loadable oQ4-shaped checkpoint at real kernel widths must
+    match the resident model, including the sorted gather variant."""
+    from mlx.utils import tree_flatten
+
+    from test_ernie5_5 import _TINY
+    from omlx.patches.ernie5_5 import loading
+    from omlx.patches.ernie5_5.config import ModelConfig
+    from omlx.patches.ernie5_5.model import Model
+    from omlx.patches.moe_expert_offload import (
+        apply_moe_expert_offload,
+        moe_offload_stats,
+    )
+
+    config = dict(
+        _TINY,
+        model_type="ernie5_5_moe",
+        first_k_dense_replace=1,
+        moe_latent_size=2048,
+        moe_intermediate_size=2048,
+        n_routed_experts=64,
+        num_experts_per_tok=10,
+    )
+    mx.random.seed(7)
+    model = Model(ModelConfig.from_dict(config))
+    tensors, expert_keys = {}, []
+    for name, value in dict(tree_flatten(model.parameters())).items():
+        if ".switch_mlp." in name and name.endswith(".weight"):
+            weight, scales = mx.quantize(value, group_size=32, mode="mxfp4")
+            stem = name[: -len(".weight")]
+            tensors[f"{stem}.weight"], tensors[f"{stem}.scales"] = weight, scales
+            expert_keys.append(stem)
+        else:
+            if name.endswith(("ffn.gate.weight", "ffn.gate.weight_1")):
+                # Model init zeroes the router; routes must vary to churn
+                # the slots.
+                value = mx.random.normal(value.shape, dtype=mx.float32) * 0.3
+            tensors[name] = value
+    config["quantization"] = {
+        "bits": 8,
+        "group_size": 64,
+        "mode": "affine",
+        **{k: {"bits": 4, "group_size": 32, "mode": "mxfp4"} for k in expert_keys},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+
+    resident = loading.load(tmp_path, processor=False)[0]
+    streamed = loading.load(tmp_path, processor=False, lazy=True)[0]
+    assert apply_moe_expert_offload(streamed, tmp_path, 0.25) == 2
+
+    calls = []
+    original = mx.gather_qmm
+    monkeypatch.setattr(
+        mx,
+        "gather_qmm",
+        lambda *a, **k: (
+            calls.append((k.get("mode"), bool(k.get("sorted_indices")))),
+            original(*a, **k),
+        )[1],
+    )
+    mx.random.seed(11)
+    tokens = mx.random.randint(3, 64, (1, 32))
+    for row, sorted_expected in ((tokens[:, :1], False), (tokens, True)):
+        calls.clear()
+        expected = resident.language_model(row).logits[0].astype(mx.float32)
+        actual = streamed.language_model(row).logits[0].astype(mx.float32)
+        mx.eval(expected, actual)
+        assert mx.array_equal(mx.argmax(actual, -1), mx.argmax(expected, -1)).item()
+        rel = (mx.abs(actual - expected).max() / mx.abs(expected).max()).item()
+        assert rel < 1e-4
+        assert {mode for mode, _ in calls} == {"mxfp4"}
+        assert (any(s for _, s in calls)) is sorted_expected
+    stats = moe_offload_stats(streamed)
+    expert_bytes = 3 * (2048 * 256 * 4 + 2048 * 64)  # one mxfp4 expert
+    assert stats["misses"] > 0
+    assert stats["fetched_bytes"] == stats["misses"] * expert_bytes
