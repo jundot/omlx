@@ -6,6 +6,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from omlx.patches.deepseek_v4 import switch_layers
 from omlx.patches.deepseek_v41 import (
     activation,
     decode_fused,
@@ -517,6 +518,7 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
     record(hyper_connection, "_sinkhorn_kernel")
     record(hyper_connection, "_post_kernel")
     record(routing, "_kernel")
+    record(switch_layers, "_mxfp4_block_builder")
 
     mx.random.seed(509)
     for count in (100, 101, 129):
@@ -541,8 +543,11 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
         routed = mx.random.normal((6 * rows, 1, 128)).astype(mx.bfloat16)
         inverse = mx.arange(6 * rows, dtype=mx.uint32)
         assert routing.combine_sorted_experts(routed, inverse, x) is not None
+        meta, count = switch_layers._build_mxfp4_blocks(mx.zeros(20 * rows), 4, 16)
+        assert meta.shape == ((20 * rows + 15) // 16 + 4, 3)
+        assert np.array(meta[: count.item()])[:, 2].sum() == 20 * rows
 
-    assert len(templates) == 8
+    assert len(templates) == 9
     assert {key: len(seen) for key, seen in templates.items() if len(seen) != 1} == {}
 
 
