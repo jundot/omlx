@@ -1570,6 +1570,25 @@ class BlockAwarePrefixCache(CacheManager):
                     block_table.num_tokens -= len(block_tokens)
                     break
 
+                # A V4.1 restore joins every block's rows, so one block without
+                # its state makes all later blocks unreadable. Keep the prefix.
+                if (
+                    not snapshot_cache_data
+                    and not live_state_at_true_end
+                    and "DeepseekV41Cache" in (layer_cache_types or ())
+                ):
+                    logger.warning(
+                        "Stopping V4.1 prefix store for %s at %d tokens: "
+                        "missing boundary state at %d",
+                        request_id,
+                        global_start,
+                        global_end,
+                    )
+                    self.paged_cache.free_block(block.block_id)
+                    block_table.block_ids.pop()
+                    block_table.num_tokens -= len(block_tokens)
+                    break
+
                 with _mx_buffer_access_lock:
                     block_kv_data = self._extract_block_tensor_slice(
                         cache_data,
@@ -3664,6 +3683,22 @@ class BlockAwarePrefixCache(CacheManager):
                             "Truncating cached prefix before this block.",
                             block_id,
                             mismatch_reason,
+                        )
+                        self._forget_incompatible_ssd_block(
+                            block.block_hash, block.block_id
+                        )
+                        break
+
+                    if any(
+                        kind == "DeepseekV41Cache" and self._is_placeholder_state(state)
+                        for kind, state in zip(layer_cache_types or (), block_data)
+                    ):
+                        logger.warning(
+                            "Block %s was stored without its V4.1 boundary state. "
+                            "Truncating cached prefix before this block "
+                            "(%d valid blocks).",
+                            block_id,
+                            valid_block_count,
                         )
                         self._forget_incompatible_ssd_block(
                             block.block_hash, block.block_id
