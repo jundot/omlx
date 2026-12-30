@@ -45,7 +45,7 @@ from ..api.thinking import final_turn_start
 from ..api.tool_calling import convert_tools_for_template
 from ..cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from ..cache.paged_cache import PagedCacheManager
-from ..cache.paged_ssd_cache import PagedSSDCacheManager
+from ..cache.paged_ssd_cache import PagedSSDCacheManager, weights_revision
 from ..cache.prefix_cache import BlockAwarePrefixCache
 from ..cache.stats import PrefixCacheStats
 from ..cache.transformers_cache import (
@@ -242,6 +242,7 @@ class _PrefixCache:
             auto_size=config.paged_ssd_cache_auto_size,
             hot_cache_max_bytes=config.hot_cache_max_size,
             hot_cache_only=config.hot_cache_only,
+            compression=config.cache_compression,
             hot_cache_write_through=config.hot_cache_write_through,
             hot_cache_budget=config.hot_cache_budget,
             gdn_ssd_split_enabled=config.gdn_ssd_split_enabled,
@@ -251,7 +252,8 @@ class _PrefixCache:
             expected_block_size_tokens=block_size,
             gdn_sidecar_state_dtype=config.gdn_sidecar_state_dtype,
         )
-        numerics = numerics_revision(model)
+        weights = weights_revision(model.name_or_path)
+        numerics = f"{numerics_revision(model)},weights-{weights}"
         self.ssd.set_expected_layer_signature(
             layout.layer_cache_types, numerics=numerics
         )
@@ -280,6 +282,8 @@ class _PrefixCache:
                     if config.gdn_ssd_split_enabled
                     else "fp32"
                 ),
+                compression=config.cache_compression,
+                gdn_ssd_split_enabled=config.gdn_ssd_split_enabled,
             )
             self.blocks.set_gdn_checkpoint_loader(self.snapshots.load_file)
         self.gdn_split = self.snapshots is not None and (

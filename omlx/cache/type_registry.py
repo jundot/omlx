@@ -7,6 +7,7 @@ by cache type enum or class name string.
 """
 
 import logging
+from collections.abc import Sequence
 from typing import Any, Dict
 
 from .type_handlers import (
@@ -165,6 +166,16 @@ class CacheTypeRegistry:
         if class_name == "SizedArraysCache":
             return True
         return cls._class_name_map.get(class_name) == CacheType.ARRAYS_CACHE
+
+    @classmethod
+    def supports_recurrent_sidecar(cls, class_names: Sequence[str]) -> bool:
+        """Check whether ArraysCache layers mix only with block-sliceable layers."""
+        recurrent = [name for name in class_names if cls.is_arrays_family(name)]
+        return bool(recurrent) and all(
+            name in recurrent
+            or cls.get_handler_by_class_name(name).supports_block_slicing
+            for name in class_names
+        )
 
     @classmethod
     def detect_cache_type(cls, cache_obj: Any) -> CacheType:
