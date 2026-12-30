@@ -88,6 +88,19 @@ class EmbeddingRequest(BaseModel):
     Whether to truncate inputs longer than max_length.
     """
 
+    input_type: Optional[str] = None
+    """
+    What the inputs are used for: ``query`` (or ``search_query``) or
+    ``document`` (or ``passage``, ``search_document``). Selects the model's
+    query or document prompt. Other values are ignored.
+    """
+
+    prompt_name: Optional[str] = None
+    """
+    Name of a prompt from the model's ``config_sentence_transformers.json``.
+    Takes precedence over ``input_type``.
+    """
+
     @model_validator(mode="after")
     def validate_input_source(self) -> "EmbeddingRequest":
         """Require exactly one input source."""

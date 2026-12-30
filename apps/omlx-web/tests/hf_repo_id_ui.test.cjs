@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+const {test} = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -71,3 +72,87 @@ assert.equal(app.hfUpdateSize(), 10);
 
 app.hfModelDetail = {repo_id: 'o/r', files: [{...config, local: true}, {...shard, outdated: true}], update_files: []};
 assert.equal(app.hfLacksWeights(), false);
+
+function createDetailApp() {
+    const requests = [];
+    const ctx = vm.createContext({
+        fetch: (url, {signal} = {}) => new Promise((resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason));
+            requests.push({url, signal, resolve});
+        }),
+        AbortController, URLSearchParams, URL,
+        setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+        console: {error() {}},
+        localStorage: {getItem: () => null},
+        window: {t: key => key, location: {}},
+    });
+    vm.runInContext(source, ctx);
+    return {detailApp: ctx.dashboard(), requests};
+}
+
+const respond = body => ({ok: true, json: async () => body});
+
+test('closing the detail modal drops the request it was waiting for', async () => {
+    const {detailApp, requests} = createDetailApp();
+    for (const open of [
+        () => detailApp.openModelDetail('org/a', 'files'),
+        () => detailApp.openModelDetail('org/a', 'card'),
+        () => detailApp.openMsModelDetail('org/a'),
+    ]) {
+        const pending = open();
+        detailApp.closeModelDetail();
+        assert.equal(requests.at(-1).signal.aborted, true);
+        await pending;
+        assert.equal(detailApp.hfModelDetail, null);
+        assert.equal(detailApp.hfError, '');
+        assert.equal(detailApp.msError, '');
+    }
+
+    const pending = detailApp.openModelDetail('org/a', 'files');
+    let finishBody;
+    const bodyStarted = new Promise(started => {
+        requests.at(-1).resolve({ok: true, json: () => new Promise(resolve => {
+            finishBody = resolve;
+            started();
+        })});
+    });
+    await bodyStarted;
+    detailApp.closeModelDetail();
+    finishBody({repo_id: 'org/a', files: []});
+    await pending;
+    assert.equal(detailApp.hfModelDetail, null);
+});
+
+test('opening another model replaces the pending one across HF and ModelScope', async () => {
+    const {detailApp, requests} = createDetailApp();
+    const first = detailApp.openMsModelDetail('org/a');
+    const second = detailApp.openModelDetail('org/b', 'files');
+    assert.equal(requests[0].signal.aborted, true);
+    await first;
+    assert.equal(detailApp.msModelDetailLoading, false);
+    assert.equal(detailApp.msError, '');
+    assert.equal(detailApp.hfModelDetailLoading, true);
+    requests[1].resolve(respond({repo_id: 'org/b', files: [shard]}));
+    await second;
+    assert.equal(detailApp.hfSelectedNames().join(), 'model.safetensors');
+
+    const third = detailApp.openMsModelDetail('org/c');
+    assert.equal(detailApp.hfModelDetail, null);
+    requests[2].resolve(respond({repo_id: 'org/c'}));
+    await third;
+    assert.equal(detailApp.msModelDetail.repo_id, 'org/c');
+});
+
+test('a finished download request leaves another model\'s modal open', async () => {
+    const {detailApp, requests} = createDetailApp();
+    detailApp.hfModelDetail = {repo_id: 'org/a', files: []};
+    detailApp.loadHFTasks = async () => {};
+    const download = detailApp.submitHFDownload(null);
+    detailApp.closeModelDetail();
+    const second = detailApp.openModelDetail('org/b', 'files');
+    requests[0].resolve(respond({}));
+    await download;
+    requests[1].resolve(respond({repo_id: 'org/b', files: []}));
+    await second;
+    assert.equal(detailApp.hfModelDetail?.repo_id, 'org/b');
+});

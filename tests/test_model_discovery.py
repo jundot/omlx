@@ -668,6 +668,40 @@ class TestDetectModelType:
         assert detect_model_type(model_dir) == "decision"
         assert decision_kind(model_dir) == "d3"
 
+    def test_detect_pplx_by_joint_config(self, tmp_path):
+        config = {
+            "model_type": "qwen3_5",
+            "architectures": ["Qwen3_5Model"],
+            "vision_config": {"depth": 12, "hidden_size": 768},
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        (tmp_path / "decision_config.json").write_text(
+            json.dumps({"format_version": 2})
+        )
+        (tmp_path / "joint_config.json").write_text(json.dumps({"version": 4}))
+        assert detect_model_type(tmp_path) == "vlm"
+        assert not _is_unsupported_model(tmp_path)
+
+        header = b'{"__metadata__":{"format":"pt"}}'
+        (tmp_path / "model.safetensors").write_bytes(
+            len(header).to_bytes(8, "little") + header
+        )
+        joint = {"version": 4, "readout_offset": 0}
+        (tmp_path / "joint_config.json").write_text(json.dumps(joint))
+        assert detect_model_type(tmp_path) == "decision"
+        assert decision_kind(tmp_path) == "pplx"
+        assert not _is_unsupported_model(tmp_path)
+        assert _is_hf_cache_mlx_compatible(tmp_path, "perplexity-ai/decider")
+
+        moe = {**config, "model_type": "qwen3_5_moe"}
+        for joint_version, model_config in ((3, config), (4, moe)):
+            (tmp_path / "config.json").write_text(json.dumps(model_config))
+            (tmp_path / "joint_config.json").write_text(
+                json.dumps({**joint, "version": joint_version})
+            )
+            assert decision_kind(tmp_path) is None
+            assert _is_unsupported_model(tmp_path)
+
     def test_detect_d1_by_d1model_on_lfm3_config(self, tmp_path):
         """LiquidAI d1 shares lfm3_vl / lfm3_omni configs with the LFM3 chat models."""
         vision = {"hidden_size": 1024, "num_hidden_layers": 14}
@@ -2492,6 +2526,43 @@ class TestHfCacheDiscovery:
                     "quantization_config": {
                         "quant_method": "fp8",
                         "weight_block_size": [1, 128],
+                    },
+                },
+                False,
+            ),
+            (
+                "tencent",
+                "Hy4.1-flash-INT4",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "mixed-precision",
+                    },
+                },
+                True,
+            ),
+            (
+                "tencent",
+                "Hy4-FP8",
+                {
+                    "model_type": "hy_v4_vl",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "float-quantized",
+                    },
+                },
+                True,
+            ),
+            ("tencent", "Hy4.1-flash", {"model_type": "hy_v4_flash"}, True),
+            (
+                "acme",
+                "Hy4.1-flash-W4A16",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "pack-quantized",
                     },
                 },
                 False,

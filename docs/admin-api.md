@@ -26,7 +26,7 @@ curl -H "Authorization: Bearer $OMLX_API_KEY" http://127.0.0.1:8000/admin/api/st
 
 | Endpoint | Description |
 |---|---|
-| `GET /admin/api/server-info` | Host, port, and server aliases |
+| `GET /admin/api/server-info` | Host, port, server aliases, install method, and whether MLX lacks the NAX kernels this Mac can use |
 | `GET /admin/api/global-settings` | All global settings |
 | `GET /admin/api/global-settings/defaults` | Default values for the settings form |
 | `POST /admin/api/global-settings` | Partial update with flat fields, for example `{"max_concurrent_requests": 16}`. `runtime_applied` in the response lists the changes that took effect without a restart. Re-discovery of changed model directories reports `settings_pending` and `settings_error` like `POST /admin/api/reload` |

@@ -1475,6 +1475,7 @@ class SplashEngine(BaseEngine):
     # Splash validates and enforces response_format in its own engine.
     supports_native_response_format = True
     handles_tool_choice = True
+    enforces_strict_tools = True
 
     def __init__(
         self,

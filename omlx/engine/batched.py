@@ -14,6 +14,7 @@ import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ..adapter.muse_glimmer import MUSE_GLIMMER_MODEL_TYPES
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
@@ -376,6 +377,9 @@ class BatchedEngine(BaseEngine):
         # this tokenizer. Repair it here only for MiMo-format templates (#4933).
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
+        if self.model_type in MUSE_GLIMMER_MODEL_TYPES:
+            # mlx-lm: its Muse parser also reads calls quoted in notes and answers.
+            self._tokenizer._tool_call_start = None
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         # Apply post-load transforms (e.g., IndexCache for DSA models)
