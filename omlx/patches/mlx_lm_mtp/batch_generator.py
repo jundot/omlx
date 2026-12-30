@@ -1035,6 +1035,9 @@ class _MtpState:
     hist_offset: int = 0
     # A consumed priming context proves this request's hidden capture works.
     head_history_primed: bool = False
+    # Prefix-cache key of a history primed from position 0, for head
+    # snapshots at block boundaries reached while decoding.
+    history_target: Any = None
     # Cluster: this cycle's verify tokens already came from rank zero (batched cycle).
     cluster_inputs_shared: bool = False
     # Sampler for draft tokens (lazily resolved). For stochastic target
@@ -3996,6 +3999,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
         if primed is not None:
             state.mtp_cache, state.hist_offset = primed
             state.head_history_primed = True
+            state.history_target = _prompt_priming.pop_history_target()
         else:
             state.mtp_cache = gen_batch.model.make_mtp_cache()
         state.next_main = _ensure_uint32(next_main_tok)
@@ -5973,6 +5977,15 @@ def _run_verify_cycle_chain(
                 depth=0 if copied else None,
                 prepared_block=prepared_block if m == m_gpu and not copied else None,
             )
+            if 0 < to_boundary == m:
+                # The verify itself left the backbone on the boundary.
+                _publish_boundary_history(
+                    gen_batch,
+                    state,
+                    hidden_rows[:, m : m + 1],
+                    len(gen_batch.tokens[0]) + m,
+                    state.hist_offset - 1,
+                )
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if copied:
@@ -6120,6 +6133,13 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
     if drafter is not None:
         drafter.draft([(gen_batch, state, captured, next_tok, prev_buf)])
     elif sync is None or sync.is_leader:
+        if not state.head_clone:
+            # The cycle's chain left speculative entries past the history.
+            _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+        boundary = len(gen_batch.tokens[0]) + len(state.queue)
+        _publish_boundary_history(
+            gen_batch, state, hidden[:, -1:], boundary, state.hist_offset
+        )
         # Other cluster ranks receive rank zero's drafts at the next cycle.
         _chain_next_drafts(
             gen_batch,
@@ -6132,6 +6152,31 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
     next_id = int(next_tok.tolist()[0])
     state.next_main = next_tok
     state.queue.append((next_id, next_lp_2d.squeeze(0), "bonus"))
+
+
+def _publish_boundary_history(
+    gen_batch: Any, state: _MtpState, hidden: Any, boundary: int, history: int
+) -> None:
+    """Snapshot a full head history when the backbone cache ends on a block boundary.
+
+    ``hidden`` is the trunk hidden of the boundary token (position
+    ``boundary - 1``) and ``history`` the committed head entries before that
+    token's own pair, which must count every earlier position: only a
+    history primed from position 0 matches the backbone boundary.
+    """
+    if state.history_target is None or state.head_clone or not state.mtp_cache:
+        return
+    if history != boundary - 1:
+        return
+    tokens = list(gen_batch.tokens[0]) + [entry[0] for entry in state.queue]
+    if len(tokens) < boundary:
+        return
+    _prompt_priming.publish_decode_boundary(
+        state.history_target,
+        tokens[:boundary],
+        state.mtp_cache,
+        _head_input(gen_batch.model, hidden),
+    )
 
 
 def _chain_rollback(

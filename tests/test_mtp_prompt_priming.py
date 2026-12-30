@@ -580,6 +580,94 @@ class TestCaptureFold:
             assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
 
 
+    def test_decode_boundary_history_restores_next_turn(self, strict_model):
+        """A block boundary reached while decoding publishes the head history,
+        so the next turn restored at that boundary is primed in full."""
+        model = strict_model
+        prompt, boundary = 11, 16
+        timeline = _tokens(boundary + 3, seed=50)
+        tokens = timeline[:prompt]
+        sidecar = _MemoryMtpPrefixCache(block_size=8)
+
+        assert not prompt_priming.prepare_prefix_context(
+            model,
+            request_id="turn1",
+            prompt_tokens=tokens.tolist(),
+            cached_tokens=0,
+            prefix_cache=sidecar,
+        )
+        cache = _make_cache(model)
+        _chunked_prefill(model, cache, tokens, [prompt])
+        main_tok = timeline[prompt : prompt + 1]
+        _, hidden = model(main_tok[None, :], cache=cache, return_hidden=True)
+        primed = prompt_priming.take_primed(model, cache, main_tok)
+        assert primed is not None
+        head, hist_offset = primed
+        target = prompt_priming.pop_history_target()
+        assert target is not None and target.prompt_tokens == tuple(tokens.tolist())
+        assert prompt_priming.pop_history_target() is None
+
+        # Decode commits through the boundary token, folding each committed
+        # (hidden, next token) pair, and leaves a speculative chain entry.
+        rows = timeline[prompt + 1 : boundary]
+        _, decode_hidden = model(rows[None, :], cache=cache, return_hidden=True)
+        normed = model.model.norm(mx.concatenate([hidden, decode_hidden], axis=1))
+        model.mtp_forward(
+            normed[:, :-1], rows[None, :].astype(mx.uint32), head, logits_keep=1
+        )
+        hist_offset += int(rows.shape[0])
+        assert hist_offset == boundary - 1
+        model.mtp_forward(normed[:, -1:], _tokens(1, seed=51)[None, :], head)
+        pending = normed[:, -1:]
+        through = timeline[:boundary].tolist()
+
+        assert not prompt_priming.publish_decode_boundary(
+            target, through[:-1], head, pending
+        )
+        assert not prompt_priming.publish_decode_boundary(
+            target, [through[0] + 1] + through[1:], head, pending
+        )
+        assert prompt_priming.publish_decode_boundary(target, through, head, pending)
+        assert head[0].offset == boundary  # the live head is left alone
+
+        assert prompt_priming.prepare_prefix_context(
+            model,
+            request_id="turn2",
+            prompt_tokens=timeline.tolist(),
+            cached_tokens=boundary,
+            prefix_cache=sidecar,
+        )
+        warm = prompt_priming._find_ctx(model)
+        assert warm.folded == boundary - 1 and warm.expected_offset == boundary
+        assert mx.array_equal(warm.pending_hidden, pending).item()
+        ref_cache = _reference_head_cache(model, timeline[:boundary])
+        mx.eval([c.state for c in warm.mtp_cache])
+        for (k, v), (rk, rv) in zip(
+            _kv_entries(warm.mtp_cache), _kv_entries(ref_cache)
+        ):
+            assert k.shape == rk.shape
+            assert mx.allclose(k, rk, rtol=1e-4, atol=1e-4)
+            assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
+        prompt_priming.drop_ctx(model)
+
+    def test_decode_boundary_history_needs_full_history(self, strict_model):
+        model = strict_model
+        target = prompt_priming.HistoryTarget(
+            prefix_cache=_MemoryMtpPrefixCache(block_size=8),
+            prompt_tokens=tuple(range(5)),
+        )
+        head = model.make_mtp_cache()
+        model.mtp_forward(
+            mx.zeros((1, 3, TINY_CONFIG["hidden_size"])),
+            _tokens(3, seed=52)[None, :],
+            head,
+        )
+        assert not prompt_priming.publish_decode_boundary(
+            target, list(range(8)), head, mx.zeros((1, 1, TINY_CONFIG["hidden_size"]))
+        )
+        assert not target.prefix_cache.snapshots
+
+
 class TestCaptureSkips:
     def test_suppress_capture(self, model):
         cache = _make_cache(model)

@@ -139,6 +139,21 @@ class _MtpPrefixSnapshot:
     pending_hidden: Any
 
 
+@dataclass(frozen=True)
+class HistoryTarget:
+    """Prefix-cache key of one primed timeline, for decode-time head snapshots."""
+
+    prefix_cache: Any
+    prompt_tokens: tuple[int, ...]
+    extra_keys: Optional[tuple[Any, ...]] = None
+    extra_key_token_start: Optional[int] = None
+    extra_key_ranges: Optional[list[tuple[int, tuple[Any, ...]]]] = None
+
+
+# Set by a successful seam fold; the activation that consumed it pops it.
+_history_target = threading.local()
+
+
 @dataclass
 class _MtpBoundaryCandidate:
     """Cheap boundary marker retained until activation publishes a snapshot."""
@@ -1287,6 +1302,7 @@ def _take_primed(
     ``(mtp_cache, hist_offset)`` — or None, in which case the caller keeps
     the current unprimed behaviour.
     """
+    _history_target.value = None
     # Hosts with their own priming shape (inkling's sliding-window
     # multi-block fold) own the whole activation seam.
     for host in _host_candidates(model):
@@ -1341,7 +1357,70 @@ def _take_primed(
         logger.debug("MTP priming discarded: seam fold failed: %s", exc)
         return None
     _publish_boundary_candidate(ctx)
+    if ctx.prefix_cache is not None and ctx.prompt_tokens:
+        _history_target.value = HistoryTarget(
+            prefix_cache=ctx.prefix_cache,
+            prompt_tokens=ctx.prompt_tokens,
+            extra_keys=ctx.extra_keys,
+            extra_key_token_start=ctx.extra_key_token_start,
+            extra_key_ranges=ctx.extra_key_ranges,
+        )
     return ctx.mtp_cache, ctx.folded + 1
+
+
+def pop_history_target() -> Optional[HistoryTarget]:
+    """Return the timeline key left by the last successful ``take_primed``."""
+    target = getattr(_history_target, "value", None)
+    _history_target.value = None
+    return target
+
+
+def publish_decode_boundary(
+    target: Optional[HistoryTarget],
+    tokens: list[int],
+    mtp_cache: Optional[List[Any]],
+    pending_hidden: Any,
+) -> bool:
+    """Keep the head history at a block boundary that decoding just reached.
+
+    ``tokens`` is the whole timeline through the boundary, whose last token
+    the backbone has just processed; ``pending_hidden`` is its head-input
+    hidden and ``mtp_cache`` holds the committed pairs before it (plus any
+    speculative tail, which the snapshot drops).  The next turn of the
+    conversation then restores the head at this boundary instead of priming
+    only its new suffix.
+    """
+    boundary = len(tokens)
+    prefix_cache = getattr(target, "prefix_cache", None)
+    store = getattr(prefix_cache, "store_mtp_prefix_snapshot", None)
+    block = int(getattr(prefix_cache, "block_size", 0) or 0)
+    if not callable(store) or block <= 0 or boundary < 2 or boundary % block:
+        return False
+    prompt = target.prompt_tokens
+    if boundary <= len(prompt) or tuple(tokens[: len(prompt)]) != prompt:
+        return False
+    try:
+        head = _cache_at_offset(mtp_cache, boundary - 1)
+        if head is None:
+            return False
+        snapshot = _MtpPrefixSnapshot(
+            boundary_tokens=boundary,
+            mtp_cache=head,
+            pending_hidden=pending_hidden + 0,
+        )
+        mx.async_eval(_snapshot_arrays(snapshot))
+        stored = store(
+            list(tokens),
+            boundary,
+            snapshot,
+            extra_keys=target.extra_keys,
+            extra_key_token_start=target.extra_key_token_start,
+            extra_key_ranges=target.extra_key_ranges,
+        )
+    except Exception as exc:
+        logger.debug("MTP decode boundary history failed closed: %s", exc)
+        return False
+    return bool(stored)
 
 
 def prime_ctx_stats(model: Any) -> Optional[int]:
