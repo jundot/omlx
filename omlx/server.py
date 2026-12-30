@@ -6541,8 +6541,10 @@ _TEMPLATE_GRAMMAR_PARSERS = {
 
 
 def _template_grammar_reasoning(
-    engine, prepared_prompt: tuple[str, list[int]]
+    engine, prepared_prompt: tuple[str, list[int]] | None
 ) -> tuple[str | None, str | None]:
+    if prepared_prompt is None:
+        return None, None
     parser = _TEMPLATE_GRAMMAR_PARSERS.get(engine.model_type)
     if parser is None:
         return None, None
