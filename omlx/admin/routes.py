@@ -47,6 +47,7 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
+from ..custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -81,6 +82,8 @@ from ..model_discovery import (
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
     is_dflash_draft_config,
+    model_directory_access_error,
+    model_directory_write_error,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -109,7 +112,7 @@ from ..model_settings import (
     validate_kv_compression_settings,
 )
 from ..oqh import remote_search
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -129,6 +132,7 @@ from ..settings import (
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
+    resolve_model_dir,
 )
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
@@ -141,6 +145,7 @@ from ..utils.hardware import (
     get_total_memory_gb,
     parse_chip_info,
 )
+from ..utils.install import get_install_method
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
@@ -314,9 +319,9 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
-    fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
     causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
     dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
+    fused_down = dual_ane and bool(settings.get("qwen35_ane_prefill_fused_down"))
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
     gdn = settings.get("qwen35_ane_prefill_gdn", True)
@@ -574,6 +579,8 @@ class ModelSettingsRequest(BaseModel):
     skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+    embedding_query_prompt: str | None = None
+    embedding_document_prompt: str | None = None
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -1112,7 +1119,10 @@ def _parse_hot_cache_max_size(value: str) -> int:
 _PAROQUANT_REASON = "Not supported on paroquant models yet (compatibility not verified)"
 
 
-_OQH_PREFILL_REASON = "A8 and ANE prefill do not read oQh weights."
+_OQH_PREFILL_REASON = (
+    "ANE prefill does not read oQh weights, and A8 prefill reads only dense "
+    "oQh version 2 builds."
+)
 
 
 def _paroquant_compat_for_model(model_info: dict) -> tuple[bool, str]:
@@ -1516,12 +1526,6 @@ async def _apply_model_dirs_runtime(
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
     """
-    from pathlib import Path
-
-    from ..model_discovery import (
-        model_directory_access_error,
-        model_directory_write_error,
-    )
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
@@ -1534,10 +1538,10 @@ async def _apply_model_dirs_runtime(
             InitialSettingsResult([], []),
         )
 
-    primary_path = Path(model_dirs[0]).expanduser().resolve()
+    primary_path = resolve_model_dir(model_dirs[0])
     dir_error = (
         model_directory_write_error(primary_path, create=True)
-        if writable or not primary_path.exists()
+        if writable or not os.path.exists(primary_path)
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
@@ -1545,7 +1549,7 @@ async def _apply_model_dirs_runtime(
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
-        model_path = Path(model_dir).expanduser().resolve()
+        model_path = resolve_model_dir(model_dir)
         access_error = model_directory_access_error(model_path)
         if access_error is not None:
             logger.warning(
@@ -2532,7 +2536,7 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
-    if model_type == "mistral_large5":
+    if model_type in ("mistral_large5", "nemochonk"):
         return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
@@ -2594,7 +2598,7 @@ def _model_options(model_info: dict, settings) -> dict:
         or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
-            not oqh
+            reads_a8(model_info.get("model_path") or "", model_type)
             and _oq_a8_model_supported(model_type)
             and _oq_a8_kernels_available()
         ),
@@ -2975,10 +2979,10 @@ async def unload_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+    if entry.engine is None:
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
 
     unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
     if not unloaded:
@@ -3349,12 +3353,18 @@ async def update_model_settings(
             # Reset to auto-detected type
             from pathlib import Path
 
-            from ..model_discovery import detect_model_type
+            from ..model_discovery import (
+                TEXT_ONLY_VLM_ENGINE_MODEL_TYPES,
+                detect_model_type,
+            )
 
             detected_type = detect_model_type(Path(entry.model_path))
             staged.model_type = detected_type
             staged.engine_type = type_to_engine.get(detected_type, "batched")
-            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+            if detected_type == "llm" and (
+                not engine_pool._has_mlx_lm_path(entry)
+                or entry.config_model_type in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+            ):
                 staged.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
@@ -3857,6 +3867,12 @@ async def update_model_settings(
         current_settings.embedding_audio_max_seconds = (
             request.embedding_audio_max_seconds
         )
+    if "embedding_query_prompt" in sent:
+        current_settings.embedding_query_prompt = request.embedding_query_prompt or None
+    if "embedding_document_prompt" in sent:
+        current_settings.embedding_document_prompt = (
+            request.embedding_document_prompt or None
+        )
 
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(current_settings)
@@ -4158,9 +4174,13 @@ def _validate_model_settings(entry, settings):
             raise HTTPException(
                 status_code=400, detail="A8 prefill min tokens must be at least 1."
             )
+    model_path = getattr(entry, "model_path", "") or ""
     if (
-        settings.get("a8_prefill_enabled") or settings.get("qwen35_ane_prefill_enabled")
-    ) and is_oqh_checkpoint(getattr(entry, "model_path", "") or ""):
+        settings.get("a8_prefill_enabled")
+        and not reads_a8(model_path, entry.config_model_type)
+    ) or (
+        settings.get("qwen35_ane_prefill_enabled") and is_oqh_checkpoint(model_path)
+    ):
         raise HTTPException(status_code=400, detail=_OQH_PREFILL_REASON)
     if settings.get("a8_prefill_enabled"):
         if not _oq_a8_model_supported(getattr(entry, "config_model_type", "")):
@@ -4168,8 +4188,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
-                    "Muse Glimmer models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                    "Muse Glimmer and Mistral Large 5 models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4526,7 +4546,10 @@ def _feature_problem(
     if name in ("turboquant", "index_cache"):
         is_paro, reason = _paroquant_compat_for_model(info)
         return reason if is_paro else None
-    if name in ("ane_prefill", "a8_prefill") and is_oqh_checkpoint(entry.model_path):
+    if (name == "ane_prefill" and is_oqh_checkpoint(entry.model_path)) or (
+        name == "a8_prefill"
+        and not reads_a8(entry.model_path, entry.config_model_type)
+    ):
         return _OQH_PREFILL_REASON
     if name == "ane_prefill":
         try:
@@ -4538,8 +4561,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
-                "Muse Glimmer models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                "Muse Glimmer and Mistral Large 5 models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
@@ -4996,10 +5019,12 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
 
     Provides the configured host, port, and the list of user-facing
     aliases (hostnames/IPs) that the dashboard can use to render
-    selectable API URL hints.
+    selectable API URL hints. Also reports how oMLX was installed and
+    whether its MLX lacks the NAX kernels this Mac's GPU can use.
 
     Returns:
-        JSON object with ``host``, ``port``, and ``aliases``.
+        JSON object with ``host``, ``port``, ``aliases``, ``install_method``
+        and ``nax_kernels_missing``.
 
     Raises:
         HTTPException: 401 if not authenticated, 503 if server not initialized.
@@ -5021,6 +5046,8 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
         "host": global_settings.server.host,
         "port": global_settings.server.port,
         "aliases": aliases,
+        "install_method": get_install_method(),
+        "nax_kernels_missing": mlx_lacks_nax_kernels(),
     }
 
 
@@ -9046,7 +9073,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     # (folder, row name, source type) of folders of GGUF models.
     gguf_folders: list[tuple[Path, str, str]] = []
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         for subdir in sorted(model_dir.iterdir()):
             if not subdir.is_dir() or subdir.name.startswith("."):
@@ -9185,7 +9212,7 @@ async def delete_hf_model(
     model_path = None
     parent_model_dir = None
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         candidate = model_dir / model_name
         if candidate.is_dir() and _is_listed_model_folder(candidate):

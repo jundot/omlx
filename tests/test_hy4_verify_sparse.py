@@ -7,14 +7,14 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from omlx.patches.hy_v4 import verify_dispatch, verify_sparse  # noqa: E402
+from omlx.patches.hy_v4 import verify_sparse  # noqa: E402
 from omlx.patches.hy_v4.layers import Attention  # noqa: E402
 
 
 @pytest.fixture
 def fast_gpu():
-    if not mx.metal.is_available() or not verify_dispatch._supported_gpu():
-        pytest.skip("short Hy4 verify kernels require the validated MLX/Metal backend")
+    if not mx.metal.is_available():
+        pytest.skip("needs Metal")
     with mx.stream(mx.gpu):
         yield
 

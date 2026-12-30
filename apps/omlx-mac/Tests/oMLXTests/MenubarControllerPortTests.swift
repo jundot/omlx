@@ -186,7 +186,7 @@ private final class MenubarStatsURLProtocol: URLProtocol, @unchecked Sendable {
         let payload: String
         switch (url.path, scope) {
         case ("/api/status", _):
-            payload = #"{"total_prompt_tokens":99}"#
+            payload = #"{"total_prompt_tokens":99,"models_loaded":2}"#
         case ("/admin/api/activity", _):
             payload = #"""
             {
@@ -386,6 +386,7 @@ final class MenubarControllerPortTests: XCTestCase {
         await poller.refreshOnce()
 
         XCTAssertEqual(poller.sessionStats?.totalPromptTokens, 99)
+        XCTAssertEqual(poller.sessionStats?.modelsLoaded, 2)
         XCTAssertEqual(poller.liveStats?.liveActivity?.menuBarTitle, "GEN 42.1 tok/s")
         XCTAssertEqual(poller.alltimeStats?.totalRequests, 3)
         XCTAssertEqual(MenubarStatsURLProtocol.recordedActivityRequestCount(), 1)

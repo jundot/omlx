@@ -19,6 +19,7 @@ import gc
 import json
 import logging
 import time
+import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -38,6 +39,7 @@ from .engine.decision import DecisionEngine
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.splash import (
+    EXPERT_STREAM_FAMILIES,
     EXTERNAL_ENGINES,
     SplashEngine,
     SplashOptions,
@@ -74,12 +76,14 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_info
 from .model_discovery import (
+    REALTIME_VOICE_MODEL_TYPES,
     SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
     format_size,
     is_realtime_stt_model,
 )
+from .custom_kernels.nax import is_nax_available
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     InitialSettingsResult,
@@ -102,6 +106,7 @@ from .patches.inkling2.dspark import (
     load_inkling2_dspark_drafter,
 )
 from .patches.minimax_m3_dspark import bundled_dspark_path, load_minimax_dspark_drafter
+from .patches.mistral_large5.compact_estimate import compaction_saving_bytes
 from .patches.qwen35_yarn import yarn_factor
 from .prefill_helper.adapters import adapter_for_model as prefill_stage_adapter
 from .prefill_helper.lending import lending_note
@@ -350,6 +355,19 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
         generator.completion_batch_size = max(value, generator.prefill_batch_size)
     except Exception:
         logger.warning("Live decode cap update failed", exc_info=True)
+
+
+def _clear_traceback_locals(exc: BaseException) -> None:
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            if isinstance(current, AttributeError):
+                current.obj = None
+            pending += (current.__cause__, current.__context__)
 
 
 @dataclass
@@ -623,6 +641,18 @@ class EnginePool:
             else entry.estimated_size
         )
 
+    @staticmethod
+    def _mistral5_compaction_saving(
+        entry: EngineEntry, runtime_settings: object
+    ) -> int:
+        if (
+            entry.config_model_type != "mistral_large5"
+            or getattr(runtime_settings, "moe_expert_offload_enabled", False)
+            or not is_nax_available()
+        ):
+            return 0
+        return compaction_saving_bytes(entry.model_path)
+
     def _entry_runtime_resident_size(
         self,
         entry: EngineEntry,
@@ -686,6 +716,15 @@ class EnginePool:
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
             base = min(base, entry.text_only_size)
+        saved = self._mistral5_compaction_saving(entry, runtime_settings)
+        if saved:
+            if log_decision:
+                logger.info(
+                    "Expert compaction takes %s off the projected memory for %s",
+                    format_size(saved),
+                    entry.model_id,
+                )
+            base -= saved
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -1568,7 +1607,9 @@ class EnginePool:
         if (
             entry is None
             or manager is None
-            or entry.engine_type != "batched"
+            or entry.engine_type not in ("batched", "vlm")
+            or self._entry_is_diffusion_model(entry)
+            or entry.config_model_type in REALTIME_VOICE_MODEL_TYPES
             or entry.model_format == "gguf"
             or self._distributed_deployment_for_entry(entry) is not None
         ):
@@ -2616,12 +2657,20 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        if requested_context and budget < splash_memory_estimate(
-            entry.model_path,
-            target.draft_path,
-            requested_context,
-            kv_format,
-            target.binary.version,
+        splash_decides = (
+            target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
+        )
+        if (
+            requested_context
+            and not splash_decides
+            and budget
+            < splash_memory_estimate(
+                entry.model_path,
+                target.draft_path,
+                requested_context,
+                kv_format,
+                target.binary.version,
+            )
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and
@@ -2732,10 +2781,12 @@ class EnginePool:
                 f"Model '{model_id}' loaded without a usable tokenizer.",
             )
 
-    def _raise_if_lora_adapter_failed(
+    def _sync_shared_adapters(
         self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
     ) -> None:
-        settings = runtime_settings or self._settings_manager.get_settings(model_id)
+        base = self._settings_manager.get_settings(model_id)
+        engine.lora_default = base.lora_adapter or None
+        settings = runtime_settings or base
         reason = engine.lora_errors.get(settings.lora_adapter)
         if reason:
             raise ModelUnavailableError(
@@ -3004,7 +3055,7 @@ class EnginePool:
             return None
         self._validate_llm_engine_ready(model_id, entry.engine)
         if lora_adapters:
-            self._raise_if_lora_adapter_failed(model_id, entry.engine, runtime_settings)
+            self._sync_shared_adapters(model_id, entry.engine, runtime_settings)
         if entry.runtime_settings_signature is None:
             entry.runtime_settings_signature = expected
         entry.last_access = time.time()
@@ -3149,7 +3200,7 @@ class EnginePool:
                 elif entry.engine is not None:
                     self._validate_llm_engine_ready(model_id, entry.engine)
                     if lora_adapters:
-                        self._raise_if_lora_adapter_failed(
+                        self._sync_shared_adapters(
                             model_id, entry.engine, runtime_settings
                         )
                     if draft and not attached:
@@ -3219,6 +3270,9 @@ class EnginePool:
             # in-process footprint, so report why Splash cannot serve first.
             self._selected_splash_target(entry, load_settings, entry.engine_type)
             self._uses_transformers(entry, load_settings, entry.engine_type)
+            await asyncio.to_thread(
+                self._mistral5_compaction_saving, entry, load_settings
+            )
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,
@@ -3239,6 +3293,7 @@ class EnginePool:
                 soft_target = self._admission_soft_target()
                 evict_target = min(soft_target, ceiling) if soft_target > 0 else ceiling
                 evicted_any = unloaded_for_admission
+                kept_turns_released = False
                 ceiling_rechecks = 0
                 while True:
                     # Consult the tracked accumulator alongside live memory:
@@ -3256,6 +3311,13 @@ class EnginePool:
                     projected = current + admission_size
                     if projected <= evict_target:
                         break
+                    if self._failed_load_reclaim_tasks:
+                        await asyncio.wait(self._failed_load_reclaim_tasks)
+                        continue
+                    if not kept_turns_released:
+                        kept_turns_released = True
+                        if await self._release_kept_turn_caches(model_id):
+                            continue
                     victim = self._find_lru_victim()
                     if victim is not None:
                         logger.info(
@@ -3403,7 +3465,7 @@ class EnginePool:
                 loaded.runtime_settings_signature = expected_signature
             self._validate_llm_engine_ready(model_id, loaded.engine)
             if lora_adapters:
-                self._raise_if_lora_adapter_failed(
+                self._sync_shared_adapters(
                     model_id, loaded.engine, runtime_settings
                 )
             if _lease:
@@ -3543,6 +3605,13 @@ class EnginePool:
         candidates.sort()  # Sort by last_access (oldest first)
         return candidates[0][1]
 
+    def single_model_swap_pending(self, model_id: str) -> bool:
+        return self.single_model_mode and any(
+            e.engine is not None and not e.is_pinned and self._entry_is_busy(e)
+            for mid, e in self._entries.items()
+            if mid != model_id
+        )
+
     async def _unload_idle_models_except(self, model_id: str) -> list[str]:
         unloaded = []
         while (victim := self._find_lru_victim(exclude_model_id=model_id)) is not None:
@@ -3670,6 +3739,12 @@ class EnginePool:
                         or ane_release_attempted
                         or hot_cache_released
                     )
+
+                if not reclaim_attempted and await self._release_kept_turn_caches(
+                    request_id
+                ):
+                    reclaim_attempted = True
+                    continue
 
                 if not recurring and not reclaim_attempted and mx.get_cache_memory():
                     # Pooled buffers cost nothing to return, so they go first.
@@ -3909,6 +3984,25 @@ class EnginePool:
                 request_id,
             )
         return freed
+
+    async def _release_kept_turn_caches(self, requester: str) -> bool:
+        holders = [
+            model_id
+            for model_id, entry in self._entries.items()
+            if not self._entry_has_active_requests(entry)
+            and getattr(
+                self._resolve_scheduler_from_engine(entry.engine),
+                "holds_kept_turn_cache",
+                False,
+            )
+            is True
+        ]
+        for model_id in holders:
+            logger.info(
+                "Releasing the kept turn cache of '%s' for '%s'", model_id, requester
+            )
+            await self._reclaim_pooled_buffers_for_prefill(model_id, requester)
+        return bool(holders)
 
     async def _release_offload_slots_for_headroom(
         self, model_id: str, request_id: str, shortfall: int
@@ -4698,6 +4792,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
                     engine = STTEngine(model_name=entry.model_path)
@@ -4716,12 +4811,6 @@ class EnginePool:
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
                         lora_adapters=lora_adapters,
-                        lora_default=(
-                            self._settings_manager.get_settings(model_id).lora_adapter
-                            or None
-                            if lora_adapters
-                            else None
-                        ),
                     )
 
             if isinstance(engine, SplashEngine):
@@ -4747,7 +4836,7 @@ class EnginePool:
                         f"{version}; turning off Use latest transformers in Settings "
                         "> Integrations and restarting the server may fix this"
                     ) from start_error
-                if hy4_engram_on_ssd or transformers:
+                if hy4_engram_on_ssd or transformers or deployment is not None:
                     raise
                 if force_lm and entry.engine_type == "vlm":
                     # force_lm created a BatchedEngine but mlx-lm can't
@@ -4761,6 +4850,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
@@ -4774,6 +4865,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
@@ -4797,6 +4889,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
@@ -4810,6 +4904,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)

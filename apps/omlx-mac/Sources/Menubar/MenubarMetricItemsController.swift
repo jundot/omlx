@@ -14,15 +14,31 @@ final class MenubarMetricItemsController: NSObject, NSPopoverDelegate {
     private struct ItemSpec {
         let kind: MenubarMetricsStore.Kind
         let defaultsKey: String
+        let visibilityKey: String
         /// Fixed Latin tag drawn vertically in the glyph — deliberately not
         /// localized, like the rest of the menubar readout.
         let tag: String
     }
 
     private static let specs: [ItemSpec] = [
-        ItemSpec(kind: .live, defaultsKey: MenubarMetricPrefs.liveKey, tag: "LIV"),
-        ItemSpec(kind: .average, defaultsKey: MenubarMetricPrefs.averageKey, tag: "AVG"),
-        ItemSpec(kind: .alltime, defaultsKey: MenubarMetricPrefs.alltimeKey, tag: "ALL"),
+        ItemSpec(
+            kind: .live,
+            defaultsKey: MenubarMetricPrefs.liveKey,
+            visibilityKey: MenubarMetricPrefs.liveVisibilityKey,
+            tag: "LIV"
+        ),
+        ItemSpec(
+            kind: .average,
+            defaultsKey: MenubarMetricPrefs.averageKey,
+            visibilityKey: MenubarMetricPrefs.averageVisibilityKey,
+            tag: "AVG"
+        ),
+        ItemSpec(
+            kind: .alltime,
+            defaultsKey: MenubarMetricPrefs.alltimeKey,
+            visibilityKey: MenubarMetricPrefs.alltimeVisibilityKey,
+            tag: "ALL"
+        ),
     ]
 
     private struct ItemEntry {
@@ -33,6 +49,7 @@ final class MenubarMetricItemsController: NSObject, NSPopoverDelegate {
 
     private var entries: [MenubarMetricsStore.Kind: ItemEntry] = [:]
     private let store: MenubarMetricsStore
+    private let serverIsRunning: () -> Bool
     private let openAppearanceSettings: () -> Void
     private let openDashboard: () -> Void
     /// Set by MenubarController to close the other controller's popovers so
@@ -41,22 +58,26 @@ final class MenubarMetricItemsController: NSObject, NSPopoverDelegate {
 
     init(
         store: MenubarMetricsStore,
+        serverIsRunning: @escaping () -> Bool,
         openAppearanceSettings: @escaping () -> Void,
         openDashboard: @escaping () -> Void
     ) {
         self.store = store
+        self.serverIsRunning = serverIsRunning
         self.openAppearanceSettings = openAppearanceSettings
         self.openDashboard = openDashboard
         super.init()
     }
 
-    /// Reconciles status items with the Appearance toggles and refreshes
+    /// Reconciles status items with the Appearance menus and refreshes
     /// their glyphs. Called on every poller tick, on UserDefaults changes,
     /// and on server-state transitions; cheap and idempotent when nothing
     /// changed.
     func sync() {
         for spec in Self.specs {
-            guard UserDefaults.standard.bool(forKey: spec.defaultsKey) else {
+            let isShown = MenubarMetricPrefs.visibility(forKey: spec.visibilityKey)
+                .isShown(serverRunning: serverIsRunning(), modelLoaded: store.modelIsLoaded)
+            guard UserDefaults.standard.bool(forKey: spec.defaultsKey), isShown else {
                 if let entry = entries.removeValue(forKey: spec.kind) {
                     entry.popover.performClose(nil)
                     NSStatusBar.system.removeStatusItem(entry.item)

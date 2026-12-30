@@ -248,6 +248,12 @@ def _unsupported_repo_reason(model_info) -> str | None:
     base = [base] if isinstance(base, str) else list(base)
     mlx = next((name for name in base if name.startswith("mlx-community/")), None)
     instead = mlx or "an MLX or GGUF checkpoint of the model"
+    names = {sibling.rfilename for sibling in model_info.siblings or ()}
+    if "manifest.json" not in names:
+        return (
+            "This is a native-format Splash checkpoint, which oMLX cannot load "
+            f"yet. Download {instead} instead."
+        )
     return (
         "This is a Splash package, a prebuilt format Splash stopped loading in "
         f"1.3.1. Download {instead} instead."

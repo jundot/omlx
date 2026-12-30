@@ -107,6 +107,11 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         """Get the processor/tokenizer."""
         return self._model.processor if self._model else None
 
+    @property
+    def prompts(self) -> dict[str, str]:
+        """Named prompts the loaded model ships, empty when not loaded."""
+        return self._model.prompts if self._model else {}
+
     def max_input_tokens(self, max_length: int | None = None) -> int | None:
         """Per-input token limit ``embed(max_length=...)`` applies, if loaded."""
         return self._model.effective_max_length(max_length) if self._model else None
@@ -166,6 +171,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         max_length: int | None = None,
         padding: bool = True,
         truncation: bool = True,
+        prompt: str | None = None,
     ) -> EmbeddingOutput:
         """
         Generate embeddings for input texts.
@@ -176,6 +182,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                 model resolves its configured limit.
             padding: Whether to pad shorter sequences
             truncation: Whether to truncate longer sequences
+            prompt: Instruction for every input (see MLXEmbeddingModel.embed)
 
         Returns:
             EmbeddingOutput with embeddings and token count
@@ -226,6 +233,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                             max_length=max_length,
                             padding=padding,
                             truncation=truncation,
+                            prompt=prompt,
                         )
                     finally:
                         if not self._transformers:

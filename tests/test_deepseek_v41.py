@@ -21,7 +21,7 @@ from transformers import PreTrainedTokenizerFast
 from omlx import oq
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
-from omlx.patches.deepseek_v41 import encoding
+from omlx.patches.deepseek_v41 import decode_nax, encoding, loading
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
@@ -553,13 +553,29 @@ def test_cache_handler_restores_type_and_continuation():
     )
 
 
-def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch):
+_ENGRAM = dict(
+    engram_layer_ids=(1, 3),
+    engram_num_embeddings=(72, 204),
+    engram_vocab_size=5,
+    engram_max_ngram_size=4,
+    engram_n_heads=2,
+    engram_head_dim=32,
+    engram_compressed_vocab_size=64,
+)
+
+
+@pytest.mark.parametrize("length,ngrams", [(32, {}), (80, _ENGRAM)])
+def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch, length, ngrams):
     model = Model(
-        tiny(n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6)
+        tiny(
+            n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6, **ngrams
+        )
     )
     load_reference_weights(model)
+    if ngrams:
+        model.language_model.set_token_map(np.arange(64))
     model.set_dtype(mx.bfloat16)
-    tokens = (mx.arange(64).reshape(2, 32) * 7 % 60 + 1).astype(mx.int32)
+    tokens = (mx.arange(2 * length).reshape(2, length) * 7 % 60 + 1).astype(mx.int32)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
     before = model.language_model(tokens[:1])
     config = {"model_type": "deepseek_v41", "n_routed_experts": 8}
@@ -572,6 +588,25 @@ def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch):
     assert all(np.isfinite(v) and v > 0 for v in scores.values())
     assert any(v > 0 for v in config["_oq_routed_sensitivity_map"].values())
     assert mx.array_equal(model.language_model(tokens[:1]), before).item()
+
+
+def test_sensitivity_backward_runs_on_a_model_loaded_beside_tensor_units(tmp_path, monkeypatch):
+    source, _ = write_checkpoint(tmp_path, vision=False, vocab_size=4096, dim=64, moe_inter_dim=64)
+    weights = mx.load(str(source / "model.safetensors"))
+    weights["head.weight"] = weights["head.weight"].astype(mx.bfloat16)
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    with monkeypatch.context() as units:
+        units.setattr(loading, "is_nax_available", lambda: True)
+        units.setattr(decode_nax, "nax_enabled", lambda: True)
+        model, processor = loading.load(source)
+    tokens = (mx.arange(64).reshape(2, 32) % 60 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    try:
+        config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
+        scores = oq._measure_sensitivity_from_model(model, processor.tokenizer, config, 2.5)
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+    finally:
+        model.close()
 
 
 def write_checkpoint(tmp_path, vision=True, **config_overrides):
@@ -1022,24 +1057,30 @@ def test_prefill_engram_dedupe_matches_undeduped(monkeypatch):
     np.testing.assert_array_equal(actual[:, 1], h[:, 1])
 
 
-async def _run_vlm_engine(tmp_path):
+async def _run_vlm_engine(tmp_path, hot_cache_only):
     import asyncio
 
     from PIL import Image
 
     from omlx.engine.vlm import VLMBatchedEngine
     from omlx.patches.deepseek_v41.convert import convert
-    from omlx.scheduler import SchedulerConfig
+    from omlx.settings import CacheSettings, GlobalSettings
 
     source, _ = write_checkpoint(tmp_path)
     target = tmp_path / "mlx"
     # The engine passes source and converted checkpoints to the same load().
     # Conversion also runs the source weight reader.
     convert(source, target)
+    settings = GlobalSettings(
+        base_path=tmp_path,
+        cache=CacheSettings(hot_cache_only=hot_cache_only, hot_cache_max_size="64MB"),
+    )
+    scheduler_config = settings.to_scheduler_config()
+    scheduler_config.prefill_step_size = 4
     engine = VLMBatchedEngine(
         str(target),
         enable_thinking=False,
-        scheduler_config=SchedulerConfig(prefill_step_size=4),
+        scheduler_config=scheduler_config,
     )
     try:
         await engine.start()
@@ -1077,8 +1118,20 @@ async def _run_vlm_engine(tmp_path):
         ):
             outputs.append(chunk)
         assert outputs and outputs[-1].finished
+        # V4.1 assembles image embeddings directly, so exercise the shared
+        # feature cache created at startup with a representative MLX tensor.
+        cache = engine._vision_cache
+        features = mx.ones((4, 32))
+        cache.put("test-image", str(target), features)
+        assert mx.array_equal(cache.get("test-image", str(target)), features).item()
     finally:
         await engine.stop()
+
+    vision_cache_dir = tmp_path / "cache" / "vision_features"
+    if hot_cache_only:
+        assert not vision_cache_dir.exists()
+    else:
+        assert len(list(vision_cache_dir.rglob("*.safetensors"))) == 1
 
 
 def raw_safetensors(path, tensors):
@@ -1156,7 +1209,8 @@ def test_quantized_conversion_and_loaded_projection(tmp_path):
     model.close()
 
 
-def test_real_vlm_engine_text_and_images(tmp_path):
+@pytest.mark.parametrize("hot_cache_only", [False, True], ids=["ssd", "hot-only"])
+def test_real_vlm_engine_text_and_images(tmp_path, hot_cache_only):
     import subprocess
 
     script = """
@@ -1167,7 +1221,9 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import test_deepseek_v41 as t
 
-asyncio.run(asyncio.wait_for(t._run_vlm_engine(Path(sys.argv[2])), timeout=60))
+asyncio.run(asyncio.wait_for(
+    t._run_vlm_engine(Path(sys.argv[2]), sys.argv[3] == "hot-only"), timeout=60
+))
 """
     # Engine startup installs process-wide Metal routes. Keep those real hooks
     # in a subprocess so unrelated estimator unit tests retain their fixtures.
@@ -1178,6 +1234,7 @@ asyncio.run(asyncio.wait_for(t._run_vlm_engine(Path(sys.argv[2])), timeout=60))
             script,
             str(Path(__file__).parent),
             str(tmp_path),
+            "hot-only" if hot_cache_only else "ssd",
         ],
         capture_output=True,
         text=True,
@@ -1520,17 +1577,6 @@ def run_two_ranks(tmp_path, script, *args):
 @pytest.mark.slow
 def test_pipelined_forward_matches_single_process(tmp_path):
     run_two_ranks(tmp_path, _PIPELINE_RANK, Path(__file__).parent)
-
-
-_ENGRAM = dict(
-    engram_layer_ids=(1, 3),
-    engram_num_embeddings=(72, 204),
-    engram_vocab_size=5,
-    engram_max_ngram_size=4,
-    engram_n_heads=2,
-    engram_head_dim=32,
-    engram_compressed_vocab_size=64,
-)
 
 
 def test_cluster_stage_loads_only_its_text_weights(tmp_path):

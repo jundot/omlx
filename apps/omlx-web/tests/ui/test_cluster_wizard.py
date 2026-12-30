@@ -231,7 +231,7 @@ def test_version_mismatch_banner_is_actionable_and_keeps_the_device():
 
     assert "data-cluster-version-mismatch" in template
     assert "cluster.version_mismatch.title" in template
-    assert "brew upgrade omlx" in template
+    assert "brew upgrade jundot/omlx/omlx" in template
     assert "versionMismatches()" in javascript
     # The banner compares peer vs self versions and names both.
     assert "device.version !== self.version" in javascript

@@ -4465,7 +4465,9 @@ def extract_thinking_outside_calls(
     return thinking.replace(_MASKED_LT, "<"), content.replace(_MASKED_LT, "<")
 
 
-def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
+def convert_tools_for_template(
+    tools: Optional[List], *, keep_strict: bool = False
+) -> Optional[List[dict]]:
     """
     Convert OpenAI tools format to format expected by tokenizer.apply_chat_template.
 
@@ -4477,6 +4479,7 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
 
     Args:
         tools: List of ToolDefinition objects or dicts in OpenAI format
+        keep_strict: Keep function.strict for an engine that enforces it
 
     Returns:
         List of tool definitions in template format, or None if no tools
@@ -4497,12 +4500,14 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
         if tool_type == "function" and tool_func:
             # Handle function as dict or Pydantic model
             if isinstance(tool_func, dict):
+                strict = tool_func.get("strict")
                 func_name = tool_func.get("name", "")
                 func_desc = tool_func.get("description", "")
                 func_params = tool_func.get(
                     "parameters", {"type": "object", "properties": {}}
                 )
             else:
+                strict = getattr(tool_func, "strict", None)
                 func_name = getattr(tool_func, "name", "")
                 func_desc = getattr(tool_func, "description", "")
                 func_params = getattr(
@@ -4517,6 +4522,11 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
                     "type": "function",
                     "function": {
                         "name": func_name,
+                        **(
+                            {"strict": strict}
+                            if keep_strict and isinstance(strict, bool)
+                            else {}
+                        ),
                         "description": _template_safe_description(func_desc),
                         "parameters": _copy_schema_with_template_defaults(
                             func_params, is_schema=False

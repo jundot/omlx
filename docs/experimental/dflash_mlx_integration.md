@@ -15,6 +15,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 | Qwen3.8 Flash Next (`qwen4_exp`) | VLM | concurrent rows with incoai/Qwen3.8-Flash-Next-DFlash2 |
 | Qwen3, Qwen3-MoE (`qwen3`, `qwen3_moe`) | text | single row |
 | Laguna (`laguna`) | text | single row |
+| Nanbeige4.3-3B (`nanbeige`) | text | single row with Nanbeige/Nanbeige4.3-3B-Dflash2 |
 | MiMo V2 (`mimo_v2`, `mimo_v2_flash`) | text | single row |
 | GLM-5.3 (`glm5_next`) | VLM | concurrent rows, block of at most 8 |
 | Gemma 4 (`gemma4`, `gemma4_unified`) | VLM | single row |
@@ -53,7 +54,7 @@ Removed with the external engine: the dflash-mlx L1/L2 prefix caches (`dflash_in
 | `omlx/speculative/dflash/drafter.py` | `DFlashDrafter`: per-row context rings, cohorts, predraft, prefix-hit restore. |
 | `omlx/speculative/dflash/variants.py` | Per-checkpoint pieces of the draft forward (Laguna fused QKV, gate and per-capture norms; Muse encoder; MiMo mask embedding; partial RoPE). |
 | `omlx/speculative/dflash/selection.py`, `kernels.py` | Proposal sampling, the DFlash2 candidate selector and its Metal kernels. |
-| `omlx/patches/mlx_lm_mtp/` | Lightning MTP verify, acceptance, rollback and depth controllers; `drafter_target.py` adds captures and rollback to plain-attention targets (Qwen3, Laguna, MiMo V2, Muse Glimmer). |
+| `omlx/patches/mlx_lm_mtp/` | Lightning MTP verify, acceptance, rollback and depth controllers; `drafter_target.py` adds captures and rollback to plain-attention targets (Qwen3, Laguna, Nanbeige, MiMo V2, Muse Glimmer). |
 | `omlx/patches/mlx_vlm_mtp/*_vlm_runtime.py` | Captures for Qwen3.5, GLM-5.3 and Gemma 4 VLM targets. |
 | `omlx/scheduler.py` | Prefill capture and seeding (`_dflash_prefill_capture`, `_dflash_seed_prefill`). |
 | `omlx/engine_pool.py` | Gate, drafter load after engine start, memory estimate. |
