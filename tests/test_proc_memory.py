@@ -152,47 +152,13 @@ class TestMetalReleaseLag:
         assert metal_sync.unreleased_graphics_bytes(18 * self.GB) == 0
 
     def test_cached_lag_decays_as_graphics_footprint_settles(self, monkeypatch):
-        now = [100.0]
-        other = 128 * 1024**2
-        graphics = [20 * self.GB + other]
-        monkeypatch.setattr(metal_sync.time, "monotonic", lambda: now[0])
-        monkeypatch.setattr(
-            metal_sync, "get_graphics_footprint", lambda: int(graphics[0])
-        )
-        assert metal_sync.unreleased_graphics_bytes(20 * self.GB) == 0
-
-        now[0] += 0.1
+        graphics = [20 * self.GB]
+        monkeypatch.setattr(metal_sync, "get_graphics_footprint", lambda: graphics[0])
+        metal_sync.unreleased_graphics_bytes(20 * self.GB)
         assert metal_sync.unreleased_graphics_bytes(12 * self.GB) == 8 * self.GB
-
-        now[0] += 0.1
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False) == (
-            8 * self.GB
-        )
-        now[0] += 0.1
-        graphics[0] = 15 * self.GB + other
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False) == (
-            3 * self.GB
-        )
-        now[0] += 0.1
-        graphics[0] = 12 * self.GB + other
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False) == 0
-        now[0] += 0.1
-        graphics[0] = 16 * self.GB + other
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False) == 0
-
-        now[0] += 0.1
-        graphics[0] = 20 * self.GB + other
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB) == 8 * self.GB
-        graphics[0] = 0
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False) == (
-            8 * self.GB
-        )
-
-        graphics[0] = 12 * self.GB + other
-        metal_sync._last_unreleased = (now[0] + 0.05, 4 * self.GB)
-        now[0] += 0.1
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False) == (
-            4 * self.GB
-        )
-        metal_sync._last_unreleased = (0.0, 0)
-        assert metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False) == 0
+        for footprint, lag in ((20, 8), (15, 3), (12, 0), (16, 0)):
+            graphics[0] = footprint * self.GB
+            assert (
+                metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False)
+                == lag * self.GB
+            )

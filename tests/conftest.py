@@ -587,10 +587,8 @@ def _hermetic_metal_release_accounting(monkeypatch):
     metal_sync = sys.modules.get("omlx.utils.metal_sync")
     if metal_sync is not None:
         metal_sync._residuals.clear()
-        metal_sync._last_unreleased = (0.0, 0)
-        metal_sync._last_unreleased_floor = (0.0, 0)
+        metal_sync._last_unreleased = (0.0, 0, 0)
     yield
     if metal_sync is not None:
         metal_sync._residuals.clear()
-        metal_sync._last_unreleased = (0.0, 0)
-        metal_sync._last_unreleased_floor = (0.0, 0)
+        metal_sync._last_unreleased = (0.0, 0, 0)
