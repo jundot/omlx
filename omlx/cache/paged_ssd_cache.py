@@ -422,8 +422,25 @@ def _yarn_revision(modules: list[Any]) -> str | None:
     return None
 
 
-def numerics_revision_for_model(model: Any) -> str | None:
-    """Return the numerics revision of a loaded model, or None."""
+def weights_revision(model_path: str) -> str | None:
+    root = Path(model_path)
+    candidates = [*root.glob("*.safetensors"), root / "config.json"]
+    files = sorted(file for file in candidates if file.is_file())
+    if not files:
+        return None
+    digest = hashlib.blake2b(digest_size=8)
+    for file in files:
+        info = file.stat()
+        digest.update(f"{file.name}\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
+    return digest.hexdigest()
+
+
+def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
+    """Return the numerics revision of a loaded model, or None.
+
+    ``model_path`` is the folder the model was loaded from. Replacing the
+    weights or the config in it changes the revision.
+    """
     modules = getattr(model, "modules", None)
     if not callable(modules):
         return None
@@ -476,6 +493,8 @@ def numerics_revision_for_model(model: Any) -> str | None:
         revisions.add("a8-prefill-1")
     if any(getattr(module, "kv_affine8", False) for module in modules):
         revisions.add("kv-affine8-1")
+    if model_path and (weights := weights_revision(model_path)):
+        revisions.add(f"weights-{weights}")
     return ",".join(sorted(revisions)) or None
 
 
