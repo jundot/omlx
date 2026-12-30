@@ -57,7 +57,6 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
-from . import settings
 from .affine4 import Affine4KVCache
 from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
@@ -2845,14 +2844,10 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
-        self._mistral_offload_step = 0
-        if (
+        self._groups_offloaded_experts = (
             self.config.moe_offload_active
             and getattr(model, "model_type", None) == "mistral_large5"
-            and settings.get_system_memory() >= 64 * 1024**3
-            and nax.is_nax_available()
-        ):
-            self._mistral_offload_step = 8192
+        )
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -3896,10 +3891,8 @@ class Scheduler:
             arrays_floor=max(
                 self._qwen35_prefill_floor,
                 self._qwen4_wide_prefill_step,
-                self._mistral_offload_step if self.config.prefill_speed_priority else 0,
             ),
         )
-        self._mistral_offload_step = min(self._mistral_offload_step, block_size)
         if block_size != self.config.paged_cache_block_size:
             logger.info(
                 "Paged cache block_size=%s set to %s for the model's cache layers",
@@ -4002,7 +3995,7 @@ class Scheduler:
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
             if model_type == "mistral_large5":
-                wide = nax.is_nax_available() and not self.config.moe_offload_active
+                wide = self.config.moe_offload_active or nax.is_nax_available()
                 return _MISTRAL5_WIDE_PREFILL_STEP if wide else 0
             if not is_qwen4_exp_model_type(model_type):
                 return 0
@@ -7075,7 +7068,7 @@ class Scheduler:
             kwargs["logits_to_keep"] = 1
         elif self._supports_skip_lm_head():
             kwargs["skip_lm_head"] = True
-        if self._mistral_offload_step and n > self.config.prefill_step_size:
+        if self._groups_offloaded_experts and n > self.config.prefill_step_size:
             kwargs["expert_batch_step"] = self.config.prefill_step_size
         return kwargs
 
@@ -7541,8 +7534,6 @@ class Scheduler:
             floor = getattr(self, "_qwen35_prefill_floor", 0)
             if floor and size < floor:
                 size = floor
-            if self._mistral_offload_step and self._prefill_speed_priority:
-                size = max(size, self._mistral_offload_step)
             wide = getattr(self, "_qwen4_wide_prefill_step", 0)
             if wide and (
                 processed_tokens > 0 or getattr(self, "_qwen4_wide_first_chunk", False)
