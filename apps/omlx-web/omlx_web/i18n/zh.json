@@ -103,7 +103,6 @@
   "status.runtime_cache.tier_ssd": "SSD 缓存",
   "status.runtime_cache.clear_memory_tooltip": "清除 RAM 缓存",
   "status.runtime_cache.clear_memory_confirm": "清除 RAM 缓存？",
-  "status.runtime_cache.clear_model": "清除",
   "status.runtime_cache.kept_badge": "已保留（已卸载）",
   "status.runtime_cache.entries_evictions": "{entries} 个条目 · {evictions} 次淘汰",
   "status.runtime_cache.active_base_path": "活动 base_path",

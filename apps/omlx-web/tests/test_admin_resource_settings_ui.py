@@ -120,7 +120,6 @@ HOT_CACHE_I18N_KEYS = {
     "settings.resource.hot_cache_mode_hint",
     "settings.resource.hot_cache_mode_per_model",
     "settings.resource.hot_cache_mode_shared",
-    "status.runtime_cache.clear_model",
     "status.runtime_cache.entries_evictions",
     "status.runtime_cache.kept_badge",
 }

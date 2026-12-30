@@ -44076,31 +44076,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hot-Cache-Limit"
+            "value" : "Hot-Cache-Größe"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hot Cache Limit"
+            "value" : "Hot Cache Size"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Limite cache hot"
+            "value" : "Dimensione cache hot"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Лимит горячего кэша"
+            "value" : "Размер горячего кэша"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "热缓存限制"
+            "value" : "热缓存大小"
           }
         }
       }
@@ -49162,42 +49162,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "服务器启动时此目录不可用，因此 SSD 缓存已关闭。请重新连接驱动器后重启服务器。"
-          }
-        }
-      }
-    },
-    "status.runtime_cache.clear_model" : {
-      "comment" : "Destructive button to clear one model's in-memory KV cache",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Leeren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Clear"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Svuota"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Очистить"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "清除"
           }
         }
       }

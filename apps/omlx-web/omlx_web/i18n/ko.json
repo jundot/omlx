@@ -103,7 +103,6 @@
   "status.runtime_cache.tier_ssd": "SSD",
   "status.runtime_cache.clear_memory_tooltip": "Clear memory cache",
   "status.runtime_cache.clear_memory_confirm": "Clear memory cache?",
-  "status.runtime_cache.clear_model": "지우기",
   "status.runtime_cache.kept_badge": "유지됨 (언로드됨)",
   "status.runtime_cache.entries_evictions": "항목 {entries} · 제거 {evictions}",
   "status.runtime_cache.active_base_path": "Active base_path",

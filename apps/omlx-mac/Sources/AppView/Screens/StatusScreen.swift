@@ -203,6 +203,10 @@ private struct ModelHotCacheRow: View {
     let model: StatsDTO.ModelCacheDTO
     let onClear: () -> Void
 
+    static let clearLabel = String(localized: "status.runtime_cache.clear_hot",
+                                   defaultValue: "Clear Memory Cache",
+                                   comment: "Destructive button to clear the in-memory KV cache")
+
     var body: some View {
         let used = model.hotCacheSizeBytes ?? 0
         let limit = model.hotCacheMaxBytes ?? 0
@@ -213,12 +217,13 @@ private struct ModelHotCacheRow: View {
                 Text("\(formatByteCount(used)) / \(formatByteCount(limit))")
                     .font(.omlxMono(DesignTokens.FontSize.callout))
                     .frame(minWidth: 160, alignment: .trailing)
-                Button(String(localized: "status.runtime_cache.clear_model",
-                              defaultValue: "Clear",
-                              comment: "Destructive button to clear one model's in-memory KV cache"),
-                       action: onClear)
-                    .buttonStyle(.omlx(.destructive, size: .small))
-                    .disabled((model.hotCacheEntries ?? 0) == 0)
+                Button(action: onClear) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.omlx(.plain, size: .small))
+                .help(Self.clearLabel)
+                .disabled((model.hotCacheEntries ?? 0) == 0)
             }
         }
     }
@@ -309,10 +314,7 @@ private struct RuntimeCacheSection: View {
                 HStack(spacing: 8) {
                     Spacer()
                     if hotTierEnabled {
-                        Button(String(localized: "status.runtime_cache.clear_hot",
-                                      defaultValue: "Clear Memory Cache",
-                                      comment: "Destructive button to clear the in-memory KV cache"),
-                               action: { onClearHotTap(nil) })
+                        Button(ModelHotCacheRow.clearLabel, action: { onClearHotTap(nil) })
                             .buttonStyle(.omlx(.destructive, size: .small))
                             .disabled((cache?.hotCacheEntries ?? 0) == 0)
                     }

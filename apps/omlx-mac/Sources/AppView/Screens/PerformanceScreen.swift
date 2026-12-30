@@ -371,9 +371,8 @@ private struct CacheSection: View {
                                  defaultValue: "Per Model gives each model its own hot cache, so one model cannot evict another's. Changing this unloads all models.",
                                  comment: "Sublabel for the hot cache mode picker")
             ) {
-                Popup(
+                Segmented(
                     selection: $vm.hotCacheMode,
-                    width: .controlMedium,
                     options: [
                         ("shared",
                          String(localized: "performance.cache.hot_mode.shared",

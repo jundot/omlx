@@ -103,7 +103,6 @@
   "status.runtime_cache.tier_ssd": "SSD",
   "status.runtime_cache.clear_memory_tooltip": "Svuota la cache in memoria",
   "status.runtime_cache.clear_memory_confirm": "Svuotare la cache in memoria?",
-  "status.runtime_cache.clear_model": "Svuota",
   "status.runtime_cache.kept_badge": "Conservata (scaricato)",
   "status.runtime_cache.entries_evictions": "Voci: {entries} · Rimozioni: {evictions}",
   "status.runtime_cache.active_base_path": "base_path attivo",

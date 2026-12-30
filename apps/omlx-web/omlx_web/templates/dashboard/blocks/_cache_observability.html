@@ -205,10 +205,11 @@
                     <span class="text-neutral-400 tabular-nums sm:text-right"
                           x-text="window.t('status.runtime_cache.entries_evictions').replace('{entries}', formatNumber(m.hot_cache_entries)).replace('{evictions}', formatNumber(m.hot_cache_evictions))"></span>
                     <button :class="confirmClearHotCacheModel === m.id && 'hidden sm:block sm:invisible'"
-                            :disabled="m.hot_cache_entries === 0"
+                            x-show="m.hot_cache_entries > 0"
                             @click="confirmClearHotCacheModel = m.id"
-                            class="ml-auto px-2.5 py-1 font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all disabled:opacity-40 disabled:cursor-not-allowed">
-                        {{ t('status.runtime_cache.clear_model') }}
+                            class="ml-auto p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
+                            title="{{ t('status.runtime_cache.clear_memory_tooltip') }}">
+                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                     </button>
                     <div x-show="confirmClearHotCacheModel === m.id" class="flex items-center justify-end gap-1.5 w-full sm:col-span-full">
                         <span class="text-red-600">{{ t('status.runtime_cache.clear_memory_confirm') }}</span>

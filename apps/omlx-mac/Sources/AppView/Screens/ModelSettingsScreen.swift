@@ -1818,7 +1818,7 @@ private struct MemorySavingSection: View {
         ListGroup {
             if vm.hotCacheIsPerModel {
                 Row(label: String(localized: "settings.memory.hot_cache_limit.label",
-                                  defaultValue: "Hot Cache Limit",
+                                  defaultValue: "Hot Cache Size",
                                   comment: "Row label for the per-model hot cache limit field"),
                     sublabel: String(localized: "settings.memory.hot_cache_limit.sub",
                                      defaultValue: "Memory for this model's cached prefixes. Empty = the global default, 0 = off.",
