@@ -48,6 +48,7 @@ from omlx.patches.mlx_lm_mtp import batch_generator as bg
 from omlx.patches.mlx_lm_mtp import (
     batched_head,
     cache_rollback,
+    context_copy,
     draft_tree,
     fused_batch,
     packed_rows,
@@ -8925,8 +8926,6 @@ def test_min_p_draft_reports_the_cut_distribution_it_drew_from():
 
 
 def test_context_copy_copies_json_escaped_line_numbered_tool_text():
-    from omlx.patches.mlx_lm_mtp import context_copy
-
     class CharTokenizer:
         def decode(self, ids):
             return "".join(map(chr, ids))
@@ -8937,12 +8936,11 @@ def test_context_copy_copies_json_escaped_line_numbered_tool_text():
     source = "".join(f'def f{i}(x):\n    return "value {i}" + x\n' for i in range(12))
     numbered = "\n".join(f"{n}|{line}" for n, line in enumerate(source.split("\n"), 1))
     history = list(map(ord, json.dumps({"content": numbered}) + "\nWrite it back:\n"))
-    written = list(map(ord, 'def f3(x):\n    return "va'))
+    written = list(map(ord, "def f3(x):\n    return "))
+    quoted = list(map(ord, '"va'))
 
-    with_text = context_copy.ContextCopy(tokenizer=CharTokenizer())
-    with_text.extend(history, written)
-    tokens_only = context_copy.ContextCopy()
-    tokens_only.extend(history, written)
-
-    assert with_text.propose(7) == list(map(ord, 'lue 3" '))
-    assert tokens_only.propose(7) == []
+    copier = context_copy.ContextCopy(tokenizer=CharTokenizer())
+    copier.extend(history, written)
+    assert copier.propose(7) == []
+    assert copier.extend(history + written, quoted)
+    assert copier.propose(7) == list(map(ord, 'lue 3" '))

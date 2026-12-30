@@ -49,6 +49,8 @@ _MIN_COPY = 2
 _CANDIDATES = 32
 _MISSES_BEFORE_QUIET = 4
 _QUIET_CYCLES = 8
+_TEXT_MATCH = 8
+_TEXT_BLOCK = 8192
 # Token ids fit in 20 bits (Qwen vocabularies are ~250K), so a 3-gram packs
 # into one int.
 _KEY_BITS = 20
@@ -59,16 +61,12 @@ def _key(a: int, b: int, c: int) -> int:
 
 
 def _index(ids: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
-    if len(ids) < 3:
-        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
     t = np.asarray(ids, dtype=np.int64)
     keys = (t[:-2] << (2 * _KEY_BITS)) | (t[1:-1] << _KEY_BITS) | t[2:]
     order = np.argsort(keys, kind="stable")
     return keys[order], order + 2
 
 
-# Agent tools return file text JSON-escaped and with line numbers ("12|code",
-# "    12\tcode"), which the model never writes back token for token.
 _JSON_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
 _JSON_ESCAPED = {
     '"': '"',
@@ -80,8 +78,7 @@ _JSON_ESCAPED = {
     "r": "\r",
     "t": "\t",
 }
-_LINE_NUMBER = re.compile(r"(?m)^ *\d+[|\t]")
-_MIN_TOOL_TEXT_EDITS = 16
+_LINE_NUMBER = re.compile(r"(?m)^ *\d+(?:[|\t]|: | \| )")
 
 
 def _unescape(match: re.Match[str]) -> str:
@@ -90,14 +87,6 @@ def _unescape(match: re.Match[str]) -> str:
         return _JSON_ESCAPED[code]
     point = int(code[1:], 16)
     return match.group(0) if 0xD800 <= point <= 0xDFFF else chr(point)
-
-
-def tool_text(text: str) -> str | None:
-    """``text`` with JSON string escapes undone and line numbers dropped, or
-    None when it holds too few of either to be worth a second index."""
-    unescaped, escapes = _JSON_ESCAPE.subn(_unescape, text)
-    plain, numbers = _LINE_NUMBER.subn("", unescaped)
-    return plain if escapes + numbers >= _MIN_TOOL_TEXT_EDITS else None
 
 
 class ContextCopy:
@@ -119,9 +108,6 @@ class ContextCopy:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1).
 
         ``block``: tokens of the drafter's block, which a narrow copy fills.
-
-        ``tokenizer`` (``decode``/``encode``) adds the prompt's tool text, with
-        JSON escapes and line numbers removed, as a second copy source.
         """
         self._wide_window = wide_window
         self._narrow_copy = block or _NARROW_COPY
@@ -137,37 +123,35 @@ class ContextCopy:
         self._quiet = 0
         self._whole_copies = 0
         self._tokenizer = tokenizer
-        self._text_source: tuple[int, int, int] | None = None
         self._text_ids: list[int] = []
         self._text_keys, self._text_ends = _index(())
+        self._text_blocks: set[int] = set()
+        self._text_block: int | None = None
 
     @property
     def wide_window(self) -> bool:
         return self._wide_window
 
-    def _index_tool_text(self, history: Sequence[int]) -> None:
-        # A rebuild after a fallback keeps the prompt; index its text once.
-        source = self._text_source
-        if (
-            source
-            and len(history) >= source[0]
-            and source == (source[0], history[0], history[source[0] - 1])
-        ):
-            return
-        self._text_source = (len(history), history[0], history[-1])
-        text = tool_text(self._tokenizer.decode(list(history)))
-        self._text_ids = list(self._tokenizer.encode(text)) if text else []
-        self._text_keys, self._text_ends = _index(self._text_ids)
-
     def _rebuild(self, history: Sequence[int]) -> None:
         self._ids = list(history)
         self._recent = {}
         self._sorted_keys, self._sorted_ends = _index(history)
-        if self._tokenizer is not None and len(history) >= 3:
-            self._index_tool_text(history)
+
+    def _index_tool_text(self) -> bool:
+        block, self._text_block = self._text_block, None
+        if block is None:
+            return False
+        self._text_blocks.add(block)
+        start = block * _TEXT_BLOCK
+        text = self._tokenizer.decode(self._ids[start : start + _TEXT_BLOCK])
+        plain = _LINE_NUMBER.sub("", _JSON_ESCAPE.sub(_unescape, text))
+        if plain != text:
+            self._text_ids += self._tokenizer.encode(plain)
+            self._text_keys, self._text_ends = _index(self._text_ids)
+        return True
 
     def extend(self, history: Sequence[int], committed: Sequence[int]) -> bool:
-        """Index ``history + committed``; True when the index was rebuilt.
+        """Index ``history + committed``; True after one-off index work.
 
         ``history`` is the request's token list before this cycle's emits.
         The index normally already holds exactly it (the previous cycle
@@ -181,6 +165,7 @@ class ContextCopy:
         if rebuilt:
             self._rebuild(history)
             ids = self._ids
+        indexed = self._index_tool_text()
         recent = self._recent
         for token in [*history[len(ids) :], *committed]:
             ids.append(token)
@@ -192,7 +177,7 @@ class ContextCopy:
                     recent[key] = [end]
                 else:
                     bucket.append(end)
-        return bool(rebuilt)
+        return indexed or bool(rebuilt)
 
     def propose(self, limit: int, wide_limit: int | None = None) -> List[int]:
         """Tokens that followed the longest earlier match of the tail.
@@ -228,12 +213,18 @@ class ContextCopy:
                 best_end, best_len = end, length
                 if length == _MAX_MATCH:
                     break
+        if self._tokenizer is not None and _TEXT_MATCH <= best_len < _MAX_MATCH:
+            block = best_end // _TEXT_BLOCK
+            if block not in self._text_blocks:
+                self._text_block = block
         if best_len < _MAX_MATCH and self._text_ids:
             text_ids = self._text_ids
             lo = int(np.searchsorted(self._text_keys, key, "left"))
             hi = int(np.searchsorted(self._text_keys, key, "right"))
-            text_ends = self._text_ends[max(lo, hi - _CANDIDATES) : hi]
-            for end in reversed(text_ends.tolist()):
+            ends = self._text_ends[max(lo, hi - _CANDIDATES) : hi].tolist()
+            for end in reversed(ends):
+                if end + self._narrow_copy >= len(text_ids):
+                    continue
                 length = 3
                 cap = min(_MAX_MATCH, end + 1, n)
                 while length < cap and text_ids[end - length] == ids[tail - length]:
