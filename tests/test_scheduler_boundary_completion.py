@@ -530,6 +530,13 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, split=False):
         model = LanguageModel(tiny())
         load_reference_weights(model)
         layer_types = ["DeepseekV41Cache"] * len(model.layers)
+    elif kind == "dory2":
+        from test_dory2_patch import small_config
+
+        from omlx.patches.dory2 import dory2_model
+
+        model = dory2_model.Model(dory2_model.ModelArgs.from_dict(small_config()))
+        layer_types = [type(cache).__name__ for cache in model.make_cache()]
     else:
         model = _tiny_rotating_model()
         layer_types = ["RotatingKVCache", "KVCache"]
@@ -871,7 +878,8 @@ def test_client_cancel_keeps_computed_prefix(mock_tokenizer, tmp_path, kind):
 
 
 @pytest.mark.parametrize(
-    "kind,turboquant", [("gdn", False), ("rotating", False), ("gdn", True)]
+    "kind,turboquant",
+    [("gdn", False), ("rotating", False), ("dory2", False), ("gdn", True)],
 )
 def test_client_cancel_keeps_external_prefill_progress(
     mock_tokenizer, tmp_path, kind, turboquant

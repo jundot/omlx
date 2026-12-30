@@ -419,35 +419,18 @@ class BlockAwarePrefixCache(CacheManager):
         """
         if not self._gdn_ssd_split_enabled or not layer_cache_types:
             return False
-        saw_arrays = any(
-            CacheTypeRegistry.is_arrays_family(type_name)
-            for type_name in layer_cache_types
-        )
-        for type_name in layer_cache_types:
-            if CacheTypeRegistry.is_arrays_family(type_name):
-                continue
-            if type_name == "CacheList" or CacheTypeRegistry.is_rotating_family(
-                type_name
-            ):
-                if saw_arrays and not self._gdn_split_fallback_reported:
-                    logger.info(
-                        "GDN SSD sidecar is unsupported for layout %s; "
-                        "falling back to embedded GDN snapshots",
-                        list(layer_cache_types),
-                    )
-                    self._gdn_split_fallback_reported = True
-                return False
-            handler = CacheTypeRegistry.get_handler_by_class_name(type_name)
-            if not handler.supports_block_slicing:
-                if saw_arrays and not self._gdn_split_fallback_reported:
-                    logger.info(
-                        "GDN SSD sidecar is unsupported for layout %s; "
-                        "falling back to embedded GDN snapshots",
-                        list(layer_cache_types),
-                    )
-                    self._gdn_split_fallback_reported = True
-                return False
-        return saw_arrays
+        if CacheTypeRegistry.supports_recurrent_sidecar(layer_cache_types):
+            return True
+        if not self._gdn_split_fallback_reported and any(
+            map(CacheTypeRegistry.is_arrays_family, layer_cache_types)
+        ):
+            logger.info(
+                "GDN SSD sidecar is unsupported for layout %s; "
+                "falling back to embedded GDN snapshots",
+                list(layer_cache_types),
+            )
+            self._gdn_split_fallback_reported = True
+        return False
 
     def _validated_gdn_snapshot_layers(
         self,
@@ -1630,6 +1613,10 @@ class BlockAwarePrefixCache(CacheManager):
                                 per_block.append(layer_meta_states[lidx])
                         block_meta = per_block
 
+                    staged_snapshot = getattr(
+                        boundary_snapshots, "staged_snapshot", None
+                    )
+
                     # Save to paged SSD via PagedSSDCacheManager with cache type info
                     saved = self.paged_ssd_cache.save_block(
                         block_hash=block.block_hash,
@@ -1642,6 +1629,11 @@ class BlockAwarePrefixCache(CacheManager):
                         replace_existing=False,
                         parent_hash=parent_hash,
                         tail_terminal=is_tail_terminal,
+                        staged_snapshot=(
+                            staged_snapshot(block_boundary_tc)
+                            if staged_snapshot and not split_gdn_layout
+                            else None
+                        ),
                     )
                     if saved:
                         if split_gdn_layout:

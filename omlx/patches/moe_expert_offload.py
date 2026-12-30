@@ -1745,13 +1745,8 @@ def materialize_offload_state(model) -> int:
     ``apply_moe_expert_offload``; returns the number of layers materialized.
     """
     caches = moe_offload_caches(model)
-    arrays = []
     for cache in caches:
-        arrays.append(cache.map)
-        for triple in cache.resident.values():
-            arrays.extend(a for a in triple if a is not None)
-    if arrays:
-        mx.eval(*arrays)
+        mx.eval(cache.map, cache.resident)
     return len(caches)
 
 

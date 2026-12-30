@@ -3311,6 +3311,9 @@ class EnginePool:
                     projected = current + admission_size
                     if projected <= evict_target:
                         break
+                    if self._failed_load_reclaim_tasks:
+                        await asyncio.wait(self._failed_load_reclaim_tasks)
+                        continue
                     if not kept_turns_released:
                         kept_turns_released = True
                         if await self._release_kept_turn_caches(model_id):

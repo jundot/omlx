@@ -2611,6 +2611,60 @@ class TestAsyncBackgroundWrite:
         assert mx.allclose(t1, loaded_arrays["tensor_a"]).item()
         assert mx.allclose(t2, loaded_arrays["tensor_b"]).item()
 
+    def test_block_keeps_its_own_tensors_when_the_snapshot_differs(self, mx, tmp_path):
+        shape = (1, 8, 64, 128)
+        block, other = (mx.random.normal(shape, mx.bfloat16) for _ in range(2))
+        staged = tmp_path / "staged.safetensors"
+        _write_safetensors_no_mx(
+            str(staged),
+            {"layer_0_state_0": _extract_tensor_bytes(other)},
+            {"request_id": "r"},
+            header_capacity=64 * 1024,
+        )
+        manager = PagedSSDCacheManager(tmp_path / "cache", 1024**3)
+        assert manager.save_block(
+            b"block", [(block, block)], 64, staged_snapshot=staged
+        )
+        assert manager.wait_for_pending_writes(30)
+        assert all(mx.array_equal(t, block) for t in manager.load_block(b"block")[0])
+        assert len(list((tmp_path / "cache").rglob("*.safetensors"))) == 1
+        manager.close()
+
+    def test_compressed_block_restores_the_same_bits_from_less_disk(self, mx, tmp_path):
+        shape = (1, 8, 64, 128)
+        dtypes = [mx.bfloat16, mx.float16, mx.float32]
+        kv = [mx.random.normal(shape, dtype) for dtype in dtypes]
+        window = mx.random.normal(shape, mx.bfloat16)
+        types = ["KVCache"] * 3 + ["RotatingKVCache"]
+        manager = PagedSSDCacheManager(tmp_path, 1024**3, compression=True)
+        assert manager.save_block(
+            b"block", [(t, t) for t in kv] + [(window, window)], 64, "m", types
+        )
+        manager.close()
+
+        manager = PagedSSDCacheManager(tmp_path, 1024**3)
+        loaded, _ = manager.load_block_with_metadata(b"block")
+        for got, want in zip(loaded, [*kv, window], strict=True):
+            assert all(t.dtype == want.dtype and mx.array_equal(t, want) for t in got)
+        partial, _ = manager.load_block_with_metadata(b"block", skip_rotating=True)
+        assert partial[3] == (None, None)
+        raw_size = 2 * sum(t.nbytes for t in [*kv, window])
+        assert manager._index.get(b"block").file_size < 0.85 * raw_size
+        manager.close()
+
+    def test_compression_leaves_recurrent_state_in_a_block_lazy(self, mx, tmp_path):
+        kv = mx.random.normal((1, 8, 64, 128), mx.bfloat16)
+        state = mx.random.normal((1, 8, 64, 128))
+        manager = PagedSSDCacheManager(tmp_path, 1024**3, compression=True)
+        assert manager.save_block(
+            b"block", [(kv, kv), (state, state)], 64, "m", ["KVCache", "ArraysCache"]
+        )
+        assert manager.wait_for_pending_writes(30)
+        stored = mx.load(str(manager._index.get(b"block").file_path))
+        assert stored["layer_0_state_0"].dtype == mx.uint8
+        assert mx.array_equal(stored["layer_1_state_0"], state)
+        manager.close()
+
     def test_write_safetensors_no_mx_fsyncs_before_close(self, mx, tmp_path):
         """The file must be durable on disk before any caller renames it
         into place -- otherwise a crash between close() and the rename can
@@ -3400,6 +3454,35 @@ class TestPreloadMatchedBlocks:
             assert manager2._hot_cache_get(hashes[4]) is None
         finally:
             manager2.close()
+
+    @pytest.mark.parametrize("compression, kept", [(False, 4), (True, 5)])
+    def test_hot_cache_holds_more_compressed_blocks(
+        self, tmp_path, mx, compression, kept
+    ):
+        tensor = mx.random.normal((1, 8, 64, 128), mx.bfloat16)
+        hashes = [f"block{i}".encode() for i in range(5)]
+
+        def open_manager():
+            return PagedSSDCacheManager(
+                tmp_path,
+                1024**3,
+                hot_cache_max_bytes=9 * tensor.nbytes,
+                compression=compression,
+            )
+
+        manager = open_manager()
+        for block_hash in hashes:
+            assert manager.save_block(block_hash, [(tensor, tensor)], 64)
+        assert len(manager._hot_cache) == kept
+        loaded = manager.load_block(hashes[-1])[0]
+        assert all(mx.array_equal(t, tensor) for t in loaded)
+        manager.close()
+
+        manager = open_manager()
+        assert manager.preload_matched_blocks(hashes) == kept
+        loaded = manager.load_block(hashes[0])[0]
+        assert all(mx.array_equal(t, tensor) for t in loaded)
+        manager.close()
 
     def test_preload_skips_when_shared_hot_cache_budget_full(self, tmp_path, mx):
         """Preload uses remaining shared budget, not only local hot cache bytes."""

@@ -44,6 +44,7 @@ from omlx.api.tool_calling import (
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
     extract_json_from_text,
+    extract_thinking_outside_calls,
     extract_tool_calls_with_thinking,
     format_tool_call_for_message,
     parse_json_output,
@@ -5432,6 +5433,140 @@ def test_final_qwen_recovery_requires_complete_schema_valid_arguments(
     result = extract_tool_calls_with_thinking("", raw, tok, tools, finish_reason="stop")
     assert not result.tool_calls
     assert result.parse_errors == ("malformed",)
+
+
+def test_think_tags_in_closed_call_arguments_are_not_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = SimpleNamespace(has_tool_calling=False)
+    value = 'x = t.split("</think>")\nA = "<think></think></tool_call>"'
+    body = json.dumps({"name": "write", "arguments": {"content": value}})
+    call = f"<tool_call>\n{body}\n</tool_call>"
+
+    thinking, content = extract_thinking_outside_calls(
+        f"<think>plan <tool_call></think>{call}", tok, tools
+    )
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert (thinking, content) == ("plan <tool_call>", call)
+    assert json.loads(calls[0].function.arguments) == {"content": value}
+
+
+_WRITE_OPEN = "<tool_call><function=write><parameter=content>"
+_WRITE_CLOSE = "</parameter></function></tool_call>"
+
+
+@pytest.mark.parametrize(
+    "raw,reasoning,contents",
+    [
+        (
+            f"{_WRITE_OPEN}a<think>b</think>c{_WRITE_CLOSE} d</think>"
+            f"{_WRITE_OPEN}e{_WRITE_CLOSE}",
+            "b",
+            ["ac", "e"],
+        ),
+        (
+            f"{_WRITE_OPEN}a</think>b{_WRITE_CLOSE} c</think>"
+            f"{_WRITE_OPEN}d{_WRITE_CLOSE}",
+            f"{_WRITE_OPEN}a",
+            ["d"],
+        ),
+        (
+            f"{_WRITE_OPEN}a<think>b{_WRITE_OPEN}c</think>d{_WRITE_CLOSE}",
+            f"b{_WRITE_OPEN}c",
+            ["ad"],
+        ),
+    ],
+    ids=["stray_close_after_call", "close_inside_and_after", "opener_in_thinking"],
+)
+def test_think_tags_in_ambiguous_calls_stay_reasoning(
+    final_qwen_parser, raw, reasoning, contents
+):
+    tok, tools = final_qwen_parser
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == reasoning
+    assert [json.loads(c.function.arguments)["content"] for c in calls] == contents
+
+
+@pytest.mark.parametrize(
+    "before,value,after",
+    [
+        ("", "<think></think>", f"{_WRITE_OPEN}<think> <tool_call>{_WRITE_CLOSE}"),
+        ("The </think> tag. ", "<think></think>", ""),
+        ("<think>Unclosed plan.", "<think> </thinking>", ""),
+    ],
+)
+def test_tagged_call_leaves_the_rest_of_the_reply_alone(
+    final_qwen_parser, before, value, after
+):
+    raw = f"{before}{_WRITE_OPEN}{value}{_WRITE_CLOSE}{after}"
+    expected = ("", raw.removeprefix("<think>"))
+    assert extract_thinking_outside_calls(raw, *final_qwen_parser) == expected
+
+
+@pytest.mark.parametrize(
+    "spec,opener,closer",
+    [
+        ({"type": "string", "enum": ["fast"]}, "<tool_call>", f"fast{_WRITE_CLOSE}"),
+        ({"$ref": "#/$defs/Mode"}, "<tool_call>", f"fast{_WRITE_CLOSE}"),
+        ({"type": "boolean"}, "", "true</parameter></parameter></function>"),
+    ],
+)
+def test_thinking_before_a_typed_value_stays_reasoning(
+    final_qwen_parser, spec, opener, closer
+):
+    tok, tools = final_qwen_parser
+    tools[0]["function"]["parameters"]["properties"]["content"] = spec
+    raw = f"{opener}<function=write><parameter=content><think>b</think>{closer}"
+    assert extract_thinking_outside_calls(raw, tok, tools)[0] == "b"
+
+
+def test_think_block_between_parameters_stays_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = SimpleNamespace(has_tool_calling=False)
+    raw = (
+        f"{_WRITE_OPEN}a</parameter><think>b</think>"
+        "<parameter=path>c</parameter></function></tool_call>"
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == "b"
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a", "path": "c"}
+    ]
+
+
+def test_think_tags_split_over_two_arguments_stay_in_both(final_qwen_parser):
+    tok, tools = final_qwen_parser
+    raw = (
+        f"{_WRITE_OPEN}a <think> b</parameter>"
+        "<parameter=path>c </think> d</parameter></function></tool_call>"
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == ""
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a <think> b", "path": "c </think> d"}
+    ]
+
+
+def test_think_block_before_gemma4_argument_name_stays_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.gemma4")
+    raw = (
+        '<|tool_call>call:write{<think>b</think>content:<|"|>a<|"|>,'
+        'path:{<think>c</think>name:<|"|>d<|"|>}}<tool_call|>'
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == "b\nc"
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a", "path": {"name": "d"}}
+    ]
 
 
 _JSON_CALL = '<tool_call>{"name": "write", "arguments": {}}</tool_call>'

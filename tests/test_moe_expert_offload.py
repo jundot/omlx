@@ -23,6 +23,7 @@ import pytest
 try:
     import mlx.core as mx
     import mlx.nn as nn
+    from mlx.utils import tree_flatten
     from mlx_lm.models.switch_layers import SwitchGLU
 
     HAS_MLX = True
@@ -181,6 +182,25 @@ class TestApplyAndForward:
         for layer in model.layers:
             assert isinstance(layer.experts.switch_glu, OffloadSwitchGLU)
             assert layer.experts.switch_glu.cache.capacity == 8  # 25% of 32
+
+    def test_materialize_bounds_each_eval_to_one_layer(self, tmp_path, monkeypatch):
+        model, _ = self._wrapped_model(tmp_path)
+        apply_moe_expert_offload(model, tmp_path, resident_fraction=0.25)
+        cache = model.layers[0].experts.switch_glu.cache
+        layer_bytes = cache.capacity * cache.expert_bytes + cache.map.nbytes
+        submitted = []
+        evaluate = mx.eval
+
+        def measure(*args):
+            submitted.append(
+                sum(a.nbytes for _, a in tree_flatten(args) if isinstance(a, mx.array))
+            )
+            evaluate(*args)
+
+        monkeypatch.setattr(mx, "eval", measure)
+        offload_module.materialize_offload_state(model)
+        assert sum(submitted) == 2 * layer_bytes
+        assert max(submitted) <= layer_bytes
 
     def test_materialize_reaches_every_cache_the_module_walk_cannot(self):
         """The caches' slot maps and resident slots live on plain attributes,

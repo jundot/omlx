@@ -1496,6 +1496,9 @@ def _patch_verify_swiglu() -> None:
     original = Qwen3_5BatchInvariantForward._feed_forward
     if getattr(original, "_omlx_sg8_swiglu", False):
         return
+    import mlx.nn as nn
+
+    from ..lora_adapters import lora_base
 
     # Keep the inner markers visible: the router patch checks the outermost
     # function on every load and would wrap over the verify window again.
@@ -1514,13 +1517,21 @@ def _patch_verify_swiglu() -> None:
                 x.reshape(batch * length, K), gate, up, group_sums_for(x)
             )
             hidden = hidden.reshape(batch, length, -1)
-            if down.group_size == _SUM_GROUP and sg8_eligible(
-                batch * length,
-                hidden.shape[-1],
-                down.scales.shape[0],
-                down.bits,
-                down.group_size,
-                hidden.dtype,
+            # A LoRA wrapper calls its base projection on the same hidden, so
+            # the base still reads the group sums; a plain Linear has none.
+            base = lora_base(down)
+            if (
+                isinstance(base, nn.QuantizedLinear)
+                and getattr(base, "mode", "affine") == "affine"
+                and base.group_size == _SUM_GROUP
+                and sg8_eligible(
+                    batch * length,
+                    hidden.shape[-1],
+                    base.scales.shape[0],
+                    base.bits,
+                    base.group_size,
+                    hidden.dtype,
+                )
             ):
                 register_group_sums(hidden, group_sums(hidden))
             return self._linear(down, hidden)
