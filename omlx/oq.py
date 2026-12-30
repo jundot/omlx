@@ -5473,6 +5473,7 @@ _SIDECAR_PATTERNS = (
     "added_tokens.json",
     "merges.txt",
     "vocab.json",
+    "config_sentence_transformers.json",
 )
 
 # Processor configs describe image / audio preprocessing. A text-only

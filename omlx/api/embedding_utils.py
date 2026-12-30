@@ -9,7 +9,6 @@ Provides:
 """
 
 import base64
-import logging
 import math
 import struct
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
@@ -17,10 +16,6 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from ..exceptions import InvalidRequestError
 from .embedding_models import EmbeddingInputItem
 
-logger = logging.getLogger(__name__)
-
-# input_type values of the OpenAI-compatible hosted embedding APIs (Cohere,
-# Voyage, Jina) mapped to the sentence-transformers prompt names they select.
 _INPUT_TYPE_PROMPT_NAMES = {
     "query": ("query",),
     "search_query": ("query",),
@@ -339,12 +334,9 @@ def resolve_embedding_prompt(
                 f"Unknown prompt_name {prompt_name!r}; this model has: {available}"
             )
         return prompts[prompt_name]
-    if input_type is None:
+    if input_type not in _INPUT_TYPE_PROMPT_NAMES:
         return None
-    names = _INPUT_TYPE_PROMPT_NAMES.get(input_type)
-    if names is None:
-        logger.debug("Embedding: ignoring unknown input_type %r", input_type)
-        return None
+    names = _INPUT_TYPE_PROMPT_NAMES[input_type]
     setting = query_prompt if names[0] == "query" else document_prompt
     if setting is not None:
         return setting

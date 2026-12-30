@@ -397,7 +397,6 @@
                             <input type="number" x-model.number="modelSettings.max_context_window" placeholder="{{ t('modal.model_settings.placeholder_default') }}" min="1"
                                    class="{{ ms_field_short }}">
                         </label>
-                        <!-- Embedding instructions (input_type query / document) -->
                         <label class="{{ ms_row }}" x-show="selectedModel?.model_type === 'embedding'" x-cloak>
                             <span class="min-w-0">
                                 <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.embedding_query_prompt') }}</span>

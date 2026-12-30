@@ -110,6 +110,8 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "model_type_override",
         "active_profile_name",
         "ttl_seconds",
+        "embedding_query_prompt",
+        "embedding_document_prompt",
         # Hardware-specific residency choice; never propagate across models.
         "qwen4_ple_ssd_offload",
         "deepseek_v41_engram_ssd_offload",
@@ -130,9 +132,6 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Memory residency of an embedding model's audio tower; explicit per model.
         "embedding_audio_enabled",
         "embedding_audio_max_seconds",
-        # Instructions belong to the embedding model they were written for.
-        "embedding_query_prompt",
-        "embedding_document_prompt",
     }
 )
 

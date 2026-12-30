@@ -1083,8 +1083,6 @@ class MLXEmbeddingModel:
         max_length = self.effective_max_length(max_length)
         normalized_inputs = self._normalize_embedding_inputs(inputs)
         if prompt:
-            # mlx-embeddings' Qwen3-VL processor renders item["instruction"]
-            # as the system turn of its chat template.
             if hasattr(self.processor, "default_embedding_instruction"):
                 for item in normalized_inputs:
                     item["instruction"] = prompt

@@ -3904,7 +3904,6 @@
                     });
                 }
                 if (this.selectedModel?.model_type === 'embedding') {
-                    // Empty falls back to the model's own prompts.
                     payload.embedding_query_prompt = ms.embedding_query_prompt || null;
                     payload.embedding_document_prompt = ms.embedding_document_prompt || null;
                 }

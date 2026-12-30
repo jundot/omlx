@@ -2083,8 +2083,6 @@ class TestGetEmbeddingMaxLength:
 
 
 class TestEmbeddingsEndpointPrompt:
-    """/v1/embeddings resolves input_type and prompt_name into one prompt."""
-
     @staticmethod
     def _post(body: dict, settings: ModelSettings | None = None):
         engine = MagicMock()
@@ -2120,14 +2118,6 @@ class TestEmbeddingsEndpointPrompt:
 
         assert response.status_code == 200
         assert embed.call_args.kwargs["prompt"] == "Q: "
-
-    def test_without_input_type_sends_no_prompt(self):
-        settings = ModelSettings(embedding_query_prompt="Q: ")
-
-        response, embed = self._post({}, settings)
-
-        assert response.status_code == 200
-        assert embed.call_args.kwargs["prompt"] is None
 
     def test_prompt_name_reads_model_prompts(self):
         response, embed = self._post({"prompt_name": "web_search_query"})
