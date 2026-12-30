@@ -100,6 +100,12 @@ def _validate_compatible_codecs(caches) -> None:
     ref_k = None
     ref_v = None
     for cache in caches:
+        if (cache.keys is not None or cache.values is not None) and (
+            cache.key_codec is None or cache.value_codec is None
+        ):
+            raise ValueError(
+                "Cannot batch packed caches with missing quantization codecs"
+            )
         if cache.key_codec is not None:
             if ref_k is None:
                 ref_k = cache.key_codec
@@ -901,10 +907,11 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             # _concat_state_batch (#2045).
             raise ValueError(
                 "Cannot batch TurboQuant caches with mixed quantization "
-                f"configs (bits, seed): {sorted(configs)}. A request restored "
-                "from cache blocks written at another turboquant_kv_bits "
-                "depth cannot share a batch with fresh requests; clear the "
-                "paged SSD cache for this model if this persists."
+                f"configs (scheme, bits, seed, key_bits, value_bits): {sorted(configs)}. "
+                "A request restored from cache blocks written at another "
+                "turboquant_kv_bits depth cannot share a batch with fresh "
+                "requests; clear the paged SSD cache for this model if this "
+                "persists."
             )
         _validate_compatible_codecs(caches)
         lengths = [c.offset for c in caches]

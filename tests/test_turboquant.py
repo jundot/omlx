@@ -233,10 +233,30 @@ def test_batch_tq_merge_rejects_mixed_bit_depths():
     with pytest.raises(ValueError, match="incompatible quantization codecs"):
         BatchTurboQuantKVCache.merge([k_split_a, k_split_b])
 
-    merged_with_empty = BatchTurboQuantKVCache.merge(
-        [TurboQuantKVCache(bits=3.5, key_bits=3.5, value_bits=3.0), k_split_a]
+    k_split_same = TurboQuantKVCache(bits=3.5, key_bits=3.5, value_bits=3.0)
+    k_split_same.update_and_fetch(hi_first, plain)
+    merged_split = BatchTurboQuantKVCache.merge(
+        [
+            TurboQuantKVCache(bits=3.5, key_bits=3.5, value_bits=3.0),
+            k_split_a,
+            k_split_same,
+        ]
     )
-    assert (merged_with_empty.key_bits, merged_with_empty.value_bits) == (3.5, 3.0)
+    assert (merged_split.key_bits, merged_split.value_bits) == (3.5, 3.0)
+    assert mx.array_equal(
+        merged_split.extract(2).dequantize()[0], k_split_same.dequantize()[0]
+    ).item()
+
+    state_only = TurboQuantKVCache(bits=3.5, key_bits=3.5, value_bits=3.0)
+    state_only.state = k_split_b.state
+    with pytest.raises(ValueError, match="missing quantization codecs"):
+        BatchTurboQuantKVCache.merge([k_split_a, state_only])
+    state_only_batch = BatchTurboQuantKVCache(
+        [0], bits=3.5, key_bits=3.5, value_bits=3.0
+    )
+    state_only_batch.state = k_split_b.state
+    with pytest.raises(ValueError, match="missing quantization codecs"):
+        BatchTurboQuantKVCache.merge([k_split_a]).extend(state_only_batch)
 
     v_split_a = TurboQuantKVCache(bits=3.5, key_bits=4.0, value_bits=2.5)
     v_split_a.update_and_fetch(plain, hi_first)
