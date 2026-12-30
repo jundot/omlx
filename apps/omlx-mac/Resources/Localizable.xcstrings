@@ -41730,7 +41730,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Max. gleichzeitige Anfragen"
+            "value" : "Maximale gleichzeitige Anfragen"
           }
         },
         "en" : {
@@ -41760,7 +41760,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Макс. одновременных запросов"
+            "value" : "Максимум одновременных запросов"
           }
         },
         "zh-Hans" : {

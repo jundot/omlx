@@ -1366,7 +1366,7 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL（秒）",
   "modal.model_settings.ttl_seconds_hint": "模型閒置達到此時間後自動卸載。",
-  "modal.model_settings.max_concurrent_requests": "最大並行請求數",
+  "modal.model_settings.max_concurrent_requests": "最大並發請求",
   "modal.model_settings.max_concurrent_requests_hint": "此模型同時處理的請求數，其餘請求依序等候。留空 = 使用全域上限。",
   "modal.model_settings.ttl_pinned": "已固定",
   "modal.model_settings.ttl_no_ttl": "無 TTL",

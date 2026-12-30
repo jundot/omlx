@@ -1366,7 +1366,7 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL (Sekunden)",
   "modal.model_settings.ttl_seconds_hint": "Entlädt das Modell automatisch, nachdem es so lange inaktiv war.",
-  "modal.model_settings.max_concurrent_requests": "Max. gleichzeitige Anfragen",
+  "modal.model_settings.max_concurrent_requests": "Maximale gleichzeitige Anfragen",
   "modal.model_settings.max_concurrent_requests_hint": "Wie viele Anfragen dieses Modell gleichzeitig bearbeitet. Die übrigen warten. Leer = globales Limit.",
   "modal.model_settings.ttl_pinned": "Angeheftet",
   "modal.model_settings.ttl_no_ttl": "Keine TTL",
