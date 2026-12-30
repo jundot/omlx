@@ -41,7 +41,12 @@ from omlx.oqh.trellis import (  # noqa: E402
     fold_shared,
     install,
 )
-from omlx.patches import live_rows, mlx_lm_mtp, qwen35_oq_a8  # noqa: E402
+from omlx.patches import (  # noqa: E402
+    live_rows,
+    mlx_lm_mtp,
+    qwen35_gdn_prework,
+    qwen35_oq_a8,
+)
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
@@ -49,7 +54,7 @@ from omlx.patches.flint_decode import apply_flint_decode_patch  # noqa: E402
 from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
 from omlx.patches.mistral_large5.model import Model as MistralLarge5Model  # noqa: E402
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP  # noqa: E402
-from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
+from omlx.patches.mlx_lm_mtp import batch_generator, cache_rollback  # noqa: E402
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
     apply_mlx_vlm_qwen4_exp_compat_patch,
     configure_qwen4_exp_runtime,
@@ -68,7 +73,7 @@ from omlx.patches.qwen35_moe_router import (  # noqa: E402
     router_gemv,
     softmax_topk_row,
 )
-from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime  # noqa: E402
+from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime, qwen35_vlm_runtime  # noqa: E402
 from omlx.patches.qwen35_verify_qmm import (  # noqa: E402
     apply_verify_qmm_patch,
     set_verify_qmm_armed,
@@ -966,6 +971,34 @@ def test_trellis_checkpoint_matches_its_decoded_weights(
         for rows in (3, 24, 300):
             h = mx.random.normal((1, rows, 512)).astype(mx.bfloat16)
             assert _rel(layer.mlp(h), twin.layers[0].mlp(h)) < 0.03
+
+
+def test_trellis_qwen_vlm_verify_matches_serial_decode(tmp_path):
+    path, config, _ = _tiny_trellis_qwen(tmp_path, None)
+    config.update(linear_conv_kernel_dim=4, rms_norm_eps=1e-6)
+    vlm = {
+        "model_type": "qwen3_5",
+        "text_config": config,
+        "vision_config": {"depth": 1, "hidden_size": 32, "num_heads": 4},
+    }
+    (path / "config.json").write_text(json.dumps(vlm))
+    install_load_hook()
+    assert qwen35_vlm_runtime.apply() and apply_verify_qmm_patch()
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    model = load_vlm_model(path, strict=False).language_model
+    head = nn.Linear(config["hidden_size"], 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    model.lm_head = head.to_quantized(group_size=64, bits=8)
+    ids = mx.arange(16)[None]
+    cache = model.make_cache()
+    serial = mx.concatenate(
+        [model(token, cache=cache).logits for token in mx.split(ids, 16, axis=1)],
+        axis=1,
+    )
+    verify, _, _ = batch_generator._call_backbone(
+        model, ids, model.make_cache(), n_confirmed=1
+    )
+    assert mx.array_equal(verify, serial)
 
 
 @pytest.mark.parametrize("k", [4096, 640, 2304])
