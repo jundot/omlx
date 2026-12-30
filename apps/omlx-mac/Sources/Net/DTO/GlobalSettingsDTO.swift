@@ -73,6 +73,8 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
 
     struct SchedulerSettings: Codable, Equatable, Sendable {
         let maxConcurrentRequests: Int
+        /// "per_model" (default) | "pooled": what the request limit covers.
+        var maxConcurrentRequestsMode: String? = nil
         let embeddingBatchSize: Int?
         let chunkedPrefill: Bool?
         /// "context" (default) | "speed" — what the prefill memory guard
@@ -330,6 +332,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var port: Int? = nil
     var logLevel: String? = nil
     var maxConcurrentRequests: Int? = nil
+    var maxConcurrentRequestsMode: String? = nil
     var embeddingBatchSize: Int? = nil
 
     // Server — Advanced (Phase 4).

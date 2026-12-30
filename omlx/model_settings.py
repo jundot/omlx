@@ -411,6 +411,7 @@ class ModelSettings:
         forced_ct_kwargs: Keys in chat_template_kwargs that cannot be overridden.
         ttl_seconds: Auto-unload after idle seconds (None = no TTL).
         max_concurrent_requests: Requests this model serves at once (None = global).
+        skip_request_pool: Leave this model out of the pooled request limit.
         model_type_override: "llm", "vlm", "embedding", "reranker", "decision",
             or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
@@ -551,6 +552,7 @@ class ModelSettings:
     )
     ttl_seconds: Optional[int] = None  # Auto-unload after idle seconds (None = no TTL)
     max_concurrent_requests: int | None = None
+    skip_request_pool: bool = False
     model_type_override: Optional[str] = (
         None  # "llm", "vlm", "embedding", "reranker", "decision", or None (auto)
     )

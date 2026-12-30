@@ -130,6 +130,7 @@ from ..settings import (
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
     ConcurrentPriority,
+    MaxConcurrentRequestsMode,
     SubKeyEntry,
     burst_decode_env,
     resolve_model_dir,
@@ -491,6 +492,7 @@ class ModelSettingsRequest(BaseModel):
     forced_ct_kwargs: list[str] | None = None
     ttl_seconds: int | None = None
     max_concurrent_requests: int | None = Field(default=None, ge=1)
+    skip_request_pool: bool | None = None
     index_cache_freq: int | None = None
     enable_thinking: bool | None = None
     # Keep  thinking blocks in historical turns (None = auto, True when the
@@ -874,6 +876,7 @@ class GlobalSettingsRequest(BaseModel):
 
     # Scheduler settings
     max_concurrent_requests: int | None = None
+    max_concurrent_requests_mode: MaxConcurrentRequestsMode | None = None
     embedding_batch_size: int | None = None
     chunked_prefill: bool | None = None
     prefill_priority: str | None = None  # "context" | "speed"
@@ -3474,6 +3477,8 @@ async def update_model_settings(
         current_settings.ttl_seconds = request.ttl_seconds
     if "max_concurrent_requests" in sent:
         current_settings.max_concurrent_requests = request.max_concurrent_requests
+    if "skip_request_pool" in sent:
+        current_settings.skip_request_pool = bool(request.skip_request_pool)
     if "index_cache_freq" in sent:
         # 0 means disable (reset to None)
         current_settings.index_cache_freq = (
@@ -3922,7 +3927,7 @@ async def update_model_settings(
 
     settings_manager.set_settings(model_id, current_settings)
 
-    if "max_concurrent_requests" in sent:
+    if {"max_concurrent_requests", "skip_request_pool"} & set(sent):
         await engine_pool.apply_model_concurrency_limit(model_id)
     if request.is_pinned is not None:
         entry.is_pinned = request.is_pinned
@@ -5396,6 +5401,7 @@ def _global_settings_response(global_settings):
         },
         "scheduler": {
             "max_concurrent_requests": global_settings.scheduler.max_concurrent_requests,
+            "max_concurrent_requests_mode": global_settings.scheduler.max_concurrent_requests_mode,
             "embedding_batch_size": global_settings.scheduler.embedding_batch_size,
             "chunked_prefill": global_settings.scheduler.chunked_prefill,
             "prefill_priority": global_settings.scheduler.prefill_priority,
@@ -5887,6 +5893,16 @@ async def update_global_settings(
                 request.max_concurrent_requests
             )
             pending_max_concurrent_requests = request.max_concurrent_requests
+
+    if request.max_concurrent_requests_mode is not None:
+        mode = request.max_concurrent_requests_mode
+        global_settings.scheduler.max_concurrent_requests_mode = mode
+        from ..server import _server_state
+
+        pool = _server_state.engine_pool
+        if pool is not None:
+            await pool.apply_max_concurrent_requests_mode(mode)
+        runtime_applied.append("max_concurrent_requests_mode")
 
     # Apply embedding batch size setting (Live for loaded embedding engines)
     if request.embedding_batch_size is not None:

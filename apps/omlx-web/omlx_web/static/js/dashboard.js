@@ -188,7 +188,7 @@
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
-                scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
+                scheduler: { max_concurrent_requests: 8, max_concurrent_requests_mode: 'per_model', embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, cache_compression: false, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
@@ -355,6 +355,7 @@
                 embedding_audio_enabled: false,
                 embedding_audio_max_seconds: null,
                 max_concurrent_requests: null,
+                skip_request_pool: false,
                 embedding_query_prompt: '',
                 embedding_document_prompt: '',
             },
@@ -1547,6 +1548,7 @@
                             embedding_batch_size: this.globalSettings.scheduler.embedding_batch_size,
                             chunked_prefill: this.globalSettings.scheduler.chunked_prefill,
                             prefill_priority: this.globalSettings.scheduler.prefill_priority,
+                            max_concurrent_requests_mode: this.globalSettings.scheduler.max_concurrent_requests_mode,
                             concurrent_priority: this.globalSettings.scheduler.concurrent_priority,
                             cache_enabled: this.globalSettings.cache.enabled,
                             ssd_cache_dir: this.globalSettings.cache.ssd_cache_dir,
@@ -2379,6 +2381,7 @@
                     reasoning_parser: s.reasoning_parser || '',
                     ttl_seconds: s.ttl_seconds ?? null,
                     max_concurrent_requests: s.max_concurrent_requests ?? null,
+                    skip_request_pool: s.skip_request_pool || false,
                     enableIndexCache: !!(s.index_cache_freq),
                     index_cache_freq: s.index_cache_freq || null,
                     turboquant_kv_enabled: !isDiffusion && !model?.is_paroquant
@@ -3696,6 +3699,7 @@
                     reasoning_parser: ms.reasoning_parser || null,
                     ttl_seconds: ms.ttl_seconds || null,
                     max_concurrent_requests: ms.max_concurrent_requests || null,
+                    skip_request_pool: !!ms.skip_request_pool,
                     index_cache_freq: ms.enableIndexCache
                         ? (ms.index_cache_freq || 4)
                         : 0,

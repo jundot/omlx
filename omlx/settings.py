@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from .config import parse_size
+from .request_pool import RequestPool
 from .utils.tls import normalize_tls_path, tls_config_error
 
 if TYPE_CHECKING:
@@ -373,6 +374,7 @@ class ModelSettings:
         )
 
 
+MaxConcurrentRequestsMode = Literal["per_model", "pooled"]
 ConcurrentPriority = Literal["prefill", "balanced", "decode"]
 CONCURRENT_PRIORITIES: tuple[str, ...] = get_args(ConcurrentPriority)
 
@@ -382,6 +384,8 @@ class SchedulerSettings:
     """Scheduler configuration settings."""
 
     max_concurrent_requests: int = 8
+    # "per_model" gives each model this limit, "pooled" shares it between models.
+    max_concurrent_requests_mode: str = "per_model"
     embedding_batch_size: int = 32
     # When True, long prefills are interleaved with decode steps.
     # Reduces TTFT for concurrent requests at the cost of per-step overhead.
@@ -420,6 +424,9 @@ class SchedulerSettings:
             value = data.get("completion_batch_size")
         if value is None:
             value = 8
+        mode = data.get("max_concurrent_requests_mode")
+        if mode not in get_args(MaxConcurrentRequestsMode):
+            mode = "per_model"
         embedding_batch_size = data.get("embedding_batch_size", 32)
         prefill_priority = data.get("prefill_priority", "context")
         if prefill_priority not in ("context", "speed"):
@@ -432,6 +439,7 @@ class SchedulerSettings:
             )
         return cls(
             max_concurrent_requests=value,
+            max_concurrent_requests_mode=mode,
             embedding_batch_size=embedding_batch_size,
             chunked_prefill=bool(data.get("chunked_prefill", False)),
             prefill_priority=prefill_priority,
@@ -2194,6 +2202,11 @@ class GlobalSettings:
         return SchedulerConfig(
             max_num_seqs=self.scheduler.max_concurrent_requests,
             completion_batch_size=self.scheduler.max_concurrent_requests,
+            request_pool=(
+                RequestPool(self.scheduler.max_concurrent_requests)
+                if self.scheduler.max_concurrent_requests_mode == "pooled"
+                else None
+            ),
             embedding_batch_size=self.scheduler.embedding_batch_size,
             chunked_prefill=self.scheduler.chunked_prefill,
             prefill_speed_priority=(self.scheduler.prefill_priority == "speed"),

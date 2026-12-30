@@ -444,6 +444,23 @@
                                    min="1" step="1"
                                    class="{{ ms_field_short }}">
                         </label>
+                        <div class="px-4 py-3.5" x-show="globalSettings.scheduler.max_concurrent_requests_mode === 'pooled' && {{ ms_llm_non_diffusion }} && !effectiveExternalEngine()" x-cloak>
+                            <div class="flex items-start justify-between gap-3">
+                                <div class="min-w-0">
+                                    <span class="{{ ms_row_label }}">{{ t('modal.model_settings.skip_request_pool') }}</span>
+                                    <p class="{{ ms_row_hint }}">{{ t('modal.model_settings.skip_request_pool_hint') }}</p>
+                                </div>
+                                <button type="button" role="switch"
+                                        aria-label="{{ t('modal.model_settings.skip_request_pool') }}"
+                                        :aria-checked="modelSettings.skip_request_pool ? 'true' : 'false'"
+                                        @click="modelSettings.skip_request_pool = !modelSettings.skip_request_pool"
+                                        :class="modelSettings.skip_request_pool ? 'bg-black' : 'bg-neutral-200'"
+                                        class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                    <span :class="modelSettings.skip_request_pool ? 'translate-x-5' : 'translate-x-0'"
+                                          class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                </button>
+                            </div>
+                        </div>
 
                         <!-- Enable Thinking -->
                         <div class="px-4 py-3.5 space-y-3"

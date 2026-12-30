@@ -44,7 +44,7 @@ final class ModelSettingsScreenVM {
         case thinkingBudgetEnabled, thinkingBudgetTokens
         case limitToolResults, toolResultLimitTokens
         case limitGpuPower, gpuPowerLimitWatts
-        case maxConcurrentRequests
+        case maxConcurrentRequests, skipRequestPool
         case forceSampling, isPinned, isFavorite
         case trustRemoteCode, externalEngine
         case embeddingAudioEnabled, embeddingAudioMaxSeconds
@@ -220,6 +220,8 @@ final class ModelSettingsScreenVM {
     var ttlSeconds: String = ""
     var maxConcurrentRequests: String = ""
     private(set) var defaultMaxConcurrentRequests: String = ""
+    var skipRequestPool: Bool = false
+    private(set) var requestLimitIsPooled: Bool = false
 
     // Advanced
     var enableThinking: Bool = true
@@ -561,7 +563,7 @@ final class ModelSettingsScreenVM {
             return true
         case .limitToolResults, .toolResultLimitTokens:
             return true
-        case .limitGpuPower, .gpuPowerLimitWatts, .maxConcurrentRequests:
+        case .limitGpuPower, .gpuPowerLimitWatts, .maxConcurrentRequests, .skipRequestPool:
             return false
         case .forceSampling, .reasoningParser:
             return true
@@ -723,6 +725,7 @@ final class ModelSettingsScreenVM {
                 self.presencePenalty = s?.presencePenalty.map { String($0) } ?? ""
                 self.ttlSeconds = s?.ttlSeconds.map(String.init) ?? ""
                 self.maxConcurrentRequests = s?.maxConcurrentRequests.map(String.init) ?? ""
+                self.skipRequestPool = s?.skipRequestPool ?? false
                 self.enableThinking = s?.enableThinking ?? true
                 self.qwen4PleSsdOffloadForced =
                     m.qwen4PleSsdOffloadForced ?? false
@@ -831,6 +834,7 @@ final class ModelSettingsScreenVM {
             self.profiles = profiles
             self.templates = templates
             self.serverDefaultSampling = globalSettings.sampling
+            self.requestLimitIsPooled = globalSettings.scheduler?.maxConcurrentRequestsMode == "pooled"
             self.defaultMaxConcurrentRequests = globalSettings.scheduler.map { String($0.maxConcurrentRequests) } ?? ""
             self.loraAdapters = adapters
             // Resolve display scope from the source_template of the active
@@ -903,6 +907,7 @@ final class ModelSettingsScreenVM {
             case .failure(let e): self.lastError = e.message; return
             }
         case .ttl:                     patch.ttlSeconds = Int(ttlSeconds)
+        case .skipRequestPool:         patch.skipRequestPool = skipRequestPool
         case .maxConcurrentRequests:
             let text = maxConcurrentRequests.trimmingCharacters(in: .whitespaces)
             let limit = Int(text)

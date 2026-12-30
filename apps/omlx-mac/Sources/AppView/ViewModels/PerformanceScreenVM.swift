@@ -5,6 +5,7 @@ import SwiftUI
 final class PerformanceScreenVM {
     // Scheduler
     var maxConcurrentText: String = "8"
+    var maxConcurrentMode: String = "per_model"
     var embeddingBatchSizeText: String = "32"
     var chunkedPrefill: Bool = false
     var prefillPriority: String = "context"
@@ -30,6 +31,7 @@ final class PerformanceScreenVM {
 
     // Loaded baselines (everything that drives Apply's enabled state)
     private(set) var loadedMaxConcurrent: Int = 8
+    private(set) var loadedMaxConcurrentMode: String = "per_model"
     private(set) var loadedEmbeddingBatchSize: Int = 32
     private(set) var loadedChunkedPrefill: Bool = false
     private(set) var loadedPrefillPriority: String = "context"
@@ -64,6 +66,7 @@ final class PerformanceScreenVM {
 
     var hasPendingChanges: Bool {
         parsedMaxConcurrent != loadedMaxConcurrent
+            || maxConcurrentMode != loadedMaxConcurrentMode
             || parsedEmbeddingBatchSize != loadedEmbeddingBatchSize
             || chunkedPrefill != loadedChunkedPrefill
             || prefillPriority != loadedPrefillPriority
@@ -89,6 +92,7 @@ final class PerformanceScreenVM {
         defer { isResetting = false }
         let previous = (
             maxConcurrentText: maxConcurrentText,
+            maxConcurrentMode: maxConcurrentMode,
             embeddingBatchSizeText: embeddingBatchSizeText,
             chunkedPrefill: chunkedPrefill,
             prefillPriority: prefillPriority,
@@ -112,6 +116,7 @@ final class PerformanceScreenVM {
             restoreBeforeReset = { [weak self] in
                 guard let self else { return }
                 self.maxConcurrentText = previous.maxConcurrentText
+                self.maxConcurrentMode = previous.maxConcurrentMode
                 self.embeddingBatchSizeText = previous.embeddingBatchSizeText
                 self.chunkedPrefill = previous.chunkedPrefill
                 self.prefillPriority = previous.prefillPriority
@@ -132,6 +137,7 @@ final class PerformanceScreenVM {
             }
             if let sched = s.scheduler {
                 self.maxConcurrentText = String(sched.maxConcurrentRequests)
+                self.maxConcurrentMode = sched.maxConcurrentRequestsMode ?? "per_model"
                 let embeddingBatchSize = sched.embeddingBatchSize ?? 32
                 self.embeddingBatchSizeText = String(embeddingBatchSize)
                 self.chunkedPrefill = sched.chunkedPrefill ?? false
@@ -188,6 +194,8 @@ final class PerformanceScreenVM {
             if let sched = s.scheduler {
                 self.maxConcurrentText = String(sched.maxConcurrentRequests)
                 self.loadedMaxConcurrent = sched.maxConcurrentRequests
+                self.maxConcurrentMode = sched.maxConcurrentRequestsMode ?? "per_model"
+                self.loadedMaxConcurrentMode = maxConcurrentMode
                 let embeddingBatchSize = sched.embeddingBatchSize ?? 32
                 self.embeddingBatchSizeText = String(embeddingBatchSize)
                 self.loadedEmbeddingBatchSize = embeddingBatchSize
@@ -307,6 +315,9 @@ final class PerformanceScreenVM {
         var patch = GlobalSettingsPatch()
         // Scheduler
         if mc != loadedMaxConcurrent { patch.maxConcurrentRequests = mc }
+        if maxConcurrentMode != loadedMaxConcurrentMode {
+            patch.maxConcurrentRequestsMode = maxConcurrentMode
+        }
         if embeddingBatchSize != loadedEmbeddingBatchSize {
             patch.embeddingBatchSize = embeddingBatchSize
         }
@@ -361,6 +372,7 @@ final class PerformanceScreenVM {
             _ = try await client.updateGlobalSettings(patch)
             // Converge baselines on success.
             self.loadedMaxConcurrent = mc
+            self.loadedMaxConcurrentMode = maxConcurrentMode
             self.loadedEmbeddingBatchSize = embeddingBatchSize
             self.loadedChunkedPrefill = chunkedPrefill
             self.loadedPrefillPriority = prefillPriority

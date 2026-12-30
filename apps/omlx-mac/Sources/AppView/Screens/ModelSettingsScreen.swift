@@ -1064,6 +1064,18 @@ private struct BasicSection: View {
                               mono: true, width: .controlCompact)
                         .onSubmit { Task { await vm.save(.maxConcurrentRequests, client: client) } }
                 }
+                if vm.requestLimitIsPooled {
+                    Row(label: String(localized: "settings.basic.skip_request_pool.label",
+                                      defaultValue: "Skip Shared Request Limit",
+                                      comment: "Row label for the toggle that leaves a model out of the shared request limit"),
+                        sublabel: String(localized: "settings.basic.skip_request_pool.sub",
+                                         defaultValue: "Requests to this model start right away and do not count toward the limit that all models share.",
+                                         comment: "Sublabel for the toggle that leaves a model out of the shared request limit")) {
+                        RowSwitch(isOn: vm.bind($vm.skipRequestPool, save: {
+                            Task { await vm.save(.skipRequestPool, client: client) }
+                        }))
+                    }
+                }
             }
             Row(label: String(localized: "settings.advanced.pin_memory.label",
                               defaultValue: "Pin in memory",
