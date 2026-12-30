@@ -382,3 +382,18 @@ def test_requeued_snapshot_store_rejects_mismatched_live_tokens():
     assert scheduler._prepare_prompt_boundary_cache_store("req", request, 7) is None
     scheduler.batch_generator.extract_cache.assert_called_once_with([7])
     scheduler._extract_cache_states.assert_not_called()
+
+
+def test_live_cache_extraction_re_raises_command_buffer_error():
+    import mlx.core as mx
+
+    scheduler = _scheduler()
+    scheduler._stream = mx.default_stream(mx.default_device())
+    scheduler.batch_generator = MagicMock()
+    scheduler.batch_generator.extract_cache.side_effect = RuntimeError(
+        "[METAL] Command buffer execution failed: Insufficient Memory "
+        "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+    )
+
+    with pytest.raises(RuntimeError, match="Insufficient Memory"):
+        scheduler._extract_live_request_cache_for_store("req", 7, list(range(8)))

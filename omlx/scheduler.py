@@ -10930,6 +10930,8 @@ class Scheduler:
                 return None
             return extracted_cache, model_cache_config
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug(
                 "Failed to extract live cache for parser-stop cache store %s: %s",
                 request_id,
