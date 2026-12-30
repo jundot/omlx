@@ -481,7 +481,7 @@ class TestEnginePoolErrors:
                 asyncio.run(pool.get_engine("model-a"))
 
             pool._settings_manager = SimpleNamespace(
-                get_settings=lambda mid: SimpleNamespace(
+                get_settings=lambda mid: ModelSettings(
                     moe_expert_offload_enabled=True,
                     moe_expert_offload_resident_fraction=0.25,
                 ),
@@ -1985,7 +1985,7 @@ class TestEnginePoolAsync:
         def estimate(config, **fields):
             (tmp_path / "config.json").write_text(json.dumps(config))
             return pool._dflash_drafter_estimated_bytes(
-                str(tmp_path), ModelSettings(**fields)
+                str(tmp_path), ModelSettings(**fields), rows=8
             )
 
         full = estimate({}, dflash_draft_quant_enabled=False)
@@ -2681,6 +2681,39 @@ class TestEnginePoolAsync:
         finish_step.set()
         executor.shutdown(wait=True)
         assert scheduler.batch_generator.completion_batch_size == 4
+
+    @pytest.mark.asyncio
+    async def test_model_request_limit_overrides_the_global_one(
+        self, pool_with_mock_engines
+    ):
+        pool = pool_with_mock_engines
+        settings = {
+            "model-a": ModelSettings(max_concurrent_requests=1),
+            "model-b": ModelSettings(),
+        }
+        pool._settings_manager = MagicMock()
+        pool._settings_manager.get_settings.side_effect = settings.__getitem__
+        pool._scheduler_config.max_num_seqs = 8
+
+        def limits():
+            return [
+                pool.get_entry(model_id).engine._scheduler_config.max_num_seqs
+                for model_id in settings
+            ]
+
+        with patch.multiple(
+            BatchedEngine, start=AsyncMock(), stop=AsyncMock(), tokenizer=MagicMock()
+        ):
+            for model_id in settings:
+                await pool.get_engine(model_id)
+            assert limits() == [1, 8]
+
+            await pool.apply_max_concurrent_requests(4)
+            assert limits() == [1, 4]
+
+            settings["model-a"].max_concurrent_requests = None
+            await pool.apply_model_concurrency_limit("model-a")
+            assert limits() == [4, 4]
 
     @pytest.mark.asyncio
     async def test_get_engine_returns_cached(self, pool_with_mock_engines):

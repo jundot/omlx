@@ -1376,6 +1376,8 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL（秒）",
   "modal.model_settings.ttl_seconds_hint": "この時間アイドル状態が続くと、モデルを自動的にアンロードします。",
+  "modal.model_settings.max_concurrent_requests": "最大同時リクエスト数",
+  "modal.model_settings.max_concurrent_requests_hint": "このモデルが同時に処理するリクエスト数。残りは順番を待ちます。空欄 = グローバルの上限。",
   "modal.model_settings.ttl_pinned": "ピン留め",
   "modal.model_settings.ttl_no_ttl": "TTLなし",
   "modal.model_settings.ttl_global_fallback": "グローバル規定：{seconds}秒",

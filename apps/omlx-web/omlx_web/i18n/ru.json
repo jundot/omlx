@@ -1376,6 +1376,8 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL (секунды)",
   "modal.model_settings.ttl_seconds_hint": "Автоматически выгружает модель, если она простаивает дольше этого времени.",
+  "modal.model_settings.max_concurrent_requests": "Максимум одновременных запросов",
+  "modal.model_settings.max_concurrent_requests_hint": "Сколько запросов эта модель обрабатывает одновременно. Остальные ждут очереди. Пусто = общий лимит.",
   "modal.model_settings.ttl_pinned": "Закреплено",
   "modal.model_settings.ttl_no_ttl": "Без TTL",
   "modal.model_settings.ttl_global_fallback": "Глобальное значение по умолчанию: {seconds}с",
