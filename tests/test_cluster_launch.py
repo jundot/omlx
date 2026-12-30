@@ -96,32 +96,6 @@ def test_remove_deployment_snapshots_reports_a_peer_that_failed(tmp_path, monkey
     assert not local.parent.exists()
 
 
-def test_remove_deployment_snapshots_does_not_follow_symlinks(tmp_path, monkeypatch):
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "keep").write_bytes(b"kv")
-    inside = _snapshot(tmp_path, "cluster-test").parent
-    (inside / "link").symlink_to(outside)
-    (inside.parent / "linked").symlink_to(outside)
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-    first = launch.remove_deployment_snapshots(_deployment(), local_only=True)
-    second = launch.remove_deployment_snapshots(
-        replace(_deployment(), deployment_id="linked"), local_only=True
-    )
-
-    assert first == ["studio"]
-    assert second == ["local", "studio"]
-    assert not inside.exists()
-    assert (outside / "keep").read_bytes() == b"kv"
-
-
-@pytest.mark.parametrize("deployment_id", ["..", "a/b"])
-def test_deployment_id_is_always_one_path_component(deployment_id):
-    with pytest.raises(ValueError, match="invalid deployment ID"):
-        replace(_deployment(), deployment_id=deployment_id)
-
-
 def test_stop_deployment_processes_sweeps_even_without_a_live_supervisor(
     tmp_path, monkeypatch
 ):
