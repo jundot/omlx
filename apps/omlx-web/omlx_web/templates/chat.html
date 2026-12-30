@@ -7,6 +7,7 @@
 <script src="/admin/static/js/purify.min.js"></script>
 <script src="/admin/static/js/marked.umd.js"></script>
 <script src="/admin/static/js/marked-highlight.umd.js"></script>
+<script src="/admin/static/js/markdown_html.js"></script>
 <script src="/admin/static/js/markdown_math.js"></script>
 
 <!-- Code highlighting -->
@@ -1996,6 +1997,25 @@
                 </button>
             </div>
             <div class="max-w-4xl mx-auto">
+                <div x-show="chatStorageNotice" x-cloak role="alert"
+                    class="mb-2 px-3 py-2 rounded-xl border border-line-strong bg-surface-alt text-xs text-fg flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0 text-fg-secondary"></i>
+                        <span x-text="window.t(chatStorageNotice === 'failed' ? 'chat.storage_full_notice' : 'chat.storage_trimmed_notice')"></span>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="downloadChats()"
+                            class="px-2.5 py-1 rounded-lg border border-line bg-surface hover:bg-surface-muted text-xs font-medium text-fg cursor-pointer transition-colors">
+                            {{ t('chat.download_chats') }}
+                        </button>
+                        <button type="button" @click="chatStorageNotice = null"
+                            class="p-1 rounded-lg text-fg-tertiary hover:bg-surface-muted hover:text-fg cursor-pointer transition-colors"
+                            :aria-label="window.t('chat.storage_notice_dismiss')"
+                            :title="window.t('chat.storage_notice_dismiss')">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                </div>
                 <div class="input-container" :class="{ 'drag-over': isDragOver }" @dragover.prevent="isDragOver = true"
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
@@ -2809,8 +2829,12 @@
     // Configure marked.js
     marked.use({
         breaks: true,
-        gfm: true
+        gfm: true,
+        tokenizer: {
+            del: src => src.startsWith('~~') ? false : undefined
+        }
     });
+    marked.use(OmlxMarkdownHtml);
     marked.use(OmlxMarkdownMath);
 
     if (typeof markedHighlight !== 'undefined') {
@@ -2894,6 +2918,7 @@
             currentChatId: null,
             chatHistory: [],
             chatHistoryPending: true,
+            chatStorageNotice: null,
             _thinkingDomSeq: 0,
             _adminModelsList: null,
             _adminModelsListPromise: null,
@@ -5795,6 +5820,7 @@
         const persist = () => localStorage.setItem(key, JSON.stringify(toStore));
         try {
             persist();
+            this.chatStorageNotice = null;
         } catch (e) {
             if (e?.name !== 'QuotaExceededError' && !/quota/i.test(String(e?.message || ''))) {
                 console.error('Failed to save chat history:', e);
@@ -5804,6 +5830,9 @@
                 toStore.pop();
                 try {
                     persist();
+                    const droppedCurrent = this.chatHistory.some(c => c.id === this.currentChatId)
+                        && !toStore.some(c => c.id === this.currentChatId);
+                    this.chatStorageNotice = droppedCurrent ? 'failed' : 'trimmed';
                     console.warn('Chat history trimmed to fit localStorage quota');
                     return;
                 } catch (retryErr) {
@@ -5813,6 +5842,7 @@
                     }
                 }
             }
+            this.chatStorageNotice = 'failed';
             console.error('Chat history too large for localStorage even after trimming');
         }
     },
@@ -7629,19 +7659,23 @@
 
         const newContent = this.editContent.trim();
         const editImages = [...this.editImages];
+        const original = session.messages[index].content;
+        const editFiles = Array.isArray(original)
+            ? original.filter(p => p.type === 'file' && p.file?.file_data)
+            : [];
 
         // Remove all messages from this index onwards
         session.messages = session.messages.slice(0, index);
         this.messages = session.messages;
         this.scheduleEnhanceMessages();
 
-        // Build message content, preserving images
         let content;
-        if (editImages.length > 0) {
+        if (editImages.length > 0 || editFiles.length > 0) {
             content = [];
             for (const img of editImages) {
                 content.push({ type: 'image_url', image_url: { url: img } });
             }
+            content.push(...editFiles);
             content.push({ type: 'text', text: newContent });
         } else {
             content = newContent;

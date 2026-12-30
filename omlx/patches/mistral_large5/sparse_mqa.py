@@ -5,12 +5,14 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models.cache import KVCache
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.sparse_index import fast as index_fast
 from .. import qwen35_verify_qmm
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
-from . import sparse_mqa_metal3, sparse_mqa_nax
+from ..qwen35_verify_sdpa_split import ChainKVCache
+from . import kv_affine8, sparse_mqa_metal3, sparse_mqa_nax
 from .config import TextConfig
 from .kernels import decode_exact_linear, indexer_scores_d128, project
 
@@ -182,6 +184,14 @@ class MistralLarge5Indexer(nn.Module):
             k, _ = cache.update_and_fetch(
                 k, mx.zeros((batch, 1, q_len, 0), dtype=k.dtype)
             )
+        if isinstance(cache, ChainKVCache):
+            base = cache.base
+            parts = (base.keys[..., : base.offset, :], k)
+            scores = [
+                self._score_chunk(q, part, weights, part.shape[2] - 1, None)
+                for part in parts
+            ]
+            return _select_topk(mx.concatenate(scores, axis=-1), self.index_topk)
 
         kv_len = k.shape[2]
         if self.index_topk >= kv_len:
@@ -212,6 +222,8 @@ class MistralLarge5Indexer(nn.Module):
 
 class MistralSparseMQAAttention(nn.Module):
     """NoPE Multi-Query Attention with optional DSA top-k sparse selection."""
+
+    kv_affine8 = False
 
     def __init__(
         self,
@@ -272,7 +284,13 @@ class MistralSparseMQAAttention(nn.Module):
         if isinstance(mask, mx.array) and mask.ndim == 4:
             valid = valid & mx.take_along_axis(mask[:, 0], topk_idx, axis=-1)
 
-        if q_len == 1:
+        packed = keys.dtype == mx.uint8
+        if packed and q_len >= _SPARSE_MQA_BATCHED_ROWS:
+            keys = kv_affine8.unpack(keys, queries.dtype)
+            values = kv_affine8.unpack(values, queries.dtype)
+            packed = False
+
+        if q_len == 1 and not packed:
             idx_1 = topk_idx[:, 0, :]
             k_sel = mx.take_along_axis(keys.squeeze(1), idx_1[:, :, None], axis=1)[
                 :, None, :, :
@@ -309,7 +327,10 @@ class MistralSparseMQAAttention(nn.Module):
             q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
-            if b_idx is None:
+            if packed:
+                k_sel = kv_affine8.gather(k_flat, idx_c, queries.dtype)
+                v_sel = kv_affine8.gather(v_flat, idx_c, queries.dtype)
+            elif b_idx is None:
                 k_sel = mx.take(k_flat.reshape(-1, k_flat.shape[-1]), idx_c, axis=0)
                 v_sel = mx.take(v_flat.reshape(-1, v_flat.shape[-1]), idx_c, axis=0)
             else:
@@ -340,6 +361,43 @@ class MistralSparseMQAAttention(nn.Module):
             outs.append(out_c)
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
 
+    def _chain_sparse_mqa(
+        self,
+        queries: mx.array,
+        base: KVCache,
+        tail_keys: mx.array,
+        tail_values: mx.array,
+        topk_idx: mx.array,
+    ) -> mx.array:
+        split = base.offset
+        row = topk_idx[:, 0, :, None]
+        base_row = mx.minimum(row, split - 1)
+        tail_row = mx.maximum(row - split, 0)
+
+        def pick(stored: mx.array, tail: mx.array) -> mx.array:
+            return mx.where(
+                row < split,
+                mx.take_along_axis(stored.squeeze(1), base_row, axis=1),
+                mx.take_along_axis(tail.squeeze(1), tail_row, axis=1),
+            )[:, None]
+
+        return mx.fast.scaled_dot_product_attention(
+            queries,
+            pick(base.keys, tail_keys),
+            pick(base.values, tail_values),
+            scale=self.scale,
+        )
+
+    def _full_attention(
+        self, queries: mx.array, keys: mx.array, values: mx.array, mask: Any | None
+    ) -> mx.array:
+        if keys.dtype == mx.uint8:
+            keys = kv_affine8.unpack(keys, queries.dtype)
+            values = kv_affine8.unpack(values, queries.dtype)
+        return mx.fast.scaled_dot_product_attention(
+            queries, keys, values, scale=self.scale, mask=mask
+        )
+
     def __call__(
         self,
         x: mx.array,
@@ -367,6 +425,8 @@ class MistralSparseMQAAttention(nn.Module):
         idx_cache = cache[1] if (cache is not None and self.indexer is not None) else None
 
         if kv_cache is not None:
+            if self.kv_affine8:
+                keys, values = kv_affine8.pack(keys), kv_affine8.pack(values)
             keys, values = kv_cache.update_and_fetch(keys, values)
 
         topk_idx = shared_topk_idx
@@ -389,22 +449,20 @@ class MistralSparseMQAAttention(nn.Module):
                     else None
                 )
                 if topk_idx is None or length <= topk_idx.shape[-1]:
-                    rows.append(
-                        mx.fast.scaled_dot_product_attention(
-                            q, k, v, scale=self.scale, mask=row_mask
-                        )
-                    )
+                    rows.append(self._full_attention(q, k, v, row_mask))
                 else:
                     rows.append(
                         self._sparse_mqa(q, k, v, topk_idx[:, i : i + 1], row_mask)
                     )
             output = mx.concatenate(rows, axis=2)
+        elif isinstance(kv_cache, ChainKVCache):
+            output = self._chain_sparse_mqa(
+                queries, kv_cache.base, keys, values, topk_idx
+            )
         elif topk_idx is not None:
             output = self._sparse_mqa(queries, keys, values, topk_idx, mask)
         else:
-            output = mx.fast.scaled_dot_product_attention(
-                queries, keys, values, scale=self.scale, mask=mask
-            )
+            output = self._full_attention(queries, keys, values, mask)
 
         output = output.transpose(0, 2, 1, 3).reshape(
             batch, q_len, self.num_heads * self.v_head_dim

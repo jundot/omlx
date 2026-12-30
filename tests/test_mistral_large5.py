@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -17,6 +17,7 @@ from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import KVCache
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
@@ -25,6 +26,7 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.custom_kernels import moe_staging
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
@@ -40,6 +42,7 @@ from omlx.patches import m5_gather_qmm_nax as nax
 from omlx.patches.mistral_large5 import a8 as mistral5_a8
 from omlx.patches.mistral_large5 import compact as mistral5_compact
 from omlx.patches.mistral_large5 import compact_estimate as mistral5_estimate
+from omlx.patches.mistral_large5 import kv_affine8
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
@@ -59,8 +62,14 @@ from omlx.patches.mistral_large5.config import (
 )
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
+    DRAFT_SCAN_BLOCK,
+    DRAFT_SCAN_GROUP,
+    affine_decode_head,
     affine_q4_decode_head,
     clamped_relu2_fast,
+    draft_candidate_head,
+    draft_scan,
+    draft_scan_rows,
     indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
@@ -107,14 +116,18 @@ needs_nax = pytest.mark.skipif(
 
 
 def _tiny_config(
-    *, with_vision: bool = False, index_topk: int = 8, pattern: str = "M-M*E"
+    *,
+    with_vision: bool = False,
+    index_topk: int = 8,
+    pattern: str = "M-M*E",
+    head_dim: int = 32,
 ) -> ModelConfig:
     text = TextConfig(
         vocab_size=128,
         hidden_size=64,
         num_attention_heads=4,
         num_key_value_heads=1,
-        head_dim=32,
+        head_dim=head_dim,
         intermediate_size=128,
         rms_norm_eps=1e-5,
         hybrid_layer_pattern=pattern,
@@ -499,6 +512,41 @@ def test_decode_logits_match_fp32_quantized_head(
 
 
 @needs_metal
+def test_bf16_head_logits_skip_the_float32_weight_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config()).language_model
+    head = nn.Linear(3072, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    lm.lm_head = head
+    lm.eval()
+    h = mx.random.normal((1, 8, 3072), key=mx.random.key(29)).astype(mx.bfloat16)
+    serial = mx.concatenate(
+        [h[:, i : i + 1].astype(mx.float32) @ head.weight.T for i in range(8)], axis=1
+    )
+    mx.eval(serial)
+
+    head_calls = []
+    linear_call = nn.Linear.__call__
+
+    def record_head_call(layer, x):
+        if layer is head:
+            head_calls.append(x.shape)
+        return linear_call(layer, x)
+
+    monkeypatch.setattr(nn.Linear, "__call__", record_head_call)
+    for n in range(1, 9):
+        assert mx.array_equal(lm._project_logits(h[:, :n]), serial[:, :n]).item()
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        for n in range(2, 9):
+            assert mx.array_equal(lm._project_logits(h[:, :n]), serial[:, :n]).item()
+    finally:
+        set_verify_qmm_armed(False)
+    assert head_calls == []
+
+
+@needs_metal
 def test_decode_switch_mlp_matches_stock_expert_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -666,6 +714,40 @@ def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch)
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
+@needs_metal
+def test_affine_experts_run_short_rows_grouped_with_stock_bits(tmp_path, monkeypatch):
+    mx.random.seed(5)
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 20
+    cfg.text_config.num_experts_per_tok = 10
+    cfg.text_config.moe_latent_size = 768
+    cfg.text_config.moe_intermediate_size = 4096
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    mlp = model.language_model.model.layers[2].mlp
+    quant = {"group_size": 64, "bits": 3, "mode": "affine"}
+    _save_offload_checkpoint(model, tmp_path, quant)
+    model.eval()
+    resident = mlp.switch_mlp
+    x = mx.random.normal((1, 8, 768)).astype(mx.bfloat16)
+    ids = ((mx.arange(80).reshape(1, 8, 10) * 7) % 10).astype(mx.uint32)
+    expected = {}
+    for n in (2, 3, 6):
+        h = resident.w1(mx.expand_dims(x[:, :n], (-2, -3)), ids[:, :n])
+        h = clamped_relu2(h, resident.clamp_scale)
+        expected[n] = resident.w2(h, ids[:, :n]).squeeze(-2)
+    mx.eval(expected)
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+
+    def stock_gather(*args, **kwargs):
+        pytest.fail("fell back to gather_qmm")
+
+    monkeypatch.setattr(mx, "gather_qmm", stock_gather)
+    for switch in (resident, mlp.switch_mlp):
+        for n, want in expected.items():
+            assert mx.array_equal(switch(x[:, :n], ids[:, :n]), want).item()
+
+
 @needs_nax
 def test_compact_switch_preserves_score_precision(
     monkeypatch: pytest.MonkeyPatch,
@@ -731,6 +813,19 @@ def test_short_row_batched_with_long_row_matches_alone(pattern: str) -> None:
     assert mx.max(mx.abs(batched - alone)).item() < 1e-4
 
 
+@needs_metal
+def test_affine8_short_row_batched_with_long_row_matches_alone() -> None:
+    mx.random.seed(7)
+    model = Model(_tiny_config(pattern="*-*-", head_dim=64))
+    model.language_model.configure_kv_affine8(True)
+    mx.eval(model.parameters())
+    long_prompt = mx.random.randint(3, 128, (40,), key=mx.random.key(1)).tolist()
+    short_prompt = mx.random.randint(3, 128, (5,), key=mx.random.key(2)).tolist()
+    (alone,) = _greedy_logprobs(model, [short_prompt])
+    _, batched = _greedy_logprobs(model, [long_prompt, short_prompt])
+    assert mx.max(mx.abs(batched - alone)).item() < 0.03
+
+
 def test_nano_residency_preserves_admitted_bytes():
     layout = dict.fromkeys(range(28), 3342336)
     assert (
@@ -744,8 +839,8 @@ def test_nano_residency_preserves_admitted_bytes():
     assert _mistral_capacities(layout, 512, 256, 10) == [256] * 28
 
 
-def _save_offload_checkpoint(model, tmp_path):
-    quant = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+def _save_offload_checkpoint(model, tmp_path, quant=None):
+    quant = quant or {"group_size": 32, "bits": 4, "mode": "mxfp4"}
     nn.quantize(model.language_model.model.layers[2].mlp.switch_mlp, **quant)
     tensors = dict(tree_flatten(model.parameters()))
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
@@ -2353,6 +2448,108 @@ def test_gdp_single_token_decode_compile_matches_eager(
     assert compiled == 4
 
 
+@needs_metal
+def test_kv_affine8_rows_decode_within_one_code_step() -> None:
+    mx.random.seed(5)
+    x = (mx.random.normal((1, 1, 37, 128)) * 3).astype(mx.bfloat16)
+    x[0, 0, 3, :64] = 0.25
+    rows = kv_affine8.pack(x)
+    assert rows.dtype == mx.uint8
+    assert rows.shape == (1, 1, 37, kv_affine8.row_width(128)) == (1, 1, 37, 136)
+
+    back = kv_affine8.unpack(rows, mx.float32).reshape(37, 2, 64)
+    groups = x.astype(mx.float32).reshape(37, 2, 64)
+    step = (mx.max(groups, axis=-1) - mx.min(groups, axis=-1)) / 255
+    assert mx.all(mx.abs(back - groups) <= step[..., None]).item()
+    assert mx.all(back[3, 0] == 0.25).item()
+
+    full = kv_affine8.unpack(rows, mx.bfloat16)
+    for batch in (1, 2):
+        idx = mx.random.randint(0, 37, (batch, 5, 9)).astype(mx.int32)
+        table = mx.repeat(rows[0], batch, axis=0)
+        picked = kv_affine8.gather(table, idx, mx.bfloat16)
+        assert mx.array_equal(picked, mx.take(full[0, 0], idx, axis=0)).item()
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    ("head_dim", "q_len", "kv_len", "topk"),
+    [(64, 1, 40, 16), (64, 20, 40, 16), (256, 64, 96, 64)],
+)
+def test_sparse_mqa_reads_8bit_rows_like_their_unpacked_values(
+    head_dim: int, q_len: int, kv_len: int, topk: int
+) -> None:
+    mx.random.seed(41)
+    cfg = TextConfig(
+        hidden_size=128,
+        num_attention_heads=16,
+        num_key_value_heads=1,
+        head_dim=head_dim,
+        intermediate_size=256,
+        hybrid_layer_pattern="*",
+        index_topk=topk,
+    )
+    attn = mistral5_sparse_mqa.MistralSparseMQAAttention(cfg, has_indexer=False)
+
+    for batch in (1, 2):
+        q = mx.random.normal((batch, 16, q_len, head_dim)).astype(mx.bfloat16)
+        k, v = (
+            kv_affine8.pack(
+                mx.random.normal((batch, 1, kv_len, head_dim)).astype(mx.bfloat16)
+            )
+            for _ in range(2)
+        )
+        q_pos = mx.arange(kv_len - q_len, kv_len, dtype=mx.int32)[None, :, None]
+        scores = mx.random.normal((batch, q_len, kv_len))
+        scores = mx.where(mx.arange(kv_len)[None, None, :] <= q_pos, scores, -1e9)
+        idx = mx.argpartition(-scores, kth=topk - 1, axis=-1)[..., :topk].astype(
+            mx.int32
+        )
+
+        got = attn._sparse_mqa(q, k, v, idx, None)
+        want = attn._sparse_mqa(
+            q,
+            kv_affine8.unpack(k, mx.bfloat16),
+            kv_affine8.unpack(v, mx.bfloat16),
+            idx,
+            None,
+        )
+        assert mx.array_equal(got, want).item()
+
+
+@needs_metal
+def test_affine8_cache_packs_trunk_kv_and_stays_close_to_exact() -> None:
+    models = []
+    for affine8 in (False, True):
+        mx.random.seed(123)
+        model = Model(_tiny_config(index_topk=4, head_dim=64, pattern="*E*E"))
+        model.language_model.attach_mtp()
+        model.language_model.configure_kv_affine8(affine8)
+        mx.eval(model.parameters())
+        models.append(model)
+    exact, packed = models
+    tokens = mx.array(
+        [[1, 5, 12, 33, 7, 19, 42, 3, 9, 77, 21, 60, 13, 14, 15, 90]], dtype=mx.int32
+    )
+    lm = packed.language_model
+    cache = lm.make_cache()
+    got = lm(tokens, cache=cache).logits
+    want = exact.language_model(tokens, cache=exact.language_model.make_cache()).logits
+
+    sparse = [c for c in cache if hasattr(c, "caches")]
+    assert len(sparse) == 2
+    for layer in sparse:
+        kv, index_keys = layer.caches
+        assert kv.keys.dtype == kv.values.dtype == mx.uint8
+        assert kv.keys.shape[-1] == kv.values.shape[-1] == kv_affine8.row_width(64)
+        assert index_keys.keys.dtype == mx.float32
+    assert not lm.mtp.layers[0].self_attn.kv_affine8
+    assert mx.max(mx.abs(got - want)).item() < 0.03
+
+    assert numerics_revision_for_model(exact) is None
+    assert numerics_revision_for_model(packed) == "kv-affine8-1"
+
+
 @pytest.mark.parametrize(
     ("head_dim", "q_len", "kv_len", "topk"), [(64, 20, 40, 16), (256, 64, 96, 64)]
 )
@@ -2508,9 +2705,11 @@ def test_load_tokenizer_replaces_the_first_shipped_template_in_memory(tmp_path) 
     assert load_tokenizer(tmp_path).chat_template == first + "custom"
 
 
-def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:
-    cfg = _tiny_config(with_vision=False, index_topk=8)
+@pytest.mark.parametrize("affine8", [False, True])
+def test_scheduler_hot_cache_only_prefix_hit_mistral_large5(affine8: bool) -> None:
+    cfg = _tiny_config(with_vision=False, index_topk=8, head_dim=64)
     model = Model(cfg)
+    model.language_model.configure_kv_affine8(affine8)
     adapter = VLMModelAdapter(model)
 
     class _FakeTok:
@@ -2560,6 +2759,102 @@ def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:
         while not r2.is_finished():
             sched.step()
         assert r2.cached_tokens == 2099
+
+
+class _SpaceTok:
+    eos_token_id = 2
+    eos_token_ids = {2}
+
+    def encode(self, text: str, **kw):
+        del kw
+        return [int(x) for x in text.split()]
+
+    def decode(self, ids, **kw):
+        del kw
+        return " ".join(str(i) for i in ids)
+
+
+def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: bool):
+    sched = Scheduler(
+        VLMModelAdapter(model),
+        _SpaceTok(),
+        SchedulerConfig(
+            paged_cache_block_size=256,
+            max_num_seqs=2,
+            paged_ssd_cache_dir=cache_dir,
+            hot_cache_only=True,
+            hot_cache_max_size=256 * 1024 * 1024,
+            completion_batch_size=2,
+            prefill_step_size=512,
+        ),
+    )
+    rebuilds = []
+    rebuild = sched.block_aware_cache.reconstruct_cache
+    sched.block_aware_cache.reconstruct_cache = lambda table, **kw: (
+        rebuilds.append(table.num_tokens) or rebuild(table, **kw)
+    )
+    prompts = [
+        [10 + (i % 100) for i in range(700)],
+        [90 - (i % 70) for i in range(650)],
+    ]
+    reply_tokens = [4, 9]
+    turns = []
+    try:
+        for n, group in enumerate(rounds):
+            if not keep:
+                sched._kept_turn_cache = None
+            requests = [
+                Request(
+                    request_id=f"round-{n}-conversation-{c}",
+                    prompt=" ".join(str(t) for t in prompts[c]),
+                    prompt_token_ids=list(prompts[c]),
+                    sampling_params=SamplingParams(
+                        max_tokens=reply_tokens[c], temperature=0.0
+                    ),
+                )
+                for c in group
+            ]
+            for request in requests:
+                sched.add_request(request)
+            while (
+                any(not request.is_finished() for request in requests)
+                or sched._pending_async_removes
+            ):
+                sched.step()
+            for c, request in zip(group, requests):
+                turns.append((c, request.cached_tokens, list(request.output_token_ids)))
+                prompts[c] += list(request.output_token_ids) + [50 + n, 51, 52, 53]
+    finally:
+        sched.shutdown()
+    return turns, rebuilds
+
+
+@pytest.mark.parametrize(
+    ("rounds", "kept_turns"),
+    [
+        ([[0], [0], [0]], 2),
+        ([[0], [0], [1], [0]], 1),
+        ([[0, 1], [0, 1], [1], [1, 0], [0, 1], [1, 0]], None),
+    ],
+)
+def test_scheduler_hands_a_finished_turn_its_cache_on_the_next_turn(
+    tmp_path, rounds, kept_turns
+) -> None:
+    mx.random.seed(7)
+    model = Model(_tiny_config(with_vision=False, index_topk=8))
+    model.language_model.attach_mtp()
+    model.language_model.configure_mtp(True)
+    mx.eval(model.parameters())
+
+    from_blocks, block_rebuilds = _run_rounds(
+        model, str(tmp_path / "blocks"), rounds, keep=False
+    )
+    kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
+
+    assert sum(cached > 0 for _, cached, _ in from_blocks) == len(block_rebuilds)
+    assert kept == from_blocks
+    saved = len(block_rebuilds) - len(kept_rebuilds)
+    assert saved == kept_turns if kept_turns is not None else saved > 0
 
 
 def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
@@ -2739,6 +3034,88 @@ def test_mtp_draft_head_projects_through_q4_copy(
     assert draft.shape == (2, 1, 65536)
 
 
+@needs_metal
+def test_draft_scan_scores_rows_from_their_one_bit_copy() -> None:
+    width, vocab = 1024, 8192
+    weight = mx.random.normal((vocab, width), key=mx.random.key(61)) * 0.02
+    w = np.array(weight).reshape(vocab, -1, DRAFT_SCAN_GROUP)
+    high = w > w.mean(axis=-1, keepdims=True)
+    upper = w.mean(axis=-1, where=high, keepdims=True)
+    lower = w.mean(axis=-1, where=~high, keepdims=True)
+    copy = np.where(high, upper, lower).reshape(vocab, width)
+
+    x = mx.random.normal((1, 6, width), key=mx.random.key(62))
+    x = x * mx.exp(mx.random.normal((1, 1, width), key=mx.random.key(67)))
+    want = np.array(x)[0].astype(np.float64) @ copy.T
+    bits, meta = draft_scan_rows(weight)
+    got = draft_scan(x, bits, meta)
+    assert got.shape == (6, vocab)
+    assert np.abs(np.array(got) - want).max() < 0.1 * want.std()
+    for rows in (1, 2, 3, 4):
+        part = draft_scan(x[:, :rows], bits, meta)
+        assert mx.array_equal(part, got[:rows]).item()
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    ("width", "rows"), [(1024, 1), (5632, 1), (5632, 4), (1024, 8)]
+)
+def test_draft_candidate_head_rescores_each_rows_best(width: int, rows: int) -> None:
+    vocab = 16384
+    weight = mx.random.normal((vocab, width), key=mx.random.key(63)) * 0.02
+    x = mx.random.normal((1, rows, width), key=mx.random.key(64))
+    planted = mx.array([5, 4097, 9000, 16383])
+    for m in range(rows):
+        unit = x[0, m] / mx.linalg.norm(x[0, m])
+        at = (planted + 37 * m) % vocab
+        weight[at] = weight[at] + unit * mx.array([[0.9], [0.6], [0.5], [0.4]])
+    q8 = mx.quantize(weight.astype(mx.bfloat16), group_size=64, bits=8)
+    q8 = (q8[0], q8[1].astype(mx.bfloat16), q8[2].astype(mx.bfloat16))
+    bits, meta = draft_scan_rows(weight)
+
+    got = draft_candidate_head(x, *q8, bits, meta)
+    assert got.shape == (1, rows, vocab)
+    blocks = vocab // DRAFT_SCAN_BLOCK
+    for m in range(rows):
+        row = got[0, m]
+        whole = affine_decode_head(x[:, m : m + 1], *q8).reshape(-1)
+        kept = mx.isfinite(row)
+        assert blocks // 4 <= kept.sum().item() < vocab // 8
+        assert mx.array_equal(row, mx.where(kept, whole, -mx.inf)).item()
+        at = (planted + 37 * m) % vocab
+        assert kept[at].all().item()
+        assert mx.argmax(row).item() == mx.argmax(whole).item() == at[0].item()
+
+
+@needs_metal
+def test_mtp_draft_logits_use_candidates_only_when_asked() -> None:
+    width = 1024
+    lm = Model(_tiny_config()).language_model
+    weight = mx.random.normal((65536, width), key=mx.random.key(65)) * 0.02
+    head = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8)
+    head.weight, scales, biases = mx.quantize(weight.astype(mx.bfloat16), 64, 8)
+    head.scales, head.biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
+    lm.lm_head = head
+    lm.eval()
+
+    h = mx.random.normal((2, 1, width), key=mx.random.key(66)).astype(mx.bfloat16)
+    asked = lm._project_mtp_draft_logits(h, candidates=True)
+    assert asked.shape == (2, 1, 65536)
+    for m in range(2):
+        row = asked[m, 0]
+        whole = affine_decode_head(
+            h[m : m + 1].astype(mx.float32), head.weight, head.scales, head.biases
+        ).reshape(-1)
+        kept = mx.isfinite(row)
+        assert 128 <= kept.sum().item() < 65536 // 8
+        assert mx.array_equal(row, mx.where(kept, whole, -mx.inf)).item()
+        assert mx.argmax(row).item() == mx.argmax(whole).item()
+    assert mx.isfinite(lm._project_mtp_draft_logits(h)).all().item()
+
+    lm.lm_head = nn.Linear(width, 1024, bias=False)
+    assert mx.isfinite(lm._project_mtp_draft_logits(h, candidates=True)).all().item()
+
+
 def test_batched_rollback_ragged_accepted_matches_serial() -> None:
     mx.random.seed(11)
     lm = Model(_tiny_config(pattern="M-M*E*")).language_model
@@ -2802,8 +3179,18 @@ def test_batched_mtp_drafts_match_ragged_serial_heads() -> None:
         mtp_bg._chain_next_drafts(row, ref, hidden, tokens, None)
         expected.append(ref.drafts.tolist())
 
+    asked = []
+    project = lm._project_mtp_draft_logits
+
+    def spy(h, candidates=False):
+        asked.append((h.shape[0], candidates))
+        return project(h, candidates)
+
+    object.__setattr__(lm, "_project_mtp_draft_logits", spy)
     batched_head.draft(batch, jobs)
     batched_head.flush(owner)
+    object.__delattr__(lm, "_project_mtp_draft_logits")
+    assert asked == [(2, True), (2, True)]
     assert [job[1].drafts.tolist() for job in jobs] == expected
     assert [job[1].mtp_cache[0].offset for job in jobs] == [3, 4]
 
@@ -2955,3 +3342,72 @@ def test_stacked_images_are_encoded_one_at_a_time() -> None:
 
     assert batches == [1, 1]
     assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()
+
+
+def test_later_turn_encodes_only_the_new_image() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    img = model.config.image_token_index
+    pixels = mx.random.normal((3, 3, 56, 56), key=mx.random.key(0))
+    sizes = mx.array([[56, 56], [28, 56], [56, 28]])
+    ids = mx.array([[1] + [img] * 4 + [2] + [img] * 2 + [3] + [img] * 2])
+    images = [Image.new("RGB", (56, 56), (i, 0, 0)) for i in range(3)]
+    expected = model.get_input_embeddings(ids, pixels, image_sizes=sizes).inputs_embeds
+
+    engine = VLMBatchedEngine("mistral-large5-test")
+    engine._vlm_model = model
+    engine._processor = MagicMock()
+    engine._vision_cache = VisionFeatureSSDCache(cache_dir=None)
+    messages = [{"role": "user", "content": ""}]
+
+    def embed_turn(num_images: int, num_tokens: int) -> mx.array:
+        engine._format_messages_for_vlm_template = MagicMock(
+            return_value=(messages, [(0, num_images)])
+        )
+        inputs = {
+            "input_ids": ids[:, :num_tokens],
+            "pixel_values": pixels[:num_images],
+            "image_sizes": sizes[:num_images],
+        }
+        with patch("mlx_vlm.utils.prepare_inputs", return_value=inputs):
+            return engine._prepare_vision_inputs(messages, images[:num_images])[1]
+
+    embed_turn(2, 8)
+    tower = type(model.vision_tower)
+    with patch.object(
+        tower, "__call__", autospec=True, side_effect=tower.__call__
+    ) as encode:
+        embeds = embed_turn(3, 11)
+
+    assert [c.kwargs["image_sizes"][0].tolist() for c in encode.call_args_list] == [
+        [56, 28]
+    ]
+    assert mx.array_equal(embeds, expected).item()
+
+
+@pytest.mark.parametrize("topk, index_dim", [(8, 16), (512, 128)])
+def test_mtp_chain_tails_match_head_cache_writes(topk: int, index_dim: int) -> None:
+    mx.random.seed(29)
+    cfg = _tiny_config(index_topk=topk)
+    cfg.text_config.mtp_config["dsa"].update(n_heads=4, head_dim=index_dim)
+    lm = Model(cfg).language_model
+    lm.attach_mtp()
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    history = topk + 32
+    cache = lm.make_mtp_cache()
+    prompt = mx.random.normal((1, history, 64)).astype(mx.bfloat16)
+    lm.mtp_forward(prompt, mx.arange(history)[None] % 128, cache)
+
+    def chain(steps: list) -> list:
+        h, tok, outs = prompt[:, :1], mx.array([[9]]), []
+        for _ in range(3):
+            logits, h = lm.mtp_forward(h, tok, steps, return_hidden=True)
+            tok = mx.argmax(logits, axis=-1)
+            outs += [logits, h]
+        mx.eval(outs)
+        return outs
+
+    tails = chain(lm.mtp_chain_caches(cache))
+    assert [c.offset for c in cache] == [history, history]
+    for got, want in zip(tails, chain(cache)):
+        assert mx.array_equal(got, want).item()

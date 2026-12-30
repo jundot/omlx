@@ -287,7 +287,7 @@ def test_flash_engram_submits_ids_before_prefix_only_for_ssd(tmp_path, monkeypat
     monkeypatch.setattr(mx, "async_eval", record)
     monkeypatch.setattr(Engram, "lookup", record_lookup)
     monkeypatch.setattr(
-        verify_dispatch, "short_gpu_verify", lambda rows: verifying and rows == 2
+        verify_dispatch, "eligible", lambda rows: verifying and rows == 2
     )
 
     engram(streams, ngrams, keep)
@@ -683,7 +683,6 @@ def test_dfly21_anchor_generation(monkeypatch):
 @pytest.mark.skipif(mx.default_device() != mx.gpu, reason="prepares on the GPU")
 def test_dfly21_block_prepared_before_the_rollback_matches_one_after(monkeypatch):
     cache_rollback.apply()
-    monkeypatch.setattr(verify_dispatch, "_supported_gpu", lambda: True)
     config = _with_dfly21(_flash_config())
     config["text_config"]["index_topk"] = 2048
     model = _model(config)
@@ -833,6 +832,71 @@ def test_oq_build_with_its_drafter_loads(tmp_path, with_dfly):
         load_vlm_model(out, strict=True)
 
 
+def test_int4_release_loads(tmp_path):
+    apply_patch()
+    config = _with_dfly21(_flash_config())
+    config["text_config"].update(
+        routed_expert_hidden_size=128, moe_intermediate_size=128
+    )
+    weights = _bf16_parameters(_model(config))
+    released = {
+        k.removeprefix("language_model."): v
+        for k, v in weights.items()
+        if ".dfly." not in k and ".switch_mlp." not in k
+    }
+    released.update(_draft_as_released(weights))
+    expected = {}
+
+    def pack(*shape):
+        codes = mx.random.randint(0, 16, (*shape[:-1], shape[-1] // 8, 8))
+        shifts = 4 * mx.arange(8, dtype=mx.uint32)
+        words = (codes.astype(mx.uint32) << shifts).sum(axis=-1).view(mx.int32)
+        scales = mx.full((*shape[:-1], shape[-1] // 128), 0.25, mx.bfloat16)
+        return words, scales, (codes.flatten(-2) - 8) * 0.25
+
+    for layer in range(1, 6):
+        source = f"model.layers.{layer}.mlp.experts"
+        target = f"model.layers.{layer}.mlp.switch_mlp"
+        for name, rows in (("gate_up_proj", 256), ("down_proj", 128)):
+            words, scales, value = pack(16, rows, 128)
+            released[f"{source}.{name}_packed"] = words
+            released[f"{source}.{name}_scale"] = scales
+            expected[f"{target}.{name}"] = value
+        both = expected.pop(f"{target}.gate_up_proj")
+        expected[f"{target}.gate_proj"] = both[:, :128]
+        expected[f"{target}.up_proj"] = both[:, 128:]
+    for name in ("gate_proj", "up_proj", "down_proj", "out_proj"):
+        base = f"model.dfly_layers.logit_correction.{name}"
+        shape = released.pop(f"{base}.weight").shape
+        words, scales, expected[f"dfly.logit_correction.{name}"] = pack(*shape)
+        released[f"{base}.weight_packed"] = words
+        released[f"{base}.weight_scale"] = scales
+        released[f"{base}.weight_shape"] = mx.array(shape)
+    released["model.dfly_layers.lm_head.weight"] = mx.zeros((VOCAB, 128), mx.uint8)
+    released["model.dfly_layers.lm_head.weight_scale"] = mx.ones((3, 1), mx.bfloat16)
+
+    int4 = {"num_bits": 4, "type": "int", "strategy": "group", "group_size": 128}
+    fp8 = {"num_bits": 8, "type": "float", "block_structure": [128, 128]}
+    config["quantization_config"] = {
+        "quant_method": "compressed-tensors",
+        "format": "mixed-precision",
+        "config_groups": {
+            "linear_fp8": {"format": "float-quantized", "weights": fp8},
+            "moe_int4": {"format": "pack-quantized", "weights": int4},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), released)
+
+    model = load_vlm_model(tmp_path, strict=True)
+    modules = dict(model.language_model.named_modules())
+    for path, value in expected.items():
+        m = modules[path]
+        got = mx.dequantize(m.weight, m.scales, m.biases, m.group_size, m.bits)
+        assert mx.array_equal(got, value), path
+        assert memoryview(m.weight).c_contiguous, path
+
+
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
     """Two requests draft at once, each from its own caches.
@@ -918,6 +982,19 @@ def test_text_decode_leaves_no_unread_position_history():
     graph = io.StringIO()
     mx.export_to_dot(graph, cache[0].caches[2].values)
     assert graph.getvalue().count("SliceUpdate") <= 1
+
+
+@pytest.mark.parametrize("config", [_hy4_config, _flash_config])
+def test_short_context_leaves_no_unread_index_history(config):
+    lm = _model(config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    index = cache[0].caches[1]
+    for array in (index.keys, index.values):
+        graph = io.StringIO()
+        mx.export_to_dot(graph, array)
+        assert graph.getvalue().count("SliceUpdate") <= 1
 
 
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
@@ -1596,3 +1673,32 @@ def test_flash_history_restored_without_positions_still_serves_text():
         np.array(lm(mx.array([[int(t)]]), cache=cache).logits)[0, 0] for t in ids[24:]
     ]
     np.testing.assert_allclose(np.stack(steps), expected[24:], atol=2e-4)
+
+
+def test_refine_slots_releases_engram_embedding_before_writer():
+    cfg = _flash_config()
+    text = ModelConfig.from_dict(cfg).text_config
+    layer_idx = text.engram_layer_ids[0] - 1
+    block = language.DecoderLayer(text, layer_idx)
+    mx.eval(block.parameters())
+    assert block.engram_layer.multi_head_embedding.embedding.weight.size > 0
+    seen_sizes = []
+
+    class DummyWriter:
+        def process(self, collector, modules, stats):
+            seen_sizes.append(
+                block.engram_layer.multi_head_embedding.embedding.weight.size
+            )
+
+        def layer_done(self, idx):
+            pass
+
+    oq._refine_slots(
+        block,
+        f"language_model.model.layers.{layer_idx}.",
+        layer_idx,
+        lambda collector: True,
+        DummyWriter(),
+        {"skipped_layers": 0},
+    )
+    assert seen_sizes == [0]

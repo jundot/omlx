@@ -38,6 +38,8 @@
                         <p class="text-sm text-neutral-500 mt-2">{{ t('bench.description') }}</p>
                     </div>
 
+                    {% include "dashboard/_nax_build_banner.html" %}
+
                     <!-- "Another bench is running" banner. Shown when the
                          server reports a running run that this tab isn't
                          attached to (e.g. another tab started one while this
@@ -118,15 +120,6 @@
                                     </template>
                                 </div>
                                 <p class="text-xs text-neutral-400 mt-1.5">{{ t('bench.config.generation_hint') }}</p>
-                                <label class="inline-flex items-start gap-2 cursor-pointer mt-3">
-                                    <input type="checkbox"
-                                           x-model="benchAlignPromptToAne"
-                                           class="mt-0.5 w-4 h-4 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900 disabled:opacity-50">
-                                    <span>
-                                        <span class="block text-sm font-medium text-neutral-700">{{ t('bench.config.ane_aligned_prompt') }}</span>
-                                        <span class="block text-xs text-neutral-400 mt-1">{{ t('bench.config.ane_aligned_prompt_hint') }}</span>
-                                    </span>
-                                </label>
                             </div>
 
                             <!-- Batch Config -->
@@ -166,6 +159,15 @@
                                         <span>
                                             <span class="block text-sm font-medium text-neutral-700">{{ t('bench.config.force_lm_engine') }}</span>
                                             <span class="block text-xs text-neutral-400 mt-1">{{ t('bench.config.force_lm_engine_hint') }}</span>
+                                        </span>
+                                    </label>
+                                    <label class="inline-flex items-start gap-2 cursor-pointer">
+                                        <input type="checkbox"
+                                               x-model="benchAlignPromptToAne"
+                                               class="mt-0.5 w-4 h-4 shrink-0 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900 disabled:opacity-50">
+                                        <span>
+                                            <span class="block text-sm font-medium text-neutral-700">{{ t('bench.config.ane_aligned_prompt') }}</span>
+                                            <span class="block text-xs text-neutral-400 mt-1">{{ t('bench.config.ane_aligned_prompt_hint') }}</span>
                                         </span>
                                     </label>
                                     <!-- External OpenAI-compatible endpoint -->

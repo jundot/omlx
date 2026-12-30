@@ -135,10 +135,14 @@ def test_qwen4_qsa_memory_includes_indexer_and_mrope_state():
     assert estimate == 12 * (2 * 2 * 128 * 2 + 128 * 2 + 3 * 8)
 
 
-def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only():
+@pytest.mark.parametrize(("affine8", "vector_bytes"), [(False, 512), (True, 272)])
+def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only(
+    affine8, vector_bytes
+):
     text_config = TextConfig(
-        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
     )
+    text_config.kv_affine8 = affine8
     sched = _make_scheduler()
     sched.memory_monitor = MagicMock()
     sched.model = MagicMock()
@@ -147,7 +151,7 @@ def test_scheduler_prices_mistral_large5_indexer_cache_as_keys_only():
     sched._set_model_info_for_monitor()
 
     kwargs = sched.memory_monitor.set_model_info.call_args.kwargs
-    assert kwargs["kv_bytes_per_token"] == 8 * (2 * 256 + 128) * 2
+    assert kwargs["kv_bytes_per_token"] == 8 * (2 * vector_bytes + 128 * 2)
 
 
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():

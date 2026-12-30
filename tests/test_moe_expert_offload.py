@@ -23,6 +23,7 @@ import pytest
 try:
     import mlx.core as mx
     import mlx.nn as nn
+    from mlx.utils import tree_flatten
     from mlx_lm.models.switch_layers import SwitchGLU
 
     HAS_MLX = True
@@ -182,6 +183,25 @@ class TestApplyAndForward:
             assert isinstance(layer.experts.switch_glu, OffloadSwitchGLU)
             assert layer.experts.switch_glu.cache.capacity == 8  # 25% of 32
 
+    def test_materialize_bounds_each_eval_to_one_layer(self, tmp_path, monkeypatch):
+        model, _ = self._wrapped_model(tmp_path)
+        apply_moe_expert_offload(model, tmp_path, resident_fraction=0.25)
+        cache = model.layers[0].experts.switch_glu.cache
+        layer_bytes = cache.capacity * cache.expert_bytes + cache.map.nbytes
+        submitted = []
+        evaluate = mx.eval
+
+        def measure(*args):
+            submitted.append(
+                sum(a.nbytes for _, a in tree_flatten(args) if isinstance(a, mx.array))
+            )
+            evaluate(*args)
+
+        monkeypatch.setattr(mx, "eval", measure)
+        offload_module.materialize_offload_state(model)
+        assert sum(submitted) == 2 * layer_bytes
+        assert max(submitted) <= layer_bytes
+
     def test_materialize_reaches_every_cache_the_module_walk_cannot(self):
         """The caches' slot maps and resident slots live on plain attributes,
         invisible to materialize_lazy_state's module walk; left lazy they stay
@@ -332,6 +352,19 @@ class TestApplyAndForward:
                 ids = ids + (x * 0).sum().astype(mx.uint32)
         mx.eval(x)
         assert (len(results), len(waits)) == (2, 1)
+
+    def test_read_scope_serves_experts_outside_the_affine_kernel(self, tmp_path):
+        glu = SwitchGLU(512, 320, E)
+        glu.set_dtype(mx.bfloat16)
+        nn.quantize(glu, group_size=32, bits=4, mode="mxfp4")
+        _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+        model = _MiniMoE([glu])
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        ids = mx.array([[[7, 9]]], dtype=mx.uint32)
+        with moe_verify_gather.read_scope(True):
+            got = model.layers[0].experts.switch_glu(x, ids)
+        assert mx.array_equal(got, glu(x, ids)).item()
 
     def test_routes_beyond_the_slots_leave_the_cache_untouched(self, native_switch):
         switch, glu = native_switch

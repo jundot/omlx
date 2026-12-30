@@ -4,11 +4,17 @@
 
 from __future__ import annotations
 
+import importlib
+
 import mlx.core as mx
 import numpy as np
 import pytest
 
 from omlx.custom_kernels.sparse_index import fast
+from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+
+apply_mlx_vlm_qwen4_exp_compat_patch()
+qsa_fast = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_fast")
 
 TOPK = 512
 
@@ -143,3 +149,22 @@ def test_qwen4_qsa_topk_matches_causal_sentinel_rows(sentinel):
 def test_qwen4_qsa_topk_fails_closed_outside_fixed_contract(scores, topk):
     with pytest.raises(ValueError, match="qsa_topk_indices"):
         fast.qsa_topk_indices(scores, topk)
+
+
+@pytest.mark.parametrize("blocks", [16_384, 40_961, 262_144])
+@pytest.mark.parametrize("kind", ["normal", "ties", "masked", "constant", "clustered"])
+def test_qwen4_qsa_prompt_selection_matches_argpartition(monkeypatch, blocks, kind):
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_TOPK_DISABLED", True)
+    rng = np.random.default_rng(blocks)
+    scores = np.maximum(rng.standard_normal((1, 12, blocks), dtype=np.float32), 0)
+    if kind == "ties":
+        scores = np.round(scores * 3) / 3
+    elif kind == "masked":
+        scores[..., 520:] = np.finfo(np.float32).min
+    elif kind == "constant":
+        scores[:] = 1
+    elif kind == "clustered":
+        scores[..., -600:] += 9
+    scores = mx.array(scores)
+    actual = qsa_fast._native_topk_indices(scores, TOPK)
+    assert mx.array_equal(actual, _sorted_sets(_reference_indices(scores))).item()

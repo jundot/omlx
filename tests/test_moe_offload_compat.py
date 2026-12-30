@@ -166,6 +166,34 @@ def test_oqh_experts_are_refused_for_other_families(tmp_path):
     )
 
 
+def test_trellis_mistral_is_read_as_a_trellis_layout(tmp_path):
+    base = "language_model.model.layers.0.mlp.switch_mlp"
+    raw = {
+        "model_type": "mistral_large5",
+        "text_config": {
+            "num_hidden_layers": 1,
+            "ffn_layer_types": ["moe"],
+            "hidden_size": 1024,
+            "n_routed_experts": 16,
+            "num_experts_per_tok": 2,
+            "moe_latent_size": 512,
+            "moe_intermediate_size": 256,
+        },
+        "omlx_oqh": {
+            "version": 2,
+            "tensors": {
+                f"{base}.{proj}": {"code": "t4"}
+                for proj in ("gate_up_proj", "down_proj")
+            },
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"t": mx.zeros((1,))})
+    ok, reason = moe_offload_compatibility(tmp_path)
+    assert ok is False
+    assert "tq_words" in reason and "w1.weight" not in reason
+
+
 @pytest.mark.parametrize("kind", ["mixtral", "llama"])
 def test_unverified_type_is_hidden_even_with_matching_experts(tmp_path, kind):
     _checkpoint(tmp_path, kind)

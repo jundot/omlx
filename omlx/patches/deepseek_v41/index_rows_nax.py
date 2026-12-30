@@ -18,12 +18,13 @@ _KEYS, _HEADS = 32, 16
 _SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
-    constexpr int HALVES = H / 16, ROWS = CAND ? 1 : NB;
+    constexpr int HALVES = H / 16;
+    const int ROWS = CAND ? 1 : q_shape[1];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     const uint first = threadgroup_position_in_grid.x * 32, own = threadgroup_position_in_grid.y;
     const int keys_held = meta[0], width = meta[1], start = meta[2];
     threadgroup bfloat16_t tile[32][D];
-    threadgroup float totals[ROWS * HALVES][32];
+    threadgroup float totals[(CAND ? 1 : 16) * HALVES][32];
     {
         const uint k = tid / 4, part = tid % 4, at = first + k;
         const int row = int(at) < width ? (CAND ? candidates[size_t(own) * width + at] : int(at)) : -1;
@@ -118,7 +119,7 @@ def index_row_scores(q, keys, weights, start, ratio, candidates=None):
     meta = mx.array([keys.shape[1], width, start, 0, 0, 0, 0, 0], mx.int32)
     return _kernel()(
         inputs=[q, keys, weights, meta if candidates is None else candidates, meta],
-        template=[("H", heads), ("D", dim), ("NB", rows if candidates is None else 1), ("RATIO", ratio), ("CAND", candidates is not None)],
+        template=[("H", heads), ("D", dim), ("RATIO", ratio), ("CAND", candidates is not None)],
         grid=((width + _KEYS - 1) // _KEYS * 128, 1 if candidates is None else rows, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(1, rows, width)],

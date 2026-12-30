@@ -1215,6 +1215,8 @@ class ProcessMemoryEnforcer:
         if max_bytes <= 0:
             return 0
         used = self._hot_cache_used_bytes()
+        if used <= 0:
+            return 0
         return min(max_bytes, used + _HOT_CACHE_RESERVATION_SLACK_BYTES)
 
     def _scheduler_limit_bytes(
@@ -1395,11 +1397,23 @@ class ProcessMemoryEnforcer:
         # A non-numeric reading (e.g. a wholesale-mocked mx in unit tests)
         # cannot justify a clear; _pool_bytes treats it as an empty pool.
         pool_bytes = self._pool_bytes()
-        if freed_hot <= 0 and pool_bytes <= self._POOL_RECLAIM_FLOOR and not relieves:
+        schedulers = [
+            self._resolve_scheduler(entry)
+            for entry in self._engine_pool._entries.values()
+        ]
+        holds_kept_turn = any(
+            getattr(scheduler, "holds_kept_turn_cache", False) is True
+            for scheduler in schedulers
+        )
+        if (
+            freed_hot <= 0
+            and pool_bytes <= self._POOL_RECLAIM_FLOOR
+            and not relieves
+            and not holds_kept_turn
+        ):
             return 0
         requested = 0
-        for entry in self._engine_pool._entries.values():
-            scheduler = self._resolve_scheduler(entry)
+        for scheduler in schedulers:
             request = getattr(scheduler, "request_pressure_reclaim", None)
             if callable(request):
                 try:
@@ -1897,6 +1911,7 @@ class ProcessMemoryEnforcer:
         target = soft
 
         async with self._engine_pool._lock:
+            self._engine_pool._drop_engram_codes()
             while self._current_usage_bytes() > target:
                 pending = self._engine_pool._find_pending_unload_ready_locked()
                 if pending is not None:

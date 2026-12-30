@@ -7,6 +7,7 @@ PagedCacheManager for block-based storage with SSD persistence.
 """
 
 import logging
+import os
 import sys
 import time
 import types
@@ -3578,6 +3579,7 @@ class TestWalkBackTruncation:
             ([kv_slice, placeholder], metadata),  # block 0: placeholder
             ([kv_slice, real_state], metadata),  # block 1: real state (turn 1 last)
             ([kv_slice, placeholder], metadata),  # block 2: placeholder
+            ([kv_slice, real_state], metadata),
         ]
 
         result = cache.reconstruct_cache(block_table)
@@ -3642,6 +3644,7 @@ class TestWalkBackTruncation:
             ([kv_slice, placeholder], metadata),  # block 0: placeholder
             ([kv_slice, rotating_real], metadata),  # block 1: real rotating state
             ([kv_slice, placeholder], metadata),  # block 2: placeholder
+            ([kv_slice, rotating_real], metadata),
         ]
 
         result = cache.reconstruct_cache(block_table)
@@ -5537,6 +5540,53 @@ def test_branch_restores_the_window_of_a_block_promoted_without_it(
         )
         assert restored_tokens == blocks * BLOCK_SIZE
         _assert_restored_windows(restored, blocks * BLOCK_SIZE)
+    ssd.close()
+
+
+@pytest.mark.parametrize("hot_cache", [False, True])
+def test_restore_keeps_the_blocks_before_a_failed_read(
+    tmp_path, monkeypatch, hot_cache
+):
+    cache, ssd = _make_cache(
+        tmp_path / "ssd", num_layers=2, ssd_only=not hot_cache, hot_cache_only=False
+    )
+    total = _store_windows(cache)
+    ssd.clear_hot_cache()
+    assert ssd.wait_for_pending_writes(10)
+    table, _ = cache.fetch_cache("hashes", list(range(total)) + [99])
+    block = cache.paged_cache.allocated_blocks[table.block_ids[2]]
+    path = ssd.get_block_metadata(block.block_hash).file_path
+    cache.release_cache("hashes")
+    load = mx.load
+
+    def load_then_truncate(file, **kwargs):
+        loaded = load(file, **kwargs)
+        if file == str(path):
+            os.truncate(path, 64)
+        return loaded
+
+    monkeypatch.setattr(mx, "load", load_then_truncate)
+    restored, tokens = _restore(cache, total, "restore")
+
+    assert tokens == 2 * BLOCK_SIZE
+    _assert_restored_windows(restored, tokens)
+    ssd.close()
+
+
+def test_restore_survives_the_error_of_an_earlier_read(tmp_path):
+    cache, ssd = _make_cache(tmp_path / "ssd", num_layers=2, ssd_only=True)
+    total = _store_windows(cache)
+    assert ssd.wait_for_pending_writes(10)
+    earlier = str(tmp_path / "earlier.safetensors")
+    mx.save_safetensors(earlier, {"a": mx.zeros((1 << 16,))})
+    unread = mx.load(earlier)["a"]
+    os.truncate(earlier, 64)
+    mx.async_eval(unread)
+
+    restored, tokens = _restore(cache, total, "restore")
+
+    assert tokens == total
+    _assert_restored_windows(restored, total)
     ssd.close()
 
 

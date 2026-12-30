@@ -74,10 +74,8 @@ class DecoderLayer(nn.Module):
             return all(
                 type(proj) is QuantizedSwitchLinear
                 and proj.mode == "affine"
-                and (
-                    (proj.bits == 4 and proj.group_size == 64)
-                    or (proj.bits in (5, 6, 8) and proj.group_size in (32, 64, 128))
-                )
+                and proj.bits in (4, 5, 6, 8)
+                and proj.group_size in (32, 64, 128)
                 for proj in projs
             )
         return (
@@ -168,9 +166,13 @@ class TextModel(nn.Module):
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self._verify_stack = None
+        self.reset_projection_state()
         kinds = args.attention_kinds
         self._first = {k: kinds.index(k) for k in ("sparse", "sliding") if k in kinds}
+
+    def reset_projection_state(self) -> None:
+        """Drop the compiled verify stack; it holds the old projections."""
+        self._verify_stack = None
 
     def _masks(self, h, cache):
         masks = {}
@@ -415,7 +417,6 @@ class LanguageModel(nn.Module):
             or not 1 <= depth < self.dfly.cfg.block_size
             or self.training
             or mx.default_device() != mx.gpu
-            or not verify_dispatch._supported_gpu()
         ):
             return None
 

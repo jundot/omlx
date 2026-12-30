@@ -859,6 +859,10 @@ class MoE(nn.Module):
         )
         self._a8_min_tokens = c.a8_prefill_min_tokens if c.a8_prefill else None
 
+    def reset_projection_state(self) -> None:
+        """Drop the block that folds the current shared expert."""
+        object.__setattr__(self, "_trellis_block", None)
+
     def trellis_block(self):
         """The trellis experts with the shared expert folded into their launches, or None."""
         block = getattr(self, "_trellis_block", None)
@@ -882,7 +886,9 @@ class MoE(nn.Module):
         if isinstance(self.experts, TrellisExperts):
             block = self.trellis_block()
             if block is not None:
-                return block(x, idx, weights)
+                least = self._a8_min_tokens
+                a8 = least is not None and x.shape[1] >= least
+                return block(x, idx, weights, a8=a8)
             routed = self.experts(x, idx, scores=weights, weighted_sum=True)
             shared = self.shared_experts(x)
             return (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(
@@ -1120,6 +1126,10 @@ class Block(nn.Module):
         if layer in c.engram_layer_ids:
             self.engram = Engram(c, list(c.engram_layer_ids).index(layer))
 
+    def reset_projection_state(self) -> None:
+        """Ask again whether the fused decode reads the current projections."""
+        object.__setattr__(self, "_fused_decode_ok", None)
+
     def sum_ranks(self, x):
         group = self._tensor_group
         return x if group is None else mx.distributed.all_sum(x, group=group)
@@ -1251,6 +1261,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
         self.configure_mtp(config.preserve_mtp and is_mtp_active(), get_mtp_depth())
         self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+
+    def reset_projection_state(self) -> None:
+        """Ask the blocks again whether every one takes the fused decode."""
+        self._fused_stages = None
 
     def make_dspark_cache(self):
         from .dspark import make_cache

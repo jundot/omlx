@@ -765,6 +765,7 @@ def test_the_per_model_a8_setting_tags_the_routed_modules(monkeypatch):
     monkeypatch.setattr(qwen35_oq_a8, "_kernels_available", lambda: True)
     monkeypatch.setattr(qwen35_oq_a8, "_MLP_PATCHED", True)
     monkeypatch.setattr(qwen35_oq_a8, "_GDN_REGISTERED", True)
+    monkeypatch.setattr(qwen35_oq_a8, "_MUSE_PATCHED", True)
     tagged = _switch_glu()
     other_model_module = _switch_glu()
     qwen35_oq_a8.apply_qwen35_oq_a8_patch(_Backbone([tagged]), min_tokens=256)

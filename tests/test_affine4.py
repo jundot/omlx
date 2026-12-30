@@ -238,6 +238,7 @@ def test_actual_native_matches_portable(
     native = affine4._native_attention(cache, q, *cache.state, dim**-0.5, mask, sinks)
     assert native is not None, "Eligible native attention unexpectedly fell back"
     monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    monkeypatch.setattr(affine4, "_simd_lanes_as_assumed", lambda: False)
     portable = cache.attention(q, scale=dim**-0.5, mask=mask, sinks=sinks)
     close(native, portable, atol=6e-3 if dtype == mx.bfloat16 else 2e-3)
 
@@ -589,6 +590,7 @@ def test_bf16_prefill_with_sinks_keeps_sinks(
     # Large sinks take most of the softmax mass, so a dropped sink fails.
     sinks = mx.linspace(4, 9, 2 * repeats)
     monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    monkeypatch.setattr(affine4, "_simd_lanes_as_assumed", lambda: False)
     original = mx.fast.scaled_dot_product_attention
     calls = []
 
@@ -707,6 +709,134 @@ def test_left_padded_batch_verify_uses_affine_attention(monkeypatch, cache_class
     )
     assert out is not None
     close(out, expected, 4e-3, 4e-3)
+
+
+@pytest.mark.parametrize("rows", [1, 3, 16, 22])
+def test_affine8_without_tensor_ops_keeps_history_packed(monkeypatch, rows):
+    if not mx.metal.is_available():
+        pytest.skip("This path uses Metal simdgroup matrices")
+    cache = BatchAffine8KVCache([0, 0, 0])
+    q = _ragged(cache, 2, 128, 2100, 5, [0, 4, 2], rows)
+    expected = _row_reference(cache, q, cache._row_ends, causal=rows > 1)
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+
+    def no_unpack(*args, **kwargs):
+        raise AssertionError("affine8 materialized the full key or value bank")
+
+    monkeypatch.setattr(Affine8Codec, "dequantize_rotated", no_unpack)
+    mask = "causal" if rows > 1 else None
+    close(cache.attention(q, scale=128**-0.5, mask=mask), expected, 4e-3, 4e-3)
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("rows", [5, 48])
+def test_affine8_simd_strided_codes_mask_and_sinks(dtype, rows):
+    if not mx.metal.is_available() or not affine4._simd_lanes_as_assumed():
+        pytest.skip("Requires the 8x8 simdgroup matrix layout")
+    cache = Affine8KVCache()
+    q = random((1, 32, rows, 128), dtype, 9)
+    cache.update_and_fetch(
+        random((1, 2, 2049, 128), dtype),
+        random((1, 2, 2049, 128), dtype, 1),
+    )
+    keys, values = map(cache._unwrap, cache.state)
+    mask = mx.broadcast_to(mx.arange(2049) % 3 != 1, (rows, 2049))
+    sinks = mx.linspace(4, 9, 32)
+    k, v = cache.dequantize()
+    expected = mx.fast.scaled_dot_product_attention(
+        q.astype(mx.float32), k, v, scale=128**-0.5, mask=mask, sinks=sinks
+    )
+
+    def strided(state):
+        codes = mx.stack([state.indices, mx.zeros_like(state.indices)], axis=-1)
+        codes = codes.reshape(*state.indices.shape[:-1], -1)[..., ::2]
+        return TurboQuantMSEState(norms=state.norms, indices=codes)
+
+    out = affine4._native_attention(
+        cache, q, strided(keys), strided(values), 128**-0.5, mask, sinks, simd=True
+    )
+    assert out is not None
+    close(out, expected, 4e-3, 4e-3)
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_affine8_packed_verify_without_tensor_ops(monkeypatch, hidden):
+    if not mx.metal.is_available():
+        pytest.skip("Metal is unavailable")
+
+    def spread(*args):
+        raise AssertionError("Packed verification expanded into a masked block")
+
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    cache = BatchAffine8KVCache([0, 17])
+    shape = (2, 2, 545, 128)
+    cache.update_and_fetch(random(shape, seed=1), random(shape, seed=2))
+    q = random((5, 32, 1, 128), mx.bfloat16, 3)
+    spans = mx.array(
+        [
+            [17, 544, 1, 2 if hidden else 0],
+            [0, 545, 0, 0],
+            [0, 543, 0, 6 if hidden else 0],
+            [17, 513, 1, 4 if hidden else 0],
+            [17, 512, 1, 0],
+        ],
+        dtype=mx.int32,
+    )
+    keys, values = cache.dequantize()
+    banks = spans[:, 2]
+    want = mx.fast.scaled_dot_product_attention(
+        q.astype(mx.float32),
+        keys[banks],
+        values[banks],
+        scale=128**-0.5,
+        mask=RowLayout.seen(spans, shape[2])[:, None, None, :],
+    )
+    got = cache.attend_rows(
+        q, *cache.state, 128**-0.5, spans, SimpleNamespace(spread=spread)
+    )
+    close(got, want, 4e-3, 4e-3)
+
+
+def test_affine8_simd_falls_back_on_unknown_lane_layout(monkeypatch):
+    cache = Affine8KVCache()
+    cache.update_and_fetch(random((1, 2, 513, 128)), random((1, 2, 513, 128), seed=1))
+    q = random((1, 32, 1, 128), seed=2)
+    k, v = cache.dequantize()
+    ref = mx.fast.scaled_dot_product_attention(q.astype(mx.float32), k, v, scale=0.1)
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    monkeypatch.setattr(affine4, "_simd_lanes_as_assumed", lambda: False)
+    close(cache.attention(q, scale=0.1), ref)
+
+
+@pytest.mark.parametrize(
+    "requests,tokens,packed", [(1, 512, False), (1, 513, True), (3, 200, False)]
+)
+def test_affine8_without_tensor_ops_packs_rows_past_the_lazy_unpack(
+    monkeypatch, requests, tokens, packed
+):
+    if not mx.metal.is_available() or not affine4._simd_lanes_as_assumed():
+        pytest.skip("Requires the 8x8 simdgroup matrix layout")
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {"a failed launch": False})
+    monkeypatch.setattr(affine4, "_MPP_ATTENTION_SOURCE", "undefined_symbol;")
+    monkeypatch.setattr(affine4, "is_nax_available", lambda: False)
+    uncached = affine4._mpp_attention_kernel.__wrapped__
+    monkeypatch.setattr(affine4, "_mpp_attention_kernel", uncached)
+    unpacked = []
+    dequantize = Affine8Codec.dequantize_rotated
+
+    def recording(*args):
+        unpacked.append(1)
+        return dequantize(*args)
+
+    cache = BatchAffine8KVCache([0] * requests)
+    shape = (requests, 2, tokens, 128)
+    cache.update_and_fetch(random(shape), random(shape, seed=1))
+    q = random((requests, 32, 1, 128), mx.bfloat16, 2)
+    want = dense(cache, q)
+    monkeypatch.setattr(Affine8Codec, "dequantize_rotated", recording)
+    close(cache.attention(q, scale=128**-0.5), want, 4e-3, 4e-3)
+    assert bool(unpacked) != packed
+    assert cache.attends_rows() == packed
 
 
 def test_first_native_compile_failure_uses_portable_attention(monkeypatch):
@@ -880,6 +1010,7 @@ def test_portable_attention_peak_is_bounded_across_layers(
     if not mx.metal.is_available():
         pytest.skip("Peak allocation tracking requires Metal")
     monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    monkeypatch.setattr(affine4, "_simd_lanes_as_assumed", lambda: False)
     source = cache_class()
     source.update_and_fetch(
         random((1, 4, 8192, 128), mx.bfloat16),
@@ -1193,7 +1324,9 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     first = random((1, 2, 3, 128), seed=1), random((1, 2, 3, 128), seed=2)
     cache.update_and_fetch(*first)
     ref.update_and_fetch(*first)
+    previous = cache.state
     assert Scheduler._reserve_prefill_capacity(scheduler, [cache], 16384) == 1
+    assert cache.state is not previous
     keys = cache.keys
     for i, start in enumerate([*range(3, 16384, 2048), 16384]):
         n = 1 if start == 16384 else min(2048, 16384 - start)

@@ -7,14 +7,15 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
+from omlx.custom_kernels.nax import is_nax_available  # noqa: E402
 from omlx.patches.hy_v4 import layers, verify_dispatch  # noqa: E402
 
 
-@pytest.mark.parametrize("rows", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("rows", [2, 3, 4, 5, 6, 8])
 @pytest.mark.parametrize("full_window", [False, True])
 def test_sliding_values_match_stock_with_mask_and_sinks(monkeypatch, rows, full_window):
-    if not mx.metal.is_available() or not verify_dispatch._supported_gpu():
-        pytest.skip("requires the validated MLX/Metal backend")
+    if not is_nax_available():
+        pytest.skip("needs M5 tensor units")
 
     with mx.stream(mx.gpu):
         mx.random.seed(2049 + rows)
@@ -57,10 +58,10 @@ def test_sliding_values_match_stock_with_mask_and_sinks(monkeypatch, rows, full_
 
 
 @pytest.mark.parametrize("cursor", [139, 512])
-@pytest.mark.parametrize("rows,accepted", [(2, 1), (4, 1), (6, 4)])
+@pytest.mark.parametrize("rows,accepted", [(2, 1), (4, 1), (6, 4), (8, 4)])
 def test_sliding_append_and_undo_use_the_stock_layout(cursor, rows, accepted):
-    if not mx.metal.is_available() or not verify_dispatch._supported_gpu():
-        pytest.skip("requires the validated MLX/Metal backend")
+    if not mx.metal.is_available():
+        pytest.skip("needs Metal")
 
     from mlx_lm.models.cache import RotatingKVCache
 

@@ -387,6 +387,36 @@ class TestCodexConfigWriter:
         assert len(backups) == 1
         assert backups[0].read_text() == 'model = "old"'
 
+    def test_preserves_existing_sections_when_backup_fails(self, tmp_path, capsys):
+        config_path = tmp_path / "config.toml"
+        config_path.write_text('[mcp_servers.docs]\ncommand = "docs-mcp"\n')
+
+        with patch(
+            "omlx.integrations.codex.shutil.copy2",
+            side_effect=OSError("No space left on device"),
+        ):
+            write_codex_config(
+                config_path, ctx(port=8000, model="new-model"), tmp_path / "c.json"
+            )
+
+        content = config_path.read_text()
+        assert 'model = "new-model"' in content
+        assert '[mcp_servers.docs]\ncommand = "docs-mcp"\n' in content
+        assert "Warning: could not create backup" in capsys.readouterr().out
+
+    def test_does_not_overwrite_unreadable_config(self, tmp_path):
+        config_path = tmp_path / "config.toml"
+        config_path.write_text('model = "old"')
+        config_path.chmod(0o200)
+
+        with pytest.raises(PermissionError):
+            write_codex_config(
+                config_path, ctx(port=8000, model="new"), tmp_path / "c.json"
+            )
+
+        config_path.chmod(0o600)
+        assert config_path.read_text() == 'model = "old"'
+
     def test_preserves_existing_sections(self, tmp_path):
         config_path = tmp_path / "config.toml"
         config_path.write_text(
@@ -762,8 +792,11 @@ class TestOpenCodeIntegration:
 
         config = json.loads(config_path.read_text())
         model_config = config["provider"]["omlx"]["models"]["qwen3.5"]
-        assert model_config["limit"]["context"] == 32768
-        assert model_config["limit"]["output"] == 32768
+        assert model_config["limit"] == {
+            "context": 32768,
+            "input": 32768,
+            "output": 32768,
+        }
 
     def test_configure_without_limits(self, tmp_path):
         oc = OpenCodeIntegration()

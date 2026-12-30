@@ -44,6 +44,7 @@ from omlx.api.openai_models import (
 from omlx.api.responses_utils import ResponseStore
 from omlx.engine import splash as splash_mod
 from omlx.engine.base import GenerationOutput
+from omlx.engine.batched import BatchedEngine
 from omlx.engine.splash import (
     SplashBinary,
     SplashEngine,
@@ -58,7 +59,11 @@ from omlx.engine.splash import (
     stage_model,
 )
 from omlx.engine_pool import EngineEntry, EnginePool
-from omlx.exceptions import InvalidRequestError, ModelLoadingError
+from omlx.exceptions import (
+    InvalidRequestError,
+    ModelLoadingError,
+    RequestAbortedError,
+)
 from omlx.model_discovery import discover_models
 from omlx.model_settings import ModelSettings
 from omlx.prefill_progress import get_prefill_tracker
@@ -90,6 +95,7 @@ INKLING2_TEXT = {
     "head_dim": 128,
 }
 MUSE_TEXT = dict(splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"])
+NEMOCHONK_TEXT = dict(splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"])
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -894,6 +900,93 @@ class TestGguf:
         tokenizer = AutoTokenizer.from_pretrained(folder)
         letter = vocab[0]
         assert tokenizer.encode(letter) == [0]
+
+    @pytest.fixture
+    def nemochonk(self, tmp_path, monkeypatch, write_gguf):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>"]
+        family = splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"]
+        monkeypatch.setitem(family, "vocab_size", len(vocab))
+        metadata = {
+            key: value
+            for key, value in _qwen38_gguf(vocab).items()
+            if key.startswith("tokenizer.")
+        }
+        metadata["tokenizer.ggml.pre"] = "tekken-num3"
+        attention = {3, 7, 12, 17, 22, 27, 32, 36}
+        fields = {
+            "block_count": 41,
+            "context_length": 1048576,
+            "embedding_length": 3072,
+            "attention.head_count": 16,
+            "nextn_predict_layers": 1,
+            "attention.head_count_kv": [int(layer in attention) for layer in range(41)],
+            "attention.key_length": 256,
+            "attention.indexer.key_length": 128,
+            "expert_count": 512,
+            "expert_used_count": 10,
+        }
+        metadata.update({f"nemochonk.{key}": value for key, value in fields.items()})
+        metadata["general.architecture"] = "nemochonk"
+        source = write_gguf(tmp_path / "models" / "Nano-IQ3_XXS.gguf", metadata)
+        write_gguf(
+            source.with_name("mmproj-Nano-BF16.gguf"),
+            {"general.architecture": "clip", "clip.projector_type": "pixtral"},
+        )
+        draft = _write_draft(
+            tmp_path / "draft",
+            {**NEMOCHONK_TEXT, "vocab_size": len(vocab)},
+            target_layers=72,
+        )
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        return Path(models[source.stem].model_path), draft
+
+    def test_nemochonk_gguf_discovers_and_resolves(self, nemochonk, launchers):
+        folder, draft = nemochonk
+        launchers("splash", version="1.9.2")
+        _, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == "NemoChonk-Nano-95B-A7B needs Splash 1.9.3 or later"
+        launchers("splash", version="1.9.3")
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "NemoChonk-Nano-95B-A7B"
+        assert target.max_context == 1048576
+        config = json.loads((folder / "config.json").read_text())
+        assert splash_mod.splash_has_vision(config)
+        assert (
+            splash_mod.splash_draft_to_download(folder, None, [])
+            == "tlwu/NemoChonk-Nano-95B-A7B-DFlash2"
+        )
+
+        estimate = splash_memory_estimate(folder, draft, 1, "int8", "1.9.3")
+        longer = splash_memory_estimate(folder, draft, 1025, "int8", "1.9.3")
+        assert longer - estimate == 1024 * 5216
+
+        tokenizer = AutoTokenizer.from_pretrained(folder)
+        backend = tokenizer.backend_tokenizer.pre_tokenizer
+        pieces = [piece for piece, _ in backend.pre_tokenize_str("1234567")]
+        assert pieces == ["1", "234", "567"]
+
+    @pytest.mark.parametrize(("logs", "context"), [(True, 262144), (False, None)])
+    def test_nemochonk_context_goes_to_splash_when_its_log_is_kept(
+        self, nemochonk, launchers, global_settings, logs, context
+    ):
+        global_settings.logging.save_to_disk = logs
+        folder, draft = nemochonk
+        launchers("splash", version="1.9.3")
+        pool = EnginePool()
+        entry = EngineEntry("Nano", str(folder), "llm", "batched", GIB)
+        pool._entries["Nano"] = entry
+        settings = ModelSettings(
+            external_engine="splash",
+            max_context_window=262144,
+            dflash_draft_model=str(draft),
+        )
+        room = splash_memory_estimate(folder, draft, 262144, "int8") - 1
+        pool._get_final_ceiling = lambda: 40 * GIB
+        pool._current_model_memory = 40 * GIB - room
+        engine = pool._external_engine_for(entry, settings, "batched")
+        assert engine._options.max_memory_bytes == room
+        assert engine._options.max_context == context
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
@@ -1983,6 +2076,35 @@ class TestLifecycle:
         assert "Installing" not in str(error.value)
         assert engine._process is None
 
+    async def test_start_drops_a_context_splash_refuses(self, tmp_path, lifecycle):
+        script = tmp_path / "server.py"
+        script.write_text(FAKE_SERVER)
+        engine = lifecycle(
+            'case " $* " in *" --max-context "*)\n'
+            "  echo 'error: --max-context 262144 exceeds the 32768 tokens' >&2\n"
+            "  exit 1;;\nesac\n"
+            f'exec "{sys.executable}" "{script}" "$@"\n'
+        )
+        engine._options = SplashOptions(max_context=262144)
+
+        await engine.start()
+        try:
+            assert engine.max_context_tokens == 32768
+        finally:
+            await engine.stop()
+
+    async def test_other_start_failures_are_not_retried(self, tmp_path, lifecycle):
+        starts = tmp_path / "starts"
+        engine = lifecycle(
+            f'echo start >> "{starts}"\n'
+            'echo "error: --max-context 262144 needs a newer device" >&2\nexit 1\n'
+        )
+        engine._options = SplashOptions(max_context=262144)
+
+        with pytest.raises(RuntimeError, match="needs a newer device"):
+            await engine.start()
+        assert starts.read_text() == "start\n"
+
     async def test_exit_during_start_without_a_log_dir_writes_no_log(
         self, tmp_path, lifecycle
     ):
@@ -2444,6 +2566,29 @@ class TestEnginePool:
         assert budgets[1:] == [budgets[0] + 7 * (108527616 + 8192 * 89)]
         assert pool._current_model_memory == budgets[1]
 
+    async def test_unload_ends_running_request(self, tmp_path):
+        received = asyncio.Event()
+
+        async def never_answer(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            received.set()
+            await reader.read()
+            writer.close()
+
+        server = await asyncio.start_server(never_answer, "127.0.0.1", 0)
+        pool, entry = _pool(tmp_path)
+        engine = entry.engine = _engine(tmp_path)
+        engine._base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        engine._client = engine._new_client()
+        request = asyncio.create_task(engine.generate("hi"))
+        await asyncio.wait_for(received.wait(), timeout=5)
+
+        await pool.request_unload(entry.model_id)
+
+        with pytest.raises(RequestAbortedError, match="is being unloaded"):
+            await asyncio.wait_for(request, timeout=5)
+        server.close()
+
     def test_runtime_signature_reloads_on_engine_change_only(self, tmp_path):
         pool, entry = _pool(tmp_path)
 
@@ -2776,7 +2921,9 @@ class TestNativeResponseFormat:
             captured.update(kwargs)
             raise HTTPException(status_code=418, detail="Captured")
 
-        engine = MagicMock(supports_native_response_format=native)
+        engine = MagicMock(
+            supports_native_response_format=native, grammar_compiler=None
+        )
         engine.preflight_chat = AsyncMock(side_effect=preflight)
         with serve_engine(engine) as client:
             response = client.post(
@@ -2794,6 +2941,32 @@ class TestNativeResponseFormat:
             assert "Warning" not in response.headers
         else:
             assert "response_format" not in captured
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("engine_class", [SplashEngine, BatchedEngine])
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    def test_only_splash_receives_tool_strict(
+        self, serve_engine, path, engine_class, strict
+    ):
+        engine = MagicMock(
+            enforces_strict_tools=getattr(engine_class, "enforces_strict_tools", False)
+        )
+        engine.preflight_chat = AsyncMock(side_effect=HTTPException(status_code=418))
+        function = {"name": "read", "strict": strict}
+        if path == "/v1/responses":
+            body = {"input": "hi", "tools": [{"type": "function", **function}]}
+        else:
+            body = {
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": function}],
+            }
+        with serve_engine(engine) as client:
+            response = client.post(path, json={"model": "m", **body})
+
+        assert response.status_code == 418
+        (tool,) = engine.preflight_chat.call_args.kwargs["tools"]
+        expected = strict if engine_class is SplashEngine else None
+        assert tool["function"].get("strict") is expected
 
     @pytest.mark.parametrize("stream", [True, False])
     def test_responses_api(self, serve_engine, stream):
@@ -3043,6 +3216,8 @@ class TestProcessMemory:
             engine.process_memory_bytes()
             == (model / "model.safetensors").stat().st_size
         )
+        engine._options = SplashOptions(max_memory_bytes=250)
+        assert engine.process_memory_bytes() == 250
 
         engine._status = {
             "memory_actual": {"current_bytes": 5 * GIB, "peak_bytes": 6 * GIB},
@@ -3482,3 +3657,32 @@ class TestLaterSystem:
         ]
 
         assert engine.count_chat_tokens(messages) == len("<system>lead\n\nnote<user>hi")
+
+    async def test_tokenize_chat_returns_rendered_ids(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._tokenizer = SimpleNamespace(
+            apply_chat_template=lambda messages, **kwargs: list(
+                range(len(messages) + (1 if kwargs["add_generation_prompt"] else 0))
+            )
+        )
+        messages = [{"role": "user", "content": "hi"}]
+
+        assert await engine.tokenize_chat(messages) == [0, 1]
+        assert (
+            await engine.tokenize_chat(messages, add_generation_prompt=False)
+            == [0]
+        )
+
+    async def test_tokenize_chat_keeps_later_system_in_place(self, tmp_path):
+        engine = _engine(tmp_path)
+        engine._tokenizer = SimpleNamespace(
+            apply_chat_template=lambda messages, **kwargs: list(
+                "".join(f"<{m['role']}>{m['content']}" for m in messages)
+            )
+        )
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "note"},
+        ]
+
+        assert await engine.tokenize_chat(messages) == list("<user>hi<system>note")

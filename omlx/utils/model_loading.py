@@ -650,6 +650,9 @@ def maybe_apply_pre_load_patches(
       ``model_type == "raon1_mini"``. The checkpoint's ``model_file`` is
       served by the vendored ``mlx_lm.models.raon1_mini`` instead of being
       imported.
+    - Nemotron-Labs Dory2.0 when ``config.json`` declares
+      ``model_type == "dory2"``. Registers ``mlx_lm.models.dory2`` and a config
+      class, without which transformers rejects the checkpoint's layer types.
     - Llama 4 attention offset patch when ``config.json`` declares
       ``model_type == "llama4"`` directly or under ``text_config``.
     - GLM-5.2 ``glm_moe_dsa`` patch (mlx-lm PR 1410) when ``config.json``
@@ -883,6 +886,12 @@ def maybe_apply_pre_load_patches(
         if apply_raon1_mini_patch():
             logger.info("Raon-1 mini pre-load patch applied for %s", model_name)
 
+    if model_type == "dory2":
+        from ..patches.dory2 import apply_dory2_patch
+
+        if apply_dory2_patch():
+            logger.info("Dory2 pre-load patch applied for %s", model_name)
+
     if model_type == "laguna":
         # MLX-LM dynamically imports the architecture and tokenizer-configured
         # parser during ``lm_load_compat``; register both before that load starts.
@@ -1073,6 +1082,12 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            mtp_head_kv_bits=(
+                int(model_settings.turboquant_kv_bits)
+                if getattr(model_settings, "turboquant_kv_enabled", False)
+                and model_settings.turboquant_kv_scheme in ("affine4", "affine8")
+                else None
+            ),
         )
 
     if for_vlm and model_type == "glm5_next":
@@ -1531,6 +1546,7 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "qwen3",
         "qwen3_moe",
         "laguna",
+        "nanbeige",
         "mimo_v2",
         "mimo_v2_flash",
     ),
@@ -1549,7 +1565,7 @@ def dflash_compatibility(
     if dflash_batched_supported(model_type, engine_type):
         return True, ""
     return False, (
-        "DFlash supports Qwen3, Qwen3.5/3.6, Qwen4 MoE, Qwen3.8 Flash Next, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
+        "DFlash supports Qwen3, Qwen3.5/3.6, Qwen4 MoE, Qwen3.8 Flash Next, Laguna, Nanbeige, MiMo V2, GLM-5.3, Gemma 4, "
         "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"

@@ -23,6 +23,7 @@ _KV_HEADS = 2
 _DIM = 256
 _DECODE_SPLITS = 32
 _SELECT_THREADS = 512
+_PART_BLOCKS = 12288
 
 _SCORE = """
     const uint block = thread_position_in_grid.x, row = thread_position_in_grid.y;
@@ -38,17 +39,34 @@ _SCORE = """
     scores[(size_t)row * scores_width[0] + block] = score;
 """
 
+_SELECT_PART = """
+    const uint row = threadgroup_position_in_grid.y, width = scores_shape[1];
+    const uint part = SPLIT ? threadgroup_position_in_grid.x : 0;
+    const uint parts = SPLIT ? threadgroups_per_grid.x : 1;
+    const uint part_blocks = (width + parts - 1) / parts, first = part * part_blocks;
+    const uint blocks = min(min(width, (uint(first_seen[0]) + row) / RATIO) - first, part_blocks);
+    const device uint* bits = (const device uint*)scores + (size_t)row * width + first;
+    const auto key = [&](uint i) { return bits[i] & 0x7fffffffu; };
+    const auto block = [&](uint i) { return first + i; };
+    device uint* out = selected + ((size_t)row * parts + part) * TOPK;
+"""
+
+_SELECT_MERGE = """
+    const uint row = threadgroup_position_in_grid.y;
+    const uint blocks = candidates_shape[1];
+    const device uint* bits = (const device uint*)scores + (size_t)row * scores_shape[1];
+    const device uint* from = candidates + (size_t)row * blocks;
+    const auto key = [&](uint i) { return bits[from[i]] & 0x7fffffffu; };
+    const auto block = [&](uint i) { return from[i]; };
+    device uint* out = selected + (size_t)row * TOPK;
+"""
+
 _SELECT = """
     constexpr uint BINS = 2048, GROUPS = THREADS / 32, OWNED = BINS / THREADS;
-    const uint row = threadgroup_position_in_grid.y;
     const uint thread_id = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup, group = simdgroup_index_in_threadgroup;
-    const uint width = scores_shape[1];
-    const uint blocks = min(width, (uint(first_seen[0]) + row) / RATIO);
     const uint chunk = (blocks + THREADS - 1) / THREADS * 32;
     const uint begin = group * chunk + lane, end = min(blocks, (group + 1) * chunk);
-    const device uint* bits = (const device uint*)scores + (size_t)row * width;
-    const auto key = [&](uint i) { return bits[i] & 0x7fffffffu; };
     threadgroup atomic_uint bins[BINS];
     threadgroup uint sums[GROUPS + 2];
     uint prefix = 0, wanted = TOPK;
@@ -114,7 +132,7 @@ _SELECT = """
         const uint tie_rank = tie + simd_prefix_exclusive_sum(tied);
         const uint hit = at < end && (value > prefix || (tied && tie_rank >= skipped));
         const uint rank = slot + simd_prefix_exclusive_sum(hit);
-        if (hit) selected[(size_t)row * TOPK + rank] = at;
+        if (hit) out[rank] = block(at);
         slot += simd_sum(hit);
         tie += simd_sum(tied);
     }
@@ -252,7 +270,14 @@ _select = _kernel(
     "select",
     ["scores", "first_seen"],
     ["selected"],
-    _SELECT,
+    _SELECT_PART + _SELECT,
+    "threadgroup_position_in_grid",
+)
+_select_merge = _kernel(
+    "select_merge",
+    ["scores", "candidates"],
+    ["selected"],
+    _SELECT_MERGE + _SELECT,
     "threadgroup_position_in_grid",
 )
 _attend = _kernel(
@@ -310,13 +335,32 @@ def select_blocks(
         output_shapes=[(rows, blocks)],
         output_dtypes=[mx.float32],
     )[0]
-    return _select(
+    # Invariant: every part holds at least topk full blocks.
+    parts = max(1, blocks // max(_PART_BLOCKS, 2 * topk))
+    launch = {
+        "threadgroup": (_SELECT_THREADS, 1, 1),
+        "output_dtypes": [mx.uint32],
+    }
+    selected = _select(
         inputs=[scores, mx.array([past + 1], dtype=mx.int32)],
-        template=[("TOPK", topk), ("RATIO", RATIO), ("THREADS", _SELECT_THREADS)],
+        template=[
+            ("TOPK", topk),
+            ("RATIO", RATIO),
+            ("THREADS", _SELECT_THREADS),
+            ("SPLIT", parts > 1),
+        ],
+        grid=(_SELECT_THREADS * parts, rows, 1),
+        output_shapes=[(rows, parts * topk)],
+        **launch,
+    )[0]
+    if parts == 1:
+        return selected
+    return _select_merge(
+        inputs=[scores, selected],
+        template=[("TOPK", topk), ("THREADS", _SELECT_THREADS)],
         grid=(_SELECT_THREADS, rows, 1),
-        threadgroup=(_SELECT_THREADS, 1, 1),
         output_shapes=[(rows, topk)],
-        output_dtypes=[mx.uint32],
+        **launch,
     )[0]
 
 
