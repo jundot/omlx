@@ -5802,6 +5802,25 @@ class Scheduler:
             return False
         return releasable() > 0
 
+    def _releasable_offload_bytes(self) -> int:
+        releasable = self.moe_offload_releasable
+        return releasable() if releasable is not None else 0
+
+    def _waits_for_offload_slots(self, request: "Request") -> bool:
+        if self.running and self._moe_offload_slots_released:
+            return True
+        return (
+            request.prefill_eviction_retries >= self._MAX_PREFILL_EVICTION_RETRIES
+            and not getattr(request, "_prefill_resumed", False)
+            and self._num_admitted_requests() > 0
+            and self._releasable_offload_bytes() > 0
+            and self.preflight_eviction_request(
+                num_prompt_tokens=request.num_prompt_tokens,
+                cached_tokens=request.cached_tokens,
+            )
+            is not None
+        )
+
     def _raise_prefill_eviction_if_available(
         self,
         *,
@@ -14405,11 +14424,13 @@ class Scheduler:
 
             request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
 
-        hot_cache_credit = self._releasable_hot_cache_credit(
+        # Invariant: slots return at the next decode step, so they lend no room to KV.
+        credit = min(self._releasable_offload_bytes(), est.transient)
+        credit += self._releasable_hot_cache_credit(
             self._cached_prefix_bytes(cached_tokens)
         )
         admission_limit = self._admission_limit_bytes()
-        if est.estimated - hot_cache_credit > admission_limit:
+        if est.estimated - credit > admission_limit:
             message = self._format_rejection_message(
                 estimated=est.estimated,
                 current=current,
@@ -14434,7 +14455,7 @@ class Scheduler:
         safety_rejection = self._preflight_safety_rejection(
             est=est,
             current_usage_bytes=current,
-            hot_cache_credit=hot_cache_credit,
+            hot_cache_credit=credit,
         )
         if safety_rejection is None:
             return
@@ -14726,6 +14747,8 @@ class Scheduler:
                 break
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
+            if self._waits_for_offload_slots(request):
+                break
             if self._should_defer_for_cache_freshness(request):
                 break
             if (

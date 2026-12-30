@@ -1465,3 +1465,21 @@ def test_hot_cache_credit_is_not_reduced_by_the_new_prefill_kv():
         scheduler._memory_hard_limit_bytes = est.estimated - held
         scheduler._memory_hard_watermark_bytes = est.estimated - held
         scheduler.preflight_or_raise(num_prompt_tokens=32768)
+
+
+def test_route_preflight_lends_offload_slots_to_the_transient_only():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._current_usage_bytes = MagicMock(return_value=0)
+    est = scheduler._admission_estimate(
+        num_prompt_tokens=32768, cached_tokens=0, current=0
+    )
+    assert est.transient > 0
+    scheduler._memory_hard_limit_bytes = est.kv_exact
+    scheduler._memory_hard_watermark_bytes = est.kv_exact
+    scheduler.moe_offload_releasable = lambda: est.estimated
+    scheduler.preflight_or_raise(num_prompt_tokens=32768)
+    scheduler._memory_hard_watermark_bytes = est.kv_exact - 1
+    with pytest.raises(PrefillMemoryExceededError):
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)
