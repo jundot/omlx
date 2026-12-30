@@ -21594,6 +21594,42 @@
         }
       }
     },
+    "models.library.files" : {
+      "comment" : "Tooltip and context menu item that opens the model's Hugging Face file list, to review downloads and fetch more files",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Files…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файлы…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件…"
+          }
+        }
+      }
+    },
     "models.library.gguf.help" : {
       "comment" : "Tooltip on the GGUF badge in the model library",
       "extractionState" : "manual",
