@@ -7,6 +7,8 @@ import functools
 
 import mlx.core as mx
 
+from . import prefill_m3
+
 HEAD_DIM = 256
 HEADS_PER_TILE = 16
 INDEXER_HEADS = 4
@@ -189,6 +191,126 @@ _SPARSE_MQA_SG4_BK32_SOURCE = r"""
     }
 """
 
+# One simdgroup owns eight heads and all 256 columns of a query. It reads K and V
+# rows straight from device memory, so it needs no threadgroup copy or barrier.
+_SPARSE_MQA_DIRECT_SOURCE = r"""
+    constexpr int D = 256, DB = D / 32, KB = 2, BK = KB * 8;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const ushort lane = thread_position_in_threadgroup.x;
+    const ushort fm = ((lane >> 4) << 2) | ((lane >> 1) & 3);
+    const ushort fn = (((lane >> 3) & 1) << 2) | ((lane & 1) << 1);
+    // Lanes holding the transposed pair, and which half of it.
+    const ushort t0 = ((fn >> 2) << 4) | ((fm >> 2) << 3) | ((fn & 3) << 1) | ((fm >> 1) & 1);
+    const ushort t1 = t0 + 2, tb = fm & 1;
+    const int tq = int(threadgroup_position_in_grid.x);
+    const int h0 = int(threadgroup_position_in_grid.y) * 8;
+    const int kL = params[1], H = params[2], p = params[0] + tq;
+    const float scale2 = scale[0] * LOG2E;
+    const size_t sqh = q_strides[1], sql = q_strides[2], skl = k_strides[2], svl = v_strides[2];
+    const device int* sel = idx + size_t(tq) * TOPK;
+    // Each lane reads eight adjacent columns, so column c of matrix u is
+    // 8 * (c / 2) + 2 * u + c % 2. Q, K, V and the output share this order.
+    const ushort co = fn * 4;
+
+    simdgroup_matrix<T, 8, 8> Qt[D / 8];
+    #pragma clang loop unroll(full)
+    for (ushort b = 0; b < DB; ++b)
+        #pragma clang loop unroll(full)
+        for (ushort u = 0; u < 4; ++u) {
+            // Transposed: row fm is a column of Q, columns fn, fn + 1 are heads.
+            const uint col = b * 32 + (fm / 2) * 8 + 2 * u + (fm & 1);
+            const device T* a = q + size_t(h0 + fn) * sqh + size_t(tq) * sql + col;
+            Qt[b * 4 + u].thread_elements()[0] = a[0];
+            Qt[b * 4 + u].thread_elements()[1] = a[sqh];
+        }
+    simdgroup_matrix<float, 8, 8> O[D / 8];
+    #pragma clang loop unroll(full)
+    for (ushort b = 0; b < D / 8; ++b) O[b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    for (int s0 = 0; s0 < TOPK; s0 += BK) {
+        size_t row[KB];
+        simdgroup_matrix<T, 8, 8> Pm[KB];
+        float2 sv[KB];
+        float rmax = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (ushort g = 0; g < KB; ++g) {
+            row[g] = size_t(clamp(sel[s0 + g * 8 + fm], 0, kL - 1));
+            simdgroup_matrix<float, 8, 8> S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            const device T* kp = k + row[g] * skl + co;
+            #pragma clang loop unroll(full)
+            for (ushort b = 0; b < DB; ++b) {
+                const uint4 r = *(const device uint4*)(kp + b * 32);
+                #pragma clang loop unroll(full)
+                for (ushort u = 0; u < 4; ++u) {
+                    simdgroup_matrix<T, 8, 8> K;
+                    const vec<T, 2> e = as_type<vec<T, 2>>(r[u]);
+                    K.thread_elements()[0] = e[0];
+                    K.thread_elements()[1] = e[1];
+                    simdgroup_multiply_accumulate(S, K, Qt[b * 4 + u], S);
+                }
+            }
+            const float2 s = float2(S.thread_elements()[0], S.thread_elements()[1]);
+            const float2 a = float2(simd_shuffle(s, t0)[tb], simd_shuffle(s, t1)[tb]);
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < 2; ++e) {
+                const int raw = sel[s0 + g * 8 + fn + e];
+                sv[g][e] = (raw >= 0 && raw <= p && raw < kL) ? a[e] * scale2 : -INFINITY;
+                rmax = max(rmax, sv[g][e]);
+            }
+        }
+        rmax = max(rmax, simd_shuffle_xor(rmax, ushort(1)));
+        rmax = max(rmax, simd_shuffle_xor(rmax, ushort(8)));
+        const float m_new = max(m, rmax);
+        const float factor = (m_new > -INFINITY) ? fast::exp2(m - m_new) : 1.0f;
+        float rsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (ushort g = 0; g < KB; ++g)
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < 2; ++e) {
+                const float pv = (sv[g][e] > -INFINITY) ? fast::exp2(sv[g][e] - m_new) : 0.0f;
+                Pm[g].thread_elements()[e] = T(pv);
+                rsum += pv;
+            }
+        rsum += simd_shuffle_xor(rsum, ushort(1));
+        rsum += simd_shuffle_xor(rsum, ushort(8));
+        l = l * factor + rsum;
+        m = m_new;
+        if (simd_any(factor != 1.0f)) {
+            #pragma clang loop unroll(full)
+            for (ushort b = 0; b < D / 8; ++b) {
+                O[b].thread_elements()[0] *= factor;
+                O[b].thread_elements()[1] *= factor;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (ushort g = 0; g < KB; ++g) {
+            const device T* vp = v + row[g] * svl + co;
+            #pragma clang loop unroll(full)
+            for (ushort b = 0; b < DB; ++b) {
+                const uint4 r = *(const device uint4*)(vp + b * 32);
+                #pragma clang loop unroll(full)
+                for (ushort u = 0; u < 4; ++u) {
+                    simdgroup_matrix<T, 8, 8> V;
+                    const vec<T, 2> e = as_type<vec<T, 2>>(r[u]);
+                    V.thread_elements()[0] = e[0];
+                    V.thread_elements()[1] = e[1];
+                    simdgroup_multiply_accumulate(O[b * 4 + u], Pm[g], V, O[b * 4 + u]);
+                }
+            }
+        }
+    }
+    const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    device T* op = out + (size_t(tq) * H + h0 + fm) * D + co;
+    #pragma clang loop unroll(full)
+    for (ushort b = 0; b < DB; ++b)
+        #pragma clang loop unroll(full)
+        for (ushort u = 0; u < 4; ++u) {
+            op[b * 32 + 2 * u] = T(O[b * 4 + u].thread_elements()[0] * inv);
+            op[b * 32 + 2 * u + 1] = T(O[b * 4 + u].thread_elements()[1] * inv);
+        }
+"""
+
 _INDEXER_TILED_32X32_SOURCE = r"""
     constexpr int D = 128;
     constexpr int H = 4;
@@ -353,6 +475,18 @@ def _sparse_mqa_kernel():
 
 
 @functools.cache
+def _sparse_mqa_direct_kernel():
+    return mx.fast.metal_kernel(
+        name="ml5_sparse_mqa_metal3_direct",
+        input_names=["q", "k", "v", "idx", "params", "scale"],
+        output_names=["out"],
+        source=_SPARSE_MQA_DIRECT_SOURCE,
+        header=_METAL3_SG_HEADER,
+        ensure_row_contiguous=False,
+    )
+
+
+@functools.cache
 def _indexer_tiled_kernel():
     return mx.fast.metal_kernel(
         name="ml5_indexer_metal3_tiled_32x32",
@@ -375,7 +509,13 @@ def sparse_mqa_attention(
     topk = topk_idx.shape[-1]
     idx = mx.contiguous(topk_idx.reshape(q_len, topk).astype(mx.int32))
     params = mx.array([kv_len - q_len, kv_len, n_heads], dtype=mx.int32)
-    (out,) = _sparse_mqa_kernel()(
+    # Measured on the M4 Max only. MTP verify windows keep the other kernel.
+    direct = (
+        prefill_m3._CHIP == "Apple M4 Max"
+        and q_len >= prefill_m3._MIN_ROWS["Apple M4 Max"]
+    )
+    kernel = _sparse_mqa_direct_kernel() if direct else _sparse_mqa_kernel()
+    (out,) = kernel(
         inputs=[
             queries,
             keys,
@@ -385,8 +525,10 @@ def sparse_mqa_attention(
             mx.array([scale], dtype=mx.float32),
         ],
         template=[("T", queries.dtype), ("TOPK", topk)],
-        grid=(q_len * 128, n_heads // HEADS_PER_TILE, 1),
-        threadgroup=(128, 1, 1),
+        grid=(q_len * 32, n_heads // 8, 1)
+        if direct
+        else (q_len * 128, n_heads // HEADS_PER_TILE, 1),
+        threadgroup=(32 if direct else 128, 1, 1),
         output_shapes=[(1, q_len, n_heads, HEAD_DIM)],
         output_dtypes=[queries.dtype],
     )

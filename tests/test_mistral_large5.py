@@ -3336,9 +3336,41 @@ def test_batched_verify_compiled_gdp_rollback_matches_serial() -> None:
 
 
 @needs_metal
-def test_metal3_sparse_mqa_matches_gathered_attention() -> None:
+@pytest.mark.parametrize(
+    ("chip", "q_len", "direct"),
+    [
+        ("Apple M4 Max", 300, True),
+        ("Apple M4 Max", 256, False),
+        ("Apple M4 Pro", 300, False),
+    ],
+)
+def test_metal3_direct_sparse_mqa_runs_only_on_m4_max_prefill(
+    monkeypatch: pytest.MonkeyPatch, chip: str, q_len: int, direct: bool
+) -> None:
+    calls = []
+    kernel = sparse_mqa_metal3._sparse_mqa_direct_kernel
+    monkeypatch.setattr(
+        sparse_mqa_metal3,
+        "_sparse_mqa_direct_kernel",
+        lambda: calls.append(1) or kernel(),
+    )
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
+    q = mx.random.normal((1, 16, q_len, 256)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 1, 512, 256)).astype(mx.bfloat16)
+    idx = mx.zeros((1, q_len, 64), dtype=mx.int32)
+    mx.eval(sparse_mqa_metal3.sparse_mqa_attention(q, k, k, idx, 0.0625))
+    assert bool(calls) is direct
+
+
+@needs_metal
+@pytest.mark.parametrize("chip", ["Apple M4 Max", "Apple M2 Max"])
+def test_metal3_sparse_mqa_matches_gathered_attention(
+    monkeypatch: pytest.MonkeyPatch, chip: str
+) -> None:
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
     scale = 256**-0.5
-    for seed, q_len, kv_len, topk in ((61, 64, 160, 64), (62, 96, 256, 128)):
+    cases = ((61, 64, 160, 64), (62, 96, 256, 128), (63, 300, 420, 128))
+    for seed, q_len, kv_len, topk in cases:
         keys = mx.random.split(mx.random.key(seed), 4)
         q = mx.random.normal((1, q_len, 16, 256), key=keys[0]).astype(mx.bfloat16)
         q = q.transpose(0, 2, 1, 3)

@@ -44,7 +44,7 @@ _COST = {
     "wqkv": 17.0,
     "qkv": 5.0,
     "gdp": 6.8,
-    "mqa": 17.6,
+    "mqa": 14.0,
     "experts_up": 14.5,
     "experts_down": 10.4,
     "shared_w1": 5.1,
