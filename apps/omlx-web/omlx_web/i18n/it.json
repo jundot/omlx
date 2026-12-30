@@ -764,6 +764,8 @@
   "settings.resource.single_model_mode_description": "Quando un modello viene caricato, rilascia prima gli altri. Un modello che sta ancora rispondendo termina, poi viene rilasciato. I modelli fissati restano caricati.",
   "settings.cache.section_label": "Cache",
   "settings.cache.enabled": "Cache attiva",
+  "settings.cache.compression": "Compressione cache senza perdita",
+  "settings.cache.compression_hint": "Comprime la cache salvata. Scrive circa il 15–30% in meno sull'SSD e la cache hot contiene di più, ma il caricamento di un prompt in cache richiede circa 0,1–0,2 s in più per GB.",
   "settings.cache.hot_cache_only": "Solo cache hot",
   "settings.cache.hot_cache_only_hint": "Mantiene la cache KV solo in RAM. Nessuna scrittura su SSD, cache svuotata al riavvio.",
   "settings.cache.ssd_directory": "Directory della cache SSD",

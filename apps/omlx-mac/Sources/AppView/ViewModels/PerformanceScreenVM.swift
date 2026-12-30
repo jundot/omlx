@@ -20,6 +20,7 @@ final class PerformanceScreenVM {
 
     // Cache
     var cacheEnabled: Bool = true
+    var cacheCompression: Bool = false
     var hotCacheOnly: Bool = false
     var hotCacheMaxSize: String = ""
     var hotCacheMode: String = "shared"
@@ -41,6 +42,7 @@ final class PerformanceScreenVM {
     private(set) var loadedModelFallback: Bool = false
     private(set) var loadedSingleModelMode: Bool = false
     private(set) var loadedCacheEnabled: Bool = true
+    private(set) var loadedCacheCompression: Bool = false
     private(set) var loadedHotCacheOnly: Bool = false
     private(set) var loadedHotCacheMaxSize: String = ""
     private(set) var loadedHotCacheMode: String = "shared"
@@ -75,6 +77,7 @@ final class PerformanceScreenVM {
             || modelFallback != loadedModelFallback
             || singleModelMode != loadedSingleModelMode
             || cacheEnabled != loadedCacheEnabled
+            || cacheCompression != loadedCacheCompression
             || hotCacheOnly != loadedHotCacheOnly
             || canonicalHotCacheMaxSize(hotCacheMaxSize) != loadedHotCacheMaxSize
             || hotCacheMode != loadedHotCacheMode
@@ -100,6 +103,7 @@ final class PerformanceScreenVM {
             singleModelMode: singleModelMode,
             idleTimeoutText: idleTimeoutText,
             cacheEnabled: cacheEnabled,
+            cacheCompression: cacheCompression,
             hotCacheOnly: hotCacheOnly,
             hotCacheMaxSize: hotCacheMaxSize,
             hotCacheMode: hotCacheMode,
@@ -123,6 +127,7 @@ final class PerformanceScreenVM {
                 self.singleModelMode = previous.singleModelMode
                 self.idleTimeoutText = previous.idleTimeoutText
                 self.cacheEnabled = previous.cacheEnabled
+                self.cacheCompression = previous.cacheCompression
                 self.hotCacheOnly = previous.hotCacheOnly
                 self.hotCacheMaxSize = previous.hotCacheMaxSize
                 self.hotCacheMode = previous.hotCacheMode
@@ -155,6 +160,7 @@ final class PerformanceScreenVM {
             }
             if let cache = s.cache {
                 self.cacheEnabled = cache.enabled
+                self.cacheCompression = cache.cacheCompression ?? false
                 self.hotCacheOnly = cache.hotCacheOnly ?? false
                 let hotCacheMaxSize = canonicalHotCacheMaxSize(cache.hotCacheMaxSize ?? "")
                 self.hotCacheMaxSize = hotCacheMaxSize
@@ -223,7 +229,9 @@ final class PerformanceScreenVM {
             if let cache = s.cache {
                 self.cacheEnabled = cache.enabled
                 self.loadedCacheEnabled = cache.enabled
+                self.cacheCompression = cache.cacheCompression ?? false
                 self.hotCacheOnly = cache.hotCacheOnly ?? false
+                self.loadedCacheCompression = cache.cacheCompression ?? false
                 self.loadedHotCacheOnly = cache.hotCacheOnly ?? false
                 let hotCacheMaxSize = canonicalHotCacheMaxSize(cache.hotCacheMaxSize ?? "")
                 self.hotCacheMaxSize = hotCacheMaxSize
@@ -341,6 +349,9 @@ final class PerformanceScreenVM {
         if singleModelMode != loadedSingleModelMode { patch.singleModelMode = singleModelMode }
         // Cache
         if cacheEnabled != loadedCacheEnabled { patch.cacheEnabled = cacheEnabled }
+        if cacheCompression != loadedCacheCompression {
+            patch.cacheCompression = cacheCompression
+        }
         if hotCacheOnly != loadedHotCacheOnly { patch.hotCacheOnly = hotCacheOnly }
         let hcm = canonicalHotCacheMaxSize(hotCacheMaxSize)
         if hcm != loadedHotCacheMaxSize { patch.hotCacheMaxSize = hcm }
@@ -375,6 +386,7 @@ final class PerformanceScreenVM {
             self.loadedModelFallback = modelFallback
             self.loadedSingleModelMode = singleModelMode
             self.loadedCacheEnabled = cacheEnabled
+            self.loadedCacheCompression = cacheCompression
             self.loadedHotCacheOnly = hotCacheOnly
             self.loadedHotCacheMaxSize = hcm
             self.loadedHotCacheMode = hotCacheMode

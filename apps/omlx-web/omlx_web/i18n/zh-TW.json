@@ -764,6 +764,8 @@
   "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.cache.section_label": "快取",
   "settings.cache.enabled": "啟用快取",
+  "settings.cache.compression": "無損快取壓縮",
+  "settings.cache.compression_hint": "壓縮已儲存的快取。SSD 寫入量減少約 15–30%，Hot Cache 也能容納更多內容，但載入已快取的提示詞時每 GB 約多花 0.1–0.2 秒。",
   "settings.cache.hot_cache_only": "僅 Hot Cache",
   "settings.cache.hot_cache_only_hint": "僅在 RAM 中保留 KV 快取。不寫入 SSD，重新啟動後清除。",
   "settings.cache.ssd_directory": "SSD 快取目錄",

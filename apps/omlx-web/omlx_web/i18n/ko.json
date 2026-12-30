@@ -764,6 +764,8 @@
   "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.cache.section_label": "캐시",
   "settings.cache.enabled": "캐시 활성화",
+  "settings.cache.compression": "무손실 캐시 압축",
+  "settings.cache.compression_hint": "저장된 캐시를 압축합니다. SSD 쓰기량이 약 15~30% 줄고 Hot Cache에 더 많이 담기지만, 캐시된 프롬프트를 불러올 때 1GB당 약 0.1~0.2초 더 걸립니다.",
   "settings.cache.hot_cache_only": "Hot Cache만 사용",
   "settings.cache.hot_cache_only_hint": "KV 캐시를 RAM에만 유지합니다. SSD 쓰기 없음, 재시작 시 초기화됩니다.",
   "settings.cache.ssd_directory": "SSD 캐시 디렉토리",

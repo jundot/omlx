@@ -764,6 +764,8 @@
   "settings.resource.single_model_mode_description": "加载模型时，先卸载其他模型。仍在回答的模型会先完成回答，再卸载。已固定的模型保持加载。",
   "settings.cache.section_label": "缓存",
   "settings.cache.enabled": "启用缓存",
+  "settings.cache.compression": "无损缓存压缩",
+  "settings.cache.compression_hint": "压缩已存储的缓存。SSD 写入量减少约 15–30%，热缓存也能容纳更多内容，但加载已缓存的提示词时每 GB 约多花 0.1–0.2 秒。",
   "settings.cache.hot_cache_only": "仅热缓存",
   "settings.cache.hot_cache_only_hint": "仅在 RAM 中保留 KV 缓存。不写入 SSD，重启后清除。",
   "settings.cache.ssd_directory": "SSD 缓存目录",

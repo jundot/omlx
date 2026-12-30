@@ -764,6 +764,8 @@
   "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.cache.section_label": "Cache",
   "settings.cache.enabled": "Cache Enabled",
+  "settings.cache.compression": "Lossless Cache Compression",
+  "settings.cache.compression_hint": "Compresses the stored cache. Writes about 15–30% less to the SSD and fits more in the hot cache, but loading a cached prompt takes about 0.1–0.2 s longer per GB.",
   "settings.cache.hot_cache_only": "Hot Cache Only",
   "settings.cache.hot_cache_only_hint": "Keep KV cache in RAM only. No SSD writes, cache cleared on restart.",
   "settings.cache.ssd_directory": "SSD Cache Directory",

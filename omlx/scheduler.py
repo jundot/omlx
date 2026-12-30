@@ -2372,6 +2372,7 @@ class SchedulerConfig:
         None  # Path for paged SSD cache storage (None = disabled)
     )
     hot_cache_only: bool = False
+    cache_compression: bool = False
     # When True (and the hot cache is enabled), every saved block is kept in
     # RAM *and* persisted to SSD immediately, instead of deferring the SSD
     # write to hot-cache eviction or shutdown.
@@ -2694,6 +2695,9 @@ class _BoundarySnapshotProvider:
             snap = self._in_memory.get(tc)
             if snap is not None:
                 yield snap
+
+    def staged_snapshot(self, token_count: int) -> Path | None:
+        return self._store and self._store._file_path(self._request_id, token_count)
 
     def commit_gdn_checkpoint(
         self,
@@ -12776,6 +12780,7 @@ class Scheduler:
                     auto_size=self.config.paged_ssd_cache_auto_size,
                     hot_cache_max_bytes=self.config.hot_cache_limit_bytes,
                     hot_cache_only=self.config.hot_cache_only,
+                    compression=self.config.cache_compression,
                     hot_cache_write_through=self.config.hot_cache_write_through,
                     hot_cache_budget=self.config.manager_hot_cache_budget,
                     expected_model_name=name,
@@ -18504,6 +18509,7 @@ class Scheduler:
                     auto_size=self.config.paged_ssd_cache_auto_size,
                     hot_cache_max_bytes=self.config.hot_cache_limit_bytes,
                     hot_cache_only=self.config.hot_cache_only,
+                    compression=self.config.cache_compression,
                     hot_cache_write_through=self.config.hot_cache_write_through,
                     hot_cache_budget=self.config.manager_hot_cache_budget,
                     gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
@@ -18540,6 +18546,8 @@ class Scheduler:
                             if self.config.gdn_ssd_split_enabled
                             else "fp32"
                         ),
+                        compression=self.config.cache_compression,
+                        gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
                     )
                     if self.block_aware_cache is not None:
                         self.block_aware_cache.set_gdn_checkpoint_loader(

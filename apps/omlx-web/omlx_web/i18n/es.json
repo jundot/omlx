@@ -764,6 +764,8 @@
   "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.cache.section_label": "Caché",
   "settings.cache.enabled": "Caché Habilitada",
+  "settings.cache.compression": "Compresión de caché sin pérdida",
+  "settings.cache.compression_hint": "Comprime la caché almacenada. Escribe alrededor de un 15–30 % menos en el SSD y cabe más en la caché activa, pero cargar un prompt en caché tarda unos 0,1–0,2 s más por GB.",
   "settings.cache.hot_cache_only": "Solo Caché Activa",
   "settings.cache.hot_cache_only_hint": "Mantener la caché KV solo en RAM. Sin escrituras SSD, caché se borra al reiniciar.",
   "settings.cache.ssd_directory": "Directorio de Caché SSD",
