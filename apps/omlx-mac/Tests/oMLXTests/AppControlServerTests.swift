@@ -16,7 +16,6 @@ final class AppControlServerTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
 
-        // The handler needs the main actor, so this client closes before its reply.
         close(try sendStatus(to: socketURL))
 
         let reply = try await Task.detached {
@@ -39,7 +38,6 @@ private final class StatusHandler: AppControlHandling {
     }
 }
 
-/// Sends a `status` command and returns the connected socket.
 private func sendStatus(to socketURL: URL) throws -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     var addr = sockaddr_un()
