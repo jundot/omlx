@@ -155,6 +155,108 @@ def test_completed_hybrid_boundary_reuses_final_response(
         scheduler.shutdown()
 
 
+@pytest.mark.parametrize("use_ssd", [False, True], ids=["memory", "ssd"])
+@pytest.mark.parametrize(
+    ("message", "propagates", "raise_once"),
+    [
+        ("Command buffer execution failed: Out of Memory", True, True),
+        ("unsupported cache layout", False, False),
+    ],
+    ids=["command-buffer", "ordinary"],
+)
+def test_finished_cache_snapshot_propagates_only_command_buffer_errors(
+    mock_tokenizer,
+    tmp_path,
+    monkeypatch,
+    use_ssd,
+    message,
+    propagates,
+    raise_once,
+):
+    mx.random.seed(7)
+    model = _tiny_hybrid_model()
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(paged_cache_block_size=4),
+    )
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=16, initial_blocks=16, model_name="tiny-qwen"
+    )
+    ssd_cache = PagedSSDCacheManager(
+        cache_dir=tmp_path / "cache",
+        max_size_bytes=16 * 1024**2,
+        expected_model_name="tiny-qwen",
+        expected_num_layers=2,
+        expected_block_size=4,
+        expected_layer_cache_types=["ArraysCache", "KVCache"],
+    )
+    boundary = BoundarySnapshotSSDStore(tmp_path / "cache")
+    prefix = BlockAwarePrefixCache(
+        model=model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd_cache,
+    )
+    prefix.set_gdn_checkpoint_loader(boundary.load_file)
+    scheduler.paged_cache_manager = paged
+    scheduler.paged_ssd_cache_manager = ssd_cache
+    scheduler._boundary_snapshot_store = boundary if use_ssd else None
+    scheduler.block_aware_cache = prefix
+    generator = BatchGenerator(
+        model,
+        max_tokens=1,
+        sampler=lambda logits: mx.zeros(logits.shape[:-1], dtype=mx.int32),
+        stream=scheduler._stream,
+    )
+    scheduler.batch_generator = generator
+    tokens = [3, 4, 5]
+    request = Request(
+        request_id="finished",
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=1),
+    )
+    scheduler.add_request(request)
+    scheduler.waiting.clear()
+    scheduler.running[request.request_id] = request
+    uid = generator.insert([tokens])[0]
+    scheduler.request_id_to_uid[request.request_id] = uid
+    scheduler.uid_to_request_id[uid] = request.request_id
+
+    try:
+        for _ in range(5):
+            _, responses = generator.next()
+            if responses:
+                break
+        assert responses[0].finish_reason == "length"
+        assert responses[0].prompt_cache[-1].offset == 4
+        assert generator.extract_cache([uid]) == {}
+
+        original_eval = mx.eval
+        calls = 0
+
+        def eval_with_error(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if not raise_once or calls == 1:
+                raise RuntimeError(message)
+            return original_eval(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mx, "eval", eval_with_error)
+            if propagates:
+                with pytest.raises(
+                    RuntimeError, match="Command buffer execution failed"
+                ):
+                    scheduler._process_batch_responses(responses)
+            else:
+                _, finished = scheduler._process_batch_responses(responses)
+                assert finished == {request.request_id}
+    finally:
+        scheduler.shutdown()
+        if not use_ssd:
+            boundary.shutdown()
+
+
 @pytest.mark.parametrize(
     "offsets,expected",
     [([None], False), ([5], False), ([4, 5], False), ([4], True)],

@@ -10263,6 +10263,8 @@ class Scheduler:
                     mx.eval(leaves)
             return (self._PREFILL_SNAPSHOT_MARKER, extracted)
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug("Failed to extract prefill boundary snapshot: %s", e)
             return None
 
@@ -15904,6 +15906,8 @@ class Scheduler:
                                     f"for request {request_id}"
                                 )
                     except Exception as e:
+                        if is_command_buffer_error(e):
+                            raise
                         logger.debug(f"Failed to extract cache for {request_id}: {e}")
 
                 self.total_completion_tokens += request.num_output_tokens
