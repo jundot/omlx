@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import mlx.core as mx
 import pytest
 
 from omlx.request import Request, SamplingParams
@@ -362,8 +363,6 @@ def test_prompt_boundary_store_covers_output_when_reasoning_is_preserved(
 
 
 def test_requeued_snapshot_store_rejects_mismatched_live_tokens():
-    import mlx.core as mx
-
     scheduler = _scheduler()
     scheduler._stream = mx.default_stream(mx.default_device())
     request = _request(list(range(10)))
@@ -385,8 +384,6 @@ def test_requeued_snapshot_store_rejects_mismatched_live_tokens():
 
 
 def test_live_cache_extraction_re_raises_command_buffer_error():
-    import mlx.core as mx
-
     scheduler = _scheduler()
     scheduler._stream = mx.default_stream(mx.default_device())
     scheduler.batch_generator = MagicMock()
