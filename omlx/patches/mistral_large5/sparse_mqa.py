@@ -13,6 +13,7 @@ from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from . import kv_affine8, sparse_mqa_metal3, sparse_mqa_nax
 from .config import TextConfig
 from .kernels import decode_exact_linear, indexer_scores_d128, project
+from .mtp_chain import ChainTail
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -209,6 +210,31 @@ class MistralLarge5Indexer(nn.Module):
                 mx.eval(picks[-1])
         return picks[0] if len(picks) == 1 else mx.concatenate(picks, axis=1)
 
+    def chain_topk(self, x: mx.array, cache: ChainTail) -> mx.array | None:
+        """``__call__`` for one row over a draft-chain cache: same picks, no cache copy."""
+        q = decode_exact_linear(self.wq_b, self.q_input_norm(x)).reshape(
+            1, 1, self.n_heads, self.head_dim
+        )
+        k = self.k_norm(decode_exact_linear(self.wk, x)).reshape(1, 1, 1, self.head_dim)
+        weights = decode_exact_linear(self.weights_proj, x).astype(mx.float32)
+        weights = weights * self.weights_scale
+
+        base_k, _ = cache.base_view()
+        tail_k, _ = cache.push(k, mx.zeros((1, 1, 1, 0), dtype=k.dtype))
+        n_base, n_tail = base_k.shape[2], tail_k.shape[2]
+        kv_len = n_base + n_tail
+        if self.index_topk >= kv_len:
+            return None
+        # Scores are per key, so the cache and the tail can be scored apart.
+        scores = mx.concatenate(
+            [
+                self._score_chunk(q, base_k, weights, kv_len - 1, None),
+                self._score_chunk(q, tail_k, weights, n_tail - 1, None),
+            ],
+            axis=-1,
+        )
+        return _select_topk(scores, self.index_topk)
+
 
 class MistralSparseMQAAttention(nn.Module):
     """NoPE Multi-Query Attention with optional DSA top-k sparse selection."""
@@ -351,6 +377,52 @@ class MistralSparseMQAAttention(nn.Module):
             outs.append(out_c)
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
 
+    def _chain_step(
+        self,
+        x: mx.array,
+        queries: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        kv_cache: ChainTail,
+        idx_cache: ChainTail,
+    ) -> tuple[mx.array, mx.array | None]:
+        """One draft-chain row: the one-row path of ``__call__``, cache left as it is."""
+        base_k, base_v = kv_cache.base_view()
+        tail_k, tail_v = kv_cache.push(keys, values)
+        topk_idx = self.indexer.chain_topk(x, idx_cache)
+        n_base = base_k.shape[2]
+        if topk_idx is None:
+            output = self._full_attention(
+                queries,
+                mx.concatenate([base_k, tail_k], axis=2),
+                mx.concatenate([base_v, tail_v], axis=2),
+                None,
+            )
+        else:
+            kv_len = n_base + tail_k.shape[2]
+            valid = topk_idx <= kv_len - 1
+            idx_1 = topk_idx[:, 0, :]
+            in_base = (idx_1 < n_base)[:, :, None]
+            base_at = mx.minimum(idx_1, n_base - 1)[:, :, None]
+            tail_at = mx.maximum(idx_1 - n_base, 0)[:, :, None]
+
+            def pick(base, tail):
+                return mx.where(
+                    in_base,
+                    mx.take_along_axis(base.squeeze(1), base_at, axis=1),
+                    mx.take_along_axis(tail.squeeze(1), tail_at, axis=1),
+                )[:, None, :, :]
+
+            output = mx.fast.scaled_dot_product_attention(
+                queries,
+                pick(base_k, tail_k),
+                pick(base_v, tail_v),
+                scale=self.scale,
+                mask=valid[:, None, :, :],
+            )
+        output = output.transpose(0, 2, 1, 3).reshape(1, 1, self.num_heads * self.v_head_dim)
+        return project(self.o_proj, output), topk_idx
+
     def _full_attention(
         self, queries: mx.array, keys: mx.array, values: mx.array, mask: Any | None
     ) -> mx.array:
@@ -386,6 +458,15 @@ class MistralSparseMQAAttention(nn.Module):
 
         kv_cache = cache[0] if (cache is not None and self.indexer is not None) else cache
         idx_cache = cache[1] if (cache is not None and self.indexer is not None) else None
+
+        if (
+            batch == 1
+            and q_len == 1
+            and type(kv_cache) is ChainTail
+            and type(idx_cache) is ChainTail
+            and not self.kv_affine8
+        ):
+            return self._chain_step(x, queries, keys, values, kv_cache, idx_cache)
 
         if kv_cache is not None:
             if self.kv_affine8:

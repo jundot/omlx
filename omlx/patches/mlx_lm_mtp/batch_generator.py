@@ -2203,6 +2203,9 @@ def _chain_tail_caches(model, mtp_cache):
 
     from ..qwen35_verify_sdpa_split import ChainKVCache, install_chain_attention
 
+    own = getattr(_mtp_language_model(model), "mtp_chain_caches", None)
+    if callable(own):
+        return own(mtp_cache)
     if not _drafts_before_commit(model) or not mtp_cache:
         return None
     layers = getattr(getattr(_mtp_language_model(model), "mtp", None), "layers", [])

@@ -3382,3 +3382,55 @@ def test_later_turn_encodes_only_the_new_image() -> None:
         [56, 28]
     ]
     assert mx.array_equal(embeds, expected).item()
+
+
+def test_mtp_chain_tails_match_head_cache_writes() -> None:
+    from omlx.patches.mistral_large5.mtp_chain import ChainTail
+
+    mx.random.seed(29)
+    lm = Model(_tiny_config(index_topk=8)).language_model
+    lm.attach_mtp()
+    lm.eval()
+    mx.eval(lm.parameters())
+    width = lm.config.hidden_size
+
+    short = lm.mtp.make_cache()
+    lm.mtp(
+        mx.random.normal((1, 5, width)).astype(mx.bfloat16),
+        mx.array([[1, 2, 3, 4, 5]]),
+        lm.model.embed_tokens,
+        short,
+    )
+    assert lm.mtp_chain_caches(short) is None  # under the top-k size
+
+    cache = lm.mtp.make_cache()
+    prompt = mx.random.normal((1, 40, width)).astype(mx.bfloat16)
+    lm.mtp(prompt, mx.arange(40).reshape(1, 40) % 128, lm.model.embed_tokens, cache)
+    mx.eval([c.keys for c in cache])
+
+    def chain(tails: bool) -> list:
+        base = [c.offset for c in cache]
+        rows = mx.random.normal((1, 3, width), key=mx.random.key(7)).astype(mx.bfloat16)
+        logits, out_h = lm.mtp_forward(
+            rows, mx.array([[9, 10, 11]]), cache, return_hidden=True, logits_keep=1
+        )
+        steps = lm.mtp_chain_caches(cache) if tails else cache
+        if tails:
+            assert all(type(c) is ChainTail for c in steps)
+        outs = [logits, out_h]
+        h = out_h[:, -1:]
+        for _ in range(3):
+            tok = mx.argmax(logits[:, -1, :], axis=-1).reshape(1, 1)
+            logits, out_h = lm.mtp_forward(h, tok, steps, return_hidden=True)
+            h = out_h[:, -1:]
+            outs += [logits, out_h]
+        mx.eval(outs)
+        if tails:
+            # Chain rows never reach the head's cache.
+            assert [c.offset for c in cache] == [b + 3 for b in base]
+        for c, b in zip(cache, base):
+            c.trim(c.offset - b)
+        return outs
+
+    for a, b in zip(chain(False), chain(True)):
+        assert mx.array_equal(a, b).item()

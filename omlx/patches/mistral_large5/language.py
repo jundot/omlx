@@ -15,7 +15,7 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from ..moe_verify_gather import ExpertReads
-from . import kv_affine8
+from . import kv_affine8, mtp_chain
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import (
@@ -607,6 +607,16 @@ class LanguageModel(nn.Module):
         return (logits, out_h) if return_hidden else logits
 
     mtp_forward._omlx_draft_candidates = True
+
+    def mtp_chain_caches(self, cache: list[Any] | None) -> list[Any] | None:
+        """Head caches for a draft chain: its rows stay in short tails.
+
+        The generator trims chain rows after each cycle, so they never need
+        to reach the head's cache, and writing them there copies it.
+        """
+        if "mtp" not in self:
+            return None
+        return mtp_chain.chain_caches(self.mtp, cache)
 
     def rollback_speculative_cache(
         self,
