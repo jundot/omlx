@@ -170,6 +170,16 @@ def test_batch_tq_merge_extract():
     assert e1.offset == 8
     assert e2.offset == 4
 
+    fp = KVCache()
+    fp.update_and_fetch(
+        mx.random.normal((1, 2, 4, 32)), mx.random.normal((1, 2, 4, 32))
+    )
+    k4v3 = TurboQuantKVCache.from_cache(fp, bits=3.5, key_bits=4.0, value_bits=3.0)
+    merged = BatchTurboQuantKVCache.merge([k4v3])
+    assert (merged.key_bits, merged.value_bits) == (4.0, 3.0)
+    extracted = merged.extract(0)
+    assert extracted.meta_state[3:5] == ("4.0", "3.0")
+
 
 def test_batch_tq_merge_rejects_mixed_bit_depths():
     """#2045 last-line guard: members packed at different depths (or seeds)
@@ -191,6 +201,50 @@ def test_batch_tq_merge_rejects_mixed_bit_depths():
     with pytest.raises(ValueError, match="mixed quantization"):
         BatchTurboQuantKVCache.merge(
             [c4, TurboQuantKVCache(bits=4.0, seed=1)]
+        )
+
+    k4v4 = TurboQuantKVCache(bits=3.5, key_bits=4.0, value_bits=4.0)
+    k4v4.update_and_fetch(
+        mx.random.normal((1, 2, 4, 32)), mx.random.normal((1, 2, 4, 32))
+    )
+    k3v4 = TurboQuantKVCache(bits=3.5, key_bits=3.0, value_bits=4.0)
+    k3v4.update_and_fetch(
+        mx.random.normal((1, 2, 4, 32)), mx.random.normal((1, 2, 4, 32))
+    )
+    with pytest.raises(ValueError, match="mixed quantization"):
+        BatchTurboQuantKVCache.merge([k4v4, k3v4])
+    with pytest.raises(ValueError, match="mixed quantization"):
+        BatchTurboQuantKVCache([0], bits=3.5, key_bits=4.0, value_bits=3.0).extend(
+            BatchTurboQuantKVCache([0], bits=3.5, key_bits=4.0, value_bits=4.0)
+        )
+
+    hi_first = mx.concatenate(
+        [mx.full((1, 1, 4, 32), 10.0), mx.zeros((1, 1, 4, 32))], axis=-1
+    )
+    hi_second = mx.concatenate(
+        [mx.zeros((1, 1, 4, 32)), mx.full((1, 1, 4, 32), 10.0)], axis=-1
+    )
+    plain = mx.ones((1, 1, 4, 64))
+
+    k_split_a = TurboQuantKVCache(bits=3.5, key_bits=3.5, value_bits=3.0)
+    k_split_a.update_and_fetch(hi_first, plain)
+    k_split_b = TurboQuantKVCache(bits=3.5, key_bits=3.5, value_bits=3.0)
+    k_split_b.update_and_fetch(hi_second, plain)
+    with pytest.raises(ValueError, match="incompatible quantization codecs"):
+        BatchTurboQuantKVCache.merge([k_split_a, k_split_b])
+
+    merged_with_empty = BatchTurboQuantKVCache.merge(
+        [TurboQuantKVCache(bits=3.5, key_bits=3.5, value_bits=3.0), k_split_a]
+    )
+    assert (merged_with_empty.key_bits, merged_with_empty.value_bits) == (3.5, 3.0)
+
+    v_split_a = TurboQuantKVCache(bits=3.5, key_bits=4.0, value_bits=2.5)
+    v_split_a.update_and_fetch(plain, hi_first)
+    v_split_b = TurboQuantKVCache(bits=3.5, key_bits=4.0, value_bits=2.5)
+    v_split_b.update_and_fetch(plain, hi_second)
+    with pytest.raises(ValueError, match="incompatible quantization codecs"):
+        BatchTurboQuantKVCache.merge([v_split_a]).extend(
+            BatchTurboQuantKVCache.merge([v_split_b])
         )
 
 

@@ -31,6 +31,7 @@ from mlx_vlm.turboquant import (
     TurboQuantProdState,
     TurboQuantSplitState,
     _build_codec,
+    _codecs_compatible,
     _concat_state,
     _QuantizedStateProxy,
     _reserve_state_capacity,
@@ -40,6 +41,7 @@ from mlx_vlm.turboquant import (
     _state_nbytes,
     _validate_bits,
     _write_state,
+    resolve_kv_bits,
     turboquant_enabled,
 )
 
@@ -50,8 +52,8 @@ logger = logging.getLogger(__name__)
 
 
 @classmethod
-def _from_cache(cls, cache, bits, seed=0):
-    result = cls(bits=bits, seed=seed)
+def _from_cache(cls, cache, bits, seed=0, key_bits=None, value_bits=None):
+    result = cls(bits=bits, seed=seed, key_bits=key_bits, value_bits=value_bits)
     if callable(getattr(cache, "keys_and_values", None)):
         keys, values = (
             cache.keys_and_values() if cache.keys is not None else (None, None)
@@ -85,7 +87,33 @@ def quantized_cache_class(scheme: str = "turboquant"):
 
 
 def _quantization_config(cache):
-    return (getattr(cache, "quantization_scheme", "turboquant"), cache.bits, cache.seed)
+    return (
+        getattr(cache, "quantization_scheme", "turboquant"),
+        cache.bits,
+        cache.seed,
+        cache.key_bits,
+        cache.value_bits,
+    )
+
+
+def _validate_compatible_codecs(caches) -> None:
+    ref_k = None
+    ref_v = None
+    for cache in caches:
+        if cache.key_codec is not None:
+            if ref_k is None:
+                ref_k = cache.key_codec
+            elif not _codecs_compatible(ref_k, cache.key_codec):
+                raise ValueError(
+                    "Cannot batch caches with incompatible quantization codecs"
+                )
+        if cache.value_codec is not None:
+            if ref_v is None:
+                ref_v = cache.value_codec
+            elif not _codecs_compatible(ref_v, cache.value_codec):
+                raise ValueError(
+                    "Cannot batch caches with incompatible quantization codecs"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -439,8 +467,19 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             self._left_padded = bool(mx.any(self._left_padding).item())
         return self._left_padded
 
-    def __init__(self, left_padding: List[int], bits: float = 4.0, seed: int = 0):
+    def __init__(
+        self,
+        left_padding: List[int],
+        bits: float = 4.0,
+        seed: int = 0,
+        key_bits: float | None = None,
+        value_bits: float | None = None,
+    ):
         super().__init__(bits=bits, seed=seed)
+        if key_bits is not None or value_bits is not None:
+            self.bits, self.key_bits, self.value_bits = resolve_kv_bits(
+                self.bits, key_bits, value_bits
+            )
         self.group_size = 0
         self.left_padding = mx.array(left_padding)
         self._batch_size = len(left_padding)
@@ -752,6 +791,7 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             )
         if _quantization_config(self) != _quantization_config(other):
             raise ValueError("Cannot extend caches with mixed quantization configs")
+        _validate_compatible_codecs((self, other))
         self._ensure_array_offset()
         other._ensure_array_offset()
         self._align_row_ends()
@@ -812,7 +852,12 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             self.value_codec = other.value_codec
 
     def _new_single_cache(self):
-        return TurboQuantKVCache(bits=self.bits, seed=self.seed)
+        return TurboQuantKVCache(
+            bits=self.bits,
+            seed=self.seed,
+            key_bits=self.key_bits,
+            value_bits=self.value_bits,
+        )
 
     def extract(self, idx: int) -> TurboQuantKVCache:
         padding = self.left_padding[idx].item()
@@ -861,11 +906,17 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
                 "depth cannot share a batch with fresh requests; clear the "
                 "paged SSD cache for this model if this persists."
             )
+        _validate_compatible_codecs(caches)
         lengths = [c.offset for c in caches]
         max_length = max(lengths)
         padding = [max_length - l for l in lengths]
 
         batch = cls(padding, bits=bits, seed=seed)
+        batch.bits, batch.key_bits, batch.value_bits = (
+            caches[0].bits,
+            caches[0].key_bits,
+            caches[0].value_bits,
+        )
 
         for c in caches:
             if c.key_codec is not None:
