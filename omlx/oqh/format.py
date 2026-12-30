@@ -72,7 +72,9 @@ TRELLIS_TYPES = frozenset(
         "hy_v4_flash",
         "ernie5_5_moe",
         "inkling2_loop",
+        "lfm3",
         "mistral_large5",
+        "muse_glimmer",
     }
 )
 A8_TYPES = frozenset({"muse_glimmer", "qwen3_5", "qwen3_5_text"})

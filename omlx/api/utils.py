@@ -30,15 +30,18 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Muse Glimmer's chat template renders history reasoning_content into
     # <|start|>assistant to=self<|message|> blocks.
     "muse_glimmer",
+    "muse_glimmer_text",
     "muse_spark",
     # K2 requires a reasoning field for every assistant turn.
     "k2_horizon",
+    "dory2",
     # GLM-5.3's chat template renders history reasoning_content into <think> blocks.
     "glm5_next",
     # Hy4 templates apply their own native markers and history-retention policy.
     "hy_v4_vl",
     "hy_v4_flash",
     "mistral_large5",
+    "nemochonk",
 }
 
 

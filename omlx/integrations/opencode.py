@@ -62,6 +62,7 @@ class OpenCodeIntegration(Integration):
                 if ctx.context_window:
                     model_entry["limit"] = {
                         "context": ctx.context_window,
+                        "input": ctx.context_window,
                         "output": ctx.max_tokens or ctx.context_window,
                     }
                 provider_config["models"] = {ctx.model: model_entry}

@@ -769,17 +769,15 @@ class EngineCore:
                 import traceback
 
                 logger.error(f"Engine loop error: {e}\n{traceback.format_exc()}")
-                # Fail all requests and remove from scheduler to prevent
-                # infinite loop (has_requests() must go False; a pending
-                # idle reclaim may hold it True for one extra step, which
-                # drains and clears it).
+                out_of_memory = is_metal_out_of_memory(e)
                 pending_ids = self._output_collectors.keys() - self._finished_at.keys()
                 failed_ids = await loop.run_in_executor(
-                    self._mlx_executor, self.scheduler.fail_all_requests
+                    self._mlx_executor,
+                    self.scheduler.fail_all_requests,
+                    out_of_memory,
                 )
-                error_code = (
-                    "decode_memory_exceeded" if is_metal_out_of_memory(e) else None
-                )
+                pending_ids -= {r.request_id for r in list(self.scheduler.waiting)}
+                error_code = "decode_memory_exceeded" if out_of_memory else None
                 for rid in pending_ids.union(failed_ids):
                     collector = self._output_collectors.get(rid)
                     if collector is not None:

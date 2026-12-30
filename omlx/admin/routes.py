@@ -47,6 +47,7 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
+from ..custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -144,6 +145,7 @@ from ..utils.hardware import (
     get_total_memory_gb,
     parse_chip_info,
 )
+from ..utils.install import get_install_method
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
@@ -317,9 +319,9 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
-    fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
     causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
     dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
+    fused_down = dual_ane and bool(settings.get("qwen35_ane_prefill_fused_down"))
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
     gdn = settings.get("qwen35_ane_prefill_gdn", True)
@@ -582,6 +584,8 @@ class ModelSettingsRequest(BaseModel):
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
     dump_requests: bool | None = None
+    embedding_query_prompt: str | None = None
+    embedding_document_prompt: str | None = None
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -2540,7 +2544,7 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
-    if model_type == "mistral_large5":
+    if model_type in ("mistral_large5", "nemochonk"):
         return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
@@ -2983,10 +2987,10 @@ async def unload_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+    if entry.engine is None:
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
 
     unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
     if not unloaded:
@@ -3357,12 +3361,18 @@ async def update_model_settings(
             # Reset to auto-detected type
             from pathlib import Path
 
-            from ..model_discovery import detect_model_type
+            from ..model_discovery import (
+                TEXT_ONLY_VLM_ENGINE_MODEL_TYPES,
+                detect_model_type,
+            )
 
             detected_type = detect_model_type(Path(entry.model_path))
             staged.model_type = detected_type
             staged.engine_type = type_to_engine.get(detected_type, "batched")
-            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+            if detected_type == "llm" and (
+                not engine_pool._has_mlx_lm_path(entry)
+                or entry.config_model_type in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+            ):
                 staged.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
@@ -3869,6 +3879,12 @@ async def update_model_settings(
         )
     if "dump_requests" in sent:
         current_settings.dump_requests = bool(request.dump_requests)
+    if "embedding_query_prompt" in sent:
+        current_settings.embedding_query_prompt = request.embedding_query_prompt or None
+    if "embedding_document_prompt" in sent:
+        current_settings.embedding_document_prompt = (
+            request.embedding_document_prompt or None
+        )
 
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(current_settings)
@@ -5019,10 +5035,12 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
 
     Provides the configured host, port, and the list of user-facing
     aliases (hostnames/IPs) that the dashboard can use to render
-    selectable API URL hints.
+    selectable API URL hints. Also reports how oMLX was installed and
+    whether its MLX lacks the NAX kernels this Mac's GPU can use.
 
     Returns:
-        JSON object with ``host``, ``port``, and ``aliases``.
+        JSON object with ``host``, ``port``, ``aliases``, ``install_method``
+        and ``nax_kernels_missing``.
 
     Raises:
         HTTPException: 401 if not authenticated, 503 if server not initialized.
@@ -5044,6 +5062,8 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
         "host": global_settings.server.host,
         "port": global_settings.server.port,
         "aliases": aliases,
+        "install_method": get_install_method(),
+        "nax_kernels_missing": mlx_lacks_nax_kernels(),
     }
 
 

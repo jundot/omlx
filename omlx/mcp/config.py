@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
-from .types import MCPConfig, MCPServerConfig
+from .types import MCPConfig, MCPServerConfig, MCPTransport
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +126,13 @@ def validate_config(data: Dict[str, Any]) -> MCPConfig:
             if isinstance(server_data, dict):
                 server_data = server_data.copy()
                 server_data["name"] = name
+                remote = "url" in server_data and "command" not in server_data
+                kind = server_data.pop("type", "http" if remote else "stdio")
+                if kind == "http":
+                    kind = MCPTransport.STREAMABLE_HTTP
+                server_data.setdefault("transport", kind)
+                if server_data.pop("disabled", False):
+                    server_data["enabled"] = False
                 servers[name] = MCPServerConfig(**server_data)
             else:
                 raise ValueError(f"Server '{name}' config must be a dictionary")

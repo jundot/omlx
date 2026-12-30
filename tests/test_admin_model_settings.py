@@ -313,6 +313,29 @@ async def test_resent_embedding_audio_settings_keep_loaded_engine():
     pool._unload_engine.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_embedding_prompts_save_without_reload():
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    settings = ModelSettings(embedding_document_prompt="D: ")
+
+    result = await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            embedding_query_prompt="Instruct: x\nQuery: ",
+            embedding_document_prompt="",
+        ),
+    )
+
+    assert settings.embedding_query_prompt == "Instruct: x\nQuery: "
+    assert settings.embedding_document_prompt is None
+    assert result["requires_reload"] is False
+    pool._unload_engine.assert_not_awaited()
+
+
 def test_embedding_audio_length_must_be_positive():
     with pytest.raises(ValueError):
         admin_routes.ModelSettingsRequest(embedding_audio_max_seconds=0)
@@ -958,6 +981,23 @@ async def test_auto_type_keeps_text_only_qwen4_on_the_vlm_engine(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_auto_type_keeps_text_only_muse_glimmer_on_the_vlm_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    entry.config_model_type = "muse_glimmer"
+    entry.engine_type = "vlm"
+
+    await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(model_type_override=None),
+    )
+
+    assert (entry.model_type, entry.engine_type) == ("llm", "vlm")
+
+
+@pytest.mark.asyncio
 async def test_qwen4_mtp_setting_accepts_embedded_head(tmp_path):
     _write_qwen4_mtp_checkpoint(tmp_path, embedded_mtp=True)
     pool, entry = _failed_pool()
@@ -1093,6 +1133,26 @@ async def test_qwen_ane_prefill_allows_fused_down_at_half_fraction():
 
     assert settings.qwen35_ane_prefill_fused_down is True
     assert settings.qwen35_ane_prefill_fraction == 0.5
+
+
+@pytest.mark.asyncio
+async def test_qwen_ane_prefill_ignores_fused_down_limits_on_single_ane():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen3_5"
+    settings = ModelSettings()
+
+    await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            qwen35_ane_prefill_fused_down=True,
+            qwen35_ane_prefill_dual_ane=False,
+            qwen35_ane_prefill_cpu_enabled=True,
+        ),
+    )
+
+    assert settings.qwen35_ane_prefill_fused_down is True
+    assert settings.qwen35_ane_prefill_dual_ane is False
 
 
 @pytest.mark.asyncio

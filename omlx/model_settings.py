@@ -742,6 +742,8 @@ class ModelSettings:
     # Write every chat completion request body to {log_dir}/chat-requests/ for
     # offline replay. Files are not rotated; delete them when done debugging.
     dump_requests: bool = False
+    embedding_query_prompt: Optional[str] = None
+    embedding_document_prompt: Optional[str] = None
 
     # Metadata
     display_name: Optional[str] = None

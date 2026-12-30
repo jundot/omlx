@@ -24,6 +24,7 @@ class _TransientHistory:
     samples: int = 0
     last_delta_bytes: int = 0
     last_n_tokens: int = 0
+    cut_short: bool = False
     # Request that measured the last sample when the EWMA rejected it.
     outlier_owner: str | None = None
     observed_max_bytes: int = 0
@@ -96,6 +97,7 @@ class PrefillTransientTracker:
         floor_sample: bool = False,
         gathered_core: bool = False,
         request_id: str | None = None,
+        cut_short: bool = False,
     ) -> None:
         """Record one chunk observation.
 
@@ -126,6 +128,12 @@ class PrefillTransientTracker:
         self._recent_reclaim_bytes = 0
 
         history = self._history(gathered_core)
+        if cut_short and n_tokens < history.last_n_tokens:
+            return
+        first_rate = history.samples == 0 or (
+            history.cut_short and n_tokens > history.last_n_tokens
+        )
+        history.cut_short = cut_short and (history.samples == 0 or history.cut_short)
 
         # The very first sample in each execution regime carries weight
         # page-fault and load-residue noise, so it seeds that regime's EWMA
@@ -146,7 +154,7 @@ class PrefillTransientTracker:
 
         per_token = transient_bytes / n_tokens
         history.outlier_owner = None
-        if history.samples == 0:
+        if first_rate:
             history.ewma_per_token = per_token
         elif per_token > history.ewma_per_token * self._EWMA_OUTLIER_RATIO:
             # Reject from the EWMA blend: a single sample this far above
@@ -271,6 +279,13 @@ class PrefillTransientTracker:
     def bytes_per_token_for(self, gathered_core: bool) -> float:
         """Return the EWMA for the selected execution regime."""
         return self._history(gathered_core).ewma_per_token
+
+    def scaled_tokens_for(self, gathered_core: bool, n_tokens: int) -> int:
+        """Return how many tokens of a chunk the learned rate may be scaled to."""
+        history = self._history(gathered_core)
+        if history.cut_short:
+            return min(n_tokens, history.last_n_tokens)
+        return n_tokens
 
     def samples_for(self, gathered_core: bool) -> int:
         """Return the sample count for the selected execution regime."""

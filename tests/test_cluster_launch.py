@@ -56,6 +56,46 @@ def _deployment(model: str = "org/model") -> ClusterDeployment:
     )
 
 
+def _snapshot(home: Path, deployment_id: str) -> Path:
+    path = home / ".omlx/cluster/runtime/prompt-cache-ssd" / deployment_id / "snapshot"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"kv")
+    return path
+
+
+def test_remove_deployment_snapshots_clears_this_setup_on_each_mac(
+    tmp_path, monkeypatch
+):
+    homes = [tmp_path / "coordinator", tmp_path / "peer"]
+    removed = [_snapshot(home, "cluster-test") for home in homes]
+    others = [_snapshot(home, "cluster-test-2") for home in homes]
+    monkeypatch.setenv("HOME", str(homes[0]))
+
+    def peer_shell(argv, **kwargs):
+        return subprocess.run(
+            ["/bin/sh", "-c", argv[-1]], env={"HOME": str(homes[1])}, **kwargs
+        )
+
+    kept = launch.remove_deployment_snapshots(_deployment(), runner=peer_shell)
+
+    assert kept == []
+    assert [path.parent.exists() for path in removed] == [False, False]
+    assert [path.read_bytes() for path in others] == [b"kv", b"kv"]
+
+
+def test_remove_deployment_snapshots_reports_a_peer_that_failed(tmp_path, monkeypatch):
+    local = _snapshot(tmp_path, "cluster-test")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def refused(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 255, "", "No route to host")
+
+    kept = launch.remove_deployment_snapshots(_deployment(), runner=refused)
+
+    assert kept == ["studio"]
+    assert not local.parent.exists()
+
+
 def test_stop_deployment_processes_sweeps_even_without_a_live_supervisor(
     tmp_path, monkeypatch
 ):

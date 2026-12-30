@@ -61,6 +61,23 @@ class Model(nn.Module):
             merged[b, idx_arr] = feats_b
         return merged
 
+    def encode_images(
+        self, pixel_values: mx.array | list[mx.array], image_sizes: mx.array
+    ) -> list[mx.array]:
+        if not isinstance(pixel_values, list) and pixel_values.ndim == 3:
+            pixel_values = pixel_values[None, ...]
+        feats_list: list[mx.array] = []
+        for pv, size in zip(pixel_values, image_sizes, strict=True):
+            pv_arr = mx.array(pv)
+            if pv_arr.ndim == 3:
+                pv_arr = pv_arr[None, ...]
+            selected, _ = self.vision_tower(
+                pv_arr.transpose(0, 2, 3, 1), image_sizes=[size]
+            )
+            feats_list.append(self.multi_modal_projector(selected, [size]))
+            mx.eval(feats_list[-1])
+        return feats_list
+
     def get_input_embeddings(
         self,
         input_ids: mx.array | None = None,
@@ -77,19 +94,9 @@ class Model(nn.Module):
         if cached is not None:
             image_features = cached
         else:
-            if not isinstance(pixel_values, list) and pixel_values.ndim == 3:
-                pixel_values = pixel_values[None, ...]
-            feats_list: list[mx.array] = []
-            for pv, size in zip(pixel_values, image_sizes, strict=True):
-                pv_arr = mx.array(pv)
-                if pv_arr.ndim == 3:
-                    pv_arr = pv_arr[None, ...]
-                selected, _ = self.vision_tower(
-                    pv_arr.transpose(0, 2, 3, 1), image_sizes=[size]
-                )
-                feats_list.append(self.multi_modal_projector(selected, [size]))
-                mx.eval(feats_list[-1])
-            image_features = mx.concatenate(feats_list, axis=0)
+            image_features = mx.concatenate(
+                self.encode_images(pixel_values, image_sizes), axis=0
+            )
 
         merged = self._merge_image_features(
             self.config.image_token_index,

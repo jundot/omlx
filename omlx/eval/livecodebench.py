@@ -6,8 +6,8 @@ Generates code, executes it in a sandboxed subprocess, and checks output.
 Dataset bundled from livecodebench/code_generation_lite on HuggingFace.
 
 SECURITY NOTE: This benchmark executes model-generated code on the local
-machine. Mitigations: subprocess with timeout, memory limits via resource
-module, temp file cleanup. Users are warned in the UI before running.
+machine. Mitigations: subprocess with timeout, host-side RSS memory limit,
+temp file cleanup. Users are warned in the UI before running.
 """
 
 import json
@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
-from .sandbox import limited_python_command
+from .sandbox import run_limited_python
 
 logger = logging.getLogger(__name__)
 
@@ -101,14 +101,12 @@ def _execute_code(code: str, stdin_input: str = "") -> tuple[str, bool, str]:
         tmp_path = f.name
 
     try:
-        result = subprocess.run(
-            limited_python_command(
-                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
-            ),
-            input=stdin_input,
-            capture_output=True,
-            text=True,
+        result = run_limited_python(
+            tmp_path,
+            EXEC_MEMORY_LIMIT_BYTES,
+            EXEC_TIMEOUT_SECONDS + 5,
             timeout=EXEC_TIMEOUT_SECONDS,
+            input=stdin_input,
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
                 "HOME": os.environ.get("HOME", "/tmp"),

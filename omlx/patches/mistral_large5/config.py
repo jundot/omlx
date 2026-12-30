@@ -127,6 +127,7 @@ class TextConfig:
     num_nextn_predict_layers: int = 0
     eos_token_id: int = 2
     bos_token_id: int = 1
+    kv_affine8 = False
 
     def __post_init__(self) -> None:
         if not self.layer_types or not self.ffn_layer_types:

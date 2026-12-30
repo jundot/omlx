@@ -1128,6 +1128,9 @@ class Model(nn.Module):
                 weights[f"{prefix}.attention.embed_q.weight"] = wk
                 weights[f"{prefix}.attention.unembed_out.weight"] = wv
 
+        for key, value in list(weights.items()):
+            if key.endswith("_conv1d.weight") and value.shape[-1] == 1:
+                weights[key] = value.moveaxis(2, 1)
         return self._convert_fp8_block_weights(weights)
 
     def _dequantize_fp8_block(self, weight_key, weight, scale):

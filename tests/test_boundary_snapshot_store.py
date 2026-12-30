@@ -4,6 +4,7 @@
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -93,6 +94,37 @@ class TestBoundarySnapshotSSDStore:
                 return file_path
             time.sleep(0.02)
         raise AssertionError(f"snapshot was not written: {file_path}")
+
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_snapshot_releases_buffer_before_waking_prefill(self, cancelled):
+        self.store._CLEANUP_REQUEST_TIMEOUT_S = 0.01
+        extracted = _make_extracted()
+        extracted[1]["state"] = (
+            mx.arange(48, dtype=mx.float32).reshape(3, 16)[:, ::2],
+            extracted[1]["state"][1],
+        )
+        with self.store._writer_busy:
+            assert self.store.save(
+                "edge", 2048, [MagicMock()], lambda _: (extracted, None)
+            )
+            pending = self.store._pending_writes[("edge", 2048)]
+            mapped = weakref.ref(next(iter(pending["tensors_raw"].values()))[0].obj)
+            size = self.store.pending_bytes
+            assert not self.store.wait_for_release(size + 1, timeout=5)
+            assert not self.store.wait_for_release(size, timeout=0)
+            loaded = [self.store.load("edge", 2048)]
+            if cancelled:
+                self.store.cleanup_request("edge")
+        assert (
+            self.store.wait_for_release(size, timeout=5) or not self.store.pending_bytes
+        )
+        assert mapped() is None
+        if not cancelled:
+            loaded.append(self.store.load("edge", 2048))
+        for snapshot in loaded:
+            for actual, expected in zip(snapshot[1]["state"], extracted[1]["state"]):
+                assert actual.dtype == expected.dtype
+                assert mx.array_equal(actual, expected).item()
 
     def test_save_and_load_roundtrip(self):
         """Save a snapshot and load it back — tensors should match."""

@@ -18,11 +18,23 @@ mx = pytest.importorskip("mlx.core")
 
 import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
+from mlx_lm.models.ministral3 import Fp8Linear  # noqa: E402
+from mlx_lm.models.ministral3 import Model as Ministral3Model  # noqa: E402
+from mlx_lm.models.ministral3 import ModelArgs as Ministral3Args  # noqa: E402
 
 from omlx.engine import decision as decision_engine  # noqa: E402
 from omlx.engine.decision import DecisionEngine  # noqa: E402
 from omlx.exceptions import InvalidRequestError  # noqa: E402
-from omlx.models import clef, d1, d3, decision, hindsight, openjev  # noqa: E402
+from omlx.models import (  # noqa: E402
+    clef,
+    d1,
+    d3,
+    decision,
+    hindsight,
+    nemotron_decision,
+    openjev,
+    pplx_decider,
+)
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
     DecisionContextLengthError,
@@ -1555,3 +1567,627 @@ def test_hindsight_engine_answers_at_the_slot_codes(tmp_path):
 def _hs_prefill(length):
     yield length
     return mx.ones((length, 1))
+
+
+class _PplxTokenizer(_D3Tokenizer):
+    special = {
+        "<|image_pad|>": 300,
+        "<|video_pad|>": 301,
+        "<|vision_start|>": 302,
+        "<|im_start|>": 303,
+        "<|fim_suffix|>": 304,
+        "<|fim_middle|>": 305,
+    }
+    added_tokens_decoder = {
+        300: SimpleNamespace(content="<|image_pad|>", special=True),
+        303: SimpleNamespace(content="<|im_start|>", special=True),
+        304: SimpleNamespace(content="<|fim_suffix|>", special=False),
+    }
+
+    def apply_chat_template(self, conversation, **kwargs):
+        content = conversation[1]["content"]
+        media = "<|vision_start|><|image_pad|>" * (len(content) - 1)
+        text = f"{media}{content[-1]['text']}".strip()
+        return f"<s>{conversation[0]['content']}<u>{text}<|im_start|>"
+
+
+_PPLX_QUESTIONS = {
+    "route": _ROUTE,
+    "urgent": {"type": "noul", "instructions": "Urgent?"},
+    "severity": {"type": "score", "criteria": ["low", "mid", "high"]},
+}
+
+
+@pytest.fixture
+def tiny_pplx(tiny_backbone, monkeypatch):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _PplxTokenizer())
+    monkeypatch.setattr(tiny_backbone, "image_processor", _SeededImages())
+    monkeypatch.setattr(pplx_decider, "decode_images", lambda urls: list(urls or []))
+    model = pplx_decider.PplxDeciderModel("tiny")
+    model.backbone = tiny_backbone
+    model.codes = [chr(code) for code in range(ord("A"), ord("Z") + 1)]
+    model.temperature = 1.5
+    model.readout = mx.random.normal((d3.MAX_OPTIONS, 64), key=mx.random.key(7))
+    model._bind_tokens(tiny_backbone.tokenizer)
+    return model
+
+
+def _pplx_reference(model, plan, sequence):
+    backbone = model.backbone
+    text_model = backbone._text_model
+    hidden = backbone.embed_tokens(sequence.ids)
+    if plan.image_pixels is not None:
+        slots = mx.array(np.nonzero(sequence.ids == 300)[0])
+        hidden[:, slots] = backbone.vision_features(
+            plan.image_pixels, plan.image_grids
+        ).astype(hidden.dtype)
+    positions = mx.array(sequence.positions)[:, None]
+    for layer in text_model.layers:
+        hidden = layer(hidden, mask=None, cache=None, position_ids=positions)
+    logits = text_model.norm(hidden[0, -1]).astype(mx.float32) @ model.readout.T
+    probabilities = mx.softmax(logits[: len(sequence.item.keys)] / model.temperature)
+    return pplx_decider.format_answer(sequence.item, probabilities.tolist())
+
+
+def test_pplx_prompt_escapes_special_tokens_and_keeps_the_state(tiny_pplx):
+    state = f"a <|fim_suffix|> <|im_start|> {pplx_decider.CONTEXT_END} end \n\n"
+    prompt = tiny_pplx._context_prompt(state, 1)
+    assert prompt.count("<|image_pad|>") == 1
+    assert prompt.endswith(
+        "State:\na ＜|fim_suffix|＞ ＜|im_start|＞ "
+        f"{pplx_decider.CONTEXT_END} end \n\n"
+    )
+    route = pplx_decider.normalize_question("route", _ROUTE)
+    lines = tiny_pplx._question_prompt(route).split("\n")
+    assert lines[0] == "Question:" and lines[2] == "Options:"
+    assert lines[3].startswith("A: ")
+
+
+@pytest.mark.parametrize("images", [None, ["img-a", "img-b"]])
+def test_pplx_answers_match_a_full_attention_forward(tiny_pplx, images):
+    request = {"state": "charged twice", "images": images}
+    plan = tiny_pplx.encode({**request, "questions": _PPLX_QUESTIONS})
+    result = _drain(tiny_pplx.run(plan, lambda: 16))
+    assert list(result["answers"]) == list(_PPLX_QUESTIONS)
+    assert result["input_tokens"] == sum(len(s.ids) for s in plan.sequences)
+    for sequence in plan.sequences:
+        separator = sequence.ids.tolist().index(305)
+        assert sequence.ids[-1] == 304
+        assert (np.diff(sequence.positions[:, separator:]) == 1).all()
+        reference = _pplx_reference(tiny_pplx, plan, sequence)
+        assert result["answers"][sequence.item.question_id] == _approx_answer(reference)
+
+
+def _approx_answer(answer):
+    return {
+        key: (
+            pytest.approx(value, abs=2e-4)
+            if isinstance(value, float)
+            or (isinstance(value, dict) and key == "probabilities")
+            else value
+        )
+        for key, value in answer.items()
+    }
+
+
+def test_pplx_rejects_a_question_over_the_context_limit(tiny_pplx, monkeypatch):
+    request = {"state": "abc", "questions": _PPLX_QUESTIONS}
+    longest = max(len(s.ids) for s in tiny_pplx.encode(request).sequences)
+    text_config = {
+        **tiny_pplx.backbone.config["text_config"],
+        "max_position_embeddings": longest - 1,
+    }
+    monkeypatch.setattr(tiny_pplx.backbone, "config", {"text_config": text_config})
+    with pytest.raises(DecisionContextLengthError):
+        tiny_pplx.encode(request)
+
+
+def test_pplx_confidence_measures_distance_from_a_uniform_answer():
+    choice = pplx_decider.normalize_question(
+        "q", {"type": "choice", "criteria": {"a": None, "b": None, "c": None}}
+    )
+    answer = pplx_decider.format_answer(choice, [0.5, 0.3, 0.2])
+    assert answer["choice"] == "a" and answer["confidence"] == 0.25
+    score = pplx_decider.normalize_question(
+        "q", {"type": "score", "criteria": ["low", "mid", "high"]}
+    )
+    answer = pplx_decider.format_answer(score, [0.25, 0.5, 0.25])
+    assert answer["score"] == 1.0 and answer["confidence"] == 0.25
+
+
+@pytest.mark.parametrize(
+    "criteria", [["only"], [str(level) for level in range(256)], None]
+)
+def test_pplx_score_takes_2_to_255_levels(criteria):
+    question = {"type": "score", "criteria": criteria}
+    with pytest.raises(DecisionRequestError):
+        pplx_decider.normalize_question("q", question)
+    levels = [str(level) for level in range(255)]
+    item = pplx_decider.normalize_question("q", {**question, "criteria": levels})
+    assert len(item.keys) == 255
+
+
+_NEM_TEMPLATE = (
+    "{%- if decision_part != 'question' -%}S:{%- endif -%}"
+    "{{- decision_content -}}"
+    "{%- if decision_part != 'state' -%}R{%- endif -%}"
+)
+_NEM_REQUEST = {
+    "state": "Database latency spiked after deploy.",
+    "questions": {
+        "rollback": {"type": "noul", "instructions": "Should we roll back?"},
+        "owner": {
+            "type": "choice",
+            "instructions": "Which team owns this?",
+            "criteria": {"db": "Database", "app": "Application", "net": "Network"},
+        },
+        "severity": {
+            "type": "score",
+            "instructions": "How severe is it?",
+            "criteria": ["low", "medium", "high"],
+        },
+    },
+}
+
+
+class _NemotronTokenizer:
+    def __init__(self, readout_id=100, separator_id=101):
+        self.unk_token_id = 0
+        self.readout_id = readout_id
+        self.separator_id = separator_id
+        self.added_tokens_decoder = {readout_id: object(), separator_id: object()}
+        self.label_map = {code: 200 + i for i, code in enumerate("ABCDEFGH")}
+        self.calls = []
+
+    def encode(self, text, add_special_tokens=False):
+        if text in self.label_map:
+            return [self.label_map[text]]
+        return [1000 + ord(ch) for ch in text]
+
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        chat_template,
+        decision_content,
+        decision_part,
+        sanitize_control_tokens,
+        tokenize,
+        return_dict,
+        add_generation_prompt,
+    ):
+        assert tokenize is True and return_dict is False
+        assert add_generation_prompt is False
+        assert sanitize_control_tokens is True
+        self.calls.append((decision_part, decision_content))
+        ids = []
+        if decision_part != "question":
+            ids.extend([10, 11])
+        ids.extend(self.encode(decision_content))
+        if decision_part != "state":
+            ids.append(self.readout_id)
+        return ids
+
+
+def _nem_config_dict(**overrides):
+    base = {
+        "labels": {
+            "choice": ["A", "B", "C", "D"],
+            "score": ["A", "B", "C", "D"],
+            "noul": ["A", "B"],
+        },
+        "temperature": {"choice": 2.0, "score": 0.5, "noul": 1.0},
+        "noul_options": ["false", "true"],
+        "max_candidates_per_read": 4,
+        "max_questions": 8,
+        "max_input_tokens": 2048,
+        "readout_token_id": 100,
+        "state_end_token_id": 101,
+    }
+    base.update(overrides)
+    return base
+
+
+def _write_nem_files(tmp_path, **overrides):
+    (tmp_path / "decision.json").write_text(json.dumps(_nem_config_dict(**overrides)))
+    (tmp_path / "decision_template.jinja").write_text(_NEM_TEMPLATE)
+    return nemotron_decision.load_decision_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"noul_options": ["true", "false"]},
+        {"state_end_token_id": 100},
+        {"temperature": {"choice": 0.0, "score": 1.0, "noul": 1.0}},
+    ],
+)
+def test_nemotron_config_validation_rejects_bad_configs(tmp_path, overrides):
+    with pytest.raises(ValueError):
+        _write_nem_files(tmp_path, **overrides)
+
+
+@pytest.mark.parametrize(
+    "label_map,labels,match",
+    [
+        ({"A": [200, 201], "B": [202]}, ["A", "B"], "single known token"),
+        ({"A": [200], "B": [200]}, ["A", "B"], "same token id"),
+    ],
+)
+def test_nemotron_resolve_label_ids_rejects_bad_labels(label_map, labels, match):
+    tokenizer = _NemotronTokenizer()
+    tokenizer.encode = lambda text, add_special_tokens=False: label_map[text]
+    label_dict = {"choice": labels, "score": labels, "noul": labels}
+    with pytest.raises(ValueError, match=match):
+        nemotron_decision.resolve_label_ids(tokenizer, label_dict)
+
+
+def test_nemotron_prompt_layout_and_separator(tmp_path):
+    cfg, template = _write_nem_files(tmp_path)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = {
+        "state": "Disk full",
+        "questions": {
+            "n1": {
+                "type": "noul",
+                "instructions": "Urgent?",
+                "criteria": {"false": None},
+            },
+            "c1": {
+                "type": "choice",
+                "instructions": "Team?",
+                "criteria": {"ops": "Operations", "dev": "Engineering"},
+            },
+            "s1": {
+                "type": "score",
+                "instructions": "Impact?",
+                "criteria": ["none", "minor", "major"],
+            },
+        },
+    }
+    plan = nemotron_decision.encode_request(
+        tokenizer, template, cfg, label_ids, request, 4096
+    )
+    assert len(plan.sequences) == 3
+    for seq in plan.sequences:
+        ids = seq.ids.tolist()
+        assert ids[-1] == cfg.readout_token_id
+        assert ids.count(cfg.readout_token_id) == 1
+        assert ids.count(cfg.state_end_token_id) == 1
+        sep = ids.index(cfg.state_end_token_id)
+        assert ids[:sep] == [10, 11, *tokenizer.encode('{"state": "Disk full"')]
+        assert ids[sep + 1] != cfg.readout_token_id
+    assert tokenizer.calls[0] == ("state", '{"state": "Disk full"')
+    combined = json.loads(tokenizer.calls[0][1] + tokenizer.calls[1][1])
+    assert combined["state"] == "Disk full"
+    assert combined["question"] == "Urgent?"
+    assert combined["options"] == [
+        {"code": "A", "label": "false", "meaning": None},
+        {
+            "code": "B",
+            "label": "true",
+            "meaning": nemotron_decision.DEFAULT_NOUL_DESCRIPTIONS["true"],
+        },
+    ]
+    choice_payload = json.loads("{" + tokenizer.calls[2][1][2:])
+    assert [(o["label"], o["meaning"]) for o in choice_payload["options"]] == [
+        ("ops", "Operations"),
+        ("dev", "Engineering"),
+    ]
+    score_payload = json.loads("{" + tokenizer.calls[3][1][2:])
+    assert [(o["label"], o["meaning"]) for o in score_payload["options"]] == [
+        ("0", "none"),
+        ("1", "minor"),
+        ("2", "major"),
+    ]
+
+
+def test_nemotron_prompt_layout_without_separator(tmp_path):
+    cfg, template = _write_nem_files(tmp_path, state_end_token_id=None)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = {
+        "state": {"host": "nas"},
+        "questions": {"q": {"type": "noul", "instructions": "Healthy?"}},
+    }
+    plan = nemotron_decision.encode_request(
+        tokenizer, template, cfg, label_ids, request, 4096
+    )
+    assert len(plan.sequences) == 1
+    ids = plan.sequences[0].ids.tolist()
+    assert ids[-1] == cfg.readout_token_id
+    assert ids.count(cfg.readout_token_id) == 1
+    assert len(tokenizer.calls) == 1
+    assert tokenizer.calls[0][0] == "full"
+    payload = json.loads(tokenizer.calls[0][1])
+    assert payload == {
+        "state": {"host": "nas"},
+        "question": "Healthy?",
+        "options": [
+            {
+                "code": "A",
+                "label": "false",
+                "meaning": nemotron_decision.DEFAULT_NOUL_DESCRIPTIONS["false"],
+            },
+            {
+                "code": "B",
+                "label": "true",
+                "meaning": nemotron_decision.DEFAULT_NOUL_DESCRIPTIONS["true"],
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "state_ids,q_ids,match",
+    [
+        ([10, 101], [20, 100], "reserved readout or separator"),
+        ([10], [20, 101, 100], "reserved separator"),
+        ([10], [20, 21], "trailing readout"),
+    ],
+)
+def test_nemotron_rejects_reserved_and_bad_readout_tokens(
+    tmp_path, state_ids, q_ids, match
+):
+    cfg, template = _write_nem_files(tmp_path, state_end_token_id=101)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+
+    def _template(messages, *, decision_part, **kwargs):
+        return list(state_ids if decision_part == "state" else q_ids)
+
+    tokenizer.apply_chat_template = _template
+    request = {
+        "state": "ok",
+        "questions": {"q": {"type": "noul", "instructions": "ok?"}},
+    }
+    with pytest.raises(DecisionRequestError, match=match):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, request, 4096
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"images": ["data:image/png;base64,AA=="]},
+        {"questions": {"q": {"type": "noul"}}},
+        {
+            "questions": {
+                "q": {
+                    "type": "choice",
+                    "instructions": "x",
+                    "criteria": {f"k{i}": f"v{i}" for i in range(5)},
+                }
+            }
+        },
+    ],
+)
+def test_nemotron_encode_rejects_invalid_requests(tmp_path, override):
+    cfg, template = _write_nem_files(tmp_path)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = SystemOneRequest(model="m", **{**_NEM_REQUEST, **override}).model_dump()
+    with pytest.raises(DecisionRequestError):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, request, 4096
+        )
+
+
+def test_nemotron_refuses_request_over_context_limit(tmp_path):
+    cfg, template = _write_nem_files(tmp_path, max_input_tokens=32)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    with pytest.raises(DecisionContextLengthError):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, _NEM_REQUEST, 4096
+        )
+
+
+def test_nemotron_load_validation_and_tied_head(tmp_path, monkeypatch):
+    _write_nem_files(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 256}))
+    monkeypatch.setattr(
+        nemotron_decision, "maybe_apply_pre_load_patches", lambda p: None
+    )
+    monkeypatch.setattr(nemotron_decision, "materialize_lazy_state", lambda m: None)
+
+    embed = nn.Embedding(256, 8)
+    fake_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=embed), lm_head=None
+    )
+    tokenizer = _NemotronTokenizer()
+    monkeypatch.setattr(
+        nemotron_decision,
+        "lm_load_compat",
+        lambda path, trust_remote_code=False: (
+            fake_model,
+            SimpleNamespace(_tokenizer=tokenizer),
+        ),
+    )
+
+    loaded = nemotron_decision.NemotronDecisionModel(str(tmp_path))
+    loaded.load()
+    assert loaded._lm_head is embed
+
+    tokenizer.added_tokens_decoder = {100: object()}
+    with pytest.raises(ValueError, match="added tokenizer token"):
+        nemotron_decision.NemotronDecisionModel(str(tmp_path)).load()
+
+    tokenizer.added_tokens_decoder = {100: object(), 101: object()}
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 150}))
+    with pytest.raises(ValueError, match="vocab_size"):
+        nemotron_decision.NemotronDecisionModel(str(tmp_path)).load()
+
+
+def test_output_rows_applies_fp8_output_scale():
+    ids = mx.array([0, 2], dtype=mx.int32)
+    base_weight = mx.ones((4, 32), dtype=mx.bfloat16)
+    linear = nn.Linear(32, 4, bias=False)
+    linear.weight = base_weight
+    quant = nn.QuantizedLinear.from_linear(linear, group_size=32, bits=8, mode="mxfp8")
+
+    scalar_head = Fp8Linear(32, 4, per_row=False)
+    scalar_head.weight = quant.weight
+    scalar_head.scales = quant.scales
+    scalar_head.output_scale = mx.array(2.5, dtype=mx.float32)
+    mx.eval(scalar_head.parameters())
+    assert mx.allclose(
+        decision.output_rows(scalar_head, ids), mx.full((2, 32), 2.5)
+    ).item()
+
+    row_head = Fp8Linear(32, 4, per_row=True)
+    row_head.weight = quant.weight
+    row_head.scales = quant.scales
+    row_head.output_scale = mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)
+    mx.eval(row_head.parameters())
+    expected_rows = mx.array([[1.0] * 32, [3.0] * 32], dtype=mx.float32)
+    assert mx.allclose(decision.output_rows(row_head, ids), expected_rows).item()
+
+
+def test_nemotron_answers_match_a_forward_that_reads_every_token(tmp_path):
+    cfg, template = _write_nem_files(tmp_path)
+    mx.random.seed(7)
+    backbone = Ministral3Model(
+        Ministral3Args.from_dict(
+            {
+                "model_type": "ministral3",
+                "hidden_size": 64,
+                "num_hidden_layers": 3,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-5,
+                "vocab_size": 2048,
+                "tie_word_embeddings": False,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 10000.0,
+                    "llama_4_scaling_beta": 0.5,
+                    "original_max_position_embeddings": 32,
+                },
+            }
+        )
+    )
+    mx.eval(backbone.parameters())
+    model = nemotron_decision.NemotronDecisionModel(str(tmp_path))
+    model._text_model = backbone.model
+    model._lm_head = backbone.lm_head
+    model._tokenizer = _NemotronTokenizer()
+    model._config = cfg
+    model._template = template
+    model._label_ids = nemotron_decision.resolve_label_ids(model._tokenizer, cfg.labels)
+    plan = model.encode(_NEM_REQUEST)
+
+    def _probs(seq, mask):
+        hidden = backbone.model.embed_tokens(mx.array(seq.ids)[None])
+        for layer in backbone.model.layers:
+            hidden = layer(hidden, mask=mask)
+        logits = backbone.lm_head(backbone.model.norm(hidden[0, -1]))
+        chosen = logits[mx.array(seq.question.candidate_ids)]
+        return mx.softmax(chosen / cfg.temperature[seq.question.kind]).tolist()
+
+    engine = DecisionEngine(str(tmp_path))
+    engine._model = model
+    result = asyncio.run(engine.systemone(plan))
+    answers = result["answers"]
+    noul, choice, score = (
+        _probs(seq, mx.zeros((len(seq.ids), len(seq.ids)))) for seq in plan.sequences
+    )
+    assert result["input_tokens"] == sum(len(seq.ids) for seq in plan.sequences)
+    assert answers["rollback"]["noul"] == pytest.approx(noul[1], abs=2e-4)
+    assert abs(noul[1] - _probs(plan.sequences[0], "causal")[1]) > 1e-3
+    assert answers["owner"]["choice"] == ("db", "app", "net")[int(np.argmax(choice))]
+    assert list(answers["owner"]["probabilities"].values()) == pytest.approx(
+        choice, abs=2e-4
+    )
+    assert answers["severity"]["score"] == pytest.approx(
+        score[1] + 2 * score[2], abs=3e-4
+    )
+    assert answers["severity"]["legend"] == {"0": "low", "1": "medium", "2": "high"}
+    assert sum(model.run(plan, lambda: 1)) == result["input_tokens"]
+
+
+def test_openjev_batches_close_tails_and_splits_a_much_longer_one(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+
+    request = {
+        "state": {"ticket": "billing duplicate charge on card 4242"},
+        "questions": {
+            "q1": {"type": "noul", "instructions": "Does it mention a refund?"},
+            "q2": {
+                "type": "choice",
+                "instructions": "Does it belong to billing or infra or support?",
+                "criteria": {
+                    "billing": "Payments",
+                    "infra": "Servers and deploys",
+                    "support": "General account questions and onboarding",
+                },
+            },
+            "q3": {"type": "noul", "instructions": "Does urgency look high?"},
+            "q4": {"type": "noul", "instructions": "Does it name a card?"},
+        },
+    }
+
+    prefill_calls = []
+    batched_shapes = []
+    orig_prefill = tiny_backbone.prefill
+    orig_batched = tiny_backbone.prefill_batched
+
+    def track_prefill(ids, *args, **kwargs):
+        prefill_calls.append(len(ids))
+        return (yield from orig_prefill(ids, *args, **kwargs))
+
+    def track_batched(ids, *args, **kwargs):
+        batched_shapes.append(ids.shape)
+        return (yield from orig_batched(ids, *args, **kwargs))
+
+    monkeypatch.setattr(tiny_backbone, "prefill", track_prefill)
+    monkeypatch.setattr(tiny_backbone, "prefill_batched", track_batched)
+
+    batched = _drain(model.run(model.encode(request), lambda: 2048))
+    assert len(prefill_calls) == 1
+    assert [rows for rows, _ in batched_shapes] == [3, 1]
+
+    monkeypatch.setattr(model, "_prefill_shared_prefix", lambda *a: (yield from ()))
+    independent = _drain(model.run(model.encode(request), lambda: 2048))
+    a = _probabilities(batched["answers"])
+    b = _probabilities(independent["answers"])
+    assert a.keys() == b.keys()
+    assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
+
+
+def test_openjev_single_question_with_prefix_cache_does_not_split_tail(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+    request = {
+        "state": {"ticket": "charged twice"},
+        "questions": {"q": {"type": "noul", "instructions": "Is it urgent?"}},
+    }
+
+    _drain(model.run(model.encode(request), lambda: 2048))
+    batched_calls = []
+    orig_batched = tiny_backbone.prefill_batched
+
+    def track_batched(ids, *args, **kwargs):
+        batched_calls.append(ids.shape)
+        return (yield from orig_batched(ids, *args, **kwargs))
+
+    monkeypatch.setattr(tiny_backbone, "prefill_batched", track_batched)
+    warm = _drain(model.run(model.encode(request), lambda: 2048))
+    assert warm["cached_tokens"] > 0
+    assert len(batched_calls) == 1 and batched_calls[0][0] == 1
+    assert batched_calls[0][1] > 1

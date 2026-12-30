@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
 from omlx.cluster.planner import ModelLayout
-from omlx.exceptions import ModelBusyError
+from omlx.cluster.registry import configure_cluster_registry
+from omlx.exceptions import InsufficientMemoryError, ModelBusyError
 
 
 def _client() -> TestClient:
@@ -150,6 +151,9 @@ def _install_ready_pool(
     # established. Do not let their synthetic ``studio.local`` host escape to
     # the real SSH liveness probe; peer-loss behavior has dedicated coverage.
     monkeypatch.setattr(routes, "check_peers", lambda *args, **kwargs: ())
+    monkeypatch.setattr(
+        routes, "remove_deployment_snapshots", lambda deployment, *, local_only: []
+    )
     pool.verified_teardowns = []
     monkeypatch.setattr(
         routes,
@@ -838,6 +842,65 @@ def test_cluster_activation_rolls_back_when_canary_fails(
         assert pool.reloads == 2
 
 
+def test_cluster_activation_reports_a_model_that_does_not_fit_as_507(
+    tmp_path, monkeypatch
+):
+    registry = configure_cluster_registry(tmp_path)
+    model_path = tmp_path / "models" / "no-room"
+    model_path.mkdir(parents=True)
+    pool = _install_ready_pool(monkeypatch, model_path)
+
+    async def refuse_load(model_id):
+        raise InsufficientMemoryError(100, 90, "Not enough memory after eviction")
+
+    accept_load = pool.get_engine
+    pool.get_engine = refuse_load
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: ModelLayout(
+            source=path,
+            fixed_weight_bytes=1,
+            layer_weight_bytes=(10, 10, 10, 10),
+            supports_pipeline=True,
+        ),
+    )
+    monkeypatch.setattr(
+        routes,
+        "preflight_remote_hosts",
+        lambda deployment: [{"rank": 0}, {"rank": 1}],
+    )
+
+    body = {
+        "deployment_id": "no-room",
+        "model_path": str(model_path),
+        "backend": "ring",
+        "auto_tune": False,
+        "nodes": [
+            {"node_id": "large", "capacity_bytes": 100, "reserve_bytes": 10},
+            {"node_id": "small", "capacity_bytes": 60, "reserve_bytes": 10},
+        ],
+        "hosts": [
+            {"node_id": "large", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]},
+            {"node_id": "small", "ssh": "studio.local", "ips": ["10.0.0.2"]},
+        ],
+    }
+    body["approved_placement"] = _approval_for(body)
+    response = _client().post("/admin/api/cluster/deployments", json=body)
+
+    assert response.status_code == 507
+    assert "Not enough memory after eviction" in response.json()["detail"]
+    assert registry.list() == ()
+
+    pool.get_engine = accept_load
+    client = _client()
+    assert client.post("/admin/api/cluster/deployments", json=body).status_code == 200
+    assert client.post("/admin/api/cluster/deployments/no-room/unload").is_success
+    pool.get_engine = refuse_load
+    loaded = client.post("/admin/api/cluster/deployments/no-room/load")
+    assert loaded.status_code == 507
+
+
 def test_cluster_deployment_rejects_unsafe_ssh_target(tmp_path, monkeypatch):
     from omlx.cluster.planner import ModelLayout
     from omlx.cluster.registry import configure_cluster_registry
@@ -1462,10 +1525,20 @@ def test_autoconfigure_carries_the_probed_peer_interpreter_to_probe_and_activati
 
 
 @pytest.mark.parametrize("local_only", [False, True])
-def test_forget_cluster_with_unreachable_peer(monkeypatch, local_only):
+def test_forget_cluster_with_unreachable_peer(tmp_path, monkeypatch, local_only):
     from omlx.cluster.launch import DistributedTeardownError
 
-    deployment = SimpleNamespace(model="org/model", deployment_id="offline")
+    deployment = SimpleNamespace(
+        model="org/model",
+        deployment_id="offline",
+        hosts=(
+            SimpleNamespace(node_id="local", ssh="127.0.0.1"),
+            SimpleNamespace(node_id="studio", ssh="user@studio.local"),
+        ),
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    snapshots = tmp_path / ".omlx/cluster/runtime/prompt-cache-ssd/offline"
+    snapshots.mkdir(parents=True)
     removed = []
     prepared = []
 
@@ -1498,9 +1571,11 @@ def test_forget_cluster_with_unreachable_peer(monkeypatch, local_only):
     assert response.status_code == (200 if local_only else 503)
     assert removed == (["offline"] if local_only else [])
     assert prepared == ([{"local_only": True}] if local_only else [{}])
+    assert snapshots.exists() is not local_only
     if local_only:
         assert response.json()["stopped"] is False
         assert response.json()["local_only"] is True
+        assert response.json()["snapshots_kept_on"] == ["studio"]
 
 
 def test_forget_cluster_preserves_setup_when_local_stop_fails(monkeypatch):
@@ -1550,6 +1625,7 @@ def test_forget_member_preserves_other_pairings_or_leaves_cluster(monkeypatch, n
     async def stop(deployment_id, *, local_only):
         assert local_only
         stopped.append(deployment_id)
+        return {"snapshots_kept_on": ["peer-a", deployment_id]}
 
     manager = SimpleNamespace(
         node_id="self",
@@ -1570,9 +1646,11 @@ def test_forget_member_preserves_other_pairings_or_leaves_cluster(monkeypatch, n
     if node_id == "peer-a":
         assert peers == {"peer-b"}
         assert stopped == ["uses-a"]
+        assert response.json()["snapshots_kept_on"] == ["peer-a", "uses-a"]
     else:
         assert peers == set()
         assert stopped == ["uses-a", "uses-b"]
+        assert response.json()["snapshots_kept_on"] == ["peer-a", "uses-a", "uses-b"]
 
 
 @pytest.mark.parametrize("status", [409, 503])
