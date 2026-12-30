@@ -1997,7 +1997,7 @@ class TestMemoryLimitPropagation:
         assert bg._memory_hard_limit_bytes == expected_hard
         assert bg._memory_limit_bytes == expected_soft
 
-    def test_propagate_charges_only_slack_when_hot_cache_empty(self, mock_engine_pool):
+    def test_propagate_charges_nothing_when_hot_cache_empty(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=0, max_bytes=6 * 1024**3)
         mock_engine_pool._scheduler_config = SimpleNamespace(hot_cache_budget=budget)
         enforcer = _make_enforcer(mock_engine_pool, ceiling=30 * 1024**3)
@@ -2011,7 +2011,8 @@ class TestMemoryLimitPropagation:
 
         enforcer._propagate_memory_limit()
 
-        assert scheduler._memory_hard_limit_bytes == int(29.5 * 1024**3)
+        assert scheduler._memory_hot_cache_reserved_bytes == 0
+        assert scheduler._memory_hard_limit_bytes == 30 * 1024**3
 
     def test_propagate_scheduler_limit_clamps_to_one_byte(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=80 * 1024**3, max_bytes=80 * 1024**3)
