@@ -1456,15 +1456,18 @@ class TestBatchedEngineMoeOffloadWiring:
 class TestBatchedEngineToolParserRepair:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "template, expected",
+        "template, expected, model_type",
         [
-            ("'<tool_call><function=' ~ tool_call.name ~ '>'", "qwen3_coder"),
+            ("'<tool_call><function=' ~ tool_call.name ~ '>'", "qwen3_coder", "mimo"),
             # Other stale labels keep their API parser at load.
-            ("<tool_call>\n<function=", "json_tools"),
+            ("<tool_call>\n<function=", "json_tools", "qwen3"),
+            ("<atem:function_calls>", "json_tools", "muse_glimmer"),
         ],
-        ids=["mimo", "other-stale-label"],
+        ids=["mimo", "other-stale-label", "muse"],
     )
-    async def test_api_tokenizer_repair_is_limited_to_mimo(self, template, expected):
+    async def test_api_tokenizer_repair_is_limited_to_mimo(
+        self, template, expected, model_type
+    ):
         """The scheduler repairs only its deep copy, so the engine tokenizer
         that API tool parsing reads is repaired at load for MiMo (#4933)."""
         from mlx_lm.tokenizer_utils import TokenizerWrapper
@@ -1492,7 +1495,10 @@ class TestBatchedEngineToolParserRepair:
             patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
             patch(
                 "omlx.utils.model_loading.maybe_load_custom_quantization",
-                return_value=(object(), SimpleNamespace(tokenizer=tokenizer)),
+                return_value=(
+                    SimpleNamespace(args=SimpleNamespace(model_type=model_type)),
+                    SimpleNamespace(tokenizer=tokenizer),
+                ),
             ),
             patch(
                 "omlx.utils.model_loading.apply_post_load_transforms",
@@ -1505,6 +1511,7 @@ class TestBatchedEngineToolParserRepair:
 
         assert engine.tokenizer is tokenizer
         assert tokenizer.tool_parser.__module__ == f"mlx_lm.tool_parsers.{expected}"
+        assert tokenizer.has_tool_calling is (model_type != "muse_glimmer")
 
 
 class TestGrammarCompilerLazyInit:

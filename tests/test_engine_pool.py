@@ -5699,6 +5699,43 @@ class TestFailedLoadReclaim:
         finally:
             executor.shutdown(wait=False)
 
+    async def test_immediate_reload_after_cancelled_startup(self, small_mock_model_dir):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.estimated_size = 6 * 1024**3
+        loading = asyncio.Event()
+        finish = asyncio.Event()
+        active = 0
+
+        async def start():
+            nonlocal active
+            active = entry.estimated_size
+            loading.set()
+            await finish.wait()
+
+        def release_weights():
+            nonlocal active
+            active = 0
+
+        first = MagicMock(start=AsyncMock(side_effect=start), stop=AsyncMock())
+        second = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        with (
+            patch("omlx.engine_pool.BatchedEngine", side_effect=[first, second]),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.mx.get_active_memory", side_effect=lambda: active),
+            patch("omlx.engine_pool.mx.synchronize"),
+            patch("omlx.engine_pool.mx.clear_cache", side_effect=release_weights),
+        ):
+            task = asyncio.create_task(pool.get_engine("model-a"))
+            await asyncio.wait_for(loading.wait(), 2)
+            task.cancel()
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert await pool.get_engine("model-a") is second
+
     async def test_failed_load_schedules_reclaim(self, small_mock_model_dir):
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))

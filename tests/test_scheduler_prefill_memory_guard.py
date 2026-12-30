@@ -279,6 +279,24 @@ def test_current_usage_counts_a_kept_turn_until_its_store_releases_it():
         assert scheduler._current_usage_bytes() == 6 * gb
 
 
+def test_route_preflight_usage_does_not_double_subtract_settled_metal_lag():
+    gb = 1024**3
+    scheduler = _make_scheduler()
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=22 * gb),
+        patch("omlx.scheduler.mx.get_cache_memory", side_effect=[8 * gb, 0]),
+        patch("omlx.scheduler.get_phys_footprint", return_value=40 * gb) as phys,
+        patch(
+            "omlx.utils.metal_sync.get_graphics_footprint", return_value=30 * gb
+        ) as graphics,
+    ):
+        scheduler._current_usage_bytes()
+        assert scheduler._current_usage_bytes() == 32 * gb
+        phys.return_value = 32 * gb
+        graphics.return_value = 22 * gb
+        assert scheduler._current_usage_bytes(refresh_mlx_active=False) == 32 * gb
+
+
 def test_current_usage_falls_back_to_local_hot_cache_counter():
     scheduler = _make_scheduler()
 
@@ -1464,4 +1482,22 @@ def test_hot_cache_credit_is_not_reduced_by_the_new_prefill_kv():
         )
         scheduler._memory_hard_limit_bytes = est.estimated - held
         scheduler._memory_hard_watermark_bytes = est.estimated - held
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)
+
+
+def test_route_preflight_lends_offload_slots_to_the_transient_only():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._current_usage_bytes = MagicMock(return_value=0)
+    est = scheduler._admission_estimate(
+        num_prompt_tokens=32768, cached_tokens=0, current=0
+    )
+    assert est.transient > 0
+    scheduler._memory_hard_limit_bytes = est.kv_exact
+    scheduler._memory_hard_watermark_bytes = est.kv_exact
+    scheduler.moe_offload_releasable = lambda: est.estimated
+    scheduler.preflight_or_raise(num_prompt_tokens=32768)
+    scheduler._memory_hard_watermark_bytes = est.kv_exact - 1
+    with pytest.raises(PrefillMemoryExceededError):
         scheduler.preflight_or_raise(num_prompt_tokens=32768)

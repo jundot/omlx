@@ -25,6 +25,7 @@ from omlx.patches.mlx_vlm_minimax_m3_compat import (  # noqa: E402
     apply_mlx_vlm_minimax_m3_compat_patch,
 )
 from tests import (  # noqa: E402
+    test_dory2_patch,
     test_hy_v4,
     test_inkling_vlm_mtp,
     test_mistral_large5,
@@ -543,6 +544,13 @@ def _kimi():
     return model, [("layers.0.self_attn.o_proj", 64, 64)]
 
 
+def _dory2():
+    config = test_dory2_patch.small_config()
+    model = test_dory2_patch.Model(test_dory2_patch.ModelArgs.from_dict(config))
+    model.eval()
+    return model, [("layers.3.loop_conditioning.gamma_head", 8, 16)]
+
+
 def _write_random_adapter(path, seed, name, in_dims, out_dims):
     keys = mx.random.split(mx.random.key(seed))
     a = mx.random.normal((RANK, in_dims), key=keys[0])
@@ -553,6 +561,7 @@ def _write_random_adapter(path, seed, name, in_dims, out_dims):
 @pytest.mark.parametrize(
     "build",
     [
+        _dory2,
         _mistral,
         _glm,
         _glm_quantized,
@@ -676,3 +685,75 @@ def test_base_requests_get_the_fused_minimax_projections_back(tmp_path):
         attn._input_projections(mx.ones((1, 1, 64), mx.bfloat16))
     fused = attn.__dict__["_omlx_fused_projections"]
     assert [group.names for group in fused] == [("q_proj", "k_proj", "v_proj")]
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, 8), (2, 8), (8,)], ids=["one-row", "two-rows", "2d"]
+)
+@pytest.mark.parametrize(
+    "rank, k, n", [(32, 2048, 8192), (32, 4096, 1024), (256, 1024, 512)]
+)
+def test_row_exact_verify_delta_matches_decode(shape, rank, k, n):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    mx.random.seed(0)
+    a = (mx.random.normal((rank, k)) * 0.02).astype(mx.bfloat16)
+    b = (mx.random.normal((rank, n)) * 0.02).astype(mx.bfloat16)
+    wrapper = LoRALinear(nn.Identity(), a, b)
+    x = (mx.random.normal((*shape, k)) * 0.5).astype(mx.bfloat16)
+    y = mx.zeros((*shape, n), dtype=mx.bfloat16)
+    steps = shape[-1]
+    decode = mx.concatenate(
+        [
+            wrapper.add_delta(x[..., i : i + 1, :], y[..., i : i + 1, :])
+            for i in range(steps)
+        ],
+        axis=-2,
+    )
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verify = wrapper.add_delta(x, y)
+    finally:
+        set_verify_qmm_armed(False)
+    assert mx.array_equal(verify, decode)
+
+
+@pytest.mark.parametrize("rows", [4, 8])
+def test_verify_swiglu_takes_a_lora_down_proj(rows):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.patches import qwen35_verify_qmm as vq
+
+    vq._patch_verify_swiglu()
+    k, n, rank = 2048, 4096, 8
+    mx.random.seed(0)
+
+    def quantized(i, o):
+        linear = nn.Linear(i, o, bias=False)
+        linear.weight = (mx.random.normal((o, i)) * 0.02).astype(mx.bfloat16)
+        return nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4)
+
+    mlp = nn.Module()
+    mlp.gate_proj, mlp.up_proj, mlp.down_proj = (
+        quantized(k, n),
+        quantized(k, n),
+        quantized(n, k),
+    )
+    x = (mx.random.normal((1, rows, k)) * 0.5).astype(mx.bfloat16)
+    forward = Qwen3_5BatchInvariantForward()
+    vq.set_verify_qmm_armed(True)
+    try:
+        assert vq.sg8_swiglu_eligible(mlp.gate_proj, mlp.up_proj, x)
+        want = forward._feed_forward(mlp, x)
+        # A zero adapter on down_proj must leave the fused path's output as is.
+        mlp.down_proj = LoRALinear(
+            mlp.down_proj,
+            mx.zeros((rank, n), mx.bfloat16),
+            mx.zeros((rank, k), mx.bfloat16),
+        )
+        got = forward._feed_forward(mlp, x)
+    finally:
+        vq.set_verify_qmm_armed(False)
+    assert mx.array_equal(got, want)

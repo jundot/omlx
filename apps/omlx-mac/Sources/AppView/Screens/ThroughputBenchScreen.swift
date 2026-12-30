@@ -59,6 +59,8 @@ struct ThroughputBenchScreen: View {
                 DeviceChip(device: device)
             }
 
+            NaxBuildBanner()
+
             ConfigurationSection(
                 models: vm.models,
                 selectedModelId: $vm.selectedModelId,

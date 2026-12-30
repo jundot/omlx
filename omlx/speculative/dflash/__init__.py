@@ -17,6 +17,7 @@ differences.
 
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import logging
@@ -360,6 +361,8 @@ def load_dflash_drafter(
             model, kind = load_drafter(path, kind="dflash", lazy=True)
         finally:
             _qwen4_target_depth.reset(token)
+        # mlx-vlm: a caught ImportError keeps the loaded weights in a reference cycle
+        gc.collect()
         if kind != "dflash":
             raise ValueError(
                 f"{path} resolved to drafter kind {kind!r}, expected 'dflash'"

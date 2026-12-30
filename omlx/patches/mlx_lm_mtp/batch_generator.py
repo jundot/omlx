@@ -5326,6 +5326,7 @@ def _context_copy_drafts(
                 or _max_verify_rows(gen_batch.model, "_omlx_mtp_wide_after_one_window")
             ),
             block=block,
+            tokenizer=getattr(gen_batch.model, "_omlx_copy_tokenizer", None),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)

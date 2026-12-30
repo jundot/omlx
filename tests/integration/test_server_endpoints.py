@@ -279,6 +279,7 @@ class MockDecisionEngineImpl(DecisionEngine):
     def __init__(self, model_name: str = "test-clef-model"):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
+        self._kind = "clef"
         self.encode_error: Exception | None = None
         self.encoded: List[Dict[str, Any]] = []
 
@@ -2180,6 +2181,24 @@ class TestSystemOneEndpoint:
             "billing": None,
             "tech": None,
         }
+
+    @pytest.mark.parametrize(
+        "kind,model,identity",
+        [
+            ("hindsight", "test-clef-model", "test-clef-model"),
+            ("hindsight", "clef-é中", "clef-%C3%A9%E4%B8%AD"),
+            ("clef", "test-clef-model", None),
+        ],
+    )
+    def test_systemone_hindsight_identity_header(
+        self, client, mock_engine_pool, mock_decision_engine, kind, model, identity
+    ):
+        mock_decision_engine._kind = kind
+        mock_engine_pool._entries[model] = SimpleNamespace(engine_type="decision")
+        response = client.post("/v1/systemone", json={**self._BODY, "model": model})
+
+        assert response.status_code == 200
+        assert response.headers.get("x-hindsight-decision-model") == identity
 
     def test_systemone_records_reused_prefix_tokens(
         self, client, mock_decision_engine, monkeypatch

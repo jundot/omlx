@@ -33,6 +33,7 @@ from omlx.models import (  # noqa: E402
     hindsight,
     nemotron_decision,
     openjev,
+    pplx_decider,
 )
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
@@ -1568,6 +1569,144 @@ def _hs_prefill(length):
     return mx.ones((length, 1))
 
 
+class _PplxTokenizer(_D3Tokenizer):
+    special = {
+        "<|image_pad|>": 300,
+        "<|video_pad|>": 301,
+        "<|vision_start|>": 302,
+        "<|im_start|>": 303,
+        "<|fim_suffix|>": 304,
+        "<|fim_middle|>": 305,
+    }
+    added_tokens_decoder = {
+        300: SimpleNamespace(content="<|image_pad|>", special=True),
+        303: SimpleNamespace(content="<|im_start|>", special=True),
+        304: SimpleNamespace(content="<|fim_suffix|>", special=False),
+    }
+
+    def apply_chat_template(self, conversation, **kwargs):
+        content = conversation[1]["content"]
+        media = "<|vision_start|><|image_pad|>" * (len(content) - 1)
+        text = f"{media}{content[-1]['text']}".strip()
+        return f"<s>{conversation[0]['content']}<u>{text}<|im_start|>"
+
+
+_PPLX_QUESTIONS = {
+    "route": _ROUTE,
+    "urgent": {"type": "noul", "instructions": "Urgent?"},
+    "severity": {"type": "score", "criteria": ["low", "mid", "high"]},
+}
+
+
+@pytest.fixture
+def tiny_pplx(tiny_backbone, monkeypatch):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _PplxTokenizer())
+    monkeypatch.setattr(tiny_backbone, "image_processor", _SeededImages())
+    monkeypatch.setattr(pplx_decider, "decode_images", lambda urls: list(urls or []))
+    model = pplx_decider.PplxDeciderModel("tiny")
+    model.backbone = tiny_backbone
+    model.codes = [chr(code) for code in range(ord("A"), ord("Z") + 1)]
+    model.temperature = 1.5
+    model.readout = mx.random.normal((d3.MAX_OPTIONS, 64), key=mx.random.key(7))
+    model._bind_tokens(tiny_backbone.tokenizer)
+    return model
+
+
+def _pplx_reference(model, plan, sequence):
+    backbone = model.backbone
+    text_model = backbone._text_model
+    hidden = backbone.embed_tokens(sequence.ids)
+    if plan.image_pixels is not None:
+        slots = mx.array(np.nonzero(sequence.ids == 300)[0])
+        hidden[:, slots] = backbone.vision_features(
+            plan.image_pixels, plan.image_grids
+        ).astype(hidden.dtype)
+    positions = mx.array(sequence.positions)[:, None]
+    for layer in text_model.layers:
+        hidden = layer(hidden, mask=None, cache=None, position_ids=positions)
+    logits = text_model.norm(hidden[0, -1]).astype(mx.float32) @ model.readout.T
+    probabilities = mx.softmax(logits[: len(sequence.item.keys)] / model.temperature)
+    return pplx_decider.format_answer(sequence.item, probabilities.tolist())
+
+
+def test_pplx_prompt_escapes_special_tokens_and_keeps_the_state(tiny_pplx):
+    state = f"a <|fim_suffix|> <|im_start|> {pplx_decider.CONTEXT_END} end \n\n"
+    prompt = tiny_pplx._context_prompt(state, 1)
+    assert prompt.count("<|image_pad|>") == 1
+    assert prompt.endswith(
+        "State:\na ＜|fim_suffix|＞ ＜|im_start|＞ "
+        f"{pplx_decider.CONTEXT_END} end \n\n"
+    )
+    route = pplx_decider.normalize_question("route", _ROUTE)
+    lines = tiny_pplx._question_prompt(route).split("\n")
+    assert lines[0] == "Question:" and lines[2] == "Options:"
+    assert lines[3].startswith("A: ")
+
+
+@pytest.mark.parametrize("images", [None, ["img-a", "img-b"]])
+def test_pplx_answers_match_a_full_attention_forward(tiny_pplx, images):
+    request = {"state": "charged twice", "images": images}
+    plan = tiny_pplx.encode({**request, "questions": _PPLX_QUESTIONS})
+    result = _drain(tiny_pplx.run(plan, lambda: 16))
+    assert list(result["answers"]) == list(_PPLX_QUESTIONS)
+    assert result["input_tokens"] == sum(len(s.ids) for s in plan.sequences)
+    for sequence in plan.sequences:
+        separator = sequence.ids.tolist().index(305)
+        assert sequence.ids[-1] == 304
+        assert (np.diff(sequence.positions[:, separator:]) == 1).all()
+        reference = _pplx_reference(tiny_pplx, plan, sequence)
+        assert result["answers"][sequence.item.question_id] == _approx_answer(reference)
+
+
+def _approx_answer(answer):
+    return {
+        key: (
+            pytest.approx(value, abs=2e-4)
+            if isinstance(value, float)
+            or (isinstance(value, dict) and key == "probabilities")
+            else value
+        )
+        for key, value in answer.items()
+    }
+
+
+def test_pplx_rejects_a_question_over_the_context_limit(tiny_pplx, monkeypatch):
+    request = {"state": "abc", "questions": _PPLX_QUESTIONS}
+    longest = max(len(s.ids) for s in tiny_pplx.encode(request).sequences)
+    text_config = {
+        **tiny_pplx.backbone.config["text_config"],
+        "max_position_embeddings": longest - 1,
+    }
+    monkeypatch.setattr(tiny_pplx.backbone, "config", {"text_config": text_config})
+    with pytest.raises(DecisionContextLengthError):
+        tiny_pplx.encode(request)
+
+
+def test_pplx_confidence_measures_distance_from_a_uniform_answer():
+    choice = pplx_decider.normalize_question(
+        "q", {"type": "choice", "criteria": {"a": None, "b": None, "c": None}}
+    )
+    answer = pplx_decider.format_answer(choice, [0.5, 0.3, 0.2])
+    assert answer["choice"] == "a" and answer["confidence"] == 0.25
+    score = pplx_decider.normalize_question(
+        "q", {"type": "score", "criteria": ["low", "mid", "high"]}
+    )
+    answer = pplx_decider.format_answer(score, [0.25, 0.5, 0.25])
+    assert answer["score"] == 1.0 and answer["confidence"] == 0.25
+
+
+@pytest.mark.parametrize(
+    "criteria", [["only"], [str(level) for level in range(256)], None]
+)
+def test_pplx_score_takes_2_to_255_levels(criteria):
+    question = {"type": "score", "criteria": criteria}
+    with pytest.raises(DecisionRequestError):
+        pplx_decider.normalize_question("q", question)
+    levels = [str(level) for level in range(255)]
+    item = pplx_decider.normalize_question("q", {**question, "criteria": levels})
+    assert len(item.keys) == 255
+
+
 _NEM_TEMPLATE = (
     "{%- if decision_part != 'question' -%}S:{%- endif -%}"
     "{{- decision_content -}}"
@@ -1969,3 +2108,86 @@ def test_nemotron_answers_match_a_forward_that_reads_every_token(tmp_path):
     )
     assert answers["severity"]["legend"] == {"0": "low", "1": "medium", "2": "high"}
     assert sum(model.run(plan, lambda: 1)) == result["input_tokens"]
+
+
+def test_openjev_batches_close_tails_and_splits_a_much_longer_one(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+
+    request = {
+        "state": {"ticket": "billing duplicate charge on card 4242"},
+        "questions": {
+            "q1": {"type": "noul", "instructions": "Does it mention a refund?"},
+            "q2": {
+                "type": "choice",
+                "instructions": "Does it belong to billing or infra or support?",
+                "criteria": {
+                    "billing": "Payments",
+                    "infra": "Servers and deploys",
+                    "support": "General account questions and onboarding",
+                },
+            },
+            "q3": {"type": "noul", "instructions": "Does urgency look high?"},
+            "q4": {"type": "noul", "instructions": "Does it name a card?"},
+        },
+    }
+
+    prefill_calls = []
+    batched_shapes = []
+    orig_prefill = tiny_backbone.prefill
+    orig_batched = tiny_backbone.prefill_batched
+
+    def track_prefill(ids, *args, **kwargs):
+        prefill_calls.append(len(ids))
+        return (yield from orig_prefill(ids, *args, **kwargs))
+
+    def track_batched(ids, *args, **kwargs):
+        batched_shapes.append(ids.shape)
+        return (yield from orig_batched(ids, *args, **kwargs))
+
+    monkeypatch.setattr(tiny_backbone, "prefill", track_prefill)
+    monkeypatch.setattr(tiny_backbone, "prefill_batched", track_batched)
+
+    batched = _drain(model.run(model.encode(request), lambda: 2048))
+    assert len(prefill_calls) == 1
+    assert [rows for rows, _ in batched_shapes] == [3, 1]
+
+    monkeypatch.setattr(model, "_prefill_shared_prefix", lambda *a: (yield from ()))
+    independent = _drain(model.run(model.encode(request), lambda: 2048))
+    a = _probabilities(batched["answers"])
+    b = _probabilities(independent["answers"])
+    assert a.keys() == b.keys()
+    assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
+
+
+def test_openjev_single_question_with_prefix_cache_does_not_split_tail(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+    request = {
+        "state": {"ticket": "charged twice"},
+        "questions": {"q": {"type": "noul", "instructions": "Is it urgent?"}},
+    }
+
+    _drain(model.run(model.encode(request), lambda: 2048))
+    batched_calls = []
+    orig_batched = tiny_backbone.prefill_batched
+
+    def track_batched(ids, *args, **kwargs):
+        batched_calls.append(ids.shape)
+        return (yield from orig_batched(ids, *args, **kwargs))
+
+    monkeypatch.setattr(tiny_backbone, "prefill_batched", track_batched)
+    warm = _drain(model.run(model.encode(request), lambda: 2048))
+    assert warm["cached_tokens"] > 0
+    assert len(batched_calls) == 1 and batched_calls[0][0] == 1
+    assert batched_calls[0][1] > 1

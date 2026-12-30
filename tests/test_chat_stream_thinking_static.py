@@ -119,7 +119,7 @@ def test_nonstream_builders_split_prompt_opened_thinking():
             for call in ast.walk(node)
             if isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
-            and call.func.id == "extract_thinking"
+            and call.func.id == "extract_thinking_outside_calls"
         ]
         assert split_calls, name
         for call in split_calls:

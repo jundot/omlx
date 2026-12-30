@@ -47,6 +47,7 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
+from ..custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -144,6 +145,7 @@ from ..utils.hardware import (
     get_total_memory_gb,
     parse_chip_info,
 )
+from ..utils.install import get_install_method
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
@@ -577,6 +579,8 @@ class ModelSettingsRequest(BaseModel):
     skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+    embedding_query_prompt: str | None = None
+    embedding_document_prompt: str | None = None
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -881,6 +885,7 @@ class GlobalSettingsRequest(BaseModel):
     ssd_cache_dir: str | None = None
     ssd_cache_max_size: str | None = None
     hot_cache_only: bool | None = None
+    cache_compression: bool | None = None
     hot_cache_write_through: bool | None = None
     ane_compile_cache: bool | None = None
     gdn_snapshot_storage: str | None = None
@@ -1715,6 +1720,9 @@ async def _apply_cache_settings_runtime(
     # These settings all affect objects constructed with each scheduler. Keep
     # the pool template synchronized before unloading existing engines.
     pool._scheduler_config.hot_cache_only = global_settings.cache.hot_cache_only
+    pool._scheduler_config.cache_compression = (
+        global_settings.cache.cache_compression
+    )
     pool._scheduler_config.hot_cache_write_through = (
         global_settings.cache.hot_cache_write_through
     )
@@ -2975,10 +2983,10 @@ async def unload_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+    if entry.engine is None:
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
 
     unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
     if not unloaded:
@@ -3862,6 +3870,12 @@ async def update_model_settings(
     if "embedding_audio_max_seconds" in sent:
         current_settings.embedding_audio_max_seconds = (
             request.embedding_audio_max_seconds
+        )
+    if "embedding_query_prompt" in sent:
+        current_settings.embedding_query_prompt = request.embedding_query_prompt or None
+    if "embedding_document_prompt" in sent:
+        current_settings.embedding_document_prompt = (
+            request.embedding_document_prompt or None
         )
 
     if is_diffusion_model:
@@ -5009,10 +5023,12 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
 
     Provides the configured host, port, and the list of user-facing
     aliases (hostnames/IPs) that the dashboard can use to render
-    selectable API URL hints.
+    selectable API URL hints. Also reports how oMLX was installed and
+    whether its MLX lacks the NAX kernels this Mac's GPU can use.
 
     Returns:
-        JSON object with ``host``, ``port``, and ``aliases``.
+        JSON object with ``host``, ``port``, ``aliases``, ``install_method``
+        and ``nax_kernels_missing``.
 
     Raises:
         HTTPException: 401 if not authenticated, 503 if server not initialized.
@@ -5034,6 +5050,8 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
         "host": global_settings.server.host,
         "port": global_settings.server.port,
         "aliases": aliases,
+        "install_method": get_install_method(),
+        "nax_kernels_missing": mlx_lacks_nax_kernels(),
     }
 
 
@@ -5388,6 +5406,7 @@ def _global_settings_response(global_settings):
             "ssd_cache_max_size": global_settings.cache.ssd_cache_max_size,
             "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(Path(cache_dir)),
             "hot_cache_only": global_settings.cache.hot_cache_only,
+            "cache_compression": global_settings.cache.cache_compression,
             "hot_cache_write_through": global_settings.cache.hot_cache_write_through,
             "ane_compile_cache": global_settings.cache.ane_compile_cache,
             "gdn_snapshot_storage": global_settings.cache.get_gdn_snapshot_storage(),
@@ -6110,6 +6129,10 @@ async def update_global_settings(
     if request.hot_cache_only is not None:
         if request.hot_cache_only != global_settings.cache.hot_cache_only:
             global_settings.cache.hot_cache_only = request.hot_cache_only
+            cache_changed = True
+    if request.cache_compression is not None:
+        if request.cache_compression != global_settings.cache.cache_compression:
+            global_settings.cache.cache_compression = request.cache_compression
             cache_changed = True
     if request.hot_cache_write_through is not None:
         if (

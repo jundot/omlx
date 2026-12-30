@@ -5340,17 +5340,28 @@ class TestFileSelection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("library", "files", "error"),
+        ("library", "siblings", "files", "error"),
         [
-            (None, ["Q-UD-Q4_K_M.gguf"], "Q-UD-Q4_K_M.gguf"),
-            ("splash", None, "Download mlx-community/Qwen3.8-27B-4bit instead"),
+            (None, ["Q-Q8_0.gguf"], ["Q-UD-Q4_K_M.gguf"], "Q-UD-Q4_K_M.gguf"),
+            (
+                "splash",
+                ["manifest.json"],
+                None,
+                "Download mlx-community/Qwen3.8-27B-4bit instead",
+            ),
+            (
+                "splash",
+                ["splash-prep.json"],
+                None,
+                "cannot load yet. Download mlx-community/Qwen3.8-27B-4bit instead",
+            ),
         ],
     )
     async def test_refused_download_fails_before_transfer(
-        self, model_dir, library, files, error
+        self, model_dir, library, siblings, files, error
     ):
         downloader = HFDownloader(model_dir=str(model_dir))
-        api = self._gguf_api([_sibling("Q-Q8_0.gguf", 200)])
+        api = self._gguf_api([_sibling(name, 200) for name in siblings])
         info = api.model_info.return_value
         info.library_name = library
         info.card_data = SimpleNamespace(
