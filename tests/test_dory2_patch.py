@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dory2.0 arithmetic, loop caches and checkpoint loading."""
-
 import functools
 import json
 
@@ -21,8 +19,6 @@ from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
 TOKENS = [3, 1, 4, 1, 5, 9, 2, 6]
 
-# Last-token logits of NVIDIA's own runtime (ggml-org/llama.cpp#32766) on the
-# checkpoint that _write_checkpoint makes, by loop count.
 NVIDIA_LOGITS = {
     1: """0.5291 -0.6236 -0.6143 1.6835 0.3870 -0.7894 -0.6202 -0.5581
           -0.3248 -0.2175 -1.7825 0.6883 0.7735 0.1467 -1.6308 0.8769""",
@@ -75,7 +71,6 @@ def small_config(**overrides):
 
 
 def _write_checkpoint(path, **overrides):
-    """A tiny checkpoint in NVIDIA's layout, the same on every machine."""
     config = small_config(**overrides)
     shapes = {
         name: value.shape
@@ -159,7 +154,6 @@ def test_left_padding_does_not_reach_the_prompt(tmp_path):
 
 
 def test_training_mode_matches_the_recurrence_and_its_gradients(monkeypatch):
-    # The Metal kernel of the recurrence has no gradient.
     steps = functools.partial(dory2_model.gated_delta_update, use_kernel=False)
     monkeypatch.setattr(dory2_model, "gated_delta_update", steps)
     mx.random.seed(0)
@@ -204,6 +198,9 @@ def test_oq_sanitizer_uses_the_dory2_model():
     name = "model.layers.0.mixer.conv1d.weight"
     sanitize = oq._build_model_sanitizer(small_config())
     assert sanitize({name: mx.zeros((304, 1, 4))})[name].shape == (304, 4, 1)
+    may_cast = sanitize._omlx_cast_predicate
+    assert not may_cast("model.layers.0.mixer.A_log")
+    assert may_cast("model.layers.0.norm.weight")
 
 
 def test_oq_sensitivity_scores_every_layer(tmp_path, monkeypatch):

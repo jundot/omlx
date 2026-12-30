@@ -15,13 +15,11 @@ _BLOCK = 64
 
 @mx.compile
 def _pair_weights(dots, row_age, age, beta, seen):
-    """Dot products times the decay from a write to a read, 0 if not yet written."""
     decay = mx.exp(mx.minimum(row_age[..., None] - age[..., None, :], 0))
     return mx.where(seen, dots * decay * beta[..., None, :], 0)
 
 
 def _inverse(n: mx.array) -> mx.array:
-    """``(I + n)^-1`` for strictly lower triangular n of size ``_BLOCK``."""
     size = 1
     inverse = mx.ones((*n.shape[:-2], _BLOCK, 1, 1))
     while size < _BLOCK:
@@ -42,7 +40,6 @@ def _inverse(n: mx.array) -> mx.array:
 
 
 def _solve(n: mx.array, inverses: mx.array, rhs: mx.array) -> mx.array:
-    """``x`` with ``(I + n) x = rhs``, one diagonal block after the other."""
     solved = []
     for block, part in enumerate(mx.split(rhs, rhs.shape[-2] // _BLOCK, axis=-2)):
         start = block * _BLOCK
@@ -66,13 +63,13 @@ def delta_rule(
 
     Shapes are q (batch, tokens, key heads, dims), k (batch, steps, key heads,
     dims), v (batch, steps, value heads, dims) and a, b (batch, steps, value
-    heads). Returns (batch, tokens, value heads, dims).
+    heads). Returns (batch, tokens, value heads, dims). The solve carries no
+    gradient. One correction step after it restores the exact one.
     """
     writes = k.shape[1] // q.shape[1]
     padding = -k.shape[1] % _BLOCK
 
     def by_head(x):
-        """(batch, heads, steps, ...), padded with steps that write nothing."""
         x = mx.pad(
             x.astype(mx.float32), [(0, 0), (0, padding)] + [(0, 0)] * (x.ndim - 2)
         )
@@ -91,7 +88,6 @@ def delta_rule(
     n = _pair_weights(
         (k @ k.swapaxes(-1, -2))[:, :, None], age, age, beta, order < order[:, None]
     )
-    # The solve gets no gradient. One correction step puts it back, exactly.
     fixed = mx.stop_gradient(n)
     blocks = [
         fixed[..., i : i + _BLOCK, i : i + _BLOCK] for i in range(0, steps, _BLOCK)

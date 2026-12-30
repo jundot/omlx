@@ -27,6 +27,8 @@ from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 
 from .delta_rule import delta_rule
 
+_NO_DECAY = -1e4
+
 
 @dataclass
 class ModelArgs(BaseModelArgs):
@@ -158,11 +160,10 @@ class GatedDeltaProduct(nn.Module):
             inv_scale=self.key_head_dim**-0.5,
             eps=1e-6,
         )
-        # softplus(-1e4) is 0, so only a token's first step decays the state.
         a = mx.pad(
             self.a_proj(x).astype(mx.float32)[:, :, None],
             [(0, 0), (0, 0), (0, self.steps - 1), (0, 0)],
-            constant_values=-1e4,
+            constant_values=_NO_DECAY,
         )
         v = v.reshape(batch, steps, self.num_value_heads, self.value_head_dim)
         a = a.reshape(batch, steps, self.num_value_heads)
@@ -423,6 +424,9 @@ class Dory2Model(nn.Module):
             mx.eval(self._loop_vectors)
         return self._loop_vectors
 
+    def reset_projection_state(self) -> None:
+        self._loop_vectors = None
+
     def enter_loop(
         self,
         loop: int,
@@ -498,6 +502,10 @@ class Model(nn.Module):
     @property
     def layers(self) -> list[DecoderLayer]:
         return self.model.layers
+
+    @property
+    def cast_predicate(self):
+        return lambda path: not path.endswith(("A_log", "dt_bias"))
 
     def make_cache(self) -> list[KVCache | ArraysCache]:
         return [
