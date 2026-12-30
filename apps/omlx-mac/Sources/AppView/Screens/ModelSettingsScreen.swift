@@ -992,7 +992,7 @@ private struct BasicSection: View {
     let client: OMLXClient
 
     private var showsConcurrencyRow: Bool {
-        vm.isLLMLike && !vm.isDiffusionModel && vm.effectiveExternalEngine != "splash"
+        vm.isLLMLike && !vm.isDiffusionModel && vm.effectiveExternalEngine.isEmpty
     }
 
     var body: some View {

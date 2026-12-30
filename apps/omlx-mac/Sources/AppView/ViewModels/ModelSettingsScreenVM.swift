@@ -218,7 +218,6 @@ final class ModelSettingsScreenVM {
     var repetitionPenalty: String = ""
     var presencePenalty: String = ""
     var ttlSeconds: String = ""
-    /// Empty = the global limit.
     var maxConcurrentRequests: String = ""
     private(set) var defaultMaxConcurrentRequests: String = ""
 

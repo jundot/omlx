@@ -1728,7 +1728,6 @@ class EnginePool:
                 )
 
     def _concurrency_limit(self, model_id: str) -> int:
-        """The model's own request limit, or the global one."""
         limit = None
         if self._settings_manager is not None:
             settings = self._settings_manager.get_settings(model_id)
@@ -1738,7 +1737,6 @@ class EnginePool:
     @staticmethod
     def _apply_concurrency_limit(entry: EngineEntry, value: int) -> None:
         engine = entry.engine
-        # Cluster ranks build their schedulers from the deployment.
         if engine is None or getattr(
             engine, "_prefill_memory_guard_managed_externally", False
         ):
@@ -1754,7 +1752,6 @@ class EnginePool:
         executor = getattr(core, "_mlx_executor", None)
         if executor is None:
             return
-        # A shut-down executor means the engine is stopping.
         with suppress(RuntimeError):
             executor.submit(_set_decode_cap, scheduler, value)
 
@@ -4695,7 +4692,6 @@ class EnginePool:
                 # mlx: mx.get_active_memory() does not count PyTorch MPS buffers.
                 entry.runtime_settle_size = 0
             deployment = deployment if effective_type in _CLUSTER_ENGINE_TYPES else None
-            # A copy, so one model's request limit does not reach the others.
             scheduler_config = copy.copy(self._scheduler_config)
             _set_concurrency_limits(scheduler_config, self._concurrency_limit(model_id))
             # Decision models never decode, so speculative decoding settings

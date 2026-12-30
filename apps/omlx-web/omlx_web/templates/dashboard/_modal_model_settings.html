@@ -434,7 +434,7 @@
                                    :class="selectedModel?.pinned ? 'bg-neutral-100 text-neutral-400 cursor-not-allowed' : ''"
                                    class="{{ ms_field_short }}">
                         </label>
-                        <label class="{{ ms_row }}" x-show="['llm', 'vlm'].includes(selectedModel?.model_type) && effectiveExternalEngine() !== 'splash'" x-cloak>
+                        <label class="{{ ms_row }}" x-show="{{ ms_llm_non_diffusion }} && !effectiveExternalEngine()" x-cloak>
                             <span class="min-w-0">
                                 <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.max_concurrent_requests') }}</span>
                                 <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.max_concurrent_requests_hint') }}</span>
