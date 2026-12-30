@@ -1028,25 +1028,35 @@ def retain_batch_head_history(batch, owner):
 
 
 def retain_parked_head_history(
-    model, uid, mtp_cache, folded, pending_hidden, cache, plan
+    model, uid, mtp_cache, folded, pending_hidden, cache, plan, fail_closed=False
 ):
-    """Keep a parked singleton's committed head history for its re-entry probe.
+    """Keep a singleton's committed head history across a handoff to ordinary decode.
 
-    ``pending_hidden`` is the head input of the token the park handoff just
-    fed, so the next ordinary decode token continues the same timeline.
+    A park handoff feeds the last committed token: ``pending_hidden`` is its
+    head input, so the next ordinary decode token continues the same
+    timeline. A late-join handoff leaves that token outside the target cache
+    as the ordinary step's next input, and ``mtp_cache`` already holds its
+    pair: ``pending_hidden`` is None and the step only sets it, as after a
+    batch handoff. With ``fail_closed`` a broken timeline drops the history
+    instead of stopping decode. Returns whether the history was kept.
     """
     host, registry = _owned(model, create=True)
     anchor = _anchor(cache)
     if registry is None or _dspark(host) or anchor is None or uid in registry.uids:
-        return
+        return False
+    offset = anchor.offset
+    if not mtp_cache or offset is None or not 0 < folded <= offset:
+        return False
     ctx = _PrimeCtx(
         mtp_cache=mtp_cache,
         pending_hidden=pending_hidden,
         folded=folded,
-        expected_offset=anchor.offset,
+        expected_offset=offset,
         deferred_pairs=[],
+        decode_deferred=fail_closed,
     )
     registry.uids[uid] = (ctx, plan)
+    return True
 
 
 # Deferred decode pairs fold once this many have collected, in one head

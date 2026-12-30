@@ -1186,6 +1186,68 @@ def test_parked_singleton_reenters_with_its_head_history():
     assert prompt_priming.pop_history_target() is plan
 
 
+def test_late_join_retention_resumes_the_head_without_a_duplicate_pair():
+    """A late-join handoff leaves its last committed token (10) outside the
+    cache; the head already holds that token's pair, so the ordinary steps
+    only add the pairs after it and the merged batch resumes the head."""
+    host = RecordingHead()
+    head = [SimpleNamespace(pairs=[])]
+    plan = prompt_priming._PrimePlan("joined", (1,), 8, object())
+    assert prompt_priming.retain_parked_head_history(
+        host, 3, head, 10, None, [SimpleNamespace(offset=10)], plan, fail_closed=True
+    )
+    with prompt_priming.decode_scope(host, [3]):
+        for token in (10, 11):
+            prompt_priming.maybe_capture(
+                host,
+                mx.array([[token]]),
+                mx.array([[[token * 10]]]),
+                [SimpleNamespace(offset=token + 1)],
+            )
+    result = prompt_priming.take_primed(host, [], mx.array(12), uid=3, cache_offset=13)
+    assert result[0] is head
+    assert head[0].pairs == [(100, 11), (110, 12)]
+    assert result[1] == 12
+    assert prompt_priming.pop_history_target() is plan
+
+
+@pytest.mark.parametrize("break_at", ["capture", "activation"])
+def test_late_join_retention_fails_closed_on_a_broken_timeline(break_at):
+    host = RecordingHead()
+    head = [SimpleNamespace(pairs=[])]
+    plan = prompt_priming._PrimePlan("joined", (1,), 8, object())
+    assert prompt_priming.retain_parked_head_history(
+        host, 3, head, 10, None, [SimpleNamespace(offset=10)], plan, fail_closed=True
+    )
+    # A skipped position (capture) or a seam offset that does not follow the
+    # last captured token (activation) must drop the history, not raise.
+    after = 12 if break_at == "capture" else 11
+    with prompt_priming.decode_scope(host, [3]):
+        prompt_priming.maybe_capture(
+            host, mx.array([[10]]), mx.array([[[100]]]), [SimpleNamespace(offset=after)]
+        )
+    assert prompt_priming.take_primed(host, [], mx.array(11), uid=3, cache_offset=14) is None
+    assert prompt_priming.pop_history_target() is None
+    assert head[0].pairs == []
+    _, owned = prompt_priming._owned(host)
+    assert owned.uids == {}
+
+
+@pytest.mark.parametrize(
+    "folded, offset, mtp_cache",
+    [(0, 10, True), (11, 10, True), (10, 10, False), (10, None, True)],
+)
+def test_retention_declines_an_impossible_frontier(folded, offset, mtp_cache):
+    host = RecordingHead()
+    head = [SimpleNamespace(pairs=[])] if mtp_cache else []
+    cache = [SimpleNamespace(offset=offset)] if offset is not None else []
+    assert not prompt_priming.retain_parked_head_history(
+        host, 3, head, folded, None, cache, None, fail_closed=True
+    )
+    _, owned = prompt_priming._owned(host)
+    assert 3 not in owned.uids
+
+
 @pytest.mark.parametrize("failure", ["queued", "owned"])
 def test_retention_preflight_does_not_replace_another_row(failure):
     batch, owner = parked_batch()

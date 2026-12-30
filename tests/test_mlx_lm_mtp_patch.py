@@ -1719,6 +1719,142 @@ class TestBatchGeneratorDispatch:
         assert batch._next_tokens.tolist() == [999]
         assert backbone_calls == []
 
+    @pytest.mark.parametrize("queued", [True, False])
+    def test_late_join_handoff_keeps_head_history_and_snapshot_plan(
+        self, monkeypatch, queued
+    ):
+        """The merged batch resumes the head and its boundary-snapshot plan."""
+        import mlx.core as mx
+
+        lp = mx.zeros((8,))
+        bg, batch, state, _ = self._make_handoff_batch(
+            monkeypatch,
+            queue_entries=[(42, lp, "verify")] if queued else [],
+            next_main=mx.array([7], dtype=mx.uint32),
+        )
+        head = [object()]
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = head
+        state.hist_offset = 4
+        state.history_target = "plan"
+        trims, kept = [], []
+        monkeypatch.setattr(bg, "_mtp_head_trim_to", lambda c, n: trims.append((c, n)))
+        monkeypatch.setattr(bg, "_dspark_host", lambda _model: None)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: "pending")
+
+        def keep(model, uid, mtp_cache, folded, pending, cache, plan, **kwargs):
+            kept.append((uid, mtp_cache, folded, pending, cache, plan, kwargs))
+            return True
+
+        monkeypatch.setattr(bg._prompt_priming, "retain_parked_head_history", keep)
+        monkeypatch.setattr(
+            bg,
+            "_call_backbone_captured",
+            lambda model, inputs, cache, **_: (
+                mx.where(mx.arange(8) == 5, 10.0, -10.0)[None, None],
+                mx.zeros((1, 1, 8)),
+                None,
+                None,
+            ),
+        )
+
+        assert bg._handoff_mtp_for_late_join(batch, state) is True
+        assert trims == [(head, 4)]
+        # A queued token is the next ordinary input, its pair already in the
+        # head; otherwise the handoff fed next_main and passes its head input.
+        assert kept == [
+            (
+                7,
+                head,
+                4,
+                None if queued else "pending",
+                batch.prompt_cache,
+                "plan",
+                {"fail_closed": True},
+            )
+        ]
+        assert batch._next_tokens.tolist() == ([42] if queued else [5])
+        assert not hasattr(batch, "_omlx_mtp_state")
+
+    @pytest.mark.parametrize("queued", [True, False])
+    def test_late_join_handoff_survives_a_failed_head_retention(
+        self, monkeypatch, queued
+    ):
+        import mlx.core as mx
+
+        lp = mx.zeros((8,))
+        bg, batch, state, _ = self._make_handoff_batch(
+            monkeypatch,
+            queue_entries=[(42, lp, "verify")] if queued else [],
+            next_main=mx.array([7], dtype=mx.uint32),
+        )
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = [object()]
+        state.hist_offset = 4
+        monkeypatch.setattr(bg, "_mtp_head_trim_to", lambda *_: None)
+        monkeypatch.setattr(bg, "_dspark_host", lambda _model: None)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: hidden)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("retention failed")
+
+        monkeypatch.setattr(bg._prompt_priming, "retain_parked_head_history", broken)
+        monkeypatch.setattr(
+            bg,
+            "_call_backbone_captured",
+            lambda model, inputs, cache, **_: (
+                mx.where(mx.arange(8) == 5, 10.0, -10.0)[None, None],
+                mx.zeros((1, 1, 8)),
+                None,
+                None,
+            ),
+        )
+        monkeypatch.setattr(
+            bg,
+            "_reconcile_mtp_to_standard",
+            lambda *_: pytest.fail("a dropped head history must not rebuild the cache"),
+        )
+
+        assert bg._handoff_mtp_for_late_join(batch, state) is True
+        assert batch._next_tokens.tolist() == ([42] if queued else [5])
+        assert not hasattr(batch, "_omlx_mtp_state")
+
+    def test_park_handoff_keeps_the_snapshot_plan(self, monkeypatch):
+        import mlx.core as mx
+
+        bg, batch, state, _ = self._make_handoff_batch(
+            monkeypatch, queue_entries=[], next_main=mx.array([7], dtype=mx.uint32)
+        )
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = [object()]
+        state.hist_offset = 4
+        state.history_target = "plan"
+        kept = []
+        monkeypatch.setattr(bg, "_mtp_head_trim_to", lambda *_: None)
+        monkeypatch.setattr(bg, "_dspark_host", lambda _model: None)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: "pending")
+        monkeypatch.setattr(
+            bg._prompt_priming,
+            "retain_parked_head_history",
+            lambda *args, **kwargs: kept.append((args[4], args[6], kwargs)) or True,
+        )
+        monkeypatch.setattr(
+            bg,
+            "_call_backbone_captured",
+            lambda model, inputs, cache, **_: (
+                mx.where(mx.arange(8) == 5, 10.0, -10.0)[None, None],
+                mx.zeros((1, 1, 8)),
+                None,
+                None,
+            ),
+        )
+
+        assert bg._feed_next_main_to_standard(batch, state, retain_head=True)
+        assert kept == [("pending", "plan", {"fail_closed": False})]
+
     @pytest.mark.parametrize(
         "handoff", ["_handoff_mtp_for_late_join", "_park_mtp_to_standard"]
     )
