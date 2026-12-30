@@ -13,7 +13,7 @@ The shared expert runs as further tiles of the same launch.
 The down projection of a tile starts as soon as its gate and up are done, next
 to other experts' gate and up. It waits on a counter for a bounded time, then
 leaves its columns to the threadgroup that finishes the tile's gate and up. The M2
-runs the down projections in a launch of their own.
+and the M4 run the down projections in a launch of their own.
 """
 
 from __future__ import annotations
@@ -32,9 +32,11 @@ from .qwen35_moe_router import TOPK_HEADER
 
 _M2_ROWS = 8
 _M3_ROWS = 16
+_M4_ROWS = 16
 _NAX_ROWS = 10
 _ANY_VERIFY_ROWS = 16
 _M3_GENERATION = 15
+_M4_GENERATION = 16
 _ROUTE_WORDS = 4096
 _NAX_TILE_ROWS = 16
 _MATRIX_TILE_ROWS = 8
@@ -536,7 +538,8 @@ _ONE_LAUNCH_SOURCE = (
 """
 )
 
-# Metal: before macOS 27, coherent(device) memory can hang M1 and M2 GPUs.
+# Metal: before macOS 27, coherent(device) memory can hang M1 and M2 GPUs. The M4 is
+# untested there.
 _GATE_UP_LAUNCH_SOURCE = (
     _LAYOUT_SOURCE
     + """
@@ -638,6 +641,8 @@ def beats_stock_kernels(
         fewest = _M2_ROWS
     elif prompt and get_apple_gpu_generation() == _M3_GENERATION:
         fewest = _M3_ROWS
+    elif get_apple_gpu_generation() == _M4_GENERATION:
+        fewest = _M4_ROWS
     else:
         return False
     if not (prompt or sampled):
@@ -723,7 +728,7 @@ def grouped_rows(x, logits, top_k: int, routed, shared, formats):
     routing = [routes, tiles, tile_count]
     gate_up_inputs = [x, *routing, *gate_up, *shared_gate_up]
     inner_shape, output_shape = (rows, top_k + 1, inner), (rows, top_k + 1, hidden)
-    if matrix_rows_qmm.runs_here():
+    if matrix_rows_qmm.runs_here() or get_apple_gpu_generation() == _M4_GENERATION:
         inner_rows, gate = run_gate_up(
             inputs=gate_up_inputs,
             template=template,
