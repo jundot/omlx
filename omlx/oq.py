@@ -10173,11 +10173,13 @@ class OQImatrixCollector:
             if getattr(x, "shape", ()) and int(x.shape[-1]) != in_dim:
                 return
             mx.eval(x)
-            x_np = np.asarray(x.astype(mx.float32)).reshape(-1, in_dim)
+            squared = mx.square(x.astype(mx.float32))
+            mx.eval(squared)
+            x_np = np.asarray(squared).reshape(-1, in_dim)
             if x_np.shape[0] == 0:
                 return
             entry = self._ensure_entry(name, (in_dim,), (1,))
-            entry.in_sum2 += np.square(x_np, dtype=np.float32).sum(axis=0)
+            entry.in_sum2 += x_np.sum(axis=0)
             entry.counts[0] += x_np.shape[0]
         except Exception as e:
             logger.debug("oQe imatrix dense capture skipped for %s: %s", name, e)
