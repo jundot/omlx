@@ -45,7 +45,7 @@ from ..api.thinking import final_turn_start
 from ..api.tool_calling import convert_tools_for_template
 from ..cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from ..cache.paged_cache import PagedCacheManager
-from ..cache.paged_ssd_cache import PagedSSDCacheManager
+from ..cache.paged_ssd_cache import PagedSSDCacheManager, weights_revision
 from ..cache.prefix_cache import BlockAwarePrefixCache
 from ..cache.stats import PrefixCacheStats
 from ..cache.transformers_cache import (
@@ -252,7 +252,8 @@ class _PrefixCache:
             expected_block_size_tokens=block_size,
             gdn_sidecar_state_dtype=config.gdn_sidecar_state_dtype,
         )
-        numerics = numerics_revision(model)
+        weights = weights_revision(model.name_or_path)
+        numerics = f"{numerics_revision(model)},weights-{weights}"
         self.ssd.set_expected_layer_signature(
             layout.layer_cache_types, numerics=numerics
         )

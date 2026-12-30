@@ -10254,6 +10254,7 @@ class TestSchedulerAdapterGrouping:
         model_path = tmp_path / "model"
         model_path.mkdir()
         weights = model_path / "model.safetensors"
+        (model_path / "consolidated.safetensors").symlink_to(tmp_path / "deleted")
 
         def cached_tokens(request_id):
             scheduler = make_scheduler(

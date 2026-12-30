@@ -422,9 +422,10 @@ def _yarn_revision(modules: list[Any]) -> str | None:
     return None
 
 
-def _weights_revision(model_path: str) -> str | None:
+def weights_revision(model_path: str) -> str | None:
     root = Path(model_path)
-    files = sorted([*root.glob("*.safetensors"), *root.glob("config.json")])
+    candidates = [*root.glob("*.safetensors"), root / "config.json"]
+    files = sorted(file for file in candidates if file.is_file())
     if not files:
         return None
     digest = hashlib.blake2b(digest_size=8)
@@ -492,7 +493,7 @@ def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
         revisions.add("a8-prefill-1")
     if any(getattr(module, "kv_affine8", False) for module in modules):
         revisions.add("kv-affine8-1")
-    if model_path and (weights := _weights_revision(model_path)):
+    if model_path and (weights := weights_revision(model_path)):
         revisions.add(f"weights-{weights}")
     return ",".join(sorted(revisions)) or None
 
