@@ -10,7 +10,6 @@ import pytest
 
 from omlx import gguf
 from omlx.model_discovery import (
-    PPLX_EXPECTED_PROTOCOL,
     DiscoveredModel,
     _is_adapter_dir,
     _is_causal_lm_reranker,
@@ -669,160 +668,39 @@ class TestDetectModelType:
         assert detect_model_type(model_dir) == "decision"
         assert decision_kind(model_dir) == "d3"
 
-    def test_detect_pplx_by_readout_and_joint_config(self, tmp_path, caplog):
-        """Perplexity Decider v1.3 uses readout, decision_config and joint_config."""
-        model_dir = tmp_path / "openjev-pplx"
-        model_dir.mkdir()
-        model_cfg = {
+    def test_detect_pplx_by_joint_config(self, tmp_path):
+        config = {
             "model_type": "qwen3_5",
             "architectures": ["Qwen3_5Model"],
             "vision_config": {"depth": 12, "hidden_size": 768},
         }
-        (model_dir / "config.json").write_text(json.dumps(model_cfg))
-        dec_cfg = {
-            "format_version": 2,
-            "attention_mode": "noncausal_full_attention",
-        }
-        joint_cfg = dict(PPLX_EXPECTED_PROTOCOL)
-        (model_dir / "readout.safetensors").write_bytes(b"")
-        (model_dir / "decision_config.json").write_text(json.dumps(dec_cfg))
-        # Missing joint_config.json with format_version=2 must not fall back to openjev.
-        caplog.clear()
-        with caplog.at_level("WARNING"):
-            assert decision_kind(model_dir) is None
-            assert _is_unsupported_model(model_dir) is True
-        assert "missing joint_config.json" in caplog.text
-
-        # Missing/extra key, wrong type, or wrong value must be rejected and warned
-        # without falling back to the "openjev" directory-name heuristic or "vlm".
-        bad_joints = [
-            {**joint_cfg, "version": 3},
-            {**joint_cfg, "version": 4.0},
-            {**joint_cfg, "readout_offset": False},
-            {**joint_cfg, "max_questions": 8},
-            {**joint_cfg, "extra": 1},
-            {k: v for k, v in joint_cfg.items() if k != "readout_offset"},
-            ["not", "a", "dict"],
-        ]
-        for bad_joint in bad_joints:
-            caplog.clear()
-            (model_dir / "joint_config.json").write_text(json.dumps(bad_joint))
-            with caplog.at_level("WARNING"):
-                assert decision_kind(model_dir) is None
-                assert _is_unsupported_model(model_dir) is True
-            assert "Ignoring unsupported Perplexity Decider checkpoint" in caplog.text
-
-        caplog.clear()
-        (model_dir / "joint_config.json").write_text("{broken json")
-        with caplog.at_level("WARNING"):
-            assert decision_kind(model_dir) is None
-            assert _is_unsupported_model(model_dir) is True
-        assert "Ignoring unsupported Perplexity Decider checkpoint" in caplog.text
-
-        # Valid d3 and clef checkpoints keep priority even with a stale joint_config.
-        (model_dir / "decision_config.json").write_text(
-            json.dumps({"format_id": "d3-code-readout-v1"})
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        (tmp_path / "decision_config.json").write_text(
+            json.dumps({"format_version": 2})
         )
-        assert decision_kind(model_dir) == "d3"
-        assert _is_unsupported_model(model_dir) is False
-        (model_dir / "joint_head.safetensors").write_bytes(b"")
-        (model_dir / "joint_head_config.json").write_text("{}")
-        assert decision_kind(model_dir) == "clef"
-        assert _is_unsupported_model(model_dir) is False
-        (model_dir / "joint_head.safetensors").unlink()
-        (model_dir / "joint_head_config.json").unlink()
-        (model_dir / "decision_config.json").write_text(json.dumps(dec_cfg))
+        (tmp_path / "joint_config.json").write_text(json.dumps({"version": 4}))
+        assert detect_model_type(tmp_path) == "vlm"
+        assert not _is_unsupported_model(tmp_path)
 
-        # Official HF checkpoints use format='pt' safetensors metadata.
-        pt_header = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
-        (model_dir / "model.safetensors").write_bytes(
-            len(pt_header).to_bytes(8, "little") + pt_header
+        header = b'{"__metadata__":{"format":"pt"}}'
+        (tmp_path / "model.safetensors").write_bytes(
+            len(header).to_bytes(8, "little") + header
         )
-        assert not _is_hf_cache_mlx_compatible(
-            model_dir, "perplexity-ai/pplx-decider-flash-v1.3"
-        )
+        joint = {"version": 4, "readout_offset": 0}
+        (tmp_path / "joint_config.json").write_text(json.dumps(joint))
+        assert detect_model_type(tmp_path) == "decision"
+        assert decision_kind(tmp_path) == "pplx"
+        assert not _is_unsupported_model(tmp_path)
+        assert _is_hf_cache_mlx_compatible(tmp_path, "perplexity-ai/decider")
 
-        (model_dir / "joint_config.json").write_text(json.dumps(joint_cfg))
-        for bad_dec in [
-            {**dec_cfg, "attention_mode": "causal"},
-            {**dec_cfg, "format_version": True},
-            {**dec_cfg, "pooling": "mean"},
-            {**dec_cfg, "model_type": "qwen3_5_moe"},
-            {**dec_cfg, "model_type": None},
-        ]:
-            caplog.clear()
-            (model_dir / "decision_config.json").write_text(json.dumps(bad_dec))
-            with caplog.at_level("WARNING"):
-                assert decision_kind(model_dir) is None
-                assert _is_unsupported_model(model_dir) is True
-            assert "Ignoring unsupported Perplexity Decider checkpoint" in caplog.text
-
-        (model_dir / "decision_config.json").write_text(json.dumps(dec_cfg))
-        (model_dir / "config.json").write_text(
-            json.dumps({**model_cfg, "model_type": "qwen3_5_moe"})
-        )
-        caplog.clear()
-        with caplog.at_level("WARNING"):
-            assert not _is_hf_cache_mlx_compatible(
-                model_dir, "perplexity-ai/pplx-decider-flash-v1.3"
+        moe = {**config, "model_type": "qwen3_5_moe"}
+        for joint_version, model_config in ((3, config), (4, moe)):
+            (tmp_path / "config.json").write_text(json.dumps(model_config))
+            (tmp_path / "joint_config.json").write_text(
+                json.dumps({**joint, "version": joint_version})
             )
-            assert not caplog.records
-            assert decision_kind(model_dir) is None
-            assert _is_unsupported_model(model_dir) is True
-        assert "Ignoring unsupported Perplexity Decider checkpoint" in caplog.text
-
-        (model_dir / "config.json").write_text(json.dumps(model_cfg))
-        assert _is_unsupported_model(model_dir) is False
-        assert detect_model_type(model_dir) == "decision"
-        assert decision_kind(model_dir) == "pplx"
-        assert decision_kind(str(model_dir)) == "pplx"
-        assert _is_hf_cache_mlx_compatible(
-            model_dir, "perplexity-ai/pplx-decider-flash-v1.3"
-        )
-
-        caplog.clear()
-        (model_dir / "readout.safetensors").unlink()
-        with caplog.at_level("WARNING"):
-            assert decision_kind(model_dir) is None
-            assert _is_unsupported_model(model_dir) is True
-        assert "missing readout.safetensors" in caplog.text
-
-        caplog.clear()
-        (model_dir / "readout.safetensors").write_bytes(b"")
-        (model_dir / "decision_config.json").unlink()
-        with caplog.at_level("WARNING"):
-            assert decision_kind(model_dir) is None
-            assert _is_unsupported_model(model_dir) is True
-        assert "missing decision_config.json" in caplog.text
-
-        caplog.clear()
-        (model_dir / "decision_config.json").write_text("{broken")
-        with caplog.at_level("WARNING"):
-            assert decision_kind(model_dir) is None
-            assert _is_unsupported_model(model_dir) is True
-        assert "Ignoring unsupported Perplexity Decider checkpoint" in caplog.text
-
-        (model_dir / "decision_config.json").write_text(json.dumps(dec_cfg))
-        caplog.clear()
-        (model_dir / "config.json").write_text("{broken")
-        with caplog.at_level("WARNING"):
-            assert decision_kind(model_dir) is None
-        assert "Ignoring unsupported Perplexity Decider checkpoint" in caplog.text
-
-        caplog.clear()
-        (model_dir / "config.json").unlink()
-        with caplog.at_level("WARNING"):
-            assert decision_kind(model_dir) is None
-        assert "Ignoring unsupported Perplexity Decider checkpoint" in caplog.text
-
-        (model_dir / "config.json").write_text(json.dumps(model_cfg))
-        (model_dir / "readout.safetensors").unlink()
-        (model_dir / "decision_config.json").unlink()
-        (model_dir / "joint_config.json").write_text(json.dumps({"unrelated": 1}))
-        assert decision_kind(model_dir) == "openjev"
-        assert _is_unsupported_model(model_dir) is False
-        (model_dir / "joint_config.json").unlink()
-        assert decision_kind(model_dir) == "openjev"
+            assert decision_kind(tmp_path) is None
+            assert _is_unsupported_model(tmp_path)
 
     def test_detect_d1_by_d1model_on_lfm3_config(self, tmp_path):
         """LiquidAI d1 shares lfm3_vl / lfm3_omni configs with the LFM3 chat models."""

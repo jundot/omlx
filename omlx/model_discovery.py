@@ -12,8 +12,8 @@ Supports:
 - Reranker models: Use RerankerEngine for document reranking
 - Audio STT models: Use STTEngine for speech-to-text (Whisper, Qwen3-ASR, ...)
 - Audio TTS models: Use TTSEngine for text-to-speech (Qwen3-TTS, Kokoro, ...)
-- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1,
-  Hindsight, Nemotron, Perplexity Decider)
+- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1, Hindsight, Nemotron,
+  Perplexity Decider)
 """
 
 import contextlib
@@ -144,24 +144,8 @@ _OPENJEV_HELPER = Path("helper/shim.py")
 D3_READOUT_WEIGHTS = "readout.safetensors"
 D3_DECISION_CONFIG = "decision_config.json"
 D3_FORMAT_ID = "d3-code-readout-v1"
-# Perplexity Decider v1.3 shares readout.safetensors and decision_config.json
-# with Decision 3.0 and adds joint_config.json for the chunked joint protocol.
 PPLX_JOINT_CONFIG = "joint_config.json"
 PPLX_JOINT_VERSION = 4
-PPLX_JOINT_TEMPLATE = "joint-chunked-readout-v1"
-PPLX_MARKER = "<|fim_suffix|>"
-PPLX_SEPARATOR = "<|fim_middle|>"
-PPLX_EXPECTED_PROTOCOL: dict[str, str | int | None] = {
-    "version": PPLX_JOINT_VERSION,
-    "template": PPLX_JOINT_TEMPLATE,
-    "marker": PPLX_MARKER,
-    "readout_offset": 0,
-    "max_questions": None,
-    "max_length": None,
-    "usage": "nonpadding_joint_sequence_including_template_and_image_positions",
-    "separator": PPLX_SEPARATOR,
-}
-PPLX_SUPPORTED_MODEL_TYPES = ("qwen3_5",)
 HINDSIGHT_DECISION_CONFIG = "decision.json"
 HINDSIGHT_PROMPT_VERSION = 2
 NEMOTRON_DECISION_CONFIG = HINDSIGHT_DECISION_CONFIG
@@ -546,10 +530,11 @@ def _is_unsupported_model(model_path: Path) -> bool:
         if arch in UNSUPPORTED_ARCHITECTURES:
             return True
 
+    if is_unsupported_pplx(model_path, config):
+        return True
+
     model_type = config.get("model_type", "")
     normalized = model_type.lower().replace("-", "_")
-    if classify_pplx_checkpoint(model_path, config, warn=True) == "unsupported":
-        return True
     return normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
 
 
@@ -576,128 +561,20 @@ def _is_d3_decision_config(path: Path) -> bool:
         return False
 
 
-def validate_pplx_config_headers(
-    joint: object, dec: object, model_config: object
-) -> dict[str, object]:
-    """Validate the discovery/runtime shared header fields of a pplx checkpoint."""
-    if not (
-        isinstance(joint, dict)
-        and joint.keys() == PPLX_EXPECTED_PROTOCOL.keys()
-        and all(
-            type(joint[k]) is type(v) and joint[k] == v
-            for k, v in PPLX_EXPECTED_PROTOCOL.items()
-        )
-    ):
-        raise ValueError(
-            f"{PPLX_JOINT_CONFIG} does not declare the chunked joint protocol "
-            f"(version {PPLX_JOINT_VERSION})"
-        )
-    if not isinstance(dec, dict):
-        raise ValueError(f"{D3_DECISION_CONFIG} must be a JSON object")
-    if type(dec.get("format_version")) is not int or dec.get("format_version") != 2:
-        raise ValueError(f"{D3_DECISION_CONFIG}: format_version must be 2")
-    if (
-        dec.get("attention_mode") != "noncausal_full_attention"
-        or dec.get("pooling", "last") != "last"
-    ):
-        raise ValueError("expected a noncausal checkpoint with per-position readouts")
-    model_type = (
-        model_config.get("model_type") if isinstance(model_config, dict) else None
-    )
-    if model_type not in PPLX_SUPPORTED_MODEL_TYPES:
-        raise ValueError(f"unsupported backbone model_type {model_type!r}")
-    if "model_type" in dec and dec["model_type"] != model_type:
-        raise ValueError(
-            f"inconsistent model_type {dec['model_type']!r} vs {model_type!r}"
-        )
-    return dec
-
-
-def classify_pplx_checkpoint(
-    model_path: Path | str, config: dict | None = None, *, warn: bool = True
-) -> Literal["pplx", "unsupported"] | None:
-    """Return ``"pplx"``, ``"unsupported"``, or ``None`` for a checkpoint dir."""
-    model_path = Path(model_path)
-    if (model_path / CLEF_HEAD_WEIGHTS).is_file() and (
-        model_path / CLEF_HEAD_CONFIG
-    ).is_file():
-        return None
-    dec_path = model_path / D3_DECISION_CONFIG
-    joint_path = model_path / PPLX_JOINT_CONFIG
-    has_dec = dec_path.is_file()
-    has_joint = joint_path.is_file()
-    if not has_dec and not has_joint:
-        return None
-    dec: object = None
-    dec_error: Exception | None = None
-    if has_dec:
-        try:
-            with open(dec_path) as f:
-                dec = json.load(f)
-        except (OSError, ValueError) as exc:
-            dec_error = exc
-    if isinstance(dec, dict) and dec.get("format_id") == D3_FORMAT_ID:
-        return None
-    joint: object = None
-    joint_error: Exception | None = None
-    if has_joint:
-        try:
-            with open(joint_path) as f:
-                joint = json.load(f)
-        except (OSError, ValueError) as exc:
-            joint_error = exc
-    looks_pplx = (
-        isinstance(dec, dict)
-        and type(dec.get("format_version")) is int
-        and dec.get("format_version") == 2
-    ) or (
-        has_joint
-        and (
-            has_dec
-            or joint_error is not None
-            or (
-                isinstance(joint, dict)
-                and (
-                    joint.get("template") == PPLX_EXPECTED_PROTOCOL["template"]
-                    or PPLX_MARKER in joint.values()
-                    or "readout_offset" in joint
-                )
-            )
-        )
-    )
-    if not looks_pplx:
-        return None
-    for required in (D3_READOUT_WEIGHTS, D3_DECISION_CONFIG, PPLX_JOINT_CONFIG):
-        if not (model_path / required).is_file():
-            if warn:
-                logger.warning(
-                    "Ignoring unsupported Perplexity Decider checkpoint %s: missing %s",
-                    model_path,
-                    required,
-                )
-            return "unsupported"
-    if dec_error is not None or joint_error is not None:
-        if warn:
-            logger.warning(
-                "Ignoring unsupported Perplexity Decider checkpoint %s: %s",
-                model_path,
-                dec_error or joint_error,
-            )
-        return "unsupported"
+def _pplx_joint_version(model_path: Path) -> int | None:
     try:
-        if config is None:
-            with open(model_path / "config.json") as f:
-                config = json.load(f)
-        validate_pplx_config_headers(joint, dec, config)
-    except (OSError, ValueError) as exc:
-        if warn:
-            logger.warning(
-                "Ignoring unsupported Perplexity Decider checkpoint %s: %s",
-                model_path,
-                exc,
-            )
-        return "unsupported"
-    return "pplx"
+        joint = json.loads((model_path / PPLX_JOINT_CONFIG).read_text())
+        return joint["version"] if "readout_offset" in joint else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def is_unsupported_pplx(model_path: Path, config: dict) -> bool:
+    """Return True for a Perplexity Decider that oMLX cannot answer with."""
+    return (
+        _pplx_joint_version(model_path) is not None
+        and decision_kind(model_path, config) is None
+    )
 
 
 def _is_hindsight_decision_config(path: Path) -> bool:
@@ -728,22 +605,19 @@ def _is_nemotron_decision_config(path: Path, config: dict) -> bool:
     )
 
 
-def decision_kind(
-    model_path: Path | str, config: dict | None = None
-) -> DecisionKind | None:
+def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind | None:
     """Return the decision-model family of a checkpoint, or None.
 
-    Clef is identified by its joint head files, Decision 3.0 by its readout
-    and decision config, and Perplexity Decider v1.3 by its readout, decision
-    config and version-4 joint config. LiquidAI d1 declares ``D1Model`` on an
+    Clef is identified by its joint head files and Decision 3.0 by its
+    readout and decision config. LiquidAI d1 declares ``D1Model`` on an
     LFM3-VL or LFM3-Omni config. OpenJev is a plain Qwen3.5 checkpoint, so it
     is identified by its helper directory or, for MLX conversions without the
     helper, by the directory name. Hindsight is identified by the
     ``decision.json`` beside its weights. Nemotron 3.5 Decision declares
     ``NemotronForDecision`` on a Ministral 3 config with ``decision.json`` and
-    ``decision_template.jinja``.
+    ``decision_template.jinja``. Perplexity Decider v1.3 is identified by the
+    version of its joint config.
     """
-    model_path = Path(model_path)
     if (model_path / CLEF_HEAD_WEIGHTS).is_file() and (
         model_path / CLEF_HEAD_CONFIG
     ).is_file():
@@ -752,11 +626,6 @@ def decision_kind(
         model_path / D3_DECISION_CONFIG
     ):
         return "d3"
-    pplx_state = classify_pplx_checkpoint(model_path, config, warn=True)
-    if pplx_state == "pplx":
-        return "pplx"
-    if pplx_state == "unsupported":
-        return None
     if _is_hindsight_decision_config(model_path / HINDSIGHT_DECISION_CONFIG):
         return "hindsight"
     if config is None:
@@ -775,6 +644,9 @@ def decision_kind(
         return "nemotron"
     if model_type != "qwen3_5":
         return None
+    pplx_version = _pplx_joint_version(model_path)
+    if pplx_version is not None:
+        return "pplx" if pplx_version == PPLX_JOINT_VERSION else None
     if (model_path / _OPENJEV_HELPER).is_file() or "openjev" in _model_name_hint(
         model_path
     ):
@@ -2015,14 +1887,9 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         )
         return True
 
-    if (
-        isinstance(config, dict)
-        and classify_pplx_checkpoint(model_dir, config, warn=False) == "pplx"
-    ):
+    if isinstance(config, dict) and decision_kind(model_dir, config) == "pplx":
         logger.info(
-            "Treating HF cache model as MLX-compatible Perplexity Decider "
-            "checkpoint: %s",
-            source_repo_id,
+            f"Treating HF cache model as a Perplexity Decider checkpoint: {source_repo_id}"
         )
         return True
 

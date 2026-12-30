@@ -245,24 +245,6 @@ class DecisionBackbone:
     def make_cache(self) -> list:
         return self.model.language_model.make_cache()
 
-    @property
-    def layers(self) -> list:
-        return self._text_model.layers
-
-    def final_norm(self, hidden: mx.array) -> mx.array:
-        return self._text_model.norm(hidden)
-
-    def rotary_embeddings(
-        self, embeds: mx.array, positions: mx.array
-    ) -> tuple[mx.array, mx.array] | None:
-        for layer in self._text_model.layers:
-            if not layer.is_linear:
-                rotary = layer.self_attn.rotary_emb
-                if not rotary.fused_apply:
-                    return rotary(embeds, positions)
-                return None
-        return None
-
     def embed(
         self,
         ids: np.ndarray,
@@ -423,11 +405,17 @@ class DecisionBackbone:
         ``chunk_size()`` tokens of causal prefill would cost and yields that
         token count.
         """
-        layers = self.layers
+        layers = self._text_model.layers
         depth = len(layers)
         length = embeds.shape[1]
         mask = "causal" if causal else None
-        position_embeddings = self.rotary_embeddings(embeds, positions)
+        position_embeddings = None
+        for layer in layers:
+            if not layer.is_linear:
+                rotary = layer.self_attn.rotary_emb
+                if not rotary.fused_apply:
+                    position_embeddings = rotary(embeds, positions)
+                break
         hidden = embeds
         done = 0
         while done < depth:
@@ -447,7 +435,7 @@ class DecisionBackbone:
                 mx.eval(hidden, [c.state for c in cache[done:end]])
             yield length * end // depth - length * done // depth
             done = end
-        return self.final_norm(hidden[0, -1])
+        return self._text_model.norm(hidden[0, -1])
 
     def logits(self, hidden: mx.array) -> mx.array:
         if isinstance(self._lm_head, nn.Embedding | nn.QuantizedEmbedding):

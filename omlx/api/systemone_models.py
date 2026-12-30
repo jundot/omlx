@@ -3,8 +3,8 @@
 Pydantic models for the TypeSafe System One API.
 
 These models define the request schema for:
-- /v1/systemone endpoint (decision models such as Clef, OpenJev, Decision 3.0,
-  and Perplexity Decider v1.3, plus chat models)
+- /v1/systemone endpoint (decision models such as Clef, OpenJev and Decision 3.0,
+  and chat models)
 
 Each decision model applies its own rules to ``instructions`` and
 ``criteria``; this schema only checks the shared shape.
@@ -49,12 +49,6 @@ class SystemOneRequest(BaseModel):
 
     truncate: bool = True
     """Clef only: cut the state to fit the context instead of returning 413."""
-
-    mode: Literal["separate", "isolated"] | None = None
-    """Perplexity Decider v1.3: 'separate' (default, one pass per question) or
-    'isolated' (shared context with isolated attention and GDN restarts,
-    bisecting when a multi-question sequence exceeds
-    min(max_position_embeddings, 32,768) tokens)."""
 
     @field_validator("state")
     @classmethod
