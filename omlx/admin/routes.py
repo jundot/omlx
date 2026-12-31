@@ -2588,14 +2588,6 @@ def _model_options(model_info: dict, settings) -> dict:
     ane_backend = (
         None if model_info.get("is_helper") or oqh else ane_prefill_backend(model_type)
     )
-    if ane_backend == "glimmer":
-        try:
-            from ..custom_kernels.nax import is_nax_available
-
-            if is_nax_available():
-                ane_backend = None
-        except Exception:
-            pass
     return {
         "thinking_forced": is_k2,
         "thinking_modes": thinking_modes,
@@ -9947,19 +9939,6 @@ async def start_ane_tuning(
         )
 
     resolved_backend = ane_prefill_backend(entry.config_model_type)
-    if resolved_backend == "glimmer":
-        try:
-            from ..custom_kernels.nax import is_nax_available
-
-            if is_nax_available():
-                raise HTTPException(
-                    status_code=400,
-                    detail="Muse Glimmer ANE prefill is disabled on NAX GPUs.",
-                )
-        except HTTPException:
-            raise
-        except Exception:
-            pass
     tuning_request.backend = resolved_backend or "qwen"
     cleanup_old_runs()
     run = create_run(tuning_request)

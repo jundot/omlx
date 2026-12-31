@@ -3226,7 +3226,16 @@ def _calibrate_glimmer_sync(
     mx.eval(x_pair)
 
     _set_phase_running(run, _GL_CAL_SLOT, "Calibrating Muse Glimmer 4-layer ANE/GPU split…")
-    grid = (0.55, 0.65, 0.72) if effective_dual else (0.50, 0.60, 0.65)
+    try:
+        from ..custom_kernels.nax import is_nax_available
+
+        nax = bool(is_nax_available())
+    except Exception:
+        nax = False
+    if nax:
+        grid = (0.25, 0.40, 0.55)
+    else:
+        grid = (0.55, 0.65, 0.72) if effective_dual else (0.50, 0.60, 0.65)
     timings: list[tuple[float, float]] = []
 
     for frac in grid:
@@ -3300,39 +3309,6 @@ def _calibrate_glimmer_sync(
 
 
 async def _run_glimmer_tuning(run: ANETuningRun, engine_pool: Any) -> None:
-    try:
-        from ..custom_kernels.nax import is_nax_available
-
-        nax = is_nax_available()
-    except Exception:
-        nax = False
-
-    if nax:
-        reason = "Muse Glimmer ANE prefill is disabled on NAX GPUs"
-        logger.info("ANE tuning for %s skipped: %s", run.request.model_id, reason)
-        for result in run.results:
-            result["state"] = "skipped"
-            result["error"] = reason
-        run.recommendation = {
-            "backend": "glimmer",
-            "enabled": False,
-            "dual_ane": False,
-            "causal_pipeline": False,
-            "mlp_fraction": 0.0,
-            "shared_fraction": 0.0,
-            "gdn_enabled": False,
-            "gdn_fraction": 0.0,
-            "processing_tps": None,
-            "speedup_percent": None,
-            "sequence_length": run.request.sequence_length,
-            "tail_padding_min_tokens": 0,
-        }
-        run.status = "completed"
-        run.phase = "completed"
-        run.current = run.total
-        run.message = f"{reason}; GPU-only recommended"
-        return
-
     try:
         from ..custom_kernels.quant_matmul import ane as fast
 

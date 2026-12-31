@@ -27,7 +27,9 @@ with gated attention output and large SwiGLU MLPs), supporting 4-, 5-, 6-, and
     slices back to exact real tokens before GPU attention/KV/down_proj.
 - **Single-chunk reuse (``L in [0.95*T, T]`` or ``causal_pipeline=False``):**
   - Reuses the exact same compiled ANE banks with zero extra ANE memory.
-- Explicitly disabled on NAX GPUs (M5+) where GPU/NAX paths win.
+- Works on both pre-NAX (M1–M4) and NAX (M5+) GPUs, across single-ANE and
+  dual-ANE Macs; GPU matmuls route through NAX-capable ``affine_q{bits}_qmm_t``
+  or stock MLX ``mx.quantized_matmul`` on M5+.
 - Decode (``L=1``), ``row_exact_mode`` verify, and multimodal ``inputs_embeds``
   bypass ANE completely.
 """
@@ -166,6 +168,7 @@ def _native_qmm_fn(
     x: mx.array,
     weight: mx.array,
     scales: mx.array,
+    biases: mx.array,
     bits: int,
     group_size: int,
 ) -> Any | None:
@@ -173,13 +176,26 @@ def _native_qmm_fn(
         return None
     if bits not in (4, 5, 6, 8):
         return None
-    if not qmm_fast.qmm_supports_group_size(group_size):
+    if group_size not in (64, 128) or not qmm_fast.qmm_supports_group_size(group_size):
+        return None
+    if is_nax_available() and (
+        group_size == 128 or not qmm_fast.nax_qmm_kernels_built()
+    ):
+        # Stock MLX uses NAX on M5+. The custom tile ships a NAX kernel only
+        # when built with the NAX metallib; let gs=128 and non-NAX builds stay
+        # on stock mx.quantized_matmul instead of demoting to classic SIMD.
+        return None
+    if bits == 8 and int(x.shape[-2]) < 16384:
         return None
     if x.dtype not in (mx.bfloat16, mx.float16):
         return None
-    if scales.dtype not in (mx.bfloat16, mx.float16):
+    if scales.dtype != x.dtype or biases.dtype != scales.dtype:
         return None
-    if int(weight.shape[0]) < 64 or int(weight.shape[0]) % 32 != 0:
+    k_dim = int(x.shape[-1])
+    n_dim = int(weight.shape[0])
+    if k_dim < 64 or k_dim % 64 != 0 or k_dim % group_size != 0:
+        return None
+    if n_dim < 64 or n_dim % 64 != 0:
         return None
     name = f"affine_q{bits}_qmm_t"
     if not qmm_fast.has_symbol(name):
@@ -197,7 +213,9 @@ def _qmm_linear(linear: Any, x: mx.array) -> mx.array:
     ):
         bits = int(linear.bits)
         group_size = int(linear.group_size)
-        fn = _native_qmm_fn(x, linear.weight, linear.scales, bits, group_size)
+        fn = _native_qmm_fn(
+            x, linear.weight, linear.scales, linear.biases, bits, group_size
+        )
         if fn is not None:
             return fn(
                 x,
@@ -219,7 +237,7 @@ def _qmm_slice(
     group_size: int,
 ) -> mx.array:
     if int(x.shape[1]) >= 256:
-        fn = _native_qmm_fn(x, w, s, bits, group_size)
+        fn = _native_qmm_fn(x, w, s, b, bits, group_size)
         if fn is not None:
             return fn(
                 x,
@@ -1124,11 +1142,6 @@ def enable_muse_glimmer_ane_prefill(
     modules (attention + MLP layers), or ``0`` if ineligible.
     """
     disable_muse_glimmer_ane_prefill(model)
-
-    if is_nax_available():
-        logger.info("Muse Glimmer ANE prefill skipped: disabled on NAX GPUs")
-        _record_status(model, sequence_length=sequence_length, nax_excluded=True)
-        return 0
 
     if (
         not ane_fast.ane_available()

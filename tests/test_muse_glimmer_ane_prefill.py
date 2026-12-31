@@ -280,36 +280,68 @@ def test_glimmer_settings_defaults_and_validation():
         validate_ane_prefill(s_bad_seq.to_dict(), "muse_glimmer")
 
 
-def test_glimmer_nax_exclusion_loader_and_options(monkeypatch):
+def test_glimmer_nax_allowed_loader_options_and_qmm_guards(monkeypatch):
     import omlx.custom_kernels.nax as nax_mod
     import omlx.patches.muse_glimmer_ane_prefill as mod
 
-    model = _tiny_glimmer_model(bits=4, group_size=64)
+    _install_fake_ane(monkeypatch, fw_events=True, fail_instances={2})
     monkeypatch.setattr(mod, "is_nax_available", lambda: True)
     monkeypatch.setattr(nax_mod, "is_nax_available", lambda: True)
 
-    count = enable_muse_glimmer_ane_prefill(model, sequence_length=1024)
-    assert count == 0
+    model = _tiny_glimmer_model(bits=4, group_size=64)
+    count = enable_muse_glimmer_ane_prefill(
+        model,
+        sequence_length=64,
+        fraction=0.40,
+        gdn=True,
+        gdn_fraction=1.0,
+        dual_ane=False,
+        causal_pipeline=True,
+    )
+    assert count > 0
     status = muse_glimmer_ane_prefill_status(model)
-    assert status["configured"] is False
-    assert status["nax_excluded"] is True
+    assert status["configured"] is True
+    assert status["nax_excluded"] is False
+    assert status["causal_pipeline"] is True
     assert status["backend"] == "glimmer"
 
     opts = _model_options(
         {"config_model_type": "muse_glimmer", "model_path": "/tmp/gl"},
         ModelSettings().to_dict(),
     )
-    assert opts["ane_prefill_backend"] is None
+    assert opts["ane_prefill_backend"] == "glimmer"
+    assert opts["ane_prefill_default_fraction"] == 0.65
+    assert opts["ane_prefill_default_gdn_fraction"] == 1.0
+    assert opts["ane_prefill_default_shared_fraction"] == 0.0
 
-    monkeypatch.setattr(nax_mod, "is_nax_available", lambda: False)
-    opts_non_nax = _model_options(
-        {"config_model_type": "muse_glimmer", "model_path": "/tmp/gl"},
-        ModelSettings().to_dict(),
+    # Verify _native_qmm_fn enforces NAX kernel compatibility:
+    # - requires N % 64 == 0 and K % 64 == 0
+    # - falls back to stock mx.quantized_matmul for gs=128 or unbuilt NAX metallib
+    # - requires matching scales/biases dtype
+    fake_qmm = SimpleNamespace(
+        is_native_available=lambda: True,
+        qmm_supports_group_size=lambda gs: gs in (64, 128),
+        nax_qmm_kernels_built=lambda: True,
+        has_symbol=lambda name: name == "affine_q4_qmm_t",
+        affine_q4_qmm_t=lambda *a, **kw: None,
     )
-    assert opts_non_nax["ane_prefill_backend"] == "glimmer"
-    assert opts_non_nax["ane_prefill_default_fraction"] == 0.65
-    assert opts_non_nax["ane_prefill_default_gdn_fraction"] == 1.0
-    assert opts_non_nax["ane_prefill_default_shared_fraction"] == 0.0
+    monkeypatch.setattr(mod, "qmm_fast", fake_qmm)
+    x_ok = mx.zeros((1, 512, 128), dtype=mx.bfloat16)
+    w_ok = mx.zeros((128, 16), dtype=mx.uint32)
+    s_ok = mx.zeros((128, 2), dtype=mx.bfloat16)
+    b_ok = mx.zeros((128, 2), dtype=mx.bfloat16)
+    assert mod._native_qmm_fn(x_ok, w_ok, s_ok, b_ok, 4, 64) is fake_qmm.affine_q4_qmm_t
+    # gs=128 on NAX falls back to stock MLX NAX quantized_matmul
+    assert mod._native_qmm_fn(x_ok, w_ok, s_ok, b_ok, 4, 128) is None
+    # Non-64-aligned N (e.g. 96 = 3*32) must not call the 64-wide NAX tile
+    w_96 = mx.zeros((96, 16), dtype=mx.uint32)
+    s_96 = mx.zeros((96, 2), dtype=mx.bfloat16)
+    assert mod._native_qmm_fn(x_ok, w_96, s_96, s_96, 4, 64) is None
+    # Mismatched scales dtype rejected
+    assert mod._native_qmm_fn(x_ok, w_ok, s_ok.astype(mx.float16), b_ok, 4, 64) is None
+    # Unbuilt NAX metallib on NAX device falls back to stock MLX NAX quantized_matmul
+    fake_qmm.nax_qmm_kernels_built = lambda: False
+    assert mod._native_qmm_fn(x_ok, w_ok, s_ok, b_ok, 4, 64) is None
 
 
 # ---------------------------------------------------------------------------
@@ -621,14 +653,64 @@ def test_glimmer_tuner_settings_and_full_flow(monkeypatch):
     assert s.qwen35_ane_prefill_causal_pipeline is True
     assert s.qwen35_ane_prefill_cpu_enabled is False
 
-    # NAX exclusion
+    # Full tuning flow on NAX single-ANE (e.g. M5 Max) is allowed and recommends ANE
     monkeypatch.setattr(nax_mod, "is_nax_available", lambda: True)
+    monkeypatch.setattr(
+        tuning_mod.hardware, "get_chip_name", lambda: "Apple M5 Max"
+    )
+    monkeypatch.setattr(ane_mod, "ane_available", lambda: True)
+    monkeypatch.setattr(ane_mod, "ane_bank_compiler_available", lambda: True)
+    monkeypatch.setattr(ane_mod, "ane_fw_events_available", lambda: True)
+    monkeypatch.setattr(ane_mod, "has_symbol", lambda _name: True)
+
+    monkeypatch.setattr(
+        tuning_mod,
+        "_calibrate_glimmer_sync",
+        lambda _run, _eng, _base: _GlimmerCalibrationChoice(
+            dual_ane=False,
+            mlp_fraction=0.40,
+            gdn_enabled=True,
+            gdn_fraction=1.0,
+            runner_up_mlp_fraction=0.55,
+        ),
+    )
+
+    async def _fake_measure_nax(_run, _pool, _base, c: _Candidate):
+        if not c.enabled:
+            tps = 900.0
+        elif c.mlp_fraction == 0.40:
+            tps = 1120.0
+        else:
+            tps = 1040.0
+        return {
+            "label": c.label,
+            "enabled": c.enabled,
+            "processing_tps": tps,
+            "mlp_fraction": c.mlp_fraction,
+            "gdn_enabled": c.gdn_enabled,
+            "gdn_fraction": c.gdn_fraction,
+            "causal_pipeline": c.causal_pipeline,
+            "state": "completed",
+        }
+
+    monkeypatch.setattr(tuning_mod, "_measure_candidate", _fake_measure_nax)
+
+    nax_pool = MagicMock()
+    nax_pool._settings_manager = MagicMock()
+    nax_pool._settings_manager.get_settings.return_value = ModelSettings()
+    nax_pool.get_loaded_model_ids.return_value = []
+    nax_pool.get_engine = AsyncMock(return_value=MagicMock())
+    nax_pool._unload_engine = AsyncMock()
+
     run_nax = create_run(req)
     assert run_nax.total == 6
-    asyncio.run(run_tuning(run_nax, MagicMock()))
+    asyncio.run(run_tuning(run_nax, nax_pool))
     assert run_nax.status == "completed"
     assert run_nax.recommendation["backend"] == "glimmer"
-    assert run_nax.recommendation["enabled"] is False
+    assert run_nax.recommendation["enabled"] is True
+    assert run_nax.recommendation["dual_ane"] is False
+    assert run_nax.recommendation["causal_pipeline"] is True
+    assert run_nax.recommendation["mlp_fraction"] == 0.40
 
     # Full non-NAX tuning flow
     monkeypatch.setattr(nax_mod, "is_nax_available", lambda: False)
