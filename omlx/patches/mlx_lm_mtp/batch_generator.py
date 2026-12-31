@@ -29,7 +29,11 @@ import mlx.core as mx
 import numpy as np
 
 from omlx.prefill_progress import get_prefill_tracker
-from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
+from omlx.utils.sampling import (
+    filter_top_p_candidates,
+    fused_topk_logprobs,
+    top_k_indices_wide,
+)
 
 from .. import live_rows
 from . import cache_rollback as _rollback_mod
@@ -2013,8 +2017,7 @@ def _sample_draft_sparse(sampler, logits, top_k: int):
     temp = float(sampler.temp)
     ids, vals = fused_topk_logprobs(logits, top_k)
     if 0.0 < top_p < 1.0:
-        probs = mx.exp(vals)
-        vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
+        vals = filter_top_p_candidates(vals, top_p)
     if sampler.min_p > 0.0:
         vals = mx.where(vals < vals[:, :1] + math.log(sampler.min_p), -mx.inf, vals)
     scaled = vals * (1.0 / temp)
@@ -2249,7 +2252,9 @@ _CANDIDATE_SAMPLE_SOURCE = """
     int id = live ? si[lane] : 0;
     if (TOP_P_ON) {
         float p = live ? exp(x) : 0.0f;
-        if (!(simd_prefix_exclusive_sum(p) < params[0]))
+        float mass_above = simd_prefix_exclusive_sum(p);
+        float cutoff = simd_min(mass_above < params[0] ? x : INFINITY);
+        if (x < cutoff)
             x = -INFINITY;
     }
     float scaled = x * params[1];
@@ -4850,7 +4855,6 @@ def _filter_support(ids, vals, ks, samplers):
         vals = mx.where(col < k_lim, vals, -float("inf"))
     top_ps = [float(getattr(s, "top_p", 0.0) or 0.0) for s in samplers]
     if any(0.0 < p < 1.0 for p in top_ps):
-        probs = mx.exp(vals)
         tp = (
             top_ps[0]
             if len(set(top_ps)) == 1
@@ -4859,7 +4863,7 @@ def _filter_support(ids, vals, ks, samplers):
                 dtype=mx.float32,
             )[:, None, None]
         )
-        vals = mx.where(mx.cumsum(probs, axis=-1) - probs < tp, vals, -float("inf"))
+        vals = filter_top_p_candidates(vals, tp)
     temps = [float(s.temp) for s in samplers]
     inv_temp = (
         1.0 / temps[0]
