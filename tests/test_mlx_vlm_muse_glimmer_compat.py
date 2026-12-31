@@ -395,6 +395,22 @@ def test_fp16_recast_keeps_image_features(applied):
     assert "fp16-recast-lm" in numerics_revision_for_model(model).split(",")
 
 
+def test_text_cache_revision_is_same_with_or_without_vision(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.patches import muse_glimmer_loading as loading
+
+    config = _tiny_config()
+    vision_model = Model(config)
+    text_model = loading.TextOnlyGlimmer(config)
+    for model in (vision_model, text_model):
+        model.set_dtype(mx.bfloat16)
+        cast_bf16_params_to_fp16(model)
+
+    assert numerics_revision_for_model(vision_model) == "fp16-recast-lm"
+    assert numerics_revision_for_model(text_model) == "fp16-recast-lm"
+
+
 def test_centered_rms_norm_preserves_transformers_fp32_order(applied):
     # Ported from mlx-vlm PR #1838 (commit edfb0ef1): the centered scale is
     # applied in FP32 before the single downcast. Casting earlier (the old
