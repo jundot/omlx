@@ -543,6 +543,60 @@ def test_chain_captures_the_verifying_request(monkeypatch):
         ctrl.detach()
 
 
+def test_capture_covers_forward_dispatch(monkeypatch):
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    layers = [SimpleNamespace(self_attn=_StubAttn(128, 4, 32)) for _ in range(4)]
+    target = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    ctrl = FreeLongController(target, layer_idx=2, heads=(0, 1, 2, 3), window=2048)
+    target._omlx_drafter = SimpleNamespace(freelong=ctrl, target_layer_ids=[2])
+    ctrl.start_request("test", 3072)
+    ctrl.append_request("test", mx.zeros((1, 3072, 128), dtype=mx.bfloat16), 0)
+    ctrl.bind_uid("test", 13)
+
+    # A verifier can pad the rows and own its dispatch to the backbone.
+    # It should not need to know how to route retrieval queries.
+    def forward(*args, **kwargs):
+        layers[2].self_attn(mx.ones((1, 8, 128), dtype=mx.bfloat16))
+        return None, None, None, None
+
+    monkeypatch.setattr(bg, "_call_backbone_impl", forward)
+    try:
+        bg._call_backbone_captured(
+            target,
+            mx.array([[5, 4]]),
+            [],
+            n_confirmed=1,
+            capture_layer_ids=[2],
+            uids=[13],
+        )
+        ctrl.record_committed(13, count=2)
+        assert ctrl._by_uid[13].recent_q
+        assert ctrl._by_uid[13].recent_q[-1].shape[2] == 2
+    finally:
+        ctrl.detach()
+
+
+def test_path_layout_never_records_an_unverified_sibling():
+    layers = [SimpleNamespace(self_attn=_StubAttn(128, 4, 32)) for _ in range(4)]
+    target = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    ctrl = FreeLongController(target, layer_idx=2, heads=(0, 1, 2, 3), window=2048)
+    ctrl.start_request("test", 3072)
+    ctrl.append_request("test", mx.zeros((1, 3072, 128), dtype=mx.bfloat16), 0)
+    ctrl.bind_uid("test", 13)
+    try:
+        q = mx.broadcast_to(mx.arange(8)[None, None, :, None], (1, 4, 8, 32))
+        # A path matrix can describe a branch whose second committed token
+        # is row 2. Without its chosen path, only the root is certain.
+        for path, expected in ((None, [0, 1]), (mx.array([[0, 2]]), [0])):
+            layout = SimpleNamespace(requests=1, total=8, path=path)
+            ctrl._pending_q[13] = [(q, layout, 0)]
+            ctrl.record_committed(13, count=2)
+            assert ctrl._by_uid[13].recent_q[-1][0, 0, :, 0].tolist() == expected
+    finally:
+        ctrl.detach()
+
+
 def test_uid_keyed_capture_isolates_boundary_emits_and_copy_all_batches():
     layers = [SimpleNamespace(self_attn=_StubAttn(128, 4, 32)) for _ in range(4)]
     target = SimpleNamespace(model=SimpleNamespace(layers=layers))

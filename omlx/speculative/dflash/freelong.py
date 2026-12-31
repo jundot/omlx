@@ -686,7 +686,7 @@ class FreeLongController:
             return
         entry: mx.array | _DeferredQuery | None = None
         if layout is not None:
-            if hasattr(layout, "parents"):
+            if hasattr(layout, "parents") or getattr(layout, "path", None) is not None:
                 # Tree verify layout: keep only the root anchor (always accepted).
                 entry = mx.contiguous(q_batch[0:1, :, :1, :])
             elif int(layout.requests) == 1:

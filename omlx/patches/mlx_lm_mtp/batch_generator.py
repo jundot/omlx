@@ -2513,6 +2513,28 @@ def _call_backbone_captured(
     Without a capture request this defers to ``_call_backbone`` so the
     plain forward keeps one entry point.
     """
+    # Capture around dispatch so padding, packed rows and other verification
+    # layouts do not have to pass request IDs into each backbone call.
+    if uids is not None and capture_layer_ids:
+        freelong = getattr(_drafter_for(model), "freelong", None)
+        if freelong is not None and freelong.has_active_rows():
+            with freelong.capture_queries(uids=uids, replace=n_confirmed > 0):
+                return _forward_draft_layers(
+                    model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+                )
+    return _forward_draft_layers(
+        model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+    )
+
+
+def _forward_draft_layers(
+    model: Any,
+    inputs: Any,
+    cache: list[Any],
+    n_confirmed: int,
+    capture_layer_ids: list[int] | None,
+    sampled: bool,
+) -> tuple[Any, Any, list | None, list[Any] | None]:
     if not capture_layer_ids:
         if n_confirmed:
             plain = _call_backbone(model, inputs, cache, n_confirmed=n_confirmed)
@@ -2520,7 +2542,7 @@ def _call_backbone_captured(
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
     return _call_backbone_impl(
-        model, inputs, cache, n_confirmed, capture_layer_ids, sampled, uids
+        model, inputs, cache, n_confirmed, capture_layer_ids, sampled
     )
 
 
@@ -2531,7 +2553,6 @@ def _call_backbone_impl(
     n_confirmed: int,
     capture_layer_ids: Optional[List[int]],
     sampled: bool = False,
-    uids: Optional[List[Any]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """Run the backbone with ``return_hidden=True`` and normalise the result.
 
@@ -2576,14 +2597,8 @@ def _call_backbone_impl(
         and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache),
     )
     _set_dspark_target_verify(model, exact_verify)
-    drafter = _drafter_for(model)
-    freelong = getattr(drafter, "freelong", None)
     try:
-        if freelong is not None and freelong.has_active_rows() and uids is not None:
-            with freelong.capture_queries(uids=uids, replace=n_confirmed > 0):
-                result = model(inputs, **kwargs)
-        else:
-            result = model(inputs, **kwargs)
+        result = model(inputs, **kwargs)
     finally:
         if exact_verify:
             _set_dspark_target_verify(model, False)
