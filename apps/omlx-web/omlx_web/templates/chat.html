@@ -2082,7 +2082,7 @@
                         @keydown.enter="onComposerEnter($event)"
                         @input="autoResize($event.target)" @paste="handlePaste($event)"
                         :placeholder="hasAsrSupport() ? window.t('chat.input_placeholder_asr') : (isMobile ? window.t('chat.input_placeholder_mobile') : window.t('chat.input_placeholder'))"
-                        :disabled="!apiKeySet || !currentModel || isCurrentChatStreaming() || hasAsrSupport()" rows="1"
+                        :disabled="!apiKeySet || !currentModel || hasAsrSupport()" rows="1"
                         class="block w-full px-4 pt-3.5 pb-1 bg-transparent resize-none outline-none text-sm max-h-32"
                         style="color: var(--text-primary);"></textarea>
 
@@ -8051,7 +8051,9 @@
                 this.rightSidebarOpen = false;
                 return;
             }
-            if (!this._isTypingTarget(e) && this.isCurrentChatStreaming()) {
+            const composing = e.isComposing || e.keyCode === 229;
+            const canStop = e.target === this.$refs.messageInput ? !composing : !this._isTypingTarget(e);
+            if (canStop && this.isCurrentChatStreaming()) {
                 this.stopStreaming();
             }
             return;
