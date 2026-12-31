@@ -79,27 +79,125 @@ def test_syntax_colours_contrast_with_the_code_background(mode):
         assert _contrast_ratio(colour, code_bg) >= 4.3, token
 
 
-# docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg
-# 16/18, xl/2xl 20/24, and it names one arbitrary value — the serving stat
-# figures at `lg:text-[32px]`. Everything else must name a step.
-ALLOWED_ARBITRARY_SIZES = frozenset({"32px"})
-ARBITRARY_SIZE = re.compile(r"text-\[(\d+(?:\.\d+)?px)\]")
+SCALES = {
+    r"text-(?:\[.*|caption|xs|sm|base|lg|xl|\dxl)": r"text-(?:caption|xs|sm|base|lg|2xl)",
+    r"font-(?:thin|extralight|light|normal|medium|semibold|bold|extrabold|black)": (
+        r"font-(?:normal|medium|semibold)"
+    ),
+    r"leading-.*": r"(?!)",
+    r"tracking-(?!\[).*": r"tracking-(?:tight|wider)",
+    r"text-(?:neutral|gray|slate|zinc|stone)-\d+": r"text-neutral-(?:500|600|900)",
+    r"rounded(?:-.*)?": r"rounded(?:-[tblr]{1,2})?(?:-(?:lg|xl|2xl|full))?",
+    r"-?gap-.*": r"gap(?:-[xy])?-(?:0|0\.5|1|1\.5|2|3|4|6|8)",
+    r"opacity-.*": r"opacity-(?:0|50|100)",
+    r"shadow(?:-.*)?": r"shadow-(?:sm|lg|2xl)",
+    r"duration-.*": r"duration-300",
+    r"transition(?:-.*)?": r"transition-(?:colors|transform|opacity|\[width\])",
+    r"animate-.*": r"animate-(?:spin|pulse|ping)",
+    r"(?:bg|text|border)-(?:orange|yellow|lime|emerald|teal|cyan|sky|indigo|violet"
+    r"|purple|fuchsia|pink|rose)-.*": r"(?!)",
+}
+CLASS_VALUE = re.compile(r"(?<![\w-])(?::?class|x-transition:[\w-]+)=\"([^\"]*)\"")
+CLASS_NAME = re.compile(r"(?<![\w.$-])(?:[a-z-]+:)*(-?[a-z][\w.\[\]%-]*)")
 
 
-def test_no_font_size_outside_the_ramp():
+def _off_scale(source: str) -> list[str]:
+    names = {
+        name
+        for value in CLASS_VALUE.findall(source)
+        for name in CLASS_NAME.findall(value)
+    }
+    return sorted(
+        name
+        for name in names
+        for family, steps in SCALES.items()
+        if re.fullmatch(family, name) and not re.fullmatch(steps, name)
+    )
+
+
+def test_templates_stay_on_the_scales():
+    stray = {
+        str(page.relative_to(ROOT)): names
+        for page in PAGES
+        if page.suffix == ".html"
+        and (names := _off_scale(page.read_text(encoding="utf-8")))
+    }
+    assert not stray, stray
+
+
+@pytest.mark.parametrize(
+    "stray",
+    ["text-[11px]", "font-bold", "leading-relaxed", "text-neutral-400", "rounded-md"]
+    + ["gap-2.5", "disabled:opacity-40", "duration-500", "transition-all"]
+    + ["shadow-md", "bg-purple-50", "animate-fade-in-up"],
+)
+def test_a_class_off_the_scales_is_reported(stray):
+    assert _off_scale(f'<p class="flex {stray}">') == [stray.split(":")[-1]]
+
+
+CONTROL = re.compile(
+    r"<(button|select|textarea|input)\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>"
+)
+COMPONENTS = {
+    "btn",
+    "icon-btn",
+    "segmented__item",
+    "switch",
+    "field",
+    "radio",
+    "option",
+    "menu__item",
+    "text-link",
+    "hint",
+    "card__head",
+    "eyebrow",
+    "settings-rail__item",
+    "dash-block-remove",
+    "log-action",
+    "response-tab",
+    "response-tab-delete",
+    "composer-pill",
+    "composer-icon-btn",
+    "composer-menu-item",
+    "image-modal-close",
+    "theme-hex-input",
+    "inline-edit-textarea",
+    "composer-input",
+    "console",
+    "disclosure",
+}
+
+
+def test_controls_use_a_shared_component():
     stray = []
     for page in PAGES:
-        source = page.read_text(encoding="utf-8")
-        for match in ARBITRARY_SIZE.finditer(source):
-            if match.group(1) not in ALLOWED_ARBITRARY_SIZES:
-                stray.append(f"{page.relative_to(ROOT)}: text-[{match.group(1)}]")
-    assert not stray, "name a step of the ramp instead:\n" + "\n".join(stray)
+        if page.suffix != ".html":
+            continue
+        for tag, attrs in CONTROL.findall(page.read_text(encoding="utf-8")):
+            value = re.search(r"(?<![\w:-])class=\"([^\"]*)\"", attrs)
+            names = value.group(1).split() if value else []
+            native = re.search(r"type=\"(?:checkbox|radio|range|color|file)\"", attrs)
+            if native or "{{" in " ".join(names) or COMPONENTS & set(names):
+                continue
+            stray.append(f"{page.relative_to(ROOT)}: <{tag}> {' '.join(names)[:90]}")
+    assert not stray, "\n".join(stray)
+
+
+def test_no_component_is_compiled_as_important():
+    source = (ROOT / "src/input.css").read_text(encoding="utf-8")
+    components = set(re.findall(r"\.([a-z][\w-]*)", source))
+    assert not components & set(re.findall(r"\.\\!([a-z][\w-]*)", TAILWIND))
+
+
+def test_dashboard_methods_have_unique_names():
+    source = (ROOT / "omlx_web/static/js/dashboard.js").read_text(encoding="utf-8")
+    names = re.findall(r"^ {12}(?:async )?(\w+)\([^)]*\) \{$", source, re.MULTILINE)
+    assert len(names) > 300
+    assert sorted(names) == sorted(set(names))
 
 
 def test_the_step_below_xs_reaches_the_compiled_stylesheet():
-    # `caption` comes from theme.extend.fontSize, so a config change that drops
-    # it would silently leave the 10px labels at the browser default.
-    assert ".text-caption{font-size:10px}" in TAILWIND
+    assert ".text-caption{font-size:10px;line-height:1rem}" in TAILWIND
 
 
 class _SwallowedTagParser(HTMLParser):
@@ -125,7 +223,7 @@ def test_start_tags_close_before_the_next_element():
     assert not broken, "\n".join(broken)
 
 
-SWITCH = re.compile(r"<button\b[^>]*\bw-11 h-6\b[^>]*>", re.DOTALL)
+SWITCH = re.compile(r"<button\b[^>]*\bclass=\"switch\b[^>]*>", re.DOTALL)
 DTYPE = re.compile(r"<button\b[^>]*\boqDtype\b[^>]*>", re.DOTALL)
 
 

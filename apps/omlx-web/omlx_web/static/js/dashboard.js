@@ -537,7 +537,6 @@
             updateAvailable: false,
             latestVersion: null,
             releaseUrl: null,
-            versionHover: false,
             _updateCheckTimer: null,
 
             // HF Downloader state
@@ -729,7 +728,6 @@
             benchShowMetrics: false,
             benchShowText: false,
             benchCopied: false,
-            benchTip: null,
             benchDeviceInfo: null,
             benchUploadResults: [],
             benchUploadDone: null,
@@ -2106,30 +2104,6 @@
                 } finally {
                     this.refreshingPresets = false;
                 }
-            },
-
-            // Floating tooltip shared by preset/profile pills (position:fixed escapes
-            // the scroll container's overflow clipping, unlike absolute+group-hover).
-            tip: { visible: false, text: '', x: 0, y: 0 },
-
-            showTip(el, text) {
-                if (!text) return;
-                // A tooltip must share the dialog's top layer to remain visible.
-                const tooltip = this.$refs.floatingTooltip;
-                const container = el.closest('dialog') || this.$root;
-                if (tooltip.parentElement !== container) {
-                    Alpine.mutateDom(() => container.appendChild(tooltip));
-                }
-                const rect = el.getBoundingClientRect();
-                this.tip = {
-                    visible: true,
-                    text: text,
-                    x: rect.left + rect.width / 2,
-                    y: rect.bottom + 6,
-                };
-            },
-            hideTip() {
-                this.tip.visible = false;
             },
 
             isDiffusionModel(model) {
@@ -5476,11 +5450,14 @@
                 return Math.max(0, Math.round(bytes)) + ' B';
             },
 
+            formatTokenSpeed(value, digits = 1) {
+                return Number(value).toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits }) + ' tok/s';
+            },
             formatTokenCount(n) {
                 const compact = window.omlxCount?.eastAsian?.(n);
                 if (compact != null) return compact;
                 if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
-                if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+                if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
                 return String(n);
             },
 
@@ -5514,10 +5491,10 @@
             },
 
             activityDotClass(seconds) {
-                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-400 animate-pulse';
-                if (seconds < 15) return 'bg-green-400 animate-pulse';
-                if (seconds < 30) return 'bg-amber-400 animate-pulse';
-                return 'bg-red-400';
+                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-500 animate-pulse';
+                if (seconds < 15) return 'bg-green-500 animate-pulse';
+                if (seconds < 30) return 'bg-amber-500 animate-pulse';
+                return 'bg-red-500';
             },
 
             get runtimeHotCachePercent() {
@@ -7613,7 +7590,7 @@
                                 ? 'settings.resource.guard_tier.breakdown_custom_kernel_limit'
                                 : 'settings.resource.guard_tier.breakdown_custom'
                         )
-                        .replace('{custom_gb}', bold(custom))
+                        .replace('{custom_gb}', `<strong>${(custom / GB).toFixed(1)}</strong>`)
                         .replace('{ceiling}', bold(ceiling));
                 }
 
@@ -8652,7 +8629,7 @@
                 const pct = Math.round(task.progress || 0);
                 const dlGB = (task.downloaded_size / (1024 ** 3)).toFixed(1);
                 const totalGB = (task.total_size / (1024 ** 3)).toFixed(1);
-                const base = `${pct}% \u00b7 ${dlGB} GB / ${totalGB} GB \u00b7 ${this.formatSpeed(task)}`;
+                const base = `${pct}% \u00b7 ${dlGB} GB / ${totalGB} GB` + (task.speed_bps ? ` \u00b7 ${this.formatSpeed(task)}` : '');
                 const eta = this.formatEta(task.eta_seconds);
                 return eta ? `${base} \u00b7 ${eta}` : base;
             },
@@ -9315,9 +9292,9 @@
             // Roomy, getting full, tight.
             recMemoryBarClass(item) {
                 const share = this.recMemoryShare(item);
-                if (share >= 85) return 'bg-red-400';
-                if (share >= 60) return 'bg-orange-300';
-                return 'bg-emerald-400';
+                if (share >= 85) return 'bg-red-500';
+                if (share >= 60) return 'bg-amber-500';
+                return 'bg-green-500';
             },
 
             recSpeedVs(item) {
@@ -9404,8 +9381,8 @@
                 const memory = this.recommendations.memory;
                 const now = memory.scenarios.now;
                 return [
-                    { key: 'usable', bytes: now.usable_bytes, cls: 'bg-emerald-500', label: 'models.recommend.bar.usable' },
-                    { key: 'headroom', bytes: now.ceiling_bytes - now.usable_bytes, cls: 'bg-emerald-500/30', label: 'models.recommend.bar.headroom' },
+                    { key: 'usable', bytes: now.usable_bytes, cls: 'bg-green-500', label: 'models.recommend.bar.usable' },
+                    { key: 'headroom', bytes: now.ceiling_bytes - now.usable_bytes, cls: 'bg-green-500/30', label: 'models.recommend.bar.headroom' },
                     { key: 'gpu', bytes: memory.static_ceiling_bytes - now.ceiling_bytes, cls: 'bg-amber-500/40', label: 'models.recommend.bar.gpu_limit' },
                     // A custom memory guard ceiling below what the tier reserve allows.
                     { key: 'custom', bytes: memory.total_bytes - memory.reserve_bytes - memory.static_ceiling_bytes, cls: 'bg-neutral-200', label: 'models.recommend.bar.custom_limit' },

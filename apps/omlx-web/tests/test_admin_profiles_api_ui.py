@@ -2,6 +2,7 @@
 """Dashboard wiring for model profiles and settings snapshot actions."""
 
 import json
+import re
 from pathlib import Path
 
 
@@ -12,7 +13,7 @@ def test_dashboard_profile_ui_round_trips_expose_as_model_flag():
         root / "omlx_web/templates/dashboard/_modal_model_settings.html"
     ).read_text()
     settings_html = (root / "omlx_web/templates/dashboard/_settings.html").read_text()
-    dashboard_html = (root / "omlx_web/templates/dashboard.html").read_text()
+    tailwind = (root / "omlx_web/static/css/tailwind.css").read_text()
     en = (root / "omlx_web/i18n/en.json").read_text()
 
     # api_name is the exposed model ID suffix, so it's validated as a
@@ -51,7 +52,7 @@ def test_dashboard_profile_ui_round_trips_expose_as_model_flag():
     )
     assert 'x-text="model.settings.active_profile_name"' not in settings_html
     assert "profileTooltip" in js
-    assert "whitespace-pre-line" in dashboard_html
+    assert re.search(r"\.tooltip\{[^}]*white-space:pre-line", tailwind)
     assert "modal.model_settings.profiles.expose_as_model" in html
     assert "modal.model_settings.profiles.exposed_as" in en
     assert "modal.model_settings.profiles.expose_engine_fields_hint" in en

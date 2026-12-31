@@ -1715,7 +1715,7 @@ def test_strategy_picker_renders_between_models_and_roles():
     assert "recommendedStrategy() === option.key" in picker
     # Disabled options explain themselves.
     assert ':disabled="option.disabled"' in picker
-    assert ':title="option.disabledReason"' in picker
+    assert ':data-tip="option.disabledReason"' in picker
 
 
 def test_persistent_prompt_cache_defaults_on_and_can_be_disabled():
@@ -2141,7 +2141,7 @@ process.stdout.write(JSON.stringify({
     assert "STUB" not in javascript
     assert "row.status === 'warn'" in template
     assert "triangle-alert" in template
-    assert "text-amber-800 bg-amber-50 border border-amber-200" in template
+    assert "text-amber-700 bg-amber-50 border border-amber-200" in template
 
 
 def test_peer_runtime_warning_is_amber_and_does_not_block_planning():
@@ -2177,7 +2177,7 @@ def test_split_bar_has_a_tensor_variant_and_width_transitions():
     assert "data-cluster-split-bar-tensor" in template
     assert "planIsTensor()" in template
     assert "tensorShareLabel()" in template
-    assert template.count("transition-[width] duration-700 ease-out") >= 2
+    assert template.count("transition-[width] duration-300") >= 2
     # The contiguous-range bar is untouched for pipeline plans.
     assert "assignment.layer_count / Math.max(planTotalLayers(), 1)" in template
     # planIsTensor keys off the plan payload, not the picker.
