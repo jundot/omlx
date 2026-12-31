@@ -24,6 +24,8 @@ final class ServerScreenVM {
     /// auto-apply rows rather than the Apply button.
     var usageHistoryEnabled: Bool = true
     var saveLogsToDisk: Bool = true
+    /// Live switch for per-client attribution; off by default.
+    var usageByClientEnabled: Bool = false
     private(set) var hasPendingDefaults = false
     @ObservationIgnored
     private var restoreBeforeReset: (() -> Void)?
@@ -87,6 +89,7 @@ final class ServerScreenVM {
             hfCacheEnabled: hfCacheEnabled,
             usageHistoryEnabled: usageHistoryEnabled,
             saveLogsToDisk: saveLogsToDisk,
+            usageByClientEnabled: usageByClientEnabled,
             samplingContextText: samplingContextText,
             samplingMaxTokensText: samplingMaxTokensText,
             samplingTemperatureText: samplingTemperatureText,
@@ -110,6 +113,7 @@ final class ServerScreenVM {
                 self.hfCacheEnabled = previous.hfCacheEnabled
                 self.usageHistoryEnabled = previous.usageHistoryEnabled
                 self.saveLogsToDisk = previous.saveLogsToDisk
+                self.usageByClientEnabled = previous.usageByClientEnabled
                 self.samplingContextText = previous.samplingContextText
                 self.samplingMaxTokensText = previous.samplingMaxTokensText
                 self.samplingTemperatureText = previous.samplingTemperatureText
@@ -129,6 +133,7 @@ final class ServerScreenVM {
             self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
             self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
+            self.usageByClientEnabled = dto.usage?.usageByClient ?? false
             if let s = dto.sampling {
                 self.samplingContextText = String(s.maxContextWindow)
                 self.samplingMaxTokensText = String(s.maxTokens)
@@ -183,6 +188,7 @@ final class ServerScreenVM {
             self.hfTokenSet = dto.huggingface?.tokenSet ?? false
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
             self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
+            self.usageByClientEnabled = dto.usage?.usageByClient ?? false
             if let s = dto.sampling {
                 self.samplingContextText = String(s.maxContextWindow)
                 self.samplingMaxTokensText = String(s.maxTokens)
@@ -259,6 +265,7 @@ final class ServerScreenVM {
             patch.autoStartOnLaunch = autoStartOnLaunch
             patch.usageHistory = usageHistoryEnabled
             patch.saveLogsToDisk = saveLogsToDisk
+            patch.usageByClient = usageByClientEnabled
         }
 
         if t(portText) != baselinePortText {
@@ -727,6 +734,10 @@ final class ServerScreenVM {
 
     func saveSaveLogsToDisk() {
         Task { await commit(GlobalSettingsPatch(saveLogsToDisk: saveLogsToDisk)) }
+    }
+
+    func saveUsageByClient() {
+        Task { await commit(GlobalSettingsPatch(usageByClient: usageByClientEnabled)) }
     }
 
     func saveAutoStartOnLaunch(services: AppServices) {
