@@ -1229,14 +1229,18 @@ def test_int8_prefill_preserves_causal_prefix_at_switch_and_partial_block(applie
     assert mx.array_equal(full[:, :, :-cut], short).item()
     resumed = run(q[:, :, -cut:], k, v)
     assert mx.array_equal(full[:, :, -cut:], resumed).item()
-    for start in (0, lead, lead + 7):
-        for length in (2, 8, 63, 64, 127, 128, 129):
+    for start in (0, lead, lead + 7, lead + 15, lead + 63):
+        for length in (2, 8, 63, 64, 127, 128, 129, 256, 257):
             stop = start + length
-            if stop <= lead:
+            if stop <= lead or stop > rows:
                 continue
             n = end - rows + stop
             part = run(q[:, :, start:stop], k[:, :, :n], v[:, :, :n])
             assert mx.array_equal(full[:, :, start:stop], part).item(), (start, length)
+
+    interleaved = mx.stack([k, v], axis=-1)
+    strided = run(q[:, :, -cut:], interleaved[..., 0], interleaved[..., 1])
+    assert mx.array_equal(resumed, strided).item()
 
     def replace_tail(x):
         return mx.concatenate([x[:, :, :-cut], -3 * x[:, :, -cut:]], axis=2)

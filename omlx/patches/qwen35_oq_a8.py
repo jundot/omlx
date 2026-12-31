@@ -141,6 +141,7 @@ def _layout_for_bits(bits: int) -> int:
 # window per row and prefers a smaller tile.
 _DEFAULT_VARIANT_Q4 = 806
 _DEFAULT_VARIANT_Q5 = 800
+_GLIMMER_Q6_TAIL = 806  # 32 rows with the same 64-column tile as variant 800.
 
 _VARIANT_MIN = 800
 
@@ -334,6 +335,7 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
     from omlx.custom_kernels.quant_matmul import fast
 
     weight, scales, biases = _prepared_weights(linear)
+    glimmer_q6 = plan.bits == 6 and a8_continuation.get() is not None
     return fast.oq_a8_qmm_t(
         stage.qa,
         stage.sa,
@@ -343,7 +345,7 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
         biases,
         plan.bits,
         plan.act_mode,
-        plan.variant,
+        _GLIMMER_Q6_TAIL if glimmer_q6 and stage.qa.shape[-2] <= 32 else plan.variant,
         packed=plan.packed,
     )
 

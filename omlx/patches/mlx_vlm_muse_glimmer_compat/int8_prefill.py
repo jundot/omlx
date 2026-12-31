@@ -56,11 +56,16 @@ _PACK = """
     int b = int(threadgroup_position_in_grid.x);
     int h = b / (int(X_shape[2]) / BK);
     int start = b * BK * D;
+    int first = b * BK - h * int(X_shape[2]);
+    auto keys = X + h * X_strides[1] + first * X_strides[2];
+    auto vals = Y + h * Y_strides[1] + first * Y_strides[2];
     int lane = int(thread_index_in_simdgroup);
     int col = lane * 4;
     float4 mean = *((const device float4*)(KM + h * D + col));
     for (int j = int(simdgroup_index_in_threadgroup); j < BK; j += 4) {
-        float4 k = float4(*((const device bfloat4*)(X + start + j * D + col))) - mean;
+        float4 k;
+        for (int u = 0; u < 4; ++u)
+            k[u] = float(keys[j * X_strides[2] + (col + u) * X_strides[3]]) - mean[u];
         k = rotate_qk_128(k, lane);
         float4 a = abs(k);
         float sk = max(simd_max(max(max(a.x, a.y), max(a.z, a.w))) / 127.0f, 1.0e-20f);
@@ -72,7 +77,7 @@ _PACK = """
     float v[BK], peak = 0.0f;
     #pragma clang loop unroll(full)
     for (int j = 0; j < BK; ++j) {
-        v[j] = float(Y[start + j * D + c]) - VM[h * D + c];
+        v[j] = float(vals[j * Y_strides[2] + c * Y_strides[3]]) - VM[h * D + c];
         peak = max(peak, abs(v[j]));
     }
     float sv = max(peak / 127.0f, 1.0e-20f);
@@ -161,6 +166,16 @@ _STEP = """
     }
 """
 
+_MERGE = """
+    inline float2 merge_window(thread float2 &state, float2 next) {
+        if (next.x == -INFINITY) return float2(1, 0);
+        float high = max(state.x, next.x);
+        float2 weights = fast::exp2(float2(state.x, next.x) - high);
+        state = float2(high, state.y * weights.x + next.y * weights.y);
+        return weights;
+    }
+"""
+
 _HISTORY = """
     using namespace mpp::tensor_ops;
     #define U OMLX_NAX_UNROLL
@@ -182,8 +197,9 @@ _HISTORY = """
     short2 xy = omlx_nax::BaseNAXFrag::get_coord();
     int x = xy.x, y = xy.y, sg = simdgroup_index_in_threadgroup;
     int M = int(Q_shape[2]);
-    int off = Offset[0];
-    int lo = Offset[1];
+    int off = Pos[0];
+    int part = int(threadgroup_position_in_grid.y);
+    int lo = Pos[1] + part * SPAN;
 
     int gid = int(threadgroup_position_in_grid.x);
     int nx = M / BQ;
@@ -211,34 +227,21 @@ _HISTORY = """
     }
 
     U for (int i = 0; i < R; ++i) {
-        int row = h * M + first + y + i * 8;
+        int row = (part * Q_shape[1] + h) * M + first + y + i * 8;
         mass[i] += simd_shuffle_xor(mass[i], ushort(1));
         mass[i] += simd_shuffle_xor(mass[i], ushort(8));
-        // Running FP32 online-softmax merge across windows, including empty slices.
-        float old_weight = 0.0f, new_weight = 1.0f;
-        if (lo > 0) {
+        float2 state = float2(top[i], mass[i]);
+        float2 weights;
+        if (Pos[1] > 0) {
             float2 prev = ((const device float2*)State)[row];
-            if (top[i] > -INFINITY) {
-                float peak = max(prev.x, top[i]);
-                old_weight = fast::exp2(prev.x - peak);
-                new_weight = fast::exp2(top[i] - peak);
-                top[i] = peak;
-                mass[i] = prev.y * old_weight + mass[i] * new_weight;
-            } else {
-                old_weight = 1.0f;
-                new_weight = 0.0f;
-                top[i] = prev.x;
-                mass[i] = prev.y;
-            }
+            weights = merge_window(prev, state);
+            state = prev;
         }
-        if (!x) {
-            Stats[2 * row] = top[i];
-            Stats[2 * row + 1] = mass[i];
-        }
+        if (!x) ((device float2*)Stats)[row] = state;
         U for (int l = 0; l < D / 16; ++l) U for (int u = 0; u < 4; ++u) {
             int z = l * 16 + x + u;
             float val = float(acc[i][l][u]);
-            if (lo > 0) val = Previous[row * D + z] * old_weight + val * new_weight;
+            if (Pos[1] > 0) val = Prev[row * D + z] * weights.x + val * weights.y;
             O[row * D + z] = val;
         }
     }
@@ -256,9 +259,9 @@ _DIAGONAL = """
     const int head = (group / (m / 16)) * 4 + simdgroup_index_in_threadgroup;
     const int g = head / GQA;
     const int first = group % (m / 16) * 16;
-    const int pos = Offset[0] + first;
+    const int pos = Pos[0] + first;
     const int block = (pos / 64) * 64;
-    const int local = block - (Offset[0] / 64) * 64;
+    const int local = block - (Pos[0] / 64) * 64;
     const float scale = Scale[0];
     const short2 xy = F::get_coord();
     const auto q = Q + (head * m + first) * D;
@@ -282,14 +285,26 @@ _DIAGONAL = """
 
     Tile p[4];
     float inv[2], hist[2], bias[2];
+    float4 partial[2][D / 16];
     U for (int i = 0; i < 2; ++i) {
         const int row = first + xy.y + i * 8;
-        const int idx = head * m + row;
+        const int stride = Stats_shape[2];
+        const int idx = head * stride + clamp(row - int(Pos[2]), 0, stride - 1);
         const int limit = pos - block + xy.y + i * 8;
         shift[i] += simd_shuffle_xor(shift[i], ushort(1));
         shift[i] += simd_shuffle_xor(shift[i], ushort(8));
+        const auto numerator = (const device float4*)(Hist + idx * D + xy.x);
+        float2 state = ((const device float2*)Stats)[idx];
+        U for (int j = 0; j < D / 16; ++j) partial[i][j] = numerator[j * 4];
+        for (int part = 1; part < Stats_shape[0]; ++part) {
+            int delta = part * Q_shape[1] * stride;
+            float2 next = ((const device float2*)Stats)[idx + delta];
+            float2 w = merge_window(state, next);
+            U for (int j = 0; j < D / 16; ++j)
+                partial[i][j] = partial[i][j] * w.x + numerator[delta * (D / 4) + j * 4] * w.y;
+        }
         // Undo the constant score shift for the centered historical keys.
-        const float past = Stats[2 * idx] + shift[i] * scale;
+        const float past = state.x + shift[i] * scale;
         float peak = past;
         U for (int j = 0; j < 4; ++j) U for (int c = 0; c < 4; ++c) {
             const int z = 4 * i + c;
@@ -309,7 +324,7 @@ _DIAGONAL = """
         sum += simd_shuffle_xor(sum, ushort(1));
         sum += simd_shuffle_xor(sum, ushort(8));
         hist[i] = fast::exp2(past - peak);
-        bias[i] = hist[i] * Stats[2 * idx + 1];
+        bias[i] = hist[i] * state.y;
         // Only the history numerator was divided by the 64-key block width.
         hist[i] *= 64.0f;
         inv[i] = 1.0f / (bias[i] + sum);
@@ -327,7 +342,7 @@ _DIAGONAL = """
             U for (int c = 0; c < 4; ++c) {
                 int col = d + j * 16 + xy.x + c;
                 float val = out[j][i * 4 + c];
-                val += History[row * D + col] * hist[i] + VM[g * D + col] * bias[i];
+                val += partial[i][d / 16 + j][c] * hist[i] + VM[g * D + col] * bias[i];
                 O[row * D + col] = bfloat(val * inv[i]);
             }
         }
@@ -351,39 +366,20 @@ def _kernels():
             output_names=["K", "KS", "V", "VS"],
             header=_ROTATE,
             source=_PACK,
+            ensure_row_contiguous=False,
         ),
         mx.fast.metal_kernel(
             name="glimmer_int8_history",
-            input_names=[
-                "Q",
-                "QS",
-                "K",
-                "KS",
-                "V",
-                "VS",
-                "Offset",
-                "Previous",
-                "State",
-            ],
+            input_names=["Q", "QS", "K", "KS", "V", "VS", "Pos", "Prev", "State"],
             output_names=["O", "Stats"],
-            header=NAX_TILE_HEADER,
+            header=NAX_TILE_HEADER + _MERGE,
             source=_HISTORY,
         ),
         mx.fast.metal_kernel(
             name="glimmer_bf16_diagonal",
-            input_names=[
-                "Q",
-                "K",
-                "V",
-                "KM",
-                "VM",
-                "History",
-                "Stats",
-                "Offset",
-                "Scale",
-            ],
+            input_names=["Q", "K", "V", "KM", "VM", "Hist", "Stats", "Pos", "Scale"],
             output_names=["O"],
-            header=NAX_TILE_HEADER,
+            header=NAX_TILE_HEADER + _MERGE,
             source=_DIAGONAL,
         ),
     )
@@ -401,12 +397,17 @@ def attend(q, k, v, scale):
     if left or right:
         q = mx.pad(q, [(0, 0), (0, 0), (left, right), (0, 0)])
     factor = mx.array([_LOG2E * scale], mx.float32)
+    # Two heads can share a history tile when every row sees the same completed blocks.
+    pair = rows <= 8 and offset % _BK + rows <= _BK
+    per_head = 8 if pair else q.shape[2]
+    skip = min(left, q.shape[2] - per_head)
+    x = q[:, :, skip : skip + per_head].reshape(1, heads // 2, _BQ, _D) if pair else q
     codes, scales = query(
-        inputs=[q, factor],
+        inputs=[x, factor],
         template=[("D", _D)],
-        grid=(heads * q.shape[2] * 32, 1, 1),
+        grid=(x.size // _D * 32, 1, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[q.shape, q.shape[:-1]],
+        output_shapes=[x.shape, x.shape[:-1]],
         output_dtypes=[mx.int8, mx.float32],
     )
     blocks = (n - 1) // _BK
@@ -421,18 +422,20 @@ def attend(q, k, v, scale):
         output_shapes=[(kv_heads, blocks, d) for d in (_BK * _D, _BK, _BK * _D, _D)],
         output_dtypes=[mx.int8, mx.float32, mx.int8, mx.float16],
     )
-    grid = (q.shape[2] // _BQ * heads * 32, 1, 1)
-    tile = [("GQA", heads // kv_heads), ("D", _D)]
-    # The first window does not read the carry inputs. Later windows merge in FP32.
+    windows = (end + _SPAN - 1) // _SPAN
+    # Short tails have too few query tiles to occupy the GPU. Split only the
+    # work, keeping the FP32 merge order and bounding the numerator buffer.
+    parts = windows if q.shape[2] <= 256 and windows * q.size * 4 <= (128 << 20) else 1
+    shape = (parts, heads, per_head, _D)
     values, stats = km, vm
-    for lo in range(0, end, _SPAN):
-        position = mx.array([offset - left, lo], mx.int32)
+    for lo in range(0, end, _SPAN * parts):
+        position = mx.array([offset - left, lo, skip], mx.int32)
         values, stats = history(
             inputs=[codes, scales, *packed, position, values, stats],
-            template=[("SPAN", _SPAN), *tile],
-            grid=grid,
+            template=[("SPAN", _SPAN), ("GQA", x.shape[1] // kv_heads), ("D", _D)],
+            grid=(x.size // (_D * _BQ) * 32, parts, 1),
             threadgroup=(128, 1, 1),
-            output_shapes=[q.shape, (*q.shape[:-1], 2)],
+            output_shapes=[shape, (*shape[:-1], 2)],
             output_dtypes=[mx.float32, mx.float32],
         )
 
@@ -442,19 +445,9 @@ def attend(q, k, v, scale):
         pad = [(0, 0), (0, 0), (0, -n % _BK), (0, 0)]
         keys, vals = mx.pad(keys, pad), mx.pad(vals, pad)
     result = diagonal(
-        inputs=[
-            q,
-            keys,
-            vals,
-            km,
-            vm,
-            values,
-            stats,
-            mx.array([offset - left], mx.int32),
-            factor,
-        ],
-        template=tile,
-        grid=grid,
+        inputs=[q, keys, vals, km, vm, values, stats, position, factor],
+        template=[("GQA", heads // kv_heads), ("D", _D)],
+        grid=(q.size // (_D * _BQ) * 32, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[q.shape],
         output_dtypes=[mx.bfloat16],
@@ -504,7 +497,7 @@ a8_continuation = ContextVar("glimmer_a8_continuation", default=None)
 def prefill_window(attn, x, cache, mask):
     """Keep an opted-in model's A8 projections consistent across long prompt tails."""
     rows = x.shape[1]
-    if not attn.glimmer_int8_prefill or rows <= 1 or cache is None:
+    if not attn.glimmer_int8_prefill or cache is None or not _is_prefill(rows):
         yield
         return
     config = getattr(attn, "_omlx_oq_a8_config", None)
@@ -520,7 +513,6 @@ def prefill_window(attn, x, cache, mask):
         or not isinstance(keys, mx.array)
         or keys.dtype != x.dtype
         or not _causal(mask, offset + rows)
-        or not _is_prefill(rows)
     ):
         yield
         return
