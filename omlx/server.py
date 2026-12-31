@@ -48,6 +48,7 @@ import json
 import logging
 import math
 import os
+import resource
 import shutil
 import time
 import uuid
@@ -10891,6 +10892,11 @@ async def init_mcp(config_path: str):
 
 def main():
     """Run the server (use omlx CLI instead)."""
+    # Long quantization runs hold hundreds of shard, cache and block files;
+    # the launchd soft limit of 256 fds aborts mid-write before that.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < hard:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     parser = argparse.ArgumentParser(
         description="oMLX multi-model serving for Apple Silicon",
         formatter_class=argparse.RawDescriptionHelpFormatter,
