@@ -491,7 +491,8 @@ class ExpertCache:
         index = mx.array(slots, dtype=mx.int32)
 
         def rows(a: mx.array) -> mx.array:
-            if n == capacity and not in_place:
+            if n == capacity:
+                # Full-slice assignment aliases a in MLX 0.33, pinning the old buffer.
                 return mx.take(a, index, axis=0)
             out = mx.zeros((capacity,) + a.shape[1:], dtype=a.dtype)
             if n:
