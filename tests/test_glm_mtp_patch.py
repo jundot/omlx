@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the GLM-5.2 (glm_moe_dsa) native MTP patch."""
 
+import importlib
+import logging
 import sys
 
 import mlx.core as mx
 import mlx.utils as mu
+import mlx_lm.models as models_pkg
 import pytest
 from test_glm_moe_dsa_patch import _glm_generate_patch_installed
 
+from omlx.patches import glm_moe_dsa as glm_base_patch
 from omlx.patches.glm_moe_dsa import apply_glm_moe_dsa_patch
-from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, set_mtp_active
+from omlx.patches.mlx_lm_mtp import (
+    apply_mlx_lm_mtp_patch,
+    glm_moe_dsa_model,
+    set_mtp_active,
+)
 
 
 @pytest.fixture(scope="module")
@@ -610,3 +618,49 @@ class TestSmallLRouting:
             assert idx is not None and idx.shape[2] == L and prefix == 0
             diff = float(mx.abs(legacy - gathered).max())
             assert diff < 2e-5, f"L={L}: {diff}"
+
+
+def test_apply_skips_stock_glm_moe_dsa_module(monkeypatch, caplog, mtp_active):
+    vendored_name = "omlx.patches.glm_moe_dsa.glm_moe_dsa_model"
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.glm_moe_dsa", None)
+    del sys.modules["mlx_lm.models.glm_moe_dsa"]
+    monkeypatch.setitem(sys.modules, vendored_name, None)
+    del sys.modules[vendored_name]
+    monkeypatch.setitem(vars(glm_base_patch), "glm_moe_dsa_model", None)
+    delattr(glm_base_patch, "glm_moe_dsa_model")
+    monkeypatch.setitem(vars(models_pkg), "glm_moe_dsa", None)
+    delattr(models_pkg, "glm_moe_dsa")
+
+    stock_glm = importlib.import_module("mlx_lm.models.glm_moe_dsa")
+    assert not getattr(stock_glm, "_OMLX_GLM_DSA_OPTIMIZED", False)
+    assert hasattr(stock_glm, "Model")
+    orig_from_dict = stock_glm.ModelArgs.from_dict.__func__
+
+    with caplog.at_level(logging.WARNING, logger=glm_moe_dsa_model.__name__):
+        assert glm_moe_dsa_model.apply() is False
+        assert apply_mlx_lm_mtp_patch() is True
+
+    assert stock_glm.ModelArgs.from_dict.__func__ is orig_from_dict
+    assert "_omlx_mtp_args_patched" not in stock_glm.ModelArgs.__dict__
+    expected_msg = (
+        "mlx_lm.models.glm_moe_dsa is not oMLX's patched module; "
+        "skipping GLM-5.2 MTP patch"
+    )
+    assert [
+        (r.name, r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.name == glm_moe_dsa_model.__name__
+    ] == [
+        (glm_moe_dsa_model.__name__, logging.WARNING, expected_msg),
+        (glm_moe_dsa_model.__name__, logging.WARNING, expected_msg),
+    ]
+
+    monkeypatch.setattr(glm_base_patch, "_APPLIED", False)
+    with _glm_generate_patch_installed():
+        assert apply_glm_moe_dsa_patch() is True
+    assert apply_mlx_lm_mtp_patch() is True
+    patched_glm = sys.modules["mlx_lm.models.glm_moe_dsa"]
+    assert getattr(patched_glm, "_OMLX_GLM_DSA_OPTIMIZED", False) is True
+    model = patched_glm.Model(patched_glm.ModelArgs.from_dict(TINY_CFG))
+    assert len(model.mtp) == 1
+    assert len(model.make_mtp_cache()) == 2

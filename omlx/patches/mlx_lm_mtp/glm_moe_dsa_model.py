@@ -62,6 +62,12 @@ def apply() -> bool:
             "expected for non-GLM models)"
         )
         return False
+    if not getattr(glm, "_OMLX_GLM_DSA_OPTIMIZED", False):
+        logger.warning(
+            "mlx_lm.models.glm_moe_dsa is not oMLX's patched module; "
+            "skipping GLM-5.2 MTP patch"
+        )
+        return False
 
     _patch_model_args(glm)
     _register_mtp_block(glm)
