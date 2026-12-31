@@ -113,6 +113,13 @@ def _flush_pending_tool_images(
         pending_images.clear()
 
 
+def _accumulate_reasoning(pending: str, parts: List[Any]) -> str:
+    text = "\n".join(part for part in parts if part)
+    if not text:
+        return ""
+    return "\n".join(filter(None, (pending, text)))
+
+
 def _flush_pending_tool_calls(
     messages: List[Dict[str, Any]],
     pending: List[Dict[str, Any]],
@@ -241,6 +248,7 @@ def convert_responses_input_to_messages(
     pending_tool_calls: List[Dict[str, Any]] = []
     # Track reasoning content to attach to the next assistant message
     pending_reasoning: str = ""
+    previous_item_was_reasoning = False
     # Track images extracted from function_call_output lists; flushed as a
     # user message once the consecutive tool-output run ends
     pending_tool_images: List[Dict[str, Any]] = []
@@ -336,7 +344,11 @@ def convert_responses_input_to_messages(
                         parts.append(s.get("text", ""))
                     else:
                         parts.append(getattr(s, "text", ""))
-                pending_reasoning = "\n".join(p for p in parts if p)
+                if previous_item_was_reasoning:
+                    pending_reasoning = _accumulate_reasoning(pending_reasoning, parts)
+                else:
+                    pending_reasoning = "\n".join(p for p in parts if p)
+            previous_item_was_reasoning = bool(summary)
 
         elif item.type == "function_call":
             # Assistant's tool call — accumulate for grouping
@@ -390,6 +402,9 @@ def convert_responses_input_to_messages(
                     ],
                 }
             )
+
+        if item_type != "reasoning":
+            previous_item_was_reasoning = False
 
     # Flush images from a trailing tool-output run, then any remaining
     # pending tool calls. If reasoning survived without a trailing
@@ -909,13 +924,17 @@ def normalize_response_output_to_messages(
     messages: List[Dict[str, Any]] = []
     pending_tool_calls: List[Dict[str, Any]] = []
     pending_reasoning: str = ""
+    previous_item_was_reasoning = False
 
     for item in output_items:
         item_type = item.get("type")
         if item_type == "reasoning":
             summary = item.get("summary", [])
             parts = [s.get("text", "") for s in summary if isinstance(s, dict)]
-            pending_reasoning = "\n".join(p for p in parts if p)
+            if previous_item_was_reasoning:
+                pending_reasoning = _accumulate_reasoning(pending_reasoning, parts)
+            else:
+                pending_reasoning = "\n".join(p for p in parts if p)
         elif item_type == "message":
             pending_reasoning = _flush_pending_tool_calls(
                 messages,
@@ -949,6 +968,8 @@ def normalize_response_output_to_messages(
                     },
                 }
             )
+
+        previous_item_was_reasoning = item_type == "reasoning"
 
     _flush_pending_tool_calls(
         messages,

@@ -534,6 +534,60 @@ class TestConvertResponsesInput:
         messages = convert_responses_input_to_messages(items)
         assert messages[0]["reasoning_content"] == "line1\nline2"
 
+    def test_consecutive_reasoning_items_are_joined(self):
+        items = [
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "first"}],
+            ),
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "second"}],
+            ),
+            InputItem(type="message", role="assistant", content="answer"),
+        ]
+
+        messages = convert_responses_input_to_messages(items)
+
+        assert messages[0]["reasoning_content"] == "first\nsecond"
+
+    def test_reasoning_does_not_accumulate_across_user_messages(self):
+        items = [
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "turn1_orphan"}],
+            ),
+            InputItem(type="message", role="user", content="retry"),
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "turn2"}],
+            ),
+            InputItem(type="message", role="assistant", content="answer"),
+        ]
+
+        messages = convert_responses_input_to_messages(items)
+
+        assert messages[-1]["reasoning_content"] == "turn2"
+
+    def test_empty_summary_reasoning_does_not_bridge_user_boundary(self):
+        items = [
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "turn1_orphan"}],
+            ),
+            InputItem(type="message", role="user", content="retry"),
+            InputItem(type="reasoning", encrypted_content="gAAAA encrypted"),
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "turn2"}],
+            ),
+            InputItem(type="message", role="assistant", content="answer"),
+        ]
+
+        messages = convert_responses_input_to_messages(items)
+
+        assert messages[-1]["reasoning_content"] == "turn2"
+
     def test_reasoning_orphan_then_tool_calls_only(self):
         # reasoning followed by function_call but no function_call_output
         # in the same input — reasoning still lands on the tool_calls message
@@ -1350,6 +1404,27 @@ class TestConvertStoredResponse:
         assert len(messages) == 1
         assert messages[0]["content"] == "answer"
         assert messages[0]["reasoning_content"] == "thinking"
+
+    def test_normalize_consecutive_reasoning_items_are_joined(self):
+        output_items = [
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "first"}],
+            },
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "second"}],
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "answer"}],
+            },
+        ]
+
+        messages = normalize_response_output_to_messages(output_items)
+
+        assert messages[0]["reasoning_content"] == "first\nsecond"
 
     def test_normalize_reasoning_then_function_call(self):
         # Tool-call output sequence — reasoning must attach to the
