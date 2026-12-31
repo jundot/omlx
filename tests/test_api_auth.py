@@ -512,6 +512,9 @@ class TestNonAsciiApiKeys:
         assert verify_any_api_key("café", "main-key", [sub_key]) is False
         sub_key.key = "clé-única"
         assert verify_any_api_key("clé-única", "main-key", [sub_key]) is True
+        surrogate_key = json.loads('"\\ud800sub"')
+        sub_key.key = surrogate_key
+        assert verify_any_api_key(surrogate_key, "main-key", [sub_key]) is True
 
     def test_server_dependency_non_ascii_bearer_returns_401(self):
         """The server auth dependency turns a non-ASCII bearer into 401, not 500."""

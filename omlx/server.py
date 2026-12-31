@@ -454,13 +454,20 @@ def _verify_presented_key(
         if global_settings is not None
         else []
     )
-    if not check_api_key(
-        request,
-        lambda: verify_any_api_key(api_key_value, _server_state.api_key, sub_keys),
-    ):
+    sub_key_salt: str | None = None
+
+    def _verify() -> bool:
+        nonlocal sub_key_salt
+        matched, sub_key_salt = match_api_key(
+            api_key_value, _server_state.api_key, sub_keys
+        )
+        return matched
+
+    if not check_api_key(request, _verify):
         logger.warning("Rejected API key (fp=%s)", fingerprint_key(api_key_value))
         raise HTTPException(status_code=401, detail="Invalid API key")
 
+    request.state.sub_key_cache_salt = sub_key_salt
     return True
 
 
@@ -899,9 +906,9 @@ from .admin.auth import (
     fingerprint_key,
     is_local_origin,
     is_other_site_page,
+    match_api_key,
     require_admin,
     set_web_ui_enabled,
-    verify_any_api_key,
 )
 from .admin.routes import (
     configured_api_key,
@@ -2432,15 +2439,21 @@ def _profile_kwargs(
     }
 
 
-def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
+def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool | str]:
     if http_request is None:
         return {}
     headers = http_request.headers
     if headers.get("X-oMLX-Cache", "").strip().lower() == "off":
         return {"bypass_prefix_cache": True}
+    kwargs: dict[str, bool | str] = {}
     if headers.get("X-oMLX-Cache-Store", "").strip().lower() == "off":
-        return {"skip_cache_store": True}
-    return {}
+        kwargs["skip_cache_store"] = True
+    sub_key_salt = getattr(
+        getattr(http_request, "state", None), "sub_key_cache_salt", None
+    )
+    if isinstance(sub_key_salt, str) and sub_key_salt:
+        kwargs["sub_key_cache_salt"] = sub_key_salt
+    return kwargs
 
 
 def get_model_settings_for_request(model_id: str | None):
@@ -6847,7 +6860,7 @@ async def stream_completion(
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
-    cache_kwargs: dict[str, bool] | None = None,
+    cache_kwargs: dict[str, bool | str] | None = None,
     compiled_grammar=None,
     logit_bias: dict[int, float] | None = None,
 ) -> AsyncIterator[str]:

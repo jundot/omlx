@@ -205,6 +205,27 @@ def verify_api_key(api_key: str, server_api_key: str) -> bool:
     return compare_keys(api_key, server_api_key)
 
 
+def match_api_key(
+    api_key: str, main_key: str | None, sub_keys: list
+) -> tuple[bool, str | None]:
+    """Verify an API key and return ``(matched, sub_key_cache_salt)``.
+
+    Returns ``(True, None)`` for the main key, ``(True, salt)`` for a sub key,
+    and ``(False, None)`` when no configured key matches.
+    """
+    if not api_key:
+        return False, None
+    if main_key and compare_keys(api_key, main_key):
+        return True, None
+    for sk in sub_keys:
+        if sk.key and compare_keys(api_key, sk.key):
+            salt = hashlib.sha256(
+                f"omlx-subkey:{sk.key}".encode("utf-8", "surrogatepass")
+            ).hexdigest()[:32]
+            return True, salt
+    return False, None
+
+
 def verify_any_api_key(api_key: str, main_key: str, sub_keys: list) -> bool:
     """Verify an API key against the main key and all sub keys.
 
@@ -219,16 +240,8 @@ def verify_any_api_key(api_key: str, main_key: str, sub_keys: list) -> bool:
     Returns:
         True if the API key matches any configured key, False otherwise.
     """
-    if not api_key:
-        return False
-    # Check main key
-    if main_key and compare_keys(api_key, main_key):
-        return True
-    # Check sub keys
-    for sk in sub_keys:
-        if sk.key and compare_keys(api_key, sk.key):
-            return True
-    return False
+    matched, _ = match_api_key(api_key, main_key, sub_keys)
+    return matched
 
 
 # Wrong API keys allowed per remote client before each lockout.

@@ -1851,6 +1851,8 @@ class SplashEngine(BaseEngine):
             body["thinking_token_budget"] = budget
         if kwargs.get("bypass_prefix_cache"):
             body["cache_salt"] = uuid.uuid4().hex
+        elif sub_key_salt := kwargs.get("sub_key_cache_salt"):
+            body["cache_salt"] = sub_key_salt
         return body
 
     async def abort_all_requests(

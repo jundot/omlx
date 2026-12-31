@@ -21,8 +21,10 @@ import httpx
 import numpy as np
 import pytest
 from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 from safetensors.numpy import save_file
+from starlette.requests import Request
 from tokenizers import pre_tokenizers
 from transformers import AutoTokenizer
 
@@ -67,7 +69,7 @@ from omlx.exceptions import (
 from omlx.model_discovery import discover_models
 from omlx.model_settings import ModelSettings
 from omlx.prefill_progress import get_prefill_tracker
-from omlx.settings import GlobalSettings
+from omlx.settings import GlobalSettings, SubKeyEntry
 from omlx.utils.proc_memory import list_process_group_pids
 
 QWEN38_TEXT = dict(splash_mod.SPLASH_FAMILIES["Qwen3.8-27B"])
@@ -1637,6 +1639,73 @@ class TestRequestTranslation:
         assert first["cache_salt"] and second["cache_salt"]
         assert first["cache_salt"] != second["cache_salt"]
         assert "cache_salt" not in self._body_with(tmp_path, "1.3.2", {})
+
+    async def test_sub_key_cache_salt_scoping(self, tmp_path, monkeypatch):
+        main_key = "main-secret-key"
+        sub_key_a = "sub-secret-alpha"
+        sub_key_b = "sub-secret-beta"
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.auth.api_key = main_key
+        settings.auth.sub_keys = [
+            SubKeyEntry(key=sub_key_a, name="alpha"),
+            SubKeyEntry(key=sub_key_b, name="beta"),
+        ]
+        monkeypatch.setattr(srv._server_state, "api_key", main_key)
+        monkeypatch.setattr(srv._server_state, "global_settings", settings)
+
+        async def body_for(
+            token: str | None,
+            *,
+            use_x_api_key: bool = False,
+            headers: dict[str, str] | None = None,
+        ) -> dict:
+            req_headers = dict(headers or {})
+            creds = None
+            if token is not None:
+                if use_x_api_key:
+                    req_headers["x-api-key"] = token
+                else:
+                    creds = HTTPAuthorizationCredentials(
+                        scheme="Bearer", credentials=token
+                    )
+            req = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "headers": [
+                        (k.lower().encode("latin-1"), v.encode("latin-1"))
+                        for k, v in req_headers.items()
+                    ],
+                    "client": ("127.0.0.1", 12345),
+                    "server": ("127.0.0.1", 8000),
+                }
+            )
+            assert await srv.verify_inference_api_key(req, creds) is True
+            return self._body_with(tmp_path, "1.3.2", srv._cache_kwargs(req))
+
+        assert "cache_salt" not in await body_for(main_key)
+
+        salt_a = (await body_for(sub_key_a))["cache_salt"]
+        salt_a_header = (await body_for(sub_key_a, use_x_api_key=True))["cache_salt"]
+        salt_b = (await body_for(sub_key_b))["cache_salt"]
+        assert salt_a == salt_a_header
+        assert salt_a != salt_b
+        assert re.fullmatch(r"[0-9a-f]{32}", salt_a)
+        assert re.fullmatch(r"[0-9a-f]{32}", salt_b)
+        assert sub_key_a not in salt_a and sub_key_b not in salt_b
+
+        store_off = await body_for(sub_key_a, headers={"X-oMLX-Cache-Store": "off"})
+        assert store_off["cache_salt"] == salt_a
+
+        bypass_first = await body_for(sub_key_a, headers={"X-oMLX-Cache": "off"})
+        bypass_second = await body_for(sub_key_a, headers={"X-oMLX-Cache": "off"})
+        assert bypass_first["cache_salt"] != salt_a
+        assert bypass_second["cache_salt"] != salt_a
+        assert bypass_first["cache_salt"] != bypass_second["cache_salt"]
+
+        settings.auth.allow_unauthenticated_inference = True
+        assert "cache_salt" not in await body_for(None)
 
 
 # -- streaming -------------------------------------------------------------------
