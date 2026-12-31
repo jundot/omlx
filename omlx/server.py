@@ -120,6 +120,7 @@ from .api.grammar import (
     JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
     compile_qwen4_grammar,
+    with_search_patterns,
     with_tool_call_alternative,
 )
 from .api.markitdown import (
@@ -6756,6 +6757,8 @@ def _compile_grammar_for_request(
         return None
 
     try:
+        if fmt["type"] == "json_schema":
+            fmt = {**fmt, "json_schema": with_search_patterns(fmt["json_schema"])}
         markers = _grammar_tool_markers(engine, tools, reasoning_parser)
         if markers:
             fmt = with_tool_call_alternative(fmt, *markers)
