@@ -784,9 +784,16 @@ class ResponseStore:
         if path is None:
             return
         tmp_path = path.with_suffix(".tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(record, f, ensure_ascii=False)
-        tmp_path.replace(path)
+        try:
+            with tmp_path.open("w", encoding="utf-8") as f:
+                json.dump(record, f, ensure_ascii=False)
+            tmp_path.replace(path)
+        except OSError as exc:
+            logger.warning(
+                "Could not persist response state %s: %s",
+                record["response_id"],
+                exc,
+            )
 
     def _remove_persisted_record(self, response_id: str) -> None:
         path = self._record_path(response_id)

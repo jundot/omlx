@@ -1197,6 +1197,18 @@ class TestResponseStore:
         assert reloaded.get("resp_1")["id"] == "resp_1"
         assert reloaded.get_record("resp_1")["input_messages"][0]["content"] == "Hi"
 
+    def test_put_survives_unwritable_state_dir(self, tmp_path, caplog):
+        state_dir = tmp_path / "response-state"
+        store = ResponseStore(max_size=10, state_dir=state_dir)
+        state_dir.chmod(0o500)
+        try:
+            store.put("resp_1", {"id": "resp_1", "output": []})
+        finally:
+            state_dir.chmod(0o700)
+        assert store.get("resp_1")["id"] == "resp_1"
+        assert not (state_dir / "resp_1.json").exists()
+        assert "Could not persist response state resp_1" in caplog.text
+
     def test_resolve_chain_messages(self, tmp_path):
         state_dir = tmp_path / "response-state"
         store = ResponseStore(max_size=10, state_dir=state_dir)
