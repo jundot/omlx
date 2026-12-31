@@ -243,10 +243,10 @@ def test_armed_linear_takes_mma(mma_on):
     assert mx.allclose(routed, stock, atol=2e-2, rtol=2e-2).item()
 
 
-def _linear(k, n, dtype, seed, bits=4):
-    linear = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=bits)
+def _linear(k, n, dtype, seed, bits=4, group_size=64):
+    linear = nn.QuantizedLinear(64, 64, bias=False, group_size=group_size, bits=bits)
     linear.weight, linear.scales, linear.biases = _quantized(
-        k, n, bits, 64, dtype, seed
+        k, n, bits, group_size, dtype, seed
     )
     return linear
 
@@ -362,6 +362,39 @@ def test_requests_read_the_kernels_chosen_at_load(load_choice):
     assert routes() == [None, None, "mma", "mma", "mma"]
     qwen35_verify_qmm.choose_routes(nn.Module(), _module(down_proj=linear))
     assert timed == ["sg8", "mma", "row_table"]
+
+
+def test_target_only_load_times_language_projections(load_choice):
+    linear = _linear(4096, 4096, mx.bfloat16, 4)
+    target = _module(language_model=_module(down_proj=linear))
+    qwen35_verify_qmm.choose_routes(target)
+    assert load_choice == ["sg8", "mma"]
+    assert qwen35_verify_qmm._layer_route(linear, 8, 4096, 4096, mx.bfloat16) is None
+
+
+def test_verify_reuses_group_sums_only_for_sg8(monkeypatch, load_choice):
+    linear = _linear(4096, 4096, mx.bfloat16, 4)
+    linear_g32 = _linear(4096, 4096, mx.bfloat16, 5, group_size=32)
+    monkeypatch.setattr(qwen35_verify_qmm, "_beats_stock", lambda *args: False)
+    qwen35_verify_qmm.apply_verify_qmm_patch()
+    qwen35_verify_qmm.choose_routes(
+        _module(down_proj=linear, other_proj=linear_g32), nn.Module()
+    )
+    for rows in (8, 16):
+        x = mx.random.normal((1, rows, 4096)).astype(mx.bfloat16)
+        sums = qwen35_verify_qmm.group_sums(x)
+        qwen35_verify_qmm.register_group_sums(x, sums)
+        try:
+            out = _armed_project(x, linear)[0]
+            out_g32 = _armed_project(x, linear_g32)[0]
+        finally:
+            qwen35_verify_qmm.clear_group_sums()
+        if rows == 8:
+            expected = qwen35_verify_qmm.run_route(linear, x[0], "sg8", sums=sums)[None]
+        else:
+            expected = linear(x)
+        assert mx.array_equal(out, expected).item()
+        assert mx.array_equal(out_g32, linear_g32(x)).item()
 
 
 def test_a_failed_choice_keeps_the_kernels_and_the_load(monkeypatch, load_choice):

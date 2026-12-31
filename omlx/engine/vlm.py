@@ -65,7 +65,7 @@ from ..model_settings import (
 )
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint, reads_a8
-from ..patches import qwen35_packed_linear
+from ..patches import qwen35_packed_linear, qwen35_verify_qmm
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
 from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
@@ -3217,6 +3217,11 @@ class VLMBatchedEngine(BaseEngine):
 
         # Inject mlx-lm tool calling support into VLM tokenizer
         self._inject_tool_calling(self._tokenizer)
+
+        if not (self._model_settings and self._model_settings.dflash_enabled):
+            await loop.run_in_executor(
+                get_mlx_executor(), qwen35_verify_qmm.choose_routes, self._vlm_model
+            )
 
         self._loaded = True
         logger.info(f"VLMBatchedEngine loaded: {self._model_name}")

@@ -8052,6 +8052,22 @@ def test_batched_decode_routes_one_token_rows(monkeypatch, shape, bits, routed):
     assert calls == ([routed] if routed else [])
 
 
+def test_batched_decode_reads_load_timings_after_caching_shapes(monkeypatch):
+    layer, calls = _batched_decode_spy(monkeypatch)
+    monkeypatch.setattr(qwen35_verify_qmm, "_TIMED_ROUTES", {})
+    monkeypatch.setattr(qwen35_verify_qmm, "_beats_stock", lambda *args: False)
+    inputs = [mx.random.normal((rows, 1, 512)).astype(mx.bfloat16) for rows in (8, 12)]
+    for x in inputs:
+        layer(x)
+    assert calls == ["sg8", "mma"]
+
+    qwen35_verify_qmm.choose_routes(layer, nn.Module())
+    calls.clear()
+    for x in inputs:
+        assert mx.array_equal(layer(x), _stock_quantized_linear_call(layer, x)).item()
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "rows,out,routed", [(16, 288, "mma"), (16, 1024, "mma"), (24, 288, None)]
 )
