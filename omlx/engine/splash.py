@@ -328,7 +328,6 @@ _NATIVE_CONTEXT_FAMILIES = frozenset(
 )
 _OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY, _NEMOCHONK_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
-EXPERT_STREAM_FAMILIES = frozenset({_NEMOCHONK_FAMILY})
 _OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
@@ -1705,20 +1704,20 @@ class SplashEngine(BaseEngine):
             )
         try:
             await self._wait_until_ready()
+            self._status = None
             await self._refresh_status()
+            requested = self._options.max_context
+            planned = self.max_context_tokens
+            if requested and planned and planned < requested:
+                raise RuntimeError(
+                    f"Splash planned {planned} tokens for {self._model_id}, "
+                    f"below the requested {requested}. Reduce the context window "
+                    "or clear it to let Splash choose."
+                )
             self._status_task = asyncio.create_task(self._poll_status())
-        except BaseException as error:
+        except BaseException:
             await self.stop()
-            if f"--max-context {self._options.max_context} exceeds" not in str(error):
-                raise
-            logger.warning(
-                "Splash: the memory budget cannot hold the %d-token context of "
-                "%s; letting Splash fit the context to the budget",
-                self._options.max_context,
-                self._model_id,
-            )
-            self._options = replace(self._options, max_context=None)
-            await self.start()
+            raise
 
     def _new_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(

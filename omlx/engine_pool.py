@@ -39,7 +39,6 @@ from .engine.decision import DecisionEngine
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.splash import (
-    EXPERT_STREAM_FAMILIES,
     EXTERNAL_ENGINES,
     SplashEngine,
     SplashOptions,
@@ -2481,8 +2480,12 @@ class EnginePool:
 
         context = self._splash_sizing_context(entry, model_settings, target)
         wanted = estimate(context)
-        if context and context > target.native_context and 0 < room < wanted:
-            # Splash keeps the native window then and must not reserve more.
+        if (
+            not getattr(model_settings, "max_context_window", None)
+            and context
+            and context > target.native_context
+            and 0 < room < wanted
+        ):
             wanted = estimate(target.native_context)
         return wanted
 
@@ -2675,45 +2678,15 @@ class EnginePool:
                 cache_disk_bytes = int(integrations.splash_ssd_cache_gb * 1024**3)
             slug = splash_repo_id(entry.model_id).split("/", 1)[1]
             cache_dir = Path(cfg.paged_ssd_cache_dir) / "splash" / slug
-        # Only an explicit limit goes to Splash; otherwise Splash fits the
-        # context to its budget and the server adopts what it planned.
+        # Splash can trade resident experts for KV space. Only its planner
+        # knows whether the requested window fits the admission budget.
         requested_context = getattr(model_settings, "max_context_window", None)
-        if requested_context:
-            requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        splash_decides = (
-            target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
-        )
-        if (
-            requested_context
-            and not splash_decides
-            and budget
-            < splash_memory_estimate(
-                entry.model_path,
-                target.draft_path,
-                requested_context,
-                kv_format,
-                target.binary.version,
-            )
-        ):
-            # The budget cannot hold the explicit limit (the room under the
-            # memory limit shrank, or splash_max_memory_gb is small), and
-            # Splash refuses to start on a limit it cannot hold. Without it
-            # Splash fits the context to the budget, and the server still
-            # caps prompts at the configured limit.
-            logger.warning(
-                "Splash: a %.1fGB budget cannot hold the %d-token context of "
-                "%s; letting Splash fit the context to the budget",
-                budget / 1024**3,
-                requested_context,
-                entry.model_id,
-            )
-            requested_context = None
         if requested_context and requested_context > target.native_context:
             logger.warning(
-                "Splash: the %d-token context of %s is past the native %d; "
-                "YaRN is on and changes answers at every length",
+                "Splash: the requested %d-token context of %s exceeds the native %d. "
+                "This requires YaRN, which changes answers at every length.",
                 requested_context,
                 entry.model_id,
                 target.native_context,
