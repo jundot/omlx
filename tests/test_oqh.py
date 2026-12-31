@@ -2001,7 +2001,7 @@ def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
     assert mx.array_equal(got32, want16).item()
 
 
-@pytest.mark.parametrize("inter", [256, 1024])
+@pytest.mark.parametrize("inter", [256, 1024, 2304, 4224])
 def test_trellis_moe_rows_that_share_experts_match_their_one_row_calls(
     monkeypatch, inter
 ):
@@ -2054,6 +2054,13 @@ def test_trellis_moe_rows_that_share_experts_match_their_one_row_calls(
     for rows in (2, 3, 7, 16, 32):
         got = block(*(a[:rows] for a in (x, inds, scores, residual)))
         assert mx.array_equal(got, want[:rows]).item(), rows
+    alone = [
+        block._contributions(*(a[r : r + 1] for a in (x, inds, scores)))
+        for r in range(32)
+    ]
+    for rows in (1, 2, 3, 7, 16, 32):
+        got = block.contributions(*(a[:rows] for a in (x, inds, scores)), x)
+        assert mx.array_equal(got, mx.concatenate(alone[:rows])).item(), rows
 
     monkeypatch.setattr(moe_kernels, "_PAIRS_MATCH", {})
     monkeypatch.setattr(moe_kernels.MoEBlock, "_paired", lambda _, x, *args: x * 0)

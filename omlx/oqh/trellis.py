@@ -169,6 +169,13 @@ class TrellisLinear(_Tensors):
                 )
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
+    def nax_rope_rows(self, x: mx.array, cos, sin, width: int) -> mx.array:
+        """``nax_rows`` of at most 16 bf16 rows ``x`` [M, K] with ``NaxRows.launch``'s
+        RoPE on its outputs."""
+        if self._nax is None:
+            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+        return self._nax.launch(x, rope=(cos, sin, width))[0]
+
     def _nax_rotated(self, x, flat, nax) -> tuple[mx.array, mx.array] | None:
         key = self._input_key
         if key is None or nax._fused(flat.shape[0]):

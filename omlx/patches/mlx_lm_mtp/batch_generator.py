@@ -1065,6 +1065,7 @@ class _MtpState:
     # the window's).
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
+    copied_tail: int = 0
     depth_sizer: Any = None
     live_depth: Any = None
     verifies_alone: bool = True
@@ -1204,6 +1205,15 @@ def _is_greedy(gen_batch):
     if sampler is not None:
         return getattr(sampler, "temp", 0.0) == 0.0
     return True
+
+
+def _temperature_and_top_p(gen_batch) -> tuple[float, float] | None:
+    if _is_greedy(gen_batch):
+        return 0.0, 1.0
+    sampler = _resolve_sampler(gen_batch)
+    if getattr(sampler, "_mtp_sampling_logits", None) is None or sampler.min_p or sampler.top_k:
+        return None
+    return float(sampler.temp), sampler.top_p if 0 < sampler.top_p < 1 else 1.0
 
 
 def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
@@ -3428,9 +3438,13 @@ def _make_depth_sizer(gen_batch, drafter, depth: int):
     return sizer if _live_window_ready(gen_batch) else None
 
 
-def _next_draft_depth(state) -> int:
+def _clips_next_block(state) -> bool:
     sizer = state.depth_sizer
-    if sizer is not None and sizer.reads and state.verifies_alone:
+    return sizer is not None and sizer.reads and state.verifies_alone
+
+
+def _next_draft_depth(state) -> int:
+    if _clips_next_block(state):
         return state.depth
     return state.controller.cur if state.controller is not None else state.depth
 
@@ -3531,6 +3545,17 @@ def _dspark_next_drafts(
     # count tokens that are only emitted if verified later). Checkpoint
     # before the loop and rewind after.
     draft_procs = _live_processors(procs, depth)
+    sample_block = getattr(host, "dspark_sample_block", None)
+    sampling = _temperature_and_top_p(gen_batch)
+    if sample_block is not None and draft_procs is None and sampling is not None:
+        cut = state.depth_sizer.threshold if _clips_next_block(state) else 0.0
+        block = sample_block(logits, previous, *sampling, cut)
+        if block is not None:
+            state.drafts, draft_accept_lps, tops = block
+            state.draft_lps = _BlockRows(draft_accept_lps, tops)
+            state.draft_accept_lps = draft_accept_lps
+            mx.async_eval(state.drafts, tops)
+            return
     snap = _snap_snapshotable(draft_procs)
 
     # Hosts whose next slot depends on the previous draft beyond an additive
@@ -4772,6 +4797,28 @@ def _live_window_ready(gen_batch) -> bool:
     )
 
 
+def _block_and_copy_rows(gen_batch, state: _MtpState) -> Optional[int]:
+    model = gen_batch.model
+    follows = _max_verify_rows(model, "_omlx_mtp_copies_follow_block")
+    return _max_verify_rows(model) if follows and _clips_next_block(state) else None
+
+
+def _follow_block_with_copy(gen_batch, state: _MtpState) -> None:
+    rows = _block_and_copy_rows(gen_batch, state)
+    if rows is None or state.context_copy is None:
+        return
+    kept = state.block_ids[: int(state.drafts.shape[0])]
+    copied = state.context_copy.follow(kept, rows - 1 - len(kept))
+    if not copied:
+        return
+    densities = _dense_q_rows(state.draft_accept_lps)
+    copied_q = _copy_draft_q(copied, densities[0].shape[-1])
+    state.block_ids = kept + copied
+    state.drafts = mx.array(state.block_ids, dtype=mx.uint32)
+    state.draft_accept_lps = densities + _dense_q_rows(copied_q)
+    state.copied_tail = len(copied)
+
+
 @contextlib.contextmanager
 def _verify_window(depth, rows: int):
     if depth is None:
@@ -4949,6 +4996,28 @@ def _q_at_and_sup(ids_k, d, draft_accept_lps_list):
     )
 
 
+def _accept_block(ratio, p, q, limit=None):
+    # https://arxiv.org/abs/2403.10444
+    k = ratio.shape[-1]
+    walk = mx.cumsum(ratio, axis=-1)
+    reach = mx.exp(walk - mx.maximum(mx.cummax(walk, axis=-1), 0.0))
+    before = mx.concatenate([mx.ones_like(reach[..., :1]), reach[..., :-1]], axis=-1)
+    residual = mx.maximum(before[..., None] * p - q, 0.0)
+    mass = residual.sum(axis=-1)
+    ends = mx.concatenate([mass[..., 1:], reach[..., -1:]], axis=-1)
+    total = mx.concatenate(
+        [mass[..., 1:] + 1.0 - reach[..., :-1], mx.ones_like(reach[..., :1])], axis=-1
+    )
+    count = mx.arange(1, k + 1)
+    if limit is not None:
+        ends = mx.where(count == limit, reach, mx.where(count < limit, ends, 0.0))
+        total = mx.where(count == limit, 1.0, total)
+        residual = mx.where((count - 1 == limit)[..., None], p, residual)
+    stops = mx.random.uniform(shape=ratio.shape) * total < ends
+    kept = (stops * count).max(axis=-1, keepdims=True)
+    return kept, mx.where(residual.sum(axis=-1, keepdims=True) > 0, residual, p)
+
+
 def _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list, limit=None):
     batch, k = int(drafts.shape[0]), int(drafts.shape[1])
     ids = ids.astype(mx.int32)
@@ -4960,18 +5029,7 @@ def _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list, limit=Non
         -float("inf"),
     )
     q_at, q_sup = _q_at_and_sup(ids[:, :k], d, draft_accept_lps_list)
-    ratio = p_at - q_at
-    u = mx.random.uniform(shape=(batch, k))
-    acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio)
-    if limit is not None:
-        acc = mx.logical_and(acc, mx.arange(k) < limit)
-    m_arr = mx.cumprod(acc.astype(mx.int32), axis=1).sum(axis=1, keepdims=True)
-    p_sup = mx.exp(logp[:, :k])
-    res = mx.maximum(p_sup - q_sup, 0.0)
-    z = res.sum(axis=-1, keepdims=True)
-    res_dist = mx.where(z > 0, res, p_sup)
-    if limit is not None:
-        res_dist = mx.where((mx.arange(k) == limit)[..., None], p_sup, res_dist)
+    m_arr, res_dist = _accept_block(p_at - q_at, mx.exp(logp[:, :k]), q_sup, limit)
     res_pos = mx.random.categorical(mx.log(res_dist))
     res_samples = mx.take_along_axis(
         ids[:, :k], res_pos[:, :, None], axis=-1
@@ -5219,17 +5277,9 @@ def _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps):
     idx = drafts.astype(mx.int32)[:, None]
     p_at = mx.take_along_axis(accept_rows[:k], idx, axis=-1).squeeze(-1)
     q_at = mx.take_along_axis(q_rows, idx, axis=-1).squeeze(-1)
-    ratio = p_at - q_at  # (k,) log acceptance ratios
-    u = mx.random.uniform(shape=(k,))
-    acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio)
-    m_arr = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
-    # Residual distributions max(p - q, 0) per draft position. Only the
-    # reject position's sample is used; computing all k keeps the cycle
-    # single-sync and costs a few elementwise vocab ops on GPU.
-    p_all = mx.exp(accept_rows[:k])
-    res = mx.maximum(p_all - mx.exp(q_rows), 0.0)
-    z = res.sum(axis=-1, keepdims=True)
-    res_dist = mx.where(z > 0, res, p_all)
+    m_arr, res_dist = _accept_block(
+        p_at - q_at, mx.exp(accept_rows[:k]), mx.exp(q_rows)
+    )
     res_samples = mx.random.categorical(mx.log(res_dist))  # (k,)
     bonus_tok = (
         sampler(combined_lp[k : k + 1])
@@ -5288,7 +5338,8 @@ def _wide_copy_rows(model):
 
 def _widest_copy(gen_batch, state, committed_ids):
     rows = _wide_copy_rows(gen_batch.model)
-    if rows is None or (state.batch_rows == 1 and _is_greedy(gen_batch)):
+    alone = state.batch_rows == 1 or _shared_verify_width(gen_batch.model) > 0
+    if rows is None or (alone and _is_greedy(gen_batch)):
         return _context_copy.MAX_COPY
     if state.batch_rows > 1:
         rows = min(_SHARED_COPY_ROWS, rows // state.batch_rows)
@@ -5353,6 +5404,8 @@ def _context_copy_drafts(
             return copied
     else:
         copied = copier.propose(min(room, block))
+    if _block_and_copy_rows(gen_batch, state) is not None:
+        return []
     return copied if len(copied) == block else []
 
 
@@ -5505,6 +5558,8 @@ def _run_verify_cycle_chain(
     clipped = (
         reads and verify_result is None and _read_block_depth(state, sizer, sync)
     )
+    if clipped:
+        _follow_block_with_copy(gen_batch, state)
     if (
         not clipped
         and drafter is not None
@@ -5745,13 +5800,19 @@ def _run_verify_cycle_chain(
                 if state.live_depth is not None:
                     result = mx.concatenate([result, state.live_depth])
             else:
-                result = _verify_stochastic(
-                    sampler,
-                    combined_lp,
-                    state.drafts,
-                    state.draft_accept_lps,
-                    rows=rows,
-                )
+                settle = getattr(dspark, "dspark_settle_block", None)
+                sampling = _temperature_and_top_p(gen_batch)
+                result = None
+                if settle is not None and sampling is not None:
+                    result = settle(rows, state.drafts, state.draft_accept_lps, *sampling)
+                if result is None:
+                    result = _verify_stochastic(
+                        sampler,
+                        combined_lp,
+                        state.drafts,
+                        state.draft_accept_lps,
+                        rows=rows,
+                    )
             if can_predraft:
                 m_arr = result[:1]
                 anchor = mx.where(
@@ -5886,25 +5947,27 @@ def _run_verify_cycle_chain(
 
     # --- stats ---
     state.stats.cycles += 1
-    if copy_cycle:
+    tail, state.copied_tail = k if copy_cycle else state.copied_tail, 0
+    block = k - tail
+    if tail and m >= block:
         state.stats.copy_cycles += 1
-        state.stats.copy_drafted += k
-        state.stats.copy_accepted += m
-        state.context_copy.observe(m_gpu, k)
-    else:
+        state.stats.copy_drafted += tail
+        state.stats.copy_accepted += m - block
+        state.context_copy.observe(m_gpu - block, tail)
+    if not copy_cycle:
         # A batch policy can lower state.depth below the drafts a row holds.
-        depth = max(state.depth, k)
+        depth = max(state.depth, block)
         if len(state.stats.depth_drafted) < depth:
             pad = depth - len(state.stats.depth_drafted)
             state.stats.depth_drafted.extend([0] * pad)
             state.stats.depth_accepted.extend([0] * pad)
-        for j in range(k):
+        for j in range(block):
             state.stats.depth_drafted[j] += 1
             if j < m:
                 state.stats.depth_accepted[j] += 1
             else:
                 break
-        state.stats.accepts += m
+        state.stats.accepts += min(m, block)
     if m < k:
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000
@@ -6046,7 +6109,7 @@ def _run_verify_cycle_chain(
             draft_next()
         expect = getattr(dspark, "dspark_expect", None)
         if expect is not None:
-            expect(gen_batch.prompt_cache, int(emit_last_id))
+            expect(gen_batch.prompt_cache, int(emit_last_id), state.drafts)
         if state.verify_front is not None:
             _mtp_language_model(gen_batch.model).mtp_adopt_front(
                 state.verify_front[0], gen_batch.prompt_cache
