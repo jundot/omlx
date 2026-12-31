@@ -2098,6 +2098,13 @@ class SplashEngine(BaseEngine):
             )
         return ids
 
+    def prepare_chat_prompt(
+        self, messages, tools=None, chat_template_kwargs=None
+    ) -> tuple[str, list[int]] | None:
+        """The rendered prompt ids, or None when the template cannot render."""
+        ids = self._chat_prompt_ids(messages, tools, chat_template_kwargs)
+        return None if ids is None else ("", ids)
+
     def count_chat_tokens(
         self, messages, tools=None, chat_template_kwargs=None, is_partial=None
     ) -> int:

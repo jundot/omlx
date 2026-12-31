@@ -242,6 +242,7 @@ from .engine.distributed import DistributedInferenceError
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
+from .engine.splash import SplashEngine
 from .engine.decision import DecisionEngine
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
@@ -2758,6 +2759,10 @@ def _prepare_chat_prompt_for_request(
             messages, tools, chat_template_kwargs, is_partial
         )
         return len(prepared[1]) + getattr(prepared, "image_tokens", 0), prepared
+    if type(engine) is SplashEngine and not is_partial:
+        prepared = engine.prepare_chat_prompt(messages, tools, chat_template_kwargs)
+        if prepared is not None:
+            return len(prepared[1]), prepared
     return (
         engine.count_chat_tokens(
             messages,
@@ -2770,11 +2775,11 @@ def _prepare_chat_prompt_for_request(
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
-    """Call ``prepare(engine, ...)`` in a worker thread for batched engines.
+    """Call ``prepare(engine, ...)`` in a worker thread for batched and Splash engines.
 
     Encoding a long prompt on the event loop stalls every other stream.
     """
-    if type(engine) in (BatchedEngine, VLMBatchedEngine):
+    if type(engine) in (BatchedEngine, VLMBatchedEngine, SplashEngine):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
 

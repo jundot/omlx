@@ -24,6 +24,7 @@ from omlx.api.thinking import extract_thinking
 from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
+from omlx.engine.splash import SplashEngine
 from omlx.engine.decision import DecisionEngine
 from omlx.engine.vlm import VLMBatchedEngine, _VLMMediaPrompt
 from omlx.engine_pool import EngineEntry
@@ -2546,6 +2547,16 @@ def test_prepare_chat_prompt_for_request_prepares_vlm_prompt():
 @pytest.mark.asyncio
 async def test_text_engine_prepares_prompt_off_the_event_loop():
     engine = BatchedEngine(model_name="test-model")
+
+    prepare_thread = await srv._prepare_prompt_off_loop(
+        engine, lambda engine: threading.get_ident()
+    )
+
+    assert prepare_thread != threading.get_ident()
+
+
+async def test_splash_engine_prepares_prompt_off_the_event_loop():
+    engine = SplashEngine.__new__(SplashEngine)
 
     prepare_thread = await srv._prepare_prompt_off_loop(
         engine, lambda engine: threading.get_ident()

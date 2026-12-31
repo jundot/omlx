@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -3613,6 +3614,30 @@ class TestVision:
             {"type": "text", "text": "?"},
             {"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
         ]
+
+
+# -- prompt rendering --------------------------------------------------------------
+
+
+async def test_chat_request_renders_the_prompt_once_off_the_event_loop(tmp_path):
+    engine = _engine(tmp_path)
+    render_threads = []
+
+    def apply_chat_template(messages, **kwargs):
+        render_threads.append(threading.get_ident())
+        return [1, 2, 3]
+
+    engine._tokenizer = SimpleNamespace(apply_chat_template=apply_chat_template)
+    messages = [{"role": "user", "content": "hi"}]
+
+    count, prepared = await srv._prepare_prompt_off_loop(
+        engine, srv._prepare_chat_prompt_for_request, messages
+    )
+    srv._chat_prompt_opens_thinking(engine, messages, {"_prepared_prompt": prepared})
+
+    assert count == 3
+    assert len(render_threads) == 1
+    assert render_threads[0] != threading.get_ident()
 
 
 # -- later system messages (#4697) -------------------------------------------------
