@@ -5387,6 +5387,14 @@ def _build_model_sanitizer(
             except Exception as patch_err:
                 logger.warning(f"laguna patch not applied: {patch_err}")
 
+        if config.get("model_type") == "agnes_pro":
+            try:
+                from omlx.patches.agnes_3_1_pro import apply_agnes_3_1_pro_mlx_lm_patch
+
+                apply_agnes_3_1_pro_mlx_lm_patch()
+            except Exception as patch_err:
+                logger.warning(f"agnes_pro patch not applied: {patch_err}")
+
         # Hy3 is vendored into ``sys.modules`` like Laguna, but its published
         # Hy-MT2 checkpoints also use the legacy root-level ``rope_theta``
         # schema. Sanitizer/proxy discovery consumes this in-memory config
@@ -8544,9 +8552,19 @@ def quantize_oq_streaming(
                 out_shard_data = upstream_writer(out_shard_data)
             shard_name = f"model-{out_shard_idx + 1:05d}-of-PLACEHOLDER.safetensors"
             shard_path = output / shard_name
-            mx.save_safetensors(
-                str(shard_path), out_shard_data, metadata={"format": "mlx"}
-            )
+            try:
+                mx.save_safetensors(
+                    str(shard_path), out_shard_data, metadata={"format": "mlx"}
+                )
+            except RuntimeError:
+                stat = os.statvfs(str(output))
+                logger.error(
+                    "save_safetensors failed for %s: %d open fds, %.1f GiB free",
+                    shard_name,
+                    len(os.listdir("/dev/fd")),
+                    stat.f_bavail * stat.f_frsize / 2**30,
+                )
+                raise
             for k in out_shard_data:
                 weight_map[k] = shard_name
             out_shard_idx += 1
@@ -9184,6 +9202,7 @@ def _find_model_layers(model):
 
 _GEMMA4_LAYER_STATE_KIND = "gemma4_shared_kv"
 _QWEN4_EXP_LAYER_STATE_KIND = "qwen4_exp"
+_AGNES_LAYER_STATE_KIND = "agnes_pro"
 _GLM5_NEXT_LAYER_STATE_KIND = "glm5_next"
 _EMBEDDING_GEMMA2_LAYER_STATE_KIND = "embedding_gemma2"
 _FLINT_LAYER_STATE_KIND = "flint"
@@ -9644,6 +9663,19 @@ def _forward_layer_result(block, inputs, mask, position_ids, layer_idx=None):
         and position_ids.get("kind") == _DORY2_LAYER_STATE_KIND
     ):
         return dory2_layout.walk_step(block, position_ids, layer_idx, inputs)
+    if (
+        isinstance(position_ids, dict)
+        and position_ids.get("kind") == _AGNES_LAYER_STATE_KIND
+    ):
+        try:
+            result = block(inputs, mask, None, position_ids["input_ids"])
+        except (TypeError, ValueError, RuntimeError, AttributeError) as e:
+            raise RuntimeError(
+                f"Agnes calibration forward failed at layer {layer_idx}: {e}"
+            ) from e
+        if isinstance(result, tuple):
+            return result[0], result[1] if len(result) > 1 else None
+        return result, None
     if (
         isinstance(position_ids, dict)
         and position_ids.get("kind") == _LLAMA4_SCALED_LAYER_STATE_KIND
@@ -10871,12 +10903,16 @@ def _ling_mxfp4_routed_source(config: dict) -> bool:
 
 
 def _stream_text_layer_prefix(config: dict) -> str:
-    return "model.layers." if _is_ling_stream(config) else _STREAM_TEXT_LAYER_PREFIX
+    if _is_ling_stream(config) or _stream_source_model_type(config) == "agnes_pro":
+        return "model.layers."
+    return _STREAM_TEXT_LAYER_PREFIX
 
 
 def _stream_embed_key(config: dict) -> str:
     if _is_ling_stream(config):
         return "model.word_embeddings.weight"
+    if _stream_source_model_type(config) == "agnes_pro":
+        return "model.embed_tokens.weight"
     return _STREAM_EMBED_KEY
 
 
@@ -10890,7 +10926,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint", "agnes_pro"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10921,6 +10957,10 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         return _qwen3_5_stream_text_args(config)
     if is_ling:
         return _ling_stream_text_args(config)
+    if _stream_source_model_type(config) == "agnes_pro":
+        from omlx.patches.agnes_3_1_pro.model import DecoderLayer, ModelArgs
+
+        return ModelArgs.from_dict(config), DecoderLayer
     if _stream_source_model_type(config) == "flint":
         from mlx_vlm.models.flint.config import ModelConfig
         from mlx_vlm.models.flint.language import DecoderLayer
@@ -11131,6 +11171,14 @@ def _streamed_embed(embed_weight, calib_data, config: dict):
         eps = float((config.get("text_config") or {}).get("rms_norm_eps", 1e-5))
         embedded = mx.fast.rms_norm(embedded, None, eps)
     return embedded
+
+
+def _tree_nbytes(tree) -> int:
+    if isinstance(tree, dict):
+        return sum(_tree_nbytes(v) for v in tree.values())
+    if isinstance(tree, (list, tuple)):
+        return sum(_tree_nbytes(v) for v in tree)
+    return tree.nbytes
 
 
 def _stream_source_model_type(config: dict) -> str:
@@ -11673,6 +11721,14 @@ def _streamed_walk_plan(source, config: dict, calib_data):
         def slot_state(lo: int, hi: int):
             return _hy_v4_slot_state(hy_state, lo, hi)
 
+    elif _stream_source_model_type(config) == "agnes_pro":
+
+        def slot_state(lo: int, hi: int):
+            return {
+                "kind": _AGNES_LAYER_STATE_KIND,
+                "input_ids": calib_data[lo:hi],
+            }
+
     else:
         if is_glm5_next:
             _, shared_mask = _streamed_glm5_next_state(config, embedded)
@@ -11823,6 +11879,10 @@ def _collect_imatrix_streaming(
         _format_size(int(batch_plan["capture_budget_bytes"])),
     )
 
+    # A resident serving model must not eat the streaming budget; the guard
+    # tracks growth over the pass baseline, like the leak check does.
+    stream_active_baseline = mx.get_active_memory()
+
     while processed_samples < max_samples:
         round_start = processed_samples
         round_stop = min(round_start + step_samples, max_samples)
@@ -11881,8 +11941,9 @@ def _collect_imatrix_streaming(
                     working[slot] = out
             finally:
                 collector.restore(block)
-            # The generator owns the other reference and releases it when
-            # resumed, before sourcing the next layer.
+            # Weights stay resident until the generator resumes; measure the
+            # block before dropping our reference and subtract it from the check.
+            block_bytes = _tree_nbytes(block.parameters())
             del block
             mx.synchronize()
             mx.clear_cache()
@@ -11897,13 +11958,16 @@ def _collect_imatrix_streaming(
                 mx.get_peak_memory() / 1e9,
                 mx.get_cache_memory() / 1e9,
             )
-            if active > _OQE_STREAM_ACTIVE_LIMIT_BYTES:
+            if (
+                active - stream_active_baseline - block_bytes
+                > _OQE_STREAM_ACTIVE_LIMIT_BYTES
+            ):
                 raise RuntimeError(
-                    f"streamed layer {layer_idx}: active memory "
-                    f"{active / 1e9:.1f} GB exceeds the "
+                    f"streamed layer {layer_idx}: streaming grew "
+                    f"{(active - stream_active_baseline - block_bytes) / 1e9:.1f} GB "
+                    "over the pass baseline (current block excluded), above the "
                     f"{_OQE_STREAM_ACTIVE_LIMIT_BYTES / 1e9:.0f} GB "
-                    "streaming budget after release; aborting before the "
-                    "leak compounds across layers"
+                    "budget; aborting before the leak compounds across layers"
                 )
             layer_frac = (layer_idx + 1) / total_layers if total_layers else 1.0
             round_span = round_stop - round_start
@@ -13483,6 +13547,29 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
         mixer, head = _streamed_qwen4_exp_final_modules(source, config)
         return _StreamedHead(
             {"mixer": mixer, "head": head}, lambda h: head(mixer._forward(h))
+        )
+    if model_type == "agnes_pro":
+        from omlx.patches.agnes_3_1_pro.model import GatedResidual, ModelArgs
+
+        plan = _streamed_source_plan(source, config)
+        base = _stream_text_layer_prefix(config)[: -len("model.layers.")]
+        head_key = f"{base}lm_head.weight"
+        if head_key not in plan:
+            head_key = _stream_embed_key(config)
+        mixer_prefix = f"{base}model.hyper_connection_mixer."
+        mixer_keys = [key for key in plan if key.startswith(mixer_prefix)]
+        mixer = GatedResidual(ModelArgs.from_dict(config), use_combine=False)
+        mixer.load_weights(
+            [(key[len(mixer_prefix) :], plan.pop(key)) for key in mixer_keys],
+            strict=True,
+        )
+        weight = plan.pop(head_key)
+        head = nn.Linear(int(weight.shape[1]), int(weight.shape[0]), bias=False)
+        head.weight = weight
+        # The hyper-connection mixer collapses the streams and replaces the
+        # final norm: logits are head(mixer(hidden)), with nothing in between.
+        return _StreamedHead(
+            {"mixer": mixer, "head": head}, lambda h: head(mixer(h))
         )
     plan = _streamed_source_plan(source, config)
     base = _stream_text_layer_prefix(config)[: -len("model.layers.")]
