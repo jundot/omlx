@@ -3382,3 +3382,32 @@ def test_later_turn_encodes_only_the_new_image() -> None:
         [56, 28]
     ]
     assert mx.array_equal(embeds, expected).item()
+
+
+@pytest.mark.parametrize("topk, index_dim", [(8, 16), (512, 128)])
+def test_mtp_chain_tails_match_head_cache_writes(topk: int, index_dim: int) -> None:
+    mx.random.seed(29)
+    cfg = _tiny_config(index_topk=topk)
+    cfg.text_config.mtp_config["dsa"].update(n_heads=4, head_dim=index_dim)
+    lm = Model(cfg).language_model
+    lm.attach_mtp()
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    history = topk + 32
+    cache = lm.make_mtp_cache()
+    prompt = mx.random.normal((1, history, 64)).astype(mx.bfloat16)
+    lm.mtp_forward(prompt, mx.arange(history)[None] % 128, cache)
+
+    def chain(steps: list) -> list:
+        h, tok, outs = prompt[:, :1], mx.array([[9]]), []
+        for _ in range(3):
+            logits, h = lm.mtp_forward(h, tok, steps, return_hidden=True)
+            tok = mx.argmax(logits, axis=-1)
+            outs += [logits, h]
+        mx.eval(outs)
+        return outs
+
+    tails = chain(lm.mtp_chain_caches(cache))
+    assert [c.offset for c in cache] == [history, history]
+    for got, want in zip(tails, chain(cache)):
+        assert mx.array_equal(got, want).item()

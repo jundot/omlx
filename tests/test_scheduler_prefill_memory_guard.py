@@ -164,7 +164,7 @@ def test_preflight_does_not_charge_a_resumed_request_for_its_own_reserve():
     cache = KVCache()
     keys = mx.zeros((1, 1, 256, 8), dtype=mx.float16)
     cache.update_and_fetch(keys, keys)
-    sched_mod._grow_kv_capacity(cache, 4096)
+    sched_mod.grow_kv_capacity(cache, 4096)
     spare = sched_mod._reserved_spare_bytes([cache])
     assert spare == (4096 - 256) * 8 * 2 * 2
 

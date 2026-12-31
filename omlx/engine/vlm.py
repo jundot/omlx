@@ -2844,7 +2844,7 @@ class VLMBatchedEngine(BaseEngine):
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
                 max_memory_entries=4096,
                 max_memory_bytes=1024**3,
-                numerics=numerics_revision_for_model(self._vlm_model),
+                numerics=numerics_revision_for_model(self._vlm_model, self._model_name),
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",
@@ -3260,6 +3260,11 @@ class VLMBatchedEngine(BaseEngine):
         if draft_path:
             await loop.run_in_executor(
                 get_mlx_executor(), attach_specprefill_draft, self, draft_path
+            )
+
+        if self.model_type == "deepseek_v41":
+            await loop.run_in_executor(
+                get_mlx_executor(), self._vlm_model.language_model.compile_step_kernels
             )
 
         # Inject mlx-lm tool calling support into VLM tokenizer

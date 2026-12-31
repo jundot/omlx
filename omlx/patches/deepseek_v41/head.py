@@ -81,6 +81,7 @@ inline vec<bfloat16_t, 4> packed_bf16x4(uint high, ushort4 low, uint base) {
 _PACKED_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    const int NB = x_shape[0];
     const int sg = int(simdgroup_index_in_threadgroup), tile = int(threadgroup_position_in_grid.x), n0 = tile * 32;
     const uint lane = thread_index_in_simdgroup;
     const short2 coord = Frag::get_coord();
@@ -226,7 +227,7 @@ class PackedHead(nn.Module):
         out = [
             _packed_kernel()(
                 inputs=[part, self.high, self.low, self.rare, self.rare_at],
-                template=[("N", rows), ("K", width), ("NB", part.shape[0]), ("S", split), ("BASE", self._base), ("DRAFT", draft)],
+                template=[("N", rows), ("K", width), ("S", split), ("BASE", self._base), ("DRAFT", draft)],
                 grid=(rows // 32 * split * 32, 1, 1),
                 threadgroup=(split * 32, 1, 1),
                 output_shapes=[(part.shape[0], rows)],

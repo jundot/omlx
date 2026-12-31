@@ -812,8 +812,13 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
         await vm.save(.alias, client: client)
         await vm.save(.modelType, client: client)
+        await vm.save(.maxConcurrentRequests, client: client)
 
         XCTAssertNil(vm.lastError)
+
+        vm.maxConcurrentRequests = "0"
+        await vm.save(.maxConcurrentRequests, client: client)
+        XCTAssertNotNil(vm.lastError)
     }
 
     func testRejectedAutoSaveRestoresTheStoredValues() async {

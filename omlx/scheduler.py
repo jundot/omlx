@@ -99,6 +99,7 @@ from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
+    grow_kv_capacity,
     take_early_kv_growth,
 )
 from .prefill.packed import (
@@ -1967,21 +1968,6 @@ def _reserved_spare_bytes(caches: Any, tokens: int | None = None) -> int:
     return spare
 
 
-def _grow_kv_capacity(cache_obj: Any, capacity: int) -> list[mx.array]:
-    """Move a plain KV cache into buffers of ``capacity`` tokens."""
-    offset = cache_obj.offset
-    grown = []
-    for name in ("keys", "values"):
-        old = getattr(cache_obj, name)
-        # Writing into a fresh zeros buffer reuses it in place, so the grow
-        # allocates one buffer per array instead of a pad plus a concat.
-        new = mx.zeros((*old.shape[:2], capacity, old.shape[3]), dtype=old.dtype)
-        new[..., :offset, :] = old[..., :offset, :]
-        setattr(cache_obj, name, new)
-        grown.append(new)
-    return grown
-
-
 # Holds the restored TurboQuant cache on the dense layer that replaces it
 # during a long suffix prefill.
 _RESTORED_TQ_PREFIX_ATTR = "_omlx_restored_turboquant_prefix"
@@ -2421,6 +2407,7 @@ class SchedulerConfig:
         None  # Path for paged SSD cache storage (None = disabled)
     )
     hot_cache_only: bool = False
+    cache_compression: bool = False
     # When True (and the hot cache is enabled), every saved block is kept in
     # RAM *and* persisted to SSD immediately, instead of deferring the SSD
     # write to hot-cache eviction or shutdown.
@@ -2720,6 +2707,9 @@ class _BoundarySnapshotProvider:
             snap = self._in_memory.get(tc)
             if snap is not None:
                 yield snap
+
+    def staged_snapshot(self, token_count: int) -> Path | None:
+        return self._store and self._store._file_path(self._request_id, token_count)
 
     def commit_gdn_checkpoint(
         self,
@@ -5698,6 +5688,11 @@ class Scheduler:
         )
         return max(base_prediction, reallocation_prediction)
 
+    def full_chunk_bytes(self) -> int:
+        """Memory the prefill guard predicts for one chunk of the full size."""
+        step = self._base_prefill_step_size(0, sys.maxsize)
+        return int(self._predicted_chunk_transient(step, step))
+
     def _admission_transient_bound(
         self, n_tokens: int, kv_len: int, *, gathered_core: bool = False
     ) -> float:
@@ -6552,7 +6547,7 @@ class Scheduler:
         with mx.stream(self._stream):
             for c, capacity in plans:
                 if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
-                    mx.eval(_grow_kv_capacity(c, capacity))
+                    mx.eval(grow_kv_capacity(c, capacity))
                 else:
                     mx.eval(c.reserve_prefill_capacity(capacity))
                 # Return each replaced buffer before growing the next cache,
@@ -10315,6 +10310,8 @@ class Scheduler:
                     mx.eval(leaves)
             return (self._PREFILL_SNAPSHOT_MARKER, extracted)
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug("Failed to extract prefill boundary snapshot: %s", e)
             return None
 
@@ -12801,6 +12798,7 @@ class Scheduler:
                     auto_size=self.config.paged_ssd_cache_auto_size,
                     hot_cache_max_bytes=self.config.hot_cache_max_size,
                     hot_cache_only=self.config.hot_cache_only,
+                    compression=self.config.cache_compression,
                     hot_cache_write_through=self.config.hot_cache_write_through,
                     hot_cache_budget=self.config.hot_cache_budget,
                     expected_model_name=name,
@@ -15963,6 +15961,8 @@ class Scheduler:
                                     f"for request {request_id}"
                                 )
                     except Exception as e:
+                        if is_command_buffer_error(e):
+                            raise
                         logger.debug(f"Failed to extract cache for {request_id}: {e}")
 
                 self.total_completion_tokens += request.num_output_tokens
@@ -18395,7 +18395,7 @@ class Scheduler:
                 )
             return None
         layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
-        numerics = numerics_revision_for_model(self.model)
+        numerics = numerics_revision_for_model(self.model, self.config.model_path)
 
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
@@ -18510,6 +18510,7 @@ class Scheduler:
                 auto_size=self.config.paged_ssd_cache_auto_size,
                 hot_cache_max_bytes=self.config.hot_cache_max_size,
                 hot_cache_only=self.config.hot_cache_only,
+                compression=self.config.cache_compression,
                 hot_cache_write_through=self.config.hot_cache_write_through,
                 hot_cache_budget=self.config.hot_cache_budget,
                 gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
@@ -18546,6 +18547,8 @@ class Scheduler:
                             if self.config.gdn_ssd_split_enabled
                             else "fp32"
                         ),
+                        compression=self.config.cache_compression,
+                        gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
                     )
                     if self.block_aware_cache is not None:
                         self.block_aware_cache.set_gdn_checkpoint_loader(

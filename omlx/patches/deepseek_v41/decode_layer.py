@@ -123,6 +123,7 @@ _KV_ROW = r"""
 _OUT_EXPAND = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    const int NB = x_shape[0];
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const short2 coord = Frag::get_coord();
