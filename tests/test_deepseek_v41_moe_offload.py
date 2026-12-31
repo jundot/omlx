@@ -439,7 +439,7 @@ def test_engram_and_expert_estimates_compose(tmp_path):
     )
 
 
-def _synthetic_affine_experts(tmp_path, fraction, seed=412):
+def _synthetic_affine_experts(tmp_path, fraction, seed=412, dim=64):
     """A one-layer stacked affine checkpoint with a resident reference Expert."""
     from mlx.utils import tree_flatten
 
@@ -450,13 +450,13 @@ def _synthetic_affine_experts(tmp_path, fraction, seed=412):
 
     mx.random.seed(seed)
     config = ModelConfig(
-        dim=64, moe_inter_dim=64, n_layers=1, n_routed_experts=8, n_activated_experts=2
+        dim=dim, moe_inter_dim=dim, n_layers=1, n_routed_experts=8, n_activated_experts=2
     )
     reference = Expert(config, True)
     specs = {}
     for proj in ("w1", "w3", "w2"):
         arrays = mx.quantize(
-            mx.random.normal((8, 64, 64)).astype(mx.bfloat16) * 0.05,
+            mx.random.normal((8, dim, dim)).astype(mx.bfloat16) * 0.05,
             bits=4,
             group_size=32,
             mode="affine",
@@ -535,6 +535,44 @@ def test_restore_slots_grows_back_and_refills_on_misses(tmp_path):
             reference(x, idx, weights).view(mx.uint16),
         )
         assert set(slots.slot_of) == {0, 1, 2, 3, 4, 5}
+    finally:
+        plan.close()
+
+
+def test_in_place_release_after_restore_frees_active_memory(tmp_path):
+    reference, disk, plan = _synthetic_affine_experts(tmp_path, 0.75, dim=1024)
+    slots = disk.slots
+    try:
+        slots.ensure_ids([0, 1, 2, 3, 4, 5])
+        assert slots.release_slots(3) == plan.expert_bytes * 3
+        assert slots.restore_slots() == plan.expert_bytes * 3
+        # A hit with no miss keeps slots 0..2 populated while reordering LRU.
+        assert slots.ensure_ids([3]) == [0]
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        freed = slots.release_slots(3)
+        mx.synchronize()
+        mx.clear_cache()
+        after = mx.get_active_memory()
+        assert freed == plan.expert_bytes * 3
+        assert slots.capacity == 3 and slots.free == []
+        assert list(slots.slot_of) == [4, 5, 3]
+        for proj in ("w1", "w3", "w2"):
+            ref_lin = getattr(reference, proj)
+            cur_lin = getattr(slots.expert, proj)
+            for field in ("weight", "scales", "biases"):
+                cur = getattr(cur_lin, field)
+                ref = getattr(ref_lin, field)
+                for expert, slot in slots.slot_of.items():
+                    got = cur[slot]
+                    want = ref[expert]
+                    if cur.dtype == mx.bfloat16:
+                        got = got.view(mx.uint16)
+                        want = want.view(mx.uint16)
+                    np.testing.assert_array_equal(np.array(got), np.array(want))
+        assert slots._views_current()
+        assert before - after >= int(0.8 * freed)
     finally:
         plan.close()
 
