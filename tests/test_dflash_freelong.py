@@ -491,6 +491,58 @@ def test_packed_layout_and_tree_layout_query_capture():
     assert mx.allclose(q_tree, q0[:, :, :1, :], atol=1e-3, rtol=1e-3).item()
 
 
+def test_chain_captures_the_verifying_request(monkeypatch):
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    class EndOfForwardError(Exception):
+        pass
+
+    class Target:
+        def __call__(self, tokens, **kwargs):
+            x = mx.ones((1, tokens.shape[1], 128), dtype=mx.bfloat16)
+            self.model.layers[2].self_attn(x)
+            return SimpleNamespace(logits=x, hidden_states=[x, x])
+
+    target = Target()
+    target.model = SimpleNamespace(
+        layers=[SimpleNamespace(self_attn=_StubAttn(128, 4, 32)) for _ in range(4)]
+    )
+    ctrl = FreeLongController(target, layer_idx=2, heads=(0, 1, 2, 3), window=2048)
+    target._omlx_drafter = SimpleNamespace(freelong=ctrl, target_layer_ids=[2], depth=1)
+    for uid in (20, 21):
+        ctrl.start_request(str(uid), 3072)
+        ctrl.append_request(str(uid), mx.zeros((1, 3072, 128), dtype=mx.bfloat16), 0)
+        ctrl.bind_uid(str(uid), uid)
+
+    # Stop after the real forward, before the draft can consume the capture.
+    forward = bg._call_backbone_captured
+
+    def verify(*args, **kwargs):
+        forward(*args, **kwargs)
+        raise EndOfForwardError
+
+    monkeypatch.setattr(bg, "_call_backbone_captured", verify)
+    state = bg._MtpState(
+        uid=21, chain=True, next_main=mx.array([8]), drafts=mx.array([9])
+    )
+    batch = SimpleNamespace(
+        model=target,
+        uids=[21],
+        prompt_cache=[],
+        samplers=[None],
+        fallback_sampler=None,
+        logits_processors=None,
+    )
+    try:
+        with pytest.raises(EndOfForwardError):
+            bg._run_verify_cycle_chain(batch, state)
+        ctrl.record_committed(21, count=1)
+        assert ctrl._by_uid[21].recent_q
+        assert not ctrl._by_uid[20].recent_q
+    finally:
+        ctrl.detach()
+
+
 def test_uid_keyed_capture_isolates_boundary_emits_and_copy_all_batches():
     layers = [SimpleNamespace(self_attn=_StubAttn(128, 4, 32)) for _ in range(4)]
     target = SimpleNamespace(model=SimpleNamespace(layers=layers))
