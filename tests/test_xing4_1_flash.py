@@ -348,3 +348,12 @@ def test_parse_tool_call_glued_open_multiple_calls():
     assert [call["name"] for call in calls] == ["bash", "write"]
     assert json.loads(calls[0]["arguments"]) == {"command": "pwd"}
     assert json.loads(calls[1]["arguments"]) == {"path": "a.txt"}
+
+
+def test_make_cache_matches_indexer_presence():
+    model = Model(ModelArgs.from_dict(MINI))
+    cache = model.make_cache()
+    assert len(cache) == len(model.model.layers)
+    for layer, layer_cache in zip(model.model.layers, cache):
+        expected = 2 if layer.self_attn.indexer is not None else 1
+        assert len(layer_cache.caches) == expected

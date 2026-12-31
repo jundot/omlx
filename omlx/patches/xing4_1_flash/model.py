@@ -650,4 +650,11 @@ class Model(nn.Module):
         return predicate
 
     def make_cache(self):
-        return [CacheList(KVCache(), KVCache()) for _ in self.layers]
+        # Shared DSA layers carry no indexer: one KVCache slot only. A second
+        # empty slot stores as a (1,) placeholder that poisons prefix restore.
+        return [
+            CacheList(KVCache(), KVCache())
+            if layer.self_attn.indexer is not None
+            else CacheList(KVCache())
+            for layer in self.layers
+        ]
