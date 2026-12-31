@@ -321,3 +321,30 @@ def test_parse_tool_calls_impl_xing_branch():
     assert len(calls) == 1
     assert calls[0].function.name == "bash"
     assert json.loads(calls[0].function.arguments) == {"command": "pwd"}
+
+
+def test_parse_tool_call_envelope_glued_open():
+    from omlx.patches.xing4_1_flash.tool_parser import parse_tool_call
+
+    text = (
+        "Let's execute.\n\nJ'appelle la commande.\n"
+        ">bash<param_key>command</param_key><param_value>ls -la /tmp</param_value>"
+        "</function-name>"
+    )
+    calls = parse_tool_call(text, None)
+    assert [call["name"] for call in calls] == ["bash"]
+    assert json.loads(calls[0]["arguments"]) == {"command": "ls -la /tmp"}
+
+
+def test_parse_tool_call_glued_open_multiple_calls():
+    from omlx.patches.xing4_1_flash.tool_parser import parse_tool_call
+
+    text = (
+        ">bash<param_key>command</param_key><param_value>pwd</param_value>"
+        ">write<param_key>path</param_key><param_value>a.txt</param_value>"
+        "</function-name>"
+    )
+    calls = parse_tool_call(text, None)
+    assert [call["name"] for call in calls] == ["bash", "write"]
+    assert json.loads(calls[0]["arguments"]) == {"command": "pwd"}
+    assert json.loads(calls[1]["arguments"]) == {"path": "a.txt"}
