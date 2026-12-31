@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import gc
+import io
 import json
+import weakref
 import zlib
 
 import numpy as np
@@ -284,7 +287,7 @@ def test_flash_engram_submits_ids_before_prefix_only_for_ssd(tmp_path, monkeypat
     monkeypatch.setattr(mx, "async_eval", record)
     monkeypatch.setattr(Engram, "lookup", record_lookup)
     monkeypatch.setattr(
-        verify_dispatch, "short_gpu_verify", lambda rows: verifying and rows == 2
+        verify_dispatch, "eligible", lambda rows: verifying and rows == 2
     )
 
     engram(streams, ngrams, keep)
@@ -351,20 +354,36 @@ def _with_dfly(config):
     )
 
 
-def _draft_block(lm, hidden, row, anchor):
-    block, _ = lm.dspark_forward(
-        hidden[:, : row + 1], mx.array([int(anchor)]), draft_length=3
+def _with_dfly21(config):
+    return dict(
+        _with_dfly(config),
+        dfly_block_size=8,
+        dfly_sample_from_anchor=True,
+        dfly_mtp_fusion="fuse012",
+        dfly_enable_lm_head_fp32=False,
+        dfly_enable_hidden_correction=False,
+        dfly_enable_logit_correction=True,
+        dfly_logit_correction_num_slots=7,
+        dfly_logit_correction_rank=128,
     )
-    return np.array(block)
 
 
-@pytest.mark.parametrize("kind", ["hy4", "flash"])
+def _draft_block(lm, hidden, row, anchor, cache):
+    block, _ = lm.dspark_forward(
+        hidden[:, : row + 1], mx.array([int(anchor)]), cache, draft_length=3
+    )
+    return np.array(lm.dspark_step_logits(block, 2, mx.array([int(anchor)])))
+
+
+@pytest.mark.parametrize("kind", ["hy4", "flash", "flash-dfly21"])
 def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
     # Verify blocks of 4 on an 8-slot sliding window rotate the ring, close
     # compressed-indexer groups and extend the Engram history; a rejected
     # tail must leave every cache as if only the accepted prefix had run.
     cache_rollback.apply()
-    model = _model(_with_dfly(_hy4_config() if kind == "hy4" else _flash_config()))
+    config = _hy4_config() if kind == "hy4" else _flash_config()
+    with_dfly = _with_dfly21 if kind == "flash-dfly21" else _with_dfly
+    model = _model(with_dfly(config))
     lm = model.language_model
     lm.configure_mtp(True, 3)
     seq = _ids(4, n=SEQ + 8)
@@ -380,14 +399,16 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
     row = committed - 1
     for accepted in (3, 0, 1, 2, 3):
         anchor = seq[committed]
-        drafted = _draft_block(lm, out.hidden_states[0], row, anchor)
+        drafted = _draft_block(lm, out.hidden_states[0], row, anchor, cache)
         fresh = model.make_cache()
         plain = lm(
             mx.array(seq[None, :committed].astype(np.int32)),
             cache=fresh,
             return_hidden=True,
         )
-        expected = _draft_block(lm, plain.hidden_states[0], committed - 1, anchor)
+        expected = _draft_block(
+            lm, plain.hidden_states[0], committed - 1, anchor, fresh
+        )
         np.testing.assert_allclose(drafted, expected, atol=2e-4)
 
         block = seq[committed : committed + 4].copy()
@@ -579,7 +600,7 @@ def test_exact_block_index_selection_matches_one_row_decode():
         assert mx.array_equal(got, want).item()
 
 
-def _generate(model, prompts, count, use_mtp):
+def _generate(model, prompts, count, use_mtp, depth=3):
     """Greedy tokens per prompt from mlx-lm's BatchGenerator with the MTP loop."""
     from types import SimpleNamespace
 
@@ -588,7 +609,7 @@ def _generate(model, prompts, count, use_mtp):
     from omlx.models.vlm import VLMModelAdapter
 
     lm = model.language_model
-    lm.configure_mtp(use_mtp, 3)
+    lm.configure_mtp(use_mtp, depth)
     lm._omlx_mtp_depth_fixed = True
     adapter = VLMModelAdapter(
         SimpleNamespace(
@@ -639,6 +660,243 @@ def test_mtp_generation_matches_greedy(monkeypatch, kind, bits):
     assert drafts, "the MTP loop must draft"
 
 
+def test_dfly21_anchor_generation(monkeypatch):
+    assert apply_mlx_lm_mtp_patch()
+    monkeypatch.setattr(language, "EXACT_VERIFY", True)
+    model = _model(_with_dfly21(_flash_config()))
+    model.set_dtype(mx.bfloat16)
+    lm = model.language_model
+    step = type(lm).dspark_step_logits
+    seen = set()
+
+    def track(self, block, index, previous):
+        seen.add((block[0].shape[1], index))
+        return step(self, block, index, previous)
+
+    monkeypatch.setattr(type(lm), "dspark_step_logits", track)
+    prompt = [_ids(12, n=26)]
+    expected = _generate(model, prompt, 16, use_mtp=False)
+    assert _generate(model, prompt, 16, use_mtp=True, depth=7) == expected
+    assert (7, 6) in seen
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="prepares on the GPU")
+def test_dfly21_block_prepared_before_the_rollback_matches_one_after(monkeypatch):
+    cache_rollback.apply()
+    config = _with_dfly21(_flash_config())
+    config["text_config"]["index_topk"] = 2048
+    model = _model(config)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    lm = model.language_model
+    lm.configure_mtp(True, 7)
+    ids = mx.array(_ids(5, n=2108)[None])
+    for accepted, depth in ((7, 7), (3, 4), (0, 1)):
+        cache = model.make_cache()
+        lm(ids[:, :2100], cache=cache, skip_logits=True)
+        cache_rollback.set_undo_armed(True)
+        try:
+            hidden = lm(ids[:, 2100:], cache=cache, return_hidden=True).hidden_states[0]
+        finally:
+            cache_rollback.set_undo_armed(False)
+        anchor = mx.array([9])
+        early = lm.dspark_prepare_block(
+            cache, hidden, mx.array([accepted]), anchor, 7, depth
+        )()
+        assert lm.mtp_partial_rollback(cache, accepted, 7)
+        late, _ = lm.dspark_forward(
+            hidden[:, : accepted + 1], anchor, cache, draft_length=depth
+        )
+        assert early[0].shape[1] == depth
+        for before, after in zip(early, late, strict=True):
+            assert mx.array_equal(before, after)
+
+
+def test_dfly21_draft_math_follows_the_reference_formulas():
+    config = ModelConfig.from_dict(_with_dfly21(_flash_config()))
+    draft = _model(_with_dfly21(_flash_config())).language_model.dfly
+    draft.layers, draft.final_norm = [], nn.Identity()
+    weights = {k: np.array(v, np.float64) for k, v in tree_flatten(draft.parameters())}
+    eps = config.text_config.rms_norm_eps
+    rng = np.random.default_rng(0)
+    table = rng.normal(size=(VOCAB, 128))
+    hidden = rng.normal(size=128)
+
+    def norm(x, name):
+        return x / np.sqrt(np.mean(x * x) + eps) * weights[name + ".weight"]
+
+    def embed(ids):
+        return mx.array(table, dtype=mx.float32)[ids]
+
+    rows = draft.block_hidden(
+        embed, mx.array(hidden, dtype=mx.float32)[None, None], mx.array([7]), 0, [], 5
+    )
+    z = [norm(table[7], "mtp_fusion.enorm"), norm(hidden, "mtp_fusion.hnorm")]
+    fused = weights["mtp_fusion.eh_proj.weight"] @ np.concatenate(z)
+    expected = table[[7] + [VOCAB - 1] * 4]
+    for row, gate in enumerate(("gate", "gate1", "gate2")):
+        expected[row] += weights[f"mtp_fusion.{gate}"] * fused
+    np.testing.assert_allclose(rows[0], expected, atol=1e-4)
+
+    base = rng.normal(size=VOCAB)
+    lc = "logit_correction."
+    z = [norm(hidden, lc + "hidden_norm"), norm(table[9], lc + "embed_norm")]
+    gate, up = (
+        weights[f"{lc}{name}.weight"] @ np.concatenate(z)
+        for name in ("gate_proj", "up_proj")
+    )
+    low_rank = weights[lc + "down_proj.weight"] @ (gate / (1 + np.exp(-gate)) * up)
+    for slot in (0, 6):
+        got = draft.correct_logits(
+            embed,
+            mx.array(hidden, dtype=mx.float32)[None],
+            mx.array([9]),
+            slot,
+            mx.array(base, dtype=mx.float32)[None],
+        )
+        scaled = low_rank * weights[lc + "slot_scale"][slot]
+        expected = base + weights[lc + "out_proj.weight"] @ scaled
+        np.testing.assert_allclose(got[0], expected, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "override, message",
+    [
+        ({"dfly_enable_hidden_correction": True}, "either hidden or logit"),
+        ({"dfly_logit_correction_num_slots": 6}, "scales 6 slots of a 7-draft"),
+        ({"dfly_mtp_fusion": "fuse9"}, "Unsupported DFly fusion"),
+    ],
+)
+def test_dfly21_rejects_layouts_it_cannot_draft(override, message):
+    config = dict(_with_dfly21(_flash_config()), **override)
+    with pytest.raises(ValueError, match=message):
+        Model(ModelConfig.from_dict(config))
+
+
+def _draft_as_released(weights):
+    draft = {
+        k.replace("language_model.dfly.", "model.dfly_layers.").replace(
+            "_layers.layers.", "_layers."
+        ): v
+        for k, v in weights.items()
+        if k.startswith("language_model.dfly.")
+    }
+    for key in [k for k in draft if k.endswith("embed_q.weight")]:
+        base = key.removesuffix("embed_q.weight")
+        q, v = draft.pop(key), draft.pop(base + "unembed_out.weight")
+        both = mx.concatenate([q.swapaxes(-1, -2), v], axis=1)
+        draft[base + "kv_b_proj.weight"] = both.reshape(-1, both.shape[-1])
+    draft["model.dfly_layers.confidence_head.proj.weight"] = mx.zeros((1, 128))
+    return draft
+
+
+def _bf16_parameters(model):
+    return {
+        k: v.astype(mx.bfloat16) if v.dtype == mx.float32 else v
+        for k, v in tree_flatten(model.parameters())
+    }
+
+
+@pytest.mark.parametrize("with_dfly", [_with_dfly, _with_dfly21])
+def test_oq_build_with_its_drafter_loads(tmp_path, with_dfly):
+    apply_patch()
+    config = with_dfly(_flash_config())
+    weights = _bf16_parameters(_model(config))
+    target = {k: v for k, v in weights.items() if ".dfly." not in k}
+    source, out = tmp_path / "source", tmp_path / "oq"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps(config))
+    released = {**target, **_draft_as_released(weights)}
+    mx.save_safetensors(str(source / "model.safetensors"), released)
+
+    loaded = load_vlm_model(source, strict=True)
+    for key, value in tree_flatten(loaded.parameters()):
+        assert mx.array_equal(value, weights[key]), key
+
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        4,
+        preserve_mtp=True,
+        sensitivity_map_override=dict.fromkeys(range(6), 0.01),
+    )
+    draft = load_vlm_model(out, strict=True).language_model.dfly
+    assert isinstance(draft.layers[0].mlp.gate_proj, nn.QuantizedLinear)
+
+    shard = next(out.glob("*.safetensors"))
+    tensors = mx.load(str(shard))
+    del tensors["language_model.dfly.layers.0.mlp.gate_proj.biases"]
+    (out / "model.safetensors.index.json").unlink(missing_ok=True)
+    mx.save_safetensors(str(shard), tensors)
+    with pytest.raises(ValueError, match="dfly.layers.0.mlp.gate_proj.biases"):
+        load_vlm_model(out, strict=True)
+
+
+def test_int4_release_loads(tmp_path):
+    apply_patch()
+    config = _with_dfly21(_flash_config())
+    config["text_config"].update(
+        routed_expert_hidden_size=128, moe_intermediate_size=128
+    )
+    weights = _bf16_parameters(_model(config))
+    released = {
+        k.removeprefix("language_model."): v
+        for k, v in weights.items()
+        if ".dfly." not in k and ".switch_mlp." not in k
+    }
+    released.update(_draft_as_released(weights))
+    expected = {}
+
+    def pack(*shape):
+        codes = mx.random.randint(0, 16, (*shape[:-1], shape[-1] // 8, 8))
+        shifts = 4 * mx.arange(8, dtype=mx.uint32)
+        words = (codes.astype(mx.uint32) << shifts).sum(axis=-1).view(mx.int32)
+        scales = mx.full((*shape[:-1], shape[-1] // 128), 0.25, mx.bfloat16)
+        return words, scales, (codes.flatten(-2) - 8) * 0.25
+
+    for layer in range(1, 6):
+        source = f"model.layers.{layer}.mlp.experts"
+        target = f"model.layers.{layer}.mlp.switch_mlp"
+        for name, rows in (("gate_up_proj", 256), ("down_proj", 128)):
+            words, scales, value = pack(16, rows, 128)
+            released[f"{source}.{name}_packed"] = words
+            released[f"{source}.{name}_scale"] = scales
+            expected[f"{target}.{name}"] = value
+        both = expected.pop(f"{target}.gate_up_proj")
+        expected[f"{target}.gate_proj"] = both[:, :128]
+        expected[f"{target}.up_proj"] = both[:, 128:]
+    for name in ("gate_proj", "up_proj", "down_proj", "out_proj"):
+        base = f"model.dfly_layers.logit_correction.{name}"
+        shape = released.pop(f"{base}.weight").shape
+        words, scales, expected[f"dfly.logit_correction.{name}"] = pack(*shape)
+        released[f"{base}.weight_packed"] = words
+        released[f"{base}.weight_scale"] = scales
+        released[f"{base}.weight_shape"] = mx.array(shape)
+    released["model.dfly_layers.lm_head.weight"] = mx.zeros((VOCAB, 128), mx.uint8)
+    released["model.dfly_layers.lm_head.weight_scale"] = mx.ones((3, 1), mx.bfloat16)
+
+    int4 = {"num_bits": 4, "type": "int", "strategy": "group", "group_size": 128}
+    fp8 = {"num_bits": 8, "type": "float", "block_structure": [128, 128]}
+    config["quantization_config"] = {
+        "quant_method": "compressed-tensors",
+        "format": "mixed-precision",
+        "config_groups": {
+            "linear_fp8": {"format": "float-quantized", "weights": fp8},
+            "moe_int4": {"format": "pack-quantized", "weights": int4},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), released)
+
+    model = load_vlm_model(tmp_path, strict=True)
+    modules = dict(model.language_model.named_modules())
+    for path, value in expected.items():
+        m = modules[path]
+        got = mx.dequantize(m.weight, m.scales, m.biases, m.group_size, m.bits)
+        assert mx.array_equal(got, value), path
+        assert memoryview(m.weight).c_contiguous, path
+
+
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
     """Two requests draft at once, each from its own caches.
@@ -651,19 +909,26 @@ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
     assert apply_mlx_lm_mtp_patch()
     model = _quantized_model(kind, None, dfly=True, calm=True, dtype=mx.float32)
     lm = model.language_model
-    drafts = []
-    original = type(lm).dspark_forward
+    drafts, caches = [], []
+    original, note = type(lm).dspark_forward, type(lm)._note_position_delta
 
     def tracked(self, *args, **kwargs):
         drafts.append(1)
         return original(self, *args, **kwargs)
 
+    def noted(self, positions, cache, length):
+        caches.append(weakref.ref(cache[0]))
+        return note(self, positions, cache, length)
+
     monkeypatch.setattr(type(lm), "dspark_forward", tracked)
+    monkeypatch.setattr(type(lm), "_note_position_delta", noted)
     prompts = [_ids(11, n=26), _ids(12, n=19)]
     expected = [_generate(model, [p], 10, use_mtp=False)[0] for p in prompts]
     drafts.clear()
     assert _generate(model, prompts, 10, use_mtp=True) == expected
     assert len(drafts) > 2
+    gc.collect()
+    assert caches and not any(ref() for ref in caches)
 
 
 def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
@@ -709,6 +974,29 @@ def test_calibration_walk_matches_native_forward(model):
     assert mx.array_equal(core.norm(core.hc_head(inputs)), native).item()
 
 
+def test_text_decode_leaves_no_unread_position_history():
+    lm = _model(_flash_config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache[0].caches[2].values)
+    assert graph.getvalue().count("SliceUpdate") <= 1
+
+
+@pytest.mark.parametrize("config", [_hy4_config, _flash_config])
+def test_short_context_leaves_no_unread_index_history(config):
+    lm = _model(config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    index = cache[0].caches[1]
+    for array in (index.keys, index.values):
+        graph = io.StringIO()
+        mx.export_to_dot(graph, array)
+        assert graph.getvalue().count("SliceUpdate") <= 1
+
+
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
     from mlx_vlm.utils import load_model
@@ -749,6 +1037,9 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
     )
     assert "language_model.lm_head" in streamed.entries
     assert streamed.entries.keys() == resident.keys()
+    if kind == "flash":
+        indexer = "language_model.model.layers.0.self_attn.compressed_indexer"
+        assert f"{indexer}.query_projection" in streamed.entries
     for name, entry in resident.items():
         np.testing.assert_array_equal(streamed.entries[name].counts, entry.counts)
         np.testing.assert_allclose(
@@ -1352,18 +1643,19 @@ def test_dfly_anchor_position_includes_the_image_delta(kind):
     lm = model.language_model
     lm.configure_mtp(True, 3)
     ids, merged = _image_prompt(model)
+    cache = model.make_cache()
     out = lm(
         mx.array(ids[None]),
-        cache=model.make_cache(),
+        cache=cache,
         inputs_embeds=merged.inputs_embeds,
         position_ids=merged.position_ids,
         return_hidden=True,
     )
     assert lm._position_delta.value.tolist() == [-21]
-    hidden, anchor = out.hidden_states[0], mx.array([int(ids[-1])])
-    shifted = np.array(lm.dspark_forward(hidden, anchor, draft_length=3)[0])
+    hidden = out.hidden_states[0]
+    shifted = _draft_block(lm, hidden, len(ids) - 1, ids[-1], cache)
     lm._position_delta.value = None
-    plain = np.array(lm.dspark_forward(hidden, anchor, draft_length=3)[0])
+    plain = _draft_block(lm, hidden, len(ids) - 1, ids[-1], cache)
     assert np.abs(shifted - plain).max() > 1e-3
 
 
@@ -1381,3 +1673,32 @@ def test_flash_history_restored_without_positions_still_serves_text():
         np.array(lm(mx.array([[int(t)]]), cache=cache).logits)[0, 0] for t in ids[24:]
     ]
     np.testing.assert_allclose(np.stack(steps), expected[24:], atol=2e-4)
+
+
+def test_refine_slots_releases_engram_embedding_before_writer():
+    cfg = _flash_config()
+    text = ModelConfig.from_dict(cfg).text_config
+    layer_idx = text.engram_layer_ids[0] - 1
+    block = language.DecoderLayer(text, layer_idx)
+    mx.eval(block.parameters())
+    assert block.engram_layer.multi_head_embedding.embedding.weight.size > 0
+    seen_sizes = []
+
+    class DummyWriter:
+        def process(self, collector, modules, stats):
+            seen_sizes.append(
+                block.engram_layer.multi_head_embedding.embedding.weight.size
+            )
+
+        def layer_done(self, idx):
+            pass
+
+    oq._refine_slots(
+        block,
+        f"language_model.model.layers.{layer_idx}.",
+        layer_idx,
+        lambda collector: True,
+        DummyWriter(),
+        {"skipped_layers": 0},
+    )
+    assert seen_sizes == [0]

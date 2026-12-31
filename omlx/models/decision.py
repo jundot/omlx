@@ -25,6 +25,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_map
 from mlx_vlm.utils import load as vlm_load
 
 from ..model_discovery import DECISION_SIDECAR_WEIGHTS, _vision_weight_bytes
@@ -52,6 +53,25 @@ def round4(value: float) -> float:
     return round(float(value), 4)
 
 
+def output_rows(head: nn.Module, ids: mx.array) -> mx.array:
+    """Rows of an output projection for ``ids``, dequantized if needed."""
+    if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
+        biases = head.get("biases")
+        rows = mx.dequantize(
+            head.weight[ids],
+            head.scales[ids],
+            None if biases is None else biases[ids],
+            group_size=head.group_size,
+            bits=head.bits,
+            mode=getattr(head, "mode", "affine"),
+        )
+        scale = head.get("output_scale")
+        if scale is not None:
+            rows = rows * (scale[ids, None] if scale.ndim == 1 else scale)
+        return rows
+    return head.weight[ids]
+
+
 def decode_images(urls: list[str] | None) -> list:
     return [load_image(url, field="images") for url in urls or []]
 
@@ -69,6 +89,19 @@ def image_digest(pixel_values: np.ndarray, image_grid_thw: np.ndarray) -> bytes:
     digest.update(pixels.tobytes())
     digest.update(np.ascontiguousarray(image_grid_thw, dtype=np.int64).tobytes())
     return digest.digest()
+
+
+def clone_cache(cache: list, batch_size: int) -> list:
+    """Return a mutable copy of layer caches with each row repeated."""
+    cloned = copy.deepcopy(cache)
+    for layer_cache in cloned:
+        layer_cache.state = tree_map(
+            lambda x: (
+                mx.repeat(x, batch_size, axis=0) if isinstance(x, mx.array) else x
+            ),
+            layer_cache.state,
+        )
+    return cloned
 
 
 @dataclass
@@ -256,12 +289,19 @@ class DecisionBackbone:
         self, ids: np.ndarray, last_position: mx.array | None
     ) -> tuple[mx.array, mx.array | None]:
         """Embed text that follows a prefilled prefix ending at ``last_position``."""
-        embeds = self._text_model.embed_tokens(mx.array(ids)[None])
+        return self.embed_continuations(ids[None], last_position)
+
+    def embed_continuations(
+        self, ids: np.ndarray, last_position: mx.array | None
+    ) -> tuple[mx.array, mx.array | None]:
+        """Embed a ``(B, L)`` batch of text continuations after ``last_position``."""
+        embeds = self._text_model.embed_tokens(mx.array(ids))
         if last_position is None:
             return embeds, None
-        steps = mx.arange(1, len(ids) + 1, dtype=last_position.dtype)
-        positions = last_position[:, :, None] + steps[None, None, :]
-        return embeds, positions
+        batch_size, length = ids.shape
+        steps = mx.arange(1, length + 1, dtype=last_position.dtype)
+        base = mx.broadcast_to(last_position[:, :, None], (3, batch_size, 1))
+        return embeds, base + steps[None, None, :]
 
     def prefill(
         self,
@@ -296,6 +336,40 @@ class DecisionBackbone:
             yield end - start
             start = end
         return mx.concatenate(kept, axis=0) if keep_all else kept[-1][0]
+
+    def prefill_batched(
+        self,
+        ids: np.ndarray,
+        lengths: list[int],
+        embeds: mx.array,
+        positions: mx.array | None,
+        cache: list,
+        chunk_size: ChunkSize,
+    ) -> Generator[int, None, mx.array]:
+        """Run right-padded causal prefill for a ``(B, L)`` batch of continuations."""
+        tokens = mx.array(ids)
+        batch_size, total = ids.shape
+        final_rows: list[mx.array | None] = [None] * batch_size
+        start = 0
+        while start < total:
+            step = max(1, chunk_size() // batch_size)
+            end = min(total, start + step)
+            hidden = self._forward(
+                tokens[:, start:end],
+                embeds[:, start:end],
+                None if positions is None else positions[..., start:end],
+                cache,
+            )
+            to_eval: list[Any] = [[c.state for c in cache]]
+            for row, length in enumerate(lengths):
+                target = length - 1
+                if start <= target < end:
+                    final_rows[row] = hidden[row, target - start]
+                    to_eval.append(final_rows[row])
+            mx.eval(*to_eval)
+            yield sum(max(0, min(end, length) - start) for length in lengths)
+            start = end
+        return mx.stack(final_rows, axis=0)
 
     def prefill_prefix(
         self,
@@ -425,15 +499,4 @@ class DecisionBackbone:
 
     def output_rows(self, ids: mx.array) -> mx.array:
         """Rows of the output projection for ``ids``, dequantized if needed."""
-        head = self._lm_head
-        if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
-            biases = head.get("biases")
-            return mx.dequantize(
-                head.weight[ids],
-                head.scales[ids],
-                None if biases is None else biases[ids],
-                group_size=head.group_size,
-                bits=head.bits,
-                mode=getattr(head, "mode", "affine"),
-            )
-        return head.weight[ids]
+        return output_rows(self._lm_head, ids)

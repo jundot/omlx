@@ -12,19 +12,23 @@ import mlx.nn as nn
 
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
 from . import decode_fused
-from .head import project_logits
+from .head import head_logits, project_logits
 from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
-from .quantization import quantize_activation
+from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
 
 class DSparkAttention(Attention):
-    def append_context(self, main_x, cache, *, start_offset=None):
-        c = self._config
-        start = cache.offset if start_offset is None else start_offset
+    def context_rows(self, main_x, start):
         positions = range(start, start + main_x.shape[1])
-        kv = quantize_activation(
-            rope(self.kv_norm(self.wkv(main_x)), positions, c, False)
+        kv = decode_fused.tensor_unit_rows(self.wkv, main_x)
+        kv = self.wkv(main_x) if kv is None else kv
+        return quantize_activation(
+            rope(self.kv_norm(kv), positions, self._config, False)
         )
+
+    def append_context(self, main_x, cache, *, start_offset=None):
+        start = cache.offset if start_offset is None else start_offset
+        kv = self.context_rows(main_x, start)
         cache.append(kv[:, None], start_offset=start_offset)
 
     def append_context_rows(self, main_xs, caches):
@@ -125,9 +129,27 @@ class ConfidenceHead(nn.Module):
         super().__init__()
         self.proj = nn.Linear(c.dim + c.dspark_markov_rank, 1, bias=False)
 
+    def unpack(self):
+        p = self.proj
+        if isinstance(p, QuantizedProjection):
+            self.proj = nn.Linear(p.input_dims, 1, bias=False)
+            self.proj.weight = mx.dequantize(
+                p.weight,
+                p.scales,
+                p.get("biases"),
+                group_size=p.group_size,
+                bits=p.bits,
+                mode=p.mode,
+            )
+
     def __call__(self, h, markov):
         joined = mx.concatenate([h, markov], axis=-1).astype(mx.float32)
         return (joined @ self.proj.weight.astype(mx.float32).T).squeeze(-1)
+
+    def split(self, h):
+        """The logits of ``h`` alone, and the weights for the Markov embedding."""
+        weight = self.proj.weight[0].astype(mx.float32)
+        return h.astype(mx.float32) @ weight[: h.shape[-1]], weight[h.shape[-1] :]
 
 
 class DSparkBlock(Block):
@@ -162,7 +184,9 @@ class DSparkBlock(Block):
             and all(item.keys is not None and item.keys.shape[2] == c.window_size for item in items)
             and decode_fused.supported(self, c)
         ):
-            return decode_fused.draft_block_nb(self, h, pre, items, c)
+            rings = [pack_activation(item.keys[0, 0]) for item in items]
+            trig = decode_fused.draft_trig(c, [item.offset for item in items], h.shape[1])
+            return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c, {})
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
@@ -172,6 +196,48 @@ class DSparkBlock(Block):
         )
         h = hc_post(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), h, fo, fc)
         return h, fp
+
+    def queue_block(self, model, main_hidden, row, anchor, cache, depth):
+        """proposal_forward for a verify whose last committed row (``row``, an array) the
+        host does not know yet, from the first stage. Returns the draft logits, what
+        ConfidenceHead.split gives for the block, and every stage's context rows of
+        ``main_hidden``, or None where the fused stages do not run."""
+        c = model._config
+        ready = all(
+            item.keys is not None
+            and item.keys.shape[2] == c.window_size
+            and decode_fused.supported(stage, stage._config)
+            for stage, item in zip(model.mtp, cache)
+        )
+        if not ready or not 1 <= depth <= min(c.dspark_block_size, decode_fused.MAX_BATCH):
+            return None
+        start, rows = cache[0].offset, main_hidden.shape[1]
+        projected = decode_fused.tensor_unit_rows(self.main_proj, main_hidden)
+        projected = self.main_norm(self.main_proj(main_hidden) if projected is None else projected)
+        cos, sin = decode_fused.draft_trig(c, [start + 1], rows + depth - 1)
+        at = row + mx.arange(depth)
+        slots = mx.arange(c.window_size)
+        age = (start + row - slots) % c.window_size
+        held = mx.where(age <= row, c.window_size + row - age, slots)
+        context = [stage.attn.context_rows(projected, start) for stage in model.mtp]
+        # mlx: launches of different command buffers overlap, a barrier stops all of its own.
+        mx.async_eval(context)
+        rings = [
+            pack_activation(mx.concatenate([item.keys[0, 0], kv[0]]))[held]
+            for item, kv in zip(cache, context)
+        ]
+        mx.async_eval(rings)
+        h, pre = _block_input(model, anchor.reshape(1, 1), depth)
+        shared = {}
+        for stage, ring in zip(model.mtp, rings):
+            h, pre = decode_fused.draft_block_nb(
+                stage, h, pre, [ring], cos[at], sin[at], stage._config, shared
+            )
+        _, hidden, sums = decode_fused._expand(decode_fused.residual_of(h, shared), c)
+        normed = decode_fused._norm_quant(*decode_fused._normed(model.mtp[-1].norm, hidden, sums, c))[0]
+        confidence = model.mtp[-1].confidence_head.split(hidden)
+        mx.async_eval(confidence)
+        return head_logits(model.head, normed[None], draft=True), confidence, context
 
 
 def make_stages(c):
@@ -244,7 +310,7 @@ def proposal_forward(model, input_ids, cache, draft_length=None):
     """Compute parallel draft logits; the shared loop applies Markov biases."""
     h = proposal_hidden(model, input_ids, cache, draft_length)
     final = model.mtp[-1]
-    return project_logits(final.norm(h), model.head.weight), h
+    return head_logits(model.head, final.norm(h), draft=True), h
 
 
 def proposal_hidden(model, input_ids, cache, draft_length=None):
@@ -252,6 +318,14 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     (several requests' blocks can share one head projection)."""
     c = model._config
     width = max(1, min(draft_length or c.dspark_block_size, c.dspark_block_size))
+    h, pre = _block_input(model, input_ids, width)
+    for stage, item in zip(model.mtp, cache):
+        h, pre = stage(h, pre, item)
+    return hc_pre(h, pre)
+
+
+def _block_input(model, input_ids, width):
+    c = model._config
     input_ids = input_ids.reshape(input_ids.shape[0], -1)[:, -1:]
     ids = mx.concatenate(
         [
@@ -266,6 +340,4 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     )
     h = mx.repeat(model.embed(ids)[..., None, :], c.hc_mult, -2)
     pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
-    for stage, item in zip(model.mtp, cache):
-        h, pre = stage(h, pre, item)
-    return hc_pre(h, pre)
+    return h, pre

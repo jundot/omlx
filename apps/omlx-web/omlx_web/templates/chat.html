@@ -7,11 +7,11 @@
 <script src="/admin/static/js/purify.min.js"></script>
 <script src="/admin/static/js/marked.umd.js"></script>
 <script src="/admin/static/js/marked-highlight.umd.js"></script>
+<script src="/admin/static/js/markdown_html.js"></script>
 <script src="/admin/static/js/markdown_math.js"></script>
 
 <!-- Code highlighting -->
-<link rel="stylesheet" id="hljs-light-theme" href="/admin/static/css/hljs-github.min.css">
-<link rel="stylesheet" id="hljs-dark-theme" href="/admin/static/css/hljs-github-dark.min.css" disabled>
+<link rel="stylesheet" href="/admin/static/css/hljs-theme.css">
 <script src="/admin/static/js/highlight.min.js"></script>
 <script src="/admin/static/js/hljs-python.min.js"></script>
 <script src="/admin/static/js/hljs-javascript.min.js"></script>
@@ -1213,7 +1213,7 @@
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    <div class="api-key-modal fixed inset-0 bg-black/50 flex items-center justify-center z-[1000]"
+    <div class="api-key-modal fixed inset-0 modal-scrim flex items-center justify-center z-[1000]"
         :class="{ 'hidden': apiKeySet }" x-cloak>
         <div class="bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl">
             <h2 class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
@@ -1997,6 +1997,25 @@
                 </button>
             </div>
             <div class="max-w-4xl mx-auto">
+                <div x-show="chatStorageNotice" x-cloak role="alert"
+                    class="mb-2 px-3 py-2 rounded-xl border border-line-strong bg-surface-alt text-xs text-fg flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0 text-fg-secondary"></i>
+                        <span x-text="window.t(chatStorageNotice === 'failed' ? 'chat.storage_full_notice' : 'chat.storage_trimmed_notice')"></span>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="downloadChats()"
+                            class="px-2.5 py-1 rounded-lg border border-line bg-surface hover:bg-surface-muted text-xs font-medium text-fg cursor-pointer transition-colors">
+                            {{ t('chat.download_chats') }}
+                        </button>
+                        <button type="button" @click="chatStorageNotice = null"
+                            class="p-1 rounded-lg text-fg-tertiary hover:bg-surface-muted hover:text-fg cursor-pointer transition-colors"
+                            :aria-label="window.t('chat.storage_notice_dismiss')"
+                            :title="window.t('chat.storage_notice_dismiss')">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                </div>
                 <div class="input-container" :class="{ 'drag-over': isDragOver }" @dragover.prevent="isDragOver = true"
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
@@ -2063,7 +2082,7 @@
                         @keydown.enter="onComposerEnter($event)"
                         @input="autoResize($event.target)" @paste="handlePaste($event)"
                         :placeholder="hasAsrSupport() ? window.t('chat.input_placeholder_asr') : (isMobile ? window.t('chat.input_placeholder_mobile') : window.t('chat.input_placeholder'))"
-                        :disabled="!apiKeySet || !currentModel || isCurrentChatStreaming() || hasAsrSupport()" rows="1"
+                        :disabled="!apiKeySet || !currentModel || hasAsrSupport()" rows="1"
                         class="block w-full px-4 pt-3.5 pb-1 bg-transparent resize-none outline-none text-sm max-h-32"
                         style="color: var(--text-primary);"></textarea>
 
@@ -2718,7 +2737,7 @@
         x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100"
         x-transition:leave="transition ease-in duration-150"
         x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0">
-        <div class="fixed inset-0 bg-black/50" @click="showChatSettingsModal = false"></div>
+        <div class="fixed inset-0 modal-scrim" @click="showChatSettingsModal = false"></div>
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop
                 x-transition:enter="transition ease-out duration-200"
@@ -2772,8 +2791,8 @@
 
     <!-- Keyboard Shortcuts Help -->
     <div x-show="showShortcutsHelp" x-cloak x-transition.opacity
-        class="fixed inset-0 z-[200] flex items-center justify-center px-4"
-        style="background-color: rgb(var(--palette-black) / 0.6);" @click="showShortcutsHelp = false">
+        class="fixed inset-0 z-[200] flex items-center justify-center px-4 modal-scrim"
+        @click="showShortcutsHelp = false">
         <div class="w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
             <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
                 <h3 class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
@@ -2810,8 +2829,12 @@
     // Configure marked.js
     marked.use({
         breaks: true,
-        gfm: true
+        gfm: true,
+        tokenizer: {
+            del: src => src.startsWith('~~') ? false : undefined
+        }
     });
+    marked.use(OmlxMarkdownHtml);
     marked.use(OmlxMarkdownMath);
 
     if (typeof markedHighlight !== 'undefined') {
@@ -2895,6 +2918,7 @@
             currentChatId: null,
             chatHistory: [],
             chatHistoryPending: true,
+            chatStorageNotice: null,
             _thinkingDomSeq: 0,
             _adminModelsList: null,
             _adminModelsListPromise: null,
@@ -5796,6 +5820,7 @@
         const persist = () => localStorage.setItem(key, JSON.stringify(toStore));
         try {
             persist();
+            this.chatStorageNotice = null;
         } catch (e) {
             if (e?.name !== 'QuotaExceededError' && !/quota/i.test(String(e?.message || ''))) {
                 console.error('Failed to save chat history:', e);
@@ -5805,6 +5830,9 @@
                 toStore.pop();
                 try {
                     persist();
+                    const droppedCurrent = this.chatHistory.some(c => c.id === this.currentChatId)
+                        && !toStore.some(c => c.id === this.currentChatId);
+                    this.chatStorageNotice = droppedCurrent ? 'failed' : 'trimmed';
                     console.warn('Chat history trimmed to fit localStorage quota');
                     return;
                 } catch (retryErr) {
@@ -5814,6 +5842,7 @@
                     }
                 }
             }
+            this.chatStorageNotice = 'failed';
             console.error('Chat history too large for localStorage even after trimming');
         }
     },
@@ -7630,19 +7659,23 @@
 
         const newContent = this.editContent.trim();
         const editImages = [...this.editImages];
+        const original = session.messages[index].content;
+        const editFiles = Array.isArray(original)
+            ? original.filter(p => p.type === 'file' && p.file?.file_data)
+            : [];
 
         // Remove all messages from this index onwards
         session.messages = session.messages.slice(0, index);
         this.messages = session.messages;
         this.scheduleEnhanceMessages();
 
-        // Build message content, preserving images
         let content;
-        if (editImages.length > 0) {
+        if (editImages.length > 0 || editFiles.length > 0) {
             content = [];
             for (const img of editImages) {
                 content.push({ type: 'image_url', image_url: { url: img } });
             }
+            content.push(...editFiles);
             content.push({ type: 'text', text: newContent });
         } else {
             content = newContent;
@@ -8018,7 +8051,9 @@
                 this.rightSidebarOpen = false;
                 return;
             }
-            if (!this._isTypingTarget(e) && this.isCurrentChatStreaming()) {
+            const composing = e.isComposing || e.keyCode === 229;
+            const canStop = e.target === this.$refs.messageInput ? !composing : !this._isTypingTarget(e);
+            if (canStop && this.isCurrentChatStreaming()) {
                 this.stopStreaming();
             }
             return;
@@ -8487,13 +8522,6 @@
             this.systemThemeListener = (e) => {
                 this.activeTheme = e.matches ? 'dark' : 'light';
                 document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-                const lightTheme = document.getElementById('hljs-light-theme');
-                const darkTheme = document.getElementById('hljs-dark-theme');
-                if (lightTheme && darkTheme) {
-                    lightTheme.disabled = this.activeTheme === 'dark';
-                    darkTheme.disabled = this.activeTheme === 'light';
-                }
             };
             window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
         } else {
@@ -8502,13 +8530,6 @@
         }
 
         document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-        const lightTheme = document.getElementById('hljs-light-theme');
-        const darkTheme = document.getElementById('hljs-dark-theme');
-        if (lightTheme && darkTheme) {
-            lightTheme.disabled = this.activeTheme === 'dark';
-            darkTheme.disabled = this.activeTheme === 'light';
-        }
     }
         };
     }

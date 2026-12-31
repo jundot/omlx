@@ -87,6 +87,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let ssdCacheDir: String?
         let ssdCacheUnavailable: Bool?
         let ssdCacheMaxSize: String?
+        let cacheCompression: Bool?
         let hotCacheOnly: Bool?
         let hotCacheMaxSize: String?
         let initialCacheBlocks: Int?
@@ -479,6 +480,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var concurrentPriority: String? = nil
 
     var cacheEnabled: Bool? = nil
+    var cacheCompression: Bool? = nil
     var hotCacheOnly: Bool? = nil
     var hotCacheMaxSize: String? = nil
     var ssdCacheDir: String? = nil

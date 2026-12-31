@@ -9,6 +9,7 @@
 ] %}
             <div x-show="mainTab === 'status'" x-cloak role="tabpanel" id="panel-status" aria-labelledby="tab-status">
                 <div class="animate-fade-in-up">
+                    {% include "dashboard/_nax_build_banner.html" %}
                     <!-- First-run guide: only when the first model list was empty. -->
                     <template x-if="onboardingState === 'first'">
                         <div class="mb-4 rounded-2xl border border-neutral-200 bg-neutral-50 px-5 py-4 flex flex-wrap items-center justify-between gap-4">

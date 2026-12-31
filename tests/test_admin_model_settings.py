@@ -148,9 +148,12 @@ async def test_lora_adapter_is_checked_when_it_changes(tmp_path):
 
     with pytest.raises(HTTPException) as conflict:
         admin_routes._validate_model_settings(
-            entry, {"lora_adapter": str(adapter), "dflash_enabled": True}
+            entry, {"lora_adapter": str(adapter), "vlm_mtp_enabled": True}
         )
     assert conflict.value.status_code == 400
+    admin_routes._validate_model_settings(
+        entry, {"lora_adapter": str(adapter), "dflash_enabled": True}
+    )
 
     # The picker still lists the saved adapter, with why it cannot load.
     manager = MagicMock()
@@ -309,6 +312,29 @@ async def test_resent_embedding_audio_settings_keep_loaded_engine():
     pool._unload_engine.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_embedding_prompts_save_without_reload():
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    settings = ModelSettings(embedding_document_prompt="D: ")
+
+    result = await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            embedding_query_prompt="Instruct: x\nQuery: ",
+            embedding_document_prompt="",
+        ),
+    )
+
+    assert settings.embedding_query_prompt == "Instruct: x\nQuery: "
+    assert settings.embedding_document_prompt is None
+    assert result["requires_reload"] is False
+    pool._unload_engine.assert_not_awaited()
+
+
 def test_embedding_audio_length_must_be_positive():
     with pytest.raises(ValueError):
         admin_routes.ModelSettingsRequest(embedding_audio_max_seconds=0)
@@ -460,6 +486,31 @@ async def test_gpu_power_limit_saves_without_reload():
     with pytest.raises(pydantic.ValidationError):
         request(1)
     assert admin_routes._normalize_profile_settings({"gpu_power_limit_w": 0}) == {}
+
+
+@pytest.mark.asyncio
+async def test_max_concurrent_requests_applies_without_reload():
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    pool.apply_model_concurrency_limit = AsyncMock()
+    settings = ModelSettings()
+
+    def request(limit):
+        return admin_routes.ModelSettingsRequest(max_concurrent_requests=limit)
+
+    result = await _update_settings(pool, settings, request(1))
+    assert settings.max_concurrent_requests == 1
+    assert result["requires_reload"] is False
+    pool.apply_model_concurrency_limit.assert_awaited_once_with(entry.model_id)
+    pool._unload_engine.assert_not_awaited()
+
+    await _update_settings(pool, settings, request(None))
+    assert settings.max_concurrent_requests is None
+
+    with pytest.raises(pydantic.ValidationError):
+        request(0)
 
 
 @pytest.mark.asyncio
@@ -701,6 +752,9 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("minimax_m2", False),
         ("muse_glimmer", True),
         ("muse_spark", False),
+        ("mistral_large5", True),
+        ("Mistral-Large5", True),
+        ("mistral", False),
         ("llama", False),
         (None, False),
     ],
@@ -744,6 +798,37 @@ async def test_oqh_checkpoint_refuses_a8_and_ane_prefill(tmp_path, field):
     assert excinfo.value.status_code == 400
     assert "oQh" in excinfo.value.detail
     assert getattr(settings, field) in (None, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type,expected",
+    [("qwen3_5", True), ("deepseek_v41", True), ("qwen3_5_moe", False)],
+)
+async def test_only_trellis_checkpoints_with_a8_kernels_accept_a8_prefill(
+    tmp_path, model_type, expected
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": model_type, "omlx_oqh": {"version": 2}})
+    )
+    pool, entry = _failed_pool()
+    entry.config_model_type = model_type
+    entry.model_path = str(tmp_path)
+    settings = ModelSettings()
+    request = admin_routes.ModelSettingsRequest(a8_prefill_enabled=True)
+
+    with patch.object(admin_routes, "_oq_a8_kernels_available", return_value=True):
+        options = admin_routes._model_options(
+            {"config_model_type": model_type, "model_path": str(tmp_path)}, None
+        )
+        if expected:
+            await _update_settings(pool, settings, request)
+        else:
+            with pytest.raises(admin_routes.HTTPException):
+                await _update_settings(pool, settings, request)
+
+    assert options["a8_prefill_supported"] is expected
+    assert bool(settings.a8_prefill_enabled) is expected
 
 
 @pytest.mark.asyncio
@@ -848,6 +933,23 @@ async def test_auto_type_keeps_text_only_qwen4_on_the_vlm_engine(tmp_path):
     pool, entry = _failed_pool()
     entry.model_path = str(tmp_path)
     entry.config_model_type = "qwen4_moe"
+    entry.engine_type = "vlm"
+
+    await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(model_type_override=None),
+    )
+
+    assert (entry.model_type, entry.engine_type) == ("llm", "vlm")
+
+
+@pytest.mark.asyncio
+async def test_auto_type_keeps_text_only_muse_glimmer_on_the_vlm_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    entry.config_model_type = "muse_glimmer"
     entry.engine_type = "vlm"
 
     await _update_settings(
@@ -995,6 +1097,26 @@ async def test_qwen_ane_prefill_allows_fused_down_at_half_fraction():
 
     assert settings.qwen35_ane_prefill_fused_down is True
     assert settings.qwen35_ane_prefill_fraction == 0.5
+
+
+@pytest.mark.asyncio
+async def test_qwen_ane_prefill_ignores_fused_down_limits_on_single_ane():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen3_5"
+    settings = ModelSettings()
+
+    await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            qwen35_ane_prefill_fused_down=True,
+            qwen35_ane_prefill_dual_ane=False,
+            qwen35_ane_prefill_cpu_enabled=True,
+        ),
+    )
+
+    assert settings.qwen35_ane_prefill_fused_down is True
+    assert settings.qwen35_ane_prefill_dual_ane is False
 
 
 @pytest.mark.asyncio

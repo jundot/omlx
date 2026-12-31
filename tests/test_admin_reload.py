@@ -4,6 +4,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,7 +13,8 @@ from fastapi.testclient import TestClient
 
 import omlx.server  # noqa: F401 — ensure server module is imported first
 import omlx.admin.routes as admin_routes
-from omlx.engine_pool import EnginePool
+from omlx.engine_pool import EngineEntry, EnginePool
+from omlx.exceptions import InsufficientMemoryError
 from omlx.model_settings import InitialSettingsResult, ModelSettingsManager
 
 
@@ -211,12 +213,6 @@ class TestApplyModelDirsRuntime:
         "charges, ceiling", [((6,), 0), ((6, 3), 0), ((6,), 12)]
     )
     def test_reload_during_retirement(self, tmp_path, monkeypatch, charges, ceiling):
-        """A detached engine debits its own charge only after settlement."""
-        from types import SimpleNamespace
-
-        from omlx.engine_pool import EngineEntry
-        from omlx.exceptions import InsufficientMemoryError
-
         pool = EnginePool()
         state = SimpleNamespace(engine_pool=pool, settings_manager=None)
         monkeypatch.setattr(omlx.server, "_server_state", state)
@@ -267,7 +263,6 @@ class TestApplyModelDirsRuntime:
                 )
                 loader = AsyncMock(side_effect=load)
                 monkeypatch.setattr(pool, "_load_engine", loader)
-                # With zero live gauges only the outstanding charge binds.
                 if ceiling:
                     pool._get_final_ceiling = lambda: ceiling
                     with pytest.raises(InsufficientMemoryError) as refused:
@@ -446,7 +441,7 @@ class TestApplyModelDirsRuntime:
             return f"Model directory is not writable: {args[0]}"
 
         monkeypatch.setattr(
-            "omlx.model_discovery.model_directory_write_error",
+            "omlx.admin.routes.model_directory_write_error",
             fail_write_check,
         )
 
@@ -465,6 +460,33 @@ class TestApplyModelDirsRuntime:
             )
         assert success is True
         pool.discover_models.assert_called_once_with([str(primary.resolve())], [])
+
+    @pytest.mark.parametrize(
+        ("primary", "error"),
+        [("locked/models", "Permission denied"), ("link", "Broken symlink")],
+    )
+    def test_rescan_reports_unavailable_primary(self, tmp_path, primary, error):
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        target = tmp_path / "unmounted"
+        (tmp_path / "link").symlink_to(target)
+        mock_server_state = MagicMock()
+
+        locked.chmod(0o000)
+        try:
+            with patch.object(omlx.server, "_server_state", mock_server_state):
+                success, msg, _ = asyncio.run(
+                    admin_routes._apply_model_dirs_runtime(
+                        [str(tmp_path / primary)], writable=False
+                    )
+                )
+        finally:
+            locked.chmod(0o700)
+
+        assert success is False
+        assert error in msg
+        assert not target.exists()
+        mock_server_state.engine_pool.discover_models.assert_not_called()
 
 
 def _reload_client(tmp_path, monkeypatch):

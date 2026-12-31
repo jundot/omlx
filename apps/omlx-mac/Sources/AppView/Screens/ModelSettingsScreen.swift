@@ -991,6 +991,10 @@ private struct BasicSection: View {
     @Bindable var vm: ModelSettingsScreenVM
     let client: OMLXClient
 
+    private var showsConcurrencyRow: Bool {
+        vm.isLLMLike && !vm.isDiffusionModel && vm.effectiveExternalEngine.isEmpty
+    }
+
     var body: some View {
         SectionHeader(String(localized: "settings.basic.section",
                              defaultValue: "Basic Settings",
@@ -1047,6 +1051,19 @@ private struct BasicSection: View {
                                               comment: "Placeholder shown when no TTL is configured"),
                           mono: true, suffix: "s", width: .controlCompact)
                     .onSubmit { Task { await vm.save(.ttl, client: client) } }
+            }
+            if showsConcurrencyRow {
+                Row(label: String(localized: "settings.basic.max_concurrent.label",
+                                  defaultValue: "Max Concurrent Requests",
+                                  comment: "Row label for the per-model limit on simultaneous requests"),
+                    sublabel: String(localized: "settings.basic.max_concurrent.sub",
+                                     defaultValue: "How many requests this model works on at once. The rest wait their turn. Empty = the global limit.",
+                                     comment: "Sublabel for the per-model limit on simultaneous requests")) {
+                    TextInput(text: $vm.maxConcurrentRequests,
+                              placeholder: vm.defaultMaxConcurrentRequests,
+                              mono: true, width: .controlCompact)
+                        .onSubmit { Task { await vm.save(.maxConcurrentRequests, client: client) } }
+                }
             }
             Row(label: String(localized: "settings.advanced.pin_memory.label",
                               defaultValue: "Pin in memory",
@@ -2442,7 +2459,7 @@ private struct AccelerationSection: View {
     private var a8PrefillSublabel: String {
         if let reason = vm.a8PrefillConflictReason { return reason }
         let text = String(localized: "settings.experimental.qwen_oq_a8.sub",
-                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1 and MiniMax M3, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
+                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
                       comment: "Sublabel describing the oQ INT8-activation prefill kernels")
         guard vm.model?.a8PrefillSupported != true, !vm.prefillHelperNodeID.isEmpty else {
             return text

@@ -155,6 +155,9 @@ final class AppControlServer: @unchecked Sendable {
 
     private func handle(clientFD: Int32) {
         defer { close(clientFD) }
+        var on: Int32 = 1
+        // Darwin: setsockopt fails with EINVAL once the peer has closed the socket
+        guard setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return }
         let data = readRequest(fd: clientFD)
         let response: Response
         do {
