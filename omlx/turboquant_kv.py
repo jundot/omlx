@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import weakref
 from typing import List, Optional
 
 import mlx.core as mx
@@ -40,6 +42,9 @@ from mlx_vlm.turboquant import (
     _write_state,
     turboquant_enabled,
 )
+
+from .patches.vlm_batch_kv_capacity import _EARLY_GROWTH_MIN_BYTES
+from .utils.metal_sync import _sync_and_clear_cache
 
 logger = logging.getLogger(__name__)
 
@@ -376,9 +381,35 @@ def _roll_state(state, shifts, axis: int = 2):
     raise TypeError(f"Unsupported TurboQuant state type: {type(state)!r}")
 
 
+def row_end_mask(ends, left_padding, width: int, length: int, window_size=None):
+    """Causal mask of a ``width``-column bank whose row ``b`` ends at ``ends[b]``.
+
+    Row ``b``'s ``length`` queries sit at its own end.
+    """
+    queries = mx.array(ends)[:, None, None] + mx.arange(length)[None, :, None]
+    columns = mx.arange(width + length)[None, None, :]
+    mask = (columns <= queries) & (columns >= left_padding[:, None, None])
+    if window_size is not None:
+        mask = mask & (columns > queries - window_size)
+    return mask[:, None]
+
+
+def quantize_kv(cache, keys: mx.array, values: mx.array) -> tuple:
+    """The packed states of ``keys`` and ``values`` with the codecs of ``cache``."""
+    cache._ensure_codecs(keys, values)
+    new_keys, new_values = cache._try_fused_kv_quantize(keys, values)
+    if new_keys is None:
+        new_keys = cache.key_codec.quantize(keys)
+        new_values = cache.value_codec.quantize(values)
+    return new_keys, new_values
+
+
 # ---------------------------------------------------------------------------
 # BatchTurboQuantKVCache — inherits TurboQuantKVCache
 # ---------------------------------------------------------------------------
+
+
+_decode_mask = threading.local()
 
 
 class BatchTurboQuantKVCache(TurboQuantKVCache):
@@ -481,11 +512,7 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
 
     def _update_rows(self, keys: mx.array, values: mx.array):
         """Append ``keys``/``values`` row by row at each row's own end."""
-        self._ensure_codecs(keys, values)
-        new_keys, new_values = self._try_fused_kv_quantize(keys, values)
-        if new_keys is None:
-            new_keys = self.key_codec.quantize(keys)
-            new_values = self.value_codec.quantize(values)
+        new_keys, new_values = quantize_kv(self, keys, values)
         ends = self._ends()
         n_new = keys.shape[2]
         used = self._phys_end
@@ -529,12 +556,28 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
 
+    def _reserve_columns(self, needed: int) -> None:
+        if self.keys is None or _state_length(self.keys) >= needed:
+            return
+        used, step = self._phys_end, self.cache_step
+        self.keys = _reserve_state_capacity(self.keys, used, needed, step)
+        self.values = _reserve_state_capacity(self.values, used, needed, step)
+        self._cached_state = None
+        self._cached_state_offset = -1
+        mx.eval(self.keys, self.values)
+        mx.synchronize()
+        if mx.get_cache_memory() >= _EARLY_GROWTH_MIN_BYTES:
+            _sync_and_clear_cache()
+
     # ---- update_and_fetch override for B>1 only ----------------------------
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         if isinstance(self.offset, int):
             # B=1: parent's method directly (zero overhead)
             return super().update_and_fetch(keys, values)
+        # mlx: an offset that no layer reads keeps one buffer per step until it is evaluated.
+        keys = mx.depends(keys, self.offset)
+        self._reserve_columns(self._phys_end + keys.shape[2])
         if self._row_ends is not None:
             return self._update_rows(keys, values)
         # B>1: track per-request offset separately from state offset
@@ -585,14 +628,9 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         if isinstance(offset, int):
             return create_attention_mask(N, offset, return_array, window_size)
         if self._row_ends is not None:
-            # Row b's queries sit at its own end.
-            ends = mx.array(self._row_ends)[:, None, None]
-            queries = ends + mx.arange(N)[None, :, None]
-            columns = mx.arange(max(self._row_ends) + N)[None, None, :]
-            mask = (columns <= queries) & (columns >= self.left_padding[:, None, None])
-            if window_size is not None:
-                mask = mask & (columns > queries - window_size)
-            return mask[:, None]
+            return row_end_mask(
+                self._row_ends, self.left_padding, self._phys_end, N, window_size
+            )
         if (
             isinstance(offset, mx.array)
             and offset.size == 1
@@ -609,9 +647,21 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # row departs, offset.max() undercounts and blinds the survivors to
         # their own tail context.
         phys = self._phys_end
-        return create_causal_mask(
+        mask = create_causal_mask(
             N, offset=phys, window_size=window_size, left_padding=self.left_padding
         )
+        if N == 1 and window_size is None:
+            _decode_mask.mask = weakref.ref(mask)
+            _decode_mask.padding = weakref.ref(self.left_padding)
+        return mask
+
+    @staticmethod
+    def decode_padding(mask):
+        """Row starts of ``mask`` if this thread's last ``make_mask(1)`` built it."""
+        ref = getattr(_decode_mask, "mask", None)
+        if mask is not None and ref is not None and ref() is mask:
+            return _decode_mask.padding()
+        return None
 
     # prefill_attention and dequantize inherited from TurboQuantKVCache
 
@@ -670,9 +720,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         ends = None
         if self._row_ends is not None:
             ends = mx.array(self._row_ends)[batch_indices].reshape(-1).tolist()
-        if self.keys is not None:
-            self.keys = _filter_state(self.keys, batch_indices)
-            self.values = _filter_state(self.values, batch_indices)
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
         # Shift left to drop shared padding, mirroring BatchKVCache.filter().
@@ -682,12 +729,14 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # leaves that mask min_left_pad columns wider than the dense layer's
         # keys and crashes the next decode step (#2237).
         min_left_pad = int(self.left_padding.min().item())
-        if min_left_pad > 0:
-            if self.keys is not None:
-                # Keep the spare columns past the written end.
+        if self.keys is not None:
+            if min_left_pad > 0:
                 capacity = _state_length(self.keys)
                 self.keys = _slice_state_range(self.keys, min_left_pad, capacity)
                 self.values = _slice_state_range(self.values, min_left_pad, capacity)
+            self.keys = _filter_state(self.keys, batch_indices)
+            self.values = _filter_state(self.values, batch_indices)
+        if min_left_pad > 0:
             self._phys_end -= min_left_pad
             self.left_padding = self.left_padding - min_left_pad
         if ends is not None:
@@ -853,7 +902,11 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             value_states.append((vs, rows, p))
             rows += _state_rows(ks)
 
-        if rows:
+        if len(caches) == 1 and rows == 1:
+            source = caches[0]
+            batch.keys = _slice_state(source.keys, _state_length(source.keys))
+            batch.values = _slice_state(source.values, _state_length(source.values))
+        elif rows:
             capacity = _spare_capacity(max_length)
             batch.keys = _place_states(reference_key_state, key_states, rows, capacity)
             batch.values = _place_states(

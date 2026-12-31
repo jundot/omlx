@@ -29,6 +29,7 @@ from omlx.utils.sampling import (
     make_logit_bias_processor,
     make_sampler,
     make_shared_sampler,
+    seed_request_stream,
     select_logprobs,
 )
 
@@ -71,6 +72,14 @@ def test_categorical_advances_rng_state_each_call():
 
     for i in range(1, len(states)):
         assert states[i] != states[i - 1], f"RNG did not advance at step {i}"
+
+
+@pytest.mark.parametrize(("seed", "wrapped"), [(-1, 2**64 - 1), (2**64, 0)])
+def test_seed_outside_64_bits_wraps(seed, wrapped):
+    mx.random.seed(wrapped)
+    expected = _capture_rng()
+    seed_request_stream(seed)
+    assert _capture_rng() == expected
 
 
 def test_make_sampler_is_stochastic_with_top_p():
@@ -148,6 +157,12 @@ def test_apply_top_k_keeps_only_k_tokens():
     assert out_np[0, 3] == 4.0
     # The others must be -inf
     assert all(np.isinf(out_np[0, i]) and out_np[0, i] < 0 for i in (0, 1, 2))
+
+
+@pytest.mark.parametrize("top_k", [5, 1000])
+def test_apply_top_k_keeps_every_token_when_k_covers_the_vocab(top_k):
+    logits = mx.array([[1.0, 2.0, 3.0, 4.0, 5.0]])
+    assert apply_top_k(logits, top_k).tolist() == logits.tolist()
 
 
 def test_apply_min_p_masks_below_threshold():

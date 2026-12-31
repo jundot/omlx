@@ -21,9 +21,16 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..exceptions import ModelBusyError, ModelNotFoundError
+from ..exceptions import (
+    InsufficientMemoryError,
+    ModelBusyError,
+    ModelNotFoundError,
+    ModelTooLargeError,
+    ModelUnavailableError,
+)
 from .autoconfigure import (
     STRATEGIES,
+    THUNDERBOLT_BRIDGE_FIX,
     build_rdma_matrix,
     choose_backend,
     choose_parallelism,
@@ -51,6 +58,7 @@ from .launch import (
     preflight_remote_hosts,
     probe_remote_admission_ceiling,
     probe_remote_host,
+    remove_deployment_snapshots,
     run_cluster_performance_probe,
     stop_deployment_processes,
 )
@@ -898,8 +906,14 @@ def _resolve_fabric(
     )
     if rdma["ok"] and unverified_rdma is not None:
         rdma["ok"] = False
+        bridged = unverified_rdma.ok and unverified_rdma.source.interface.startswith(
+            "bridge"
+        )
         rdma["reason"] = (
-            "not every cluster pair verified over RDMA: "
+            "the RDMA ports do not answer while the hosts reach each other "
+            f"over {unverified_rdma.source.interface}. {THUNDERBOLT_BRIDGE_FIX}."
+            if bridged
+            else "not every cluster pair verified over RDMA: "
             f"{unverified_rdma.reason}"
         )
 
@@ -1069,6 +1083,16 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 )
             except (DistributedLaunchError, OSError, ValueError):
                 peer_statuses[host.node_id] = None
+    python_by_node = {
+        node_id: str(
+            ((status or {}).get("status") or {})
+            .get("runtime", {})
+            .get("python_executable")
+            or ""
+        )
+        for node_id, status in peer_statuses.items()
+        if status
+    }
     issues = preflight_issues(
         peer_statuses,
         model_path=request.model_path,
@@ -1084,16 +1108,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 peer_import_issues,
                 {host.node_id: host.ssh for host in request.hosts},
                 model_path=request.model_path,
-                python_by_node={
-                    node_id: str(
-                        ((status or {}).get("status") or {})
-                        .get("runtime", {})
-                        .get("python_executable")
-                        or ""
-                    )
-                    for node_id, status in peer_statuses.items()
-                    if status
-                },
+                python_by_node=python_by_node,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             warnings.append(f"Peer environment check failed: {exc}")
@@ -1186,6 +1201,9 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 fabric_error = str(exc)
                 warnings.append(f"Address discovery failed: {fabric_error}")
     activation_hosts = [host.model_dump() for host in ordered_hosts]
+    for host in activation_hosts:
+        if not host["python_executable"]:
+            host["python_executable"] = python_by_node.get(host["node_id"]) or None
     if fabric is not None:
         backend, backend_reason = fabric["backend"], fabric["backend_reason"]
         warnings.extend(fabric.get("warnings", ()))
@@ -2637,6 +2655,8 @@ async def _activate_and_report(
                 logger.exception(
                     "Could not restore the cluster registry for %s", model_id
                 )
+            if isinstance(exc, (ModelTooLargeError, InsufficientMemoryError)):
+                raise
             if isinstance(exc, Exception):
                 raise DistributedLaunchError(
                     f"Cluster readiness check failed: {exc}"
@@ -2656,6 +2676,8 @@ async def _activate_and_report(
         ) from exc
     except DistributedLaunchError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (OSError, PlanningError, ValueError) as exc:
@@ -2951,8 +2973,12 @@ async def forget_cluster(node_id: str | None = None):
     if not forget_all and not targets and not affected:
         raise HTTPException(status_code=404, detail="cluster member not found")
     # Do not revoke peer trust if local teardown fails or a request is active.
+    snapshots_kept_on: set[str] = set()
     for deployment in affected:
-        await deactivate_cluster_deployment(deployment.deployment_id, local_only=True)
+        removal = await deactivate_cluster_deployment(
+            deployment.deployment_id, local_only=True
+        )
+        snapshots_kept_on.update(removal["snapshots_kept_on"])
     results = []
     try:
         for target in targets:
@@ -2965,13 +2991,14 @@ async def forget_cluster(node_id: str | None = None):
         "stopped": False,
         "forgotten_node_ids": targets,
         "removed_deployment_ids": [item.deployment_id for item in affected],
+        "snapshots_kept_on": sorted(snapshots_kept_on),
         "revocations": results,
     }
 
 
 @router.delete("/deployments/{deployment_id}")
 async def deactivate_cluster_deployment(deployment_id: str, local_only: bool = False):
-    """Stop the resident cluster, then disable future distributed loads."""
+    """Stop the resident cluster, disable future loads and free its snapshots."""
 
     registry = get_cluster_registry()
     deployment = await asyncio.to_thread(registry.get, deployment_id)
@@ -3008,11 +3035,15 @@ async def deactivate_cluster_deployment(deployment_id: str, local_only: bool = F
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not removed:
         raise HTTPException(status_code=404, detail="cluster deployment not found")
+    snapshots_kept_on = await asyncio.to_thread(
+        remove_deployment_snapshots, deployment, local_only=local_only
+    )
     return {
         "ok": True,
         "deployment_id": deployment_id,
         "stopped": not local_only,
         "local_only": local_only,
+        "snapshots_kept_on": snapshots_kept_on,
     }
 
 
@@ -3086,13 +3117,19 @@ async def load_cluster_deployment(deployment_id: str):
             )
         entry = pool.get_entry(model_id)
         resident = getattr(entry, "engine", None) if entry is not None else None
-        if resident is not None and (
-            getattr(resident, "runtime_failed_reason", None)
+        if (
+            getattr(entry, "load_failed", False)
+            or getattr(resident, "runtime_failed_reason", None)
             or getattr(entry, "pending_unload_reason", None)
         ):
             await pool.prepare_cluster_reload(model_id)
         engine = await pool.get_engine(model_id)
-        if getattr(engine, "deployment", None) != deployment:
+        loaded_deployment = getattr(engine, "deployment", None)
+        if (
+            loaded_deployment is None
+            or loaded_deployment.deployment_id != deployment.deployment_id
+            or loaded_deployment.plan_hash != deployment.plan_hash
+        ):
             raise DistributedLaunchError(
                 "engine pool did not load the configured distributed plan"
             )
@@ -3110,8 +3147,10 @@ async def load_cluster_deployment(deployment_id: str):
             status_code=409,
             detail="The model is already changing state; wait and try again.",
         ) from exc
-    except (DistributedLaunchError, RuntimeError) as exc:
+    except (DistributedLaunchError, ModelUnavailableError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {

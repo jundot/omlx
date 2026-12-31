@@ -14,18 +14,20 @@ import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ..adapter.muse_glimmer import MUSE_GLIMMER_MODEL_TYPES
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    oq_a8_model_supported,
     specprefill_draft,
     validate_ane_prefill,
 )
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
@@ -84,6 +86,7 @@ class BatchedEngine(BaseEngine):
         enable_thinking: bool | None = None,
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
+        lora_adapters: list[str | None] | None = None,
     ):
         """
         Initialize the batched engine.
@@ -103,6 +106,10 @@ class BatchedEngine(BaseEngine):
         self._enable_thinking = enable_thinking
         self._model_settings = model_settings
         self._prefill_eviction_callback = prefill_eviction_callback
+        self.lora_adapters = lora_adapters
+        self.lora_default: str | None = None
+        self._lora_switch: AdapterSwitch | None = None
+        self.lora_errors: dict[str, str] = {}
 
         self._model = None
         self._tokenizer = None
@@ -265,7 +272,7 @@ class BatchedEngine(BaseEngine):
                 elif method == "homebrew":
                     logger.info(
                         "Structured output requires xgrammar. "
-                        "Reinstall with: brew reinstall omlx --with-grammar"
+                        "Reinstall with: brew reinstall jundot/omlx/omlx --with-grammar"
                     )
                 else:
                     logger.info(
@@ -370,6 +377,9 @@ class BatchedEngine(BaseEngine):
         # this tokenizer. Repair it here only for MiMo-format templates (#4933).
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
+        if self.model_type in MUSE_GLIMMER_MODEL_TYPES:
+            # mlx-lm: its Muse parser also reads calls quoted in notes and answers.
+            self._tokenizer._tool_call_start = None
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         # Apply post-load transforms (e.g., IndexCache for DSA models)
@@ -455,7 +465,18 @@ class BatchedEngine(BaseEngine):
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
+        if self.lora_adapters:
+            self._lora_switch, self.lora_errors = await loop.run_in_executor(
+                get_mlx_executor(), apply_adapter_set, self._model, self.lora_adapters
+            )
+            logger.info(
+                "LoRA adapters %s: %d projections",
+                self.lora_adapters,
+                len(self._lora_switch),
+            )
+            for path, reason in self.lora_errors.items():
+                logger.warning("LoRA adapter %s could not be loaded: %s", path, reason)
+        elif lora_path:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter, self._model, lora_path
             )
@@ -510,12 +531,6 @@ class BatchedEngine(BaseEngine):
                 )
 
                 apply_turboquant_attention_patch()
-                tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
-                logger.info(
-                    "KV cache compression enabled: %s, %s bits",
-                    getattr(self._model_settings, "turboquant_kv_scheme", "turboquant"),
-                    tq_bits,
-                )
 
         # Install after TurboQuant so only non-quantized, long SDPA256 prefills
         # take the bounded route used by the prefill memory estimator.
@@ -566,11 +581,16 @@ class BatchedEngine(BaseEngine):
         # oQ mixed-bit QxA8 prefill kernels. Gated on the per-model setting
         # because it quantizes activations to INT8, which changes numerics;
         # the patch itself falls through for anything it cannot route.
-        # A8 and ANE prefill read affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
-        if oqh and a8_prefill_on(self._model_settings):
-            logger.warning("A8 prefill does not read oQh weights; it stays off")
-        elif a8_prefill_on(self._model_settings):
+        a8_on = a8_prefill_on(self._model_settings)
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+        elif a8_on and not reads_a8(self._model_name, self.model_type):
+            logger.warning("A8 prefill does not read this oQh build; it stays off")
+        elif a8_on:
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 
@@ -717,6 +737,25 @@ class BatchedEngine(BaseEngine):
                             "qwen35_ane_prefill_cpu_shared_resource",
                             True,
                         ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                        attn_mlp_fraction=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_attn_mlp_fraction",
+                            None,
+                        ),
+                        attn_q_gate=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_attn_q_gate",
+                                False,
+                            )
+                        ),
                     )
 
                 ane_count = await loop.run_in_executor(
@@ -789,6 +828,7 @@ class BatchedEngine(BaseEngine):
 
         # TurboQuant KV cache: propagate bits to scheduler
         scheduler = self._engine.engine.scheduler
+        scheduler._lora_switch = self._lora_switch
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release
         scheduler.moe_offload_restore = offload_restore
@@ -801,6 +841,10 @@ class BatchedEngine(BaseEngine):
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
+                causal_pipeline=getattr(
+                    self._model, "_omlx_ane_causal_pipeline_config", None
+                )
+                is not None,
             )
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
@@ -813,6 +857,21 @@ class BatchedEngine(BaseEngine):
                 scheduler._turboquant_skip_last = getattr(
                     self._model_settings, "turboquant_skip_last", True
                 )
+                inferred = scheduler._infer_live_layer_cache_types()
+                if inferred is not None and inferred[1] is None:
+                    logger.warning(
+                        "KV cache compression (%s, %s bits) is not supported "
+                        "for this model's cache layout; using the native cache layout",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
+                    scheduler._turboquant_kv_bits = None
+                else:
+                    logger.info(
+                        "KV cache compression enabled: %s, %s bits",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
                 scheduler._set_model_info_for_monitor()
         scheduler.refresh_ssd_layer_signature()
 
@@ -894,6 +953,7 @@ class BatchedEngine(BaseEngine):
             none_attrs=(
                 "_engine",
                 "_model",
+                "_lora_switch",
                 "_tokenizer",
                 "_prefix_tokens",
                 "_grammar_compiler",
@@ -1210,12 +1270,14 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = clean_special_tokens(output.output_text, self._tokenizer)
 
         return GenerationOutput(
             text=text,
@@ -1301,7 +1363,9 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
@@ -1313,7 +1377,7 @@ class BatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = clean_special_tokens(output.output_text, self._tokenizer)
 
                 # Set finished_normally BEFORE yield, because the consumer
                 # may stop iterating after receiving the final output,
@@ -1380,6 +1444,7 @@ class BatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         """
@@ -1395,6 +1460,7 @@ class BatchedEngine(BaseEngine):
             repetition_penalty: Repetition penalty (1.0 = disabled)
             presence_penalty: Presence penalty (0.0 = disabled)
             tools: Optional tool definitions
+            parser_tools: Tools for parsing calls when the messages add to ``tools``
             **kwargs: Additional model-specific parameters
 
         Returns:
@@ -1450,7 +1516,7 @@ class BatchedEngine(BaseEngine):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         )
 
@@ -1547,6 +1613,7 @@ class BatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """
@@ -1562,6 +1629,7 @@ class BatchedEngine(BaseEngine):
             repetition_penalty: Repetition penalty (1.0 = disabled)
             presence_penalty: Presence penalty (0.0 = disabled)
             tools: Optional tool definitions
+            parser_tools: Tools for parsing calls when the messages add to ``tools``
             **kwargs: Additional model-specific parameters
 
         Yields:
@@ -1617,7 +1685,7 @@ class BatchedEngine(BaseEngine):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         ):
             yield output

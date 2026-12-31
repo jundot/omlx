@@ -896,6 +896,56 @@ def stop_deployment_processes(
     }
 
 
+def remove_deployment_snapshots(
+    deployment: ClusterDeployment,
+    *,
+    state_dir: str | Path = "~/.omlx/cluster/runtime",
+    local_only: bool = False,
+    runner: SSHRunner = subprocess.run,
+) -> list[str]:
+    """Delete a removed deployment's prompt snapshots on each of its Macs.
+
+    Returns the node IDs whose snapshots may still be on disk.
+    """
+
+    path = f"{state_dir}/prompt-cache-ssd/{deployment.deployment_id}"
+    script = (
+        "import pathlib,shutil\n"
+        f"p=pathlib.Path({path!r}).expanduser()\n"
+        "if p.exists(): shutil.rmtree(p)\n"
+    )
+    kept: list[str] = []
+    for host in deployment.hosts:
+        try:
+            if host.ssh in _LOOPBACK_SSH_TARGETS:
+                root = Path(path).expanduser()
+                if root.exists():
+                    shutil.rmtree(root)
+            elif local_only:
+                kept.append(host.node_id)
+            else:
+                completed = _run_cluster_ssh(
+                    host.ssh,
+                    f"/usr/bin/python3 -c {shlex.quote(script)}",
+                    timeout=45.0,
+                    runner=runner,
+                )
+                if completed.returncode:
+                    raise DistributedLaunchError(
+                        completed.stderr.strip()
+                        or f"exit status {completed.returncode}"
+                    )
+        except (DistributedLaunchError, OSError) as exc:
+            logger.warning(
+                "prompt snapshots of %s stay on %s: %s",
+                deployment.deployment_id,
+                host.node_id,
+                exc,
+            )
+            kept.append(host.node_id)
+    return kept
+
+
 def reap_orphaned_launches(
     state_dir: str | Path = "~/.omlx/cluster/runtime",
     *,

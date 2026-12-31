@@ -83,7 +83,7 @@ def test_eligibility_gates():
     assert not router_eligible(xf, NE)
 
 
-@pytest.mark.parametrize("length,engaged", [(4, True), (9, False)])
+@pytest.mark.parametrize("length,engaged", [(4, True), (12, True), (17, False)])
 def test_verifier_routes_short_moe_blocks_through_fused_router(
     monkeypatch, length, engaged
 ):

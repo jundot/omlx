@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import struct
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 
 import mlx.core as mx
 from mlx_vlm.turboquant import (
@@ -15,13 +15,16 @@ from mlx_vlm.turboquant import (
     _rht_inverse,
     _rht_sign_vector,
     _rotation_matrix,
+    _slice_state,
     _state_length,
     _state_nbytes,
     _unpack_lowbit,
 )
 
-from .turboquant_kv import BatchTurboQuantKVCache, _growth_step
+from .custom_kernels.nax import is_nax_available
+from .turboquant_kv import BatchTurboQuantKVCache, _growth_step, quantize_kv
 from .utils.fatal import is_command_buffer_error
+from .utils.gpu_timing import faster_on_this_gpu
 
 logger = logging.getLogger(__name__)
 
@@ -45,11 +48,14 @@ _MIN_NATIVE_TOKENS = 256
 # 16-row chunks were faster than 32 rows on M3 Ultra and M5 Max and 24 rows on M5 Pro.
 # 16 rows at dim 512 use 23 KiB of the 32 KiB threadgroup memory.
 _MAX_PADDED_ROWS = 16
+_ROWS_SIMDGROUPS = 320
+_ROWS_MAX_DIM = 128
 # Longer query blocks keep the dequantized fused-SDPA route.
 _MAX_NATIVE_QUERY_LENGTH = 39
 _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM = 48
 # Bound each unfused float32 score matrix to 64 MiB, or one query row.
 _MAX_SCORE_ELEMENTS = 16 * 1024 * 1024
+_MAX_LAZY_UNPACKED_BYTES = 1024 * 1024
 _NATIVE_LAUNCHABLE = {}
 _FUSED_QUANTIZE_LAUNCHABLE = {}
 _DEQUANTIZE_LAUNCHABLE = {}
@@ -367,6 +373,7 @@ METAL_FUNC void affine_attention_impl(
     int mask_head_stride,
     int mask_query_stride,
     int mask_token_stride,
+    int hidden,
     bool causal,
     float attention_scale,
     uint tid,
@@ -503,7 +510,8 @@ METAL_FUNC void affine_attention_impl(
                             absolute_token < row_valid_end &&
                             (!HasMask || mask[(global_row / QueryLength) * mask_head_stride +
                                  position * mask_query_stride +
-                                 absolute_token * mask_token_stride])
+                                 absolute_token * mask_token_stride]) &&
+                            !((hidden >> clamp(valid_end - 1 - absolute_token, 0, 31)) & 1)
                         ? score_tile[i] * query_scales[row] * attention_scale *
                               tile_key_scales[column]
                         : -INFINITY;
@@ -640,13 +648,14 @@ _MPP_ATTENTION_SOURCE = r"""
     int tokens = int(params[0]);
     int blocks = int(params[1]);
     float attention_scale = as_type<float>(params[2]);
-    int key_word_offset = batch * int(keys_strides[0]) +
+    int bank = int(banks[batch]);
+    int key_word_offset = bank * int(keys_strides[0]) +
         kv_head * int(keys_strides[1]);
-    int value_word_offset = batch * int(values_strides[0]) +
+    int value_word_offset = bank * int(values_strides[0]) +
         kv_head * int(values_strides[1]);
-    int key_scale_offset = batch * int(key_scales_strides[0]) +
+    int key_scale_offset = bank * int(key_scales_strides[0]) +
         kv_head * int(key_scales_strides[1]);
-    int value_scale_offset = batch * int(value_scales_strides[0]) +
+    int value_scale_offset = bank * int(value_scales_strides[0]) +
         kv_head * int(value_scales_strides[1]);
     affine_attention_impl<
         Dim, Repeats, QueryLength, ChunkRows, Chunks, PaddedRows, Warps,
@@ -670,6 +679,7 @@ _MPP_ATTENTION_SOURCE = r"""
         int(mask_strides[1]),
         int(mask_strides[2]),
         int(mask_strides[3]),
+        int(hidden[batch]),
         bool(params[3]),
         attention_scale,
         tid,
@@ -723,6 +733,573 @@ _MPP_REDUCE_SOURCE = r"""
 """
 
 
+_MPP_ROWS_SOURCE = r"""
+    // One simdgroup scores 16 of its KV head's (repeat, position) rows; scores and
+    // value accumulators stay in its registers. On the tensor unit a lane owns rows
+    // {fm, fm + 8} and columns fn..fn+3 of every 16 of a matmul2d destination.
+    constexpr int BK = 64;
+    constexpr int PD = Dim % 64 == 0 ? 64 : 32;
+    constexpr int Slots = BK / 4;
+    constexpr int OCap = PD / 2;
+    constexpr int TotalRows = Repeats * QueryLength;
+    constexpr float Masked = -3.0e38f;
+    constexpr float Live = -1.0e38f;
+    uint lane = thread_index_in_simdgroup;
+    uint3 group = threadgroup_position_in_grid;
+    int fm = int(((lane >> 2) & 4) | ((lane >> 1) & 3));
+    int fn = int((((lane >> 2) & 2) | (lane & 1)) * 4);
+
+    int batch = int(group.y);
+    int bank = int(banks[batch]);
+    int kv_head = int(group.x) / Chunks;
+    int row_base = (int(group.x) % Chunks) * 16;
+    int block = int(group.z);
+    int tokens = int(params[0]);
+    int blocks = int(params[1]);
+    float attention_scale = as_type<float>(params[2]);
+    bool causal = bool(params[3]);
+    int valid_start = int(valid_starts[batch]);
+    int valid_end = int(valid_ends[batch]);
+    int ntiles = (tokens + BK - 1) / BK;
+    int tiles_per_block = (ntiles + blocks - 1) / blocks;
+    int tile_begin = block * tiles_per_block;
+    int tile_end = min(ntiles, tile_begin + tiles_per_block);
+
+    auto key_scale = key_scales + bank * int(key_scales_strides[0]) +
+        kv_head * int(key_scales_strides[1]);
+    auto value_scale = value_scales + bank * int(value_scales_strides[0]) +
+        kv_head * int(value_scales_strides[1]);
+    int key_scale_stride = int(key_scales_strides[2]);
+    int value_scale_stride = int(value_scales_strides[2]);
+    int mask_stride = int(mask_strides[3]);
+
+    using KVFormat = metal::conditional_t<Bits == 4, int4b_format, int8_t>;
+    using KVStorage = metal::conditional_t<Bits == 4, uchar, int8_t>;
+    using KVTensor = tensor<device KVFormat, dextents<int, 2>, tensor_inline>;
+    using RowTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    KVTensor k_tensor(
+        reinterpret_cast<device KVStorage*>((device uchar*)(keys +
+            bank * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
+        dextents<int, 2>{Dim, tokens},
+        array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
+    KVTensor v_tensor(
+        reinterpret_cast<device KVStorage*>((device uchar*)(values +
+            bank * int(values_strides[0]) + kv_head * int(values_strides[1]))),
+        dextents<int, 2>{Dim, tokens},
+        array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
+
+    threadgroup half q_tile[16 * Dim];
+    threadgroup half p_tile[16 * BK];
+    threadgroup float query_scales[16];
+    if (lane < 16) {
+        int row = row_base + int(lane);
+        float maximum = 0.0f;
+        if (row < TotalRows) {
+            int offset = batch * int(queries_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * int(queries_strides[1]) +
+                (row % QueryLength) * int(queries_strides[2]);
+            for (int d = 0; d < Dim; ++d)
+                maximum = max(maximum, abs(float(queries[offset + d])));
+        }
+        query_scales[lane] = max(1.0f, maximum / 60000.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(lane); i < 16 * Dim; i += 32) {
+        int row = row_base + i / Dim;
+        if (row < TotalRows) {
+            int offset = batch * int(queries_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * int(queries_strides[1]) +
+                (row % QueryLength) * int(queries_strides[2]);
+            q_tile[i] = half(float(queries[offset + i % Dim]) / query_scales[i / Dim]);
+        } else {
+            q_tile[i] = half(0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    RowTensor q_tensor(q_tile, dextents<int, 2>{Dim, 16});
+    RowTensor p_tensor(p_tile, dextents<int, 2>{BK, 16});
+    auto q_slice = q_tensor.template slice<Dim, 16>(0, 0);
+    auto p_slice = p_tensor.template slice<BK, 16>(0, 0);
+
+    float gain[2];
+    int row_end[2];
+    bool live[2];
+    long mask_row[2];
+    uint unread = uint(hidden[batch]);
+    int unmasked_end = valid_end - 32 + int(clz(unread));
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+        int row = row_base + fm + 8 * i;
+        int position = row % QueryLength;
+        live[i] = row < TotalRows;
+        gain[i] = query_scales[fm + 8 * i] * attention_scale;
+        row_end[i] = causal ? valid_end - QueryLength + position + 1 : valid_end;
+        mask_row[i] = batch * long(mask_strides[0]) +
+            (kv_head * Repeats + row / QueryLength) * long(mask_strides[1]) +
+            position * long(mask_strides[2]);
+        if (live[i])
+            unmasked_end = min(unmasked_end, row_end[i]);
+    }
+    unmasked_end = HasMask ? 0 : simd_min(unmasked_end);
+
+    constexpr auto qk_desc = matmul2d_descriptor(16, BK, Dim, false, true, false);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    constexpr auto pv_desc = matmul2d_descriptor(
+        16, PD, BK, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+    auto k_first = k_tensor.template slice<Dim, BK>(0, tile_begin * BK);
+    auto v_first = v_tensor.template slice<PD, BK>(0, tile_begin * BK);
+    using STile = decltype(qk_op.template get_destination_cooperative_tensor<
+        decltype(q_slice), decltype(k_first), float>());
+    using OTile = decltype(pv_op.template get_destination_cooperative_tensor<
+        decltype(p_slice), decltype(v_first), float>());
+    if (LaneLayout) {
+        STile s_ct;
+        OTile o_ct;
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < BK / 2; ++e) {
+            auto at = s_ct.get_multidimensional_index(e);
+            partials[int(lane) * (BK / 2 + OCap) + e] = float(at[1] * BK + at[0]);
+        }
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < OCap; ++e) {
+            auto at = o_ct.get_multidimensional_index(e);
+            partials[int(lane) * (BK / 2 + OCap) + BK / 2 + e] =
+                float(at[1] * BK + at[0]);
+        }
+        return;
+    }
+    float o[(Dim / PD) * OCap];
+    #pragma clang loop unroll(full)
+    for (short k = 0; k < (Dim / PD) * OCap; ++k) o[k] = 0.0f;
+
+    // The partition's largest value scale keeps the FP16 probabilities <= 1.
+    float block_scale = 0.0f;
+    for (int t = tile_begin * BK + int(lane); t < min(tokens, tile_end * BK); t += 32)
+        block_scale = max(block_scale, float(value_scale[t * value_scale_stride]));
+    block_scale = simd_max(block_scale);
+    block_scale = block_scale > 0.0f ? block_scale : 1.0f;
+
+    float row_m[2] = {Masked, Masked};
+    float row_l[2] = {0.0f, 0.0f};
+    for (int tile = tile_begin; tile < tile_end; ++tile) {
+        int token = tile * BK;
+        if (token + BK <= valid_start || token >= valid_end)
+            continue;
+
+        STile s_ct;
+        auto k_slice = k_tensor.template slice<Dim, BK>(0, token);
+        qk_op.run(q_slice, k_slice, s_ct);
+        float s[2][Slots];
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < BK / 2; ++e) {
+            auto at = s_ct.get_multidimensional_index(e);
+            s[at[1] >> 3][(at[0] >> 4) * 4 + (at[0] & 3)] = s_ct[e];
+        }
+
+        float value_gain[Slots];
+        float tile_m[2] = {Masked, Masked};
+        if (token >= valid_start && token + BK <= unmasked_end) {
+            #pragma clang loop unroll(full)
+            for (short k = 0; k < Slots; ++k) {
+                int t = token + (k / 4) * 16 + fn + k % 4;
+                float ks = float(key_scale[t * key_scale_stride]);
+                value_gain[k] = float(value_scale[t * value_scale_stride]) / block_scale;
+                #pragma clang loop unroll(full)
+                for (short i = 0; i < 2; ++i) {
+                    s[i][k] *= gain[i] * ks;
+                    tile_m[i] = max(tile_m[i], s[i][k]);
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (short k = 0; k < Slots; ++k) {
+                int t = token + (k / 4) * 16 + fn + k % 4;
+                int stored = min(t, tokens - 1);
+                float ks = float(key_scale[stored * key_scale_stride]);
+                value_gain[k] =
+                    float(value_scale[stored * value_scale_stride]) / block_scale;
+                #pragma clang loop unroll(full)
+                for (short i = 0; i < 2; ++i) {
+                    bool on = live[i] && t >= valid_start && t < row_end[i] &&
+                        !((unread >> clamp(valid_end - 1 - t, 0, 31)) & 1);
+                    if (HasMask)
+                        on = on && mask[mask_row[i] + t * mask_stride];
+                    s[i][k] = on ? s[i][k] * gain[i] * ks : Masked;
+                    tile_m[i] = max(tile_m[i], s[i][k]);
+                }
+            }
+        }
+
+        // Online softmax; the four lanes of a row differ in lane bits 0 and 3.
+        float factor[2];
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            tile_m[i] = max(tile_m[i], simd_shuffle_xor(tile_m[i], ushort(1)));
+            tile_m[i] = max(tile_m[i], simd_shuffle_xor(tile_m[i], ushort(8)));
+            float new_m = max(row_m[i], tile_m[i]);
+            factor[i] = row_m[i] > Live ? fast::exp(row_m[i] - new_m) : 0.0f;
+            row_m[i] = new_m;
+            float part = 0.0f;
+            #pragma clang loop unroll(full)
+            for (short k = 0; k < Slots; ++k) {
+                float weight = s[i][k] > Live ? fast::exp(s[i][k] - new_m) : 0.0f;
+                part += weight;
+                p_tile[(fm + 8 * i) * BK + (k / 4) * 16 + fn + k % 4] =
+                    half(weight * value_gain[k]);
+            }
+            part += simd_shuffle_xor(part, ushort(1));
+            part += simd_shuffle_xor(part, ushort(8));
+            row_l[i] = row_l[i] * factor[i] + part;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (short d = 0; d < Dim / PD; ++d) {
+            OTile o_ct;
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < OCap; ++e) {
+                auto at = o_ct.get_multidimensional_index(e);
+                o_ct[e] = o[d * OCap + e] * factor[at[1] >> 3];
+            }
+            auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token);
+            pv_op.run(p_slice, v_slice, o_ct);
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < OCap; ++e) o[d * OCap + e] = o_ct[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    int out_row = (int(group.y) * NumKvHeads + int(group.x)) * 16;
+    OTile o_ct;
+    #pragma clang loop unroll(full)
+    for (short d = 0; d < Dim / PD; ++d) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < OCap; ++e) {
+            auto at = o_ct.get_multidimensional_index(e);
+            partials[((out_row + at[1]) * blocks + block) * Dim + PD * d + at[0]] =
+                o[d * OCap + e] * block_scale;
+        }
+    }
+    if (fn == 0) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            int idx = (out_row + fm + 8 * i) * blocks + block;
+            sums[idx] = row_l[i];
+            maxs[idx] = row_m[i];
+        }
+    }
+"""
+
+
+_SIMD_HEADER = r"""
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline uint4 load4(const device uint *p, int group, long stride) {
+    p += 4 * group * stride;
+    if (stride == 1)
+        return uint4(*reinterpret_cast<const device packed_uint4*>(p));
+    return uint4(p[0], p[stride], p[2 * stride], p[3 * stride]);
+}
+"""
+
+
+@cache
+def _simd_lanes_as_assumed() -> bool:
+    try:
+        probe = mx.fast.metal_kernel(
+            name="affine8_simd_matrix_layout",
+            input_names=["tile"],
+            output_names=["owned"],
+            header="#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+            source="""
+                simdgroup_float8x8 m;
+                simdgroup_load(m, tile, 8);
+                uint i = thread_index_in_simdgroup * 2;
+                owned[i] = m.thread_elements()[0];
+                owned[i + 1] = m.thread_elements()[1];
+            """,
+        )
+        owned = probe(
+            inputs=[mx.arange(64, dtype=mx.float32)],
+            output_shapes=[(32, 2)],
+            output_dtypes=[mx.float32],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+        )[0].tolist()
+    except (RuntimeError, ValueError) as error:
+        if is_command_buffer_error(error):
+            raise
+        logger.debug("SIMD matrix probe failed", exc_info=True)
+        return False
+    for lane, pair in enumerate(owned):
+        row = 4 * (lane >> 4) + ((lane >> 1) & 3)
+        column = 4 * ((lane >> 3) & 1) + 2 * (lane & 1)
+        start = 8 * row + column
+        if pair != [start, start + 1]:
+            return False
+    return True
+
+
+_SIMD_ATTENTION_SOURCE = r"""
+    constexpr int D = 128;
+    constexpr int TokFrags = 4;
+    constexpr int SimdGroups = 2;
+    constexpr int TotalRows = Repeats * QueryLength;
+    constexpr int BT = 8 * TokFrags;
+    constexpr float Masked = -3.0e38f;
+    constexpr float Live = -1.0e38f;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint3 group = threadgroup_position_in_grid;
+    // Apple's 8x8 simdgroup matrix layout: a lane owns (fm, fn) and (fm, fn + 1).
+    const int fm = int(((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
+    const int fn = int(((lane >> 3) & 1u) * 4u + (lane & 1u) * 2u);
+    const int batch = int(group.y);
+    const int bank = int(banks[batch]);
+    const int kv_head = int(group.x) / Chunks;
+    const int row_base = (int(group.x) % Chunks) * 16;
+    const int block = int(group.z);
+    const int tokens = int(params[0]);
+    const int blocks = int(params[1]) / SimdGroups;
+    // Scores use log2 units. The partial maxima return to natural units.
+    const float qgain = as_type<float>(params[2]) * 1.4426950408889634f;
+    const bool causal = bool(params[3]);
+    const int valid_start = int(valid_starts[batch]);
+    const int valid_end = int(valid_ends[batch]);
+
+    threadgroup float qp[16 * 8 * 16];
+    for (int i = int(sg * 32u + lane); i < 2048; i += 32 * SimdGroups) {
+        int f = i >> 7;
+        int k = (i >> 4) & 7;
+        int n = i & 15;
+        int row = row_base + n;
+        float value = 0.0f;
+        if (row < TotalRows) {
+            int dim = 64 * (f >> 3) + 16 * (k >> 1) + 2 * (f & 7) + (k & 1);
+            value = float(queries[
+                batch * long(queries_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * long(queries_strides[1]) +
+                (row % QueryLength) * long(queries_strides[2]) +
+                dim * long(queries_strides[3])]) * qgain;
+        }
+        qp[i] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int row_end[2][2];
+    bool live[2][2];
+    long mask_row[2][2];
+    const uint unread = uint(hidden[batch]);
+    // RowLayout.seen clamps every distance past 31 to bit 31.
+    int unmasked_end = (unread >> 31) ? 0 : valid_end - 32 + int(clz(unread));
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 2; ++j) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < 2; ++e) {
+            int row = row_base + 8 * j + fn + e;
+            int position = row % QueryLength;
+            live[j][e] = row < TotalRows;
+            row_end[j][e] = causal ? valid_end - QueryLength + position + 1 : valid_end;
+            mask_row[j][e] = batch * long(mask_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * long(mask_strides[1]) +
+                position * long(mask_strides[2]);
+            if (live[j][e])
+                unmasked_end = min(unmasked_end, row_end[j][e]);
+        }
+    }
+    // Tiles inside [valid_start, unmasked_end) skip the per-element tests.
+    unmasked_end = HasMask ? 0 : simd_min(unmasked_end);
+
+    const device uint* kbase = keys + bank * long(keys_strides[0]) +
+        kv_head * long(keys_strides[1]);
+    const device uint* vbase = values + bank * long(values_strides[0]) +
+        kv_head * long(values_strides[1]);
+    const long kstride = long(keys_strides[2]);
+    const long vstride = long(values_strides[2]);
+    auto kscale = key_scales + bank * long(key_scales_strides[0]) +
+        kv_head * long(key_scales_strides[1]);
+    auto vscale = value_scales + bank * long(value_scales_strides[0]) +
+        kv_head * long(value_scales_strides[1]);
+    const long kss = long(key_scales_strides[2]);
+    const long vss = long(value_scales_strides[2]);
+    const long mask_stride = long(mask_strides[3]);
+
+    simdgroup_float8x8 o[16][2];
+    #pragma clang loop unroll(full)
+    for (short g = 0; g < 16; ++g) {
+        o[g][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        o[g][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float m[2][2] = {{Masked, Masked}, {Masked, Masked}};
+    float l[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+    const int ntiles = (tokens + BT - 1) / BT;
+    const int tiles_per_block = (ntiles + blocks - 1) / blocks;
+    const int tile_begin = block * tiles_per_block;
+    const int tile_end = min(ntiles, tile_begin + tiles_per_block);
+    for (int tile = tile_begin + int(sg); tile < tile_end; tile += SimdGroups) {
+        const int t0 = tile * BT;
+        if (t0 + BT <= valid_start || t0 >= valid_end)
+            continue;
+        const bool full = t0 >= valid_start && t0 + BT <= unmasked_end;
+
+        uint4 kw[TokFrags][2];
+        float ks[TokFrags];
+        float vs[TokFrags];
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int t = min(t0 + 8 * tf + fm, tokens - 1);
+            auto kr = kbase + long(t) * kstride;
+            kw[tf][0] = load4(kr, fn >> 1, keys_strides[3]);
+            kw[tf][1] = load4(kr, (fn >> 1) + 4, keys_strides[3]);
+            ks[tf] = float(kscale[long(t) * kss]);
+            vs[tf] = float(vscale[long(t) * vss]);
+        }
+
+        simdgroup_float8x8 s[TokFrags][2];
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            s[tf][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            s[tf][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        #pragma clang loop unroll(full)
+        for (short f = 0; f < 16; ++f) {
+            simdgroup_float8x8 qb0, qb1;
+            simdgroup_load(qb0, qp + f * 128, 16);
+            simdgroup_load(qb1, qp + f * 128 + 8, 16);
+            #pragma clang loop unroll(full)
+            for (short tf = 0; tf < TokFrags; ++tf) {
+                char4 c = as_type<char4>(kw[tf][f >> 3][(f & 7) >> 1]);
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float(c[(f & 1) * 2]);
+                a.thread_elements()[1] = float(c[(f & 1) * 2 + 1]);
+                simdgroup_multiply_accumulate(s[tf][0], a, qb0, s[tf][0]);
+                simdgroup_multiply_accumulate(s[tf][1], a, qb1, s[tf][1]);
+            }
+        }
+
+        float tile_m[2][2] = {{Masked, Masked}, {Masked, Masked}};
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int t = t0 + 8 * tf + fm;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                #pragma clang loop unroll(full)
+                for (short e = 0; e < 2; ++e) {
+                    float x = s[tf][j].thread_elements()[e] * ks[tf];
+                    if (!full) {
+                        bool on = live[j][e] && t >= valid_start &&
+                            t < row_end[j][e] && t < tokens &&
+                            !((unread >> clamp(valid_end - 1 - t, 0, 31)) & 1u);
+                        if (HasMask)
+                            on = on && mask[mask_row[j][e] +
+                                long(min(t, tokens - 1)) * mask_stride];
+                        x = on ? x : Masked;
+                    }
+                    s[tf][j].thread_elements()[e] = x;
+                    tile_m[j][e] = max(tile_m[j][e], x);
+                }
+            }
+        }
+        float factor[2][2];
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                float x = tile_m[j][e];
+                x = max(x, simd_shuffle_xor(x, ushort(2)));
+                x = max(x, simd_shuffle_xor(x, ushort(4)));
+                x = max(x, simd_shuffle_xor(x, ushort(16)));
+                float new_m = max(m[j][e], x);
+                factor[j][e] = m[j][e] > Live ? fast::exp2(m[j][e] - new_m) : 0.0f;
+                m[j][e] = new_m;
+                l[j][e] *= factor[j][e];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                #pragma clang loop unroll(full)
+                for (short e = 0; e < 2; ++e) {
+                    float x = s[tf][j].thread_elements()[e];
+                    float p = x > Live ? fast::exp2(x - m[j][e]) : 0.0f;
+                    l[j][e] += p;
+                    s[tf][j].thread_elements()[e] = p * vs[tf];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (short g = 0; g < 16; ++g) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                o[g][j].thread_elements()[0] *= factor[j][0];
+                o[g][j].thread_elements()[1] *= factor[j][1];
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int ta = min(t0 + 8 * tf + fn, tokens - 1);
+            int tb = min(t0 + 8 * tf + fn + 1, tokens - 1);
+            uint4 va = load4(vbase + long(ta) * vstride, fm, values_strides[3]);
+            uint4 vb = load4(vbase + long(tb) * vstride, fm, values_strides[3]);
+            #pragma clang loop unroll(full)
+            for (short g = 0; g < 16; ++g) {
+                char4 ca = as_type<char4>(va[g >> 2]);
+                char4 cb = as_type<char4>(vb[g >> 2]);
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float(ca[g & 3]);
+                a.thread_elements()[1] = float(cb[g & 3]);
+                simdgroup_multiply_accumulate(o[g][0], a, s[tf][0], o[g][0]);
+                simdgroup_multiply_accumulate(o[g][1], a, s[tf][1], o[g][1]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 2; ++j) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < 2; ++e) {
+            float x = l[j][e];
+            x += simd_shuffle_xor(x, ushort(2));
+            x += simd_shuffle_xor(x, ushort(4));
+            x += simd_shuffle_xor(x, ushort(16));
+            l[j][e] = x;
+        }
+    }
+    const int total_blocks = blocks * SimdGroups;
+    const int out_block = block * SimdGroups + int(sg);
+    const long out_row = long(batch * NumKvHeads * Chunks + int(group.x)) * 16;
+    #pragma clang loop unroll(full)
+    for (short g = 0; g < 16; ++g) {
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                long row = out_row + 8 * j + fn + e;
+                partials[(row * total_blocks + out_block) * D + 16 * fm + g] =
+                    o[g][j].thread_elements()[e];
+            }
+        }
+    }
+    if ((lane & 22u) == 0u) {
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                long idx = (out_row + 8 * j + fn + e) * total_blocks + out_block;
+                sums[idx] = l[j][e];
+                maxs[idx] = m[j][e] * 0.6931471805599453f;
+            }
+        }
+    }
+"""
+
+
 @cache
 def _mpp_attention_kernel(
     dim: int,
@@ -734,11 +1311,17 @@ def _mpp_attention_kernel(
     warps: int,
     kv_heads: int,
     bits: int = _BITS,
+    rows: bool = False,
+    *,
+    simd: bool = False,
 ):
+    variant = "simd" if simd else "rows" if rows else "mpp"
+    source = _MPP_ROWS_SOURCE if rows else _MPP_ATTENTION_SOURCE
     return mx.fast.metal_kernel(
         name=(
-            f"affine{bits}_mpp_d{dim}_r{repeats}_l{query_length}_"
-            f"c{chunk_rows}x{chunks}_m{padded_rows}_w{warps}_h{kv_heads}"
+            f"affine{bits}_{variant}_d{dim}_r{repeats}_"
+            f"l{query_length}_c{chunk_rows}x{chunks}_m{padded_rows}_w{warps}_"
+            f"h{kv_heads}"
         ),
         input_names=[
             "queries",
@@ -748,12 +1331,14 @@ def _mpp_attention_kernel(
             "value_scales",
             "valid_starts",
             "valid_ends",
+            "banks",
+            "hidden",
             "mask",
             "params",
         ],
         output_names=["partials", "sums", "maxs"],
-        header=_MPP_HEADER,
-        source=_MPP_ATTENTION_SOURCE,
+        header=_SIMD_HEADER if simd else _MPP_HEADER,
+        source=_SIMD_ATTENTION_SOURCE if simd else source,
         ensure_row_contiguous=False,
         compile_options={"math_mode": "fast"},
     )
@@ -800,6 +1385,86 @@ def _attention_warps(dim: int) -> int:
     return 4
 
 
+@cache
+def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
+    values_per_word = 32 // bits
+    packed = mx.zeros((1, 1, 64, dim // values_per_word), dtype=mx.uint32)
+    scales = mx.ones((1, 1, 64))
+    columns = 64 if dim % 64 == 0 else 32
+    try:
+        owned = _mpp_attention_kernel(dim, 1, 1, 16, 1, 16, 1, 1, bits, True)(
+            inputs=[
+                mx.zeros((1, 1, 1, dim), dtype=mx.float16),
+                packed,
+                scales,
+                packed,
+                scales,
+                mx.zeros((1,), dtype=mx.int32),
+                mx.full((1,), 64, dtype=mx.int32),
+                mx.zeros((1,), dtype=mx.int32),
+                mx.zeros((1,), dtype=mx.int32),
+                mx.ones((1, 1, 1, 64), dtype=mx.bool_),
+                mx.array([64, 1, 0, 0], dtype=mx.uint32),
+            ],
+            template=[
+                ("Dim", dim),
+                ("Repeats", 1),
+                ("QueryLength", 1),
+                ("ChunkRows", 16),
+                ("Chunks", 1),
+                ("PaddedRows", 16),
+                ("Warps", 1),
+                ("NumKvHeads", 1),
+                ("Bits", bits),
+                ("ValuesPerWord", values_per_word),
+                ("Accumulator", mx.float32),
+                ("HasMask", False),
+                ("LaneLayout", True),
+            ],
+            output_shapes=[(32, 32 + columns // 2), (1,), (1,)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+        )[0].tolist()
+    except (RuntimeError, ValueError) as error:
+        if is_command_buffer_error(error):
+            raise
+        owned = []
+    holds = len(owned) == 32
+    for lane, elements in enumerate(owned):
+        fm = ((lane >> 2) & 4) | ((lane >> 1) & 3)
+        fn = (((lane >> 2) & 2) | (lane & 1)) * 4
+        assumed = [
+            row * 64 + block + fn + column
+            for width in (64, columns)
+            for row in (fm, fm + 8)
+            for block in range(0, width, 16)
+            for column in range(4)
+        ]
+        holds = holds and sorted(elements[:32]) + sorted(elements[32:]) == assumed
+    if not holds:
+        logger.warning(
+            "Affine%d rows attention is off for d=%d: its lane layout check "
+            "failed; using the chunked kernel",
+            bits,
+            dim,
+        )
+    return holds
+
+
+def _takes_simd(cache) -> bool:
+    codec = cache.key_codec
+    return (
+        isinstance(codec, Affine8Codec)
+        and codec.dim == 128
+        and _simd_lanes_as_assumed()
+    )
+
+
+def _unpacks_lazily(keys: int, dim: int) -> bool:
+    return 2 * keys * dim * mx.float32.size <= _MAX_LAZY_UNPACKED_BYTES
+
+
 def _native_attention(
     cache,
     queries: mx.array,
@@ -808,10 +1473,14 @@ def _native_attention(
     scale: float,
     mask,
     sinks: mx.array | None = None,
+    rows_kernel: bool | None = None,
+    spans: mx.array | None = None,
+    *,
+    simd: bool = False,
 ) -> mx.array | None:
     if (
         mx.default_device() != mx.gpu
-        or not _tensor_ops_available()
+        or (not simd and not _tensor_ops_available())
         or queries.ndim != 4
         or queries.dtype not in (mx.float16, mx.bfloat16)
     ):
@@ -834,7 +1503,7 @@ def _native_attention(
         dim != cache.key_codec.dim
         or dim != cache.value_codec.dim
         or kv_heads <= 0
-        or keys_state.norms.shape[:2] != (batch, kv_heads)
+        or (spans is None and keys_state.norms.shape[0] != batch)
         or values_state.norms.shape != keys_state.norms.shape
         or keys_state.indices.shape[:3] != keys_state.norms.shape
         or values_state.indices.shape != keys_state.indices.shape
@@ -852,10 +1521,19 @@ def _native_attention(
         or (sinks is not None and sinks.size != query_heads)
     ):
         return None
+    if simd and (
+        not _takes_simd(cache)
+        or (
+            spans is None
+            and query_length <= 4
+            and _unpacks_lazily(keys_state.norms.size, dim)
+        )
+    ):
+        return None
     repeats = query_heads // kv_heads
-    warps = _attention_warps(dim)
+    warps = 1 if rows_kernel or simd else _attention_warps(dim)
     total_rows = repeats * query_length
-    group = min(total_rows, _MAX_PADDED_ROWS)
+    group = 16 if rows_kernel or simd else min(total_rows, _MAX_PADDED_ROWS)
     max_query_length = (
         _MAX_NATIVE_QUERY_LENGTH if dim > 128 else _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM
     )
@@ -892,8 +1570,47 @@ def _native_attention(
         valid_ends = mx.array([min(int(e), tokens) for e in row_ends], dtype=mx.int32)
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
+    banks = mx.array(list(range(batch)), dtype=mx.int32)
+    hidden = mx.array([0] * batch, dtype=mx.int32)
+    if spans is not None:
+        valid_starts, valid_ends, banks, hidden = mx.contiguous(spans.T)
 
-    blocks = _attention_blocks(tokens, kv_heads, dim)
+    if (
+        not simd
+        and rows_kernel is None
+        and dim <= _ROWS_MAX_DIM
+        and is_nax_available()
+        and _rows_lanes_as_assumed(dim, cache.key_codec.bits)
+    ):
+        candidate, stock = (
+            partial(
+                _native_attention,
+                cache,
+                queries,
+                keys_state,
+                values_state,
+                scale,
+                "causal" if causal else mask if has_mask else None,
+                sinks,
+                choice,
+                spans,
+            )
+            for choice in (True, False)
+        )
+        shape = (batch, kv_heads, repeats, query_length, dim, cache.key_codec.bits)
+        if faster_on_this_gpu(
+            ("affine_rows", shape, has_mask, tokens.bit_length()), candidate, stock
+        ):
+            return candidate()
+
+    if simd:
+        blocks = 2 * max(1, min(tokens // 128, 512 // (batch * kv_heads * chunks)))
+    elif rows_kernel:
+        blocks = min(
+            (tokens + 63) // 64, max(1, _ROWS_SIMDGROUPS // (batch * kv_heads * chunks))
+        )
+    else:
+        blocks = _attention_blocks(tokens, kv_heads, dim)
     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
     # Normalized probabilities are <= 1. Keep FP16 partials only when the
     # signed-code bound leaves headroom below 65,504.
@@ -926,12 +1643,20 @@ def _native_attention(
         accumulator,
         has_mask,
         has_sinks,
+        bool(rows_kernel),
+        simd,
     )
     if _NATIVE_LAUNCHABLE.get(signature) is False:
         return None
 
     try:
-        pass1 = _mpp_attention_kernel(*geometry, cache.key_codec.bits)
+        pass1 = (
+            _mpp_attention_kernel(*geometry, cache.key_codec.bits, simd=True)
+            if simd
+            else _mpp_attention_kernel(
+                *geometry, cache.key_codec.bits, bool(rows_kernel)
+            )
+        )
         # One launch: threadgroup x = kv_head * chunks + chunk, chunk fastest,
         # so the chunks of a KV head stream the same K/V tiles together.
         partials, sums, maxs = pass1(
@@ -943,6 +1668,8 @@ def _native_attention(
                 values_state.norms,
                 valid_starts,
                 valid_ends,
+                banks,
+                hidden,
                 mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
                 params,
             ],
@@ -954,11 +1681,12 @@ def _native_attention(
                 ("Chunks", chunks),
                 ("PaddedRows", padded_rows),
                 ("Warps", warps),
-                ("NumKvHeads", kv_heads * chunks),
+                ("NumKvHeads", kv_heads if simd else kv_heads * chunks),
                 ("Bits", cache.key_codec.bits),
                 ("ValuesPerWord", cache.key_codec.values_per_word),
                 ("Accumulator", accumulator),
                 ("HasMask", has_mask),
+                ("LaneLayout", False),
             ],
             output_shapes=[
                 (rows, blocks, dim),
@@ -966,8 +1694,12 @@ def _native_attention(
                 (rows, blocks),
             ],
             output_dtypes=[mx.float32, mx.float32, mx.float32],
-            grid=(kv_heads * chunks * 32, batch * warps, blocks),
-            threadgroup=(32, warps, 1),
+            grid=(
+                (kv_heads * chunks * 64, batch, blocks // 2)
+                if simd
+                else (kv_heads * chunks * 32, batch * warps, blocks)
+            ),
+            threadgroup=(64, 1, 1) if simd else (32, warps, 1),
         )
         if has_sinks:
             if head_rows > total_rows:
@@ -1002,8 +1734,9 @@ def _native_attention(
             mx.eval(output)
             _NATIVE_LAUNCHABLE[signature] = True
             logger.info(
-                "Affine%d TensorOps attention active (d=%d, repeats=%d, rows=%d)",
+                "Affine%d %s attention active (d=%d, repeats=%d, rows=%d)",
                 cache.key_codec.bits,
+                "simdgroup" if simd else "TensorOps",
                 dim,
                 repeats,
                 query_length,
@@ -1014,14 +1747,14 @@ def _native_attention(
             raise
         _NATIVE_LAUNCHABLE[signature] = False
         logger.warning(
-            "Affine%d TensorOps attention unavailable for d=%d r=%d l=%d; "
-            "using portable attention",
+            "Affine%d %s attention unavailable for d=%d r=%d l=%d",
             cache.key_codec.bits,
+            "simdgroup" if simd else "TensorOps",
             dim,
             repeats,
             query_length,
         )
-        logger.debug("TensorOps launch failure", exc_info=True)
+        logger.debug("Packed attention launch failure", exc_info=True)
         return None
 
 
@@ -1037,6 +1770,7 @@ class Affine4KVCache(TurboQuantKVCache):
     bits = 4
     codec_class = Affine4Codec
     quantization_scheme = AFFINE4_SCHEME
+    final_layer = False
 
     def __init__(self, bits: float | None = None, seed: int = 0):
         bits = self.bits if bits is None else bits
@@ -1076,6 +1810,8 @@ class Affine4KVCache(TurboQuantKVCache):
         rows, step = int(tokens), self.cache_step
         self.keys = _reserve_state_capacity(self.keys, self.offset, rows, step)
         self.values = _reserve_state_capacity(self.values, self.offset, rows, step)
+        self._cached_state = None
+        self._cached_state_offset = -1
         return [*self.keys, *self.values]
 
     @classmethod
@@ -1422,6 +2158,10 @@ class Affine4KVCache(TurboQuantKVCache):
         output = _native_attention(
             self, queries, keys_state, values_state, scale, mask, sinks
         )
+        if output is None:
+            output = _native_attention(
+                self, queries, keys_state, values_state, scale, mask, sinks, simd=True
+            )
         if output is not None:
             return output
         effective_mask = self._attention_mask(
@@ -1472,6 +2212,8 @@ class Affine4KVCache(TurboQuantKVCache):
             output = self.value_codec._rotate_inverse(
                 rotated_output.astype(mx.float32)
             ).astype(queries.dtype)
+            if self.final_layer:
+                return output
             # Copy evaluated output into a graph leaf so later layers do not
             # retain this layer's unpacked KV workspace.
             mx.eval(output)
@@ -1489,12 +2231,73 @@ class Affine4KVCache(TurboQuantKVCache):
             sinks,
         )
         output = self.value_codec._rotate_inverse(rotated_output).astype(queries.dtype)
+        if rotated_keys.nbytes + rotated_values.nbytes <= _MAX_LAZY_UNPACKED_BYTES:
+            return output
         # Copy evaluated output into a graph leaf so later layers do not
         # retain this layer's unpacked KV workspace.
         mx.eval(output)
         output = mx.array(output)
         mx.eval(output)
         return output
+
+    def attends_rows(self) -> bool:
+        """Whether a packed kernel runs here. Without one, rows cost more than a block."""
+        failed = [key for key, runs in _NATIVE_LAUNCHABLE.items() if not runs]
+        if not failed:
+            return True
+        if not _takes_simd(self) or any(key[-1] is True for key in failed):
+            return False
+        requests, heads = self.keys.norms.shape[:2]
+        end = max(self._ends())
+        return end >= _MIN_NATIVE_TOKENS and not _unpacks_lazily(
+            requests * heads * end, self.key_codec.dim
+        )
+
+    def _ends(self) -> list[int]:
+        return [self.offset]
+
+    def open_rows(self, rows: int) -> tuple:
+        """Make room for ``rows`` tokens per request; return each one's columns."""
+        self.reserve_prefill_capacity(self.offset + rows)
+        self._cached_state, self._cached_state_offset = None, -1
+        return (0,), (self.offset,)
+
+    def append_rows(self, keys, values, layout) -> tuple:
+        """Write a packed step's rows, each behind its own request's last token."""
+        ends = tuple(self._ends())
+        states = quantize_kv(self, keys[:, :, None], values[:, :, None])
+        width = max(ends) + layout.cap
+        proxies = []
+        for bank, state in zip((self.keys, self.values), states):
+            for field, rows in zip(bank, state):
+                layout.write(field, rows[:, :, 0], ends)
+            live = _slice_state(bank, width)
+            proxies.append(_QuantizedStateProxy(live, width, keys.shape[1]))
+        return tuple(proxies)
+
+    def commit_rows(self, kept, path=None) -> None:
+        """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``.
+
+        ``path`` (``packed_rows.KeptPath``) first puts the rows a lone request keeps there.
+        """
+        if path is not None:
+            path.close_up(self.offset, *self.keys, *self.values)
+        self.offset += kept[0]
+
+    def attend_rows(self, queries, keys, values, scale, spans, layout) -> mx.array:
+        """Attend ``(rows, heads, 1, width)`` queries of a packed step to their spans."""
+        args = (self, queries, self._unwrap(keys), self._unwrap(values), scale, None)
+        output = _native_attention(*args, spans=spans)
+        if output is None:
+            output = _native_attention(*args, spans=spans, simd=True)
+        if output is not None:
+            return output
+        block = layout.spread(queries[:, :, 0]).transpose(0, 2, 1, 3)
+        mask = layout.spread(layout.seen(spans, keys.shape[2]))[:, None]
+        single = Affine8KVCache() if self.bits == 8 else Affine4KVCache()
+        single.key_codec, single.value_codec = self.key_codec, self.value_codec
+        output = single.attention(block, keys, values, scale, mask)
+        return layout.pack(output.transpose(0, 2, 1, 3))[:, :, None]
 
     decode_attention = attention
     prefill_attention = attention
@@ -1554,6 +2357,17 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
     def _new_single_cache(self):
         cache_class = Affine8KVCache if self.bits == 8 else Affine4KVCache
         return cache_class(bits=self.bits, seed=self.seed)
+
+    def open_rows(self, rows: int) -> tuple:
+        self._reserve_columns(self._phys_end + rows)
+        return tuple(self.left_padding.tolist()), tuple(self._ends())
+
+    def commit_rows(self, kept, path=None) -> None:
+        ends = self._ends()
+        if path is not None:
+            path.close_up(ends[0], *self.keys, *self.values)
+        self.offset = self.offset + mx.array(kept, dtype=self.offset.dtype)
+        self._set_ends([end + count for end, count in zip(ends, kept)])
 
     def _attention_mask(self, mask, query_length, tokens):
         causal = isinstance(mask, str) and mask == "causal"

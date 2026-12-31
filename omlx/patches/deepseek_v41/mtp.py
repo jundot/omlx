@@ -2,9 +2,14 @@
 """DSpark integration with oMLX's shared speculative acceptance loop."""
 
 import mlx.core as mx
+import numpy as np
+from mlx_lm.generate import wired_limit
+
+from omlx.prefill.packed import packed_batch_of
 
 from . import decode_fused, growth
-from .head import project_logits
+from .decode_nax import nax_enabled
+from .head import head_logits
 
 
 class AcceptanceDepthController:
@@ -32,7 +37,7 @@ class AcceptanceDepthController:
         return False
 
 
-_DRAFT_CUT = 0.6
+_DRAFT_CUT, _TENSOR_UNIT_DRAFT_CUT = 0.6, 0.5
 
 
 class ConfidenceCut:
@@ -118,7 +123,7 @@ class DSparkMixin:
 
     def make_mtp_depth_sizer(self, gen_batch, depth):
         """Clip of a lone request's full draft block by the drafts' own probabilities."""
-        return ConfidenceCut(_DRAFT_CUT, depth)
+        return ConfidenceCut(_TENSOR_UNIT_DRAFT_CUT if nax_enabled() else _DRAFT_CUT, depth)
 
     def make_mtp_cache(self):
         return self.make_dspark_cache()
@@ -135,6 +140,33 @@ class DSparkMixin:
         cache = self.make_mtp_cache() if cache is None else cache
         self.dspark_append_context(main_hidden, cache)
         return proposal_forward(self, anchor_ids, cache, draft_length)
+
+    def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth, draft_cache):
+        if hidden is None or hidden.shape[:2] != (1, num_drafts + 1):
+            return None
+
+        def build():
+            queued = self.mtp[0].queue_block(self, hidden, row, anchor, draft_cache, depth)
+            if queued is None:
+                return None
+            logits, rows = queued
+            object.__setattr__(self, "_dspark_context_rows", rows)
+            return logits
+
+        return build
+
+    def dspark_commit_block(self, draft_cache, count):
+        """Append the ``count`` committed rows of the block dspark_prepare_block built."""
+        for item, rows in zip(draft_cache, self._dspark_context_rows, strict=True):
+            item.append(rows[:, None, :count])
+
+    def dspark_expect(self, cache, token):
+        """Start reading the n-gram rows of ``token``, the next one this cache will see."""
+        prefetch, stage = getattr(self, "_engram_prefetch", None), self._stage()
+        if prefetch is None or self._next_engram(stage, -1) is None:
+            return
+        hashes, _ = self._hasher([[token]], cache[0][6])
+        self._start_engram(stage, hashes, tables=1)
 
     def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
         """The hidden dspark_forward returns, for several requests in one pass over the
@@ -155,7 +187,7 @@ class DSparkMixin:
 
     def dspark_logits(self, hidden):
         """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
-        return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
+        return head_logits(self.head, self.mtp[-1].norm(hidden), draft=True)
 
     def dspark_markov(self, token_ids):
         return self.mtp[-1].markov_head(token_ids)
@@ -168,10 +200,54 @@ class DSparkMixin:
             logits, states = logits[:, -logits_keep:], states[:, -logits_keep:]
         return (logits, states) if return_hidden else logits
 
-    def mtp_take_primed(self, cache, main_token):
+    def mtp_take_primed(self, cache, main_token, cache_offset=None):
         from ..mlx_lm_mtp.deepseek_v4_dspark import take_primed
 
-        return take_primed(self, cache, main_token)
+        return take_primed(self, cache, main_token, target_offset=cache_offset)
+
+    def compile_step_kernels(self):
+        """Run a decode or verify step and a draft of every row count once.
+
+        Metal compiles a kernel when it is first launched, which would otherwise
+        stop the first request that reaches it.
+        """
+        most = self.mtp_shared_verify_rows()
+        if not most:
+            return
+        with wired_limit(self):
+            self._run_every_step(most, self._omlx_dspark_decode_enabled)
+        mx.clear_cache()
+
+    def _run_every_step(self, most, drafts):
+        c = self._config
+        whole_index = c.index_topk * max(c.compress_ratios)
+        for length in (1, 2, 3, 4, 7, 8, max(whole_index, c.window_size, most)):
+            cache, ids = self.make_cache(), mx.zeros((1, length), mx.int32)
+            for chunk in (ids, ids[:, :2]):
+                self._omlx_prefill(chunk, cache=cache)
+                mx.eval([item.state for item in cache])
+            step = self(ids[:, :1], cache=cache, return_hidden=drafts)
+            mx.eval(step)
+            if drafts:
+                rings, _ = self.mtp_take_primed(cache, None)
+                for width in range(1, c.dspark_block_size + 1):
+                    mx.eval(self.dspark_forward(step[1], ids[:, :1], rings, draft_length=width))
+        for rows in range(1, most + 1):
+            if not drafts:
+                merged = [type(item).merge([item] * rows) for item in cache]
+                mx.eval(self(ids[:, :rows].T, cache=merged))
+                continue
+            logits, hidden = self(ids[:, :rows], cache=cache, return_hidden=True, n_confirmed=1)
+            block = self.dspark_hidden_rows([hidden[:, :1]] * rows, [ids[:, :1]] * rows, [rings] * rows, draft_length=1)
+            mx.eval(logits, self.dspark_logits(block), self.dspark_markov(ids[0, :rows]))
+            self.mtp_partial_rollback(cache, 0, rows - 1)
+            if rows > 1 and not nax_enabled():
+                mx.eval(self.mtp_verify_rows(ids[:, :rows].T, [cache] * rows)[0])
+        if drafts:
+            mx.eval(self.dspark_prepare_block(None, hidden, ids[0, :1], ids[0, :1], rows - 1, 1, rings)())
+
+    def mtp_batch_activation_ok(self, cache, rows):
+        return self._batched_decode_ok((rows, 1), cache, cache[0].make_mask(1), None, True, {})
 
     def mtp_shared_verify_rows(self):
         """Rows one mtp_verify_rows forward holds, or 0 when requests cannot verify together
@@ -240,7 +316,7 @@ class DSparkMixin:
         end = before + count
         history = None
         if self._hasher is not None:
-            _, history = self._hasher(inputs[:, :count], snapshots[0][0][6])
+            _, history = self._hasher(np.asarray(inputs)[:, :count], snapshots[0][0][6])
         for i, (item, snapshot, state) in enumerate(
             zip(cache, snapshots, verify_states)
         ):
@@ -264,15 +340,17 @@ class DSparkMixin:
                 item[6] = mx.array(history, mx.int64)
             item.left_padding, item.lengths = padding, lengths
             item.advance(count)
-        mx.eval([item.state for item in cache])
+        mx.async_eval([item.state for item in cache])
         return True
 
     def __call__(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
     ):
+        from ..mlx_lm_mtp import prompt_priming
         from ..mlx_lm_mtp.deepseek_v4_dspark import capture_prompt
 
         cache = self.make_cache() if cache is None else cache
+        packed_batch = packed_batch_of(cache)
         return_hidden = bool(kwargs.pop("return_hidden", False))
         target_verify = kwargs.pop("target_verify", False)
         n_confirmed = kwargs.pop("n_confirmed", 0)
@@ -326,6 +404,17 @@ class DSparkMixin:
             ]
         if prime:
             logits, hidden = result
+            if packed_batch is not None:
+                for row, row_hidden in zip(packed_batch.rows, hidden):
+                    if row_hidden is not None:
+                        prompt_priming.owned_capture_for_request(
+                            self,
+                            row.request_id,
+                            lambda h=row_hidden, rc=row.cache: capture_prompt(
+                                self, h[..., 0], h, rc
+                            ),
+                        )
+                return logits
             # The draft ring retains one window; reset across omitted spans
             # using the existing absolute-position prompt-capture contract.
             # A chunk that skipped its decoder layers returns no hidden. The

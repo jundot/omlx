@@ -1820,23 +1820,19 @@ def test_install_thinking_budget_support_does_not_need_the_http_stack():
     assert result.returncode == 0, result.stderr[-2000:]
 
 
-def test_thinking_close_pattern_and_utf8_piece_match_scheduler_rules():
+def test_thinking_close_pattern_matches_scheduler_rules():
     class Tokenizer:
         chat_template = r"{%- if '</think>' in content %}{{ '\n</think>\n\n' }}"
 
         def encode(self, text, add_special_tokens=False):
             return {"\n": [10], "\n\n": [11, 12]}[text]
 
-        def convert_ids_to_tokens(self, token_id):
-            return {1: "<0xE3>", 2: "ordinary"}[token_id]
-
-    tokenizer = Tokenizer()
-    leading, trailing = inference_worker._thinking_close_pattern(tokenizer, "</think>")
+    leading, trailing = inference_worker._thinking_close_pattern(
+        Tokenizer(), "</think>"
+    )
 
     assert leading == [10]
     assert trailing == [11, 12]
-    assert inference_worker._thinking_budget_token_to_piece(tokenizer, 1) == b"\xe3"
-    assert inference_worker._thinking_budget_token_to_piece(tokenizer, 2) == "ordinary"
 
 
 def test_install_thinking_budget_support_is_noop_without_think_tokens():

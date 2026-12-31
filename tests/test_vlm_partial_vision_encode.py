@@ -1,13 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for ``VLMBatchedEngine._encode_missing_vision_features``."""
 
+import importlib
 from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
+from PIL import Image
+from test_mlx_vlm_muse_glimmer_compat import _tiny_config as _tiny_glimmer_config
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from transformers import PreTrainedTokenizerFast
 
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.engine.vlm import VLMBatchedEngine
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+    apply_mlx_vlm_muse_glimmer_compat_patch,
+)
+from omlx.utils.image import image_hash_prefixes
 
 _MODEL = "fake-model"
 # t*h*w per image: 4, 4, 8 rows -> 1, 1, 2 merged tokens.
@@ -156,3 +167,83 @@ def test_token_count_mismatch_rejects_combination(cache):
         image_token_count=99,  # disagrees with 4 feature tokens
     )
     assert out is None
+
+
+_CHAT_TEMPLATE = (
+    "{% for m in messages %}<|start|> {{ m.role }} "
+    "{% if m.content is string %}{{ m.content }} {% else %}"
+    "{% for p in m.content %}"
+    "{{ '<|patch|>' if p.type == 'image' else p.text }} "
+    "{% endfor %}{% endif %}{% endfor %}"
+)
+
+
+def _tiny_muse_engine():
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    muse = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    config = _tiny_glimmer_config()
+    words = ["<pad>", "<unk>", "<|start|>", "user", "assistant", "text"]
+    media = ["<|video|>", "<|patch|>", "<|image_start|>", "<|image_end|>"]
+    backend = Tokenizer(
+        WordLevel({w: i for i, w in enumerate(words + media)}, unk_token="<unk>")
+    )
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        unk_token="<unk>",
+        additional_special_tokens=media,
+    )
+    engine = VLMBatchedEngine(model_name=_MODEL)
+    engine._processor = muse.MuseGlimmerProcessor(
+        image_processor=muse.MuseGlimmerImageProcessor(patch_size=2),
+        tokenizer=tokenizer,
+        chat_template=_CHAT_TEMPLATE,
+        config=config,
+    )
+    engine._vlm_model = muse.Model(config)
+    mx.eval(engine._vlm_model.parameters())
+    return engine
+
+
+def test_muse_glimmer_later_turn_encodes_only_the_new_image(cache, monkeypatch):
+    engine = _tiny_muse_engine()
+    images = [
+        Image.new("RGB", (8, 4), (200, 30, 40)),
+        Image.new("RGB", (4, 8), (20, 130, 60)),
+        Image.new("RGB", (8, 8), (90, 50, 220)),
+    ]
+    messages = []
+    for _ in images:
+        content = [{"type": "image"}, {"type": "text", "text": "text"}]
+        messages += [
+            {"role": "user", "content": content},
+            {"role": "assistant", "content": "text"},
+        ]
+    uncached = engine._prepare_vision_inputs(messages[:5], images)
+
+    engine._vision_cache = cache
+    engine._prepare_vision_inputs(messages[:3], images[:2])
+    encoded, processed = [], []
+    encode_image = engine._vlm_model.encode_image
+    process_one = engine._processor.image_processor._process_one
+
+    def spy_encode(pixel_values, image_grid_thw=None):
+        encoded.append(image_grid_thw.tolist())
+        return encode_image(pixel_values, image_grid_thw=image_grid_thw)
+
+    def spy_process(image):
+        processed.append(image.size)
+        return process_one(image)
+
+    monkeypatch.setattr(engine._vlm_model, "encode_image", spy_encode)
+    monkeypatch.setattr(engine._processor.image_processor, "_process_one", spy_process)
+    token_ids, embeds, _, _, _, key_ranges = engine._prepare_vision_inputs(
+        messages[:5], images
+    )
+
+    assert encoded == [[[1, 4, 4]]]
+    assert processed == [(8, 4), (4, 8), (8, 8)]
+    assert mx.allclose(embeds, uncached[1], atol=1e-3).item()
+    first_patches = [i + 1 for i, token in enumerate(token_ids) if token == 8]
+    assert key_ranges == list(zip(first_patches, image_hash_prefixes(images)))

@@ -6,9 +6,11 @@ generated folder under ``<base path>/gguf`` with a config.json derived from
 the file's header and links to the file and its vision projectors, so
 discovery, settings and the engines handle it like any other model folder.
 
-A GGUF of the qwen35, qwen4, flint or inkling2 tokenizer profile also gets a tokenizer.json
-derived from its header, as Splash (https://github.com/incoai/splash,
-Apache-2.0) derives it in install/gguf.py.
+A GGUF of the qwen35, qwen4, flint, inkling2, llama4 or tekken-num3 tokenizer
+profile also gets a tokenizer.json derived from its header, as Splash
+(https://github.com/incoai/splash, Apache-2.0) derives it in install/gguf.py.
+llama4 is taken only from Muse Glimmer GGUFs, tekken-num3 only from
+NemoChonk ones.
 """
 
 from __future__ import annotations
@@ -76,13 +78,14 @@ _HF_MODEL_TYPES = {
     "qwen4exp": "qwen4_exp",
     "inkling2": "inkling2_loop",
     "inkling2_loop": "inkling2_loop",
+    "muse-glimmer": "muse_glimmer",
 }
 
 # The generated folder's files besides the links to the source files.
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 8
+_FOLDER_LAYOUT = 10
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -109,12 +112,21 @@ _INKLING2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+_TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 _TOKENIZER_PROFILES: dict[str, tuple[tuple[str, ...], bool, bool]] = {
     "qwen35": ((_QWEN35_PATTERN,), True, False),
     "qwen4": ((_QWEN35_PATTERN,), False, True),
     "flint": (_FLINT_PATTERNS, False, False),
     "inkling2": ((_INKLING2_PATTERN,), False, True),
+    "llama4": ((_INKLING2_PATTERN,), False, False),
+    "tekken-num3": ((_TEKKEN_NUM3_PATTERN,), False, True),
 }
+_PROFILE_ARCHITECTURES = {"llama4": "muse-glimmer", "tekken-num3": "nemochonk"}
 # GGUF token types: control tokens are special added tokens, user-defined
 # ones added tokens that are not special.
 _CONTROL_TOKEN = 3
@@ -129,6 +141,8 @@ _LAYER_ARRAYS = frozenset(
         "inkling2.attention.head_count_kv",
         "inkling2_loop.attention.head_count",
         "inkling2_loop.attention.head_count_kv",
+        "muse-glimmer.attention.sliding_window_pattern",
+        "nemochonk.attention.head_count_kv",
     }
 )
 
@@ -165,6 +179,8 @@ def file_kind(name: str) -> str:
         return "mmproj"
     if "imatrix" in base:
         return "imatrix"
+    if base.startswith(("dflash-", "mtp-")):
+        return "draft"
     return "gguf"
 
 
@@ -483,6 +499,7 @@ def derive_config(
         layers -= field("nextn_predict_layers") or 0
     hf_type = _HF_MODEL_TYPES.get(arch)
     inkling = hf_type == "inkling2_loop"
+    muse = hf_type == "muse_glimmer"
     if arch == "inkling2" and layers is not None:
         start = field("loop.core_start")
         end = field("loop.core_end")
@@ -517,6 +534,8 @@ def derive_config(
     }
     if inkling:
         sizes["n_routed_experts"] = sizes.pop("num_experts")
+    if muse:
+        sizes["intermediate_size"] = field("feed_forward_length")
     text: dict[str, Any] = {
         key: value for key, value in sizes.items() if value is not None
     }
@@ -535,6 +554,15 @@ def derive_config(
             "sliding_attention" if slides else "full_attention"
             for slides in pattern[:layers]
         ]
+    if arch == "nemochonk":
+        kv_heads = metadata.get(f"{arch}.attention.head_count_kv")
+        if isinstance(kv_heads, list) and len(kv_heads) >= layers:
+            kv_heads = kv_heads[:layers]
+            text["num_key_value_heads"] = max(kv_heads)
+            text["index_head_dim"] = field("attention.indexer.key_length")
+            text["layer_types"] = [
+                "full_attention" if count else "linear_attention" for count in kv_heads
+            ]
     text["model_type"] = f"{hf_type}_text" if hf_type else arch
     config: dict[str, Any] = {"model_type": hf_type or arch, "text_config": text}
     if projector is not None:
@@ -556,7 +584,11 @@ def _tokenizer_profile(
     """The tokenizer profile oMLX derives a tokenizer for, or None."""
     if metadata.get("tokenizer.ggml.model") != "gpt2":
         return None
-    return _TOKENIZER_PROFILES.get(str(metadata.get("tokenizer.ggml.pre")))
+    pre = str(metadata.get("tokenizer.ggml.pre"))
+    only = _PROFILE_ARCHITECTURES.get(pre)
+    if only is not None and metadata.get("general.architecture") != only:
+        return None
+    return _TOKENIZER_PROFILES.get(pre)
 
 
 def tokenizer_files(metadata: dict[str, Any]) -> dict[str, str]:

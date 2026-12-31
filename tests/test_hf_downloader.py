@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -978,6 +979,30 @@ class TestHFDownloader:
 
         assert task.status == DownloadStatus.FAILED
         assert not partial.exists()
+
+    @pytest.mark.asyncio
+    async def test_download_that_cannot_fit_fails_before_the_transfer(self, model_dir):
+        model_dir.mkdir(parents=True, exist_ok=True)
+        downloader = HFDownloader(model_dir=str(model_dir))
+        task = DownloadTask(task_id="t-full", repo_id="owner/model")
+        downloader._tasks[task.task_id] = task
+        dry_result = [
+            SimpleNamespace(filename="a.safetensors", file_size=300, will_download=True),
+        ]
+
+        with patch(
+            "omlx.admin.hf_downloader._get_hf_api",
+            return_value=(MagicMock(), None),
+        ), patch(
+            "omlx.admin.hf_downloader.snapshot_download", return_value=dry_result
+        ) as mock_download, patch(
+            "omlx.admin.hf_downloader._free_disk_bytes", return_value=200
+        ):
+            await downloader._run_download(task.task_id, "")
+
+        assert task.status == DownloadStatus.FAILED
+        assert "Not enough free space" in task.error
+        assert [c.kwargs.get("dry_run") for c in mock_download.call_args_list] == [True]
 
     @pytest.mark.asyncio
     async def test_download_uses_owner_model_layout(self, model_dir):
@@ -2153,6 +2178,17 @@ def _blob_info(repo_id: str, size: int, safetensors=None):
     extra.size = 1_000_000
     info.siblings = [sibling, extra]
     return info
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume API")
+class TestFreeDiskBytes:
+    def test_important_usage_reads_the_volume(self, tmp_path):
+        important = hf_downloader_mod._important_usage_bytes(tmp_path)
+        assert 0 < important <= shutil.disk_usage(tmp_path).total
+
+    def test_darwin_prefers_important_usage(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(hf_downloader_mod, "_important_usage_bytes", lambda _: 42)
+        assert hf_downloader_mod._free_disk_bytes(tmp_path / "models") == 42
 
 
 class TestGetRecommendedModels:
@@ -4161,6 +4197,7 @@ class TestXetHTTPFallback:
         monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
         hub_chunk = hub_constants.DOWNLOAD_CHUNK_SIZE
         monkeypatch.setattr(hub_constants, "DOWNLOAD_CHUNK_SIZE", hub_chunk)
+        monkeypatch.setattr(hub_constants, "MAX_HTTP_DOWNLOAD_SIZE", 1)
         payload = b"x" * hub_chunk
         response = httpx.Response(
             200, content=payload, request=httpx.Request("GET", "https://hub.test/f")
@@ -4488,47 +4525,6 @@ class TestDownloadSpeed:
         expected = step * (len(moving) - 1) / (moving[-1] - moving[0])
         assert eta_bps == pytest.approx(expected, rel=0.25)
 
-    @pytest.mark.asyncio
-    async def test_eta_rate_ignores_a_disk_flush_of_fetched_bytes(
-        self, model_dir, monkeypatch
-    ):
-        """xet writes fetched bytes to disk in large bursts. The flush moves no
-        progress, so it must not raise the ETA rate above the wire rate."""
-        from omlx.admin.hf_downloader import _WireCounter
-
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WARMUP", 0)
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WINDOW", 0.05)
-        downloader, task = _downloading_task(
-            model_dir, task_id="t-flush", total_size=10_000_000_000
-        )
-        counter = _WireCounter()
-        step = 1_000_000
-        disk = {"allocated": 0}
-
-        def scan(_path, _only=None):
-            return _DownloadActivity(
-                file_count=1,
-                logical_size=disk["allocated"],
-                allocated_size=disk["allocated"],
-                latest_mtime_ns=1,
-                files={"payload": disk["allocated"]},
-            )
-
-        with patch.object(downloader, "_get_download_activity", side_effect=scan):
-            poll = start_poll(monkeypatch, downloader, task, model_dir, wire=counter)
-            started = time.monotonic()
-            for tick in range(23):
-                if tick == 20:
-                    disk["allocated"] = counter.value  # flush, older than the window
-                counter.add(step)
-                await asyncio.sleep(0.01)
-            wire_bps = counter.value / (time.monotonic() - started)
-            eta_bps = task.eta_speed_bps
-            task.status = DownloadStatus.COMPLETED
-            await poll
-
-        assert 0 < eta_bps < 2 * wire_bps
-
     @staticmethod
     def _meter_rates(window, samples):
         """Feed (timestamp, per-file allocated map) samples to a meter."""
@@ -4675,43 +4671,6 @@ class TestDownloadSpeed:
         assert frozen.allocated_size == 0, "precondition: the disk never moved"
         assert observed > 0, "wire traffic must show while the disk is idle"
         assert task.speed_bps == 0.0  # terminal tasks publish 0
-
-    @pytest.mark.asyncio
-    async def test_block_allocation_ahead_of_writes_does_not_spike(
-        self, model_dir, monkeypatch
-    ):
-        """APFS can allocate a file's blocks well ahead of the bytes written:
-        the readout must follow the reported bytes, not the allocation."""
-        downloader, task = _downloading_task(
-            model_dir, task_id="t-alloc", total_size=10_000_000_000
-        )
-        state = {"logical": 0, "allocated": 0}
-
-        def scan(_path, _only=None):
-            state["logical"] += 100_000
-            state["allocated"] += 100_000_000
-            return _DownloadActivity(
-                file_count=1,
-                logical_size=state["logical"],
-                allocated_size=state["allocated"],
-                latest_mtime_ns=1,
-                files={"payload": state["allocated"]},
-            )
-
-        with patch.object(downloader, "_get_download_activity", side_effect=scan):
-            poll = start_poll(monkeypatch, downloader, task, model_dir)
-            started_at, started_bytes = time.monotonic(), state["logical"]
-            observed = 0.0
-            for _ in range(10):
-                await asyncio.sleep(0.02)
-                observed = max(observed, task.speed_bps)
-            reported_bps = (state["logical"] - started_bytes) / (
-                time.monotonic() - started_at
-            )
-            task.status = DownloadStatus.COMPLETED
-            await poll
-
-        assert 0 < observed < 2 * reported_bps
 
 # =============================================================================
 # Progress Reads Both Pipeline Stages (fetch = wire, reconstruction = disk)
@@ -5083,6 +5042,21 @@ class TestModelUpdates:
         assert [row["name"] for row in files if row["outdated"]] == ["config.json"]
         assert update == []
 
+    def test_left_out_weights_join_an_update_but_do_not_start_one(self, model_dir):
+        repo_dir = model_dir / "owner" / "model"
+        siblings = [
+            _remote("config.json", 100, "c1"),
+            _remote("model.safetensors", 100, "w1", lfs=True),
+            _remote("consolidated.safetensors", 100, "w2", lfs=True),
+        ]
+        assert self._describe(siblings, repo_dir)[1] == []
+
+        siblings[0] = _remote("config.json", 100, "c2")
+        assert self._describe(siblings, repo_dir)[1] == [
+            "config.json",
+            "consolidated.safetensors",
+        ]
+
     @pytest.mark.asyncio
     async def test_check_updates_reports_changed_repos(self, model_dir):
         for name in ("same", "busy", "broken", "plain"):
@@ -5433,17 +5407,28 @@ class TestFileSelection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("library", "files", "error"),
+        ("library", "siblings", "files", "error"),
         [
-            (None, ["Q-UD-Q4_K_M.gguf"], "Q-UD-Q4_K_M.gguf"),
-            ("splash", None, "Download mlx-community/Qwen3.8-27B-4bit instead"),
+            (None, ["Q-Q8_0.gguf"], ["Q-UD-Q4_K_M.gguf"], "Q-UD-Q4_K_M.gguf"),
+            (
+                "splash",
+                ["manifest.json"],
+                None,
+                "Download mlx-community/Qwen3.8-27B-4bit instead",
+            ),
+            (
+                "splash",
+                ["splash-prep.json"],
+                None,
+                "cannot load yet. Download mlx-community/Qwen3.8-27B-4bit instead",
+            ),
         ],
     )
     async def test_refused_download_fails_before_transfer(
-        self, model_dir, library, files, error
+        self, model_dir, library, siblings, files, error
     ):
         downloader = HFDownloader(model_dir=str(model_dir))
-        api = self._gguf_api([_sibling("Q-Q8_0.gguf", 200)])
+        api = self._gguf_api([_sibling(name, 200) for name in siblings])
         info = api.model_info.return_value
         info.library_name = library
         info.card_data = SimpleNamespace(

@@ -499,6 +499,7 @@ def quantize(
             imatrix_num_samples=imatrix_num_samples,
             imatrix_seq_length=imatrix_seq_length,
             progress_callback=progress_callback,
+            hadamard=hadamard,
         )
         budget["remaining_weights"].update(
             {key: preparation[key] for key in ("tensor_bytes", "effective_bpw")}
@@ -508,13 +509,14 @@ def quantize(
             + budget["engram"]["tensor_bytes"]
         )
     # oQh experts: the bytes their affine plan holds buy the widths.
-    widths, oqh_planned, shapes, scores = {}, 0, {}, {}
+    widths, oqh_planned, shapes, scores, routed = {}, 0, {}, {}, None
     if hadamard:
         inventory = projection_inventory(
             source, config, mapping, preserve_mtp=preserve_mtp
         )
         scores = {str(k): v for k, v in (preparation.get("sensitivity") or {}).items()}
-        widths = plan_widths(inventory, allocation, scores)
+        routed = preparation.get("routed_sensitivity")
+        widths = plan_widths(inventory, allocation, scores, routed)
         oqh_planned = planned_bytes(inventory, allocation, widths)
         shapes = {name: tuple(inventory[name]["shape"]) for name in widths}
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -684,6 +686,7 @@ def quantize(
                 widths,
                 shapes,
                 scores,
+                routed_scores=routed,
                 num_samples=imatrix_num_samples,
                 seq_length=imatrix_seq_length,
                 progress=lambda done, total: _emit_progress(
@@ -782,18 +785,19 @@ def prepare_affine_conversion(
     imatrix_num_samples,
     imatrix_seq_length,
     progress_callback,
+    hadamard=False,
 ):
     from ...oq import (
         _OQE_CALIB_DATASET,
-        _base_bits_for_level,
+        _SENS_NUM_SAMPLES,
         _emit_progress,
         _load_or_collect_imatrix,
+        _measure_sensitivity_from_model,
         _normalize_sensitivity_map_override,
         _source_imatrix_signature,
     )
     from .loading import load
     from .oq_inventory import build_affine_plan, projection_inventory
-    from .sensitivity import measure_sensitivity
 
     if imatrix_num_samples < 1 or imatrix_seq_length < 1:
         raise ValueError(
@@ -849,36 +853,30 @@ def prepare_affine_conversion(
     )
     if sensitivity is None:
         _emit_progress(
-            progress_callback, "sensitivity", 10, "Measuring V4.1 layer distortion"
+            progress_callback, "sensitivity", 10, "Measuring V4.1 layer sensitivity"
         )
         model, processor = load(calibration_source, engram_ssd_offload=True)
         try:
-
-            def progress(phase, done, total):
-                start, span = (10, 3) if phase == "capture" else (13, 7)
-                _emit_progress(
-                    progress_callback,
-                    "sensitivity",
-                    start + span * done / total,
-                    f"V4.1 {phase} {done}/{total}",
-                )
-
-            sensitivity = measure_sensitivity(
+            sensitivity = _measure_sensitivity_from_model(
                 model,
                 processor.tokenizer,
-                bits=_base_bits_for_level(oq_level),
-                progress=progress,
+                sensitivity_config,
+                oq_level,
+                num_samples=_SENS_NUM_SAMPLES,
+                seq_length=256,
+                hadamard=hadamard,
             )
         finally:
             model.close()
             del model, processor
             mx.synchronize()
             mx.clear_cache()
+    routed = sensitivity_config.get("_oq_routed_sensitivity_map")
     inventory = projection_inventory(source, config, mapping, preserve_mtp=preserve_mtp)
     allocation, report = build_affine_plan(
         inventory,
         budget,
-        config,
+        {**config, "_oq_routed_sensitivity_map": routed},
         imatrix,
         sensitivity,
         oq_level=oq_level,
@@ -890,6 +888,7 @@ def prepare_affine_conversion(
         imatrix_cache_reused=imatrix.reused,
         expert_coverage=coverage,
         sensitivity=sensitivity,
+        routed_sensitivity=routed,
         calibration_model=str(calibration_source),
         uncalibrated_policy="preserve_source_precision",
     )

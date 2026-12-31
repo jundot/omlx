@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, field_validator
 
+from .._version import __version__
 from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_discovery import model_display_name
 from ..model_settings import (
@@ -432,6 +433,9 @@ _UPLOADED_SETTING_FIELDS = (
     "qwen35_ane_prefill_cpu_gdn_fraction",
     "qwen35_ane_prefill_cpu_threads",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_mlp_fraction",
+    "qwen35_ane_prefill_attn_q_gate",
 )
 
 _PATH_VALUED_SETTING_FIELDS = frozenset(
@@ -565,6 +569,7 @@ async def _wait_for_prefill_helper(run: Any, engine: Any) -> dict | None:
     manager = getattr(engine, "prefill_helper", None)
     if not isinstance(manager, PrefillHelperManager):
         return None
+    manager.keep_layers = True
     deadline = time.monotonic() + _PREFILL_HELPER_WAIT_S
     announced = False
     while time.monotonic() < deadline:
@@ -1724,6 +1729,9 @@ class _ChatBenchmark:
 
 OMLX_AI_API_URL = "https://omlx.ai/api/benchmarks"
 OMLX_AI_BEST_URL = f"{OMLX_AI_API_URL}/best"
+OMLX_AI_HEADERS = {
+    "User-Agent": f"oMLX/{__version__} (+https://github.com/jundot/omlx)"
+}
 
 # The leaderboard accepts model_name up to 150 characters.
 _MAX_MODEL_NAME_LEN = 150
@@ -1857,7 +1865,6 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
     """
     import requests
 
-    from .._version import __version__
     from ..utils.hardware import (
         compute_owner_hash,
         get_chip_name,
@@ -2020,6 +2027,7 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
                 requests.post,
                 OMLX_AI_API_URL,
                 json=payload,
+                headers=OMLX_AI_HEADERS,
                 timeout=15,
             )
 
@@ -2153,6 +2161,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     previous_speed_priority = _pin_speed_priority(engine_pool)
     previous_decode_fairness = _pin_prefill_first(engine_pool)
     previous_concurrency: int | None = None
+    model_limit_lifted = False
     lifted_concurrency: int | None = None
 
     try:
@@ -2259,6 +2268,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             force_lm=force_lm,
             runtime_settings=runtime_settings,
         )
+        lora_adapter = lora_adapter or getattr(engine, "lora_adapters", None)
         logger.info(f"Benchmark: loaded {request.model_id}")
         if model_settings is not None:
             helper = None
@@ -2391,7 +2401,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             # what it actually compiled on the model, so the trace and the
             # uploaded metadata reflect the runtime state (the patch can find
             # no eligible layers or drop layers at the program budget).
-            loaded_model = getattr(engine, "_model", None)
+            loaded_model = getattr(engine, "_model", None) or getattr(
+                engine, "_vlm_model", None
+            )
             compiled_mlp = getattr(
                 loaded_model, "_omlx_ane_mlp_prefill_count", None
             )
@@ -2563,6 +2575,12 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             previous_concurrency = await _lift_concurrency_for_batch(
                 engine_pool, lifted_concurrency
             )
+            own_limit = getattr(model_settings, "max_concurrent_requests", None)
+            if own_limit is not None and own_limit < lifted_concurrency:
+                await engine_pool.apply_model_concurrency_limit(
+                    request.model_id, lifted_concurrency
+                )
+                model_limit_lifted = True
 
         for batch_size in (
             request.batch_sizes if (batch_core is not None or chat is not None) else []
@@ -2765,6 +2783,10 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         await asyncio.shield(
             _restore_concurrency(engine_pool, previous_concurrency, lifted_concurrency)
         )
+        if model_limit_lifted:
+            await asyncio.shield(
+                engine_pool.apply_model_concurrency_limit(request.model_id)
+            )
 
 
 async def _run_external_benchmark(run: BenchmarkRun) -> None:

@@ -54,6 +54,28 @@ with 132 bytes for Affine4 and 512 bytes in float16. Retained native layers redu
 whole-model compression. Affine8 is lossy: generated text can differ from native
 KV, TurboQuant, or Affine4, and prefill chunk size can affect output.
 
+## Mistral Large 5
+
+Mistral Large 5 keeps each sparse-attention layer's cache as a composite of K/V
+and indexer keys, so the conversion above does not apply to it. With Affine8
+selected, its attention layers pack K/V themselves. Each cached key or value
+vector becomes one `uint8` row: 8-bit codes, then a float16 scale and offset for
+every 64 values. A 256-wide vector takes 272 bytes instead of 512. Indexer keys
+stay in the model dtype, so a token of context costs 9,600 bytes on the Flash
+layout instead of 15,360.
+
+Rows are packed as they are written and unpacked where they are read: the top-k
+rows a decode or verify step selects, or one layer's whole cache while a prompt
+chunk runs. The rows live in the layer's existing `KVCache`, so reserved
+capacity, block storage, restore and draft rollback are unchanged. The draft
+head's own cache is not packed. The last sparse-attention layer is packed too:
+`turboquant_skip_last` has no effect here. TurboQuant and Affine4 are not available
+for this model; selecting them leaves the native layout in place.
+
+Cache blocks written in one layout are not read in the other. Turning the
+setting on or off reloads the engine and the first request of each conversation
+recomputes its prefix.
+
 ## Format comparison
 
 Apple M5 Pro, 48 GiB; Qwen3.8-27B-oQ4e-mtp; 8,192 prompt tokens; 128

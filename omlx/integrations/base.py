@@ -237,7 +237,10 @@ class Integration:
                         continue
                     return models_info[idx]["id"]
                 print(f"Please enter 1-{len(models_info)}")
-            except (ValueError, EOFError):
+            except EOFError:
+                print("\nNo input; model selection cancelled.", file=sys.stderr)
+                raise SystemExit(1) from None
+            except ValueError:
                 print(f"Please enter 1-{len(models_info)}")
 
     def _write_json_config(

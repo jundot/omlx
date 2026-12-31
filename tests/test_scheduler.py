@@ -27,17 +27,22 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
-from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
+from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
+from omlx.adapter import muse_glimmer
 from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
+from omlx.lora_adapters import AdapterSwitch
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -299,9 +304,11 @@ class TestSchedulerStepOutputs:
 
         scheduler.running = {"running": MagicMock()}
         scheduler.batch_generator = MagicMock()
-        scheduler.batch_generator.next_generated.return_value = iter([MagicMock()])
+        scheduler.batch_generator.next_generated.side_effect = lambda: iter(
+            [MagicMock(uid=uid) for uid in (1, 1, 2, 2)]
+        )
         scheduler._decode_eval_kv_cache_interval = 256
-        scheduler._tokens_since_kv_cache_eval = 255
+        scheduler._row_steps_since_kv_cache_eval = 252
 
         with patch.object(
             scheduler_module,
@@ -309,9 +316,11 @@ class TestSchedulerStepOutputs:
             return_value=1,
         ) as eval_cache:
             scheduler.step()
+            eval_cache.assert_not_called()
+            scheduler.step()
 
         eval_cache.assert_called_once_with(scheduler.batch_generator)
-        assert scheduler._tokens_since_kv_cache_eval == 0
+        assert scheduler._row_steps_since_kv_cache_eval == 0
 
 
 class TestSchedulerInitialization:
@@ -961,6 +970,12 @@ class TestSchedulerAddRequest:
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
 
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
+
         request = Request(
             request_id="req-next",
             prompt=prompt,
@@ -1460,10 +1475,82 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.fetch_cache.assert_not_called()
         scheduler._ensure_batch_generator.assert_not_called()
 
-    def test_admission_does_not_defer_for_mismatched_extra_keys(
-        self, mock_model, mock_tokenizer
+    @pytest.mark.parametrize(
+        "waiter_keys",
+        [{}, {"vlm_image_hash": "image-b", "vlm_cache_key_start": 4096}],
+        ids=["text-waiter", "image-waiter"],
+    )
+    def test_schedule_waiting_defers_prompt_sharing_a_live_prefill(
+        self, mock_model, mock_tokenizer, waiter_keys
     ):
-        """Token-only overlap must not delay VLM requests with different cache keys."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.insert.return_value = [42]
+        scheduler._ensure_batch_generator = MagicMock()
+        shared = list(range(4096))
+        producer, waiter, other = (
+            Request(
+                request_id=rid,
+                prompt=tokens,
+                sampling_params=SamplingParams(max_tokens=16),
+                **keys,
+            )
+            for rid, tokens, keys in (
+                ("producer", shared + [1], {}),
+                ("waiter", shared + [2], waiter_keys),
+                ("other", [7], {}),
+            )
+        )
+        for request in (producer, waiter, other):
+            scheduler.add_request(request)
+        scheduler.waiting.remove(producer)
+        scheduler._prefill_states["producer"] = MagicMock(
+            request=producer, base_size=0, tokens_processed=1024
+        )
+
+        scheduled, _ = scheduler._schedule_waiting()
+
+        assert scheduled == [other]
+        assert list(scheduler.waiting) == [waiter]
+        assert [
+            call.args[0]
+            for call in scheduler.block_aware_cache.fetch_cache.call_args_list
+        ] == ["other"]
+
+    @pytest.mark.parametrize(
+        "stored_keys, request_keys, defers",
+        [
+            (
+                {"extra_keys": ("image-a",), "extra_key_token_start": 0},
+                {"vlm_image_hash": "image-b", "vlm_cache_key_start": 0},
+                False,
+            ),
+            (
+                {},
+                {
+                    "vlm_image_hash": "image-b",
+                    "vlm_cache_key_start": 9000,
+                    "vlm_cache_key_ranges": [(9000, "image-b")],
+                },
+                True,
+            ),
+            (
+                {"extra_key_ranges": [(100, ("image-a",))]},
+                {
+                    "vlm_image_hash": "image-ab",
+                    "vlm_cache_key_start": 100,
+                    "vlm_cache_key_ranges": [(100, "image-a"), (9000, "image-ab")],
+                },
+                True,
+            ),
+        ],
+        ids=["different-image", "text-then-image", "image-then-second-image"],
+    )
+    def test_admission_defers_only_for_key_compatible_inflight_store(
+        self, mock_model, mock_tokenizer, stored_keys, request_keys, defers
+    ):
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         scheduler.block_aware_cache = MagicMock()
         prompt = list(range(9001))
@@ -1473,25 +1560,20 @@ class TestSchedulerAddRequest:
         future.done.return_value = False
         scheduler._inflight_store_futures["req-prev"] = future
         scheduler._inflight_store_info["req-prev"] = (
-            scheduler_module._InflightStoreInfo(
-                tokens=list(range(9000)),
-                extra_keys=("image-a",),
-                extra_key_token_start=0,
-            )
+            scheduler_module._InflightStoreInfo(tokens=list(range(9000)), **stored_keys)
         )
 
         request = Request(
             request_id="req-next",
             prompt=prompt,
             sampling_params=SamplingParams(max_tokens=16),
-            vlm_image_hash="image-b",
-            vlm_cache_key_start=0,
+            **request_keys,
         )
 
         scheduler.add_request(request)
 
         future.result.assert_not_called()
-        assert scheduler._should_defer_for_cache_freshness(request) is False
+        assert scheduler._should_defer_for_cache_freshness(request) is defers
         scheduler._prepare_prefix_cache_for_request(request)
         scheduler.block_aware_cache.fetch_cache.assert_called_once()
 
@@ -1528,6 +1610,7 @@ class TestSchedulerAddRequest:
             extra_key_token_start=None,
             extra_key_ranges=None,
             hot_cache_write_back=False,
+            cache_token_start=None,
             _store_tail_terminal=False,
         )
 
@@ -2012,8 +2095,9 @@ class TestPrefillAbortInterrupt:
         result = scheduler._check_pending_aborts_for_uids([0])
         assert result == []
 
+    @pytest.mark.parametrize("step, clears", [(2, 2), (3, 1)])
     def test_external_prefill_abort_reclaims_metal_before_raise(
-        self, mock_model, mock_tokenizer
+        self, mock_model, mock_tokenizer, step, clears
     ):
         """Aborted external prefill must clear transients before unwinding."""
         from omlx.scheduler import _PrefillAbortedError
@@ -2021,7 +2105,7 @@ class TestPrefillAbortInterrupt:
         scheduler = Scheduler(
             model=mock_model,
             tokenizer=mock_tokenizer,
-            config=SchedulerConfig(prefill_step_size=2),
+            config=SchedulerConfig(prefill_step_size=step),
         )
         request = Request(
             request_id="req-prefill-abort",
@@ -2037,7 +2121,10 @@ class TestPrefillAbortInterrupt:
         scheduler.uid_to_request_id[uid] = request.request_id
         scheduler._pending_abort_ids.add(request.request_id)
 
-        with patch.object(scheduler_module, "_sync_and_clear_cache") as clear_cache:
+        with (
+            patch.object(scheduler_module, "_sync_and_clear_cache") as clear_cache,
+            patch.object(mx, "get_cache_memory", return_value=0),
+        ):
             with pytest.raises(_PrefillAbortedError):
                 scheduler._do_external_prefill(
                     request,
@@ -2045,10 +2132,7 @@ class TestPrefillAbortInterrupt:
                     cache,
                 )
 
-        assert clear_cache.call_args_list == [
-            call(scheduler._stream),
-            call(scheduler._stream),
-        ]
+        assert clear_cache.call_args_list == [call(scheduler._stream)] * clears
         assert request._prefill_saved_rope_deltas is None
 
     def test_prefill_abort_cleanup_removes_temp_uid_and_pending_abort(
@@ -2187,6 +2271,41 @@ class TestSchedulerQueryMethods:
         # One-shot: no re-fire without a new enforcer request.
         assert scheduler._consume_pressure_clear() is False
 
+    @pytest.mark.parametrize("rows", [2, 3, 4])
+    def test_row_local_decode_reclaims_only_at_soft_limit(
+        self, mock_model, mock_tokenizer, monkeypatch, rows
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._prefill_memory_guard = True
+        scheduler._memory_limit_bytes = 36 * 1024**3
+        pool = scheduler._CHUNK_BACKPRESSURE_FLOOR_BYTES
+        active = scheduler._memory_limit_bytes - pool
+        local = SimpleNamespace(_omlx_row_local_kv=True)
+        batch = SimpleNamespace(uids=list(range(rows)), prompt_cache=[object(), local])
+        scheduler.batch_generator = SimpleNamespace(_generation_batch=batch)
+        monkeypatch.setattr(mx, "get_cache_memory", lambda: pool)
+        monkeypatch.setattr(mx, "get_active_memory", lambda: active)
+
+        assert scheduler._row_local_decode_needs_clear()
+        assert not scheduler._consume_pressure_clear()
+        scheduler._schedule_deferred_metal_clear()
+        assert not scheduler._row_local_decode_needs_clear()
+        scheduler._deferred_clear_at = None
+        active -= 1
+        assert not scheduler._row_local_decode_needs_clear()
+        active += 2
+        pool -= 1
+        assert not scheduler._row_local_decode_needs_clear()
+        pool += 1
+        local._omlx_row_local_kv = False
+        assert not scheduler._row_local_decode_needs_clear()
+        local._omlx_row_local_kv = True
+        batch.uids = [0]
+        assert not scheduler._row_local_decode_needs_clear()
+        batch.uids = [0, 1]
+        scheduler._prefill_memory_guard = False
+        assert not scheduler._row_local_decode_needs_clear()
+
     def _install_reclaim_probe(self, scheduler):
         """Stub the Metal-touching reclaim internals; return the call log."""
         calls = []
@@ -2285,6 +2404,30 @@ class TestSchedulerQueryMethods:
         # A second step must not re-fire the retired request.
         scheduler.step()
         assert len(calls) == 1
+
+    def test_kept_turn_cache_is_released_after_ten_idle_minutes(
+        self, mock_model, mock_tokenizer, monkeypatch
+    ):
+        now = 1000.0
+        monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: now)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        request = Request(
+            request_id="turn", prompt="Hello", sampling_params=SamplingParams()
+        )
+        live = KVCache()
+        live.update_and_fetch(mx.zeros((1, 1, 2, 4)), mx.zeros((1, 1, 2, 4)))
+        scheduler._keep_turn_cache({"turn"}, request, [1, 2], [{}], [live])
+
+        now += 599
+        assert scheduler.has_requests() is False
+        scheduler.step()
+        assert scheduler.holds_kept_turn_cache is True
+
+        now += 1
+        assert scheduler.has_requests() is True
+        scheduler.step()
+        assert scheduler.holds_kept_turn_cache is False
+        assert scheduler.has_requests() is False
 
     def test_get_num_waiting(self, mock_model, mock_tokenizer):
         """Test get_num_waiting() returns correct count."""
@@ -2391,6 +2534,23 @@ class TestSchedulerStatistics:
             )
         expected = scheduler_module._QWEN4_WIDE_PREFILL_STEP if offload else 0
         assert scheduler._qwen4_wide_prefill_step == expected
+
+    @pytest.mark.parametrize("nax", [False, True])
+    def test_mistral_large5_wide_prefill_needs_tensor_units(
+        self, mock_model, mock_tokenizer, nax
+    ):
+        mock_model.config.model_type = "mistral_large5"
+        with patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax):
+            scheduler = Scheduler(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(prefill_step_size=2048),
+            )
+        expected = scheduler_module._MISTRAL5_WIDE_PREFILL_STEP if nax else 0
+        assert scheduler._qwen4_wide_prefill_step == expected
+        assert scheduler._prefill_step_size_for_progress(0, 100_000) == (
+            expected or 2048
+        )
 
     def test_offload_slots_released_for_a_lone_prefill_until_decode(
         self, mock_model, mock_tokenizer
@@ -2887,6 +3047,43 @@ class TestSchedulerSuppressTokens:
 
         assert float(masked[0, 2].item()) == float("-inf")
         assert float(masked[0, 1].item()) == 4.0
+
+    @pytest.mark.parametrize("verifies_rows", [False, True])
+    def test_vlm_adapter_masks_suppressed_tokens_without_a_processor(
+        self, mock_tokenizer, tmp_path, verifies_rows
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"suppress_tokens": [2, 0]}), encoding="utf-8"
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        language_model = MagicMock(spec=["mtp_verify_rows"] if verifies_rows else [])
+        language_model.side_effect = lambda *args, **kwargs: SimpleNamespace(
+            logits=mx.array([[[5.0, 4.0, 9.0, 2.0]]]), hidden_states=[]
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+
+        scheduler = Scheduler(model=adapter, tokenizer=mock_tokenizer)
+        _, processors = scheduler._build_sampler_and_processors(SamplingParams())
+        step = adapter(mx.array([[1]]))
+        verify = adapter(mx.array([[1]]), return_hidden=True).logits
+
+        masked = [-mx.inf, 4.0, -mx.inf, 2.0]
+        expected = [5.0, 4.0, 9.0, 2.0] if verifies_rows else masked
+        assert len(processors) == int(verifies_rows)
+        assert step.tolist() == verify.tolist() == [[expected]]
+
+    def test_vlm_adapter_masks_the_logits_of_a_logits_and_hidden_pair(self):
+        language_model = MagicMock(spec=[])
+        language_model.side_effect = lambda *args, **kwargs: (
+            mx.array([[[5.0, 4.0, 9.0, 2.0]]]),
+            mx.zeros((1, 1, 2)),
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+        adapter.suppress_token_ids = (0, 2)
+
+        logits, _ = adapter(mx.array([[1]]), return_hidden=True)
+
+        assert logits.tolist() == [[[-mx.inf, 4.0, -mx.inf, 2.0]]]
 
     def test_vlm_mtp_first_bonus_uses_suppressing_sampler(
         self, mock_model, mock_tokenizer
@@ -4103,6 +4300,33 @@ class TestSchedulerBoundarySnapshots:
                 scheduler._step_counter + Scheduler._DEFERRED_CLEAR_DELAY
             )
 
+    def test_cleanup_finished_re_raises_command_buffer_error(
+        self, mock_model, mock_tokenizer
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.batch_generator = MagicMock()
+        request = Request("req-oom", prompt="hello", sampling_params=SamplingParams())
+        request.prompt_token_ids = [1, 2, 3, 4]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [5]
+        request._extracted_cache = [{"state": "cache"}]
+        scheduler.running["req-oom"] = scheduler.requests["req-oom"] = request
+        error = RuntimeError("[METAL] Command buffer execution failed: Out of Memory")
+
+        with (
+            patch("omlx.scheduler.mx") as mock_mx,
+            patch.object(
+                scheduler, "_collect_arrays_from_extracted_cache", return_value=[1]
+            ),
+            pytest.raises(RuntimeError, match="Command buffer"),
+        ):
+            mock_mx.eval.side_effect = error
+            scheduler._cleanup_finished({"req-oom"})
+
+        assert scheduler.fail_all_requests() == ["req-oom"]
+
     def test_prefill_boundary_snapshot_records_rotating_cache(
         self, mock_model, mock_tokenizer
     ):
@@ -4568,6 +4792,46 @@ class TestSchedulerRotatingBlockAlignment:
             )
 
     @pytest.mark.parametrize(
+        "requests,usage_gb,pool_gb,clears",
+        [(2, 10, 1, False), (1, 10, 1, True), (2, 41, 1, True), (2, 10, 3, True)],
+    )
+    def test_deferred_clear_keeps_a_small_pool_while_others_decode(
+        self, mock_model, mock_tokenizer, requests, usage_gb, pool_gb, clears
+    ):
+        gib = 1024**3
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._memory_limit_bytes = 40 * gib
+        scheduler._current_usage_bytes = MagicMock(return_value=usage_gb * gib)
+        scheduler._deferred_clear_at = scheduler._step_counter + 1
+        scheduler.running = {str(i): MagicMock() for i in range(requests)}
+        with (
+            patch.object(mx, "get_cache_memory", return_value=pool_gb * gib),
+            patch("omlx.scheduler._sync_and_clear_cache") as clear,
+        ):
+            scheduler.step()
+        assert clear.called == clears
+        assert scheduler._deferred_clear_at is None
+
+    @pytest.mark.parametrize("tokens,kept", [(6, False), (8, True)])
+    def test_finished_row_keeps_recurrent_state_only_at_a_block_end(
+        self, mock_model, mock_tokenizer, tokens, kept
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler._boundary_snapshot_required = True
+        bank, state = KVCache(), ArraysCache(2)
+        bank.update_and_fetch(*[mx.zeros((1, 1, tokens, 1))] * 2)
+        state.cache = [mx.zeros((1, 1))] * 2
+        row = scheduler_module._ExtractedRow([state, bank])
+        types = scheduler._extract_cache_states(row)[1].get_type_names()
+        scheduler._drop_unstorable_state(row)
+        assert row == [state if kept else None, bank]
+        assert scheduler._extract_cache_states(row)[1].get_type_names() == types
+        composite = scheduler_module._ExtractedRow([bank, CacheList(state, bank)])
+        scheduler._drop_unstorable_state(composite)
+        assert None not in composite
+
+    @pytest.mark.parametrize(
         "usage_gb,store_running,expected",
         [(41, False, "clear,submit"), (39, False, "submit"), (41, True, "submit")],
     )
@@ -4606,6 +4870,79 @@ class TestSchedulerRotatingBlockAlignment:
             scheduler._cleanup_finished({"r"})
 
         assert ",".join(order) == expected
+
+    def test_async_store_cache_worker_releases_buffer_lock_between_blocks(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        ssd_manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=16 * 1024 * 1024,
+            hot_cache_max_bytes=16 * 1024 * 1024,
+        )
+        paged_manager = PagedCacheManager(
+            block_size=4,
+            max_blocks=16,
+            initial_blocks=16,
+            model_name="test-model",
+        )
+        scheduler.paged_cache_manager = paged_manager
+        scheduler.block_aware_cache = BlockAwarePrefixCache(
+            model=mock_model,
+            paged_cache_manager=paged_manager,
+            paged_ssd_cache_manager=ssd_manager,
+        )
+        keys = mx.ones((1, 2, 8, 16), dtype=mx.bfloat16)
+        values = mx.ones((1, 2, 8, 16), dtype=mx.bfloat16)
+        mx.eval(keys, values)
+        cache_to_store = [
+            {
+                "state": (keys, values),
+                "meta_state": (),
+                "cache_type": "KVCache",
+                "class_name": "KVCache",
+            }
+        ]
+
+        entered_put = threading.Event()
+        release_put = threading.Event()
+        original_put = ssd_manager._hot_cache_put
+
+        def gated_put(block_hash: bytes, entry: dict) -> None:
+            if not entered_put.is_set():
+                entered_put.set()
+                assert release_put.wait(timeout=5.0)
+            original_put(block_hash, entry)
+
+        try:
+            with patch.object(ssd_manager, "_hot_cache_put", side_effect=gated_put):
+                worker = threading.Thread(
+                    target=scheduler._async_store_cache_worker,
+                    args=(
+                        "req-lock-scope",
+                        [1, 2, 3, 4, 5, 6, 7, 8],
+                        cache_to_store,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+                worker.start()
+                assert entered_put.wait(timeout=5.0)
+                acquired = metal_sync._mx_buffer_access_lock.acquire(blocking=False)
+                if acquired:
+                    metal_sync._mx_buffer_access_lock.release()
+                release_put.set()
+                worker.join(timeout=5.0)
+
+            assert not worker.is_alive()
+            assert acquired is True
+            assert ssd_manager.get_stats().saves == 2
+        finally:
+            ssd_manager.close()
 
     def test_cleanup_finished_skips_clear_cache_when_no_finished(
         self, mock_model, mock_tokenizer
@@ -4704,6 +5041,29 @@ class TestSchedulerArraysCacheBlockAlignment:
 
     def test_plain_kv_cache_is_not_arrays_cache(self):
         assert not Scheduler._cache_tree_has_arrays_cache(KVCache())
+
+    @pytest.mark.parametrize("speed", [False, True])
+    def test_mistral_offload_prefill_aligns_cache_boundaries(
+        self, mock_tokenizer, tmp_path, speed
+    ):
+        with patch("omlx.custom_kernels.nax.is_nax_available", return_value=False):
+            scheduler = Scheduler(
+                model=self._hybrid_model("mistral_large5"),
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(
+                    paged_ssd_cache_dir=str(tmp_path),
+                    moe_offload_active=True,
+                    prefill_speed_priority=speed,
+                ),
+            )
+        try:
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == 8192
+            assert scheduler.config.paged_cache_block_size == 8192
+            charge = 8192 if speed else scheduler._prefill_min_chunk_tokens
+            assert scheduler._admission_charge_tokens(32768) == charge
+            assert scheduler._prefill_forward_kwargs(8192)["expert_batch_step"] == 2048
+        finally:
+            scheduler.shutdown()
 
     @staticmethod
     def _hybrid_model(model_type="qwen3_5_moe"):
@@ -5672,6 +6032,37 @@ class TestSpecPrefillCaches:
             assert batch_generator.insert.call_args.kwargs["caches"] == [
                 fresh_cache
             ]
+        finally:
+            scheduler.shutdown()
+
+    def test_sparse_prefill_command_buffer_error_restores_rope(
+        self, mock_model, mock_tokenizer
+    ):
+        rope = object()
+        attention = SimpleNamespace(rope=_OffsetAdjustedRoPE(rope, 3))
+        mock_model.layers = [SimpleNamespace(self_attn=attention)]
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._ensure_batch_generator = MagicMock()
+        scheduler.batch_generator = MagicMock()
+        request = Request(
+            request_id="specprefill-oom",
+            prompt=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_tokens=4),
+            specprefill_indices=mx.array([0]),
+        )
+        scheduler.add_request(request)
+        message = "Command buffer execution failed: Insufficient Memory"
+
+        try:
+            with (
+                patch(
+                    "omlx.specprefill.target.run_specprefill_target_prefill",
+                    side_effect=RuntimeError(message),
+                ),
+                pytest.raises(RuntimeError, match=message),
+            ):
+                scheduler._schedule_waiting()
+            assert attention.rope is rope
         finally:
             scheduler.shutdown()
 
@@ -7452,12 +7843,12 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {"gemma-req"}
         assert outputs[-1].finished is True
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         full_stream = "".join(output.new_text for output in outputs)
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
-        assert full_stream == "<think>\nreasoning</think>\nanswer"
+        assert full_stream == "<think>reasoning</think>answer"
 
     def test_gemma4_session_reports_one_logprob_per_token(self, mock_model):
         mock_model.config.model_type = "gemma4"
@@ -7550,9 +7941,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>\nreasoning</think>\nanswer"
+            "<think>reasoning</think>answer"
         )
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",
@@ -8519,6 +8910,45 @@ class TestStopStringOutputBuffer:
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
 
+    @pytest.mark.parametrize(
+        ("last_piece", "finish_reason"),
+        [
+            ('<atem:parameter name="content">x = 1\ny =', "length"),
+            ("</atem:invoke><|eot|>", "tool_calls"),
+        ],
+    )
+    def test_muse_glimmer_call_finish_at_max_tokens(
+        self, mock_model, monkeypatch, last_piece, finish_reason
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: ' to=write<|message|><atem:invoke name="write">\n',
+            101: '<atem:parameter name="path">a.py</atem:parameter>\n',
+            102: last_piece,
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            muse_glimmer,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = muse_glimmer.MuseGlimmerOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        outputs, _ = scheduler._process_batch_responses(
+            [
+                self._response(100),
+                self._response(101),
+                self._response(102, finish_reason="length"),
+            ]
+        )
+
+        assert outputs[-1].finish_reason == finish_reason
+
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)
         responses = [
@@ -8696,7 +9126,7 @@ class TestStopStringsSkipReasoning:
         output_text, streamed = self._run(scheduler, tokens)
 
         assert output_text == text
-        assert streamed == ("<think>\n" if prompt_opened else "") + text
+        assert streamed == ("<think>" if prompt_opened else "") + text
 
     @pytest.mark.parametrize(
         "prompt_opened, tokens, stops, flagged, text",
@@ -9102,7 +9532,8 @@ class TestSupportsSkipLmHead:
         assert scheduler._skip_lm_head_supported is True
 
     @pytest.mark.parametrize(
-        "model_type, expected", [("deepseek_v41", False), ("qwen4_exp", True)]
+        "model_type, expected",
+        [("deepseek_v41", True), ("qwen4_exp", True), ("qwen3_vl", False)],
     )
     def test_vlm_capability_controls_prefill_skip_and_log(
         self, model_type, expected, caplog
@@ -9596,40 +10027,40 @@ class _FilterBatch:
             c.filter(keep)
 
 
-def _filter_peak(monkeypatch, patched):
-    layers = []
-    for _ in range(8):
-        c = BatchKVCache([0] * 3)
-        k = mx.random.normal((3, 8, 4096, 128)).astype(mx.bfloat16)
+def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
+    monkeypatch.setattr(scheduler_module, "_JOINT_EVAL_BYTES", 0)
+    layers = [BatchKVCache([0] * 3) for _ in range(3)]
+    for c in layers:
+        k = mx.zeros((3, 1, 4, 8))
         c.update_and_fetch(k, k)
-        layers.append(c)
-    mx.eval(_cache_arrays(layers))
     batch = _FilterBatch(layers, 3)
+    seen = []
     monkeypatch.setattr(
         scheduler_module, "_original_generation_batch_filter", _FilterBatch.filter
     )
-    filter_fn = (
-        scheduler_module._patched_generation_batch_filter
-        if patched
-        else _FilterBatch.filter
+    monkeypatch.setattr(
+        scheduler_module,
+        "_eval_cache_layer",
+        lambda *_: seen.append([c.keys.shape[0] for c in layers]),
     )
-    mx.synchronize()
-    start = mx.get_active_memory()
-    mx.reset_peak_memory()
-    filter_fn(batch, [1, 2])
-    mx.eval(_cache_arrays(batch.prompt_cache))
-    mx.synchronize()
-    layer = sum(x.nbytes for x in _cache_arrays(batch.prompt_cache[:1]))
-    return mx.get_peak_memory() - start, layer, batch
-
-
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal memory accounting")
-def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
-    lazy, layer, _ = _filter_peak(monkeypatch, patched=False)
-    layered, _, batch = _filter_peak(monkeypatch, patched=True)
-    assert lazy > 6 * layer
-    assert layered < 2 * layer
+    scheduler_module._patched_generation_batch_filter(batch, [1, 2])
+    assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
     assert batch.uids == [1, 2]
+
+
+def test_joining_small_layers_does_not_wait_for_them(monkeypatch):
+    def layers(rows):
+        caches = [BatchKVCache([0] * rows) for _ in range(6)]
+        for c in caches:
+            k = mx.ones((rows, 1, 4, 8))
+            c.update_and_fetch(k, k)
+        return caches
+
+    evaluate, calls = mx.eval, []
+    monkeypatch.setattr(mx, "eval", lambda *a: calls.append(a) or evaluate(*a))
+    joined = scheduler_module._patched_extend_cache(layers(2), layers(1))
+    assert not calls
+    assert [c.keys.shape[0] for c in joined] == [3] * 6
 
 
 def test_finished_row_copy_lets_the_old_batch_free():
@@ -9681,3 +10112,195 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
     scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
     extracted, _ = scheduler._extract_cache_states(detached)
     assert len(extracted) == 1
+
+
+class _AdapterMarkerModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.projection = nn.Identity()
+
+    def adapter_switch(self):
+        one = mx.ones((1, 1))
+        pairs = {"tone": (one, one), "style": (one, 3 * one)}
+        return AdapterSwitch(self, list(pairs), [(self, "projection", pairs)], [])
+
+    def make_cache(self):
+        return [KVCache()]
+
+    def __call__(self, inputs, cache, **kwargs):
+        rows, length = inputs.shape
+        marker = self.projection(mx.ones((rows, length, 1)))
+        kv = mx.broadcast_to(marker[:, None, :, :], (rows, 1, length, 4))
+        keys, _ = cache[0].update_and_fetch(kv, kv)
+        markers = keys[:, 0, :, 0]
+        current = markers[:, -1:]
+        matches = markers == current
+        if isinstance(cache[0], BatchKVCache):
+            padding = mx.arange(markers.shape[1]) < cache[0].left_padding[:, None]
+            matches = matches | padding
+        token = mx.where(mx.all(matches, axis=1, keepdims=True), current + 10, 13)
+        logits = mx.where(mx.arange(64) == token[:, :, None], 100.0, -100.0)
+        return mx.broadcast_to(logits, (rows, length, 64))
+
+
+class TestSchedulerAdapterGrouping:
+    @pytest.fixture
+    def make_scheduler(self, mock_tokenizer):
+        schedulers = []
+
+        def make(**config):
+            model = _AdapterMarkerModel()
+            scheduler = Scheduler(model, mock_tokenizer, SchedulerConfig(**config))
+            scheduler._lora_switch = model.adapter_switch()
+            schedulers.append(scheduler)
+            return scheduler
+
+        yield make
+        for scheduler in schedulers:
+            scheduler.shutdown()
+
+    @staticmethod
+    def _enqueue(scheduler, request_id, adapter, prompt=(4,) * 19, max_tokens=2):
+        request = Request(
+            request_id,
+            list(prompt),
+            SamplingParams(max_tokens=max_tokens, temperature=0),
+            adapter=adapter,
+        )
+        scheduler.add_request(request)
+        return request
+
+    @staticmethod
+    def _drain(scheduler):
+        for _ in range(32):
+            assert not any(output.error for output in scheduler.step().outputs)
+            for future in list(scheduler._inflight_store_futures.values()):
+                future.result(timeout=5)
+            if not scheduler.has_requests():
+                return
+        pytest.fail("scheduler did not drain")
+
+    def test_waiting_queue_never_mixes_adapters(self, make_scheduler):
+        scheduler = make_scheduler()
+        for rid, adapter in [("a", "tone"), ("b", "tone"), ("c", None), ("d", "tone")]:
+            self._enqueue(scheduler, rid, adapter)
+        scheduled, _ = scheduler._schedule_waiting()
+        assert [r.request_id for r in scheduled] == ["a", "b"]
+        assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
+        assert scheduler.model.projection(mx.ones((1, 1))).item() == 2
+
+    def test_unloaded_adapter_only_rejects_its_own_request(self, make_scheduler):
+        scheduler = make_scheduler()
+        self._enqueue(scheduler, "stale", "removed")
+        valid = self._enqueue(scheduler, "valid", "tone")
+        errors = [out for out in scheduler.step().outputs if out.error]
+        assert [(out.request_id, out.finished) for out in errors] == [("stale", True)]
+        self._drain(scheduler)
+        assert valid.output_token_ids == [12, 12]
+
+    def test_adapter_request_cannot_restore_a_base_prefix(
+        self, make_scheduler, tmp_path
+    ):
+        scheduler = make_scheduler(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+        scheduler.refresh_ssd_layer_signature()
+        for round_ in range(2):
+            base = self._enqueue(scheduler, f"base{round_}", None)
+            adapted = self._enqueue(scheduler, f"adapted{round_}", "tone")
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            assert base.output_token_ids == [11, 11]
+            assert adapted.output_token_ids == [12, 12]
+            assert (base.cached_tokens, adapted.cached_tokens) == (16 * round_,) * 2
+
+    def test_numerics_variant_blocks_survive_engine_reload(
+        self, make_scheduler, tmp_path
+    ):
+        config = dict(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+
+        def reload(revision):
+            scheduler = make_scheduler(**config)
+            object.__setattr__(
+                scheduler.model.projection, "_omlx_lora_signature", revision
+            )
+            scheduler.refresh_ssd_layer_signature()
+            return scheduler
+
+        for index, revision in enumerate(("first", "second")):
+            scheduler = reload(revision)
+            request = self._enqueue(scheduler, f"fill-{index}", None)
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            assert request.cached_tokens == 0
+            scheduler.shutdown()
+
+        for revision in ("first", "second"):
+            scheduler = reload(revision)
+            request = self._enqueue(scheduler, f"reuse-{revision}", None)
+            self._drain(scheduler)
+            assert request.cached_tokens == 16
+            scheduler.shutdown()
+
+    def test_replaced_weights_do_not_reuse_ssd_blocks(self, make_scheduler, tmp_path):
+        model_path = tmp_path / "model"
+        model_path.mkdir()
+        weights = model_path / "model.safetensors"
+        (model_path / "consolidated.safetensors").symlink_to(tmp_path / "deleted")
+
+        def cached_tokens(request_id):
+            scheduler = make_scheduler(
+                model_name="marker",
+                model_path=str(model_path),
+                paged_ssd_cache_dir=str(tmp_path / "ssd"),
+                paged_cache_block_size=8,
+                paged_ssd_cache_max_size=16 << 20,
+            )
+            scheduler.refresh_ssd_layer_signature()
+            request = self._enqueue(scheduler, request_id, None)
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            scheduler.shutdown()
+            return request.cached_tokens
+
+        weights.write_bytes(b"old")
+        assert cached_tokens("fill") == 0
+        assert cached_tokens("same-files") == 16
+        weights.write_bytes(b"replaced")
+        assert cached_tokens("replaced") == 0
+        assert cached_tokens("replaced-again") == 16
+
+    def test_deferred_prefix_keeps_its_place_across_adapters(
+        self, make_scheduler, tmp_path
+    ):
+        scheduler = make_scheduler(
+            model_name="marker",
+            chunked_prefill=True,
+            prefill_step_size=256,
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=256,
+            hot_cache_only=True,
+            hot_cache_max_size=8 << 20,
+        )
+        scheduler.refresh_ssd_layer_signature()
+        shared = [4] * 1024
+        producer = self._enqueue(scheduler, "producer", "tone", shared + [5], 12)
+        scheduler.step()
+        waiter = self._enqueue(scheduler, "waiter", "tone", shared + [6])
+        other = self._enqueue(scheduler, "other", "style")
+        later = self._enqueue(scheduler, "later", "tone")
+        scheduler.step()
+        assert list(scheduler.waiting) == [waiter, other, later]
+
+        self._drain(scheduler)
+        assert producer.prefix_published_tokens == waiter.cached_tokens == 1024
+        assert waiter.output_token_ids == later.output_token_ids == [12, 12]
+        assert other.output_token_ids == [14, 14]

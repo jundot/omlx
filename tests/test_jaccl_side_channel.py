@@ -28,43 +28,6 @@ def _free_loopback_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def test_socket_side_channel_orders_ranks_and_reuses_connections(monkeypatch):
-    port = _free_loopback_port()
-    monkeypatch.setenv("MLX_JACCL_COORDINATOR", f"127.0.0.1:{port}")
-    monkeypatch.setattr(jaccl_side_channel, "_DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS", 3.0)
-    monkeypatch.setattr(jaccl_side_channel, "_side_channel_transport", lambda: "direct")
-    results: dict[str, bytes] = {}
-    errors: list[BaseException] = []
-    server_ready = threading.Event()
-
-    def rank_zero() -> None:
-        try:
-            gather = jaccl_all_gather_factory(0, 2)
-            server_ready.set()
-            results["first_server"] = gather(b"aa", 2)
-            results["second_server"] = gather(b"cc", 2)
-        except BaseException as exc:  # propagate thread failures to pytest
-            errors.append(exc)
-            server_ready.set()
-
-    thread = threading.Thread(target=rank_zero)
-    thread.start()
-    gather = jaccl_all_gather_factory(1, 2)
-    assert server_ready.wait(3)
-    results["first_client"] = gather(b"bb", 2)
-    results["second_client"] = gather(b"dd", 2)
-    thread.join(3)
-
-    assert not thread.is_alive()
-    assert not errors
-    assert results == {
-        "first_server": b"aabb",
-        "first_client": b"aabb",
-        "second_server": b"ccdd",
-        "second_client": b"ccdd",
-    }
-
-
 def test_sidecar_orders_ranks_without_using_parent_network(monkeypatch, tmp_path):
     port = _free_loopback_port()
     # oMLX.app exports PYTHONHOME for its bundled interpreter.

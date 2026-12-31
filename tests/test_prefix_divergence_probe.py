@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
 from omlx.scheduler import Scheduler, _CacheKeys
 
@@ -195,9 +196,14 @@ class TestJunctionEnd:
         skip_cache_store=False,
         stored_keys=_TEXT_ONLY,
         keys=_TEXT_ONLY,
+        prefill_ms=None,
+        layers=(),
     ):
         sched = _make_scheduler()
+        sched.model = SimpleNamespace(make_cache=lambda: layers)
         sched._boundary_snapshot_required = stateful
+        if prefill_ms:
+            sched._note_prefill_speed(320, prefill_ms)
         if stored is not None:
             sched._cache_probe_seqs.append(("req-old", stored, stored_keys))
         request = _request(prompt, cached_tokens=cached, keys=keys)
@@ -215,6 +221,26 @@ class TestJunctionEnd:
         assert (
             self._plan(stored, prompt, 4096, gen_start=5190, skip_cache_store=True) == 0
         )
+
+    @pytest.mark.parametrize(
+        "prefill_ms,cached,recurrent,expected",
+        [
+            (None, 0, False, 0),
+            (100.0, 0, False, 0),
+            (700.0, 0, False, 149),
+            (700.0, 80, False, 0),
+            (700.0, 0, True, 0),
+        ],
+    )
+    def test_slow_prefill_keeps_a_short_shared_head_of_keys(
+        self, prefill_ms, cached, recurrent, expected
+    ):
+        prompt = list(range(149)) + [-1] * 171
+        layers = [KVCache(), ArraysCache(2) if recurrent else RotatingKVCache(8)]
+        planned = self._plan(
+            list(range(164)), prompt, cached, prefill_ms=prefill_ms, layers=layers
+        )
+        assert planned == expected
 
     @pytest.mark.parametrize(
         "second_image,expected",

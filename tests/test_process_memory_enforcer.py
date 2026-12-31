@@ -18,6 +18,7 @@ from omlx.cache.paged_ssd_cache import SharedHotCacheBudget
 from omlx.decode_activity import get_decode_activity
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.tts import TTSEngine
+from omlx.engine_core import EngineCore
 from omlx.process_memory_enforcer import ProcessMemoryEnforcer, tier_reserve_bytes
 from omlx.scheduler import SchedulerConfig
 
@@ -410,6 +411,7 @@ class TestCheckAndEnforce:
         enforcer._engine_pool._find_lru_victim.return_value = "model-a"
 
         async def fake_unload(model_id):
+            enforcer._engine_pool._drop_engram_codes.assert_called_once_with()
             enforcer._engine_pool._entries[model_id].engine = None
 
         enforcer._engine_pool._unload_engine.side_effect = fake_unload
@@ -1225,11 +1227,15 @@ class TestUsageAfterPoolRelease:
                 "omlx.process_memory_enforcer.get_phys_footprint",
                 return_value=40 * gb,
             ),
+            patch(
+                "omlx.utils.metal_sync.get_graphics_footprint",
+                return_value=30 * gb,
+            ),
             patch("omlx.utils.metal_sync.time.monotonic", return_value=100.0),
         ):
-            metal_sync._last_unreleased = (99.0, 8 * gb)
+            metal_sync._last_unreleased = (99.0, 8 * gb, 22 * gb)
             assert enforcer._current_usage_bytes() == 32 * gb
-            metal_sync._last_unreleased = (90.0, 8 * gb)
+            metal_sync._last_unreleased = (90.0, 8 * gb, 22 * gb)
             assert enforcer._current_usage_bytes() == 40 * gb
 
 
@@ -1613,6 +1619,46 @@ class TestMetalWiredLimit:
         static = 48 * 1024**3 - tier_reserve_bytes("balanced", 48 * 1024**3)
         assert enforcer._metal_wired_limit_request == static // 1024**2 * 1024**2
 
+    def _start_custom(self, mock_engine_pool, caplog, cap_gb):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=40.0,
+        )
+        with (
+            caplog.at_level("WARNING", logger="omlx.process_memory_enforcer"),
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=cap_gb * 1024**3,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+                return_value=cap_gb * 1024**3,
+            ),
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(asyncio, "create_task", side_effect=_close_coro),
+        ):
+            mock_mx.set_wired_limit.return_value = 0
+            enforcer.start()
+            enforcer.memory_guard_custom_ceiling_bytes = 30 * 1024**3
+            request_after_change = enforcer._metal_wired_limit_request
+        return mock_mx, request_after_change
+
+    def test_custom_tier_cap_above_custom_ceiling_not_nagged(
+        self, mock_engine_pool, caplog
+    ):
+        mock_mx, request = self._start_custom(mock_engine_pool, caplog, cap_gb=44)
+        mock_mx.set_wired_limit.assert_called_once_with(44 * 1024**3)
+        assert "Raise it with" not in caplog.text
+        assert request == 30 * 1024**3
+
+    def test_custom_tier_cap_below_custom_ceiling_suggests_custom_ceiling(
+        self, mock_engine_pool, caplog
+    ):
+        self._start_custom(mock_engine_pool, caplog, cap_gb=32)
+        assert "iogpu.wired_limit_mb=40960" in caplog.text
+
     def test_start_skips_when_guard_disabled(self, mock_engine_pool):
         """Guard off means we should not touch Metal limits either."""
         enforcer = ProcessMemoryEnforcer(
@@ -1729,6 +1775,38 @@ class TestSingleModelMemoryPressure:
         assert len(calls) == requeue_calls
         assert engine.abort_all_requests.await_count == aborts
         enforcer._engine_pool._unload_engine.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "admitting,error_code", [(False, None), (True, "prefill_memory_aborted")]
+    )
+    async def test_hard_pressure_keeps_requests_that_are_all_still_queued(
+        self, enforcer, mock_model, mock_tokenizer, admitting, error_code
+    ):
+        with patch("omlx.engine_core.get_registry") as registry:
+            registry.return_value.acquire.return_value = True
+            core = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            try:
+                ids = [await core.add_request(prompt=p) for p in ("a", "b", "c")]
+                if admitting:
+                    core.scheduler.waiting.popleft()
+                engine = MagicMock()
+                engine.scheduler = core.scheduler
+                engine.abort_all_requests = core.abort_all_requests
+                engine.has_active_requests.return_value = False
+                entry = _make_entry("big-model", engine=engine)
+                entry.in_use = 1
+                enforcer._engine_pool._entries = {"big-model": entry}
+                enforcer._engine_pool._find_lru_victim.return_value = None
+
+                with patch("omlx.process_memory_enforcer.mx") as mock_mx:
+                    mock_mx.get_active_memory.side_effect = _cycling([11 * 1024**3])
+                    await enforcer._check_and_enforce()
+
+                outputs = [core._output_collectors[rid].get_nowait() for rid in ids]
+                assert [out and out.error_code for out in outputs] == [error_code] * 3
+            finally:
+                core.close()
 
     @pytest.mark.asyncio
     async def test_single_busy_model_pending_unload_at_emergency_pressure(
@@ -1924,7 +2002,7 @@ class TestMemoryLimitPropagation:
         assert bg._memory_hard_limit_bytes == expected_hard
         assert bg._memory_limit_bytes == expected_soft
 
-    def test_propagate_charges_only_slack_when_hot_cache_empty(self, mock_engine_pool):
+    def test_propagate_charges_nothing_when_hot_cache_empty(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=0, max_bytes=6 * 1024**3)
         mock_engine_pool._scheduler_config = SimpleNamespace(hot_cache_budget=budget)
         enforcer = _make_enforcer(mock_engine_pool, ceiling=30 * 1024**3)
@@ -1938,7 +2016,8 @@ class TestMemoryLimitPropagation:
 
         enforcer._propagate_memory_limit()
 
-        assert scheduler._memory_hard_limit_bytes == int(29.5 * 1024**3)
+        assert scheduler._memory_hot_cache_reserved_bytes == 0
+        assert scheduler._memory_hard_limit_bytes == 30 * 1024**3
 
     def test_propagate_scheduler_limit_clamps_to_one_byte(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=80 * 1024**3, max_bytes=80 * 1024**3)
@@ -3199,6 +3278,26 @@ class TestPressureReclaimGrace:
         enforcer._engine_pool._entries = {"big-model": entry}
         enforcer._engine_pool._find_lru_victim.return_value = None
         return engine
+
+    @pytest.mark.parametrize("hard_threshold", [1.0, 1.2])
+    @pytest.mark.asyncio
+    async def test_kept_turn_cache_goes_before_an_idle_model(
+        self, enforcer, hard_threshold
+    ):
+        enforcer._hard_threshold = hard_threshold
+        engine = MagicMock()
+        engine.scheduler.holds_kept_turn_cache = True
+        pool = enforcer._engine_pool
+        pool._entries = {"idle": _make_entry("idle", engine=engine)}
+        pool._find_lru_victim.return_value = "idle"
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(enforcer, "_current_usage_bytes", return_value=11 * 1024**3),
+        ):
+            mock_mx.get_cache_memory.return_value = 0
+            await enforcer._check_and_enforce()
+        engine.scheduler.request_pressure_reclaim.assert_called_once()
+        pool._unload_engine.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_dynamic_dip_reclaims_below_stable_abort_cap(self, enforcer):

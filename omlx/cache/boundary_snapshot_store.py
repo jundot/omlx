@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import mmap
 import os
 import queue
 import shutil
@@ -30,18 +31,25 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..utils.fatal import is_command_buffer_error
+from ..utils.gpu_power import _pid_alive
 from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .paged_ssd_cache import (
     HAS_MLX,
+    _compress_block_tensors,
+    _decompress_arrays,
     _encode_shape,
     _extract_tensor_bytes,
     _fsync_parent_dir,
     _has_zero_dim,
     _restore_tensor_from_bytes,
     _unique_tmp_path,
+    _with_layout,
     _write_safetensors_no_mx,
 )
 from .pooling_delta import compact_pooling_cache_snapshot
+from .tensor_compression import compress_tensors
+from .type_registry import CacheTypeRegistry
 
 if HAS_MLX:
     import mlx.core as mx
@@ -53,6 +61,8 @@ _MAX_PENDING_WRITES = 128
 _DEFAULT_PENDING_MAX_BYTES = 512 * 1024 * 1024
 _PENDING_RESERVATION_TIMEOUT_S = 2.0
 _GDN_SIDECAR_FORMAT_VERSION = "2"
+_COMPRESSED_SNAPSHOT_FORMAT_VERSION = "3"
+_BLOCK_HEADER_BYTES = 128 * 1024
 _GDN_STATE_DTYPES = frozenset(
     {"fp32", "bf16", "int8", "rht_int8", "rht_int16"}
 )
@@ -99,8 +109,16 @@ def _gdn_rht_sign_values(dim: int, seed: int) -> tuple[float, ...]:
     )
 
 
+def _owned_by_live_peer(name: str) -> bool:
+    pid, separator, _ = name.partition("-")
+    if not separator or not pid.isdigit():
+        return False
+    owner = int(pid)
+    return owner != os.getpid() and _pid_alive(owner)
+
+
 def reset_boundary_snapshot_root(base_dir: Path) -> None:
-    """Remove all boundary snapshot sessions for a server lifecycle boundary."""
+    """Remove boundary snapshots of this process and of exited processes."""
     snapshot_root = base_dir / "_boundary_snapshots"
     if snapshot_root.is_symlink():
         logger.warning(
@@ -108,12 +126,22 @@ def reset_boundary_snapshot_root(base_dir: Path) -> None:
             snapshot_root,
         )
         return
-    if snapshot_root.exists():
-        try:
-            shutil.rmtree(snapshot_root)
-        except Exception as e:
-            logger.warning("Failed to reset boundary snapshots: %s", e)
     snapshot_root.mkdir(parents=True, exist_ok=True)
+    promote_dir = snapshot_root / "_promote"
+    entries = list(snapshot_root.iterdir())
+    if promote_dir.is_dir() and not promote_dir.is_symlink():
+        entries.remove(promote_dir)
+        entries.extend(promote_dir.iterdir())
+    for entry in entries:
+        if _owned_by_live_peer(entry.name):
+            continue
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except OSError as e:
+            logger.warning("Failed to reset boundary snapshot %s: %s", entry, e)
 
 
 class BoundarySnapshotSSDStore:
@@ -148,7 +176,11 @@ class BoundarySnapshotSSDStore:
         *,
         pending_max_bytes: int = _DEFAULT_PENDING_MAX_BYTES,
         gdn_sidecar_state_dtype: str = "fp32",
+        compression: bool = False,
+        gdn_ssd_split_enabled: bool = True,
     ) -> None:
+        self._compression = compression
+        self._gdn_ssd_split_enabled = gdn_ssd_split_enabled
         state_dtype = str(gdn_sidecar_state_dtype).lower()
         if state_dtype not in _GDN_STATE_DTYPES:
             raise ValueError(
@@ -372,6 +404,8 @@ class BoundarySnapshotSSDStore:
             return True
 
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug("Failed to save boundary snapshot: %s", e)
             return False
 
@@ -428,6 +462,7 @@ class BoundarySnapshotSSDStore:
                 arrays, metadata = data
             else:
                 return None
+            arrays = _decompress_arrays(arrays, metadata)
             reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
             if reconstructed is None:
                 return None
@@ -467,6 +502,7 @@ class BoundarySnapshotSSDStore:
             if not (isinstance(data, tuple) and len(data) == 2):
                 return None
             arrays, metadata = data
+            arrays = _decompress_arrays(arrays, metadata)
             reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
             if reconstructed is None:
                 return None
@@ -486,12 +522,15 @@ class BoundarySnapshotSSDStore:
         token_count: int,
         *,
         timeout_s: float = 30.0,
+        keep: bool = False,
     ) -> Path | None:
         """Detach a completed staging file for durable sidecar promotion.
 
         The returned path remains owned by the caller.  It is removed from
         this store's request registry so later request cleanup cannot race an
-        atomic rename into the durable cache namespace.
+        atomic rename into the durable cache namespace.  With ``keep`` the
+        caller gets a hard link (or a copy) and the staging file stays
+        registered for later loads and promotions.
         """
         pw_key = (request_id, token_count)
         deadline = time.monotonic() + max(0.0, timeout_s)
@@ -516,12 +555,8 @@ class BoundarySnapshotSSDStore:
         ):
             return None
 
-        with self._registry_lock:
-            req_files = self._file_registry.get(request_id)
-            if req_files is not None:
-                req_files.pop(token_count, None)
-                if not req_files:
-                    self._file_registry.pop(request_id, None)
+        if not keep:
+            self._drop_registry_entry(request_id, token_count)
 
         # Move out of the request directory before returning ownership.
         # cleanup_request() removes that directory recursively, so registry
@@ -531,14 +566,22 @@ class BoundarySnapshotSSDStore:
         # reset_boundary_snapshot_root() still reclaims abandoned promotions
         # at the next server lifecycle boundary.
         detached_dir = self._snapshot_root / "_promote"
-        detached_path = detached_dir / f"{uuid.uuid4().hex}.safetensors"
+        detached_path = (
+            detached_dir / f"{self._session_id}-{uuid.uuid4().hex}.safetensors"
+        )
         try:
             if not self._is_safe_snapshot_path(detached_dir):
                 return None
             detached_dir.mkdir(parents=True, exist_ok=True)
             if not self._is_safe_snapshot_path(detached_path):
                 return None
-            os.replace(file_path, detached_path)
+            if keep:
+                try:
+                    os.link(file_path, detached_path)
+                except OSError:
+                    shutil.copyfile(file_path, detached_path)
+            else:
+                os.replace(file_path, detached_path)
             # Do not tidy the (possibly empty) request directory here. The
             # writer thread creates it with ``mkdir(exist_ok=True)`` and only
             # then writes the staging file for a later boundary; an ``rmdir``
@@ -548,6 +591,8 @@ class BoundarySnapshotSSDStore:
             # removes the directory once the request is done.
             return detached_path
         except Exception as e:
+            with suppress(OSError):
+                detached_path.unlink()
             logger.debug(
                 "Failed to detach staged boundary snapshot %s/%d: %s",
                 request_id,
@@ -560,6 +605,16 @@ class BoundarySnapshotSSDStore:
     def pending_bytes(self) -> int:
         with self._pending_lock:
             return self._pending_bytes
+
+    def wait_for_release(self, needed: int, *, timeout: float) -> bool:
+        """Wait only if outstanding writes can cover the prefill shortfall."""
+        with self._pending_cond:
+            remaining = self._pending_bytes - needed
+            if remaining < 0:
+                return False
+            return self._pending_cond.wait_for(
+                lambda: self._pending_bytes <= remaining, timeout=timeout
+            )
 
     @property
     def pending_peak_bytes(self) -> int:
@@ -895,6 +950,7 @@ class BoundarySnapshotSSDStore:
         if pending.get("reservation_released", False):
             return
         pending["reservation_released"] = True
+        pending.pop("tensors_raw", None)
         self._pending_bytes = max(
             0, self._pending_bytes - int(pending.get("raw_size", 0))
         )
@@ -935,6 +991,30 @@ class BoundarySnapshotSSDStore:
             req_files.pop(token_count, None)
             if not req_files:
                 self._file_registry.pop(request_id, None)
+
+    def _write_snapshot_file(
+        self, path: Path, tensors_raw: dict, metadata: dict[str, str]
+    ) -> None:
+        kinds = [layer["cache_type"] for layer in json.loads(metadata["layer_info"])]
+        becomes_sidecar = (
+            self._gdn_ssd_split_enabled
+            and CacheTypeRegistry.supports_recurrent_sidecar(kinds)
+        )
+        layout = {}
+        if self._compression and becomes_sidecar:
+            tensors_raw, layout = compress_tensors(tensors_raw)
+        elif self._compression:
+            tensors_raw, layout = _compress_block_tensors(tensors_raw, kinds)
+        _write_safetensors_no_mx(
+            str(path),
+            tensors_raw,
+            _with_layout(
+                metadata,
+                layout,
+                gdn_sidecar_format_version=_COMPRESSED_SNAPSHOT_FORMAT_VERSION,
+            ),
+            header_capacity=0 if becomes_sidecar else _BLOCK_HEADER_BYTES,
+        )
 
     def _write_inline(
         self,
@@ -984,7 +1064,7 @@ class BoundarySnapshotSSDStore:
                         file_path,
                     )
                     return False
-                _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+                self._write_snapshot_file(temp_path, tensors_raw, metadata)
                 if self._is_cancelled(pw_key[0]):
                     with suppress(OSError):
                         temp_path.unlink()
@@ -1076,7 +1156,6 @@ class BoundarySnapshotSSDStore:
         cleanly. Called only on the writer thread.
         """
         pw_key, pending, file_path = item
-        tensors_raw = pending["tensors_raw"]
         metadata = pending["metadata"]
 
         # If cleanup cleared this key, or a newer save superseded this queue
@@ -1132,7 +1211,7 @@ class BoundarySnapshotSSDStore:
                     file_path,
                 )
                 return
-            _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+            self._write_snapshot_file(temp_path, pending["tensors_raw"], metadata)
 
             # Request may have been cleaned up while serializing.
             if self._is_cancelled(pw_key[0]):
@@ -1214,7 +1293,7 @@ class BoundarySnapshotSSDStore:
         extracted: list[dict[str, Any]],
         request_id: str,
         token_count: int,
-    ) -> tuple[dict[str, tuple[bytes, str, list[int]]], dict[str, str]]:
+    ) -> tuple[dict[str, tuple[bytes | memoryview, str, list[int]]], dict[str, str]]:
         """Convert extracted cache states to tensors_raw + metadata.
 
         Must be called on the inference thread (for mx.eval / _extract_tensor_bytes).
@@ -1335,10 +1414,17 @@ class BoundarySnapshotSSDStore:
         if arrays:
             mx.eval(*arrays.values())
 
-        # Extract raw bytes (Metal-safe memoryview copy).
+        # macOS: freed malloc pages stay in phys_footprint, unmapped pages do not.
+        size = max(1, sum(arr.nbytes for arr in arrays.values()))
+        buffer = memoryview(mmap.mmap(-1, size, access=mmap.ACCESS_COPY))
+        offset = 0
         tensors_raw = {}
         for name, arr in arrays.items():
-            tensors_raw[name] = _extract_tensor_bytes(arr)
+            end = offset + arr.nbytes
+            tensors_raw[name] = _extract_tensor_bytes(
+                arr, destination=buffer[offset:end]
+            )
+            offset = end
 
         metadata = {
             "request_id": request_id,
@@ -1608,7 +1694,7 @@ class BoundarySnapshotSSDStore:
 
     def _decode_gdn_state_raw(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
         info: dict[str, str],
         layer_idx: int,
         state_idx: int,
@@ -1726,7 +1812,7 @@ class BoundarySnapshotSSDStore:
 
     def _deserialize(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
         metadata: dict[str, str],
     ) -> list[dict[str, Any]] | None:
         """Reconstruct extracted cache states from raw bytes + metadata."""
@@ -1785,7 +1871,7 @@ class BoundarySnapshotSSDStore:
 
     def _read_state_tuple_raw(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
         info: dict[str, str],
         layer_idx: int,
     ) -> Any:
@@ -1901,7 +1987,7 @@ class BoundarySnapshotSSDStore:
             layer_info = json.loads(metadata["layer_info"])
         except (KeyError, ValueError, json.JSONDecodeError):
             return None
-        if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2"}:
+        if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2", "3"}:
             return None
 
         result: list[dict[str, Any]] = []

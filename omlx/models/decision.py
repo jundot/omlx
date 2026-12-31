@@ -9,18 +9,23 @@ and runs causal prefill in chunks, or a whole-prompt encode in layer steps,
 so the engine can give the GPU to other models between steps.
 """
 
+import copy
+import hashlib
 import json
 import logging
 import os
 import tempfile
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_map
 from mlx_vlm.utils import load as vlm_load
 
 from ..model_discovery import DECISION_SIDECAR_WEIGHTS, _vision_weight_bytes
@@ -48,8 +53,118 @@ def round4(value: float) -> float:
     return round(float(value), 4)
 
 
+def output_rows(head: nn.Module, ids: mx.array) -> mx.array:
+    """Rows of an output projection for ``ids``, dequantized if needed."""
+    if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
+        biases = head.get("biases")
+        rows = mx.dequantize(
+            head.weight[ids],
+            head.scales[ids],
+            None if biases is None else biases[ids],
+            group_size=head.group_size,
+            bits=head.bits,
+            mode=getattr(head, "mode", "affine"),
+        )
+        scale = head.get("output_scale")
+        if scale is not None:
+            rows = rows * (scale[ids, None] if scale.ndim == 1 else scale)
+        return rows
+    return head.weight[ids]
+
+
 def decode_images(urls: list[str] | None) -> list:
     return [load_image(url, field="images") for url in urls or []]
+
+
+def image_digest(pixel_values: np.ndarray, image_grid_thw: np.ndarray) -> bytes:
+    """Digest of preprocessed image pixels and their patch grids.
+
+    Image tokens are the same placeholder for every image, so a prompt
+    prefix is identified by its token ids together with this digest.
+    """
+    pixels = np.ascontiguousarray(pixel_values)
+    digest = hashlib.sha256()
+    digest.update(str(pixels.dtype).encode())
+    digest.update(np.asarray(pixels.shape, dtype=np.int64).tobytes())
+    digest.update(pixels.tobytes())
+    digest.update(np.ascontiguousarray(image_grid_thw, dtype=np.int64).tobytes())
+    return digest.digest()
+
+
+def clone_cache(cache: list, batch_size: int) -> list:
+    """Return a mutable copy of layer caches with each row repeated."""
+    cloned = copy.deepcopy(cache)
+    for layer_cache in cloned:
+        layer_cache.state = tree_map(
+            lambda x: (
+                mx.repeat(x, batch_size, axis=0) if isinstance(x, mx.array) else x
+            ),
+            layer_cache.state,
+        )
+    return cloned
+
+
+@dataclass
+class Prefix:
+    """A prefilled prompt prefix that one request continues from."""
+
+    cache: list
+    """Layer caches after the prefix. They belong to this request."""
+    hidden: mx.array | None
+    """Final hidden states of every prefix token, when they were kept."""
+    last_position: mx.array | None
+    """M-RoPE positions of the last prefix token; None on text backbones."""
+    cached: bool
+    """True when the prefix came from the prefix cache."""
+
+
+@dataclass
+class _PrefixEntry:
+    cache: list
+    hidden: mx.array | None
+    last_position: mx.array | None
+    nbytes: int
+
+
+class PrefixCache:
+    """Prefilled prompt prefixes kept across requests, least recently used first.
+
+    Requests that repeat a prompt prefix, such as the same state and images
+    asked different questions, continue from a copy of the stored layer
+    caches instead of prefilling it again. Entries are evicted once their
+    total size exceeds ``max_bytes``; a larger entry is not stored.
+    """
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.nbytes = 0
+        self._entries: OrderedDict[str, _PrefixEntry] = OrderedDict()
+
+    def get(self, key: str) -> _PrefixEntry | None:
+        entry = self._entries.get(key)
+        if entry is not None:
+            self._entries.move_to_end(key)
+        return entry
+
+    def put(self, key: str, entry: _PrefixEntry) -> None:
+        if entry.nbytes > self.max_bytes:
+            return
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self.nbytes -= old.nbytes
+        self._entries[key] = entry
+        self.nbytes += entry.nbytes
+        while self.nbytes > self.max_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self.nbytes -= evicted.nbytes
+
+
+def prefix_key(ids: np.ndarray, images: bytes | None, keep_all: bool) -> str:
+    """Key of a prompt prefix: its token ids and the digest of its images."""
+    digest = hashlib.sha256(b"all" if keep_all else b"last")
+    digest.update(np.ascontiguousarray(ids, dtype=np.int64).tobytes())
+    digest.update(images or b"")
+    return digest.hexdigest()
 
 
 @contextmanager
@@ -82,6 +197,7 @@ class DecisionBackbone:
         self.config: dict = {}
         self._text_model: Any = None
         self._lm_head: Any = None
+        self.prefix_cache: PrefixCache | None = None
 
     @property
     def has_vision(self) -> bool:
@@ -123,6 +239,7 @@ class DecisionBackbone:
 
     def close(self) -> None:
         self.model = None
+        self.prefix_cache = None
         self.tokenizer = None
         self.image_processor = None
         self._text_model = None
@@ -172,12 +289,19 @@ class DecisionBackbone:
         self, ids: np.ndarray, last_position: mx.array | None
     ) -> tuple[mx.array, mx.array | None]:
         """Embed text that follows a prefilled prefix ending at ``last_position``."""
-        embeds = self._text_model.embed_tokens(mx.array(ids)[None])
+        return self.embed_continuations(ids[None], last_position)
+
+    def embed_continuations(
+        self, ids: np.ndarray, last_position: mx.array | None
+    ) -> tuple[mx.array, mx.array | None]:
+        """Embed a ``(B, L)`` batch of text continuations after ``last_position``."""
+        embeds = self._text_model.embed_tokens(mx.array(ids))
         if last_position is None:
             return embeds, None
-        steps = mx.arange(1, len(ids) + 1, dtype=last_position.dtype)
-        positions = last_position[:, :, None] + steps[None, None, :]
-        return embeds, positions
+        batch_size, length = ids.shape
+        steps = mx.arange(1, length + 1, dtype=last_position.dtype)
+        base = mx.broadcast_to(last_position[:, :, None], (3, batch_size, 1))
+        return embeds, base + steps[None, None, :]
 
     def prefill(
         self,
@@ -212,6 +336,80 @@ class DecisionBackbone:
             yield end - start
             start = end
         return mx.concatenate(kept, axis=0) if keep_all else kept[-1][0]
+
+    def prefill_batched(
+        self,
+        ids: np.ndarray,
+        lengths: list[int],
+        embeds: mx.array,
+        positions: mx.array | None,
+        cache: list,
+        chunk_size: ChunkSize,
+    ) -> Generator[int, None, mx.array]:
+        """Run right-padded causal prefill for a ``(B, L)`` batch of continuations."""
+        tokens = mx.array(ids)
+        batch_size, total = ids.shape
+        final_rows: list[mx.array | None] = [None] * batch_size
+        start = 0
+        while start < total:
+            step = max(1, chunk_size() // batch_size)
+            end = min(total, start + step)
+            hidden = self._forward(
+                tokens[:, start:end],
+                embeds[:, start:end],
+                None if positions is None else positions[..., start:end],
+                cache,
+            )
+            to_eval: list[Any] = [[c.state for c in cache]]
+            for row, length in enumerate(lengths):
+                target = length - 1
+                if start <= target < end:
+                    final_rows[row] = hidden[row, target - start]
+                    to_eval.append(final_rows[row])
+            mx.eval(*to_eval)
+            yield sum(max(0, min(end, length) - start) for length in lengths)
+            start = end
+        return mx.stack(final_rows, axis=0)
+
+    def prefill_prefix(
+        self,
+        ids: np.ndarray,
+        pixel_values: np.ndarray | None,
+        image_grid_thw: np.ndarray | None,
+        chunk_size: ChunkSize,
+        keep_all: bool,
+        images: bytes | None,
+    ) -> Generator[int, None, Prefix]:
+        """Prefill a prompt prefix, or copy it from the prefix cache.
+
+        The prefix must hold every image token of ``pixel_values``. With a
+        prefix cache, a prefix with the same token ids and image pixels is
+        copied from the cache, and a new one is stored after its prefill.
+        ``images`` is the :func:`image_digest` of the pixels.
+        """
+        store = self.prefix_cache
+        key = None
+        if store is not None:
+            key = prefix_key(ids, images, keep_all)
+            entry = store.get(key)
+            if entry is not None:
+                return Prefix(
+                    copy.deepcopy(entry.cache), entry.hidden, entry.last_position, True
+                )
+        embeds, positions = self.embed(ids, pixel_values, image_grid_thw)
+        cache = self.make_cache()
+        hidden = yield from self.prefill(
+            ids, embeds, positions, cache, chunk_size, keep_all
+        )
+        kept = hidden if keep_all else None
+        last_position = None if positions is None else positions[:, :, -1]
+        if store is not None:
+            snapshot = copy.deepcopy(cache)
+            nbytes = sum(c.nbytes for c in snapshot)
+            if kept is not None:
+                nbytes += kept.nbytes
+            store.put(key, _PrefixEntry(snapshot, kept, last_position, nbytes))
+        return Prefix(cache, kept, last_position, False)
 
     def _forward(
         self,
@@ -252,6 +450,7 @@ class DecisionBackbone:
         positions: mx.array,
         chunk_size: ChunkSize,
         causal: bool,
+        cache: list | None = None,
     ) -> Generator[int, None, mx.array]:
         """Run every layer over the whole prompt; return the last token's
         final-normed hidden state.
@@ -276,15 +475,19 @@ class DecisionBackbone:
         done = 0
         while done < depth:
             end = min(depth, done + max(1, chunk_size() * depth // length))
-            for layer in layers[done:end]:
+            for layer_idx in range(done, end):
+                layer = layers[layer_idx]
                 hidden = layer(
                     hidden,
                     mask=None if layer.is_linear else mask,
-                    cache=None,
+                    cache=None if cache is None else cache[layer_idx],
                     position_ids=positions,
                     position_embeddings=position_embeddings,
                 )
-            mx.eval(hidden)
+            if cache is None:
+                mx.eval(hidden)
+            else:
+                mx.eval(hidden, [c.state for c in cache[done:end]])
             yield length * end // depth - length * done // depth
             done = end
         return self._text_model.norm(hidden[0, -1])
@@ -296,15 +499,4 @@ class DecisionBackbone:
 
     def output_rows(self, ids: mx.array) -> mx.array:
         """Rows of the output projection for ``ids``, dequantized if needed."""
-        head = self._lm_head
-        if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
-            biases = head.get("biases")
-            return mx.dequantize(
-                head.weight[ids],
-                head.scales[ids],
-                None if biases is None else biases[ids],
-                group_size=head.group_size,
-                bits=head.bits,
-                mode=getattr(head, "mode", "affine"),
-            )
-        return head.weight[ids]
+        return output_rows(self._lm_head, ids)

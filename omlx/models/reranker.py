@@ -34,7 +34,11 @@ from ..model_discovery import (
 from ..patches.modernbert_attention import patch_modernbert_attention
 from ..patches.qwen3_sliding_window import apply_qwen3_sliding_window_patch
 from ..utils.image import load_image
-from .base_model import ENCODER_BATCH_TOKEN_BUDGET, token_budget_batches
+from .base_model import (
+    ENCODER_BATCH_TOKEN_BUDGET,
+    token_budget_batches,
+    uses_compiled_forward,
+)
 from .mlx_embeddings_compat import (
     patch_qwen3_vl_position_ids_recompute,
     patch_qwen3_vl_processor_for_torch_free_image_loading,
@@ -1132,13 +1136,17 @@ class MLXRerankerModel:
         cache = make_prompt_cache(self.model)
         for index, ids in enumerate(all_input_ids):
             tail = ids if index == 0 else ids[shared_len:]
-            logits = self.model(mx.array([tail]), cache=cache)
+            hidden = self.model.model(mx.array([tail]), cache=cache)
             trim_prompt_cache(cache, len(ids) - shared_len)
-            last_logits = logits[0, -1, :]
+            last_hidden = hidden[:, -1:, :]
+            if self.model.args.tie_word_embeddings:
+                last_logits = self.model.model.embed_tokens.as_linear(last_hidden)
+            else:
+                last_logits = self.model.lm_head(last_hidden)
             scores.append(
                 self._yes_probability(
-                    last_logits[self._token_true_id].item(),
-                    last_logits[self._token_false_id].item(),
+                    last_logits[0, -1, self._token_true_id].item(),
+                    last_logits[0, -1, self._token_false_id].item(),
                 )
             )
         return scores
@@ -1392,7 +1400,11 @@ class MLXRerankerModel:
         self, input_ids: mx.array, attention_mask: mx.array
     ) -> mx.array:
         """Run one padded batch and return its classification logits."""
-        if self._is_compiled and self._compiled_seq_logits is not None:
+        if (
+            self._is_compiled
+            and self._compiled_seq_logits is not None
+            and uses_compiled_forward(input_ids)
+        ):
             try:
                 return self._compiled_seq_logits(
                     {"input_ids": input_ids, "attention_mask": attention_mask}

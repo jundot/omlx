@@ -52,8 +52,7 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     monkeypatch.setattr(vq, "is_nax_available", lambda: True)
     bf16 = mx.bfloat16
     for bits in nsq.BITS:
-        for M in (9, 48):
-            assert vq._verify_route(M, 6144, 5120, bits, 64, bf16) == "skinny"
+        assert vq._verify_route(48, 6144, 5120, bits, 64, bf16) == "skinny"
     for M in (8, 49):
         assert vq._verify_route(M, 6144, 5120, 8, 64, bf16) != "skinny"
     # 9..16 rows replace mma only; narrower outputs keep stock's exact-code path.
@@ -68,6 +67,16 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
         assert not vq.skinny_eligible(*args), args
     monkeypatch.setattr(vq, "is_nax_available", lambda: False)
     assert not vq.skinny_eligible(17, 6144, 5120, 5, 64, bf16)
+
+
+def test_verify_rows_take_stock_qmv_nax(monkeypatch):
+    monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    bf16 = mx.bfloat16
+    for bits in nsq.BITS:
+        for K, N in ((17408, 5120), (5120, 17408), (6144, 5120), (5120, 248320)):
+            for M in range(6, 17):
+                assert vq._verify_route(M, K, N, bits, 64, bf16) is None, (M, K, N)
+            assert vq._verify_route(17, K, N, bits, 64, bf16) == "skinny", (K, N)
 
 
 @needs_nax
@@ -102,6 +111,53 @@ def _linear(width: int, outputs: int, bits: int, dtype, seed: int):
         width, outputs, bits, dtype, seed
     )
     return linear
+
+
+@needs_nax
+def test_narrow_projections_of_one_input_share_a_launch(monkeypatch):
+    bf16 = mx.bfloat16
+    shapes = [(4096, 5), (256, 4), (256, 6), (4096, 4)]
+    linears = [_linear(1024, n, b, bf16, seed=i) for i, (n, b) in enumerate(shapes)]
+    x = _rows(20, 1024, bf16, seed=9)
+    launches = []
+    real = nsq.multiply
+    monkeypatch.setattr(
+        nsq, "multiply", lambda *args: launches.append(len(args[1])) or real(*args)
+    )
+    vq.set_verify_qmm_armed(True)
+    try:
+        outs = vq.project(x.reshape(2, 10, 1024), *linears)
+        vq.project(x.reshape(2, 10, 1024), linears[0], linears[3])
+    finally:
+        vq.set_verify_qmm_armed(False)
+    assert launches == [4]
+    prompt = _rows(100, 1024, bf16, seed=10)
+    alone = vq.project(prompt[None], *linears)
+    assert launches == [4, 2]
+    for linear, out in zip(linears, alone):
+        assert mx.allclose(out, linear(prompt[None]), atol=2e-2, rtol=2e-2).item()
+    for linear, out in zip(linears, outs):
+        weight = mx.dequantize(
+            linear.weight, linear.scales, linear.biases, group_size=64, bits=linear.bits
+        )
+        truth = x.astype(mx.float32) @ weight.astype(mx.float32).T
+        assert _max_rel(out.reshape(20, -1), truth) < 0.01
+
+
+@pytest.mark.parametrize(
+    "cores,parts",
+    [
+        (80, {4096: 8, 6656: 5, 8192: 4, 12352: 3, 19968: 2}),
+        (40, {2048: 8, 4096: 4, 6656: 5, 8192: 2, 19968: 2}),
+    ],
+)
+def test_the_split_fills_the_last_wave(monkeypatch, cores, parts):
+    monkeypatch.setattr(nsq, "gpu_cores", lambda: cores)
+    nsq.split.cache_clear()
+    try:
+        assert {columns: nsq.split(columns) for columns in parts} == parts
+    finally:
+        nsq.split.cache_clear()
 
 
 def test_timed_wide_shapes_leave_sg8_for_the_skinny_kernel(monkeypatch):
@@ -163,10 +219,10 @@ def test_timed_wide_shapes_leave_sg8_for_the_skinny_kernel(monkeypatch):
 
 
 @needs_nax
-def test_armed_eight_row_call_follows_the_timing(monkeypatch):
+def test_armed_five_row_call_follows_the_timing(monkeypatch):
     assert vq.apply_verify_qmm_patch()
     linear = _linear(4096, 4096, 4, mx.bfloat16, seed=15)
-    x = _rows(16, 4096, mx.bfloat16, seed=16)
+    x = _rows(17, 4096, mx.bfloat16, seed=16)
     calls = []
     real = nsq.skinny_qmm
 
@@ -182,14 +238,28 @@ def test_armed_eight_row_call_follows_the_timing(monkeypatch):
     try:
         monkeypatch.setattr(vq, "_tensor_wins", lambda *args: False)
         monkeypatch.setattr(vq, "_TENSOR_ROUTES", {})
-        sg8 = linear(x[:8].reshape(1, 8, 4096))
+        stock = linear(x[:5].reshape(1, 5, 4096))
         assert calls == []
         monkeypatch.setattr(vq, "_tensor_wins", lambda *args: True)
         monkeypatch.setattr(vq, "_TENSOR_ROUTES", {})
-        routed = linear(x[:8].reshape(1, 8, 4096))
-        sixteen = linear(x.reshape(1, 16, 4096))
+        routed = linear(x[:5].reshape(1, 5, 4096))
+        seventeen = linear(x.reshape(1, 17, 4096))
     finally:
         vq.set_verify_qmm_armed(False)
-    assert calls == [8, 16]
-    assert mx.array_equal(routed[0], sixteen[0, :8]).item()
-    assert mx.allclose(routed, sg8, atol=2e-2, rtol=2e-2).item()
+    assert calls == [5, 17]
+    assert mx.array_equal(routed[0], seventeen[0, :5]).item()
+    assert mx.allclose(routed, stock, atol=2e-2, rtol=2e-2).item()
+
+
+@needs_nax
+def test_load_times_the_affine_projections_beside_other_modes(monkeypatch):
+    coded = nn.QuantizedLinear(256, 256, bias=False, group_size=32, mode="mxfp4")
+    linear = _linear(4096, 4096, 4, mx.bfloat16, seed=17)
+    timed = []
+    monkeypatch.setattr(
+        vq, "tensor_rows_route", lambda layer, *args: timed.append(layer.mode)
+    )
+    model = nn.Module()
+    model.layers = [coded, linear]
+    vq.choose_routes(nn.Module(), model)
+    assert timed == ["affine"]

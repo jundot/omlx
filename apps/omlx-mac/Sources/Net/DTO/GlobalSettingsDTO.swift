@@ -87,6 +87,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let ssdCacheDir: String?
         let ssdCacheUnavailable: Bool?
         let ssdCacheMaxSize: String?
+        let cacheCompression: Bool?
         let hotCacheOnly: Bool?
         let hotCacheMaxSize: String?
         let initialCacheBlocks: Int?
@@ -189,6 +190,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let opencodeModel: String?
         let openclawModel: String?
         let piModel: String?
+        let ompModel: String?
         let vibeModel: String?
         let openclawToolsProfile: String?
         let hermesModel: String?
@@ -217,6 +219,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let splashAnePrefill: Bool?
         let splashMaxConcurrentRequests: Int?
         let splashStrictThinking: Bool?
+        let splashExactCachedStates: Bool?
         let transformersEngineEnabled: Bool?
         let latestTransformersEnabled: Bool?
     }
@@ -355,6 +358,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var integrationsOpencodeModel: String? = nil
     var integrationsOpenclawModel: String? = nil
     var integrationsPiModel: String? = nil
+    var integrationsOmpModel: String? = nil
     var integrationsVibeModel: String? = nil
     var integrationsOpenclawToolsProfile: String? = nil
     var integrationsHermesModel: String? = nil
@@ -389,6 +393,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var splashAnePrefill: Bool? = nil
     var splashMaxConcurrentRequests: PatchOptionalInt? = nil
     var splashStrictThinking: Bool? = nil
+    var splashExactCachedStates: Bool? = nil
     var transformersEngineEnabled: Bool? = nil
     var latestTransformersEnabled: Bool? = nil
 
@@ -475,6 +480,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var concurrentPriority: String? = nil
 
     var cacheEnabled: Bool? = nil
+    var cacheCompression: Bool? = nil
     var hotCacheOnly: Bool? = nil
     var hotCacheMaxSize: String? = nil
     var ssdCacheDir: String? = nil

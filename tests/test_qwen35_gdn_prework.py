@@ -21,8 +21,12 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
-from omlx.patches import live_rows, qwen35_verify_qmm
+from omlx.custom_kernels import launch
+from omlx.lora_adapters import LoRALinear
+from omlx.patches import live_rows, qwen4_gdn_packed_step, qwen35_verify_qmm
 from omlx.patches import qwen35_gdn_prework as prework_mod
+from omlx.patches.mlx_lm_mtp import packed_rows
+from omlx.patches.row_exact_qmv import OneRowQmv
 from omlx.utils.hardware import get_apple_gpu_generation
 from tests.test_qwen4_hc_fused import _trellis_linear
 
@@ -1735,9 +1739,7 @@ def test_qwen4_verify_step_kernel_equals_chained_decode_step_kernels(dtype, rows
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_qwen4_fused_verify_multi_row_blocks_need_row_exact_arming(qwen4_verify):
-    """Unarmed multi-row verify projections run other kernels, so their rows
-    keep the per-op path; a one-row block takes one-row arithmetic either way."""
+def test_qwen4_fused_verify_takes_blocks_without_row_exact_arming(qwen4_verify):
     module = _real_qwen4_decode_module(((6, 64),) * 4, 13)
     for rows in (3, 1):
         inputs, conv_state, recurrent_state = _verify_inputs(rows, 13)
@@ -1745,7 +1747,7 @@ def test_qwen4_fused_verify_multi_row_blocks_need_row_exact_arming(qwen4_verify)
             module, inputs, conv_state, recurrent_state, row_exact=False
         )
         transaction.abort()
-    assert qwen4_verify == [1]
+    assert qwen4_verify == [3, 1]
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -1886,6 +1888,93 @@ def test_qwen4_batch_verify_rollback_matches_b1(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("signatures", [None, "trellis"])
+def test_packed_steps_equal_the_blocks_of_their_requests(qwen4_verify, signatures):
+    module = _real_qwen4_decode_module(signatures, 53)
+    mx.random.seed(59)
+    state = [
+        (mx.random.normal((3, 3, module.conv_dim)) * 0.5).astype(mx.bfloat16),
+        mx.random.normal((3, HV, DV, DK)) * 0.05,
+    ]
+    packed = ArraysCache(size=2)
+    packed.cache = list(state)
+    for counts, kept, stay in (
+        ([2, 5, 3], [2, 4, 1], [0, 1, 2]),
+        ([4, 2, 8], [4, 2, 8], [0, 2]),
+        ([3, 8], [1, 7], [0, 1]),
+        ([2, 2], [2, 2], [0]),
+    ):
+        cap = max(counts)
+        inputs = (mx.random.normal((len(counts), cap, 2560)) * 0.5).astype(mx.bfloat16)
+        want, block, transaction = _verify_block(
+            module, inputs, *state, row_exact=False
+        )
+        transaction.commit(kept)
+        rows = [(r, d) for r, count in enumerate(counts) for d in range(count)]
+        layout = packed_rows.RowLayout(
+            *mx.array(rows, dtype=mx.int32).T, len(counts), cap
+        )
+        transaction = start_speculative_cache([packed], cap)
+        with packed_rows.window(layout):
+            got = qwen4_gdn_packed_step.verify_rows(
+                module, layout.pack(inputs)[None], None, packed
+            )
+        transaction.commit(kept)
+        assert mx.abs(layout.pack(want)[None] - got).max().item() < 0.05
+        if len(stay) < len(counts):
+            block.filter(stay)
+            packed.filter(stay)
+        state = [mx.array(part) for part in block.state]
+    for a, b in zip(state, packed.state, strict=True):
+        assert mx.abs(a - b).max().item() < 0.05
+    assert qwen4_gdn_packed_step.verify_rows(module, inputs[:1], None, packed) is None
+    assert qwen4_gdn_packed_step._PENDING not in packed.__dict__
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_packed_steps_keep_the_blocks_on_a_gpu_with_fewer_threads(monkeypatch):
+    def refuse(**call):
+        raise ValueError("Thread group size (512) exceeds threads per threadgroup")
+
+    monkeypatch.setattr(qwen4_gdn_packed_step, "_step_kernel", lambda: refuse)
+    monkeypatch.setattr(launch, "_LAUNCHES", {})
+    module = _real_qwen4_decode_module(None, 53)
+    cache = ArraysCache(size=2)
+    cache.cache = [
+        mx.zeros((1, 3, module.conv_dim), dtype=mx.bfloat16),
+        mx.zeros((1, HV, DV, DK)),
+    ]
+    layout = packed_rows.RowLayout(mx.array([0, 0]), mx.array([0, 1]), 1, 2)
+    start_speculative_cache([cache], 2)
+    with packed_rows.window(layout):
+        rows = mx.zeros((1, 2, 2560), dtype=mx.bfloat16)
+        out = qwen4_gdn_packed_step.verify_rows(module, rows, None, cache)
+    assert out is None and not cache._speculation["records"]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("keep", [0, 3, 40])
+def test_wide_verify_commits_the_state_of_the_kept_rows(qwen4_verify, keep):
+    module = _real_qwen4_decode_module(None, 53)
+    mx.random.seed(59)
+    inputs = (mx.random.normal((1, 40, 2560)) * 0.5).astype(mx.bfloat16)
+    conv = (mx.random.normal((1, 3, module.conv_dim)) * 0.5).astype(mx.bfloat16)
+    state = mx.random.normal((1, HV, DV, DK)) * 0.05
+    _, cache, tx = _verify_block(module, inputs, conv, state, row_exact=False)
+    assert cache._speculation["records"][1][0] == "deferred"
+    tx.commit([keep])
+    want = [conv, state]
+    if keep:
+        _, prefix, tx = _verify_block(
+            module, inputs[:, :keep], conv, state, row_exact=False
+        )
+        tx.commit([keep])
+        want = prefix.state
+    for a, b in zip(cache.state, want):
+        assert mx.abs(a - b).max().item() < 0.05
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("signatures", [((4, 64),) * 4, None, "trellis"])
 def test_qwen4_batch_verify_non_row_exact_engages_and_bounds(qwen4_verify, signatures):
     batch, rows = 2, 4
@@ -1939,9 +2028,12 @@ def test_qwen4_batch_verify_routes_in_projection_on_ultra_without_nax(
         return run_route(layer, x2, route, **kwargs)
 
     monkeypatch.setattr(qwen35_verify_qmm, "run_route", counted)
+    monkeypatch.setattr(prework_mod.matrix_rows_qmm, "runs_here", lambda: False)
     outputs = []
     for ultra in (False, True):
         monkeypatch.setattr(prework_mod, "_ultra_without_nax", lambda v=ultra: v)
+        if ultra:
+            monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
         routed.clear()
         out, _, tx = _verify_block(
             module, inputs, conv_state, recurrent_state, row_exact=False
@@ -1980,3 +2072,52 @@ def test_qwen4_verify_step_in_a_live_window_stops_after_the_live_rows(live):
     assert _same(final, want_final)
     if live > 1:
         assert _same(history[:, : live - 1], want_history)
+
+
+def _lora_out_proj(module, seed, rank=1):
+    mx.random.seed(seed)
+    base = module.out_proj
+    k = base.weight.shape[1] * 32 // base.bits
+    a = (mx.random.normal((rank, k)) * 0.05).astype(mx.bfloat16)
+    b = (mx.random.normal((rank, base.weight.shape[0])) * 0.05).astype(mx.bfloat16)
+    module.out_proj = LoRALinear(base, a, b)
+    return module
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rank", [1, 8])
+def test_qwen4_planned_decode_keeps_its_launches_with_a_lora_out_proj(
+    monkeypatch, patched_decode, rank
+):
+    launches = []
+    projection = OneRowQmv.__call__
+
+    def counted_projection(self, x):
+        launches.append("qmv")
+        return projection(self, x)
+
+    monkeypatch.setattr(OneRowQmv, "__call__", counted_projection)
+    module = _lora_out_proj(_real_qwen4_decode_module(((6, 64),) * 4, 3), 4, rank)
+    assert prework_mod._qwen4_decode_static_check(module)
+    _assert_planned_decode_matches_per_call_path(monkeypatch, module, 3, 3)
+    assert launches.count("qmv") == 3 * 2
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [2, 3, 5])
+def test_qwen4_fused_verify_rows_equal_serial_decode_with_a_lora_out_proj(
+    qwen4_verify, rows
+):
+    module = _lora_out_proj(_real_qwen4_decode_module(((6, 64),) * 4, 5), 6)
+    inputs, conv_state, recurrent_state = _verify_inputs(rows, 5)
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv_state, recurrent_state
+    outputs = []
+    for t in range(rows):
+        outputs.append(module(inputs[:, t : t + 1], cache=serial))
+        mx.eval(outputs[-1], serial[0], serial[1])
+    got, _, transaction = _verify_block(module, inputs, conv_state, recurrent_state)
+    assert qwen4_verify == [rows]
+    for t in range(rows):
+        assert _same(outputs[t][:, 0], got[:, t]), t
+    transaction.abort()

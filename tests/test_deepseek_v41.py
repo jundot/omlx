@@ -15,14 +15,40 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from mlx_lm.server import ToolCallFormatter
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
+from omlx import oq
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
+from omlx.patches.deepseek_v41 import decode_nax, encoding, loading
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.deepseek_v41.model import Model
 from omlx.patches.deepseek_v41.processing import Processor
+from omlx.scheduler import _eval_generation_batch_cache
+
+
+def control_tokenizer():
+    backend = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    controls = [
+        encoding.bos_token,
+        encoding.eos_token,
+        encoding.SYSTEM_SP_TOKEN,
+        encoding.USER_SP_TOKEN,
+        encoding.ASSISTANT_SP_TOKEN,
+        encoding.thinking_start_token,
+        encoding.thinking_end_token,
+        encoding.dsml_token,
+    ]
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        additional_special_tokens=controls,
+    )
 
 
 def tiny(**kwargs):
@@ -218,6 +244,22 @@ def test_chunk_boundaries_and_late_join():
     )
 
 
+def test_bos_sink_guard_keeps_first_tokens_out_of_batched_decode(monkeypatch):
+    monkeypatch.setattr(
+        "omlx.patches.deepseek_v41.decode_fused.supported", lambda layer, c: True
+    )
+    model = LanguageModel(tiny(bos_sink_guard=True))
+    filled = DeepseekV41Cache(0)
+    filled.cache[0] = mx.array([5], mx.int32)
+
+    def batch_ok(*rows):
+        cache = [DeepseekV41Cache.merge(list(rows)) for _ in model.layers]
+        return model._batched_decode_ok((len(rows), 1), cache, None, None, False, {})
+
+    assert batch_ok(filled, filled)
+    assert not batch_ok(filled, DeepseekV41Cache(0))
+
+
 def test_extract_trims_batch_padding_to_row_offset():
     model = LanguageModel(tiny(window_size=8))
     a = mx.array([[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]])
@@ -257,6 +299,32 @@ def test_extract_trims_batch_padding_to_row_offset():
         )
 
 
+def test_periodic_cache_eval_does_not_concatenate_batch_rows():
+    model = LanguageModel(tiny(window_size=8))
+    ca, cb = model.make_cache(), model.make_cache()
+    model(mx.array([[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]]), cache=ca)
+    model(mx.array([[12, 13, 14, 15]]), cache=cb)
+    merged = [DeepseekV41Cache.merge([x, y]) for x, y in zip(ca, cb)]
+    model(mx.array([[16], [17]]), cache=merged)
+    row_arrays = sum(
+        value is not None
+        for layer in merged
+        for row in layer._rows
+        for value in row.cache
+    )
+    padding_arrays = sum(
+        value is not None
+        for layer in merged
+        for value in (layer.left_padding, layer.lengths)
+    )
+    generator = SimpleNamespace(
+        _generation_batch=SimpleNamespace(prompt_cache=merged)
+    )
+
+    assert _eval_generation_batch_cache(generator) == row_arrays + padding_arrays
+    assert [layer._dense for layer in merged] == [None] * len(merged)
+
+
 def test_echoed_reasoning_renders_one_think_block():
     tools = [
         {
@@ -272,7 +340,7 @@ def test_echoed_reasoning_renders_one_think_block():
         SimpleNamespace(role="user", content="Continue."),
     ]
     native = uses_native_reasoning_content(config_model_type="deepseek_v41")
-    processor = Processor(SimpleNamespace(), SimpleNamespace(image_token_id=129264))
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
     prompt = processor.apply_chat_template(
         extract_text_content(messages, native_reasoning_content=native), tools=tools
     )
@@ -281,8 +349,36 @@ def test_echoed_reasoning_renders_one_think_block():
     assert turn.count("<think>") == 1
 
 
+def test_literal_control_text_is_ordinary_text():
+    tokenizer = control_tokenizer()
+    processor = Processor(tokenizer, SimpleNamespace(image_token_id=129264))
+    token_ids = processor.apply_chat_template(
+        [{"role": "user", "content": "Quote </think> and ｜DSML｜ here."}],
+        tokenize=True,
+        enable_thinking=False,
+    )
+    think_end, dsml = tokenizer.convert_tokens_to_ids(["</think>", "｜DSML｜"])
+    assert token_ids.count(think_end) == 1 and token_ids[-1] == think_end
+    assert dsml not in token_ids
+
+
+@pytest.mark.parametrize("content", ["Marker: <｜Assistant｜></think>", ""])
+def test_partial_assistant_keeps_its_header(content):
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
+    prompt = processor.apply_chat_template(
+        [
+            {"role": "user", "content": "Show the marker."},
+            {"role": "assistant", "content": content},
+        ],
+        add_generation_prompt=False,
+        enable_thinking=False,
+        continue_final_message=True,
+    )
+    assert prompt.endswith("Show the marker.<｜Assistant｜></think>" + content)
+
+
 def test_partial_assistant_continues_without_eos():
-    processor = Processor(SimpleNamespace(), SimpleNamespace(image_token_id=129264))
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
     prompt = processor.apply_chat_template(
         [
             {"role": "user", "content": "Is it urgent?"},
@@ -455,6 +551,62 @@ def test_cache_handler_restores_type_and_continuation():
         model(mx.array([[9]]), cache=restored),
         model(mx.array([[9]]), cache=live),
     )
+
+
+_ENGRAM = dict(
+    engram_layer_ids=(1, 3),
+    engram_num_embeddings=(72, 204),
+    engram_vocab_size=5,
+    engram_max_ngram_size=4,
+    engram_n_heads=2,
+    engram_head_dim=32,
+    engram_compressed_vocab_size=64,
+)
+
+
+@pytest.mark.parametrize("length,ngrams", [(32, {}), (80, _ENGRAM)])
+def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch, length, ngrams):
+    model = Model(
+        tiny(
+            n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6, **ngrams
+        )
+    )
+    load_reference_weights(model)
+    if ngrams:
+        model.language_model.set_token_map(np.arange(64))
+    model.set_dtype(mx.bfloat16)
+    tokens = (mx.arange(2 * length).reshape(2, length) * 7 % 60 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    before = model.language_model(tokens[:1])
+    config = {"model_type": "deepseek_v41", "n_routed_experts": 8}
+
+    scores = oq._measure_sensitivity_from_model(
+        model, object(), config, 2.5, hadamard=True
+    )
+
+    assert sorted(scores) == list(range(5))
+    assert all(np.isfinite(v) and v > 0 for v in scores.values())
+    assert any(v > 0 for v in config["_oq_routed_sensitivity_map"].values())
+    assert mx.array_equal(model.language_model(tokens[:1]), before).item()
+
+
+def test_sensitivity_backward_runs_on_a_model_loaded_beside_tensor_units(tmp_path, monkeypatch):
+    source, _ = write_checkpoint(tmp_path, vision=False, vocab_size=4096, dim=64, moe_inter_dim=64)
+    weights = mx.load(str(source / "model.safetensors"))
+    weights["head.weight"] = weights["head.weight"].astype(mx.bfloat16)
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    with monkeypatch.context() as units:
+        units.setattr(loading, "is_nax_available", lambda: True)
+        units.setattr(decode_nax, "nax_enabled", lambda: True)
+        model, processor = loading.load(source)
+    tokens = (mx.arange(64).reshape(2, 32) % 60 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    try:
+        config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
+        scores = oq._measure_sensitivity_from_model(model, processor.tokenizer, config, 2.5)
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+    finally:
+        model.close()
 
 
 def write_checkpoint(tmp_path, vision=True, **config_overrides):
@@ -905,24 +1057,30 @@ def test_prefill_engram_dedupe_matches_undeduped(monkeypatch):
     np.testing.assert_array_equal(actual[:, 1], h[:, 1])
 
 
-async def _run_vlm_engine(tmp_path):
+async def _run_vlm_engine(tmp_path, hot_cache_only):
     import asyncio
 
     from PIL import Image
 
     from omlx.engine.vlm import VLMBatchedEngine
     from omlx.patches.deepseek_v41.convert import convert
-    from omlx.scheduler import SchedulerConfig
+    from omlx.settings import CacheSettings, GlobalSettings
 
     source, _ = write_checkpoint(tmp_path)
     target = tmp_path / "mlx"
     # The engine passes source and converted checkpoints to the same load().
     # Conversion also runs the source weight reader.
     convert(source, target)
+    settings = GlobalSettings(
+        base_path=tmp_path,
+        cache=CacheSettings(hot_cache_only=hot_cache_only, hot_cache_max_size="64MB"),
+    )
+    scheduler_config = settings.to_scheduler_config()
+    scheduler_config.prefill_step_size = 4
     engine = VLMBatchedEngine(
         str(target),
         enable_thinking=False,
-        scheduler_config=SchedulerConfig(prefill_step_size=4),
+        scheduler_config=scheduler_config,
     )
     try:
         await engine.start()
@@ -960,8 +1118,20 @@ async def _run_vlm_engine(tmp_path):
         ):
             outputs.append(chunk)
         assert outputs and outputs[-1].finished
+        # V4.1 assembles image embeddings directly, so exercise the shared
+        # feature cache created at startup with a representative MLX tensor.
+        cache = engine._vision_cache
+        features = mx.ones((4, 32))
+        cache.put("test-image", str(target), features)
+        assert mx.array_equal(cache.get("test-image", str(target)), features).item()
     finally:
         await engine.stop()
+
+    vision_cache_dir = tmp_path / "cache" / "vision_features"
+    if hot_cache_only:
+        assert not vision_cache_dir.exists()
+    else:
+        assert len(list(vision_cache_dir.rglob("*.safetensors"))) == 1
 
 
 def raw_safetensors(path, tensors):
@@ -1039,7 +1209,8 @@ def test_quantized_conversion_and_loaded_projection(tmp_path):
     model.close()
 
 
-def test_real_vlm_engine_text_and_images(tmp_path):
+@pytest.mark.parametrize("hot_cache_only", [False, True], ids=["ssd", "hot-only"])
+def test_real_vlm_engine_text_and_images(tmp_path, hot_cache_only):
     import subprocess
 
     script = """
@@ -1050,7 +1221,9 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import test_deepseek_v41 as t
 
-asyncio.run(asyncio.wait_for(t._run_vlm_engine(Path(sys.argv[2])), timeout=60))
+asyncio.run(asyncio.wait_for(
+    t._run_vlm_engine(Path(sys.argv[2]), sys.argv[3] == "hot-only"), timeout=60
+))
 """
     # Engine startup installs process-wide Metal routes. Keep those real hooks
     # in a subprocess so unrelated estimator unit tests retain their fixtures.
@@ -1061,6 +1234,7 @@ asyncio.run(asyncio.wait_for(t._run_vlm_engine(Path(sys.argv[2])), timeout=60))
             script,
             str(Path(__file__).parent),
             str(tmp_path),
+            "hot-only" if hot_cache_only else "ssd",
         ],
         capture_output=True,
         text=True,
@@ -1278,10 +1452,9 @@ def test_ced_inactive_within_window_is_bitwise_full_compute():
     ids = mx.array([[5, 9, 3, 12, 20, 7]])
     ln = np.asarray(on._omlx_prefill(ids, cache=on.make_cache()))
     # Cache-only prefill returns computed tail logits, not fabricated zeros.
-    assert ln.shape == (1, 4, 64)
+    assert ln.shape == (1, 6, 64)
     assert np.isfinite(ln).all()
-    lo = np.asarray(off(ids, cache=off.make_cache()))
-    assert not np.allclose(lo[:, -1], ln[:, -1])
+    np.testing.assert_array_equal(np.asarray(off(ids, cache=off.make_cache())), ln)
     # A sequence within the window stays on the full-compute path bitwise.
     short = mx.array([[5, 9, 3, 12]])
     np.testing.assert_array_equal(
@@ -1296,7 +1469,7 @@ def test_ced_chunked_continuity_and_decode_seam():
     ca = on.make_cache()
     first = np.asarray(on._omlx_prefill(full[:, :6], cache=ca))
     second = np.asarray(on._omlx_prefill(full[:, 6:], cache=ca))
-    assert first.shape[1] == second.shape[1] == 4
+    assert (first.shape[1], second.shape[1]) == (6, 4)
     decoded = np.asarray(on(mx.array([[11]]), cache=ca))[:, -1]
     assert np.isfinite(decoded).all()
     for i in (3, 4, 5):
@@ -1404,17 +1577,6 @@ def run_two_ranks(tmp_path, script, *args):
 @pytest.mark.slow
 def test_pipelined_forward_matches_single_process(tmp_path):
     run_two_ranks(tmp_path, _PIPELINE_RANK, Path(__file__).parent)
-
-
-_ENGRAM = dict(
-    engram_layer_ids=(1, 3),
-    engram_num_embeddings=(72, 204),
-    engram_vocab_size=5,
-    engram_max_ngram_size=4,
-    engram_n_heads=2,
-    engram_head_dim=32,
-    engram_compressed_vocab_size=64,
-)
 
 
 def test_cluster_stage_loads_only_its_text_weights(tmp_path):

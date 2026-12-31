@@ -9,6 +9,7 @@ session runs one search worker per GPU and splits each request across them.
 from __future__ import annotations
 
 import importlib.metadata
+import itertools
 import json
 import logging
 import os
@@ -19,20 +20,24 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from . import READY_PREFIX, families, gpus, wire
+from . import READY_PREFIX, checkpoint, families, gpus, wire
 
 logger = logging.getLogger("omlx_cuda_helper.supervisor")
 
 # Activations of one chunk and allocator headroom on each GPU.
 RESERVE_BYTES = 6 << 30
+_RAM_RESERVE_BYTES = 12 << 30
+_UNPACKED_LAYER_BYTES = 3 << 29
+_KEEPS_UP_BPS = 8e9
 _READY_TIMEOUT_S = 900.0
 _SEARCH_READY_S = 60.0
 _SEARCH_FLOOR_S = 60.0
@@ -90,16 +95,154 @@ def _fit(
 
 
 @dataclass
+class _Placement:
+    stages: list[tuple[int, int, int, int]]
+    packed: bool = False
+    in_ram: list[int] = field(default_factory=list)
+    on_disk: list[int] = field(default_factory=list)
+    streamed_last: bool = False
+
+    @property
+    def layers(self) -> int:
+        return self.stages[-1][2]
+
+
+def _spread(layers: Sequence[int], count: int) -> list[int]:
+    return [layers[int((i + 0.5) * len(layers) / count)] for i in range(count)]
+
+
+def plan_streamed(
+    shared: int,
+    per_layer: list[int],
+    stored: list[int],
+    layers: int,
+    found: list[dict[str, Any]],
+    ram: int,
+    first_stage_min: int = 1,
+    streamed_last: bool = False,
+) -> _Placement | None:
+    """Stages for more layers than the GPUs hold, some of which take turns in
+    upload buffers: from RAM as far as it goes, the others from disk.
+
+    ``stored`` is the size of each layer in the checkpoint. Only the GPU with
+    the fastest link streams, as the last stage, since the buffers take memory
+    no layer can use. The streamed layers are spread out, but the last layer
+    stays if any does, so a long prompt that drops layers gets memory back from
+    the first one. With ``streamed_last`` they all come after the others, so a
+    short prompt can do without them. On a small GPU the unpacked layer takes
+    from the reserve, and the embedding does not count: it stays in system RAM.
+    None when the layers do not fit.
+    """
+    if layers > len(per_layer):
+        return None
+    order = sorted(
+        range(len(found)), key=lambda i: (found[i]["link_bps"], found[i]["free"])
+    )
+    last = order.pop()
+    stages, cut, head = [], 0, shared
+    if order:
+        first = max(order, key=lambda i: found[i]["free"])
+        room = found[first]["free"] - RESERVE_BYTES
+        while cut < layers - 1 and head + per_layer[cut] <= room:
+            head += per_layer[cut]
+            cut += 1
+        if cut < first_stage_min:
+            cut = 0
+        else:
+            stages.append((first, 0, cut, head))
+    room, embedding = found[last]["free"] - RESERVE_BYTES, 0 if cut else shared
+    rooms = room - _UNPACKED_LAYER_BYTES, room + embedding
+    whole = sum(per_layer[cut:layers]) + embedding
+    for room, count in itertools.product(rooms, range(1, layers - cut + 1)):
+        streamed = list(range(layers - count, layers))
+        if not streamed_last and count < layers - cut:
+            streamed = _spread(range(cut, layers - 1), count)
+        buffer = max(stored[i] for i in streamed)
+        buffers = checkpoint.UPLOAD_BUFFERS * buffer
+        held = whole - sum(per_layer[i] for i in streamed) + buffers
+        if held <= room:
+            break
+    else:
+        return None
+    in_ram = ram // buffer
+    if in_ram < count:
+        in_ram = max(0, in_ram - checkpoint.UPLOAD_BUFFERS)
+    on_disk = _spread(streamed, max(0, count - in_ram))
+    stages.append((last, cut, layers, held))
+    kept = [i for i in streamed if i not in on_disk]
+    return _Placement(stages, in_ram=kept, on_disk=on_disk, streamed_last=streamed_last)
+
+
+class _Placer:
+    def __init__(
+        self, model_dir: str, model_type: str, found: list[dict[str, Any]], ram: int
+    ):
+        self.model_dir, self.found, self.ram = model_dir, found, ram
+        self._family = families.planner(model_type)
+        self._first_min = getattr(self._family, "FIRST_STAGE_MIN", 1)
+        self._sizes = self._family.plan(model_dir)
+
+    @cached_property
+    def _stored(self) -> list[int]:
+        return checkpoint.memory_plan(self.model_dir, self._family.resident)[1]
+
+    @cached_property
+    def _disk_bps(self) -> float:
+        return checkpoint.read_rate(self.model_dir)
+
+    def held(self, layers: int) -> _Placement | None:
+        free, first_min = [gpu["free"] for gpu in self.found], self._first_min
+        fit, more = _fit(*self._sizes, layers, free, first_min), None
+        short = fit is None or fit[0] < layers
+        if short and getattr(self._family, "PACKS_WEIGHTS", False):
+            packed = self._family.plan(self.model_dir, True)
+            more = _fit(*packed, layers, free, first_min)
+        if more is not None and (fit is None or more[0] > fit[0]):
+            return _Placement(more[1], packed=True)
+        return _Placement(fit[1]) if fit else None
+
+    def streamed(self, layers: int) -> _Placement | None:
+        sizes = *self._sizes, self._stored
+        given = *sizes, layers, self.found, self.ram, self._first_min
+        spread = plan_streamed(*given)
+        if spread and all(p["bps"] >= _KEEPS_UP_BPS for p in self.lanes(spread)):
+            return plan_streamed(*given, streamed_last=True)
+        return spread
+
+    def correct(self, placed: _Placement, in_ram: list[int]) -> None:
+        not_pinned = set(placed.in_ram).difference(in_ram)
+        placed.on_disk, placed.in_ram = sorted({*placed.on_disk, *not_pinned}), in_ram
+        self.ram = sum(self._stored[i] for i in in_ram)
+
+    def lanes(self, placed: _Placement) -> list[dict[str, Any]]:
+        moved, lanes = placed.in_ram + placed.on_disk, []
+        gpu = self.found[placed.stages[-1][0]]
+        if placed.on_disk:
+            lanes.append((self._disk_bps, placed.on_disk))
+        if moved and not gpu.get("integrated"):
+            lanes.append((gpu["link_bps"], moved))
+
+        def weights(layers: list[int]) -> list[int]:
+            sizes = enumerate(self._stored[: placed.layers])
+            return [size if i in layers else 0 for i, size in sizes]
+
+        more = {}
+        if placed.streamed_last and all(bps >= _KEEPS_UP_BPS for bps, _ in lanes):
+            more["resident"] = min(moved) + checkpoint.UPLOAD_BUFFERS
+            more["runs_before"] = [placed.stages[-1][1], min(moved)]
+        return [{"bps": bps, "bytes": weights(on), **more} for bps, on in lanes]
+
+
+@dataclass
 class _Session:
     owner: object
     host: dict[str, str]
     model_dir: str
     model_type: str
-    layers: int
-    stages: list[tuple[int, int, int, int]]
+    placer: _Placer
+    placed: _Placement
     procs: list[subprocess.Popen] = field(default_factory=list)
     state: str = "loading"
-    packed: bool = False
 
 
 @dataclass
@@ -155,6 +298,7 @@ class Supervisor:
         # a loading session, so the host of that one hears why it ends.
         self._starting = threading.Lock()
         self._session: _Session | None = None
+        self._most_ram = sys.maxsize
         self._search: _Search | None = None
 
     def model_dir(self) -> str:
@@ -175,10 +319,10 @@ class Supervisor:
         if session is None:
             return None
         count = len(gpus.gpus(self.gpu_indices)) or 1 + max(
-            s[0] for s in session.stages
+            s[0] for s in session.placed.stages
         )
         held = [0] * count
-        for position, _, _, size in session.stages:
+        for position, _, _, size in session.placed.stages:
             if position < count:
                 held[position] = size
         return {
@@ -186,11 +330,42 @@ class Supervisor:
             "host_node_id": session.host.get("node_id"),
             "model": Path(session.model_dir).name,
             "model_type": session.model_type,
-            "layers": session.layers,
-            "stages": [stage[2] for stage in session.stages],
+            "layers": session.placed.layers,
+            "stages": [stage[2] for stage in session.placed.stages],
             "gpu_bytes": held,
             "state": session.state,
         }
+
+    def _new_placer(self, model_dir: str, model_type: str) -> _Placer:
+        if self._session is not None:
+            running = self._session.placer
+            return _Placer(model_dir, model_type, running.found, running.ram)
+        found = gpus.gpus(self.gpu_indices)
+        if not found:
+            raise RuntimeError("no NVIDIA GPU is available")
+        shares_ram = any(gpu.get("integrated") for gpu in found)
+        ram = 0 if shares_ram else max(0, gpus.memory()[1] - _RAM_RESERVE_BYTES)
+        ram = min(ram, self._most_ram)
+        return _Placer(model_dir, model_type, found, ram)
+
+    def plan(
+        self, model_dir: str, model_type: str, layers: int
+    ) -> list[list[dict[str, Any]] | None]:
+        """What each number of layers up to *layers* would move for a group of
+        chunks, over the disk and the GPU's link, if a session started with
+        ``stream``. An empty list when they all stay on the GPUs, None when
+        they do not fit. ``resident`` is there when the lane keeps up with the
+        GPU: nothing moves for a prompt that uses only so many layers.
+        ``runs_before`` are the layers the GPU of the lane runs before the first
+        that moves. The running session makes way for the new one."""
+        with self._lock:
+            placer = self._new_placer(model_dir, model_type)
+        held = placer.held(layers)
+        plans: list[list[dict[str, Any]] | None] = [[]] * (held.layers if held else 0)
+        for count in range(len(plans) + 1, layers + 1):
+            placed = placer.streamed(count)
+            plans.append(placer.lanes(placed) if placed else None)
+        return plans
 
     def start(
         self,
@@ -203,55 +378,37 @@ class Supervisor:
         host: dict[str, str],
         token: bytes,
         bind: str,
+        stream: bool = False,
         cancelled: Callable[[], bool] = lambda: False,
     ) -> dict[str, Any]:
         """Load and warm the stages; returns the endpoint port and greeting.
 
-        The load ends early on ``stop`` or when ``cancelled`` turns true.
+        With ``stream`` layers that do not fit take turns on the GPU, and the
+        greeting says what they move as ``lanes``. The load ends early on
+        ``stop`` or when ``cancelled`` turns true.
         """
         with self._starting:
             with self._lock:
                 if self._search is not None:
                     raise RuntimeError("busy: oQh search in progress")
                 self._stop(replaced=True)
-                planner = families.planner(model_type)
-                found = gpus.gpus(self.gpu_indices)
-                if not found:
-                    raise RuntimeError("no NVIDIA GPU is available")
-                free = [gpu["free"] for gpu in found]
-                first_min = getattr(planner, "FIRST_STAGE_MIN", 1)
-
-                def fits(*packed: bool) -> Any:
-                    shared, per_layer = planner.plan(model_dir, *packed)
-                    return _fit(shared, per_layer, layers, free, first_min)
-
+                placer = self._new_placer(model_dir, model_type)
                 # The host sizes the layers from the file sizes; what a stage
                 # really loads can be larger, so hold as many as fit.
-                fit = fits()
-                packed = False
-                if (fit is None or fit[0] < layers) and getattr(
-                    planner, "PACKS_WEIGHTS", False
-                ):
-                    # Packed weights multiply slower: only to hold more layers.
-                    more = fits(True)
-                    if more is not None and (fit is None or more[0] > fit[0]):
-                        logger.info(
-                            "weights stay packed: %s layers fit, %s unpacked",
-                            more[0],
-                            fit[0] if fit else 0,
-                        )
-                        fit, packed = more, True
-                if fit is None:
+                placed = placer.held(layers)
+                if stream and (placed is None or placed.layers < layers):
+                    placed = placer.streamed(layers) or placed
+                if placed is None:
                     raise RuntimeError("not even one layer fits in the free GPU memory")
-                count, stages = fit
-                if count < layers:
+                if placed.layers < layers:
                     logger.warning(
-                        "%s of the %s requested layers fit in GPU memory", count, layers
+                        "%s of the %s requested layers fit in GPU memory",
+                        placed.layers,
+                        layers,
                     )
-                layers = count
-                session = _Session(
-                    owner, host, model_dir, model_type, layers, stages, packed=packed
-                )
+                logger.info("%s", placed)
+                found, lanes = placer.found, placer.lanes(placed)
+                session = _Session(owner, host, model_dir, model_type, placer, placed)
                 self._session = session
                 try:
                     readers = self._launch(session, found, warm_tokens, token, bind)
@@ -272,6 +429,13 @@ class Supervisor:
                     self._stop()
                     raise RuntimeError("a GPU stage did not start; see the helper log")
                 session.state = "ready"
+                in_ram = hello.pop("in_ram", placed.in_ram)
+                if len(in_ram) < len(placed.in_ram):
+                    logger.warning("RAM could be pinned only for layers %s", in_ram)
+                    placer.correct(placed, in_ram)
+                    lanes = placer.lanes(placed)
+                    if gpus.wsl():
+                        self._most_ram = placer.ram
                 threading.Thread(
                     target=self._watch,
                     args=(session,),
@@ -282,9 +446,10 @@ class Supervisor:
                     "session ready for %s: %s layers %s on %s",
                     host.get("name") or host.get("node_id"),
                     Path(model_dir).name,
-                    [(first, last) for _, first, last, _ in stages],
-                    [found[position]["name"] for position, *_ in stages],
+                    [(first, last) for _, first, last, _ in placed.stages],
+                    [found[position]["name"] for position, *_ in placed.stages],
                 )
+                hello["lanes"] = lanes
                 return {"port": int(hello["port"]), "hello": hello}
 
     def _launch(
@@ -298,9 +463,10 @@ class Supervisor:
         """Start one worker per stage; each reader waits for its ready line."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         previous_socket, previous_token = "", b""
+        placed = session.placed
         readers = []
-        for number, (position, first, last, _) in enumerate(session.stages):
-            endpoint = number == len(session.stages) - 1
+        for number, (position, first, last, _) in enumerate(placed.stages):
+            endpoint = number == len(placed.stages) - 1
             own_token = token if endpoint else secrets.token_hex(32).encode()
             socket_path = str(self.run_dir / f"stage{number}.sock")
             listen = (
@@ -330,8 +496,12 @@ class Supervisor:
                 # Kernels read managed memory slowly there; weights go to the
                 # GPU's own memory pool.
                 command.append("--weights-on-gpu")
-            if session.packed:
+            if placed.packed:
                 command.append("--packed-weights")
+            if endpoint and placed.in_ram:
+                command += ["--from-ram", ",".join(map(str, placed.in_ram))]
+            if endpoint and placed.on_disk:
+                command += ["--from-disk", ",".join(map(str, placed.on_disk))]
             proc = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
