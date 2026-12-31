@@ -226,6 +226,9 @@ final class ModelSettingsScreenVM {
     var qwen4PleSsdOffload: Bool = false
     var qwen4PleSsdOffloadSupported: Bool = false
     var qwen4PleSsdOffloadForced: Bool = false
+    var agnesNgramSsdOffload: Bool = false
+    var agnesNgramSsdOffloadSupported: Bool = false
+    var agnesNgramSsdOffloadForced: Bool = false
     var deepseekV41EngramSsdOffload: Bool = false
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
@@ -496,25 +499,45 @@ final class ModelSettingsScreenVM {
 
     var isDeepseekV41: Bool { normalizedConfigModelType == "deepseek_v41" }
 
-    /// One SSD N-gram Offload switch serves Qwen4 PLE and DeepSeek V4.1
-    /// Engram. Qwen4 is checked first, as in the web admin.
+    /// One SSD N-gram Offload switch serves Qwen4 PLE, DeepSeek V4.1
+    /// Engram and Agnes PLE. Qwen4 is checked first, as in the web admin.
     private var usesQwen4PleOffload: Bool { qwen4PleSsdOffloadSupported }
 
+    private var usesAgnesNgramOffload: Bool { agnesNgramSsdOffloadSupported }
+
     var ssdNgramOffloadSupported: Bool {
-        usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
+        usesQwen4PleOffload
+            || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
+            || usesAgnesNgramOffload
     }
 
     var ssdNgramOffloadForced: Bool {
-        usesQwen4PleOffload ? qwen4PleSsdOffloadForced : deepseekV41EngramSsdOffloadForced
+        if usesQwen4PleOffload {
+            return qwen4PleSsdOffloadForced
+        }
+        if isDeepseekV41 {
+            return deepseekV41EngramSsdOffloadForced
+        }
+        return agnesNgramSsdOffloadForced
     }
 
     var ssdNgramOffload: Bool {
-        get { usesQwen4PleOffload ? qwen4PleSsdOffload : deepseekV41EngramSsdOffload }
+        get {
+            if usesQwen4PleOffload {
+                return qwen4PleSsdOffload
+            }
+            if isDeepseekV41 {
+                return deepseekV41EngramSsdOffload
+            }
+            return agnesNgramSsdOffload
+        }
         set {
             if usesQwen4PleOffload {
                 qwen4PleSsdOffload = newValue
-            } else {
+            } else if isDeepseekV41 {
                 deepseekV41EngramSsdOffload = newValue
+            } else {
+                agnesNgramSsdOffload = newValue
             }
         }
     }
@@ -730,6 +753,12 @@ final class ModelSettingsScreenVM {
                     m.qwen4PleSsdOffloadSupported ?? false
                 self.qwen4PleSsdOffload = self.qwen4PleSsdOffloadForced
                     || (s?.qwen4PleSsdOffload ?? false)
+                self.agnesNgramSsdOffloadForced =
+                    m.agnesNgramSsdOffloadForced ?? false
+                self.agnesNgramSsdOffloadSupported =
+                    m.agnesNgramSsdOffloadSupported ?? false
+                self.agnesNgramSsdOffload = self.agnesNgramSsdOffloadForced
+                    || (s?.agnesNgramSsdOffload ?? false)
                 self.deepseekV41EngramSsdOffloadForced =
                     m.deepseekV41EngramSsdOffloadForced ?? false
                 self.deepseekV41EngramSsdOffloadSupported =

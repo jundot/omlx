@@ -69,6 +69,11 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     let qwen4PleSsdOffloadForced: Bool?
     let qwen4PleResidentBytes: Int64?
     let qwen4PleMmapBytes: Int64?
+    /// Agnes PLE n-gram mmap capability and server-side forced residency decision.
+    let agnesNgramSsdOffloadSupported: Bool?
+    let agnesNgramSsdOffloadForced: Bool?
+    let agnesNgramResidentBytes: Int64?
+    let agnesNgramMmapBytes: Int64?
     /// DeepSeek V4.1 Engram counterpart of the Qwen4 PLE fields above.
     var deepseekV41EngramSsdOffloadSupported: Bool? = nil
     var deepseekV41EngramSsdOffloadForced: Bool? = nil
@@ -141,6 +146,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let maxToolResultTokens: Int?
     let enableThinking: Bool?
     let qwen4PleSsdOffload: Bool?
+    let agnesNgramSsdOffload: Bool?
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
@@ -248,6 +254,7 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var maxConcurrentRequests: Int?? = nil
     var enableThinking: Bool?? = nil // nil omits the key. .some(nil) sends JSON null.
     var qwen4PleSsdOffload: Bool? = nil
+    var agnesNgramSsdOffload: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil

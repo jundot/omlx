@@ -85,6 +85,48 @@ def is_ple_shard_key(key: str) -> bool:
     return _SHARD_RE.match(key) is not None
 
 
+_MODEL_OVERHEAD_FACTOR = 1.05
+
+
+@dataclass(frozen=True)
+class ResidencyEstimate:
+    """Estimated resident bytes with and without the PLE n-gram table."""
+
+    supported: bool
+    checkpoint_bytes: int
+    ple_bytes: int
+    resident_bytes: int
+    mmap_bytes: int
+
+    def force_ssd_offload(self, memory_ceiling: int) -> bool:
+        """Return True only when mmap turns an otherwise impossible load viable."""
+        return (
+            self.supported
+            and memory_ceiling > 0
+            and self.resident_bytes > memory_ceiling
+            and self.mmap_bytes <= memory_ceiling
+        )
+
+
+def agnes_ngram_residency_estimate(model_path: str | Path) -> ResidencyEstimate:
+    """Inspect Agnes checkpoint headers without materializing tensor data."""
+    path = Path(model_path).expanduser().resolve()
+    checkpoint_bytes = sum(
+        file.stat().st_size for file in path.glob("*.safetensors")
+    )
+    try:
+        ple_bytes = plan_ngram_ssd(path).table_bytes
+    except ValueError:
+        ple_bytes = 0
+    return ResidencyEstimate(
+        supported=ple_bytes > 0,
+        checkpoint_bytes=checkpoint_bytes,
+        ple_bytes=ple_bytes,
+        resident_bytes=int(checkpoint_bytes * _MODEL_OVERHEAD_FACTOR),
+        mmap_bytes=int(max(0, checkpoint_bytes - ple_bytes) * _MODEL_OVERHEAD_FACTOR),
+    )
+
+
 def open_ngram_embeddings(layer: int) -> list | None:
     """Called by the PLE constructor before allocating resident shards."""
     state = _current_load.get()

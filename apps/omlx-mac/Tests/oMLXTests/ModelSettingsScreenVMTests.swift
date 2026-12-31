@@ -565,6 +565,25 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(object?["qwen4_ple_ssd_offload"] as? Bool, true)
     }
 
+    func testAgnesSsdOffloadWireKeys() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let dto = try decoder.decode(
+            ModelSettingsDTO.self,
+            from: Data(#"{"agnes_ngram_ssd_offload":true}"#.utf8)
+        )
+        XCTAssertEqual(dto.agnesNgramSsdOffload, true)
+
+        var patch = ModelSettingsPatch()
+        patch.agnesNgramSsdOffload = true
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let object = try JSONSerialization.jsonObject(
+            with: encoder.encode(patch)
+        ) as? [String: Any]
+        XCTAssertEqual(object?["agnes_ngram_ssd_offload"] as? Bool, true)
+    }
+
     func testExternalEngineWireKeys() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

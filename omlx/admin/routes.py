@@ -2749,6 +2749,33 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         deepseek_v41_engram_ssd_offload_forced = False
         v41_resident_bytes = 0
         v41_mmap_bytes = 0
+        agnes_ngram_ssd_offload_supported = False
+        agnes_ngram_ssd_offload_forced = False
+        agnes_resident_bytes = 0
+        agnes_mmap_bytes = 0
+        if (model_info.get("config_model_type") or "").replace(
+            "-", "_"
+        ).lower() == "agnes_pro":
+            try:
+                from ..patches.agnes_3_1_pro.ngram_ssd import (
+                    agnes_ngram_residency_estimate,
+                )
+
+                estimate = agnes_ngram_residency_estimate(
+                    model_info.get("model_path", "")
+                )
+                agnes_ngram_ssd_offload_supported = estimate.supported
+                agnes_ngram_ssd_offload_forced = estimate.force_ssd_offload(
+                    residency_ceiling
+                )
+                agnes_resident_bytes = estimate.resident_bytes
+                agnes_mmap_bytes = estimate.mmap_bytes
+            except (OSError, TypeError, ValueError):
+                logger.debug(
+                    "Could not inspect Agnes PLE residency for %s",
+                    model_id,
+                    exc_info=True,
+                )
         if (model_info.get("config_model_type") or "").replace(
             "-", "_"
         ).lower() == "deepseek_v41":
@@ -2859,6 +2886,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "deepseek_v41_engram_ssd_offload_forced": deepseek_v41_engram_ssd_offload_forced,
             "deepseek_v41_engram_resident_bytes": v41_resident_bytes,
             "deepseek_v41_engram_mmap_bytes": v41_mmap_bytes,
+            "agnes_ngram_ssd_offload_supported": agnes_ngram_ssd_offload_supported,
+            "agnes_ngram_ssd_offload_forced": agnes_ngram_ssd_offload_forced,
+            "agnes_ngram_resident_bytes": agnes_resident_bytes,
+            "agnes_ngram_mmap_bytes": agnes_mmap_bytes,
             "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
             "skip_vision_encoder_supported": vision_encoder_bytes > 0,
             "vision_encoder_bytes": vision_encoder_bytes,
