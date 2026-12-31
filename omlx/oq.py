@@ -11848,6 +11848,8 @@ def _collect_imatrix_streaming(
         _format_size(int(batch_plan["capture_budget_bytes"])),
     )
 
+    active_baseline = mx.get_active_memory()
+
     while processed_samples < max_samples:
         round_start = processed_samples
         round_stop = min(round_start + step_samples, max_samples)
@@ -11922,10 +11924,12 @@ def _collect_imatrix_streaming(
                 mx.get_peak_memory() / 1e9,
                 mx.get_cache_memory() / 1e9,
             )
-            if active > _OQE_STREAM_ACTIVE_LIMIT_BYTES:
+            streaming_growth = active - active_baseline
+            if streaming_growth > _OQE_STREAM_ACTIVE_LIMIT_BYTES:
                 raise RuntimeError(
-                    f"streamed layer {layer_idx}: active memory "
-                    f"{active / 1e9:.1f} GB exceeds the "
+                    f"streamed layer {layer_idx}: streaming memory "
+                    f"{streaming_growth / 1e9:.1f} GB above the pass-start "
+                    f"baseline exceeds the "
                     f"{_OQE_STREAM_ACTIVE_LIMIT_BYTES / 1e9:.0f} GB "
                     "streaming budget after release; aborting before the "
                     "leak compounds across layers"
