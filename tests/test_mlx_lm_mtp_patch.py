@@ -54,7 +54,12 @@ from omlx.patches.mlx_lm_mtp import (
     packed_rows,
     qwen35_model,
 )
-from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy, StepCosts, StepPolicy
+from omlx.patches.mlx_lm_mtp.batch_policy import (
+    BatchPolicy,
+    ParkMemory,
+    StepCosts,
+    StepPolicy,
+)
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.mlx_vlm_muse_glimmer_compat import (
     apply_mlx_vlm_muse_glimmer_compat_patch,
@@ -8454,6 +8459,44 @@ def test_batch_park_verdict_outlives_its_cohort():
     fresh = BatchPolicy(range(8), 3)
     memory.seed(fresh)
     assert fresh.remaining == 0
+
+
+def test_batch_park_ends_for_a_cohort_that_shares_no_request():
+    """Cohorts that share a request with the one before stay parked. One that
+    shares none measures MTP at once and keeps the doubled cooldown."""
+    memory = ParkMemory()
+    lost = BatchPolicy(range(4), 3)
+    lost.park()
+    memory.parked(lost)
+    joined, moved_on = BatchPolicy(range(3, 7), 3), BatchPolicy(range(6, 10), 3)
+    memory.seed(joined)
+    memory.seed(moved_on)
+    assert joined.remaining == 128 and moved_on.remaining == 128
+
+    unrelated, follower = BatchPolicy(range(10, 14), 3), BatchPolicy(range(13, 17), 3)
+    memory.seed(unrelated)
+    memory.seed(follower)
+    assert unrelated.remaining == 0 and follower.remaining == 0
+    unrelated.park()
+    assert unrelated.remaining == 256
+
+
+def test_batch_park_follows_requests_through_a_smaller_cohort():
+    """A cohort below the parked row count still links the one after it to the
+    parked requests. Without that link a drained line's park does not carry."""
+    memory, drained = ParkMemory(), ParkMemory()
+    lost = BatchPolicy(range(4), 3)
+    lost.park()
+    memory.parked(lost)
+    drained.parked(lost)
+    smaller, refilled = BatchPolicy((3, 4), 3), BatchPolicy(range(4, 8), 3)
+    memory.seed(smaller)
+    memory.seed(refilled)
+    assert smaller.remaining == 0 and refilled.remaining == 128
+
+    replaced = BatchPolicy(range(4, 8), 3)
+    drained.seed(replaced)
+    assert replaced.remaining == 0 and replaced.cooldown == 256
 
 
 def _timing_policy(uids, costs):

@@ -339,13 +339,16 @@ class ParkMemory:
     parks for the doubled cooldown the verdict recorded, so the backoff
     grows across cohorts as it does within one. A cohort where MTP held up
     for 32 measured decisions clears the verdicts it contradicts (those at
-    its row count or fewer).
+    its row count or fewer). A cohort that shares no request with the one
+    before it ends every park: it measures MTP at once, and only the
+    cooldown of the next park carries over.
     """
 
     def __init__(self):
         self.clock = 0
         # rows -> (clock value the park ends at, cooldown of the next park)
         self._verdicts = {}
+        self._last_uids = ()
         self.costs = StepCosts()
 
     def tick(self):
@@ -355,6 +358,12 @@ class ParkMemory:
     def seed(self, policy):
         if policy.fixed:
             return
+        if set(policy.uids).isdisjoint(self._last_uids):
+            self._verdicts = {
+                k: (self.clock, cooldown)
+                for k, (_, cooldown) in self._verdicts.items()
+            }
+        self._last_uids = policy.uids
         rows = len(policy.uids)
         verdicts = [verdict for k, verdict in self._verdicts.items() if k <= rows]
         if not verdicts:
@@ -367,6 +376,7 @@ class ParkMemory:
             policy.cooldown = cooldown
 
     def parked(self, policy):
+        self._last_uids = policy.uids
         self._verdicts[len(policy.uids)] = (
             self.clock + policy.remaining,
             policy.cooldown,
