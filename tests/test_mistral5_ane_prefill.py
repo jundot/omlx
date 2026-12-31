@@ -281,7 +281,6 @@ def _install_fake_ane(
         )
         return mx.concatenate([y0, yg], axis=-1)
 
-    monkeypatch.setattr(mod, "is_nax_available", lambda: False)
     monkeypatch.setattr(mod, "_ane_bank_memory_headroom_ok", lambda: True)
     monkeypatch.setattr(mod.ane_fast, "ane_available", lambda: True)
     monkeypatch.setattr(mod.ane_fast, "ane_bank_compiler_available", lambda: True)
@@ -347,6 +346,7 @@ def test_mistral5_settings_defaults_and_validation():
         )
 
     # Budget validation for Mistral5 causal pipeline
+    # Single-ANE causal 2-chunk pipeline is allowed (e.g. M5 / M5 Max).
     assert (
         _ane_prefill_budget_error(
             {
@@ -356,7 +356,7 @@ def test_mistral5_settings_defaults_and_validation():
             },
             "mistral_large5",
         )
-        is not None
+        is None
     )
     assert (
         _ane_prefill_budget_error(
@@ -382,31 +382,79 @@ def test_mistral5_settings_defaults_and_validation():
     )
 
 
-def test_mistral5_nax_excluded_in_loader_and_capabilities(monkeypatch):
-    from omlx.patches.mistral_large5 import ane_prefill as mod
+def test_mistral5_nax_allowed_in_loader_and_capabilities(monkeypatch):
+    _install_fake_ane(monkeypatch, fw_events=True, fail_instances={2})
+    monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: True)
 
     model = _tiny_mistral5_model()
-    monkeypatch.setattr(mod, "is_nax_available", lambda: True)
-    count = enable_mistral5_ane_prefill(model, sequence_length=1024)
-    assert count == 0
+    count = enable_mistral5_ane_prefill(
+        model,
+        sequence_length=1024,
+        fraction=0.55,
+        gdn=True,
+        gdn_fraction=1.0,
+        dual_ane=False,
+        causal_pipeline=True,
+    )
+    assert count > 0
     st = mistral5_ane_prefill_status(model)
     assert st["attempted"] is True
-    assert st["configured"] is False
-    assert st["nax_excluded"] is True
+    assert st["configured"] is True
+    assert st["nax_excluded"] is False
+    assert st["causal_pipeline"] is True
 
-    # Routes capability hides ANE backend for mistral_large5 on NAX
-    monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: True)
+    # Routes capability exposes mistral5 ANE backend on NAX and non-NAX alike
     opts_nax = _model_options({"config_model_type": "mistral_large5"}, ModelSettings())
-    assert opts_nax["ane_prefill_backend"] is None
+    assert opts_nax["ane_prefill_backend"] == "mistral5"
+    assert opts_nax["ane_prefill_default_fraction"] == pytest.approx(0.55)
+    assert opts_nax["ane_prefill_default_gdn_fraction"] == pytest.approx(1.0)
+    assert opts_nax["ane_prefill_default_shared_fraction"] == pytest.approx(0.0)
 
     monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: False)
     opts_non_nax = _model_options(
         {"config_model_type": "mistral_large5"}, ModelSettings()
     )
     assert opts_non_nax["ane_prefill_backend"] == "mistral5"
-    assert opts_non_nax["ane_prefill_default_fraction"] == pytest.approx(0.55)
-    assert opts_non_nax["ane_prefill_default_gdn_fraction"] == pytest.approx(1.0)
-    assert opts_non_nax["ane_prefill_default_shared_fraction"] == pytest.approx(0.0)
+
+
+def test_mistral5_linear_slice_nax_gs32_fallback(monkeypatch):
+    """gs=32 suffixes bypass ane_hybrid.mm (gs64/128 only) via mx.quantized_matmul."""
+    _install_fake_ane(monkeypatch, fw_events=True)
+    from omlx.patches.mistral_large5.ane_prefill import (
+        _AneLinearSliceState,
+        _dequantize_rows_f32,
+        _slice_gpu_suffix,
+    )
+
+    lin = nn.QuantizedLinear(128, 256, bias=False, group_size=32, bits=4)
+    lin.scales = lin.scales.astype(mx.bfloat16)
+    lin.biases = lin.biases.astype(mx.bfloat16)
+    mx.eval(lin.weight, lin.scales, lin.biases)
+
+    x = (mx.random.normal((1, 64, 128)) * 0.25).astype(mx.bfloat16)
+    ref = lin(x)
+    mx.eval(ref)
+
+    w0 = _dequantize_rows_f32(lin, 0, 64)
+    w1 = _dequantize_rows_f32(lin, 64, 128)
+    gw, gs, gb = _slice_gpu_suffix(lin, 128)
+    m0 = _FakeAneModel(w0, 64, 1)
+    m1 = _FakeAneModel(w1, 64, 2)
+    state = _AneLinearSliceState(
+        sequence_length=64,
+        model0=m0,
+        model1=m1,
+        gpu_weight=gw,
+        gpu_scales=gs,
+        gpu_biases=gb,
+        bits=4,
+        group_size=32,
+        profile_category=0,
+    )
+    out = state.forward(x)
+    mx.eval(out)
+    max_diff = float(mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32))).item())
+    assert max_diff < 1e-2
 
 
 def test_partition_output_rows_alignment():
@@ -526,7 +574,7 @@ def test_dual_ane_option2_exact_parity_and_guards(monkeypatch):
 def test_single_ane_and_dual_fallback(monkeypatch):
     # Force instance=2 pinning to fail -> must fall back cleanly to single ANE (0, 0)
     log = _install_fake_ane(monkeypatch, fw_events=True, fail_instances={2})
-    model = _tiny_mistral5_model()
+    model = _tiny_mistral5_model(continuous=True)
     tokens = mx.random.randint(0, 256, (1, 1024))
     ref_h = model.model(tokens, cache=model.make_cache())
     mx.eval(ref_h)
@@ -545,17 +593,27 @@ def test_single_ane_and_dual_fallback(monkeypatch):
         gdn=True,
         gdn_fraction=1.0,
         dual_ane=True,
-        causal_pipeline=True,  # Must gracefully disable on single-ANE fallback
+        causal_pipeline=True,  # Works on single-ANE fallback via ane_instance=0
     )
-    assert count == 5
+    assert count == 8
     st = mistral5_ane_prefill_status(model)
     assert st["dual_ane_layers"] == 0  # Fell back cleanly to single ANE
     assert st["shortcut_overlap_layers"] == 3
-    assert st["causal_pipeline"] is False
+    assert st["shared_expert_layers"] == 3
+    assert st["causal_pipeline"] is True
 
     ane_h = model.model(tokens, cache=model.make_cache())
     mx.eval(ane_h)
-    assert float(mx.max(mx.abs(ref_h - ane_h)).item()) < 0.05
+    r1 = ref_h.astype(mx.float32).reshape(-1)
+    g1 = ane_h.astype(mx.float32).reshape(-1)
+    cos1 = float(
+        (
+            mx.sum(r1 * g1)
+            / (mx.sqrt(mx.sum(r1 * r1)) * mx.sqrt(mx.sum(g1 * g1)) + 1e-12)
+        ).item()
+    )
+    assert cos1 > 0.9998, f"Single-ANE fallback cosine too low: {cos1}"
+    assert float(mx.max(mx.abs(r1 - g1)).item()) < 0.15
     assert log["launch_slots"] == [(0, 0, 0), (1, 0, 0), (2, 0, 0)]
 
     # Explicit single-ANE mode with partial dense FFN uses ane_affine_qmm_t
@@ -707,37 +765,106 @@ def test_representative_layers_and_calibration_helper(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_mistral5_tuner_settings_and_nax_verdict(monkeypatch):
+def test_mistral5_tuner_settings_and_nax_single_ane_causal(monkeypatch):
+    from omlx.admin import ane_tuning as tuner
+
     req = ANETuningRequest(
         model_id="nemochonk", backend="mistral5", sequence_length=2048
     )
     cand = _Candidate(
-        "Predicted optimum",
+        "Causal 2-chunk pipeline",
         enabled=True,
-        mlp_fraction=0.55,
+        mlp_fraction=0.35,
         gdn_enabled=True,
         gdn_fraction=1.0,
         shared_fraction=0.0,
+        causal_pipeline=True,
         backend="mistral5",
     )
-    tuned = _settings_for_candidate(ModelSettings(), req, cand)
+    tuned = _settings_for_candidate(
+        ModelSettings(qwen35_ane_prefill_dual_ane=False), req, cand
+    )
     assert tuned.qwen35_ane_prefill_enabled is True
-    assert tuned.qwen35_ane_prefill_fraction == pytest.approx(0.55)
+    assert tuned.qwen35_ane_prefill_dual_ane is False
+    assert tuned.qwen35_ane_prefill_causal_pipeline is True
+    assert tuned.qwen35_ane_prefill_fraction == pytest.approx(0.35)
     assert tuned.qwen35_ane_prefill_gdn is True
     assert tuned.qwen35_ane_prefill_gdn_fraction == pytest.approx(1.0)
     assert tuned.qwen35_ane_prefill_shared_fraction == pytest.approx(0.0)
     assert tuned.qwen35_ane_prefill_cpu_enabled is False
 
-    # On NAX GPUs, tuner completes gracefully with GPU-only recommendation
+    # On NAX single-ANE Macs (e.g. M5 Max), tuner runs full flow including causal pipeline
     monkeypatch.setattr("omlx.custom_kernels.nax.is_nax_available", lambda: True)
-    run = create_run(req)
+    monkeypatch.setattr(
+        "omlx.custom_kernels.quant_matmul.ane.ane_available", lambda: True
+    )
+    monkeypatch.setattr(
+        "omlx.custom_kernels.quant_matmul.ane.ane_bank_compiler_available", lambda: True
+    )
+    monkeypatch.setattr(
+        "omlx.custom_kernels.quant_matmul.ane.ane_fw_events_available", lambda: True
+    )
+    monkeypatch.setattr(
+        "omlx.custom_kernels.quant_matmul.ane.has_symbol", lambda name: True
+    )
+    monkeypatch.setattr(tuner.hardware, "get_chip_name", lambda: "Apple M5 Max")
+
+    def fake_calibrate(run, engine, base_settings):
+        assert base_settings.qwen35_ane_prefill_dual_ane is False
+        return _Mistral5CalibrationChoice(
+            dual_ane=False,
+            gdn_enabled=True,
+            gdn_fraction=0.50,
+            mlp_fraction=0.35,
+            shared_fraction=0.0,
+        )
+
+    seen_candidates: list[tuple[str, bool]] = []
+
+    async def fake_measure_slot(run, slot, engine_pool, base_settings, candidate):
+        seen_candidates.append((candidate.label, candidate.causal_pipeline))
+        tps_map = {
+            "GPU only": 2100.0,
+            "Predicted optimum": 2350.0,
+            "Causal 2-chunk pipeline": 2550.0,
+        }
+        tps = tps_map[candidate.label]
+        run.results[slot] = {
+            "label": candidate.label,
+            "backend": "mistral5",
+            "enabled": candidate.enabled,
+            "causal_pipeline": candidate.causal_pipeline,
+            "mlp_fraction": candidate.mlp_fraction,
+            "shared_fraction": candidate.shared_fraction,
+            "gdn_enabled": candidate.gdn_enabled,
+            "gdn_fraction": candidate.gdn_fraction,
+            "processing_tps": tps,
+            "speedup_percent": round((tps / 2100.0 - 1.0) * 100.0, 2),
+            "state": "completed",
+        }
+        run.current += 1
+
+    monkeypatch.setattr(tuner, "_calibrate_mistral5_sync", fake_calibrate)
+    monkeypatch.setattr(tuner, "_measure_result_slot", fake_measure_slot)
+
     pool = MagicMock()
+    pool._settings_manager = MagicMock()
+    pool._settings_manager.get_settings.return_value = ModelSettings()
+    pool.get_loaded_model_ids.return_value = []
+    pool.get_engine = AsyncMock(
+        return_value=SimpleNamespace(_model=_tiny_mistral5_model())
+    )
+    pool._unload_engine = AsyncMock()
+
+    run = create_run(req)
     asyncio.run(run_tuning(run, pool))
     assert run.status == "completed"
+    assert ("Causal 2-chunk pipeline", True) in seen_candidates
     assert run.recommendation is not None
     assert run.recommendation["backend"] == "mistral5"
-    assert run.recommendation["enabled"] is False
-    pool.get_engine.assert_not_called()
+    assert run.recommendation["enabled"] is True
+    assert run.recommendation["dual_ane"] is False
+    assert run.recommendation["causal_pipeline"] is True
 
 
 def test_mistral5_tuner_full_flow_picks_fastest_verified(monkeypatch):

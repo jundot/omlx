@@ -2611,18 +2611,16 @@ private struct ExperimentalSection: View {
                             sublabel: String(localized: "settings.experimental.qwen_ane.dual.sub",
                                              defaultValue: "Pin one resident procedure bank to each physical ANE. Recommended on M3 Ultra.")) {
                             RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillDualAne))
-                                .disabled(vm.qwen35AnePrefillCausalPipeline)
                         }
                         Row(label: String(localized: "settings.experimental.qwen_ane.causal_pipeline.label",
                                           defaultValue: "Process two blocks together"),
                             sublabel: String(localized: "settings.experimental.qwen_ane.causal_pipeline.sub",
-                                             defaultValue: "Uses both ANEs and GDN. CPU sharing and fused down projection are disabled.")) {
+                                             defaultValue: "Uses ANE attention offload and fused shared experts for causal 2-chunk overlap.")) {
                             RowSwitch(isOn: Binding(
                                 get: { vm.qwen35AnePrefillCausalPipeline },
                                 set: { enabled in
                                     vm.qwen35AnePrefillCausalPipeline = enabled
                                     if enabled {
-                                        vm.qwen35AnePrefillDualAne = true
                                         vm.qwen35AnePrefillGdn = true
                                         vm.qwen35AnePrefillSharedFraction = "0"
                                     }

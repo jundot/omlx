@@ -13,7 +13,9 @@ offload for shared experts and dense FFNs:
 - On GDP + Dense-FFN layers (4 layers), ``GDP.wqkv_gate`` and
   ``ClampedReLU2FeedForward`` (``w1``/``w2``) split output channels across GPU
   and single/dual ANE.
-- Explicitly disabled on NAX GPUs (M5+) where GPU-only paths win.
+- Works on both pre-NAX (M1–M4) and NAX (M5+) GPUs, including single-ANE
+  and dual-ANE Macs; GPU suffix matmuls route through the bundled NAX QMM
+  kernels (``ane_hybrid.mm``) or stock MLX ``mx.quantized_matmul`` on M5+.
 - Decode, speculative verify, and ``row_exact`` mode bypass ANE completely.
 """
 
@@ -29,7 +31,6 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import ane as ane_fast
 from ..qwen35_ane_prefill import (
     _ANE_BANK_RETRY_SETTLE_SECONDS,
@@ -100,7 +101,7 @@ def _is_eligible_affine_linear(linear: Any) -> bool:
     return (
         isinstance(linear, nn.QuantizedLinear)
         and getattr(linear, "mode", "affine") == "affine"
-        and int(getattr(linear, "bits", 0)) in (4, 8)
+        and int(getattr(linear, "bits", 0)) in (4, 5, 6, 8)
         and int(getattr(linear, "group_size", 0)) in (32, 64, 128)
         and "bias" not in linear
         and getattr(linear, "scales", None) is not None
@@ -204,31 +205,92 @@ class _AneLinearSliceState:
                 fuse_swiglu=False,
                 profile_category=self.profile_category,
             )
-        elif self.model1 is not None:
-            out = ane_fast.ane_dual_affine_qmm_t(
-                x_in,
-                self.gpu_weight,
-                self.gpu_scales,
-                self.gpu_biases,
-                self.model0,
-                self.model1,
-                bits=self.bits,
-                variant=8,
-                group_size=self.group_size,
-                profile_category=self.profile_category,
-            )
         else:
-            out = ane_fast.ane_affine_qmm_t(
-                x_in,
-                self.gpu_weight,
-                self.gpu_scales,
-                self.gpu_biases,
-                self.model0,
-                bits=self.bits,
-                variant=8,
-                group_size=self.group_size,
-                profile_category=self.profile_category,
+            k_dim = int(x_in.shape[-1])
+            gpu_n = int(self.gpu_weight.shape[0])
+            native_hybrid_ok = (
+                self.group_size in (64, 128)
+                and gpu_n % 64 == 0
+                and k_dim % 64 == 0
+                and k_dim % self.group_size == 0
+                and self.gpu_scales is not None
+                and self.gpu_scales.dtype == x_in.dtype
             )
+            if native_hybrid_ok and self.model1 is not None:
+                out = ane_fast.ane_dual_affine_qmm_t(
+                    x_in,
+                    self.gpu_weight,
+                    self.gpu_scales,
+                    self.gpu_biases,
+                    self.model0,
+                    self.model1,
+                    bits=self.bits,
+                    variant=8,
+                    group_size=self.group_size,
+                    profile_category=self.profile_category,
+                )
+            elif native_hybrid_ok:
+                out = ane_fast.ane_affine_qmm_t(
+                    x_in,
+                    self.gpu_weight,
+                    self.gpu_scales,
+                    self.gpu_biases,
+                    self.model0,
+                    bits=self.bits,
+                    variant=8,
+                    group_size=self.group_size,
+                    profile_category=self.profile_category,
+                )
+            else:
+                gpu_suffix = mx.quantized_matmul(
+                    x_in,
+                    self.gpu_weight,
+                    self.gpu_scales,
+                    self.gpu_biases,
+                    transpose=True,
+                    group_size=self.group_size,
+                    bits=self.bits,
+                    mode="affine",
+                )
+                if (
+                    self.model1 is not None
+                    and ane_fast.ane_fw_events_available()
+                    and ane_fast.has_symbol("ane_dual_launch")
+                ):
+                    tok = ane_fast.ane_dual_launch(
+                        x_in,
+                        self.model0,
+                        self.model1,
+                        slot=0,
+                        profile_category=self.profile_category,
+                    )
+                    mx.async_eval(tok, gpu_suffix)
+                    out = ane_fast.ane_dual_consume(
+                        tok,
+                        self.model0,
+                        self.model1,
+                        slot=0,
+                        fuse_swiglu=False,
+                        profile_category=self.profile_category,
+                        gpu_suffix=gpu_suffix,
+                        output_dtype=x_in.dtype,
+                    )
+                elif self.model1 is not None:
+                    ane_out = ane_fast.ane_dual_only_t(
+                        x_in,
+                        self.model0,
+                        self.model1,
+                        fuse_swiglu=False,
+                        profile_category=self.profile_category,
+                    )
+                    out = mx.concatenate([ane_out, gpu_suffix], axis=-1)
+                else:
+                    ane_out = ane_fast.ane_only_t(
+                        x_in,
+                        self.model0,
+                        profile_category=self.profile_category,
+                    )
+                    out = mx.concatenate([ane_out, gpu_suffix], axis=-1)
         return out[:, :orig_len, :] if padded else out
 
 
@@ -1324,13 +1386,14 @@ def _compile_fused_shared_banks(
     dual_ane: bool,
     tail_padding_min_tokens: int = 0,
 ) -> tuple[dict[int, _AneFusedClampedReLU2State], int, bool]:
-    """Compile FP16-fused Dual-ANE ClampedReLU2 banks for MoE shared experts.
+    """Compile FP16-fused ClampedReLU2 banks for MoE shared experts.
 
     Splits each ``shared_experts`` hidden dimension ``H`` in half across ANE
-    instances 1 and 2 so ``y = y0 + y1`` runs completely in FP16 with zero
-    per-row INT8 re-quantization loss.
+    instances 1 and 2 on Dual-ANE Macs, or onto ``ane_instance=0`` on
+    Single-ANE Macs (e.g. M5 / M5 Pro / M5 Max), so ``y = y0 + y1`` runs
+    completely in FP16 with zero per-row INT8 re-quantization loss.
     """
-    if not dual_ane or not ane_fast.has_symbol("AneClampedReLU2BankBuilder"):
+    if not ane_fast.has_symbol("AneClampedReLU2BankBuilder"):
         return {}, 0, False
 
     eligible: list[tuple[int, ClampedReLU2FeedForward]] = []
@@ -1380,16 +1443,30 @@ def _compile_fused_shared_banks(
         out_dims.append(out_dim)
         del w1_full, w2_full, w1_0, w2_0, w1_1, w2_1
 
-    try:
-        m0_list, n0 = _compile_bank_spans(fb0, bytes0, ane_instance=1)
-        m1_list, n1 = _compile_bank_spans(fb1, bytes1, ane_instance=2)
-    except Exception as exc:
-        logger.warning(
-            "Mistral5 FP16 fused shared_experts bank compile failed (%s); "
-            "falling back to single-chunk Option 2",
-            exc,
-        )
-        return {}, 0, False
+    effective_dual = bool(dual_ane)
+    if effective_dual:
+        try:
+            m0_list, n0 = _compile_bank_spans(fb0, bytes0, ane_instance=1)
+            m1_list, n1 = _compile_bank_spans(fb1, bytes1, ane_instance=2)
+        except Exception as exc:
+            logger.info(
+                "Mistral5 FP16 fused shared_experts dual-ANE pinning unavailable (%s); "
+                "using single ANE",
+                exc,
+            )
+            effective_dual = False
+
+    if not effective_dual:
+        try:
+            m0_list, n0 = _compile_bank_spans(fb0, bytes0, ane_instance=0)
+            m1_list, n1 = _compile_bank_spans(fb1, bytes1, ane_instance=0)
+        except Exception as exc:
+            logger.warning(
+                "Mistral5 FP16 fused shared_experts bank compile failed (%s); "
+                "falling back to single-chunk Option 2",
+                exc,
+            )
+            return {}, 0, False
 
     fused_map: dict[int, _AneFusedClampedReLU2State] = {}
     for (layer_idx, ffn), m0, m1, out_dim in zip(
@@ -1576,14 +1653,9 @@ def enable_mistral5_ane_prefill(
     """Compile and attach Mistral Large 5 Option 2 / Causal Pipeline ANE banks.
 
     Returns total accelerated modules (MLP + GDP/SparseMQA layers), or ``0`` if
-    ineligible (e.g., NAX GPU, ANE unavailable, or no eligible affine layers).
+    ineligible (e.g., ANE unavailable or no eligible affine layers).
     """
     disable_mistral5_ane_prefill(model)
-
-    if is_nax_available():
-        logger.info("Mistral Large 5 ANE prefill skipped: disabled on NAX GPUs")
-        _record_status(model, sequence_length=sequence_length, nax_excluded=True)
-        return 0
 
     if not ane_fast.ane_available() or not ane_fast.ane_bank_compiler_available():
         logger.info(
@@ -1610,7 +1682,6 @@ def enable_mistral5_ane_prefill(
     use_dual = bool(dual_ane and ane_fast.has_symbol("ane_dual_affine_qmm_t"))
     want_causal = bool(
         causal_pipeline
-        and use_dual
         and gdn
         and fw_events
         and ane_fast.has_symbol("ane_dual_launch")
@@ -1646,7 +1717,7 @@ def enable_mistral5_ane_prefill(
     )
 
     causal_cfg: _Mistral5CausalPipelineConfig | None = None
-    if want_causal and effective_dual and attn_map:
+    if want_causal and attn_map:
         fused_map, fused_banks, fused_ok = _compile_fused_shared_banks(
             layers,
             sequence_length=sequence_length,

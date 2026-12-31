@@ -1763,8 +1763,7 @@
                                         </div>
                                         <button type="button"
                                                 @click="modelSettings.qwen35_ane_prefill_dual_ane = !modelSettings.qwen35_ane_prefill_dual_ane"
-                                                :disabled="modelSettings.qwen35_ane_prefill_causal_pipeline"
-                                                :class="[modelSettings.qwen35_ane_prefill_dual_ane ? 'bg-black' : 'bg-neutral-200', modelSettings.qwen35_ane_prefill_causal_pipeline ? 'opacity-40 cursor-not-allowed' : '']"
+                                                :class="modelSettings.qwen35_ane_prefill_dual_ane ? 'bg-black' : 'bg-neutral-200'"
                                                 role="switch"
                                                 :aria-checked="modelSettings.qwen35_ane_prefill_dual_ane ? 'true' : 'false'"
                                                 class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
@@ -1778,7 +1777,7 @@
                                             <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_ane_pipeline_hint') }}</p>
                                         </div>
                                         <button type="button"
-                                                @click="modelSettings.qwen35_ane_prefill_causal_pipeline = !modelSettings.qwen35_ane_prefill_causal_pipeline; if (modelSettings.qwen35_ane_prefill_causal_pipeline) { modelSettings.qwen35_ane_prefill_dual_ane = true; modelSettings.qwen35_ane_prefill_gdn = true; modelSettings.qwen35_ane_prefill_shared_fraction = 0; }"
+                                                @click="modelSettings.qwen35_ane_prefill_causal_pipeline = !modelSettings.qwen35_ane_prefill_causal_pipeline; if (modelSettings.qwen35_ane_prefill_causal_pipeline) { modelSettings.qwen35_ane_prefill_gdn = true; modelSettings.qwen35_ane_prefill_shared_fraction = 0; }"
                                                 :class="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'bg-black' : 'bg-neutral-200'"
                                                 role="switch"
                                                 :aria-checked="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'true' : 'false'"

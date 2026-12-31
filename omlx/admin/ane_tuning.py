@@ -537,7 +537,6 @@ def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Ca
             candidate.enabled
             and candidate.causal_pipeline
             and request.allow_causal_pipeline
-            and settings.qwen35_ane_prefill_dual_ane
             and settings.qwen35_ane_prefill_gdn
         )
         settings.qwen35_ane_prefill_causal_pipeline = causal_active
@@ -3248,6 +3247,13 @@ def _calibrate_mistral5_sync(
     )
     mx.eval(streams)
 
+    try:
+        from ..custom_kernels.nax import is_nax_available
+
+        nax = bool(is_nax_available())
+    except Exception:
+        nax = False
+
     effective_dual = dual_ane
     best_gdn = 0.0
     best_mlp = 0.0
@@ -3267,7 +3273,7 @@ def _calibrate_mistral5_sync(
             gpu_moe_ms = _time_mistral5_layer(moe_layer, streams, repeats=4)
             run.current += 1
             best_moe_ms = gpu_moe_ms
-            gdn_grid = (0.50, 0.75, 1.0)
+            gdn_grid = (0.25, 0.50, 1.0) if nax else (0.50, 0.75, 1.0)
             gdn_timings: list[tuple[float, float]] = [(0.0, gpu_moe_ms)]
             for frac in gdn_grid:
                 _check_calibration_cancelled(run)
@@ -3343,7 +3349,7 @@ def _calibrate_mistral5_sync(
             dense_gpu_ms = _time_mistral5_layer(dense_layer, streams, repeats=4)
             best_dense_ms = dense_gpu_ms
             run.current += 1
-            mlp_grid = (0.45, 0.55, 0.65)
+            mlp_grid = (0.20, 0.35, 0.50) if nax else (0.45, 0.55, 0.65)
             for frac in mlp_grid:
                 _check_calibration_cancelled(run)
                 run.message = f"Calibrating Dense FFN (fraction={frac:.2f})…"
@@ -3387,7 +3393,8 @@ def _calibrate_mistral5_sync(
             )
             base_sh_ms = _time_mistral5_layer(moe_layer, streams, repeats=4)
             best_sh_ms = base_sh_ms
-            for sfrac in (0.45, 0.55):
+            shared_grid = (0.25, 0.40) if nax else (0.45, 0.55)
+            for sfrac in shared_grid:
                 _check_calibration_cancelled(run)
                 run.message = f"Calibrating MoE shared experts (fraction={sfrac:.2f})…"
                 eff_dual, attached = enable_layers_for_calibration(
@@ -3462,39 +3469,6 @@ def _calibrate_mistral5_sync(
 
 
 async def _run_mistral5_tuning(run: ANETuningRun, engine_pool: Any) -> None:
-    try:
-        from ..custom_kernels.nax import is_nax_available
-
-        nax = is_nax_available()
-    except Exception:
-        nax = False
-
-    if nax:
-        reason = "Mistral Large 5 ANE prefill is disabled on NAX GPUs"
-        logger.info("ANE tuning for %s skipped: %s", run.request.model_id, reason)
-        for result in run.results:
-            result["state"] = "skipped"
-            result["error"] = reason
-        run.recommendation = {
-            "backend": "mistral5",
-            "enabled": False,
-            "dual_ane": False,
-            "causal_pipeline": False,
-            "mlp_fraction": 0.0,
-            "shared_fraction": 0.0,
-            "gdn_enabled": False,
-            "gdn_fraction": 0.0,
-            "processing_tps": None,
-            "speedup_percent": None,
-            "sequence_length": run.request.sequence_length,
-            "tail_padding_min_tokens": 0,
-        }
-        run.status = "completed"
-        run.phase = "completed"
-        run.current = run.total
-        run.message = f"{reason}; GPU-only recommended"
-        return
-
     try:
         from ..custom_kernels.quant_matmul import ane as fast
 
@@ -3609,7 +3583,6 @@ async def _run_mistral5_tuning(run: ANETuningRun, engine_pool: Any) -> None:
 
             causal_eligible = bool(
                 run.request.allow_causal_pipeline
-                and choice.dual_ane
                 and choice.gdn_enabled
                 and fast.ane_fw_events_available()
                 and fast.has_symbol("ane_dual_launch")
