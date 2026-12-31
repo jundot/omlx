@@ -115,6 +115,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "embedding_document_prompt",
         # Hardware-specific residency choice; never propagate across models.
         "qwen4_ple_ssd_offload",
+        "agnes_ngram_ssd_offload",
         "deepseek_v41_engram_ssd_offload",
         "hy4_engram_ssd_offload",
         "skip_vision_encoder",

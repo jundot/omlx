@@ -18,6 +18,12 @@ from mlx_lm.models.base import (
 )
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
+
+from .ngram_ssd import (
+    is_ple_shard_key,
+    ngram_ssd_active,
+    open_ngram_embeddings,
+)
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_lm.models.switch_layers import SwitchGLU
 
@@ -211,19 +217,22 @@ class GatedResidual(nn.Module):
 class ShardedNGramEmbedding(nn.Module):
     """PLE table kept in checkpoint-sized row shards to avoid a 100 GB join."""
 
-    def __init__(self, shard_rows: int, num_shards: int, dims: int):
+    def __init__(self, shard_rows: int, num_shards: int, dims: int, readers=None):
         super().__init__()
         self.shard_rows = shard_rows
         self.num_shards = num_shards
         self.dims = dims
+        self._disk = readers is not None
         for index in range(num_shards):
-            setattr(self, f"shard_{index}", nn.Embedding(shard_rows, dims))
+            shard = readers[index] if self._disk else nn.Embedding(shard_rows, dims)
+            setattr(self, f"shard_{index}", shard)
 
     def __call__(self, indices: mx.array) -> mx.array:
         flat = indices.reshape(-1)
         shard = flat // self.shard_rows
         local = flat - shard * self.shard_rows
-        out = mx.zeros((flat.size, self.dims), dtype=self.shard_0.weight.dtype)
+        dtype = mx.bfloat16 if self._disk else self.shard_0.weight.dtype
+        out = mx.zeros((flat.size, self.dims), dtype=dtype)
         for index in range(self.num_shards):
             values = getattr(self, f"shard_{index}")(local)
             out = mx.where((shard == index).reshape(-1, 1), values, out)
@@ -255,6 +264,7 @@ class NGramEmbedding(nn.Module):
             padded_vocab_size // args.split_ngram_parts,
             args.split_ngram_parts,
             head_dim_per_ngram,
+            readers=open_ngram_embeddings(ple_layer_index),
         )
         self.layer_multipliers = mx.array(
             _build_layer_multipliers(
@@ -850,6 +860,8 @@ class Model(nn.Module):
 
     def sanitize(self, weights):
         weights = {k: v for k, v in weights.items() if not k.startswith("mtp.")}
+        if ngram_ssd_active():
+            weights = {k: v for k, v in weights.items() if not is_ple_shard_key(k)}
         out = {}
         for k, v in weights.items():
             if k.startswith("model.language_model."):

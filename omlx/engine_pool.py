@@ -711,6 +711,15 @@ class EnginePool:
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
         if (
+            entry.config_model_type == "agnes_pro"
+            and getattr(runtime_settings, "agnes_ngram_ssd_offload", False)
+        ):
+            from .patches.agnes_3_1_pro.ngram_ssd import plan_ngram_ssd
+
+            # Discovery charges the same 5% allowance on the table payload.
+            removed = plan_ngram_ssd(entry.model_path).table_bytes
+            base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
+        if (
             entry.config_model_type in SKIP_VISION_ENCODER_MODEL_TYPES
             and entry.text_only_size
             and getattr(runtime_settings, "skip_vision_encoder", False)

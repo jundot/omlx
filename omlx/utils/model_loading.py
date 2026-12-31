@@ -862,6 +862,12 @@ def maybe_apply_pre_load_patches(
 
         if apply_agnes_3_1_pro_mlx_lm_patch():
             logger.info("Agnes 3.1 Pro mlx-lm registration applied for %s", model_name)
+        if model_settings is not None and getattr(
+            model_settings, "agnes_ngram_ssd_offload", False
+        ):
+            from ..patches.agnes_3_1_pro.ngram_ssd import begin_ngram_ssd_load
+
+            begin_ngram_ssd_load(model_name)
 
     if model_type == "step3p7":
         from ..patches.step3p7 import apply_step3p7_patch

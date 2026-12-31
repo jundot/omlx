@@ -298,3 +298,36 @@ def test_ngram_hash_helpers_match_checkpoint():
     for size in computed:
         cumulative.append(cumulative[-1] + size)
     assert cumulative[:-1] == offsets
+
+
+def test_ngram_ssd_plan_and_reader(tmp_path):
+    from omlx.patches.agnes_3_1_pro import ngram_ssd
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "agnes_pro"}))
+    shard0 = mx.arange(32, dtype=mx.bfloat16).reshape(16, 2)
+    shard1 = mx.arange(32, 64, dtype=mx.bfloat16).reshape(16, 2)
+    key0 = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    key1 = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight"
+    file0 = "model-00001-of-00002.safetensors"
+    file1 = "model-00002-of-00002.safetensors"
+    mx.save_safetensors(
+        str(tmp_path / file0), {key0: shard0}, metadata={"format": "mlx"}
+    )
+    mx.save_safetensors(
+        str(tmp_path / file1), {key1: shard1}, metadata={"format": "mlx"}
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key0: file0, key1: file1}})
+    )
+    plan = ngram_ssd.plan_ngram_ssd(tmp_path)
+    assert plan.table_bytes == shard0.nbytes + shard1.nbytes
+    assert plan.shards[1] == [(tmp_path / file0, key0), (tmp_path / file1, key1)]
+    token = ngram_ssd.begin_ngram_ssd_load(tmp_path)
+    try:
+        readers = ngram_ssd.open_ngram_embeddings(1)
+        assert len(readers) == 2
+        rows = readers[0](mx.array([3, 5]))
+        assert rows.tolist() == shard0[[3, 5]].tolist()
+    finally:
+        ngram_ssd.end_ngram_ssd_load(token)
+    assert not ngram_ssd.ngram_ssd_active()
