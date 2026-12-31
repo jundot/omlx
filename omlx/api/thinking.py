@@ -9,11 +9,13 @@ Used by reasoning models like DeepSeek R1, Qwen3/3.5, MiniMax that wrap
 their chain-of-thought reasoning in <think>...</think> tags.
 """
 
+import json
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
-from ..utils.tokenizer import is_qwen3_model
+from ..utils.tokenizer import is_gemma4_model, is_qwen3_model
 
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
@@ -38,7 +40,6 @@ def normalize_think_tags(text: str) -> str:
 # Regex for non-streaming extraction (complete text)
 _THINKING_PATTERN = re.compile(r'<think>(.*?)</think>', re.DOTALL)
 # Handle case where <think> is missing but </think> is present
-# (scheduler prepends <think>\n but the tag may be split)
 _THINKING_TAIL_PATTERN = re.compile(r'^(.*?)</think>', re.DOTALL)
 
 
@@ -104,19 +105,49 @@ def _think_end_token_ids(tokenizer) -> list[int] | None:
     return None
 
 
+_TURN_START_TAGS = (
+    "<|im_start|>",
+    "<|start_header_id|>",
+    "<start_of_turn>",
+    "<｜Assistant｜>",
+    "[/INST]",
+    "[/TOOL_RESULTS]",
+    "[/SYSTEM_PROMPT]",
+)
+
+
+def final_turn_start(tokenizer, prompt_token_ids: Sequence[int]) -> int | None:
+    """Return the index of the last chat turn marker, or None."""
+    markers = {
+        token_id
+        for token_id in (
+            _convert_token_to_id(tokenizer, tag) for tag in _TURN_START_TAGS
+        )
+        if token_id is not None
+    }
+    if not markers:
+        return None
+    for index in range(len(prompt_token_ids) - 1, -1, -1):
+        if prompt_token_ids[index] in markers:
+            return index
+    return None
+
+
 def leading_thinking_only(tokenizer) -> bool:
     """Whether the model only thinks in one block at the start of its output.
 
     MiniMax M3 wraps the reasoning of a turn in one ``<mm:think>`` block
     before the response and starts a new turn to think again, so a think tag
     later in the output is text the model wrote (code that handles such tags,
-    for example), not a reasoning boundary. Qwen3 and Qwen4 chat templates
-    put the reasoning of a turn in one leading ``<think>`` block the same way.
+    for example), not a reasoning boundary. Qwen3, Qwen4, and Gemma 4 chat
+    templates put the reasoning of a turn in one leading block the same way.
     """
     if _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG:
         return True
     name = _safe_tokenizer_attr(tokenizer, "name_or_path")
-    return isinstance(name, str) and (is_qwen3_model(name) or "qwen4" in name.lower())
+    return isinstance(name, str) and (
+        is_qwen3_model(name) or "qwen4" in name.lower() or is_gemma4_model(name)
+    )
 
 
 def prompt_opens_thinking(
@@ -154,7 +185,12 @@ def prompt_opens_thinking(
     if not prompt_ids or not think_start_id:
         return False, think_tag
 
-    last_tokens = list(prompt_ids[-3:])
+    turn_start = final_turn_start(tokenizer, prompt_ids)
+    last_tokens = (
+        list(prompt_ids[turn_start:])
+        if turn_start is not None
+        else list(prompt_ids[-3:])
+    )
     if think_start_id not in last_tokens:
         return False, think_tag
 
@@ -328,6 +364,19 @@ class ThinkingParser:
         self._close_seen: bool = False
         self._thinking_accumulated: List[str] = []
         self._content_emitted: bool = False
+        self._fed_len = 0
+        self._content_len = 0
+        self._content_resumes: list[tuple[int, int]] = []
+
+    def input_offset(self, content_offset: int) -> int:
+        """Return where the character at ``content_offset`` was in the input."""
+        index = bisect_right(
+            self._content_resumes, content_offset, key=lambda resume: resume[0]
+        )
+        if not index:
+            return content_offset
+        content_start, input_start = self._content_resumes[index - 1]
+        return input_start + content_offset - content_start
 
     def feed(self, text: str) -> Tuple[str, str]:
         """Feed a text chunk, return (thinking_delta, content_delta).
@@ -341,6 +390,7 @@ class ThinkingParser:
         if not text:
             return ("", "")
 
+        self._fed_len += len(text)
         # Prepend any buffered partial tag content
         text = self._buffer + text
         self._buffer = ""
@@ -373,13 +423,13 @@ class ThinkingParser:
 
                 # Try to match </think>
                 if remaining.startswith(_CLOSE_TAG):
-                    self._close_thinking()
                     i += _CLOSE_LEN
+                    self._close_thinking(len(content_out), len(text) - i)
                     continue
 
                 if remaining.startswith(_HY3_CLOSE_TAG):
-                    self._close_thinking()
                     i += len(_HY3_CLOSE_TAG)
+                    self._close_thinking(len(content_out), len(text) - i)
                     continue
 
                 # Check if it could be a partial tag (not enough chars yet)
@@ -414,9 +464,13 @@ class ThinkingParser:
             self._thinking_accumulated.append(thinking_delta)
         if content_delta:
             self._content_emitted = True
+            self._content_len += len(content_delta)
         return (thinking_delta, content_delta)
 
-    def _close_thinking(self) -> None:
+    def _close_thinking(self, content_out_len: int, text_left: int) -> None:
+        self._content_resumes.append(
+            (self._content_len + content_out_len, self._fed_len - text_left)
+        )
         self._in_thinking = False
         self._close_seen = True
         if self._leading_only:
@@ -489,6 +543,80 @@ class ThinkingParser:
         return False
 
 
+_BYTE_FALLBACK_PIECE = re.compile(r"(?:<0x[0-9A-Fa-f]{2}>)+")
+_BYTE_FALLBACK_BYTE = re.compile(r"<0x([0-9A-Fa-f]{2})>")
+
+
+def _decoder_is_byte_level(state: dict) -> bool:
+    return state["type"] == "ByteLevel" or any(
+        _decoder_is_byte_level(item) for item in state.get("decoders", ())
+    )
+
+
+def _tokenizer_byte_decoder(tokenizer) -> dict[str, int] | None:
+    from mlx_lm.tokenizer_utils import _byte_decoder
+
+    byte_decoder = _safe_tokenizer_attr(tokenizer, "byte_decoder")
+    if isinstance(byte_decoder, dict) and byte_decoder:
+        return byte_decoder
+    backend = _safe_tokenizer_attr(tokenizer, "backend_tokenizer")
+    decoder = _safe_tokenizer_attr(backend, "decoder")
+    getstate = _safe_tokenizer_attr(decoder, "__getstate__")
+    try:
+        state = json.loads(getstate())
+    except Exception:
+        return None
+    return _byte_decoder() if _decoder_is_byte_level(state) else None
+
+
+class BudgetTokenPieces:
+    """Token id -> piece lookup for the thinking budget's UTF-8 wait.
+
+    Returns raw ``bytes`` for SentencePiece ``<0xNN>`` pieces and byte-level
+    BPE pieces, and text for everything else, added tokens included.
+    """
+
+    def __init__(self, tokenizer):
+        self._tokenizer = tokenizer
+        self._byte_decoder = _tokenizer_byte_decoder(tokenizer)
+        added = _safe_tokenizer_attr(tokenizer, "added_tokens_decoder")
+        self._added_ids = frozenset(added) if isinstance(added, dict) else frozenset()
+
+    def _piece_to_bytes(self, token: str, token_id: int) -> bytes | None:
+        if _BYTE_FALLBACK_PIECE.fullmatch(token) is not None:
+            return bytes(
+                int(match.group(1), 16)
+                for match in _BYTE_FALLBACK_BYTE.finditer(token)
+            )
+        if self._byte_decoder and token and token_id not in self._added_ids:
+            try:
+                return bytes(self._byte_decoder[char] for char in token)
+            except (KeyError, TypeError, ValueError):
+                pass
+        return None
+
+    def __call__(self, token_id: int) -> str | bytes | None:
+        try:
+            token = self._tokenizer.convert_ids_to_tokens(token_id)
+            if isinstance(token, bytes):
+                return token
+            if isinstance(token, str):
+                byte_piece = self._piece_to_bytes(token, token_id)
+                return byte_piece if byte_piece is not None else token
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+
+        try:
+            return self._tokenizer.decode([token_id], skip_special_tokens=False)
+        except TypeError:
+            try:
+                return self._tokenizer.decode([token_id])
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+
 class ThinkingBudgetProcessor:
     """Logits processor that enforces a thinking token budget.
 
@@ -502,16 +630,16 @@ class ThinkingBudgetProcessor:
     Args:
         think_end_token_ids: Token ID(s) for the close-think tag.
         budget: Maximum number of thinking tokens before forcing close.
-        think_start_token_id: Token ID for the open-think tag (re-entry detection).
+        think_start_token_ids: Token ID(s) for the open-think tag (re-entry detection).
         start_in_thinking: False when the model, not the prompt, opens
-            thinking. Counting then starts at ``think_start_token_id``.
+            thinking. Counting then starts after ``think_start_token_ids``.
     """
 
     def __init__(
         self,
         think_end_token_ids: List[int],
         budget: int,
-        think_start_token_id: Optional[int] = None,
+        think_start_token_ids: Optional[List[int]] = None,
         leading_token_ids: Optional[List[int]] = None,
         trailing_token_ids: Optional[List[int]] = None,
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
@@ -525,7 +653,7 @@ class ThinkingBudgetProcessor:
             + (trailing_token_ids or [])
         )
         self._budget = budget
-        self._think_start_id = think_start_token_id
+        self._think_start_ids = think_start_token_ids or []
         self._token_to_piece = token_to_piece
 
         # State
@@ -538,11 +666,16 @@ class ThinkingBudgetProcessor:
         self._first_call: bool = True
         # Sliding window for multi-token end detection
         self._recent_tokens: List[int] = []
+        self._recent_start_tokens: List[int] = []
         self._last_token_utf8_complete: bool = True
         self._pending_utf8: bytes = b""
 
     def __call__(self, tokens, logits):
         """mlx-lm logits processor: (tokens, logits) -> logits."""
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            self._accepted_up_to = len(tokens)
+            return logits
+
         import mlx.core as mx
 
         # In new mlx-lm API, tokens is the full history list.
@@ -585,7 +718,7 @@ class ThinkingBudgetProcessor:
         self._last_token_utf8_complete = self._is_utf8_complete(token_id)
 
         if self._done:
-            if self._think_start_id and token_id == self._think_start_id:
+            if self._completes_think_start(token_id):
                 self._in_thinking = True
                 self._done = False
                 self._thinking_tokens = 0
@@ -624,11 +757,19 @@ class ThinkingBudgetProcessor:
             return
 
         # Detect re-entry into thinking (rare but possible)
-        if not self._in_thinking and self._think_start_id and token_id == self._think_start_id:
+        if not self._in_thinking and self._completes_think_start(token_id):
             self._in_thinking = True
             self._done = False
             self._thinking_tokens = 0
             self._recent_tokens = []
+
+    def _completes_think_start(self, token_id: int) -> bool:
+        if not self._think_start_ids:
+            return False
+        self._recent_start_tokens.append(token_id)
+        if len(self._recent_start_tokens) > len(self._think_start_ids):
+            self._recent_start_tokens.pop(0)
+        return self._recent_start_tokens == self._think_start_ids
 
     def _is_utf8_complete(self, token_id: int) -> bool:
         """Best-effort UTF-8 boundary check for accepted token bytes."""
@@ -682,6 +823,7 @@ class ThinkingBudgetProcessor:
         "_done",
         "_first_call",
         "_recent_tokens",
+        "_recent_start_tokens",
         "_last_token_utf8_complete",
         "_pending_utf8",
         "_accepted_up_to",
@@ -716,6 +858,8 @@ class ThinkingBudgetProcessor:
         """Whether the next ``positions`` calls leave every logit unchanged."""
         if self._forcing or self._waiting_utf8:
             return False
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            return True
         if self._done:
             # A re-entry into thinking restarts the count at zero.
             return positions < self._budget

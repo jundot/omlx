@@ -355,7 +355,11 @@ def _verify_qmm_may_route(g5_lang: Any, attn: Any, inputs: mx.array) -> bool:
     A row-exact verify keeps the fused step, whose grouped projections then
     run every row with its decode step's arithmetic.
     """
-    if getattr(attn, "_fused_ready", False) or g5_lang._row_exact_armed():
+    if (
+        getattr(attn, "_fused_ready", False)
+        or getattr(attn, "_trellis_in", None) is not None
+        or g5_lang._row_exact_armed()
+    ):
         return False
     return g5_lang.verify_qmm_routed(inputs.shape[0] * inputs.shape[1])
 
@@ -535,11 +539,10 @@ def _patch_language_model(g5_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
+        if self._omlx_mtp_decode_enabled:
             # A list (not a submodule attr) so weight paths are mtp.<i>.*,
             # matching how glm_moe_dsa binds its head.
             self.mtp = [g5_lang.Glm5NextMTPBlock(args) for _ in range(n_mtp)]
-        if self._omlx_mtp_decode_enabled:
             self._omlx_mtp_chain = True
             # PoolingCache stashes its undo log only for updates of 8 rows or
             # fewer, and a depth-k chain verifies k+1 rows, so at the admin

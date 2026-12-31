@@ -8,8 +8,9 @@ Two on-disk formats are read:
 - Hugging Face PEFT: adapter_config.json (peft_type LORA) + adapter_model.safetensors
 - mlx-lm / mlx-vlm: adapter_config.json with lora_parameters + adapters.safetensors
 
-Only projections inside the decoder layers can be targeted. Embeddings, the
-LM head, vision towers and MoE experts are refused with a reason.
+Only projections inside the decoder layers can be targeted, plus the untied
+LM head of Qwen4 models. Embeddings, vision towers and MoE experts are refused
+with a reason.
 """
 
 from __future__ import annotations
@@ -28,8 +29,18 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from .model_settings import is_qwen4_exp_model_type
 from .oqh import runtime as oqh_runtime
 from .patches.inkling2.model import Inkling2Attention
+from .patches.mistral_large5.config import blocks_of_sublayers
+from .patches.mistral_large5.gdp import MistralGDPAttention
+from .patches.mistral_large5.release import (
+    FUSED_PART,
+    GDP_FUSIONS,
+    MQA_FUSIONS,
+    rename,
+)
+from .patches.qwen35_verify_qmm import is_row_exact_armed
 
 CONFIG_FILE = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -40,8 +51,12 @@ _PEFT_KEY = re.compile(
 )
 _MLX_KEY = re.compile(r"^(.+)\.lora_([ab])$")
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
+_LM_HEAD = re.compile(r"^(?:language_model\.)?lm_head$")
 # Containers whose "layers.N" is not the language-model decoder stack.
 _NON_DECODER = re.compile(r"vision|visual|audio|image|encoder|projector|mtp")
+
+# mlx: rank 1 and rank 256 batches take another gemv kernel than a single row.
+_BATCHED_GEMV_MAX_RANK = 128
 
 # PEFT options that change the forward beyond base(x) + scale * B(A(x)).
 _PEFT_UNSUPPORTED = {
@@ -62,6 +77,7 @@ _RESIDUAL_INITS = ("pissa", "olora", "corda")
 # Router and expert projections: decode paths read their weights directly.
 _MOE_PROJECTIONS = ("gate", "router", "shared_expert_gate")
 _MAX_HEADER = 100 << 20
+_NO_HEAD_ADAPTER = "this model does not take LM head adapters"
 
 
 class AdapterError(ValueError):
@@ -132,10 +148,37 @@ class LoRALinear(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
-        y = self.base(x)
+        return self.add_delta(x, self.base(x))
+
+    def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
+        if x.ndim > 1 and x.shape[-2] > 1 and is_row_exact_armed():
+            return self._add_row_deltas(x, y)
         # One kernel for the up-projection and the add: decode is launch-bound.
         out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
+
+    def _add_row_deltas(self, x: mx.array, y: mx.array) -> mx.array:
+        one_request = x.size == x.shape[-2] * x.shape[-1]
+        if one_request and 1 < self.lora_a.shape[0] <= _BATCHED_GEMV_MAX_RANK:
+            # mlx: a batch of matrix-vector products keeps the bits of one-row matmuls.
+            up = self.lora_a @ x[..., None]
+            out = mx.addmm(y[..., None], self.lora_b.T, up).squeeze(-1)
+            return out if out.dtype == y.dtype else out.astype(y.dtype)
+        rows = range(x.shape[-2])
+        return mx.concatenate(
+            [self.add_delta(x[..., i : i + 1, :], y[..., i : i + 1, :]) for i in rows],
+            axis=-2,
+        )
+
+
+def lora_base(module: nn.Module) -> nn.Module:
+    """The projection a LoRA wrapper wraps, else ``module`` itself."""
+    return module.base if isinstance(module, LoRALinear) else module
+
+
+def lora_add(module: nn.Module, x: mx.array, y: mx.array) -> mx.array:
+    """``y = lora_base(module)(x)`` plus ``module``'s adapter term, if it has one."""
+    return module.add_delta(x, y) if isinstance(module, LoRALinear) else y
 
 
 def is_adapter_dir(path: Path) -> bool:
@@ -227,7 +270,9 @@ def _b_out_rank(spec: _Spec, shape) -> tuple[int, int]:
     return (shape[0], shape[1]) if spec.format == "peft" else (shape[1], shape[0])
 
 
-def _decoder_location(module_path: str) -> tuple[int, str] | None:
+def _location(module_path: str) -> tuple[int | None, str] | None:
+    if _LM_HEAD.match(module_path):
+        return None, "lm_head"
     match = _LAYER.search(module_path)
     if match is None or _NON_DECODER.search(module_path[: match.start()]):
         return None
@@ -259,12 +304,12 @@ def _pairs(spec: _Spec, shapes: dict[str, Any]) -> dict[str, dict[str, Any]]:
             raise AdapterError(f"{module_path} is missing its LoRA A or B tensor")
         if _a_in_rank(spec, pair["a"][1])[1] != _b_out_rank(spec, pair["b"][1])[1]:
             raise AdapterError(f"{module_path} has LoRA A and B of different ranks")
-        if _decoder_location(module_path) is None:
+        if _location(module_path) is None:
             outside.append(module_path)
     if outside:
         raise AdapterError(
-            "only projections inside the decoder layers can be adapted; "
-            f"the adapter also targets {outside[0]}"
+            "only the LM head and projections inside the decoder layers can be "
+            f"adapted; the adapter also targets {outside[0]}"
         )
     return pairs
 
@@ -289,9 +334,10 @@ def read_adapter_info(path: str | Path) -> AdapterInfo | None:
         for module_path, pair in pairs.items():
             in_dims, r = _a_in_rank(spec, pair["a"][1])
             out_dims, _ = _b_out_rank(spec, pair["b"][1])
-            layer, name = _decoder_location(module_path)
+            layer, name = _location(module_path)
             rank = max(rank, r)
-            num_layers = max(num_layers, layer + 1)
+            if layer is not None:
+                num_layers = max(num_layers, layer + 1)
             targets.add(name.removesuffix(".linear").rsplit(".", 1)[-1])
             dims.update((in_dims, out_dims))
             resident += 2 * r * (in_dims + out_dims)
@@ -345,6 +391,8 @@ def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
     hidden = text.get("hidden_size")
     if not isinstance(layers, int) or not isinstance(hidden, int):
         return "the model config does not describe decoder layers"
+    if sublayers := text.get("hybrid_layer_pattern"):
+        layers = len(sublayers)
     if info.num_layers > layers:
         return (
             f"the adapter targets {info.num_layers} decoder layers; "
@@ -352,6 +400,11 @@ def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
         )
     if hidden not in info.dims:
         return f"no adapted projection reads or writes the model width {hidden}"
+    if "lm_head" in info.targets:
+        if not is_qwen4_exp_model_type(model_config.get("model_type")):
+            return _NO_HEAD_ADAPTER
+        if text.get("tie_word_embeddings"):
+            return "the model reuses its embeddings as the LM head"
     return None
 
 
@@ -368,10 +421,13 @@ def _scale_for(spec: _Spec, module_path: str, rank: int) -> float:
     return alpha / denominator
 
 
-def _decoder_layers(model: nn.Module) -> list[nn.Module]:
+def _language_model(model: nn.Module) -> nn.Module:
     language_model = getattr(model, "language_model", None)
-    owner = model if language_model is None else language_model
-    layers = getattr(owner, "layers", None)
+    return model if language_model is None else language_model
+
+
+def _decoder_layers(model: nn.Module) -> list[nn.Module]:
+    layers = getattr(_language_model(model), "layers", None)
     if not isinstance(layers, (list, tuple)) or not layers:
         raise AdapterError("this model does not expose its decoder layers")
     return list(layers)
@@ -440,32 +496,120 @@ def fingerprint(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def apply_adapter(model: nn.Module, path: str | Path) -> int:
-    """Wrap the projections the adapter targets; return how many were wrapped.
+def _updates(
+    spec: _Spec, weights: dict[str, mx.array], pairs: dict[str, dict[str, Any]]
+) -> dict[str, tuple[mx.array, mx.array]]:
+    updates = {}
+    for module_path, pair in pairs.items():
+        a, b = weights[pair["a"][0]], weights[pair["b"][0]]
+        if spec.format == "peft":
+            b = b.T
+        else:
+            a = a.T
+        updates[module_path] = a, b * _scale_for(spec, module_path, a.shape[0])
+    return updates
 
-    Every target is checked before any module is replaced, so a refused
-    adapter leaves the model unchanged.
-    """
-    path = Path(path).expanduser()
+
+def _mistral_part_widths(attn: nn.Module) -> dict[str, int]:
+    if isinstance(attn, MistralGDPAttention):
+        return {
+            "wq": attn.q_dim,
+            "wk": attn.k_dim,
+            "wv": attn.v_dim,
+            "wo_gate": attn.output_dim,
+            "w_decay": attn.num_v_heads,
+            "w_beta": attn.num_v_heads * attn.num_householder,
+        }
+    return {"wq": attn.q_size, "wk": attn.k_size, "wv": attn.v_size}
+
+
+def _from_mistral_release(
+    updates: dict[str, tuple[mx.array, mx.array]], language_model: nn.Module
+) -> dict[str, tuple[mx.array, mx.array]]:
+    blocks = blocks_of_sublayers(language_model.config.hybrid_layer_pattern)
+    runtime = {}
+    fused: dict[int, dict[str, tuple[mx.array, mx.array]]] = {}
+    for module_path, update in updates.items():
+        index, name = _location(module_path)
+        if index is None or name.startswith(("self_attn.", "mlp.")):
+            runtime[module_path] = update
+            continue
+        if index >= len(blocks):
+            raise AdapterError(
+                f"the adapter targets sublayer {index}; the model has {len(blocks)}"
+            )
+        block = blocks[index]
+        if part := FUSED_PART.fullmatch(f"{name}.weight"):
+            fused.setdefault(block, {})[part[1]] = update
+            continue
+        try:
+            name = rename(f"{name}.weight").removesuffix(".weight")
+        except ValueError as e:
+            raise AdapterError(str(e)) from e
+        runtime[f"layers.{block}.{name}"] = update
+
+    for block, parts in fused.items():
+        attn = language_model.layers[block].self_attn
+        widths = _mistral_part_widths(attn)
+        for name, (a, b) in parts.items():
+            dims = attn.hidden_size, widths.get(name)
+            if dims != (a.shape[1], b.shape[1]):
+                raise AdapterError(
+                    f"attention.{name} of block {block} is {dims[0]} -> {dims[1]}; "
+                    f"the adapter expects {a.shape[1]} -> {b.shape[1]}"
+                )
+        gdp = isinstance(attn, MistralGDPAttention)
+        for projection, names in GDP_FUSIONS if gdp else MQA_FUSIONS:
+            present = [name for name in names if name in parts]
+            if not present:
+                continue
+            a = mx.concatenate([parts[name][0] for name in present])
+            b = mx.zeros((a.shape[0], sum(widths[name] for name in names)), a.dtype)
+            row = column = 0
+            for name in names:
+                if name in parts:
+                    part = parts[name][1]
+                    rows = slice(row, row + part.shape[0])
+                    b[rows, column : column + widths[name]] = part
+                    row = rows.stop
+                column += widths[name]
+            runtime[f"layers.{block}.self_attn.{projection}"] = a, b
+    return runtime
+
+
+def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
     if not path.is_dir():
         raise AdapterError(f"LoRA adapter folder not found: {path}")
     spec = _read_spec(path)
-    weights = mx.load(str(spec.weights))
+    # mlx: load raises RuntimeError for a truncated or corrupt safetensors file.
+    try:
+        weights = mx.load(str(spec.weights))
+    except RuntimeError as e:
+        raise AdapterError(f"Cannot read {spec.weights.name}: {e}") from e
     pairs = _pairs(spec, {key: list(value.shape) for key, value in weights.items()})
     layers = _decoder_layers(model)
+    updates = _updates(spec, weights, pairs)
+    language_model = _language_model(model)
+    if getattr(language_model, "model_type", None) == "mistral_large5":
+        updates = _from_mistral_release(updates, language_model)
 
     plan = []
     sidecars = []
-    for module_path, pair in pairs.items():
-        index, name = _decoder_location(module_path)
-        if index >= len(layers):
+    for module_path, (a, b) in updates.items():
+        index, name = _location(module_path)
+        if index is not None and index >= len(layers):
             raise AdapterError(
                 f"the adapter targets layer {index}; the model has {len(layers)}"
             )
+        parent = language_model if index is None else layers[index]
+        if index is None and not is_qwen4_exp_model_type(
+            getattr(parent, "model_type", None)
+        ):
+            raise AdapterError(_NO_HEAD_ADAPTER)
         inkling = None
         segment = None
         if name.startswith("self_attn.") and name.endswith(".linear"):
-            attn = getattr(layers[index], "attn", None)
+            attn = getattr(parent, "attn", None)
             segment = name[len("self_attn.") : -len(".linear")]
             if (
                 isinstance(attn, Inkling2Attention)
@@ -480,13 +624,7 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
                 raise AdapterError(f"{name} already has an adapter")
             base = inkling.in_proj if inkling.sliding else getattr(inkling, segment)
         else:
-            base = _target(layers[index], target)
-        # A as [rank, in] and B as [rank, out], whatever the file stores.
-        a, b = weights[pair["a"][0]], weights[pair["b"][0]]
-        if spec.format == "peft":
-            b = b.T
-        else:
-            a = a.T
+            base = _target(parent, target)
         dtype = _activation_dtype(base)
         dims = _linear_dims(base) or (
             a.shape[1],
@@ -499,16 +637,15 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
                 dims = (dims[0], inkling.dkv)
         if dims != (a.shape[1], b.shape[1]):
             raise AdapterError(
-                f"layers.{index}.{name} is {dims[0]} -> {dims[1]}; the adapter "
+                f"{module_path} is {dims[0]} -> {dims[1]}; the adapter "
                 f"expects {a.shape[1]} -> {b.shape[1]}"
             )
-        scale = _scale_for(spec, module_path, a.shape[0])
         a = mx.contiguous(a.astype(dtype))
-        b = mx.contiguous((b * scale).astype(dtype))
+        b = mx.contiguous(b.astype(dtype))
         if sidecar:
-            sidecars.append((layers[index], inkling, segment, a, b))
+            sidecars.append((parent, inkling, segment, a, b))
         else:
-            plan.append((layers[index], target, base, a, b))
+            plan.append((parent, target, base, a, b))
 
     for layer, attn, *_ in sidecars:
         if attn.sliding and (
@@ -521,7 +658,17 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             raise AdapterError(
                 "cannot combine an Inkling attention sidecar with a wrapped in_proj"
             )
+    return plan, sidecars
 
+
+def apply_adapter(model: nn.Module, path: str | Path) -> int:
+    """Wrap the projections the adapter targets; return how many were wrapped.
+
+    Every target is checked before any module is replaced, so a refused
+    adapter leaves the model unchanged.
+    """
+    path = Path(path).expanduser()
+    plan, sidecars = _plan_adapter(model, path)
     signature = fingerprint(path)
     for _, attn, segment, a, b in sidecars:
         setattr(attn, "lora_" + segment, InklingLoRASegment(a, b))
@@ -529,9 +676,132 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     for layer, name, base, a, b in plan:
         wrapped = LoRALinear(base, a, b)
         # Plain attribute: read by the SSD cache numerics revision.
-        object.__setattr__(wrapped, "_omlx_lora_signature", signature)
+        if name != "lm_head":
+            object.__setattr__(wrapped, "_omlx_lora_signature", signature)
         layer.update_modules(tree_unflatten([(name, wrapped)]))
     # oQh fused MLPs call matmul_rotated on their projections, which a wrapper lacks.
     oqh_runtime.release_wrapped(model)
     mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
     return len(plan) + len(sidecars)
+
+
+_KIMI_STATE = ("_step", "_attn_res_w_eff", "_mlp_res_w_eff", "_output_res_w_eff")
+
+
+def _holds(module: nn.Module, name: str) -> bool:
+    return name in module or name in module.__dict__
+
+
+class AdapterSwitch:
+    """Exchanges the projections that several loaded adapters change.
+
+    A base request runs the original modules and an adapter request the modules
+    ``apply_adapter`` would install, so no request pays for another's adapter.
+    The first ``select`` wraps the projections the load-time packers left, so a
+    base request keeps their speed.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        paths: list[str],
+        updates: list[tuple[nn.Module, str, dict[str, tuple[mx.array, mx.array]]]],
+        segments: list[tuple[nn.Module, str, dict[str, nn.Module]]],
+    ):
+        self.paths = paths
+        self._updates = updates
+        self._linears: list[tuple[nn.Module, str, nn.Module, dict]] = []
+        self._segments = segments
+        self._model = model
+        self._selected: str | None = ""
+        self._derived: list[nn.Module] = []
+        self._released: list[tuple[nn.Module, type]] = []
+
+    def __len__(self) -> int:
+        return len(self._updates) + len(self._segments)
+
+    def _wrap_loaded_projections(self) -> None:
+        targets = {id(attn) for attn, *_ in self._segments}
+        for layer, name, pairs in self._updates:
+            base = _target(layer, name)
+            targets.add(id(base))
+            wrapped = {path: LoRALinear(base, a, b) for path, (a, b) in pairs.items()}
+            self._linears.append((layer, name, base, wrapped))
+        self._derived = [
+            module
+            for module in self._model.modules()
+            if (
+                hasattr(module, "reset_projection_state")
+                or any(_holds(module, name) for name in _KIMI_STATE)
+            )
+            and any(id(child) in targets for child in module.modules())
+        ]
+
+    def select(self, adapter: str | None) -> None:
+        """Run ``adapter`` from the next forward on; None: the base model."""
+        if adapter == self._selected:
+            return
+        if adapter is not None and adapter not in self.paths:
+            raise AdapterError(f"LoRA adapter {adapter} is not loaded in this model")
+        if self._selected == "":
+            self._wrap_loaded_projections()
+        for module, fused in self._released:
+            module.__class__ = fused
+        for layer, name, base, wrapped in self._linears:
+            module = wrapped.get(adapter, base)
+            layer.update_modules(tree_unflatten([(name, module)]))
+        for attn, name, wrapped in self._segments:
+            setattr(attn, name, wrapped.get(adapter))
+        self._released = oqh_runtime.release_wrapped(self._model)
+        for module in self._derived:
+            if hasattr(module, "reset_projection_state"):
+                module.reset_projection_state()
+            for state in _KIMI_STATE:
+                if _holds(module, state):
+                    setattr(module, state, None)
+        self._selected = adapter
+
+
+def apply_adapter_set(
+    model: nn.Module, paths: list[str | None]
+) -> tuple[AdapterSwitch, dict[str, str]]:
+    """Load every adapter in ``paths`` and return the switch between them.
+
+    None in ``paths`` is the base model alone. An adapter that cannot be applied
+    is left out; the second value says, by path, why it was refused.
+    """
+    errors: dict[str, str] = {}
+    signatures: list[tuple[str, str]] = []
+    owners: list[nn.Module] = []
+    updates: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
+    segments: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
+    for path in filter(None, paths):
+        try:
+            plan, sidecars = _plan_adapter(model, Path(path).expanduser())
+            signatures.append((path, fingerprint(path)))
+        except AdapterError as e:
+            errors[path] = str(e)
+            continue
+        for layer, name, _, a, b in plan:
+            entry = updates.setdefault((id(layer), name), (layer, name, {}))
+            entry[2][path] = (a, b)
+            if name != "lm_head":
+                owners.append(layer)
+        for _, attn, segment, a, b in sidecars:
+            entry = segments.setdefault(
+                (id(attn), segment), (attn, "lora_" + segment, {})
+            )
+            entry[2][path] = InklingLoRASegment(a, b)
+            owners.append(attn)
+        mx.eval([entry[3:] for entry in plan + sidecars])
+
+    signature = hashlib.blake2b(json.dumps(signatures).encode(), digest_size=8)
+    for owner in owners:
+        object.__setattr__(owner, "_omlx_lora_signature", signature.hexdigest())
+    switch = AdapterSwitch(
+        model,
+        [path for path, _ in signatures],
+        list(updates.values()),
+        list(segments.values()),
+    )
+    return switch, errors

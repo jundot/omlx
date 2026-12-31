@@ -48,6 +48,8 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
+import mlx.core as mx
+
 from ...prefill.packed import PackedBatch, packed_batch_of
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,7 @@ class _PrimeCtx:
     # Head-input hidden of the newest seen token, (1, 1, ..., H) — pairs
     # with the first token of the next chunk (or main_tok at activation).
     pending_hidden: Optional[Any] = None
+    pending_rope_deltas: Optional[Any] = None
     # Folded (hidden, next_token) pairs == head-cache offset.
     folded: int = 0
     # Anchor cache offset observed after the last captured forward. The next
@@ -125,6 +128,7 @@ class _PrimePlan:
     extra_keys: Optional[tuple[Any, ...]] = None
     extra_key_token_start: Optional[int] = None
     extra_key_ranges: Optional[list[tuple[int, tuple[Any, ...]]]] = None
+    decode_boundary: int = 0
 
 
 @dataclass
@@ -134,6 +138,10 @@ class _MtpPrefixSnapshot:
     boundary_tokens: int
     mtp_cache: List[Any]
     pending_hidden: Any
+    head_len: int
+
+
+_history_target = threading.local()
 
 
 @dataclass
@@ -142,6 +150,7 @@ class _MtpBoundaryCandidate:
 
     boundary_tokens: int
     pending_hidden: Any
+    head_len: int
     # Head copy at C-1, kept only for pooled heads.
     mtp_cache: list[Any] | None = None
 
@@ -299,7 +308,7 @@ def _eligible_host(model: Any) -> Any | None:
     return None
 
 
-def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
+def _clone_mtp_cache(cache: List[Any], target: int) -> List[Any]:
     """Detach an MTP cache so later decode writes cannot mutate a snapshot."""
     import copy
 
@@ -311,6 +320,9 @@ def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
         subs = getattr(entry, "caches", None)
         if subs is not None:
             return type(entry)(*[clone_one(sub) for sub in subs])
+        clone_prefix = getattr(entry, "_omlx_clone_prefix", None)
+        if clone_prefix is not None and 0 < target <= entry.offset:
+            return clone_prefix(target)
         clone = copy.copy(entry)
         for attr, value in vars(entry).items():
             if isinstance(value, mx.array):
@@ -349,7 +361,7 @@ def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
     """Return a detached, exactly trimmed MTP cache or fail closed."""
     if target < 0 or not cache:
         return None
-    cloned = _clone_mtp_cache(cache)
+    cloned = _clone_mtp_cache(cache, target)
     saw_offset = False
     for entry in _flat_cache_entries(cloned):
         if (
@@ -375,6 +387,15 @@ def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
     return cloned if saw_offset else None
 
 
+def _head_cache_arrays(cache: list[Any]) -> list[Any]:
+    arrays = []
+    for entry in _flat_cache_entries(cache):
+        for value in vars(entry).values():
+            members = value if isinstance(value, tuple) else (value,)
+            arrays.extend(x for x in members if isinstance(x, mx.array))
+    return arrays
+
+
 def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
     """Arrays that must be materialized to sever the live prefill graph."""
     import mlx.core as mx
@@ -382,10 +403,7 @@ def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
     arrays: list[Any] = []
     if isinstance(snapshot.pending_hidden, mx.array):
         arrays.append(snapshot.pending_hidden)
-    for entry in _flat_cache_entries(snapshot.mtp_cache):
-        for value in vars(entry).values():
-            if isinstance(value, mx.array):
-                arrays.append(value)
+    arrays.extend(_head_cache_arrays(snapshot.mtp_cache))
     return arrays
 
 
@@ -487,6 +505,26 @@ def owned_capture(host, capture):
     capture()
     if state.active in state.requests:
         state.requests[state.active] = _slot(host)
+
+
+def owned_capture_for_request(host, request_id, capture):
+    """Run ``capture()`` on ``request_id``'s priming slot during packed prefill."""
+    _, state = _owned(host)
+    if state is None:
+        return
+    record = state.requests.get(request_id)
+    if record is None:
+        return
+    previous = _slot(host)
+    prev_active = state.active
+    try:
+        state.active = request_id
+        _restore_slot(host, record)
+        capture()
+        state.requests[request_id] = _slot(host)
+    finally:
+        state.active = prev_active
+        _restore_slot(host, previous)
 
 
 def bind_uid(model, request_id, uid):
@@ -677,9 +715,8 @@ def _prepare_prefix_context(
     if snapshot.boundary_tokens != cached_tokens or cached_tokens < 2:
         return False
 
-    target_offset = cached_tokens - 1
     try:
-        restored_cache = _cache_at_offset(snapshot.mtp_cache, target_offset)
+        restored_cache = _cache_at_offset(snapshot.mtp_cache, snapshot.head_len)
         if restored_cache is None or snapshot.pending_hidden is None:
             return False
 
@@ -692,7 +729,7 @@ def _prepare_prefix_context(
     ctx = _PrimeCtx(
         mtp_cache=restored_cache,
         pending_hidden=pending_hidden,
-        folded=target_offset,
+        folded=snapshot.head_len,
         expected_offset=cached_tokens,
         request_id=request_id,
         prompt_tokens=tokens,
@@ -765,7 +802,8 @@ def _capture_boundary_candidate(
     # A backbone boundary at C tokens needs MTP pairs through C-1 and keeps
     # hidden(token[C-1]) pending for the next token.  ``normed`` spans
     # [seq_start, seq_end), so the boundary row is available without replay.
-    if boundary <= 1 or ctx.folded < boundary - 1:
+    head_len = boundary - seq_end + ctx.folded
+    if boundary <= 1 or head_len < 1 or head_len > boundary - 1:
         return
     row = boundary - seq_start - 1
     if row < 0 or row >= int(normed.shape[1]):
@@ -777,6 +815,8 @@ def _capture_boundary_candidate(
         if any(_pooled(e) for e in _flat_cache_entries(ctx.mtp_cache)):
             # A pooled head cannot rewind to C-1 after the seam, so copy it
             # now or keep the previous candidate.
+            if head_len != boundary - 1:
+                return
             head = _cache_at_offset(ctx.mtp_cache, boundary - 1)
             if head is None:
                 return
@@ -784,6 +824,7 @@ def _capture_boundary_candidate(
             boundary_tokens=boundary,
             pending_hidden=normed[:, row : row + 1] + 0,
             mtp_cache=head,
+            head_len=head_len,
         )
         mx.async_eval(
             [candidate.pending_hidden] if head is None else _snapshot_arrays(candidate)
@@ -807,7 +848,7 @@ def _publish_boundary_candidate(
         return
     try:
         snapshot_cache = candidate.mtp_cache or _cache_at_offset(
-            ctx.mtp_cache, candidate.boundary_tokens - 1
+            ctx.mtp_cache, candidate.head_len
         )
         if snapshot_cache is None:
             return
@@ -815,6 +856,7 @@ def _publish_boundary_candidate(
             boundary_tokens=candidate.boundary_tokens,
             mtp_cache=snapshot_cache,
             pending_hidden=candidate.pending_hidden,
+            head_len=candidate.head_len,
         )
         arrays = _snapshot_arrays(snapshot)
         if arrays:
@@ -874,7 +916,7 @@ def _capture_packed(host, inputs, normed, batch: PackedBatch) -> None:
         _restore_slot(host, previous)
 
 
-def maybe_capture(host, inputs, normed, cache):
+def maybe_capture(host, inputs, normed, cache, rope_deltas=None):
     if _suppressed():
         return
     batch = packed_batch_of(cache)
@@ -937,7 +979,7 @@ def maybe_capture(host, inputs, normed, cache):
         if prefill is not None:
             prefill["consumed"] += count
         return
-    _capture_single(host, inputs, normed, cache)
+    _capture_single(host, inputs, normed, cache, rope_deltas)
     if state is not None:
         plan = _find_plan(host)
         if plan is not None and plan.request_id in state.requests:
@@ -982,10 +1024,12 @@ def retain_batch_head_history(batch, owner):
             expected_offset=offset,
             deferred_pairs=[],
         )
-        registry.uids[uid] = (ctx, None)
+        registry.uids[uid] = (ctx, state.history_target)
 
 
-def retain_parked_head_history(model, uid, mtp_cache, folded, pending_hidden, cache):
+def retain_parked_head_history(
+    model, uid, mtp_cache, folded, pending_hidden, cache, plan
+):
     """Keep a parked singleton's committed head history for its re-entry probe.
 
     ``pending_hidden`` is the head input of the token the park handoff just
@@ -1002,7 +1046,7 @@ def retain_parked_head_history(model, uid, mtp_cache, folded, pending_hidden, ca
         expected_offset=anchor.offset,
         deferred_pairs=[],
     )
-    registry.uids[uid] = (ctx, None)
+    registry.uids[uid] = (ctx, plan)
 
 
 # Deferred decode pairs fold once this many have collected, in one head
@@ -1063,6 +1107,12 @@ def _capture_deferred_history(host, inputs, hidden, cache):
     return True
 
 
+def _head_rope_kwargs(ctx):
+    if ctx.pending_rope_deltas is None:
+        return {}
+    return {"rope_deltas": ctx.pending_rope_deltas}
+
+
 def _flush_deferred_history(model, ctx, chunk_size=512):
     import mlx.core as mx
 
@@ -1077,28 +1127,25 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
     for start in range(0, count, chunk_size):
         end = min(start + chunk_size, count)
         model.mtp_forward(
-            hidden[:, start:end], tokens[:, start:end], ctx.mtp_cache, logits_keep=1
+            hidden[:, start:end],
+            tokens[:, start:end],
+            ctx.mtp_cache,
+            logits_keep=1,
+            **_head_rope_kwargs(ctx),
         )
         # Match prompt priming's asynchronous materialization: no CPU/GPU
         # barrier, and the catch-up work belongs to MTP reactivation cost.
-        values = []
-        for layer in ctx.mtp_cache:
-            for part in getattr(layer, "caches", (layer,)):
-                values.extend(
-                    v
-                    for v in (
-                        getattr(part, "keys", None),
-                        getattr(part, "values", None),
-                    )
-                    if v is not None
-                )
-        mx.async_eval(values)
+        mx.async_eval(_head_cache_arrays(ctx.mtp_cache))
     ctx.folded += count
     ctx.deferred_pairs = []
 
 
 def _capture_single(
-    host: Any, inputs: Any, normed: Any, cache: Optional[List[Any]]
+    host: Any,
+    inputs: Any,
+    normed: Any,
+    cache: Optional[List[Any]],
+    rope_deltas: Any = None,
 ) -> None:
     """Fold this forward's (hidden, next_token) pairs into the priming cache.
 
@@ -1176,21 +1223,33 @@ def _capture_single(
         else:
             pairs_hidden = ctx.pending_hidden
         pairs_tokens = inputs
+        pairs_deltas = ctx.pending_rope_deltas
+        if rope_deltas is not None:
+            pending = ctx.pending_rope_deltas
+            if pending is None:
+                pending = mx.zeros_like(rope_deltas[..., :1])
+            pairs_deltas = mx.concatenate([pending, rope_deltas[..., :-1]], axis=-1)
     else:
         if seq_len <= 1:
             ctx.pending_hidden = normed[:, -1:]
+            ctx.pending_rope_deltas = rope_deltas
             ctx.expected_offset = offset_after
             return
         pairs_hidden = normed[:, :-1]
         pairs_tokens = inputs[:, 1:]
+        pairs_deltas = None if rope_deltas is None else rope_deltas[..., :-1]
 
     # Fold through the public mtp_forward so every family's head layout
     # (module, block list, CacheList head caches) is handled by its own
     # model patch. The returned logits are never evaluated — nothing pulls
     # on them, so the lm_head tail costs nothing.
-    host.mtp_forward(pairs_hidden, pairs_tokens, ctx.mtp_cache, logits_keep=1)
+    head_kwargs = {} if pairs_deltas is None else {"rope_deltas": pairs_deltas}
+    host.mtp_forward(
+        pairs_hidden, pairs_tokens, ctx.mtp_cache, logits_keep=1, **head_kwargs
+    )
     ctx.folded += int(pairs_tokens.shape[1])
     ctx.pending_hidden = normed[:, -1:]
+    ctx.pending_rope_deltas = None if rope_deltas is None else rope_deltas[..., -1:]
     ctx.expected_offset = offset_after
     _capture_boundary_candidate(
         ctx,
@@ -1201,19 +1260,7 @@ def _capture_single(
     # Materialize the head-cache buffers per chunk so the fold graph never
     # accumulates across a long prefill; the (1,1,H) pending row is evaluated
     # alongside so the chunk's full hidden can be freed.
-    evals = [ctx.pending_hidden]
-    flat = []
-    for c in ctx.mtp_cache:
-        subs = getattr(c, "caches", None)
-        flat.extend(subs if subs else (c,))
-    for c in flat:
-        keys = getattr(c, "keys", None)
-        values = getattr(c, "values", None)
-        if keys is not None:
-            evals.append(keys)
-        if values is not None:
-            evals.append(values)
-    mx.async_eval(evals)
+    mx.async_eval([ctx.pending_hidden, *_head_cache_arrays(ctx.mtp_cache)])
 
 
 def take_primed(model, cache, main_tok, *, uid=None, cache_offset=None):
@@ -1252,12 +1299,17 @@ def _take_primed(
     ``(mtp_cache, hist_offset)`` — or None, in which case the caller keeps
     the current unprimed behaviour.
     """
+    _history_target.value = None
     # Hosts with their own priming shape (inkling's sliding-window
     # multi-block fold) own the whole activation seam.
     for host in _host_candidates(model):
         hook = getattr(host, "mtp_take_primed", None)
         if callable(hook):
-            primed = hook(cache, main_tok)
+            primed = (
+                hook(cache, main_tok)
+                if cache_offset is None
+                else hook(cache, main_tok, cache_offset=cache_offset)
+            )
             if primed is not None:
                 return primed
             # None means the hook declined ownership, not "no priming": the
@@ -1273,6 +1325,7 @@ def _take_primed(
         # No context, or a host-owned one sharing the slot (inkling's) whose
         # hook declined without popping it — not ours to consume.
         return None
+    plan = _find_plan(model)
     drop_ctx(model)
     if not (ctx.valid and ctx.folded > 0 and ctx.pending_hidden is not None):
         if ctx.deferred_pairs is not None and not ctx.decode_deferred:
@@ -1296,12 +1349,61 @@ def _take_primed(
             main_tok.reshape(1, 1),
             ctx.mtp_cache,
             logits_keep=1,
+            **_head_rope_kwargs(ctx),
         )
     except Exception as exc:
         logger.debug("MTP priming discarded: seam fold failed: %s", exc)
         return None
     _publish_boundary_candidate(ctx)
+    if plan is not None and plan.prefix_cache is not None:
+        _history_target.value = plan
     return ctx.mtp_cache, ctx.folded + 1
+
+
+def pop_history_target() -> Optional[_PrimePlan]:
+    """Return the request plan of the last successful ``take_primed``."""
+    plan = getattr(_history_target, "value", None)
+    _history_target.value = None
+    return plan
+
+
+def publish_decode_boundary(
+    plan: _PrimePlan,
+    tokens: list[int],
+    mtp_cache: List[Any],
+    pending_hidden: Any,
+    head_len: int,
+) -> bool:
+    """Store the head history at the block boundary that ends ``tokens``.
+
+    The snapshot replaces the one an earlier boundary of the same reply left,
+    so a long reply does not evict the snapshots of other conversations.
+    """
+    boundary = len(tokens)
+    prompt = plan.prompt_tokens
+    if tuple(tokens[: len(prompt)]) != prompt:
+        return False
+    try:
+        head = _cache_at_offset(mtp_cache, head_len)
+        if head is None:
+            return False
+        snapshot = _MtpPrefixSnapshot(boundary, head, pending_hidden + 0, head_len)
+        mx.async_eval(_snapshot_arrays(snapshot))
+        stored = plan.prefix_cache.store_mtp_prefix_snapshot(
+            tokens,
+            boundary,
+            snapshot,
+            extra_keys=plan.extra_keys,
+            extra_key_token_start=plan.extra_key_token_start,
+            extra_key_ranges=plan.extra_key_ranges,
+            replaces=plan.decode_boundary,
+        )
+    except Exception as exc:
+        logger.debug("MTP decode boundary history failed closed: %s", exc)
+        return False
+    if stored:
+        plan.decode_boundary = boundary
+    return stored
 
 
 def prime_ctx_stats(model: Any) -> Optional[int]:

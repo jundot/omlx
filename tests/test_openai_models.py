@@ -1003,6 +1003,14 @@ def test_output_token_caps_must_be_positive(model_cls, payload):
         model_cls.model_validate({"model": "m", **payload})
 
 
+@pytest.mark.parametrize("cfg_scale", [-1.0, float("inf")])
+def test_speech_cfg_scale_must_be_finite_and_non_negative(cfg_scale):
+    with pytest.raises(ValidationError):
+        AudioSpeechRequest.model_validate(
+            {"model": "m", "input": "hi", "cfg_scale": cfg_scale}
+        )
+
+
 def test_chat_request_top_logprobs_requires_logprobs():
     messages = [{"role": "user", "content": "hi"}]
     with pytest.raises(ValidationError, match="top_logprobs requires logprobs"):

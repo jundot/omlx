@@ -23,7 +23,7 @@ from .anthropic_models import (
     SystemContent,
 )
 from .openai_models import ToolCall
-from .utils import _strip_client_budget_markers
+from .utils import _TOOL_IMAGES_KEY, _strip_client_budget_markers
 
 _PRESERVE_ROLE_BOUNDARY = "_preserve_role_boundary"
 logger = logging.getLogger(__name__)
@@ -338,6 +338,11 @@ def convert_anthropic_to_internal(
                             image_parts = []
                             audio_parts = []
                             saw_tool_result = True
+                            tool_images: list[dict] = []
+                            if preserve_images:
+                                _extract_images_from_tool_result_content(
+                                    block_dict.get("content", ""), tool_images
+                                )
                             processed_messages.append(
                                 {
                                     "role": "tool",
@@ -347,12 +352,9 @@ def convert_anthropic_to_internal(
                                         max_tokens=max_tool_result_tokens,
                                         tokenizer=tokenizer,
                                     ),
+                                    _TOOL_IMAGES_KEY: tool_images,
                                 }
                             )
-                            if preserve_images:
-                                _extract_images_from_tool_result_content(
-                                    block_dict.get("content", ""), image_parts
-                                )
                         elif block_type == "thinking":
                             # User messages don't carry reasoning_content in the
                             # Qwen 3.6 template, so native mode simply drops these
@@ -847,7 +849,9 @@ def _extract_tool_result_content(
     Returns:
         Extracted text, potentially truncated if max_tokens is set.
     """
-    if isinstance(content, str):
+    if content is None:
+        result_text = ""
+    elif isinstance(content, str):
         result_text = content
     elif isinstance(content, list):
         # List of content blocks

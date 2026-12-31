@@ -51,7 +51,11 @@ struct AskAIPanelView: View {
             }
             if !suggestions.isEmpty {
                 separator
-                SuggestionList(presets: suggestions, selected: controller.selectedSuggestion) { index in
+                SuggestionList(
+                    presets: suggestions,
+                    selected: controller.selectedSuggestion,
+                    displayName: controller.displayName(for:)
+                ) { index in
                     controller.acceptSuggestion(at: index)
                 }
             }
@@ -220,19 +224,22 @@ struct AskAIPanelView: View {
                             .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
                             .foregroundStyle(theme.accent)
                     }
-                    Text(target.model)
+                    Text(controller.displayName(for: target.model))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .allowsHitTesting(false)
             }
             Spacer(minLength: 8)
             if controller.showsCopied {
                 Label(AskAIStrings.copied, systemImage: "checkmark")
                     .foregroundStyle(theme.successText)
+                    .allowsHitTesting(false)
             }
             Text(hintText)
                 .foregroundStyle(theme.textTertiary)
+                .allowsHitTesting(false)
             Button {
                 controller.openSettings()
             } label: {
@@ -245,6 +252,10 @@ struct AskAIPanelView: View {
         .font(.omlxText(DesignTokens.FontSize.subheadline))
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
+        .background {
+            AskAIPanelDragHandle(chrome: chrome)
+                .padding(.horizontal, 6)
+        }
     }
 
     private var hintText: String {
@@ -327,6 +338,7 @@ private struct ImageThumbnail: View {
 private struct SuggestionList: View {
     let presets: [AskAIPreset]
     let selected: Int
+    let displayName: (String) -> String
     let onPick: (Int) -> Void
 
     @Environment(\.omlxTheme) private var theme
@@ -338,7 +350,7 @@ private struct SuggestionList: View {
                     Text("/\(preset.command)")
                         .font(.omlxMono(DesignTokens.FontSize.body, weight: .medium))
                         .foregroundStyle(theme.text)
-                    Text(preset.model)
+                    Text(displayName(preset.model))
                         .font(.omlxText(DesignTokens.FontSize.callout))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)

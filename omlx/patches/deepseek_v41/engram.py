@@ -2,6 +2,7 @@
 """Token-normalized Engram lookup with request-local lookback."""
 
 import math
+from functools import cache
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -147,6 +148,59 @@ def _project_each(p, flat):
     return parts[0] if len(parts) == 1 else mx.concatenate(parts, 0)
 
 
+_GATE_SOURCE = r"""
+    const uint row = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint stream = row % S;
+    const device T* x = h + size_t(row) * D;
+    const device T* joined = kv + size_t(rows[row / S]) * ((S + 1) * D);
+    const device T* key = joined + stream * D;
+    const device T* value = joined + S * D;
+    const device float* w = weight + stream * D;
+    threadgroup float3 sums[8];
+    float3 total = 0.0f;
+    for (uint d = tid; d < D; d += 256) {
+        const float a = float(x[d]), b = float(key[d]);
+        total += float3(a * a, b * b, a * w[d] * b);
+    }
+    total = simd_sum(total);
+    if (simd_is_first()) sums[simd] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = 0.0f;
+    for (uint i = 0; i < 8; ++i) total += sums[i];
+    const float norms = rsqrt(total.x / float(D) + eps[0]) * rsqrt(total.y / float(D) + eps[0]);
+    const float dot = total.z * norms * rsqrt(float(D));
+    const float z = dot == 0.0f ? 0.001f : sign(dot) * sqrt(max(abs(dot), 1e-6f));
+    const float gate = 1.0f / (1.0f + exp(-z));
+    for (uint d = tid; d < D; d += 256) y[size_t(row) * D + d] = T(float(x[d]) + gate * float(value[d]));
+"""
+
+
+@cache
+def _gate_kernel():
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_engram_gate",
+        input_names=["h", "kv", "rows", "weight", "eps"],
+        output_names=["y"],
+        source=_GATE_SOURCE,
+    )
+
+
+def _gated_sum(h, kv, inverse, weight, eps):
+    streams, width = h.shape[-2:]
+    count = h.shape[0] * h.shape[1]
+    rows = mx.arange(count) if inverse is None else mx.array(inverse.reshape(-1))
+    return _gate_kernel()(
+        inputs=[h, kv, rows.astype(mx.uint32), weight, mx.array([eps], mx.float32)],
+        template=[("T", h.dtype), ("D", width), ("S", streams)],
+        grid=(count * streams * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[h.shape],
+        output_dtypes=[h.dtype],
+    )[0]
+
+
 class Engram(nn.Module):
     def __init__(self, config, table_index):
         super().__init__()
@@ -184,6 +238,7 @@ class Engram(nn.Module):
             kv = kv.reshape(*rows.shape[:2], -1)
         else:
             kv = self.wkv(rows)
+        unique = kv
         if inverse is not None:
             kv = kv[mx.array(inverse, dtype=mx.int32)]
         key, value = mx.split(kv, [c.dim * c.hc_mult], axis=-1)
@@ -194,6 +249,12 @@ class Engram(nn.Module):
         )
         # Reference: weight = q_weight.float() * k_weight.float(); dot = (h * weight * key).sum(-1)
         weight = self.q_weight.astype(mx.float32) * self.k_weight.astype(mx.float32)
+        if (
+            image_mask is None
+            and h.dtype == unique.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+        ):
+            return _gated_sum(h, unique, inverse, weight, c.norm_eps)
         dot = mx.sum(x * weight * key, -1) * inv * c.dim**-0.5
         gate = mx.sigmoid(mx.sign(dot) * mx.sqrt(mx.maximum(mx.abs(dot), 1e-6)))
         # copysign(+sqrt, 0) is positive in the official reference.

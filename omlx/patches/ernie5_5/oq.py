@@ -206,7 +206,7 @@ def measure_sensitivity(
     return scores
 
 
-def _expert_grams(source, layers):
+def _layer_grams(source, names):
     model, tokens = _calibration(
         source,
         oq._OQE_REFINE_CALIB_DATASET,
@@ -215,27 +215,29 @@ def _expert_grams(source, layers):
     )
     language = model.language_model
     hidden = _embedded(language, tokens)
+    layers = {oq._extract_layer_index(name) for name in names}
     for index, layer in enumerate(language.layers):
         if index not in layers:
             hidden = _forward(language, index, hidden)
             continue
-        experts = layer.ffn.switch_mlp
-        collector = oq._OQGramCollector()
-        collector.install(experts, name_prefix=_prefix(index))
+        prefix = f"{_PREFIX}model.layers.{index}."
+        children = dict(layer.named_modules())
+        collector = oq._OQGramCollector(
+            frozenset(prefix + n for n in children if prefix + n not in names)
+        )
+        collector.install(layer, name_prefix=prefix)
         hidden = _forward(language, index, hidden, collector.begin_forward)
-        collector.restore(experts)
-        modules = {
-            _prefix(index) + name: getattr(experts, name) for name in _PROJECTIONS
-        }
+        collector.restore(layer)
+        modules = {n: children[n[len(prefix) :]] for n in names if n.startswith(prefix)}
         yield index, modules, collector
         collector.switch_rows.clear()
         mx.clear_cache()
 
 
 def write_oqh(source, writer, stats, progress):
-    """oQh pass over the routed experts, against source Grams."""
-    layers = {oq._extract_layer_index(name) for name in writer.target_bits}
-    grams = _expert_grams(source, layers)
+    """oQh pass over the planned modules, against source Grams."""
+    layers = {oq._extract_layer_index(name) for name in writer.specs}
+    grams = _layer_grams(source, set(writer.specs))
     for done, (index, modules, collector) in enumerate(grams, start=1):
         writer.process(collector, modules, stats)
         writer.layer_done(index)
@@ -247,12 +249,11 @@ def refine_experts(source, output, weight_map, quantization, *, progress):
     names = {match[1] for key in weight_map if (match := _AFFINE_EXPERT.fullmatch(key))}
     if not names:
         return {"status": "skipped", "reason": "no affine routed experts"}
-    layers = {oq._extract_layer_index(name) for name in names}
     return oq._refine_expert_grams(
         output,
         weight_map,
         quantization,
         names,
-        _expert_grams(source, layers),
+        _layer_grams(source, names),
         progress,
     )

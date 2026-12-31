@@ -30,6 +30,7 @@ from omlx.api.tool_calling import (
     _json_value_end,
     _marker_payloads,
     _parse_attribute_function_tool_calls,
+    _parse_bracket_tool_calls,
     _parse_gemma4_tool_call_fallback,
     _parse_hermes_tool_calls,
     _parse_namespaced_tool_calls,
@@ -43,6 +44,7 @@ from omlx.api.tool_calling import (
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
     extract_json_from_text,
+    extract_thinking_outside_calls,
     extract_tool_calls_with_thinking,
     format_tool_call_for_message,
     parse_json_output,
@@ -1432,6 +1434,19 @@ class TestToolCallStreamFilterBracketPartialPrefix:
         result = r1 + r2 + f.finish()
         assert result == "Result "
 
+    def test_bracket_args_with_closing_bracket_split_across_chunks(self):
+        f = ToolCallStreamFilter(_make_tokenizer())
+        chunks = ['Hello [Tool call: search({"q": ["a[0]', '"]', "}", ")] done"]
+        result = "".join(f.feed(c) for c in chunks) + f.finish()
+        assert result == "Hello  done"
+
+    @pytest.mark.parametrize("args", ['{"k": [1]}', "{...}"])
+    def test_bracket_args_closed_without_call_end_is_released(self, args):
+        text = f"x = [Tool call: g({args}) ];\nDone."
+        f = ToolCallStreamFilter(_make_tokenizer())
+        result = "".join(f.feed(c) for c in text) + f.finish()
+        assert result == text
+
     def test_bracket_partial_prefix_false_alarm(self):
         """'[' followed by non-tool text should be released."""
         f = ToolCallStreamFilter(_make_tokenizer())
@@ -2335,6 +2350,14 @@ class TestParseBracketToolCalls:
         assert json.loads(tool_calls[0].function.arguments) == {"city": "Tokyo"}
         assert "done" in cleaned
         assert "[Tool call:" not in cleaned
+
+    def test_args_string_containing_close_sequence(self):
+        args = {"code": "f({})] [Tool call: g({})]", "n": 1}
+        text = f"ok [Tool call: run({json.dumps(args)})] done"
+        cleaned, tool_calls = _parse_bracket_tool_calls(text)
+        assert [tc.function.name for tc in tool_calls] == ["run"]
+        assert json.loads(tool_calls[0].function.arguments) == args
+        assert cleaned == "ok  done"
 
     def test_tool_call_prefix_without_args(self):
         """[Tool call: name] without args should be parsed with empty arguments."""
@@ -3638,6 +3661,26 @@ class TestEnrichToolParamsForGemma4:
         tools = [{"function": {"name": "get_time"}}]
         result = enrich_tool_params_for_gemma4(tools)
         assert result[0]["function"]["name"] == "get_time"
+
+    def test_boolean_parameter_schemas(self):
+        tools = [
+            {
+                "function": {
+                    "name": "set_setting",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"value": True, "blocked": False},
+                        "required": ["value"],
+                    },
+                }
+            }
+        ]
+        result = enrich_tool_params_for_gemma4(tools)
+        props = result[0]["function"]["parameters"]["properties"]
+        assert props["value"] == {
+            "description": "REQUIRED. The 'value' value (type: string)"
+        }
+        assert props["blocked"] is False
 
 
 class TestRestoreGemma4ParamNames:
@@ -5392,6 +5435,140 @@ def test_final_qwen_recovery_requires_complete_schema_valid_arguments(
     assert result.parse_errors == ("malformed",)
 
 
+def test_think_tags_in_closed_call_arguments_are_not_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = SimpleNamespace(has_tool_calling=False)
+    value = 'x = t.split("</think>")\nA = "<think></think></tool_call>"'
+    body = json.dumps({"name": "write", "arguments": {"content": value}})
+    call = f"<tool_call>\n{body}\n</tool_call>"
+
+    thinking, content = extract_thinking_outside_calls(
+        f"<think>plan <tool_call></think>{call}", tok, tools
+    )
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert (thinking, content) == ("plan <tool_call>", call)
+    assert json.loads(calls[0].function.arguments) == {"content": value}
+
+
+_WRITE_OPEN = "<tool_call><function=write><parameter=content>"
+_WRITE_CLOSE = "</parameter></function></tool_call>"
+
+
+@pytest.mark.parametrize(
+    "raw,reasoning,contents",
+    [
+        (
+            f"{_WRITE_OPEN}a<think>b</think>c{_WRITE_CLOSE} d</think>"
+            f"{_WRITE_OPEN}e{_WRITE_CLOSE}",
+            "b",
+            ["ac", "e"],
+        ),
+        (
+            f"{_WRITE_OPEN}a</think>b{_WRITE_CLOSE} c</think>"
+            f"{_WRITE_OPEN}d{_WRITE_CLOSE}",
+            f"{_WRITE_OPEN}a",
+            ["d"],
+        ),
+        (
+            f"{_WRITE_OPEN}a<think>b{_WRITE_OPEN}c</think>d{_WRITE_CLOSE}",
+            f"b{_WRITE_OPEN}c",
+            ["ad"],
+        ),
+    ],
+    ids=["stray_close_after_call", "close_inside_and_after", "opener_in_thinking"],
+)
+def test_think_tags_in_ambiguous_calls_stay_reasoning(
+    final_qwen_parser, raw, reasoning, contents
+):
+    tok, tools = final_qwen_parser
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == reasoning
+    assert [json.loads(c.function.arguments)["content"] for c in calls] == contents
+
+
+@pytest.mark.parametrize(
+    "before,value,after",
+    [
+        ("", "<think></think>", f"{_WRITE_OPEN}<think> <tool_call>{_WRITE_CLOSE}"),
+        ("The </think> tag. ", "<think></think>", ""),
+        ("<think>Unclosed plan.", "<think> </thinking>", ""),
+    ],
+)
+def test_tagged_call_leaves_the_rest_of_the_reply_alone(
+    final_qwen_parser, before, value, after
+):
+    raw = f"{before}{_WRITE_OPEN}{value}{_WRITE_CLOSE}{after}"
+    expected = ("", raw.removeprefix("<think>"))
+    assert extract_thinking_outside_calls(raw, *final_qwen_parser) == expected
+
+
+@pytest.mark.parametrize(
+    "spec,opener,closer",
+    [
+        ({"type": "string", "enum": ["fast"]}, "<tool_call>", f"fast{_WRITE_CLOSE}"),
+        ({"$ref": "#/$defs/Mode"}, "<tool_call>", f"fast{_WRITE_CLOSE}"),
+        ({"type": "boolean"}, "", "true</parameter></parameter></function>"),
+    ],
+)
+def test_thinking_before_a_typed_value_stays_reasoning(
+    final_qwen_parser, spec, opener, closer
+):
+    tok, tools = final_qwen_parser
+    tools[0]["function"]["parameters"]["properties"]["content"] = spec
+    raw = f"{opener}<function=write><parameter=content><think>b</think>{closer}"
+    assert extract_thinking_outside_calls(raw, tok, tools)[0] == "b"
+
+
+def test_think_block_between_parameters_stays_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = SimpleNamespace(has_tool_calling=False)
+    raw = (
+        f"{_WRITE_OPEN}a</parameter><think>b</think>"
+        "<parameter=path>c</parameter></function></tool_call>"
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == "b"
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a", "path": "c"}
+    ]
+
+
+def test_think_tags_split_over_two_arguments_stay_in_both(final_qwen_parser):
+    tok, tools = final_qwen_parser
+    raw = (
+        f"{_WRITE_OPEN}a <think> b</parameter>"
+        "<parameter=path>c </think> d</parameter></function></tool_call>"
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == ""
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a <think> b", "path": "c </think> d"}
+    ]
+
+
+def test_think_block_before_gemma4_argument_name_stays_reasoning(final_qwen_parser):
+    _, tools = final_qwen_parser
+    tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.gemma4")
+    raw = (
+        '<|tool_call>call:write{<think>b</think>content:<|"|>a<|"|>,'
+        'path:{<think>c</think>name:<|"|>d<|"|>}}<tool_call|>'
+    )
+    thinking, content = extract_thinking_outside_calls(raw, tok, tools)
+    _, calls = parse_tool_calls(content, tok, tools)
+
+    assert thinking == "b\nc"
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "a", "path": {"name": "d"}}
+    ]
+
+
 _JSON_CALL = '<tool_call>{"name": "write", "arguments": {}}</tool_call>'
 _BROKEN_JSON_CALL = _JSON_CALL.replace("}}", "}]")
 
@@ -6084,6 +6261,38 @@ def test_native_union_parameter_keeps_correct_python_literal_values(
     assert json.loads(calls[0].function.arguments)["v"] == expected
 
 
+@pytest.mark.parametrize(
+    "parser_module",
+    ["mlx_lm.tool_parsers.qwen3_coder", "mlx_vlm.tools.parsers.qwen3_coder"],
+)
+def test_native_qwen_value_keeps_literal_parameter_close(parser_module):
+    value = 'A</parameter>B\n<cfg>\n  <parameter name="a">1\n  </parameter>\n</cfg>'
+    tools = [
+        {
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "properties": {
+                        "content": {"type": "string"},
+                        "path": {"type": "string"},
+                    }
+                },
+            }
+        }
+    ]
+    raw = (
+        f"<tool_call>\n<function=write>\n<parameter=content>\n{value}\n</parameter>\n"
+        "<parameter=path>\nTOOLS.md\n</parameter>\n</function>\n</tool_call>"
+    )
+    result = extract_tool_calls_with_thinking(
+        "", raw, _qwen_parser_tokenizer(parser_module), tools, finish_reason="stop"
+    )
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "content": value,
+        "path": "TOOLS.md",
+    }
+
+
 
 @pytest.mark.parametrize(
     "raw",
@@ -6142,6 +6351,63 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
     decoded = [(c.function.name, c.function.arguments) for c in calls]
     assert decoded == [("f", '{"a": "one"}'), ("f", '{"a": "two"}')]
     assert errors == ()
+
+
+def _extract_drifted_add(text):
+    integer = {"type": "integer"}
+    properties = {"a": integer, "b": integer, "note": {"type": "string"}}
+    schema = {"type": "object", "properties": properties, "required": ["a", "b"]}
+    tools = [{"type": "function", "function": {"name": "add", "parameters": schema}}]
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    return extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n25\n"
+        "</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function>",
+        "\n<function=add\n</parameter>\n<parameter=a>\n17\n</parameter>\n<parameter=b>"
+        "\n25\n</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function>"
+        "\n</tool_call>",
+        'function_calls>\n<invoke name="add">\n<parameter name="a">17</parameter>\n'
+        '<parameter name="b">\n25\n</parameter>\n<parameter name="note">    x\n'
+        "</parameter>\n</invoke>\n</function_calls>",
+        "function_calls>\n<add>\n<parameter=a>\n17</parameter>\n<parameter=b>\n25\n"
+        "</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function_calls>",
+    ],
+    ids=["lost_open_bracket", "lost_header_close", "invoke", "tool_tag"],
+)
+def test_qwen_drifted_call_body_is_recovered(body):
+    extraction = _extract_drifted_add("<tool_call>" + body)
+    decoded = [
+        (c.function.name, json.loads(c.function.arguments))
+        for c in extraction.tool_calls
+    ]
+    assert decoded == [("add", {"a": 17, "b": 25, "note": "    x\n"})]
+    assert extraction.parse_errors == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
+        "</parameter></invoke></function_calls></tool_call>",
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
+        '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
+        '```markdown\n- ```\n  <tool_call>function_calls><invoke name="add"><parameter '
+        'name="a">17</parameter><parameter name="b">25</parameter></invoke>',
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">\ntrue\n'
+        '</parameter><parameter name="b">[25</parameter></invoke></function_calls>',
+    ],
+    ids=["missing_required", "merged_arguments", "nested_fence", "wrong_types"],
+)
+def test_qwen_drifted_call_is_not_recovered(text):
+    extraction = _extract_drifted_add(text)
+    assert not extraction.tool_calls
+    assert extraction.parse_errors
 
 
 @pytest.mark.parametrize(

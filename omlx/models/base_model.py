@@ -15,6 +15,15 @@ import mlx.core as mx
 # softmax rows (heads x tokens) far below the Metal 2^32-thread grid limit.
 ENCODER_BATCH_TOKEN_BUDGET = 32768
 
+# mlx: mx.compile keeps one traced graph per input shape and never evicts it.
+MAX_COMPILED_TOKENS = 64
+
+
+def uses_compiled_forward(input_ids: mx.array) -> bool:
+    """Return whether a batch is one short row, which bounds the compiled shapes."""
+    rows, tokens = input_ids.shape
+    return rows == 1 and tokens <= MAX_COMPILED_TOKENS
+
 
 @dataclass
 class BaseModelArgs:
@@ -109,6 +118,16 @@ def last_token_pool(
     reverse_indices = mx.argmax(attention_mask[:, ::-1], axis=1)
     sequence_lengths = attention_mask.shape[1] - reverse_indices - 1
     return hidden_states[mx.arange(hidden_states.shape[0]), sequence_lengths]
+
+
+def check_media_input_length(input_ids: mx.array, max_length: int) -> None:
+    """Reject a long media batch, since truncation can cut media placeholders."""
+    length = input_ids.shape[1]
+    if length > max_length:
+        raise ValueError(
+            f"Embedding input is {length} tokens, which exceeds the "
+            f"{max_length}-token limit for media inputs"
+        )
 
 
 def normalize_embeddings(embeddings: mx.array) -> mx.array:

@@ -424,6 +424,7 @@ class TestModelSettings:
             "model_dir": "/models",
             "model_fallback": False,
             "hide_helper_models": False,
+            "single_model_mode": False,
         }
 
     def test_from_dict(self):
@@ -462,6 +463,22 @@ class TestModelSettings:
         data = {"model_dirs": ["/models"]}
         settings = ModelSettings.from_dict(data)
         assert settings.model_fallback is False
+
+    def test_admin_update_applies_single_model_mode(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = MagicMock()
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        request = admin_routes.GlobalSettingsRequest(single_model_mode=True)
+
+        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+
+        assert pool.single_model_mode is True
+        assert GlobalSettings.load(base_path=tmp_path).model.single_model_mode is True
 
     def test_from_dict_backward_compat(self):
         """Test from_dict migrates old model_dir to model_dirs."""
@@ -610,6 +627,7 @@ class TestCacheSettings:
         assert result == {
             "enabled": False,
             "hot_cache_only": False,
+            "cache_compression": False,
             "gdn_ssd_split_enabled": False,
             "gdn_snapshot_storage": "auto",
             "gdn_ssd_pending_max_size": "512MB",
@@ -1154,14 +1172,15 @@ class TestLoggingSettings:
         """Test conversion to dictionary."""
         settings = LoggingSettings(log_dir="/logs", retention_days=30)
         result = settings.to_dict()
-        assert result == {"log_dir": "/logs", "retention_days": 30}
+        assert result == {"log_dir": "/logs", "retention_days": 30, "save_to_disk": True}
 
     def test_from_dict(self):
         """Test creation from dictionary."""
-        data = {"log_dir": "/my/logs", "retention_days": 14}
+        data = {"log_dir": "/my/logs", "retention_days": 14, "save_to_disk": False}
         settings = LoggingSettings.from_dict(data)
         assert settings.log_dir == "/my/logs"
         assert settings.retention_days == 14
+        assert settings.save_to_disk is False
 
     def test_from_dict_with_defaults(self):
         """Test creation from partial dictionary uses defaults."""
@@ -1345,6 +1364,30 @@ class TestGlobalSettings:
             hf_cache.resolve(),
             additional.resolve(),
         ]
+
+    @pytest.mark.parametrize(
+        ("variable", "cache"), [("HF_HUB_CACHE", "loop"), ("HF_HOME", "loop/hub")]
+    )
+    def test_get_effective_model_dirs_skips_hf_cache_symlink_loop(
+        self, tmp_path, monkeypatch, caplog, variable, cache
+    ):
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+        monkeypatch.setenv(variable, str(loop))
+        settings = GlobalSettings(base_path=tmp_path / "omlx")
+
+        for _ in range(2):
+            assert settings.get_effective_model_dirs() == [
+                (tmp_path / "omlx" / "models").resolve()
+            ]
+
+        assert settings.get_hf_cache_dir() == tmp_path / cache
+        assert [
+            r.levelname
+            for r in caplog.records
+            if "Hugging Face cache unavailable" in r.getMessage()
+        ] == ["WARNING"]
 
     def test_get_effective_model_dirs_skips_disabled_hf_cache(
         self, tmp_path, monkeypatch

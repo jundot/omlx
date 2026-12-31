@@ -213,6 +213,30 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(AppConfig.connectableHost(for: "192.168.1.10", tlsEnabled: true), "127.0.0.1")
     }
 
+    func testListenHostShowsConfiguredBindAddress() {
+        var config = AppConfig.default
+        let expected = [
+            "127.0.0.1": "127.0.0.1",
+            "0.0.0.0": "0.0.0.0",
+            "::": "[::]",
+            "[::1]": "[::1]",
+            "192.168.1.10": "192.168.1.10",
+            " 0.0.0.0, ,::1 ": "0.0.0.0, [::1]",
+            "": "127.0.0.1",
+        ]
+        for (bindAddress, listenHost) in expected {
+            config.bindAddress = bindAddress
+            XCTAssertEqual(config.listenHost, listenHost, bindAddress)
+        }
+    }
+
+    func testListenHostIsLoopbackWithTLS() {
+        var config = AppConfig.default
+        config.bindAddress = "::"
+        config.tlsEnabled = true
+        XCTAssertEqual(config.listenHost, "127.0.0.1")
+    }
+
     func testHTTPURLBuildsIPv6URL() throws {
         let url = try XCTUnwrap(AppConfig.httpURL(host: "::1", port: 9000, path: "/health"))
         XCTAssertEqual(url.absoluteString, "http://[::1]:9000/health")

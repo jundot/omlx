@@ -15,6 +15,7 @@ import SwiftUI
 struct ModelsScreen: View {
     @Environment(AppServices.self) private var services
     private var vm: ModelsScreenVM { services.models }
+    @State private var showingReloadConfirmation = false
 
     var body: some View {
         @Bindable var vm = vm
@@ -26,9 +27,17 @@ struct ModelsScreen: View {
 
             LibrarySection(
                 models: vm.libraryModels,
+                searchText: $vm.librarySearch,
                 isModelLoaded: { id in vm.activeModels.contains(where: { $0.id == id }) },
                 deletingID: vm.deletingID,
                 updates: vm,
+                onReload: {
+                    if vm.activeModels.isEmpty {
+                        Task { await vm.reload(client: services.client) }
+                    } else {
+                        showingReloadConfirmation = true
+                    }
+                },
                 onCheckUpdates: { Task { await vm.checkForUpdates(client: services.client) } },
                 onLoad: { id in vm.load(id: id, client: services.client) },
                 onUnload: { id in vm.unload(id: id, client: services.client) },
@@ -53,6 +62,28 @@ struct ModelsScreen: View {
                     }
                 }
             )
+        }
+        .confirmationDialog(
+            String(localized: "models.reload.confirm_title",
+                   defaultValue: "Reload all models?",
+                   comment: "Confirmation dialog title before reloading all models"),
+            isPresented: $showingReloadConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "models.manager.reload",
+                          defaultValue: "Reload models",
+                          comment: "Button label that reloads the model inventory and per-model settings"),
+                   role: .destructive) {
+                Task { await vm.reload(client: services.client) }
+            }
+            Button(String(localized: "common.cancel",
+                          defaultValue: "Cancel",
+                          comment: "Generic cancel button"),
+                   role: .cancel) {}
+        } message: {
+            Text(String(localized: "models.reload.confirm_message",
+                        defaultValue: "All loaded models will be unloaded and requests in progress will be interrupted. Continue?",
+                        comment: "Confirmation dialog message warning that reloading unloads models and interrupts requests"))
         }
         .confirmationDialog(
             String(localized: "models.delete.confirm_title",
@@ -188,9 +219,11 @@ private struct ActiveBadge: View {
 
 private struct LibrarySection: View {
     let models: [ModelDTO]
+    @Binding var searchText: String
     let isModelLoaded: (String) -> Bool
     let deletingID: String?
     let updates: ModelsScreenVM
+    let onReload: () -> Void
     let onCheckUpdates: () -> Void
     let onLoad: (String) -> Void
     let onUnload: (String) -> Void
@@ -199,31 +232,103 @@ private struct LibrarySection: View {
     let onToggleFavorite: (String, Bool) -> Void
 
     @Environment(\.omlxTheme) private var theme
+    @FocusState private var searchFocused: Bool
 
     private var totalSize: Int64 {
         models.reduce(0) { $0 + $1.estimatedSize }
     }
 
+    private var reloadLabel: String {
+        if updates.isReloading {
+            return String(localized: "models.manager.reloading",
+                          defaultValue: "Reloading...",
+                          comment: "Button label while the model inventory is being reloaded")
+        }
+        return String(localized: "models.manager.reload",
+                      defaultValue: "Reload models",
+                      comment: "Button label that reloads the model inventory and per-model settings")
+    }
+
     var body: some View {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredModels = filterModelsByName(models, query: query)
+        let subtitle = query.isEmpty
+            ? String(localized: "models.library.subtitle",
+                     defaultValue: "Models: \(models.count) · \(formatBytes(totalSize)) on disk",
+                     comment: "Subtitle for the Model Library section. Placeholders: model count, total bytes on disk")
+            : String(localized: "models.library.search.subtitle",
+                     defaultValue: "Models: \(filteredModels.count) of \(models.count) · \(formatBytes(totalSize)) on disk",
+                     comment: "Subtitle while filtering the Model Library. Placeholders: matching count, total model count, total bytes on disk")
+
         SectionHeader(String(localized: "models.library.title",
                                     defaultValue: "Model Library",
                                     comment: "Section heading for the on-disk model library"),
-                      subtitle: String(localized: "models.library.subtitle",
-                                       defaultValue: "Models: \(models.count) · \(formatBytes(totalSize)) on disk",
-                                       comment: "Subtitle for the Model Library section. Placeholders: model count, total bytes on disk")) {
-            Button(action: onCheckUpdates) {
-                HStack(spacing: 5) {
-                    if updates.isCheckingUpdates {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.triangle.2.circlepath")
+                      subtitle: subtitle) {
+            HStack(spacing: 8) {
+                Button(action: onReload) {
+                    HStack(spacing: 5) {
+                        if updates.isReloading {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text(reloadLabel)
                     }
-                    Text(String(localized: "models.updates.check", defaultValue: "Check for updates"))
                 }
+                .buttonStyle(.omlx(.normal, size: .small))
+                .disabled(updates.isReloading)
+
+                Button(action: onCheckUpdates) {
+                    HStack(spacing: 5) {
+                        if updates.isCheckingUpdates {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text(String(localized: "models.updates.check", defaultValue: "Check for updates"))
+                    }
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                .disabled(updates.isCheckingUpdates || models.isEmpty)
             }
-            .buttonStyle(.omlx(.normal, size: .small))
-            .disabled(updates.isCheckingUpdates || models.isEmpty)
         }
+
+        HStack(spacing: 8) {
+            let searchLabel = String(localized: "models.library.search.placeholder",
+                                     defaultValue: "Search models…",
+                                     comment: "Placeholder and accessibility label for the Model Library search field")
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(theme.textTertiary)
+                .accessibilityHidden(true)
+            TextField(searchLabel, text: $searchText, prompt: Text(searchLabel))
+                .textFieldStyle(.plain)
+                .font(.omlxText(DesignTokens.FontSize.body))
+                .foregroundStyle(theme.text)
+                .focused($searchFocused)
+                .frame(maxWidth: .infinity)
+            Button(String(localized: "models.library.search.clear",
+                          defaultValue: "Clear model search",
+                          comment: "Accessibility label for the button that clears the Model Library search"),
+                   systemImage: "xmark.circle.fill") {
+                searchText = ""
+                searchFocused = true
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.omlx(.plain, size: .small))
+            .opacity(searchText.isEmpty ? 0 : 1)
+            .disabled(searchText.isEmpty)
+            .accessibilityHidden(searchText.isEmpty)
+        }
+        .padding(.leading, 8)
+        .padding(.vertical, 2)
+        .background(theme.inputBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(searchFocused ? theme.inputBorderFocus : theme.inputBorder,
+                              lineWidth: searchFocused ? 2 : 0.5)
+        }
+        .padding(.horizontal, 28)
+        .padding(.bottom, 8)
 
         if let status = updates.updateStatus {
             Text(status)
@@ -253,11 +358,21 @@ private struct LibrarySection: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 16)
                 }
+            } else if filteredModels.isEmpty {
+                FreeRow(isLast: true) {
+                    Text(String(localized: "models.library.search.empty",
+                                defaultValue: "No matching models",
+                                comment: "Empty-state message when the Model Library search has no matches"))
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(theme.textTertiary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 16)
+                }
             } else {
-                ForEach(Array(models.enumerated()), id: \.element.id) { idx, m in
+                ForEach(Array(filteredModels.enumerated()), id: \.element.id) { idx, m in
                     LibraryRow(
                         model: m,
-                        isLast: idx == models.count - 1,
+                        isLast: idx == filteredModels.count - 1,
                         isLoaded: isModelLoaded(m.id),
                         deletingID: deletingID,
                         updates: updates,
@@ -596,6 +711,16 @@ struct ModelIconTile: View {
     }
 }
 
+func filterModelsByName(_ models: [ModelDTO], query: String) -> [ModelDTO] {
+    let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !query.isEmpty else { return models }
+    return models.filter {
+        $0.id.lowercased().contains(query)
+            || $0.displayTitle.lowercased().contains(query)
+            || ($0.displayAlias ?? "").lowercased().contains(query)
+    }
+}
+
 func sortModelsByName(_ models: [ModelDTO]) -> [ModelDTO] {
     models.enumerated().sorted { lhs, rhs in
         // Favorites always sort first; names decide within each group.
@@ -621,7 +746,7 @@ extension ModelDTO {
     }
 
     var displayAlias: String? {
-        guard let alias = settings?.modelAlias, !alias.isEmpty else { return nil }
+        guard let alias = settings?.modelAlias ?? modelAlias, !alias.isEmpty else { return nil }
         return alias
     }
 

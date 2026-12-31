@@ -17,10 +17,14 @@ import importlib
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
+from omlx.oqh import trellis
+from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_yarn import apply_qwen35_yarn_patch
+from tests.test_qwen4_hc_fused import _trellis_linear
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -141,6 +145,26 @@ def _attention(seed: int, config=_CONFIG, bits: int | None = 6):
         if isinstance(module, nn.QuantizedLinear):
             module.scales = module.scales.astype(mx.bfloat16)
             module.biases = module.biases.astype(mx.bfloat16)
+    mx.eval(attn.parameters())
+    return attn
+
+
+def _trellis_attention(seed: int):
+    attn = _attention(seed, bits=None)
+    rng = np.random.default_rng(seed)
+    hidden = _CONFIG.hidden_size
+    siblings = []
+    for owner, name in (
+        (attn, "q_proj"),
+        (attn, "k_proj"),
+        (attn, "v_proj"),
+        (attn.indexer, "index_qk_proj"),
+    ):
+        isign = siblings[0]["tq_isign"] if siblings else None
+        owner[name] = _trellis_linear(rng, owner[name].weight.shape[0], hidden, isign)
+        siblings.append(owner[name])
+    attn.o_proj = _trellis_linear(rng, hidden, attn.o_proj.weight.shape[1])
+    trellis._stack(siblings)
     mx.eval(attn.parameters())
     return attn
 
@@ -268,6 +292,14 @@ def test_bf16_rows_equal_mlx_path(monkeypatch, context, rows):
     assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,)) == [rows]
 
 
+@requires_kernels
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_trellis_rows_equal_mlx_path(monkeypatch, rows):
+    attn = _trellis_attention(seed=3)
+    cache = _prefill(attn, 700, seed=4)
+    assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,)) == [rows]
+
+
 # Past the block budget: a decode row (_masked_decode) and a row-exact verify
 # window (_row_exact_masked_verify) keep the indexer's selection and the
 # selected-keys SDPA around the fused projections, norms and MRoPE.
@@ -342,13 +374,13 @@ def _mlx_sdpa_gate(queries, keys, values, gate, scale):
     return out * mx.sigmoid(gate)
 
 
-# FP32 end to end: every accumulation order shows in the output. Key counts
-# cover one pass (1..1023, partial last chain groups) and two passes (1024+).
 @requires_kernels
 @pytest.mark.parametrize("keys", [1, 5, 33, 130, 1000, 1023, 1024, 1027, 1500, 2051])
 @pytest.mark.parametrize("rows", [1, 3, 4, 8, 16])
-@pytest.mark.parametrize("spread", [1.0, 6.0])
-def test_fp32_sdpa_gate_matches_mlx(keys, rows, spread):
+@pytest.mark.parametrize(
+    "spread,dtype", [(1.0, mx.float32), (6.0, mx.float32), (1.0, mx.float16)]
+)
+def test_sdpa_gate_matches_mlx(keys, rows, spread, dtype):
     if keys < rows:
         pytest.skip("fewer keys than rows")
     plan = attn_fused.row_plan(keys - rows + 1, keys)
@@ -356,13 +388,13 @@ def test_fp32_sdpa_gate_matches_mlx(keys, rows, spread):
         pytest.skip("rows straddle a plan boundary")
     mx.random.seed(keys * 16 + rows)
     capacity = 2304
-    key_buffer = mx.random.normal((1, 2, capacity, 256)) * spread
-    value_buffer = mx.random.normal((1, 2, capacity, 256))
-    queries = mx.random.normal((1, 24, rows, 256))
-    gate = mx.random.normal((rows, 24 * 256)) * 4
+    key_buffer = (mx.random.normal((1, 2, capacity, 256)) * spread).astype(dtype)
+    value_buffer = mx.random.normal((1, 2, capacity, 256)).astype(dtype)
+    queries = mx.random.normal((1, 24, rows, 256)).astype(dtype)
+    gate = (mx.random.normal((rows, 24 * 256)) * 4).astype(dtype)
     k = key_buffer[..., :keys, :]
     v = value_buffer[..., :keys, :]
-    assert attn_fused.ready(mx.float32, 24, 2, 256, 64, 3)
+    assert attn_fused.ready(dtype, 24, 2, 256, 64, 3)
     got = attn_fused.dense_sdpa_gate(queries, k, v, mx.sigmoid(gate), 0.0625, plan)
     want = _mlx_sdpa_gate(queries, k, v, gate, 0.0625)
     assert _bit_equal(got, want)
@@ -481,3 +513,22 @@ def test_decode_prep_matches_mlx_path(monkeypatch, context, positions):
     want_state = _state(cache)
     assert _bit_equal(got, want)
     assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))
+
+
+@requires_kernels
+@pytest.mark.parametrize("context", [700, 1500, 2060])
+@pytest.mark.parametrize("live", [2, 5, 8])
+def test_live_window_rows_equal_a_window_of_the_live_rows(context, live):
+    attn = _attention(seed=7)
+    cache = _prefill_chunked(attn, context, seed=8)
+    mx.random.seed(context + live)
+    x = (mx.random.normal((1, 8, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    want = _step(attn, cache, x[:, :live])
+    want_state = _state(cache)
+    cache.trim(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = _step(attn, cache, x)
+    cache.trim(8 - live)
+    assert _bit_equal(got[:, :live], want)
+    for a, b in zip(_state(cache), want_state):
+        assert _bit_equal(a, b)

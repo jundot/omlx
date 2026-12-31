@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The control channel: a paired host asks, the helper answers.
 
-The connection that starts a prefill session owns it: when that connection
-ends, the GPU workers stop and their memory is free.
+The connection that starts a prefill session or opens an oQh search session
+owns it: when that connection ends, the GPU workers stop and their memory is
+free.
 """
 
 from __future__ import annotations
@@ -11,8 +12,12 @@ import logging
 import select
 import socket
 import threading
+import time
+from collections.abc import Collection
 from contextlib import suppress
 from typing import Any
+
+import numpy as np
 
 from . import CONTROL_VERSION, DATA_PROTOCOL, __version__, checkpoint, gpus, wire
 from .files import FileError, ModelStore
@@ -23,6 +28,8 @@ logger = logging.getLogger("omlx_cuda_helper.control")
 
 # One pushed chunk plus slack for its header.
 MAX_CHUNK = 32 << 20
+SEARCH_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
+_SEARCH_UNACKED_MS = 25_000
 
 
 def _closed(sock: socket.socket) -> bool:
@@ -42,14 +49,15 @@ class ControlServer:
         supervisor: Any,
         contracts: dict[str, int],
         *,
-        oqh: dict[str, int] | None = None,
+        oqh: dict[str, tuple[int, ...]] | None = None,
+        streams: Collection[str] = (),
         gpu_indices: list[int] | None = None,
         bind: str = "",
         port: int = 0,
     ):
         self.state, self.store, self.supervisor = state, store, supervisor
         self.contracts, self.gpu_indices = contracts, gpu_indices
-        self.oqh = oqh or {}
+        self.oqh, self.streams = oqh or {}, streams
         self._listeners = [socket.create_server((bind, port), reuse_port=False)]
         self.port: int = self._listeners[0].getsockname()[1]
         if not bind and socket.has_ipv6:
@@ -115,8 +123,14 @@ class ControlServer:
             )
             while True:
                 meta, arrays = wire.recv(sock, max_bytes=MAX_CHUNK)
+                out: dict[str, wire.HostArray] = {}
                 try:
-                    reply = self._handle(meta, arrays, owner, store, node_id, key, sock)
+                    if meta.get("op") == "trellis_search":
+                        reply, out = self._search(meta, arrays, owner)
+                    else:
+                        reply = self._handle(
+                            meta, arrays, owner, store, node_id, key, sock
+                        )
                 # A full disk or a missing file is the helper's answer, not a
                 # lost connection: _handle reads and writes no frame.
                 except (
@@ -128,13 +142,32 @@ class ControlServer:
                     ValueError,
                 ) as error:
                     reply = {"op": "error", "error": str(error)}
-                wire.send(sock, reply)
+                    if "id" in meta:
+                        reply["id"] = meta["id"]
+                wire.send(sock, reply, out)
         except (OSError, wire.ProtocolError):
             pass
         finally:
             store.close()
             self.supervisor.stop(owner)
             sock.close()
+
+    def _search(
+        self, meta: dict[str, Any], arrays: dict[str, wire.HostArray], owner: object
+    ) -> tuple[dict[str, Any], dict[str, wire.HostArray]]:
+        code, tiles = str(meta["code"]), arrays["tiles"][0]
+        if (
+            code not in SEARCH_CODES
+            or tiles.dtype != np.float32
+            or tiles.shape[1:] != (64, 4)
+        ):
+            raise ValueError(
+                f"a search takes float32 tiles [n, 64, 4] of a code in {SEARCH_CODES}"
+            )
+        start = time.perf_counter()
+        found = self.supervisor.search(owner, code, tiles)
+        seconds = time.perf_counter() - start
+        return {"op": "ok", "id": meta["id"], "seconds": seconds}, found
 
     def _handle(
         self,
@@ -161,12 +194,14 @@ class ControlServer:
             error = "" if found else gpus.smi_error()
             if error:
                 logger.warning("no GPU is left: %s", error)
-            return {
+            reply = {
                 "op": "ok",
                 "version": __version__,
                 "data_protocol": DATA_PROTOCOL,
                 "contracts": self.contracts,
-                "oqh": self.oqh,
+                "oqh": {t: 1 for t, versions in self.oqh.items() if 1 in versions},
+                "oqh_versions": {t: list(v) for t, v in self.oqh.items()},
+                "streams": list(self.streams),
                 "gpus": found,
                 "gpu_error": error,
                 "reserve": RESERVE_BYTES,
@@ -177,6 +212,13 @@ class ControlServer:
                 "links": gpus.links(),
                 "session": self.supervisor.status(),
             }
+            if found:
+                reply["trellis_search"] = {
+                    "v": 1,
+                    "codes": list(SEARCH_CODES),
+                    "gpus": len(found),
+                }
+            return reply
         if op == "probe":
             files = {str(k): int(v) for k, v in (meta.get("files") or {}).items()}
             return {
@@ -198,6 +240,12 @@ class ControlServer:
         if op == "delete":
             names = [str(n) for n in meta.get("names") or []]
             return {"op": "ok", "free": store.delete(names, running)}
+        if op == "plan":
+            folder = str(store.folder(str(meta["model"])))
+            plans = self.supervisor.plan(
+                folder, str(meta["model_type"]), int(meta["layers"])
+            )
+            return {"op": "ok", "plans": plans}
         if op == "start":
             model_type = str(meta["model_type"])
             if self.contracts.get(model_type) != meta.get("contract"):
@@ -211,7 +259,7 @@ class ControlServer:
             found = checkpoint.oqh_version(
                 checkpoint.load_config(folder) if config.exists() else {}
             )
-            if found is not None and self.oqh.get(model_type) != found:
+            if found is not None and found not in self.oqh.get(model_type, ()):
                 raise RuntimeError(
                     f"this helper does not read oQh weights (version {found}) "
                     f"of {model_type}"
@@ -225,10 +273,20 @@ class ControlServer:
                 host={"node_id": node_id, "name": str(meta.get("host_name") or "")},
                 token=wire.data_token(key, bytes.fromhex(str(meta["session"]))),
                 bind=local,
+                stream=bool(meta.get("stream")) and model_type in self.streams,
                 cancelled=lambda: _closed(sock),
             )
             return {"op": "ready", **ready}
         if op == "stop":
             self.supervisor.stop(owner)
             return {"op": "ok"}
+        if op == "trellis_search_open":
+            name = str(self.state.hosts().get(node_id, {}).get("name") or "")
+            host = {"node_id": node_id, "name": name}
+            found = self.supervisor.open_search(owner, host)
+            if hasattr(socket, "TCP_USER_TIMEOUT"):
+                sock.setsockopt(
+                    socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, _SEARCH_UNACKED_MS
+                )
+            return {"op": "ok", "ok": True, "gpus": found}
         raise RuntimeError(f"unknown op: {op!r}")

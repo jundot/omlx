@@ -7,6 +7,7 @@ import heapq
 import json
 import logging
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -38,6 +39,7 @@ from omlx.admin.benchmark import (
     get_run,
     run_benchmark,
 )
+from omlx.model_settings import ModelSettings
 
 # =============================================================================
 # BenchmarkRequest validation tests
@@ -843,6 +845,27 @@ class TestBenchmarkEngineSelection:
         assert run.status == "completed"
 
     @pytest.mark.asyncio
+    async def test_dflash_drafter_is_released_during_unload(self):
+        class Drafter:
+            source_path = "/models/draft/"
+
+        engine = _FakeBenchEngine()
+        engine.dflash_drafter = Drafter()
+        drafter_ref = weakref.ref(engine.dflash_drafter)
+        retained = []
+
+        async def unload(pool, model_id):
+            pool._engine.dflash_drafter = None
+            retained.append(drafter_ref() is not None)
+
+        settings = SimpleNamespace(dflash_enabled=True, dflash_draft_model="draft")
+        with patch.object(_FakeBenchEnginePool, "_unload_engine", unload):
+            run, _ = await self._run(settings=settings, engine=engine)
+
+        assert run.status == "completed"
+        assert retained == [False]
+
+    @pytest.mark.asyncio
     async def test_force_lm_engine_overrides_vlm_mtp_auto(self):
         settings = SimpleNamespace(
             vlm_mtp_enabled=True,
@@ -1331,6 +1354,10 @@ class TestFilterUploadedSettings:
         other = _filter_uploaded_settings(settings, "llama")
         assert "a8_prefill_enabled" not in other
         assert not [k for k in other if k.startswith(("deepseek_v41_", "qwen4_"))]
+        assert "dflash_draft_quant_enabled" not in other
+        drafted = self._settings(dflash_enabled=True, dflash_draft_model="/draft")
+        on = _filter_uploaded_settings(drafted, "qwen4_moe")
+        assert on["dflash_draft_quant_enabled"] is True
 
     def test_grammar_body_is_dropped_but_the_toggle_is_kept(self):
         out = _filter_uploaded_settings(
@@ -1903,16 +1930,15 @@ class TestSanitizeUploadError:
 
         resp = self._resp(
             status=403,
-            headers={"cf-mitigated": "challenge"},
+            headers={"cf-mitigated": "challenge", "cf-ray": "a6669f9b6ec0adf8-EWR"},
             text=_CF_INTERSTITIAL,
         )
-        msg = _sanitize_upload_error(resp)
-        assert "Cloudflare" in msg
-        assert "403" in msg
-        # The raw HTML body must NOT appear in the error message.
-        assert "<!DOCTYPE" not in msg
-        assert "Just a moment" not in msg
-        assert len(msg) < 300
+        assert _sanitize_upload_error(resp) == (
+            "Cloudflare challenged this request to omlx.ai "
+            "(HTTP 403, Ray ID a6669f9b6ec0adf8-EWR). The block applies to "
+            "your network, so retrying will not help. Report it to the "
+            "maintainer."
+        )
 
     def test_cloudflare_challenge_via_body_sniff(self):
         """Header missing but body still contains the interstitial — covers
@@ -2692,6 +2718,28 @@ class TestBenchmarkConcurrencyLift:
 
         assert pool.applied == [8]
         assert pool._scheduler_config.max_num_seqs == 12
+
+    @pytest.mark.asyncio
+    async def test_model_limit_is_lifted_and_restored(self):
+        pool = _CapPool(cap=16, engine=_CapEngine(cap=1))
+        pool._settings_manager = _FakeSettingsManager(
+            ModelSettings(max_concurrent_requests=1)
+        )
+        limits = []
+
+        async def apply_model_concurrency_limit(model_id, value=None):
+            limits.append((model_id, value))
+            pool._engine._engine.cap = value or 1
+
+        pool.apply_model_concurrency_limit = apply_model_concurrency_limit
+        run = _batch_run([8])
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        assert pool._engine._engine.peak_running == 8
+        assert limits == [("m", 8), ("m", None)]
 
     @pytest.mark.asyncio
     async def test_cap_restored_when_batch_phase_fails(self):

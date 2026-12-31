@@ -15,6 +15,7 @@ Usage:
 import argparse
 import hashlib
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -433,6 +434,31 @@ def _write_engine_commits(omlx_pkg_dir: Path):
         print(f"  Generated _engine_commits.json: {list(commits.keys())}")
 
 
+_MACOS_WHEEL_TAG_RE = re.compile(r"^Tag: \S+-macosx_(\d+)_(\d+)_\S+$", re.M)
+
+
+def sync_bundle_min_macos_version(info_plist: Path, site_packages: Path) -> str:
+    with info_plist.open("rb") as f:
+        current = plistlib.load(f)["LSMinimumSystemVersion"]
+    versions = [tuple(int(p) for p in current.split("."))]
+    for pattern in ("mlx-*.dist-info/WHEEL", "mlx_metal-*.dist-info/WHEEL"):
+        for wheel in site_packages.glob(pattern):
+            tags = _MACOS_WHEEL_TAG_RE.findall(wheel.read_text())
+            if tags:
+                versions.append(min((int(a), int(b)) for a, b in tags))
+    version = ".".join(str(p) for p in max(versions))
+    subprocess.run(
+        [
+            "/usr/libexec/PlistBuddy",
+            "-c",
+            f"Set :LSMinimumSystemVersion {version}",
+            str(info_plist),
+        ],
+        check=True,
+    )
+    return version
+
+
 # Maps each venvstacks layer name to the pyproject.toml sections whose
 # requirements feed into it. Entries:
 #   "project" → [project] dependencies (PEP 621)
@@ -731,7 +757,7 @@ def build_venvstacks():
 
 
 # mlx-audio git commit — aligned with pyproject.toml [audio] extra
-_MLX_AUDIO_GIT = "git+https://github.com/Neywa-Labs/mlx-audio@1157775c1999654b1ebde41ed03d88108e23f88b"
+_MLX_AUDIO_GIT = "git+https://github.com/Neywa-Labs/mlx-audio@a6fd88e302b25cbb65bba75fa95b62f9fe431e56"
 
 
 def _install_mlx_audio(export_dir: Path):
@@ -1114,6 +1140,12 @@ def main():
                         help="Write _engine_commits.json into the given "
                              "staged omlx package directory and exit. "
                              "`build.sh` uses this after copying Resources/omlx.")
+    parser.add_argument("--sync-min-macos-version",
+                        nargs=2,
+                        metavar=("INFO_PLIST", "SITE_PACKAGES"),
+                        help="Sync LSMinimumSystemVersion in INFO_PLIST with "
+                             "embedded mlx/mlx-metal wheels in SITE_PACKAGES "
+                             "and print the resolved version.")
     parser.add_argument("--macos-target",
                         help="Target macOS version for mlx/mlx-metal wheels "
                              "(e.g. 26.0). Downloads platform-specific wheels "
@@ -1126,6 +1158,15 @@ def main():
 
     if args.write_engine_commits:
         _write_engine_commits(Path(args.write_engine_commits))
+        return
+
+    if args.sync_min_macos_version:
+        info_plist_arg, site_packages_arg = args.sync_min_macos_version
+        print(
+            sync_bundle_min_macos_version(
+                Path(info_plist_arg), Path(site_packages_arg)
+            )
+        )
         return
 
     print(f"Building {APP_NAME} v{VERSION}")

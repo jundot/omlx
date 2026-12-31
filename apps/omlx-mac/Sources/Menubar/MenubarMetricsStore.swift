@@ -36,17 +36,22 @@ final class MenubarMetricsStore {
     private(set) var rates: [Kind: MetricRates] = [:]
     private(set) var history: [Kind: Series] = [:]
     private(set) var serverIsRunning = false
+    private(set) var modelIsLoaded = false
 
     /// One call per poller tick. Unknown readings surface as nil rates (the
     /// glyph shows "–") but roll a 0 into the history so the graph timeline
-    /// stays contiguous.
+    /// stays contiguous. An unknown model count keeps the last known state.
     func applyTick(
         live: MetricRates?,
         average: MetricRates?,
         alltime: MetricRates?,
-        serverRunning: Bool
+        serverRunning: Bool,
+        modelsLoaded: Int?
     ) {
         serverIsRunning = serverRunning
+        if let modelsLoaded {
+            modelIsLoaded = modelsLoaded > 0
+        }
         record(.live, live)
         record(.average, average)
         record(.alltime, alltime)
@@ -57,6 +62,10 @@ final class MenubarMetricsStore {
     func markServerStopped() {
         serverIsRunning = false
         rates = [:]
+    }
+
+    func clearModelIsLoaded() {
+        modelIsLoaded = false
     }
 
     private func record(_ kind: Kind, _ reading: MetricRates?) {

@@ -405,6 +405,78 @@ final class ServerProcessIntegrationTests: XCTestCase {
     }
 }
 
+final class ServerLogRotationTests: XCTestCase {
+    private var dir: URL!
+    private var logURL: URL { dir.appendingPathComponent("server.log") }
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-rotate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func archiveNames() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasPrefix("server.log.") }
+            .sorted()
+    }
+
+    func testNonEmptyLogIsArchivedAndLogPathFreedForFreshLog() throws {
+        try "crash output".write(to: logURL, atomically: true, encoding: .utf8)
+
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
+        let archives = try archiveNames()
+        XCTAssertEqual(archives.count, 1)
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent(archives[0]), encoding: .utf8),
+            "crash output"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path),
+                       "server.log must be free for doStart() to recreate.")
+    }
+
+    func testEmptyLogIsNotArchived() throws {
+        try Data().write(to: logURL)
+
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
+        XCTAssertEqual(try archiveNames(), [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path))
+    }
+
+    func testTrimDeletesOnlyTimestampedArchivesAndSparesDecoys() throws {
+        for day in 1...9 {
+            try "old".write(
+                to: dir.appendingPathComponent(String(format: "server.log.2026-01-%02d-000000", day)),
+                atomically: true, encoding: .utf8
+            )
+        }
+        let decoys = ["server.log.2025-pre-upgrade", "server.log.old", "server.log.2026-12-6-143015.log"]
+        for decoy in decoys {
+            try "user data".write(to: dir.appendingPathComponent(decoy), atomically: true, encoding: .utf8)
+        }
+        try "fresh crash".write(to: logURL, atomically: true, encoding: .utf8)
+
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
+        let decoyPaths = decoys.map { dir.appendingPathComponent($0).path }
+        XCTAssertEqual(try archiveNames().count, ServerLogRotation.archiveLimit + decoys.count)
+        for deleted in ["server.log.2026-01-01-000000", "server.log.2026-01-02-000000", "server.log.2026-01-03-000000"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(deleted).path),
+                           "\(deleted) is the oldest archive and must be trimmed.")
+        }
+        for path in decoyPaths {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "Decoys that are not `server.log.<timestamp>` must never be deleted.")
+        }
+    }
+}
+
 @MainActor
 final class StartupNoticeTests: XCTestCase {
     func testNoticeTakesTheSavedEndpointAndIsConsumedOnce() throws {

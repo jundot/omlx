@@ -9,6 +9,7 @@ projections the affine layouts of oQ2-oQ3 exports instead, and build(fmt="oqh") 
 oQh routed experts.
 """
 
+import sys
 import zlib
 from dataclasses import replace
 from functools import lru_cache
@@ -23,16 +24,33 @@ from mlx_lm.generate import BatchGenerator
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
-from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
+from omlx.oqh.trellis import TrellisExperts, TrellisLinear, install
 from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
+from omlx.patches.deepseek_v41.draft_sampling import (
+    _sums,
+    nucleus_floors,
+    sample_block,
+    settle_block,
+)
+from omlx.patches.deepseek_v41.dspark import proposal_hidden
 from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
+from omlx.patches.deepseek_v41.mtp import ConfidenceCut
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
-from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+from omlx.patches.mlx_lm_mtp import batch_generator, batch_policy, context_copy
+from omlx.utils.sampling import apply_top_p
 from tests.test_deepseek_v41 import run_two_ranks
+from tests.test_oqh import (
+    _quantize,
+    _rel,
+    _sign_bits,
+    _trellis_experts,
+    _trellis_linear,
+    _trellis_matrix,
+)
 
 _NEEDS_OQH = pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 
@@ -83,9 +101,8 @@ def _oqh_experts(weight, bits, key, row_parallel):
     n_exp, rows, cols = weight.shape
     block = oqh_format.block_for(cols, row_parallel)
     signs = mx.array(oqh_format.make_signs(key, cols)).astype(mx.float32)
-    gram = mx.broadcast_to(mx.eye(cols), (n_exp, cols, cols))
     m = OqhSwitchLinear(cols, rows, n_exp, bits, block)
-    m.weight, m.rscale, _, _ = oqh_quantize.quantize(weight.astype(mx.float32), gram, bits, signs, block)
+    m.update(_quantize(weight, bits, signs, block))
     m.oqh_signs = signs.reshape(-1, block).astype(mx.bfloat16)
     return m
 
@@ -108,6 +125,33 @@ def _release_parameters():
     _parameter.cache_clear()
 
 
+def _trellis(model, seed):
+    c, rng = model._config, np.random.default_rng(seed)
+    for layer in model.layers:
+        att, ffn = layer.attn, layer.ffn
+        signs = {"in": _sign_bits(rng, c.dim), "post": _sign_bits(rng, c.dim)}
+        for owner, name, role in [
+            (att, "wq_a", "in"), (att, "wkv", "in"), (att, "wq_b", None), (att, "wo_b", None),
+            (att.get("compressor"), "wkv", None), (att.get("compressor"), "wgate", None),
+            (att.get("indexer"), "wq_b", None), (att.get("indexer"), "wk", None),
+            (ffn.shared_experts, "w1", "post"), (ffn.shared_experts, "w3", "post"),
+            (ffn.shared_experts, "w2", None),
+        ]:
+            if owner is not None and name in owner:
+                setattr(owner, name, _trellis_linear(rng, *owner[name].weight.shape, signs.get(role)))
+        weights = {}
+        for proj, n, k, isign in [
+            ("gate_up_proj", 2 * c.moe_inter_dim, c.dim, signs["post"]),
+            ("down_proj", c.dim, c.moe_inter_dim, None),
+        ]:
+            tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+            weights.update({f"e.{proj}.{t}": mx.array(v) for t, v in tensors.items()})
+        ffn.experts = TrellisExperts(ffn.experts, "e", weights)
+    install(model)
+    mx.eval(model.parameters())
+    return model
+
+
 def build(seed=4121, fmt="mxfp", **overrides):
     model = LanguageModel(replace(config(), **overrides))
     model.load_weights(
@@ -127,17 +171,21 @@ def build(seed=4121, fmt="mxfp", **overrides):
 
     for layer in model.layers:
         att, ffn = layer.attn, layer.ffn
-        for name in ("wq_a", "wkv", "wq_b", "wo_b"):
-            role = name
-            setattr(att, name, quantized(getattr(att, name).weight, 8, "mxfp8"))
         # convert.py dequantizes the FP8 checkpoint's wo_a to bf16: exactly MXFP8 values
         packed, scales = mx.quantize(att.wo_a.weight, group_size=32, bits=8, mode="mxfp8")[:2]
         att.wo_a.weight = mx.dequantize(packed, scales, None, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16)
+        if fmt == "trellis":
+            continue
+        for name in ("wq_a", "wkv", "wq_b", "wo_b"):
+            role = name
+            setattr(att, name, quantized(getattr(att, name).weight, 8, "mxfp8"))
         for name in ("w1", "w2", "w3"):
             role = name
             setattr(ffn.experts, name, quantized(getattr(ffn.experts, name).weight, 4, "mxfp4"))
             role = "shared_experts"
             setattr(ffn.shared_experts, name, quantized(getattr(ffn.shared_experts, name).weight, 8, "mxfp8"))
+    if fmt == "trellis":
+        return _trellis(model, seed)
     mx.eval(model.parameters())
     return model
 
@@ -173,6 +221,7 @@ def shared_build():
         ("affine", True, 384),
         pytest.param("oqh", False, 256, marks=_NEEDS_OQH),
         pytest.param("oqh", True, 256, marks=_NEEDS_OQH),
+        ("trellis", False, 256),
     ],
 )
 def test_fused_decode_matches_unfused_block(monkeypatch, fmt, tiles, inter):
@@ -255,10 +304,49 @@ def test_fused_blocks_hold_wo_a_once_as_mxfp8():
     mx.random.seed(7)
     draw = mx.random.uniform(shape=(4,))
     mx.random.seed(7)
+    size = sum(layer.attn.wo_a.weight.nbytes for layer in model.layers)
     assert all(decode_fused.supported(layer, c) for layer in model.layers)
+    packed = sum(
+        layer.attn.wo_a.weight.nbytes + layer.attn.wo_a.scales.nbytes
+        for layer in model.layers
+    )
+    assert model.repacked_bytes == size - packed > 0
     assert mx.array_equal(mx.random.uniform(shape=(4,)), draw).item()
     assert all(layer.attn.wo_a.mode == "mxfp8" for layer in model.layers)
     assert mx.array_equal(model(ids, cache=model.make_cache()), ref).item()
+
+
+def test_offloaded_trellis_experts_decode_like_resident_ones(tmp_path):
+    model = verify_exact(build(fmt="trellis"))
+    c, entries, tensors = model._config, {}, {}
+    prefixes = [f"language_model.layers.{i}.ffn.experts" for i in range(c.n_layers)]
+    for prefix, layer in zip(prefixes, model.layers):
+        entries.update({f"{prefix}.{p}": {"code": "t4"} for p in ("gate_up_proj", "down_proj")})
+        tensors.update({f"{prefix}.{k}": v for k, v in tree_flatten(layer.ffn.experts.parameters())})
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    record = {"version": oqh_format.TRELLIS_VERSION, "tensors": entries}
+    raw = {"model_type": "deepseek_v41", "omlx_deepseek_v41": {"version": 1}, oqh_format.CONFIG_KEY: record}
+
+    def decode():
+        cache = model.make_cache()
+        mx.eval(model(mx.arange(3, 13)[None], cache=cache))
+        rows = [model(mx.array([[5]]), cache=cache), model(mx.array([[6, 7, 8]]), cache=cache, n_confirmed=1)]
+        mx.eval(rows)
+        return rows
+
+    resident = decode()
+    plan = ExpertOffloadPlan(tmp_path, raw, {k: "model.safetensors" for k in tensors}, c, 0.5)
+    try:
+        for prefix, layer in zip(prefixes, model.layers):
+            layer.ffn.experts, slots = plan.bind(layer.ffn.experts, prefix)
+            layer.ffn.reset_projection_state()
+            layer.reset_projection_state()
+        assert decode_fused.supported(model.layers[0], c)
+        for got, want in zip(decode(), resident):
+            assert mx.array_equal(got, want)
+        assert slots.misses > 0
+    finally:
+        plan.close()
 
 
 def test_offloaded_experts_decode_on_the_unfused_path(tmp_path):
@@ -641,6 +729,10 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     block_h, block_ids = h.reshape(1, batch, c.hc_mult, c.dim), ids.reshape(1, batch, -1)
     block = engram(block_h, block_ids, verify=True)
     assert mx.array_equal(block.reshape(single.shape), single).item()
+    h = h.astype(mx.bfloat16)
+    fused, by_ops = engram(h, ids), engram(h, ids, mx.zeros((batch, 1), mx.bool_))
+    np.testing.assert_allclose(fused.astype(mx.float32), by_ops.astype(mx.float32), rtol=2**-7, atol=1e-6)
+    assert mx.array_equal(fused[1:2], engram(h[1:2], ids[1:2])).item()
 
 
 @pytest.mark.parametrize(
@@ -651,6 +743,7 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
         pytest.param(2, 0, 11, "affine", id="full-window-2-0-affine"),
         pytest.param(2, 0, 2, "mxfp", id="filling-window-2-0-mxfp"),
         pytest.param(6, 3, 2, "affine", id="filling-window-6-3-affine"),
+        pytest.param(6, 3, 11, "trellis", id="full-window-6-3-trellis"),
     ],
 )
 def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted, prompt_length, fmt):
@@ -690,13 +783,35 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     assert mx.array_equal(model(nxt, cache=verified), model(nxt, cache=accepted_only)).item()
 
 
-def test_requests_verified_together_match_their_batched_decode():
+@pytest.mark.parametrize("fmt", ["affine", "trellis"])
+def test_a_wide_verify_rolls_back_to_every_accepted_count(fmt):
+    model = verify_exact(_dspark_build(fmt))
+    assert model._omlx_mtp_wide_copy_rows >= 24
+    rng = np.random.default_rng(43)
+    prompt, block, other = (rng.integers(3, 60, n).tolist() for n in (11, 25, 25))
+
+    def verified(tokens, kept):
+        cache = model.make_cache()
+        mx.eval(model(mx.array([prompt]), cache=cache))
+        logits, hidden = model(mx.array([tokens]), cache=cache, return_hidden=True, n_confirmed=1)
+        assert model.mtp_partial_rollback(cache, kept - 1, len(tokens) - 1)
+        held = [value for item in cache for value in item.cache]
+        return [logits[:, :kept], hidden[:, :kept], *held, model(mx.array([block[kept : kept + 1]]), cache=cache)]
+
+    for kept in range(1, 25):
+        same = block[:kept] + other[kept:24]
+        for got, want in zip(verified(block[:24], kept), verified(same, kept), strict=True):
+            assert got is want is None or mx.array_equal(got, want), kept
+
+
+@pytest.mark.parametrize("fmt", ["mxfp", "trellis"])
+def test_requests_verified_together_match_their_batched_decode(fmt):
     """mtp_verify_rows gives each request bit for bit the logits that decoding the same
     requests token by token as a batch gives, and after rolling back to the same accepted
     count the caches continue exactly like that batch's."""
     from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 
-    model = verify_exact(build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
+    model = verify_exact(build(fmt=fmt, vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
     rng = np.random.default_rng(37)
     # One request with a full window, one still filling it; different positions.
     prompts = [rng.integers(3, 60, 11).tolist(), rng.integers(3, 60, 2).tolist()]
@@ -784,7 +899,8 @@ def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
     assert result[:12] == expected
 
 
-def test_wide_context_copies_keep_greedy_output(monkeypatch):
+@pytest.mark.parametrize("after_block", [False, True])
+def test_wide_context_copies_keep_greedy_output(monkeypatch, after_block):
     batch_generator.apply()
     model = build(
         vocab_size=4096,
@@ -796,6 +912,7 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
         dspark_markov_rank=32,
     )
     prompt = [3, 4, 5, 6, 7, 8, 9, 10, 11]
+    monkeypatch.setattr(type(model), "_omlx_mtp_copies_follow_block", True)
     model.configure_mtp(True, 3)
     total = 72
     expected, cache = [], model.make_cache()
@@ -809,16 +926,36 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
     flips = [0, 1, 7, context_copy.MAX_COPY - 1, context_copy.MAX_COPY]
     accepted = []
 
-    def propose(self, limit, wide_limit=None):
-        done = len(self._ids) - len(prompt)
-        width = min(limit if wide_limit is None else wide_limit, context_copy.MAX_COPY)
+    def copy(done, width):
         copied = list(expected[done : done + width])
         wrong = flips[len(accepted) % len(flips)]
         if wrong < len(copied):
             copied[wrong] ^= 1
+        return copied
+
+    def propose(self, limit, wide_limit=None):
+        if after_block:
+            return []
+        width = min(limit if wide_limit is None else wide_limit, context_copy.MAX_COPY)
+        copied = copy(len(self._ids) - len(prompt), width)
         return copied if len(copied) >= 2 else []
 
+    def follow(self, drafts, limit):
+        return copy(len(self._ids) - len(prompt) + len(drafts), limit)
+
+    read_block = batch_generator._read_block_depth
+
+    def read_right_block(state, sizer, sync):
+        if after_block and state.context_copy is not None:
+            done = len(state.context_copy._ids) - len(prompt)
+            right = expected[done : done + state.drafts.shape[0]]
+            if len(right) == state.drafts.shape[0]:
+                state.drafts = mx.array(right, dtype=mx.uint32)
+        return read_block(state, sizer, sync)
+
+    monkeypatch.setattr(batch_generator, "_read_block_depth", read_right_block)
     monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(context_copy.ContextCopy, "follow", follow)
     monkeypatch.setattr(
         context_copy.ContextCopy,
         "observe",
@@ -850,7 +987,7 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
         generator.close()
     assert result[:total] == expected
     assert max(rows) == context_copy.MAX_COPY + 1, "a wide copy verifies 16 rows"
-    assert set(flips) <= set(accepted)
+    assert set(flips[:3] if after_block else flips) <= set(accepted)
 
 
 @pytest.mark.parametrize(
@@ -867,16 +1004,7 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
     batch_generator.apply()
     # Affine projections run on matrix tiles alone and in a batch, so each request's greedy
     # tokens are its single-request ones (batched MXFP8 rows round like batched decode).
-    model = build(
-        fmt="affine",
-        vocab_size=4096,
-        preserve_mtp=True,
-        n_mtp_layers=1,
-        dspark_block_size=3,
-        dspark_noise_token_id=2,
-        dspark_target_layer_ids=(2, 3, 4),
-        dspark_markov_rank=32,
-    )
+    model = _dspark_build()
     prompts = [[3 + r + j for j in range(9)] for r in range(0, 9 * count, 9)]
     model.configure_mtp(True, 3)
     # A fixed depth keeps the batch policy from timing-based parking.
@@ -928,6 +1056,423 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
     assert anchored and all(anchored)
     for uid, want in zip(uids, expected):
         assert result[uid][:8] == want
+
+
+def _dspark_build(fmt="affine", **overrides):
+    return build(
+        fmt=fmt,
+        vocab_size=4096,
+        preserve_mtp=True,
+        n_mtp_layers=1,
+        dspark_block_size=3,
+        dspark_noise_token_id=2,
+        dspark_target_layer_ids=(2, 3, 4),
+        dspark_markov_rank=32,
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize("fmt", ["affine", "mxfp"])
+@pytest.mark.parametrize("batch", [3, 17])
+def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
+    model = verify_exact(_dspark_build(fmt))
+    rng = np.random.default_rng(5)
+    prompts = [rng.integers(3, 60, 13 + r).tolist() for r in range(batch)]
+    singles, rows, plain_rows = [], [], []
+    for p in prompts:
+        for target in (singles, rows, plain_rows):
+            cache = model.make_cache()
+            mx.eval(model(mx.array([p[:-1]]), cache=cache))
+            target.append(cache)
+
+    def merged(caches):
+        return [DeepseekV41Cache.merge([caches[r][i] for r in range(batch)]) for i in range(len(caches[0]))]
+
+    batched, plain = merged(rows), merged(plain_rows)
+    tokens = mx.array([[p[-1]] for p in prompts])
+    logits, hidden = model(tokens, cache=batched, return_hidden=True)
+    assert mx.array_equal(logits, model(tokens, cache=plain))
+    for r, (p, cache) in enumerate(zip(prompts, singles)):
+        want_logits, want_hidden = model(mx.array([[p[-1]]]), cache=cache, return_hidden=True)
+        if fmt == "affine":
+            assert mx.array_equal(logits[r], want_logits[0])
+            assert mx.array_equal(hidden[r], want_hidden[0])
+        else:
+            for got, want in ((logits[r], want_logits[0]), (hidden[r], want_hidden[0])):
+                got, want = np.asarray(got.astype(mx.float32)), np.asarray(want.astype(mx.float32))
+                np.testing.assert_allclose(got, want, rtol=0, atol=1e-6 * np.abs(want).max())
+        assert batched[0].extract(r).size() == cache[0].size()
+
+
+def _release_drafter(**overrides):
+    model = _dspark_build("mxfp", **overrides)
+    for stage in model.mtp:
+        att, ffn = stage.attn, stage.ffn
+        packed, scales = mx.quantize(att.wo_a.weight, group_size=32, bits=8, mode="mxfp8")[:2]
+        att.wo_a.weight = mx.dequantize(packed, scales, None, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16)
+        for owner, names, bits, mode in (
+            (att, ("wq_a", "wkv", "wq_b", "wo_b"), 8, "mxfp8"),
+            (ffn.experts, ("w1", "w2", "w3"), 4, "mxfp4"),
+            (ffn.shared_experts, ("w1", "w2", "w3"), 8, "mxfp8"),
+        ):
+            for name in names:
+                packed, scales = mx.quantize(getattr(owner, name).weight, group_size=32, bits=bits, mode=mode)[:2]
+                setattr(owner, name, QuantizedProjection(packed, scales, bits, mode))
+    mx.eval(model.parameters())
+    return model
+
+
+def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+    model = _release_drafter()
+    c = model._config
+    rng = np.random.default_rng(11)
+    taps = len(c.dspark_target_layer_ids) * c.dim
+    caches = []
+    for _ in range(2):
+        cache = model.make_mtp_cache()
+        rows = rng.normal(0, 0.5, (1, c.window_size + 3, taps)).astype(np.float32)
+        model.dspark_append_context(mx.array(rows).astype(mx.bfloat16), cache)
+        caches.append(cache)
+    anchors = mx.array([[5], [9]])
+    calls = {"fused": 0}
+    real = decode_fused.draft_block_nb
+
+    def counted(*args, **kwargs):
+        calls["fused"] += 1
+        return real(*args, **kwargs)
+
+    def drafts():
+        return [
+            proposal_hidden(model, anchors[:n], [[cache[s] for cache in caches[:n]] for s in range(len(model.mtp))])
+            for n in (1, 2)
+        ]
+
+    monkeypatch.setattr(decode_fused, "draft_block_nb", counted)
+    fused = drafts()
+    assert calls["fused"] == 2 * len(model.mtp)
+    monkeypatch.setattr(decode_fused, "supported", lambda blk, c: False)
+    for got, want in zip(fused, drafts()):
+        got, want = np.asarray(got.astype(mx.float32)), np.asarray(want.astype(mx.float32))
+        assert np.sqrt(np.mean((got - want) ** 2) / np.mean(want**2)) < 0.05
+
+
+@pytest.mark.parametrize("accepted", [0, 2, 3])
+def test_a_block_queued_before_the_accept_count_is_known_matches(accepted):
+    model = _release_drafter(dspark_n_routed_experts=16, dspark_n_activated_experts=1)
+    c = model._config
+    rng = np.random.default_rng(12)
+    taps = len(c.dspark_target_layer_ids) * c.dim
+    rows = mx.array(rng.normal(0, 0.5, (1, c.window_size + 9, taps)).astype(np.float32)).astype(mx.bfloat16)
+    queued, plain = model.make_mtp_cache(), model.make_mtp_cache()
+    for cache in (queued, plain):
+        model.dspark_append_context(rows[:, :-4], cache)
+    verified, anchor, count = rows[:, -4:], mx.array([7]), accepted + 1
+    build = model.dspark_prepare_block(None, verified, mx.array([accepted]), anchor, 3, 3, queued)
+    got = build()
+    model.dspark_commit_block(queued, count)
+    want, _ = model.dspark_forward(verified[:, :count], anchor[None], plain, draft_length=3)
+    assert mx.allclose(got, want, rtol=1e-2, atol=1e-2)
+    for ring, other in zip(queued, plain):
+        assert ring.offset == other.offset
+        assert mx.allclose(ring.keys, other.keys, rtol=1e-2, atol=1e-3)
+
+
+@pytest.mark.parametrize("start", [5, 40])
+@pytest.mark.parametrize("rows", [1, 3, 4, 7])
+def test_a_verify_takes_the_layer_started_before_its_length_was_known(monkeypatch, start, rows):
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    model = _release_drafter()
+    model.configure_mtp(True, 3)
+    ids = mx.arange(3, 3 + start)[None]
+    window, drafts = mx.array([[7, 8, 9, 10, 11, 12, 13]]), mx.array([8, 9, 10], mx.uint32)
+    runs, blocks = [], []
+    verify = decode_fused.decode_block_verify
+    monkeypatch.setattr(decode_fused, "decode_block_verify", lambda blk, *args: blocks.append(blk) or verify(blk, *args))
+    for early in (False, True):
+        cache = model.make_cache()
+        mx.eval(model(ids, cache=cache), [item.state for item in cache])
+        if early:
+            model.dspark_expect(cache, 7, drafts)
+        blocks.clear()
+        verified, _ = model(window[:, :rows], cache=cache, return_hidden=True, n_confirmed=1)
+        assert any(blk is model.layers[0] for blk in blocks) != (early and rows <= 4)
+        model.mtp_partial_rollback(cache, 0, rows - 1)
+        runs.append([verified, model(window[:, 1:2], cache=cache)])
+    for plain, early in zip(*runs):
+        assert mx.array_equal(plain, early)
+
+
+def test_a_started_layer_is_dropped_when_other_tokens_follow():
+    model = _release_drafter()
+    model.configure_mtp(True, 3)
+    cache = model.make_cache()
+    mx.eval(model(mx.arange(3, 43)[None], cache=cache))
+    model.dspark_expect(cache, 7, mx.array([8, 9], mx.uint32))
+    item = cache[0].extract(0)
+    assert model._take_first_layer(np.array([7, 9]), item) is None
+    model.dspark_expect(cache, 7, mx.array([8, 9], mx.uint32))
+    mx.eval(model(mx.array([[5]]), cache=cache))
+    assert model._take_first_layer(np.array([7, 8]), cache[0].extract(0)) is None
+
+
+def _draw(logits, temperature, cut, embed, weight, confidence=None, sure=None, top_p=1.0):
+    markov = SimpleNamespace(embed=SimpleNamespace(weight=embed), head=SimpleNamespace(weight=weight))
+    confidence = mx.zeros((embed.shape[1],)) if confidence is None else confidence
+    sure = mx.zeros((logits.shape[0],)) if sure is None else sure
+    return sample_block(markov, sure, confidence, logits, mx.array([9]), temperature, top_p, cut)
+
+
+def _nucleus(scores, top_p):
+    return apply_top_p(scores - mx.logsumexp(scores, axis=-1, keepdims=True), top_p)
+
+
+@pytest.mark.parametrize("top_p", [0.1, 0.5, 0.8, 0.95, 0.999])
+def test_a_nucleus_floor_keeps_what_top_p_sampling_keeps(top_p):
+    rng = np.random.default_rng(3)
+    noise = rng.normal(0, 1, (6, 4096)).astype(np.float32)
+    falls = np.log(1 + rng.permuted(np.tile(np.arange(4096), (6, 1)), axis=1)).astype(np.float32)
+    rows = [noise[0] * 3, noise[1] * 0.2, np.round(noise[2] * 4) / 2, -falls[3] * 1.3 + noise[3], np.zeros(4096), noise[5] * 9]
+    logits = mx.array(np.stack(rows).astype(np.float32))
+    open_floors = mx.full((16,), -mx.inf)
+    floors, exact = nucleus_floors(logits, _sums(logits, open_floors, mx.array(1.0)), top_p)
+    kept, want = logits >= floors[:6, None], _nucleus(logits, top_p) > -mx.inf
+    assert exact[:1].item() and exact[2:4].all().item() and exact[5:6].item()
+    for row in range(6):
+        if exact[row].item():
+            assert mx.array_equal(kept[row], want[row])
+        else:
+            assert (kept[row] >= want[row]).all().item()
+    assert not exact[4].item()
+    flat = mx.full((4096,), -np.log(4096))
+    assert settle_block(logits[3:5], mx.array([1]), [flat], 1.0, top_p)[-1].item() == 0
+    assert settle_block(logits[2:4], mx.array([1]), [flat], 1.0, top_p)[-1].item() == 1
+
+
+@pytest.mark.parametrize("temperature,top_p", [(0.0, 1.0), (0.6, 1.0), (1.0, 1.0), (1.0, 0.8), (0.6, 0.95)])
+def test_block_draws_follow_the_biased_logits(temperature, top_p):
+    rng = np.random.default_rng(4)
+    embed, weight = (mx.array(rng.normal(0, s, (1024, 256)).astype(np.float32)).astype(mx.bfloat16) for s in (1, 0.2))
+    confidence, sure = (mx.array(rng.normal(0, 0.1, n).astype(np.float32)) for n in (256, 2))
+    logits, counts, draws = mx.array(rng.normal(0, 2, (2, 1024)).astype(np.float32)), np.zeros(1024), 3000
+    mx.random.seed(3)
+    for _ in range(draws if temperature else 1):
+        drafts, densities, trust = _draw(logits, temperature, 0.0, embed, weight, confidence, sure, top_p)
+        counts[int(drafts[0].item())] += 1
+    previous = 9
+    for row, draft in enumerate(drafts.tolist()):
+        want = logits[row] + embed[previous].astype(mx.float32) @ weight.astype(mx.float32).T
+        highest = mx.softmax(want).max().item()
+        head = (sure[row] + embed[previous].astype(mx.float32) @ confidence).item()
+        odds = (2 * head + np.log(highest / (1 - highest))) / 3
+        assert trust[row].item() == pytest.approx(1 / (1 + np.exp(-odds)), abs=1e-3)
+        if temperature:
+            density = (_nucleus(want, top_p) if top_p < 1 else want) / temperature
+            assert mx.allclose(densities[row], density - mx.logsumexp(density), atol=1e-2)
+        else:
+            assert mx.argmax(want).item() == draft
+        previous = draft
+    if temperature:
+        expected = np.exp(np.asarray(densities[0]))
+        noise = np.sqrt(2 / np.pi * expected * (1 - expected) / draws).sum() / 2
+        assert 0.5 * np.abs(counts / draws - expected).sum() < 1.3 * noise
+
+
+def test_a_block_cut_by_its_confidences_keeps_the_law_of_the_target(monkeypatch):
+    rng = np.random.default_rng(8)
+    embed, weight = (mx.array(rng.normal(0, 0.4, (1024, 32)).astype(np.float32)).astype(mx.bfloat16) for _ in range(2))
+    logits, sure = mx.full((2, 1024), -50.0), mx.array([0.4, 0.0])
+    logits[:, :3] = mx.array([[1.1, 0.4, -0.9], [0.2, 0.9, -0.6]])
+    first, second = rng.dirichlet(np.ones(3)), rng.dirichlet(np.ones(3), 3)
+    law, kept, cut = np.zeros((3, 3)), set(), ConfidenceCut(0.3, 2)
+
+    def draw(*uniform):
+        monkeypatch.setattr(mx.random, "uniform", lambda shape: mx.array(uniform))
+        drafts, densities, trust = _draw(logits, 1.0, 0.3, embed, weight, sure=sure)
+        return drafts.tolist(), [np.exp(np.asarray(row)[:3], dtype=np.float64) for row in densities], trust.tolist()
+
+    def settled(one, two, q, depth):
+        joint, reach = np.zeros((3, 3)), min(1, first[one] / q[0][one])
+        left = np.maximum(first - q[0], 0)
+        if depth == 2:
+            both = min(1, reach * second[one, two] / q[1][two])
+            after = np.maximum(reach * second[one] - q[1], 0)
+            only = (1 - both) * after.sum() / (after.sum() + 1 - reach)
+            joint[one, two] += both
+            joint[one] += only * after / after.sum()
+            none = 1 - both - only
+        else:
+            joint[one] += reach * second[one]
+            none = 1 - reach
+        return joint + none * (left / left.sum())[:, None] * second
+
+    def middle(q, token):
+        return q[:token].sum() + q[token] / 2
+
+    for one in range(3):
+        for two in range(3):
+            q = draw(0.0, 0.0)[1][0]
+            q = [q, draw(middle(q, one), 0.0)[1][1]]
+            drafts, densities, trust = draw(middle(q[0], one), middle(q[1], two))
+            assert drafts == [one, two]
+            depth = cut.choose(trust)
+            kept.add(depth)
+            law += densities[0][one] * densities[1][two] * settled(one, two, densities, depth)
+    assert kept == {1, 2}
+    np.testing.assert_allclose(law, first[:, None] * second, atol=1e-5)
+
+
+@pytest.mark.parametrize("top_p", [1.0, 0.7])
+def test_a_settled_block_keeps_the_law_of_the_target(top_p):
+    rng, draws = np.random.default_rng(6), 6000
+    target = [rng.dirichlet(np.ones(3)), rng.dirichlet(np.ones(3), 3), rng.dirichlet(np.ones(3))]
+    rows = [target[0], *target[1], target[2]]
+    if top_p < 1:
+        sampled = [np.exp(np.asarray(_nucleus(mx.log(mx.array(law))[None], top_p)[0])) for law in rows]
+        sampled = [law / law.sum() for law in sampled]
+        assert any((law == 0).any() for law in sampled)
+    else:
+        sampled = rows
+    drafted = [rng.dirichlet(np.ones(3) * 3), rng.dirichlet(np.ones(3) * 3, 3)]
+
+    def row(law):
+        return mx.concatenate([mx.log(mx.array(law.astype(np.float32))), mx.full((1021,), -mx.inf)])
+
+    want = 0.0
+    for one in range(3):
+        reach = min(1, sampled[0][one] / drafted[0][one])
+        want += drafted[0][one] * reach
+        want += drafted[0][one] * np.minimum(reach * sampled[1 + one], drafted[1][one]).sum()
+    law, kept, packets = np.zeros((3, 3)), 0, []
+    mx.random.seed(2)
+    for _ in range(draws):
+        one = rng.choice(3, p=drafted[0])
+        two = rng.choice(3, p=drafted[1][one])
+        logits = mx.stack([row(target[0]), row(target[1][one]), row(target[2])])
+        densities = [row(drafted[0]), row(drafted[1][one])]
+        packets.append(settle_block(logits, mx.array([one, two]), densities, 1.0, top_p))
+        mx.async_eval(packets[-1])
+    for packet in packets:
+        count, one, two, token, *same, valid = packet.tolist()
+        assert same == [token, token] and valid == 1
+        kept += count
+        if count == 0:
+            law[token] += sampled[1 + token]
+        else:
+            law[one, two if count == 2 else token] += 1
+    assert kept / draws == pytest.approx(want, abs=0.03)
+    assert 0.5 * np.abs(law / draws - sampled[0][:, None] * np.stack(sampled[1:4])).sum() < 0.03
+
+
+def test_block_draws_drop_the_bias_once_a_block_is_unlikely_to_hold():
+    embed = mx.ones((1024, 256), mx.bfloat16)
+    weight = embed * mx.arange(1024)[:, None].astype(mx.bfloat16)
+    logits = mx.zeros((2, 1024))
+    biased, plain = (_draw(logits, 1.0, cut, embed, weight)[1][1] for cut in (0.0, 1.0))
+    assert mx.allclose(plain, mx.full((1024,), -np.log(1024)), atol=1e-4)
+    assert biased.max().item() > plain.max().item() + 1
+
+
+@pytest.mark.parametrize("drafts", [True, False])
+def test_no_step_launches_a_kernel_that_loading_did_not_compile(monkeypatch, drafts):
+    for name, module in list(sys.modules.items()):
+        if name.startswith(("omlx.patches.deepseek_v41.", "omlx.custom_kernels.trellis.")):
+            for value in list(vars(module).values()):
+                if hasattr(value, "cache_clear"):
+                    value.cache_clear()
+    launched, metal_kernel = set(), mx.fast.metal_kernel
+
+    def recorded(**spec):
+        kernel = metal_kernel(**spec)
+
+        def launch(**call):
+            inputs = [(a.dtype, a.size < 8) for a in call["inputs"]]
+            launched.add((spec["name"], str(call.get("template")), str(inputs)))
+            return kernel(**call)
+
+        return launch
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", recorded)
+    model = _release_drafter(index_n_heads=16)
+    model._config.dspark_block_size = 5
+    model.configure_mtp(drafts, 5)
+    model.compile_step_kernels()
+    ids, caches = mx.arange(3, 23)[None], [model.make_cache() for _ in range(3)]
+    for cache in caches:
+        mx.eval(model._omlx_prefill(ids, cache=cache), [item.state for item in cache])
+    compiled = set(launched)
+    launched.clear()
+    merged = [DeepseekV41Cache.merge(rows) for rows in zip(*caches)]
+    mx.eval(model(ids[:, :3].T, cache=merged))
+    if drafts:
+        for rows in (500, 2, 5, 13):
+            logits, hidden = model(mx.tile(ids, 25)[:, :rows], cache=caches[0], return_hidden=True, n_confirmed=1)
+            model.mtp_partial_rollback(caches[0], 0, rows - 1)
+        mx.eval(model.mtp_verify_rows(ids[:, :8].reshape(2, 4), caches[1:])[0])
+        rings = model.make_mtp_cache()
+        model.dspark_append_context(hidden, rings)
+        for depth in (1, 3, 5):
+            block = model.dspark_prepare_block(None, hidden, ids[0, :1], ids[0, :1], 12, depth, rings)()
+            for top_p in (1.0, 0.9) if decode_nax.nax_enabled() else ():
+                tokens, densities, trust = model.dspark_sample_block(block, ids[0, :1], 0.7, top_p, 0.3)
+                mx.eval(trust, model.dspark_settle_block(logits[0, : depth + 1], tokens, densities, 0.7, top_p))
+            mx.eval(block)
+        mx.eval(model.dspark_hidden_rows([hidden[:, :2]] * 3, [ids[:, :1]] * 3, [rings] * 3, draft_length=3))
+    assert launched and launched <= compiled
+
+
+def test_requests_activate_drafting_in_one_forward(monkeypatch):
+    batch_generator.apply()
+    model = _dspark_build()
+    prompts = [[3 + r + j for j in range(9)] for r in range(0, 18, 9)]
+    model.configure_mtp(True, 3)
+    model._omlx_mtp_depth_fixed = True
+    expected = []
+    for prompt in prompts:
+        tokens, cache = [], model.make_cache()
+        for s in range(0, len(prompt) - 1, 4):
+            model(mx.array([prompt[s : min(s + 4, len(prompt) - 1)]]), cache=cache)
+        ids = mx.array([prompt[-1:]])
+        for _ in range(16):
+            token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
+            tokens.append(token)
+            ids = mx.array([[token]])
+        expected.append(tokens)
+    activations = []
+    real = batch_generator._initial_batch_forward
+
+    def counted(gen_batch):
+        shared = real(gen_batch)
+        activations.append((len(gen_batch.uids), shared is not None))
+        return shared
+
+    monkeypatch.setattr(batch_generator, "_initial_batch_forward", counted)
+    steps = []
+
+    def needs_standard(self):
+        steps.append(1)
+        return len(steps) % 4 == 0
+
+    monkeypatch.setattr(batch_policy.BatchPolicy, "needs_standard", needs_standard)
+    generator = BatchGenerator(
+        model, max_tokens=16, prefill_step_size=4, prefill_batch_size=2,
+        sampler=lambda logits: mx.argmax(logits, -1),
+    )
+    result = {}
+    try:
+        uids = generator.insert(prompts)
+        for _ in range(96):
+            _, responses = generator.next()
+            for response in responses:
+                result.setdefault(response.uid, []).append(response.token)
+            if all(len(result.get(uid, [])) >= 16 for uid in uids):
+                break
+    finally:
+        generator.close()
+    full = [shared for rows, shared in activations if rows == 2]
+    assert len(full) >= 2 and all(full), activations
+    for uid, want in zip(uids, expected):
+        assert result[uid][:16] == want
 
 
 # Two pipeline ranks run batched Lightning MTP for two requests (rank 0 holds the head and
@@ -1172,7 +1717,7 @@ def test_nax_affine_exactness_and_row_invariance(bits, gs):
     for sl in (slice(0, 1), slice(0, 6), slice(8, 16)):
         sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
         assert mx.array_equal(wide[sl], sub).item()
-    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(16)])
+    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj)[0] for r in range(16)])
     np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
 
 
@@ -1190,6 +1735,24 @@ def test_nax_head_bf16_matches_reference_and_is_row_invariant():
     for n_sub in (1, 4, 8):
         sub = head.project_logits(x[:n_sub], w)
         assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
+
+
+def test_packed_head_keeps_every_bf16_value():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(5)
+    values = rng.normal(0, 0.05, (4096, 256)).astype(np.float32)
+    values[rng.random(values.shape) < 5e-4] *= 1e-6
+    values[17, 3], values[4095, 255] = 0.0, -1e-30
+    w = mx.array(values).astype(mx.bfloat16)
+    packed = head.PackedHead.pack(w)
+    x = mx.array(rng.normal(0, 1.0, (16, 256)).astype(np.float32)).astype(mx.bfloat16)
+    np.testing.assert_allclose(packed(x), head.project_logits(x, w), rtol=1e-5, atol=1e-5)
+    for rows in (1, 5):
+        assert mx.array_equal(packed(x)[:rows], packed(x[:rows])).item()
+    columns = mx.eye(256, dtype=mx.bfloat16)
+    assert mx.array_equal(packed(columns), w.astype(mx.float32).T).item()
+    assert mx.allclose(packed(columns, draft=True), w.astype(mx.float32).T, rtol=1 / 16, atol=1e-4).item()
 
 
 def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):
@@ -1385,3 +1948,99 @@ def test_nax_compress_and_index_wk_respect_quantize_input():
         rtol=2e-2,
         atol=1e-2,
     )
+
+
+@pytest.mark.parametrize("code,k", [("t6", 1280), ("t6", 2048), ("t6", 8192), ("t4", 2048), ("t2", 2048)])
+def test_trellis_projection_rows_match_one_token_decode(code, k):
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    tensors, dense = _trellis_matrix(np.random.default_rng(11), code, 256, k)
+    proj = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((20, k)).astype(mx.bfloat16)
+    rows = mx.concatenate([decode_fused._trellis_proj(proj, x[i : i + 1], True) for i in range(20)])
+    assert _rel(rows, x.astype(mx.float32) @ mx.array(dense.astype(np.float32)).T) < 0.01
+    for m in (*range(2, 17), 20):
+        assert mx.array_equal(decode_fused._trellis_proj(proj, x[:m], True), rows[:m]).item(), m
+
+
+def test_hyper_connection_step_adds_contributions_in_order():
+    mx.random.seed(37)
+    c = SimpleNamespace(hc_mult=4, dim=256)
+    h = mx.random.normal((3, 4 * 256)).astype(mx.bfloat16)
+    coef = mx.random.normal((3, 24))
+    parts = (3 * mx.random.normal((3, 7, 256))).astype(mx.bfloat16)
+    total = mx.zeros((3, 256))
+    for j in range(7):
+        total = total + parts[:, j]
+    want = decode_fused._expand((h, coef, total.astype(mx.bfloat16), None), c)
+    got = decode_fused._expand((h, coef, None, parts), c)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(got, want))
+
+
+@pytest.mark.parametrize("rows", [1, 7, 16])
+def test_trellis_rope_rows_match_a_rope_launch_behind_the_projection(rows):
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    tensors = _trellis_matrix(np.random.default_rng(5), "t6", 1024, 1280)[0]
+    proj = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((rows, 1280)).astype(mx.bfloat16)
+    cos, sin = mx.random.normal((rows, 32)), mx.random.normal((rows, 32))
+    want = decode_fused.rope_activation(proj.nax_rows(x).reshape(1, rows, 2, 512), cos, sin)
+    assert mx.array_equal(proj.nax_rope_rows(x, cos, sin, 512), want.reshape(rows, -1)).item()
+
+
+def test_trellis_nax_verify_exact_and_woa_bf16():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+
+    model = verify_exact(build(fmt="trellis", vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
+    c = model._config
+    att = model.layers[0].attn
+    wq, ws = decode_fused._woa_mxfp8(att)
+    rng = np.random.default_rng(7)
+    oq = mx.array(rng.normal(0, 0.5, (16, c.n_heads * c.head_dim)).astype(np.float32)).astype(mx.bfloat16)
+    y16 = decode_nax.woa_nax(oq, wq, ws, c, quantize=False)
+    y1 = decode_nax.woa_nax(oq[:1], wq, ws, c, quantize=False)
+    y6 = decode_nax.woa_nax(oq[:6], wq, ws, c, quantize=False)
+    rows = c.o_groups * c.o_lora_rank
+    k = c.n_heads * c.head_dim // c.o_groups
+    ref1 = decode_layer.kernel("woa_bf16_nb")(
+        inputs=[oq[:1], wq, ws],
+        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", 1)],
+        grid=(rows // 32 * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, rows)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    mx.eval(y16, y1, y6, ref1)
+    assert mx.array_equal(y16[:1], y1).item()
+    assert mx.array_equal(y16[:6], y6).item()
+    np.testing.assert_allclose(
+        np.asarray(y1.astype(mx.float32)),
+        np.asarray(ref1.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+    prompt = [3, 5, 7, 9, 11, 13, 15, 17]
+    block_ids = [21, 23, 25, 27, 29, 31]
+
+    def prefill():
+        cache = model.make_cache()
+        mx.eval(model(mx.array([prompt]), cache=cache))
+        return cache
+
+    # Invariant: prefill all caches before solo decode lazily converts layers[1..].attn.wo_a to MXFP8.
+    c_seq, c_ver, c_b0, c_b1 = (prefill() for _ in range(4))
+    solo = [model(mx.array([[t]]), cache=c_seq)[0, -1] for t in block_ids]
+    mx.eval(*solo)
+    solo_all = mx.stack(solo)
+
+    ver_lg = model(mx.array([block_ids]), cache=c_ver, n_confirmed=1)[0]
+    mx.eval(ver_lg)
+    assert mx.array_equal(ver_lg, solo_all).item()
+
+    b2_lg, _, _ = model.mtp_verify_rows(mx.array([block_ids, block_ids]), [c_b0, c_b1])
+    mx.eval(b2_lg)
+    assert mx.array_equal(b2_lg[0], solo_all).item()
+    assert mx.array_equal(b2_lg[1], solo_all).item()

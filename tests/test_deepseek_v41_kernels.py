@@ -6,12 +6,15 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from omlx.patches.deepseek_v4 import switch_layers
 from omlx.patches.deepseek_v41 import (
     activation,
     decode_fused,
     decode_layer,
     hyper_connection,
+    index_rows_nax,
     kernels,
+    language,
     routing,
 )
 from omlx.patches.deepseek_v41.gemv import mxfp8_gemv
@@ -516,6 +519,7 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
     record(hyper_connection, "_sinkhorn_kernel")
     record(hyper_connection, "_post_kernel")
     record(routing, "_kernel")
+    record(switch_layers, "_mxfp4_block_builder")
 
     mx.random.seed(509)
     for count in (100, 101, 129):
@@ -540,8 +544,11 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
         routed = mx.random.normal((6 * rows, 1, 128)).astype(mx.bfloat16)
         inverse = mx.arange(6 * rows, dtype=mx.uint32)
         assert routing.combine_sorted_experts(routed, inverse, x) is not None
+        meta, count = switch_layers._build_mxfp4_blocks(mx.zeros(20 * rows), 4, 16)
+        assert meta.shape == ((20 * rows + 15) // 16 + 4, 3)
+        assert np.array(meta[: count.item()])[:, 2].sum() == 20 * rows
 
-    assert len(templates) == 8
+    assert len(templates) == 9
     assert {key: len(seen) for key, seen in templates.items() if len(seen) != 1} == {}
 
 
@@ -630,27 +637,7 @@ def test_mxfp8_gemv_matches_quantized_matmul(n, k, dtype):
     assert mxfp8_gemv(mx.zeros((5, 1, k), dtype), weight, scales) is None
 
 
-@pytest.mark.parametrize("width,distinct", [(4096, 0), (70000, 0), (9000, 3)])
-def test_radix_selection_matches_tile_selection(width, distinct):
-    rng = np.random.default_rng(width)
-    if distinct:
-        # Few distinct scores overflow the gathered threshold bin.
-        data = rng.integers(0, distinct, (1, 3, width)).astype(np.float32)
-    else:
-        data = rng.normal(size=(1, 3, width)).astype(np.float32)
-    data[0, 0, :700] = -np.inf
-    data[0, 1, ::3] = 0.0
-    data[0, 1, 1::3] = -0.0
-    scores = mx.array(data)
-    for count in (1, 512, 2048):
-        _, expected = kernels._tile_topk(scores, count)
-        actual = kernels._radix_topk(scores, count)
-        np.testing.assert_array_equal(
-            np.sort(np.asarray(actual), -1), np.sort(np.asarray(expected), -1)
-        )
-
-
-@pytest.mark.parametrize("width,distinct", [(7, 0), (2048, 0), (4096, 4), (9000, 0)])
+@pytest.mark.parametrize("width,distinct", [(7, 0), (2048, 0), (4096, 4), (9000, 0), (70000, 0), (9000, 3)])
 def test_index_select_matches_selection_pipelines(width, distinct):
     """Decode / verify selection: the tile top-k + sort pipeline (packed_index_topk) and the
     argsort pipeline over candidates (Indexer), ties to the lower position, -inf as -1."""
@@ -698,7 +685,8 @@ def test_deep_prefill_index_selection_matches_full_scores():
     [
         (2, False, 4103, 37),
         (2, True, 4103, 37),
-        (1, False, 65539, 257),  # More than one 64 MiB score group.
+        (1, False, 65539, 257),
+        (1, False, 1027, 300),
     ],
 )
 def test_deep_prefill_candidate_source_matches_full_scores(
@@ -719,19 +707,63 @@ def test_deep_prefill_candidate_source_matches_full_scores(
     lengths = (mx.arange(start + 1, start + length + 1) // ratio)[None, :, None]
     expected_blocks = mx.sort(candidate_block_ids(scores, lengths, 512, 8), -1)
     calls = []
-    original = kernels._radix_topk
+    original = kernels.index_select
 
     def tracked(scores, count):
         calls.append(scores.nbytes)
         return original(scores, count)
 
-    monkeypatch.setattr(kernels, "_radix_topk", tracked)
+    monkeypatch.setattr(kernels, "_SCORE_GROUP_BYTES", 64 << 20)
+    monkeypatch.setattr(kernels, "index_select", tracked)
     actual, blocks = kernels.packed_index_topk(
         q, keys, weights, start, ratio, 512, block_count=512, block_size=8
     )
     assert calls and max(calls) <= 64 << 20
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(blocks, expected_blocks)
+
+
+def test_index_query_matches_the_launches_it_replaces():
+    mx.random.seed(29)
+    q = mx.random.normal((1, 3, 32, 128)).astype(mx.bfloat16)
+    q[0, 1, 5] = 0
+    w = mx.random.normal((1, 3, 32)).astype(mx.bfloat16)
+    cos, sin = mx.random.normal((3, 32)), mx.random.normal((3, 32))
+    got, weights = index_rows_nax.index_query(q, w, cos, sin, 1 / 64)
+    rotated = activation.rope_activation(q, cos, sin)
+    assert mx.array_equal(got, quantize_activation(rotated, bits=4)).item()
+    scaled = (w.astype(mx.float32) / 64).astype(mx.bfloat16)
+    assert mx.array_equal(weights, scaled.astype(mx.float32)).item()
+
+
+@pytest.mark.parametrize(
+    "ratio,dim,group,dtype",
+    [
+        (2, 512, 16, mx.float32),
+        (1, 512, 16, mx.bfloat16),
+        (1, 512, 16, mx.float32),
+        (1, 128, 32, mx.bfloat16),
+        (1, 64, 32, mx.bfloat16),
+    ],
+)
+def test_normed_kv_rows_match_the_launches_they_replace(ratio, dim, group, dtype):
+    mx.random.seed(31)
+    norm = language.RMSNorm(dim, 1e-20)
+    norm.weight = mx.random.uniform(shape=(dim,)).astype(mx.bfloat16)
+    cos, sin = mx.random.normal((3, 32)), mx.random.normal((3, 32))
+    kv, gate = mx.random.normal((1, 3 * ratio, dim)).astype(dtype), None
+    pooled = kv
+    if ratio > 1:
+        gate = 3 * mx.random.normal(kv.shape)
+        weights = mx.softmax(gate.reshape(1, 3, ratio, dim), axis=2)
+        pooled = mx.sum(kv.reshape(weights.shape) * weights, axis=2).astype(mx.bfloat16)
+    got, packed = decode_fused._normed_rows(
+        kv, gate, ratio, norm, cos, sin, mx.bfloat16, group, group == 16
+    )
+    want = norm(pooled)
+    assert mx.array_equal(got, want).item()
+    rotated = activation.rope_activation(want, cos, sin)
+    assert mx.array_equal(packed, pack_activation(rotated, 4, group, group == 16)).item()
 
 
 @pytest.mark.skipif(not kernels.nax_indexer_available(), reason="needs M5 tensor units")
@@ -812,3 +844,59 @@ def test_row_batched_index_matches_each_request_alone(heads, restricted):
         alone = packed_index_scores(q[:, r : r + 1], k if restricted else k[:, :n], w[:, r : r + 1], p, ratio, cr)
         assert mx.array_equal(scores[:, r : r + 1, :n], alone).item()
         assert mx.array_equal(ids[r], index_select(alone, c, cr)).item()
+
+
+@pytest.mark.parametrize("length,width", [(5, 700), (70, 700), (600, 400)])
+def test_candidate_topk_matches_sorting_the_candidate_scores(length, width):
+    mx.random.seed(17)
+    start = width - length // 2
+    keys = pack_activation(mx.random.normal((1, width, 128)).astype(mx.bfloat16), bits=4)
+    q = quantize_activation(mx.random.normal((1, length, 32, 128)).astype(mx.bfloat16), bits=4)
+    weights = mx.random.normal((1, length, 32)).astype(mx.bfloat16).astype(mx.float32)
+    order = mx.argsort(mx.random.uniform(shape=(1, length, width)), axis=-1)
+    candidates = mx.sort(order[..., : width // 2], axis=-1).astype(mx.int32)
+    candidates[:, :, :3] = -1
+    scores = packed_index_scores(q, keys, weights, start, 1, candidates)
+    best = mx.argsort(-scores, axis=-1)[..., :40]
+    ids = mx.where(
+        mx.take_along_axis(scores, best, axis=-1) > -mx.inf,
+        mx.take_along_axis(candidates, best, axis=-1),
+        -1,
+    )
+    got = kernels.candidate_index_topk(q, keys, weights, start, 1, candidates, 40)
+    assert mx.array_equal(got, mx.sort(ids, axis=-1))
+
+
+@pytest.mark.skipif(not index_rows_nax.decode_nax.nax_enabled(), reason="needs M5 tensor units")
+@pytest.mark.parametrize("listed", [False, True])
+def test_index_row_scores_match_the_reference_at_any_row_count(listed, monkeypatch):
+    rng = np.random.default_rng(31)
+    rows, heads, dim, n, start, ratio = 6, 32, 128, 300, 590, 2
+    values = rng.normal(size=(2, max(rows * heads, n), dim)).astype(np.float32)
+    q = quantize_activation(mx.array(values[0, : rows * heads]).astype(mx.bfloat16), bits=4).reshape(1, rows, heads, dim)
+    raw = mx.array(values[1, :n]).astype(mx.bfloat16)[None]
+    keys, weights = pack_activation(raw, bits=4), mx.array(rng.normal(size=(1, rows, heads)).astype(np.float32))
+    ids = None
+    if listed:
+        ids = mx.array(np.sort([rng.choice(n, 77, replace=False) for _ in range(rows)], -1).astype(np.int32))[None]
+        ids[0, 1, 0] = -1
+    actual = index_rows_nax.index_row_scores(q, keys, weights, start, ratio, ids)
+    held = np.asarray(quantize_activation(raw, bits=4)[0].astype(mx.float32))
+    dots = mx.array(np.einsum("rhd,nd->rhn", np.asarray(q[0].astype(mx.float32)), held)).astype(mx.bfloat16)
+    shares = (mx.maximum(dots.astype(mx.float32), 0) * weights[0][..., None]).astype(mx.bfloat16)
+    full = np.asarray(mx.sum(shares.astype(mx.float32), 1))
+    for r in range(rows):
+        at = np.arange(n) if ids is None else np.asarray(ids[0, r])
+        seen = (at >= 0) & (at < (start + r + 1) // ratio)
+        row = np.asarray(actual[0, r])
+        assert np.isneginf(row[~seen]).all()
+        np.testing.assert_allclose(row[seen], full[r, at[seen]], rtol=2**-7, atol=1e-3)
+        alone = index_rows_nax.index_row_scores(
+            q[:, r : r + 1], keys, weights[:, r : r + 1], start + r, ratio, None if ids is None else ids[:, r : r + 1]
+        )
+        assert mx.array_equal(alone[0, 0], actual[0, r]).item()
+    if not listed:
+        monkeypatch.setattr(kernels, "_kernel", None)
+        for first in (4, 260):
+            tile = kernels.packed_index_scores(q, keys[:, first:], weights, start, ratio, key_start=first)
+            assert mx.array_equal(tile, actual[..., first:]).item()

@@ -124,9 +124,14 @@ def prefix_token_cache_for(tokenizer: Any) -> PrefixTokenCache | None:
 
 
 def encode_prompt(
-    tokenizer: Any, cache: PrefixTokenCache | None, prompt: str
+    tokenizer: Any,
+    cache: PrefixTokenCache | None,
+    prompt: str,
+    add_special_tokens: bool = True,
 ) -> list[int]:
     """``tokenizer.encode(prompt)``, through ``cache`` for long prompts."""
     if cache is not None and len(prompt) >= MIN_CHARS:
         return cache.encode(prompt)
-    return list(tokenizer.encode(prompt))
+    if add_special_tokens:
+        return list(tokenizer.encode(prompt))
+    return list(tokenizer.encode(prompt, add_special_tokens=False))

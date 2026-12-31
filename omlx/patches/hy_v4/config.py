@@ -14,7 +14,6 @@ from typing import Any
 from mlx_vlm.models.base import BaseModelConfig
 
 FLASH_TEXT_MODEL_TYPES = frozenset({"hy_v4_flash", "hy_v4_flash_text"})
-MODEL_TYPES = frozenset({"hy_v4_vl", "hy_v4_flash"})
 
 _SPARSE = frozenset({"deepseek_sparse_attention", "indexed_attention"})
 _SLIDING = frozenset({"sliding_attention"})
@@ -268,15 +267,20 @@ class ModelConfig(BaseModelConfig):
     image_start_token_id: int = 120118
     image_end_token_id: int = 120119
     eos_token_id: Any = None
-    # DFly2 drafter shipped inside the checkpoint (model.dfly_layers.*).
     dfly_num_hidden_layers: int = 0
     dfly_block_size: int | None = None
     dfly_mask_token_id: int | None = None
     dfly_target_kv_layers: list | None = None
     dfly_target_index_layer: list | None = None
     dfly_target_index_topk: int = 2048
+    dfly_sample_from_anchor: bool = False
     dfly_mtp_fusion: str | None = None
-    dfly_enable_hidden_correction: bool = True
+    dfly_enable_lm_head_fp32: bool | None = None
+    dfly_enable_hidden_correction: bool | None = None
+    dfly_enable_logit_correction: bool = False
+    dfly_logit_correction_intermediate_size: int | None = None
+    dfly_logit_correction_rank: int = 128
+    dfly_logit_correction_num_slots: int | None = None
     dfly_context_local_window: int | None = None
     dfly_attn_causal: bool = True
     dfly_enable_ihc: bool = False

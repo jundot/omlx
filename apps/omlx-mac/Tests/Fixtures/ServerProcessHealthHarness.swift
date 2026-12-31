@@ -130,6 +130,18 @@ extension ServerProcess {
             try await waitUntil(seconds: 7) { process != nil }
             try require(process?.isRunning == true, "stale status suppressed the restart: \(state)")
 
+        case "manual_start_during_backoff":
+            state = .running(pid: 42)
+            handleProcessExit(code: 1, pid: 42)
+            await stop()
+            try start()
+            guard let first = process else {
+                throw RegressionFailure(description: "start spawned no child")
+            }
+            children.append(first)
+            try await waitUntil(seconds: 1) { process !== first }
+            try require(process === first, "auto-restart replaced the manually started child")
+
         case "probe_after_exit":
             process = try child()
             state = .starting

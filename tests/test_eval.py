@@ -2,7 +2,7 @@
 """Unit tests for accuracy evaluation modules."""
 
 import asyncio
-import subprocess
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,11 +13,17 @@ from omlx.eval.cmmlu import CMMLUBenchmark
 from omlx.eval.datasets import deterministic_sample, stratified_sample
 from omlx.eval.gsm8k import GSM8KBenchmark, _extract_numeric_answer, _normalize_number
 from omlx.eval.hellaswag import HellaSwagBenchmark
+from omlx.eval.humaneval import _execute_with_tests as humaneval_execute
 from omlx.eval.jmmlu import JMMLUBenchmark
 from omlx.eval.kmmlu import KMMLUBenchmark
-from omlx.eval.livecodebench import LiveCodeBenchBenchmark, _extract_code
+from omlx.eval.livecodebench import (
+    LiveCodeBenchBenchmark,
+    _execute_code,
+    _extract_code,
+)
+from omlx.eval.mbpp import _execute_with_tests as mbpp_execute
 from omlx.eval.mmlu import MMLUBenchmark, _parse_choices
-from omlx.eval.sandbox import limited_python_command
+from omlx.eval.sandbox import run_limited_python
 from omlx.eval.truthfulqa import TruthfulQABenchmark
 
 
@@ -46,6 +52,7 @@ class TestMMLU:
 
     def test_extract_answer_no_match(self):
         assert self.bench.extract_answer("I don't know", {}) == ""
+        assert self.bench.extract_answer("Cannot be determined", {}) == ""
 
     def test_extract_answer_lowercase(self):
         assert self.bench.extract_answer("a", {}) == "A"
@@ -69,6 +76,23 @@ class TestMMLU:
         """The 'answer is' cue is matched whatever casing the model used."""
         assert self.bench.extract_answer("ANSWER IS D. A is incorrect.", {}) == "D"
         assert self.bench.extract_answer("the answer is a, not b", {}) == "A"
+
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            ("**Answer:** B. Option A is a distractor.", "B"),
+            ("Answer: (D). Note that A is incorrect.", "D"),
+            (r"Thus we obtain $\boxed{C}$, not A.", "C"),
+            (r"Final: \boxed{\text{D}} (A is wrong)", "D"),
+            (r"So x = \boxed{a}. The answer is B.", "B"),
+            ("B\n\nBecause a triangle has a sum of 180 degrees.", "B"),
+            ("**C**\n\nNote that a is wrong and d is also wrong.", "C"),
+            ("B. A function that maps a set to itself.", "B"),
+            ("Since a cell divides by mitosis, option B is a standard process.", "B"),
+        ],
+    )
+    def test_extract_answer_markdown_boxed_leading_and_case(self, response, expected):
+        assert self.bench.extract_answer(response, {}) == expected
 
     def test_check_answer_correct(self):
         assert self.bench.check_answer("A", {"answer": "A"}) is True
@@ -319,14 +343,90 @@ class TestLiveCodeBench:
             "if __name__ == '__main__':\n"
             "    print(resource.getrlimit(resource.RLIMIT_CPU)[0], sys.stdin.read())\n"
         )
-        result = subprocess.run(
-            limited_python_command(str(script), 1 << 30, 7),
-            input="x",
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        result = run_limited_python(str(script), 1 << 30, 7, timeout=30, input="x")
         assert result.stdout.split() == ["7", "x"], result.stderr
+
+    def test_sandbox_caps_output_size(self, tmp_path):
+        script = tmp_path / "s.py"
+        script.write_text("while True:\n    print('x' * 80)\n")
+        limit = 32 * 1024 * 1024
+        result = run_limited_python(str(script), limit, 15, timeout=10)
+        assert result.returncode != 0
+        assert len(result.stdout) == limit
+
+    def test_sandbox_normalizes_newlines(self):
+        assert _execute_code(r"print('a\r\nb')") == ("a\nb\n", True, "")
+
+
+@pytest.fixture
+def unusable_stdin(tmp_path):
+    saved = os.dup(0)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    os.dup2(fd, 0)
+    os.close(fd)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+
+
+def test_code_graders_do_not_inherit_stdin(unusable_stdin):
+    passed, error = humaneval_execute(
+        "def add(a, b):\n    return a + b",
+        "def check(candidate):\n    assert candidate(1, 2) == 3",
+        "add",
+    )
+    assert passed is True, error
+
+    passed, error = mbpp_execute(
+        "def add(a, b):\n    return a + b", ["assert add(1, 2) == 3"], ""
+    )
+    assert passed is True, error
+
+
+@pytest.mark.parametrize(
+    ("module_name", "run"),
+    [
+        (
+            "omlx.eval.humaneval",
+            lambda code: humaneval_execute(
+                code,
+                "def check(candidate):\n    assert candidate() == 64",
+                "candidate",
+            ),
+        ),
+        (
+            "omlx.eval.mbpp",
+            lambda code: mbpp_execute(code, ["assert candidate() == 64"], ""),
+        ),
+        (
+            "omlx.eval.livecodebench",
+            lambda code: _execute_code(code, "64\n")[1:],
+        ),
+    ],
+)
+def test_code_graders_enforce_memory_limit(module_name, run, monkeypatch):
+    monkeypatch.setattr(f"{module_name}.EXEC_MEMORY_LIMIT_BYTES", 32 * 1024 * 1024)
+    code = (
+        "def check_mem():\n"
+        "    data = bytearray(64 * 1024 * 1024)\n"
+        "    for i in range(0, len(data), 4096):\n"
+        "        data[i] = 1\n"
+        "    return 64\n"
+        "\n"
+        "def candidate():\n"
+        "    return 64\n"
+        "\n"
+        "check_mem()\n"
+    )
+    for tail, shape in (
+        ("", "immediate exit"),
+        ("while True:\n    pass\n", "busy loop"),
+    ):
+        passed, error = run(code + tail)
+        assert passed is False, (shape, error)
+        assert error.startswith("Memory limit exceeded (32 MiB)\n"), (shape, error)
 
 
 # --- HumanEval Tests ---
@@ -559,11 +659,11 @@ class TestLocalStopReason:
         assert qr.correct is True
 
     @pytest.mark.asyncio
-    async def test_engine_error_has_no_stop_reason(self):
+    async def test_engine_error_marked_as_error(self):
         items = [{"id": "boom", "answer": "A"}]
         result = await self._Bench().run(self._Engine(), items)
         qr = result.question_results[0]
-        assert qr.finish_reason is None
+        assert qr.finish_reason == "error"
         assert qr.completion_tokens == 0
         assert qr.correct is False
 
