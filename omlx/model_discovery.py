@@ -1805,6 +1805,23 @@ def _is_deepseek_v41_loadable_config(config) -> bool:
     )
 
 
+def _is_xing4_1_flash_loadable_config(config) -> bool:
+    """Recognize official BF16 and oMLX-quantized Xing4.1-Flash checkpoints."""
+    if not isinstance(config, dict) or config.get("model_type") != "xing4_1_flash":
+        return False
+    quantization = config.get("quantization")
+    if quantization is None:
+        return True
+    if not isinstance(quantization, dict):
+        return False
+    if quantization.get("mode", "affine") != "affine":
+        return False
+    return not any(
+        isinstance(entry, dict) and entry.get("mode", "affine") != "affine"
+        for entry in quantization.values()
+    )
+
+
 def _declared_int(value) -> bool:
     """JSON booleans are ints in Python; a declared width/group is not one."""
     return isinstance(value, int) and not isinstance(value, bool)
@@ -1877,6 +1894,12 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     if _is_deepseek_v41_loadable_config(config):
         logger.info(
             "Treating HF cache model as MLX-compatible DeepSeek V4.1 checkpoint: "
+            f"{source_repo_id}"
+        )
+        return True
+    if _is_xing4_1_flash_loadable_config(config):
+        logger.info(
+            "Treating HF cache model as MLX-compatible Xing4.1-Flash checkpoint: "
             f"{source_repo_id}"
         )
         return True

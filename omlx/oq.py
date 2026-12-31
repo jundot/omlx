@@ -5391,6 +5391,16 @@ def _build_model_sanitizer(
             except Exception as patch_err:
                 logger.warning(f"laguna patch not applied: {patch_err}")
 
+        if config.get("model_type") == "xing4_1_flash":
+            try:
+                from omlx.patches.xing4_1_flash import (
+                    apply_xing4_1_flash_mlx_lm_patch,
+                )
+
+                apply_xing4_1_flash_mlx_lm_patch()
+            except Exception as patch_err:
+                logger.warning(f"xing4_1_flash patch not applied: {patch_err}")
+
         # Hy3 is vendored into ``sys.modules`` like Laguna, but its published
         # Hy-MT2 checkpoints also use the legacy root-level ``rope_theta``
         # schema. Sanitizer/proxy discovery consumes this in-memory config

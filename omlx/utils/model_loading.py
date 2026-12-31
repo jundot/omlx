@@ -847,6 +847,13 @@ def maybe_apply_pre_load_patches(
 
         if apply_deepseek_v41_mlx_lm_patch():
             logger.info("DeepSeek V4.1 mlx-lm registration applied for %s", model_name)
+    if model_type == "xing4_1_flash":
+        from ..patches.xing4_1_flash import apply_xing4_1_flash_mlx_lm_patch
+
+        if apply_xing4_1_flash_mlx_lm_patch():
+            logger.info(
+                "Xing4.1-Flash mlx-lm registration applied for %s", model_name
+            )
     if (
         isinstance(model_type, str)
         and model_type.startswith("deepseek_v4")
