@@ -119,6 +119,7 @@ from .api.embedding_utils import (
 from .api.grammar import (
     JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
+    compile_prefilled_think_grammar,
     compile_qwen4_grammar,
     with_search_patterns,
     with_tool_call_alternative,
@@ -239,7 +240,11 @@ from .api.utils import (
 from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
+from .engine.vlm import (
+    MINIMAX_M3_MODEL_TYPES,
+    _apply_hy_v4_reasoning_mode,
+    _apply_qwen4_moe_reasoning_mode,
+)
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
@@ -6478,6 +6483,7 @@ _TEMPLATE_GRAMMAR_PARSERS = {
         ("minimax_m3", "minimax_m3 minimax_m3_vl"),
         ("kimi", "kimi_k25"),
         ("gemma_4", "gemma4 gemma4_text gemma4_unified"),
+        ("hy_v4", "hy_v4_vl hy_v4_flash"),
     )
     for model_type in model_types.split()
 }
@@ -6546,6 +6552,21 @@ def _compile_with_structural_tag(
                 and template_kwargs.get("reasoning_effort") != "off"
             ),
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
+    if reasoning_parser == "hy_v4":
+        if reasoning_mode is not None:
+            thinking = reasoning_mode not in (False, "disabled")
+        else:
+            template_kwargs = dict(ct_kwargs)
+            _apply_hy_v4_reasoning_mode("hy_v4_flash", template_kwargs)
+            thinking = template_kwargs.get("reasoning_effort") != "no_think"
+        return compile_prefilled_think_grammar(
+            compiler,
+            fmt,
+            thinking=thinking,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            open_tag="<think:opensource>",
+            close_tag="</think:opensource>",
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
