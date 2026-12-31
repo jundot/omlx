@@ -449,7 +449,7 @@ def test_verify_exact_dense_gemv_matches_decode_rows(rows):
     assert mx.array_equal(actual, expected).item()
 
 
-@pytest.mark.parametrize("rows", [1, 3, 5])
+@pytest.mark.parametrize("rows", [1, 3, 5, 8])
 def test_dspark_head_gemv_matches_promoted_fp32_projection(rows):
     from omlx.patches.deepseek_v4.verify_qmv import dspark_head_gemv
 
@@ -473,9 +473,14 @@ def test_dspark_head_gemv_matches_promoted_fp32_projection(rows):
     if rows == 1:
         assert mx.array_equal(actual, expected).item()
     else:
+        one_row = mx.concatenate(
+            [dspark_head_gemv(module, inputs[:, idx : idx + 1]) for idx in range(rows)],
+            axis=1,
+        )
+        assert mx.array_equal(actual, one_row).item()
         # The custom kernel keeps the M=1 GEMV reduction for every row while
         # MLX selects GEMM for the promoted M>1 reference.
-        assert mx.allclose(actual, expected, rtol=0, atol=4e-5).item()
+        assert mx.allclose(actual, expected, rtol=1e-6, atol=4e-5).item()
 
 
 @pytest.mark.parametrize("rows", [2, 3, 6])

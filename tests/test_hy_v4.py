@@ -533,6 +533,9 @@ def test_exact_block_kernels_match_one_row_calls():
     one_x = [mxfp8(x[:, i : i + 1]) for i in range(7)]
     one_h = [exact.fp32_head(head, h[:, i : i + 1]) for i in range(7)]
     one_d = [head(h[:, i : i + 1]) for i in range(7)]
+    assert mx.array_equal(
+        exact.fp32_head(head, h), mx.concatenate(one_h, axis=1)
+    ).item()
     exact.set_armed(True)
     try:
         with exact.scope(mx.zeros((1, 7), dtype=mx.int32), [None]):
