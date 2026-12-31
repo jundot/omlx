@@ -108,5 +108,14 @@ console.log('oQ A8 visibility and ANE conflict checks passed');
     const restored = app.buildModelSettingsState(app.selectedModel, payload);
     assert.equal(restored.a8_prefill_enabled, true);
     assert.equal(restored.a8_prefill_min_tokens, 256);
+    assert.equal('glimmer_int8_attention_enabled' in payload, false);
+    app.selectedModel = {id: 'muse', config_model_type: 'muse_glimmer',
+        a8_prefill_supported: true, glimmer_int8_attention_supported: true};
+    app.modelSettings = app.buildModelSettingsState(app.selectedModel, {a8_prefill_enabled: true});
+    assert.equal(app.modelSettings.glimmer_int8_attention_enabled, false);
+    app.modelSettings.glimmer_int8_attention_enabled = true;
+    await app.saveModelSettings();
+    assert.equal(payload.glimmer_int8_attention_enabled, true);
+    assert.equal(app.buildModelSettingsState(app.selectedModel, payload).glimmer_int8_attention_enabled, true);
     console.log('qwen4_exp oQ A8 toggle and minimum-token round-trip passed');
 }).catch(error => {console.error(error); process.exitCode = 1});

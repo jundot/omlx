@@ -1519,6 +1519,8 @@
   "modal.model_settings.qwen_ane_tune_preparing": "Optimierung wird vorbereitet...",
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_ane_tune_throughput": "Prompt-Token/s",
+  "modal.model_settings.glimmer_int8_attention": "INT8-Aufmerksamkeit beim Prefill",
+  "modal.model_settings.glimmer_int8_attention_hint": "Verwendet bei einzelnen Anfragen ab dem 32.769. Token INT8 für die globale Aufmerksamkeit. Erfordert lokale BF16-Aktivierungen und einen unkomprimierten KV-Cache. Die Ausgabequalität kann sich ändern.",
   "modal.model_settings.qwen_oq_a8": "Qwen-Prefill mit INT8-Aktivierungen",
   "modal.model_settings.qwen_oq_a8_quality_badge": "Kann die Qualität mindern",
   "modal.model_settings.qwen_oq_a8_hint": "Führt den Prefill mit INT8-Aktivierungen auf unterstützten Qwen-, DeepSeek-V4.1-, MiniMax-M3-, Muse-Glimmer- und Mistral-Large-5-Modellen aus. Erfordert M5 oder neuer und die nativen Kernel. Die Ausgabequalität kann sich ändern. Nicht mit ANE-Prefill kombinierbar. Wirkt nach dem Neuladen des Modells.",

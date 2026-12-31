@@ -59,6 +59,7 @@ from ..model_settings import (
     ane_prefill_backend,
     ane_prefill_fraction,
     ced_prefill_on,
+    glimmer_int8_attention_on,
     is_qwen4_exp_model_type,
     oq_a8_model_supported,
     specprefill_draft,
@@ -79,6 +80,7 @@ from ..patches.mistral_large5 import a8 as mistral_large5_a8
 from ..patches.mistral_large5 import loading as mistral_large5_loading
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
+from ..patches.mlx_vlm_muse_glimmer_compat import int8_prefill
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
 from ..patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
@@ -2778,6 +2780,14 @@ class VLMBatchedEngine(BaseEngine):
                 "Diffusion VLM detected; using serial diffusion lane for %s",
                 self._model_name,
             )
+
+        if self.model_type == "muse_glimmer" and glimmer_int8_attention_on(
+            self._model_settings
+        ):
+            count = await loop.run_in_executor(
+                get_mlx_executor(), int8_prefill.enable, self._vlm_model
+            )
+            logger.info("Glimmer INT8 prefill attention enabled on %d layers", count)
 
         # Initialize vision feature cache
         vision_ssd_dir = None

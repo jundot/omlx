@@ -93,6 +93,7 @@ from .model_settings import (
     dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    glimmer_int8_attention_on,
     is_qwen4_exp_model_type,
     lora_adapter_conflict,
     specprefill_draft,
@@ -1429,6 +1430,8 @@ class EnginePool:
                 entry, settings
             )
             add("deepseek_v41_engram_ssd_offload", v41_offload)
+            if entry.config_model_type == "muse_glimmer":
+                add("glimmer_int8_attention_enabled", glimmer_int8_attention_on(data))
             if entry.config_model_type == "hy_v4_flash":
                 add(
                     "hy4_engram_ssd_offload",

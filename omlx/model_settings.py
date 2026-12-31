@@ -291,6 +291,16 @@ def specprefill_draft(settings: Any) -> str | None:
     return _setting(settings, "specprefill_draft_model") or None
 
 
+def glimmer_int8_attention_on(settings: object) -> bool:
+    """Only the local BF16 path supports INT8 Glimmer attention."""
+    return (
+        _setting(settings, "glimmer_int8_attention_enabled") is True
+        and not _setting(settings, "activation_fp16_enabled")
+        and not _setting(settings, "turboquant_kv_enabled")
+        and not _setting(settings, "prefill_helper_node_id")
+    )
+
+
 def a8_prefill_on(settings: Any) -> bool:
     """A8 prefill only when it was saved on: it changes numerics."""
     return bool(_setting(settings, "a8_prefill_enabled"))
@@ -459,6 +469,8 @@ class ModelSettings:
             (zero lets Accelerate choose).
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
+        glimmer_int8_attention_enabled: Opt in to INT8 global attention after
+            32,768 prompt tokens on Muse Glimmer. Changes prefill numerics.
         a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1,
             MiniMax M3, Muse Glimmer and Mistral Large 5 prefill matmuls
             through the INT8-activation (QxA8) tensor kernels.
@@ -631,6 +643,8 @@ class ModelSettings:
     qwen35_ane_prefill_causal_pipeline: bool = False
     qwen35_ane_prefill_attn_mlp_fraction: Optional[float] = None
     qwen35_ane_prefill_attn_q_gate: bool = False
+
+    glimmer_int8_attention_enabled: bool | None = None
 
     # oQ mixed-bit QxA8 prefill kernels for Qwen3.5/3.6/3.8 and Qwen3.8 Flash-Next.
     #

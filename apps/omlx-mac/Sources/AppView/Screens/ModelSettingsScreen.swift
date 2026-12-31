@@ -2420,6 +2420,17 @@ private struct AccelerationSection: View {
                     }))
                 }
             }
+            if vm.showsGlimmerInt8Attention {
+                Row(label: String(localized: "settings.acceleration.glimmer_int8_attention.label",
+                                  defaultValue: "INT8 Prefill Attention"),
+                    sublabel: String(localized: "settings.acceleration.glimmer_int8_attention.sub",
+                                     defaultValue: "Uses INT8 for global attention after 32,768 tokens on a single request. Requires local BF16 activations and uncompressed KV. Output quality may change."),
+                    isLast: !vm.showsA8Prefill) {
+                    RowSwitch(isOn: vm.bind($vm.glimmerInt8AttentionEnabled, save: {
+                        Task { await vm.save(.glimmerInt8Attention, client: client) }
+                    }))
+                }
+            }
             // The A8 rows do not depend on an ANE backend, which several A8 families lack.
             if vm.showsA8Prefill {
                 Row(label: String(localized: "settings.experimental.qwen_oq_a8.label",
@@ -2453,7 +2464,7 @@ private struct AccelerationSection: View {
     }
 
     private var hasFamilyRows: Bool {
-        vm.isDeepseekV41 || vm.showsA8Prefill
+        vm.isDeepseekV41 || vm.showsGlimmerInt8Attention || vm.showsA8Prefill
     }
 
     private var a8PrefillSublabel: String {

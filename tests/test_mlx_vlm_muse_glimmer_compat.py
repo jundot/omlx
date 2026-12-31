@@ -31,6 +31,7 @@ try:
     from omlx.custom_kernels import launch
     from omlx.patches import qwen35_verify_qmm
     from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import int8_prefill
     from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
@@ -1175,6 +1176,79 @@ def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
         q, k, v, cache=cache, scale=scale, mask=None, sliding_window=win
     )
     assert mx.array_equal(got, ref).item()
+
+
+def test_int8_prefill_is_model_local_and_changes_cache_revision(applied, monkeypatch):
+    muse = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    config = _tiny_config()
+    config.text_config.num_attention_heads = 32
+    config.text_config.head_dim = 128
+    first, second = muse.Model(config), muse.Model(config)
+    before = numerics_revision_for_model(first)
+    monkeypatch.setattr(int8_prefill, "is_nax_available", lambda: False)
+    assert int8_prefill.enable(first) == 0
+    assert numerics_revision_for_model(first) == before
+    monkeypatch.setattr(int8_prefill, "is_nax_available", lambda: True)
+    monkeypatch.setattr(int8_prefill, "launches", lambda key, build: True)
+    assert int8_prefill.enable(first) == 1
+    assert not first.language_model.layers[0].self_attn.glimmer_int8_prefill
+    assert first.language_model.layers[1].self_attn.glimmer_int8_prefill
+    assert numerics_revision_for_model(first) != before
+    assert numerics_revision_for_model(second) == before
+
+
+def test_int8_prefill_preserves_causal_prefix_at_switch_and_partial_block(applied):
+    if not int8_prefill.is_nax_available():
+        pytest.skip("requires NAX")
+    lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    lead, rows = 19, 293
+    end = 32768 - lead + rows
+    a, b, c = mx.random.split(mx.random.key(291), 3)
+    q = mx.random.normal((1, 32, rows, 128), key=a, dtype=mx.bfloat16)
+    k = mx.random.normal((1, 2, end, 128), key=b, dtype=mx.bfloat16)
+    v = mx.random.normal(k.shape, key=c, dtype=mx.bfloat16)
+
+    def run(x, keys, values, enabled=True):
+        return lang._attention_sdpa(
+            x,
+            keys,
+            values,
+            cache=None,
+            scale=128**-0.5,
+            mask="causal",
+            sliding_window=None,
+            int8=enabled,
+        )
+
+    full = run(q, k, v)
+    before = run(q[:, :, :lead], k[:, :, :32768], v[:, :, :32768], False)
+    assert mx.array_equal(full[:, :, :lead], before).item()
+    cut = 141
+    short = run(q[:, :, :-cut], k[:, :, :-cut], v[:, :, :-cut])
+    assert mx.array_equal(full[:, :, :-cut], short).item()
+    resumed = run(q[:, :, -cut:], k, v)
+    assert mx.array_equal(full[:, :, -cut:], resumed).item()
+
+    def replace_tail(x):
+        return mx.concatenate([x[:, :, :-cut], -3 * x[:, :, -cut:]], axis=2)
+
+    changed = run(q, replace_tail(k), replace_tail(v))
+    assert mx.array_equal(full[:, :, :-cut], changed[:, :, :-cut]).item()
+    assert not mx.array_equal(full[:, :, -cut:], changed[:, :, -cut:]).item()
+    ref = run(q, k, v, False).astype(mx.float32)
+    error = mx.sum((full - ref) ** 2) / mx.sum(ref**2)
+    assert 0 < error.item() < 0.025**2
+
+
+def test_int8_prefill_declines_short_padded_and_compressed_inputs(applied):
+    q = mx.zeros((1, 32, 128, 128), dtype=mx.bfloat16)
+    kv = mx.zeros((1, 2, 33024, 128), dtype=mx.bfloat16)
+    short = kv[:, :, :32768]
+    assert not int8_prefill.fits(q, short, short, "causal")
+    assert not int8_prefill.fits(q[:, :, :8], kv, kv, "causal")
+    assert not int8_prefill.fits(q, kv, kv, [(7, 33024)])
+    assert not int8_prefill.fits(q, (kv,), (kv,), "causal")
+    assert not int8_prefill.fits(mx.concatenate([q, q]), kv, kv, "causal")
 
 
 def test_fused_norms_match_the_separate_norms(applied):

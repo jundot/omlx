@@ -1153,6 +1153,14 @@ def test_speed_badges_follow_what_the_model_runs_with(monkeypatch):
     def keys(**kwargs):
         return [flag["key"] for flag in _setting_feature_flags(**kwargs)]
 
+    monkeypatch.setattr(bench.quant_fast, "is_nax_available", lambda: True)
+    glimmer = ModelSettings(glimmer_int8_attention_enabled=True)
+    assert keys(model_settings=glimmer, model_type="muse_glimmer") == [
+        "glimmer_int8_attention"
+    ]
+    glimmer.turboquant_kv_enabled = True
+    assert keys(model_settings=glimmer, model_type="muse_glimmer") == []
+
     # A8 stays off until saved on, even with a helper.
     assert keys(
         model_settings=ModelSettings(), model_type="deepseek_v41", helper_a8=True

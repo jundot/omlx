@@ -48,6 +48,14 @@ ANE offload is off by default. See [Qwen ANE/GPU prefill](experimental/qwen35_an
 
 Some kernels are not in this directory. Small JIT kernels (`mx.fast.metal_kernel`) live next to the model code in `omlx/patches`. They compile at runtime and need no build.
 
+## Muse Glimmer INT8 prefill attention
+
+On a Mac with NAX tensor units, open **Model Settings → Acceleration → INT8 Prefill Attention**. The setting is off by default and takes effect on reload. It is independent of **INT8 Activation Prefill**, which handles linear projections. No checkpoint conversion is needed.
+
+For Muse Glimmer with 32 query heads, 2 KV heads and head dimension 128, the first 32,768 tokens use the existing attention path. Later single-request prefill chunks with at least 128 query rows can use INT8 for both attention products over past blocks. Each layer packs a temporary copy from the BF16 cache. The current 64-token block uses BF16 to preserve causality. The kernel compiles at runtime.
+
+This changes numerical results and may affect generated text. Switching the setting separates cached prefixes. Sliding-window layers, decode, speculative verification, padded batches and unsupported masks keep their existing paths. The setting is inactive with Float16 Activations, KV compression or a Prefill Accelerator.
+
 ## Build
 
 ```bash

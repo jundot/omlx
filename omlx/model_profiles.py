@@ -119,6 +119,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "hy4_engram_ssd_offload",
         "skip_vision_encoder",
         # Architecture-level prefill strategy; explicit per model.
+        "glimmer_int8_attention_enabled",
         "deepseek_v41_ced_prefill_enabled",
         # Which other Mac helps depends on this setup, not on the model.
         "prefill_helper_node_id",

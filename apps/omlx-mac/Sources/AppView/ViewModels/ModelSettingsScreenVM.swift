@@ -39,7 +39,7 @@ final class ModelSettingsScreenVM {
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
         case enableThinking, ssdNgramOffload, skipVisionEncoder
-        case deepseekV41CedPrefill, activationFp16
+        case deepseekV41CedPrefill, glimmerInt8Attention, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
         case limitToolResults, toolResultLimitTokens
@@ -230,6 +230,10 @@ final class ModelSettingsScreenVM {
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
     var skipVisionEncoder: Bool = false
+    var glimmerInt8AttentionEnabled: Bool = false
+    var showsGlimmerInt8Attention: Bool {
+        model?.glimmerInt8AttentionSupported == true || model?.settings?.glimmerInt8AttentionEnabled == true
+    }
     var deepseekV41CedPrefillEnabled: Bool = false
     // Prefill Accelerator: per model, outside profiles, saved on change.
     var prefillHelperSupported: Bool = false
@@ -555,7 +559,7 @@ final class ModelSettingsScreenVM {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
         case .enableThinking, .ssdNgramOffload, .skipVisionEncoder,
-             .deepseekV41CedPrefill, .activationFp16,
+             .deepseekV41CedPrefill, .glimmerInt8Attention, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
             return true
@@ -738,6 +742,7 @@ final class ModelSettingsScreenVM {
                     || (s?.deepseekV41EngramSsdOffload ?? false)
                 self.skipVisionEncoder = s?.skipVisionEncoder ?? false
                 // Unset means on; only a saved false is off.
+                self.glimmerInt8AttentionEnabled = s?.glimmerInt8AttentionEnabled ?? false
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
                 self.prefillHelperSupported = m.prefillHelperSupported ?? false
                 self.prefillHelperNodeID = s?.prefillHelperNodeId ?? ""
@@ -924,6 +929,9 @@ final class ModelSettingsScreenVM {
                 patch.deepseekV41EngramSsdOffload = deepseekV41EngramSsdOffload
             }
         case .skipVisionEncoder:       patch.skipVisionEncoder = skipVisionEncoder
+        case .glimmerInt8Attention:
+            guard showsGlimmerInt8Attention else { return }
+            patch.glimmerInt8AttentionEnabled = glimmerInt8AttentionEnabled
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
@@ -1696,6 +1704,10 @@ final class ModelSettingsScreenVM {
                 items.append(String(localized: "settings.experimental.vlm_mtp.label",
                                     defaultValue: "VLM MTP",
                                     comment: "Row label for the VLM MTP toggle"))
+            }
+            if showsGlimmerInt8Attention && glimmerInt8AttentionEnabled {
+                items.append(String(localized: "settings.acceleration.glimmer_int8_attention.label",
+                                    defaultValue: "INT8 Prefill Attention"))
             }
             if isDeepseekV41 && deepseekV41CedPrefillEnabled {
                 items.append(String(localized: "settings.summary.ced_prefill",

@@ -37913,6 +37913,64 @@
         }
       }
     },
+    "settings.acceleration.glimmer_int8_attention.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8-Aufmerksamkeit beim Prefill"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8 Prefill Attention"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8 프리필 어텐션"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8 预填充注意力"
+          }
+        }
+      }
+    },
+    "settings.acceleration.glimmer_int8_attention.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwendet bei einzelnen Anfragen ab dem 32.769. Token INT8 für die globale Aufmerksamkeit. Erfordert lokale BF16-Aktivierungen und einen unkomprimierten KV-Cache. Die Ausgabequalität kann sich ändern."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses INT8 for global attention after 32,768 tokens on a single request. Requires local BF16 activations and uncompressed KV. Output quality may change."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "단일 요청에서 32,768토큰 이후 전역 어텐션에 INT8을 사용합니다. 로컬 BF16 활성화와 비압축 KV 캐시가 필요합니다. 출력 품질이 달라질 수 있습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "单个请求超过 32,768 个词元后，全局注意力使用 INT8。需要本地 BF16 激活和未压缩的 KV 缓存。输出质量可能会变化。"
+          }
+        }
+      }
+    },
     "settings.acceleration.ced_prefill.label" : {
       "comment" : "Row label for the DeepSeek V4.1 CED prefill toggle",
       "extractionState" : "manual",

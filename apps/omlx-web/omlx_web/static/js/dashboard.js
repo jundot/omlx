@@ -346,6 +346,7 @@
                 qwen35_ane_prefill_cpu_shared_resource: true,
                 moe_expert_offload_enabled: false,
                 moe_expert_offload_resident_fraction: 0.25,
+                glimmer_int8_attention_enabled: false,
                 a8_prefill_enabled: false,
                 a8_prefill_min_tokens: 128,
                 external_engine: '',
@@ -2392,6 +2393,9 @@
                     moe_expert_offload_resident_percent: Number(((s.moe_expert_offload_resident_fraction ?? 0.25) * 100).toPrecision(15)),
                     moe_expert_offload_resident_touched: false,
                     moe_offload_allows_mtp: model?.moe_offload_allows_mtp === true,
+                    glimmer_int8_attention_enabled: s.glimmer_int8_attention_enabled === true,
+                    glimmer_int8_attention_supported: model.glimmer_int8_attention_supported === true
+                        || s.glimmer_int8_attention_enabled === true,
                     a8_prefill_enabled: s.a8_prefill_enabled || false,
                     a8_prefill_min_tokens: s.a8_prefill_min_tokens ?? 128,
                     qwen35_ane_prefill_enabled: s.qwen35_ane_prefill_enabled || false,
@@ -3832,6 +3836,9 @@
                     external_engine: ms.external_engine || null,
                 };
                 // Sent only where the toggle shows, so a hidden setting stays unset.
+                if (ms.glimmer_int8_attention_supported) {
+                    payload.glimmer_int8_attention_enabled = !!ms.glimmer_int8_attention_enabled;
+                }
                 if (ms.deepseek_v41_ced_prefill_supported) {
                     payload.deepseek_v41_ced_prefill_enabled = !!ms.deepseek_v41_ced_prefill_enabled;
                 }
