@@ -29,7 +29,6 @@ from ..model_settings import (
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
-    glimmer_int8_attention_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
@@ -530,12 +529,6 @@ def _setting_feature_flags(
         and (quant_fast.oq_a8_available() or helper_a8)
     ):
         flags.append({"key": "a8_prefill", "label": "INT8 Activation Prefill"})
-    if (
-        model_type == "muse_glimmer"
-        and glimmer_int8_attention_on(model_settings)
-        and quant_fast.is_nax_available()
-    ):
-        flags.append({"key": "glimmer_int8_attention", "label": "INT8 Prefill Attention"})
     if model_type == "deepseek_v41" and ced_prefill_on(model_settings):
         flags.append({"key": "ced_prefill", "label": "CED Prefill"})
     if getattr(model_settings, "loopcd_enabled", False):
@@ -2275,6 +2268,10 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 run.model_settings_snapshot["prefill_accelerator"] = {
                     key: value for key, value in helper.items() if key != "a8"
                 }
+            if getattr(engine, "glimmer_int8_active", False) is True:
+                run.feature_flags.append(
+                    {"key": "glimmer_int8_attention", "label": "INT8 Prefill Attention"}
+                )
             run.feature_flags.extend(
                 _setting_feature_flags(
                     model_settings,

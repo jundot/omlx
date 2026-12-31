@@ -81,8 +81,8 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var activationFp16Supported: Bool? = nil
     /// True for families whose MTP draft head stays resident while experts stream.
     var moeOffloadAllowsMtp: Bool? = nil
-    /// True when this Mac can run the Qwen INT8 activation prefill kernels.
     var glimmerInt8AttentionSupported: Bool? = nil
+    /// True when this Mac can run the Qwen INT8 activation prefill kernels.
     var a8PrefillSupported: Bool? = nil
     /// True when this Mac's GPU accepts a power cap.
     var gpuPowerLimitSupported: Bool? = nil

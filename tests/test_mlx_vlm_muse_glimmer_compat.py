@@ -31,8 +31,11 @@ try:
     from omlx.custom_kernels import launch
     from omlx.patches import qwen35_oq_a8, qwen35_verify_qmm
     from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
-    from omlx.patches.mlx_vlm_muse_glimmer_compat import int8_prefill
-    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        int8_prefill,
+        norm_kernels,
+        span_attention,
+    )
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
     )
@@ -1192,10 +1195,15 @@ def test_int8_prefill_is_model_local_and_changes_cache_revision(applied, monkeyp
     monkeypatch.setattr(int8_prefill, "launches", lambda key, build: True)
     assert int8_prefill.enable(first) == 1
     assert not first.language_model.layers[0].self_attn.glimmer_int8_prefill
-    assert first.language_model.layers[1].self_attn.glimmer_int8_prefill
+    attn = first.language_model.layers[1].self_attn
+    assert attn.glimmer_int8_prefill
     assert "glimmer-int8-attention-2" in numerics_revision_for_model(first)
     assert numerics_revision_for_model(first) != before
     assert numerics_revision_for_model(second) == before
+    attn._omlx_oq_a8_config = qwen35_oq_a8.OqA8Config(min_tokens=128)
+    revision = numerics_revision_for_model(first)
+    attn._omlx_oq_a8_config = qwen35_oq_a8.OqA8Config(min_tokens=256)
+    assert numerics_revision_for_model(first) != revision
 
 
 def test_int8_prefill_preserves_causal_prefix_at_switch_and_partial_block(applied):

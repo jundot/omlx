@@ -2781,13 +2781,15 @@ class VLMBatchedEngine(BaseEngine):
                 self._model_name,
             )
 
+        self.glimmer_int8_active = False
         if self.model_type == "muse_glimmer" and glimmer_int8_attention_on(
             self._model_settings
         ):
             count = await loop.run_in_executor(
                 get_mlx_executor(), int8_prefill.enable, self._vlm_model
             )
-            logger.info("Glimmer INT8 prefill attention enabled on %d layers", count)
+            self.glimmer_int8_active = count > 0
+            logger.info("Glimmer INT8 prefill attention active on %d layers", count)
 
         # Initialize vision feature cache
         vision_ssd_dir = None

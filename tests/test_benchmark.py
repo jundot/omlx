@@ -806,6 +806,19 @@ class TestBenchmarkEngineSelection:
         return run, pool
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("active", [False, True])
+    async def test_glimmer_badge_requires_kernel_activation(self, active):
+        settings = SimpleNamespace(glimmer_int8_attention_enabled=True)
+        engine = _FakeBenchEngine()
+        engine.glimmer_int8_active = active
+        entry = SimpleNamespace(config_model_type="muse_glimmer")
+        with patch.object(_FakeBenchEnginePool, "get_entry", return_value=entry):
+            run, _ = await self._run(settings=settings, engine=engine)
+        assert run.status == "completed"
+        flags = [f["key"] for f in run.feature_flags]
+        assert ("glimmer_int8_attention" in flags) == active
+
+    @pytest.mark.asyncio
     async def test_auto_uses_vlm_engine_for_vlm_mtp_with_drafter(self):
         settings = SimpleNamespace(
             vlm_mtp_enabled=True,
@@ -1152,14 +1165,6 @@ def test_speed_badges_follow_what_the_model_runs_with(monkeypatch):
 
     def keys(**kwargs):
         return [flag["key"] for flag in _setting_feature_flags(**kwargs)]
-
-    monkeypatch.setattr(bench.quant_fast, "is_nax_available", lambda: True)
-    glimmer = ModelSettings(glimmer_int8_attention_enabled=True)
-    assert keys(model_settings=glimmer, model_type="muse_glimmer") == [
-        "glimmer_int8_attention"
-    ]
-    glimmer.turboquant_kv_enabled = True
-    assert keys(model_settings=glimmer, model_type="muse_glimmer") == []
 
     # A8 stays off until saved on, even with a helper.
     assert keys(

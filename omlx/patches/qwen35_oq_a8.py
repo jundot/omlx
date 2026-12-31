@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import importlib
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,7 +21,6 @@ import mlx.nn as nn
 
 from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
-from .mlx_vlm_muse_glimmer_compat.int8_prefill import a8_continuation
 from .mlx_vlm_mtp.qwen35_verify_linear import verify_is_armed
 from .qwen35_packed_linear import PackedLinear
 from .qwen35_q4_mlp import apply_muse_glimmer_q4_prefill_patch
@@ -45,6 +46,7 @@ _MIN_TOKENS_DEFAULT = 128
 # Attached by apply_qwen35_oq_a8_patch() to the modules of one loaded model.
 # Its presence is the opt-in.
 _CONFIG_ATTR = "_omlx_oq_a8_config"
+_TAIL: ContextVar[OqA8Config | None] = ContextVar("glimmer_a8_tail", default=None)
 
 
 @dataclass(frozen=True)
@@ -54,7 +56,16 @@ class OqA8Config:
     min_tokens: int = _MIN_TOKENS_DEFAULT
 
     def accepts(self, rows: int) -> bool:
-        return rows > 1 and (rows >= self.min_tokens or a8_continuation.get() is self)
+        return rows > 1 and (rows >= self.min_tokens or _TAIL.get() is self)
+
+    @contextmanager
+    def continuation(self):
+        """Keep this model's projections on A8 for the tail of a long prompt."""
+        token = _TAIL.set(self)
+        try:
+            yield
+        finally:
+            _TAIL.reset(token)
 
 
 def _config_for(module: Any) -> OqA8Config | None:
@@ -335,7 +346,9 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
     from omlx.custom_kernels.quant_matmul import fast
 
     weight, scales, biases = _prepared_weights(linear)
-    glimmer_q6 = plan.bits == 6 and a8_continuation.get() is not None
+    active = _TAIL.get()
+    tail = active is not None and getattr(linear, _CONFIG_ATTR, None) is active
+    short_q6 = tail and plan.bits == 6 and stage.sa.size <= 32
     return fast.oq_a8_qmm_t(
         stage.qa,
         stage.sa,
@@ -345,7 +358,7 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
         biases,
         plan.bits,
         plan.act_mode,
-        _GLIMMER_Q6_TAIL if glimmer_q6 and stage.qa.shape[-2] <= 32 else plan.variant,
+        _GLIMMER_Q6_TAIL if short_q6 else plan.variant,
         packed=plan.packed,
     )
 

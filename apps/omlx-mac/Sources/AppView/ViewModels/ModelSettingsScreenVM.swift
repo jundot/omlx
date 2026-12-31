@@ -741,8 +741,8 @@ final class ModelSettingsScreenVM {
                 self.deepseekV41EngramSsdOffload = self.deepseekV41EngramSsdOffloadForced
                     || (s?.deepseekV41EngramSsdOffload ?? false)
                 self.skipVisionEncoder = s?.skipVisionEncoder ?? false
-                // Unset means on; only a saved false is off.
                 self.glimmerInt8AttentionEnabled = s?.glimmerInt8AttentionEnabled ?? false
+                // Unset means on; only a saved false is off.
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
                 self.prefillHelperSupported = m.prefillHelperSupported ?? false
                 self.prefillHelperNodeID = s?.prefillHelperNodeId ?? ""

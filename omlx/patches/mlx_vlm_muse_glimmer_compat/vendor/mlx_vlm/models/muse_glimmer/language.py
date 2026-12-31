@@ -24,7 +24,8 @@ from mlx_lm.models.rope_utils import initialize_rope
 
 from omlx.affine4 import Affine4KVCache
 from omlx.patches.mlx_lm_mtp import packed_rows
-from omlx.patches.mlx_vlm_muse_glimmer_compat import int8_prefill, norm_kernels, span_attention
+from omlx.patches.mlx_vlm_muse_glimmer_compat import int8_prefill
+from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
 from omlx.patches.qwen35_deferred_realign import tails
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import project
