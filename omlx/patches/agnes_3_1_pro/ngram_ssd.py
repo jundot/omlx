@@ -12,7 +12,8 @@ from pathlib import Path
 from ..deepseek_v41.residency import header_with_offset
 
 _SHARD_RE = re.compile(
-    r"model\.layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight"
+    r"model\.(?:language_model\.)?layers\.(\d+)"
+    r"\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight"
 )
 
 
