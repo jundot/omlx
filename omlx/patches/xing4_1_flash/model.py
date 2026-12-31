@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Adapted from mlx-lm's deepseek_v32 (Apple, Apache 2.0) for Xing4.1-Flash:
 # IndexShare lets "shared" DSA layers reuse the top-k indices of the last
 # "full" layer, which carries the only indexer weights in the checkpoint.
@@ -67,9 +67,11 @@ class ModelArgs(BaseModelArgs):
             return
         freq = max(self.index_topk_freq, 1)
         self.indexer_types = [
-            "full"
-            if max(i - self.index_skip_topk_offset + 1, 0) % freq == 0
-            else "shared"
+            (
+                "full"
+                if max(i - self.index_skip_topk_offset + 1, 0) % freq == 0
+                else "shared"
+            )
             for i in range(self.num_hidden_layers)
         ]
 

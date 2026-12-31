@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """Register the xing4_1_flash architecture with mlx-lm."""
 
 from __future__ import annotations
