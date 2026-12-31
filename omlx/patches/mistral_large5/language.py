@@ -44,6 +44,12 @@ def _is_recurrent_cache(cache: Any) -> bool:
     return isinstance(cache, ArraysCache)
 
 
+# Largest step whose MoE layers go to the GPU in stages (see _forward). An
+# 8,192-token prefill chunk gains 1% from it and peaks 0.8 GiB higher, because the
+# two branches' intermediates are then alive together.
+_STAGED_MAX_TOKENS = 4096
+
+
 class MistralLarge5DecoderLayer(nn.Module):
     """One wide-residual hybrid block: GDP or SparseMQA mixer + optional FFN/MoE."""
 
@@ -97,6 +103,18 @@ class MistralLarge5DecoderLayer(nn.Module):
         gdn_sink: list[Any] | None = None,
         expert_reads: ExpertReads | None = None,
     ) -> tuple[mx.array, mx.array | None]:
+        if self.spec.is_moe:
+            staged = (
+                not self.training
+                and cache is not None
+                and streams.shape[0] * streams.shape[1] <= _STAGED_MAX_TOKENS
+                and mx.default_device() == mx.gpu
+                # Offloaded experts overlap their reads through prepared routes.
+                and not self.mlp.switch_mlp.offloaded
+            )
+            return self._forward(
+                streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads, staged
+            )
         if (
             self.is_linear_attention
             and not self.training
@@ -109,8 +127,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             and (gdn_sink is not None or streams.shape[1] == 1)
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
-            # A compiled layer cannot read routes back to the host to fill slots.
-            and not (self.spec.is_moe and self.mlp.switch_mlp.offloaded)
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)
@@ -154,7 +170,14 @@ class MistralLarge5DecoderLayer(nn.Module):
         return y
 
     def _prepare_ffn(
-        self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
+        self,
+        streams,
+        mask,
+        cache,
+        shared_topk_idx,
+        gdn_sink,
+        expert_reads=None,
+        staged=False,
     ):
         shortcut_in = None
         routes = None
@@ -169,6 +192,8 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.mlp.shortcut_norm.weight,
                 self.input_layernorm.eps,
             )
+            if staged:
+                mx.async_eval(mixer_in, shortcut_in)
             switch = self.mlp.switch_mlp
             if (
                 expert_reads is not None
@@ -204,18 +229,40 @@ class MistralLarge5DecoderLayer(nn.Module):
             ffn_in = self.ffn_wide_residual.read_normed(
                 streams, self.post_attention_layernorm
             )
+            if staged:
+                mx.async_eval(ffn_in)
         return streams, next_topk, ffn_in, shortcut_in, routes
 
     def _forward(
-        self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
+        self,
+        streams,
+        mask,
+        cache,
+        shared_topk_idx,
+        gdn_sink,
+        expert_reads=None,
+        staged=False,
     ):
+        """Run the layer. ``staged`` hands a MoE layer to the GPU in four pieces.
+
+        MLX encodes one evaluation into one command encoder, and there a kernel
+        that reads anything written earlier in the encoder waits for every kernel
+        before it. Separate command buffers wait only for the buffers that wrote
+        their inputs. The routed experts read the layer input, not the mixer
+        output, so handed over on their own they run beside the mixer and the
+        shared expert instead of between them. The pieces, in the order the GPU
+        needs them: the two residual reads; the mixer up to the FFN's residual
+        read; the shared expert; the routed experts. The final sum and residual
+        write go out with the next layer's reads. Same kernels and same values as
+        the unstaged order.
+        """
         streams, next_topk, ffn_in, shortcut_in, routes = self._prepare_ffn(
-            streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads
+            streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads, staged
         )
         if self.mlp is not None:
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
-                ffn_out = self.mlp(ffn_in, shortcut_in, routes)
+                ffn_out = self.mlp(ffn_in, shortcut_in, routes, staged)
             else:
                 ffn_out = self.mlp(ffn_in)
             streams = self.ffn_wide_residual.write(streams, ffn_out)
