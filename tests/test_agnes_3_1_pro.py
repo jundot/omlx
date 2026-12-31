@@ -321,10 +321,10 @@ def test_ngram_ssd_plan_and_reader(tmp_path):
     )
     plan = ngram_ssd.plan_ngram_ssd(tmp_path)
     assert plan.table_bytes == shard0.nbytes + shard1.nbytes
-    assert plan.shards[1] == [(tmp_path / file0, key0), (tmp_path / file1, key1)]
+    assert plan.shards[0] == [(tmp_path / file0, key0), (tmp_path / file1, key1)]
     token = ngram_ssd.begin_ngram_ssd_load(tmp_path)
     try:
-        readers = ngram_ssd.open_ngram_embeddings(1)
+        readers = ngram_ssd.open_ngram_embeddings(0)
         assert len(readers) == 2
         rows = readers[0](mx.array([3, 5]))
         assert rows.tolist() == shard0[[3, 5]].tolist()

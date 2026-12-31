@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,8 +48,8 @@ def plan_ngram_ssd(model_path: str | Path) -> Plan:
     return Plan(
         path,
         {
-            layer: [(file, key) for _, file, key in sorted(entries)]
-            for layer, entries in found.items()
+            ordinal: [(file, key) for _, file, key in sorted(entries)]
+            for ordinal, (_, entries) in enumerate(sorted(found.items()))
         },
         table_bytes,
     )
@@ -64,22 +63,27 @@ class _Load:
         return self.plan.shards[layer]
 
 
-_current_load: ContextVar[_Load | None] = ContextVar(
-    "agnes_ngram_ssd_load", default=None
-)
+# Module-level state, not a ContextVar: the model loads on a worker thread
+# while the pre-load patch runs on the caller's thread, and contextvars do
+# not cross thread boundaries.
+_active_load: _Load | None = None
 
 
 def begin_ngram_ssd_load(model_path: str | Path) -> object:
     """Activate on-demand PLE reads for the following model load."""
-    return _current_load.set(_Load(plan_ngram_ssd(model_path)))
+    global _active_load
+    previous = _active_load
+    _active_load = _Load(plan_ngram_ssd(model_path))
+    return previous
 
 
 def end_ngram_ssd_load(token: object) -> None:
-    _current_load.reset(token)
+    global _active_load
+    _active_load = token
 
 
 def ngram_ssd_active() -> bool:
-    return _current_load.get() is not None
+    return _active_load is not None
 
 
 def is_ple_shard_key(key: str) -> bool:
@@ -112,9 +116,7 @@ class ResidencyEstimate:
 def agnes_ngram_residency_estimate(model_path: str | Path) -> ResidencyEstimate:
     """Inspect Agnes checkpoint headers without materializing tensor data."""
     path = Path(model_path).expanduser().resolve()
-    checkpoint_bytes = sum(
-        file.stat().st_size for file in path.glob("*.safetensors")
-    )
+    checkpoint_bytes = sum(file.stat().st_size for file in path.glob("*.safetensors"))
     try:
         ple_bytes = plan_ngram_ssd(path).table_bytes
     except ValueError:
@@ -130,7 +132,7 @@ def agnes_ngram_residency_estimate(model_path: str | Path) -> ResidencyEstimate:
 
 def open_ngram_embeddings(layer: int) -> list | None:
     """Called by the PLE constructor before allocating resident shards."""
-    state = _current_load.get()
+    state = _active_load
     if state is None:
         return None
     from ..deepseek_v41.storage import DiskEngramEmbedding
