@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the Xing4.1-Flash (xing4_1_flash) port."""
 
+import json
 import sys
 
 import mlx.core as mx
@@ -233,3 +234,90 @@ def test_sanitize_matches_hf_checkpoint_layout(registered):
     logits = model(ids, model.make_cache())
     mx.eval(logits)
     assert bool(mx.isfinite(logits).all())
+
+
+def test_parse_tool_call_typed_params():
+    from omlx.patches.xing4_1_flash.tool_parser import parse_tool_call
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "integer"},
+                    }
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "properties": {
+                        "force": {"type": "boolean"},
+                        "text": {"type": "string"},
+                    }
+                },
+            },
+        },
+    ]
+    text = (
+        "Sure.<bash><param_key>command</param_key><param_value>ls -la</param_value>"
+        "<param_key>timeout</param_key><param_value>30</param_value></function-name>"
+        "<write><param_key>force</param_key><param_value>true</param_value>"
+        "<param_key>text</param_key><param_value>multi\nline</param_value>"
+        "</function-name> done."
+    )
+    calls = parse_tool_call(text, tools)
+    assert [call["name"] for call in calls] == ["bash", "write"]
+    assert json.loads(calls[0]["arguments"]) == {"command": "ls -la", "timeout": 30}
+    assert json.loads(calls[1]["arguments"]) == {"force": True, "text": "multi\nline"}
+
+
+def test_parse_tool_call_ignores_incomplete_tail():
+    from omlx.patches.xing4_1_flash.tool_parser import parse_tool_call
+
+    text = (
+        "<bash><param_key>command</param_key><param_value>pwd</param_value>"
+        "</function-name>"
+        "<bash><param_key>command</param_key><param_value>ls"
+    )
+    calls = parse_tool_call(text, None)
+    assert len(calls) == 1
+    assert json.loads(calls[0]["arguments"]) == {"command": "pwd"}
+
+
+def test_parse_tool_calls_impl_xing_branch():
+    from types import SimpleNamespace
+
+    from omlx.api.tool_calling import _parse_tool_calls_impl
+
+    tokenizer = SimpleNamespace(
+        chat_template=None,
+        has_tool_calling=False,
+        tool_parser=None,
+        tool_call_start=None,
+        tool_call_end=None,
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {"properties": {"command": {"type": "string"}}},
+            },
+        }
+    ]
+    text = (
+        "Sure.<bash><param_key>command</param_key><param_value>pwd</param_value>"
+        "</function-name>"
+    )
+    cleaned, calls = _parse_tool_calls_impl(text, tokenizer, tools)
+    assert cleaned == "Sure."
+    assert len(calls) == 1
+    assert calls[0].function.name == "bash"
+    assert json.loads(calls[0].function.arguments) == {"command": "pwd"}

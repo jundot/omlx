@@ -31,6 +31,7 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
+from ..patches.xing4_1_flash import tool_parser as xing_tool_parser
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import (
@@ -2330,6 +2331,14 @@ def _parse_tool_calls_impl(
             cleaned_text = cleaned_text.replace(_MASKED_LT, "<")
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
+    if tools and xing_tool_parser.CALL_RE.search(cleaned_text):
+        xing_calls = []
+        for call in xing_tool_parser.parse_tool_call(cleaned_text, tools):
+            built = _build_tool_call(call["name"], json.loads(call["arguments"]))
+            if built is not None:
+                xing_calls.append(built)
+        if xing_calls:
+            return xing_tool_parser.CALL_RE.sub("", cleaned_text).strip(), xing_calls
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
     if tools and attr_open_re.search(cleaned_text):
         # Select outer envelopes before inspecting markers inside CDATA values.
