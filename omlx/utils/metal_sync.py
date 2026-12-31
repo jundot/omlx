@@ -18,7 +18,9 @@ given, resolved on the calling thread.
 import threading
 import time
 from collections import deque
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 
 import mlx.core as mx
 from mlx_lm.generate import generation_stream
@@ -37,6 +39,58 @@ _default_generation_stream = generation_stream
 # inference thread concurrently issues a reclaim-triggering mx op.
 # See: https://github.com/jundot/omlx/issues/1106
 _mx_buffer_access_lock = threading.RLock()
+
+_peak_lock = threading.Lock()
+_peak_before_chunk = 0
+
+
+@dataclass(eq=False)
+class ChunkPeak:
+    """How far one prefill chunk raised MLX's active memory, None if unknown."""
+
+    growth_bytes: int | None = None
+    shared: bool = False
+
+
+_running_chunk_peaks: set[ChunkPeak] = set()
+
+
+@contextmanager
+def chunk_peak(active_bytes: int) -> Iterator[ChunkPeak]:
+    """Measure the peak of one prefill chunk above ``active_bytes``.
+
+    MLX keeps one peak per process, so chunks of two engines that overlap get no growth.
+    """
+    global _peak_before_chunk
+    peak = ChunkPeak()
+    with _peak_lock:
+        _peak_before_chunk = max(_peak_before_chunk, int(mx.get_peak_memory()))
+        mx.reset_peak_memory()
+        _running_chunk_peaks.add(peak)
+        if len(_running_chunk_peaks) > 1:
+            for running in _running_chunk_peaks:
+                running.shared = True
+    try:
+        yield peak
+    finally:
+        with _peak_lock:
+            _running_chunk_peaks.remove(peak)
+            if not peak.shared:
+                peak.growth_bytes = int(mx.get_peak_memory()) - active_bytes
+
+
+def reset_peak_memory() -> None:
+    """Start a new peak for ``get_peak_memory``."""
+    global _peak_before_chunk
+    with _peak_lock:
+        _peak_before_chunk = 0
+        mx.reset_peak_memory()
+
+
+def get_peak_memory() -> int:
+    """Return MLX's peak since ``reset_peak_memory``, prefill chunks included."""
+    with _peak_lock:
+        return max(_peak_before_chunk, int(mx.get_peak_memory()))
 
 
 def clear_thread_streams() -> None:
