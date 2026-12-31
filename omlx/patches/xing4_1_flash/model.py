@@ -419,6 +419,7 @@ class DecoderLayer(nn.Module):
             )
             else MLP(config)
         )
+        self.is_moe_layer = isinstance(self.mlp, MoE)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps

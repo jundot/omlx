@@ -48,6 +48,9 @@ TRUSTED_REMOTE_CODE = {
     "0ff13c80fcc8c10237c259d8bcd04e7b854ee940605bd84421c9eb89e7092b97": (
         "baidu/ERNIE-5.5-Flash-Preview@32b76b6a/decoding_ernie.py"
     ),
+    "3a1c31a1896c95348e83cc36b4c2c29e04a79fae6f20714e4409f02e322e9fd4": (
+        "XingChen-AGI/Xing4.1-Flash@a10e20b6/configuration_xing4_1_flash.py"
+    ),
 }
 
 _pinned_folder: ContextVar[Path | None] = ContextVar(
