@@ -15,6 +15,12 @@ import mlx.core as mx
 # softmax rows (heads x tokens) far below the Metal 2^32-thread grid limit.
 ENCODER_BATCH_TOKEN_BUDGET = 32768
 
+# Maximum padding fraction allowed in a multi-item encoder batch once total
+# padding waste exceeds ENCODER_BATCH_MIN_PAD_TOKENS tokens. Keeps short inputs
+# from being padded to a much longer outlier without splitting tiny batches.
+ENCODER_BATCH_MAX_PAD_RATIO = 0.25
+ENCODER_BATCH_MIN_PAD_TOKENS = 512
+
 # mlx: mx.compile keeps one traced graph per input shape and never evicts it.
 MAX_COMPILED_TOKENS = 64
 
@@ -49,19 +55,36 @@ class BaseModelOutput:
     """All hidden states if output_hidden_states=True."""
 
 
-def token_budget_batches(lengths: list[int], budget: int) -> list[list[int]]:
-    """Group indices by ascending length so each padded batch fits ``budget``.
+def token_budget_batches(
+    lengths: list[int],
+    budget: int,
+    max_pad_ratio: float = ENCODER_BATCH_MAX_PAD_RATIO,
+    min_pad_tokens: int = ENCODER_BATCH_MIN_PAD_TOKENS,
+) -> list[list[int]]:
+    """Group indices by ascending length within ``budget`` and bounded padding.
 
+    Starts a new batch whenever adding the next (longer) item would either
+    exceed ``budget`` padded tokens or waste more than ``min_pad_tokens``
+    tokens AND more than ``max_pad_ratio`` of the padded batch on padding.
     An item longer than ``budget`` gets a batch of its own.
     """
     batches: list[list[int]] = []
     batch: list[int] = []
+    real_tokens = 0
     for index in sorted(range(len(lengths)), key=lengths.__getitem__):
+        length = lengths[index]
         # Ascending order makes this item's length the batch's padded length.
-        if batch and (len(batch) + 1) * lengths[index] > budget:
+        padded = (len(batch) + 1) * length
+        waste = padded - (real_tokens + length)
+        if batch and (
+            padded > budget
+            or (waste > min_pad_tokens and waste > max_pad_ratio * padded)
+        ):
             batches.append(batch)
             batch = []
+            real_tokens = 0
         batch.append(index)
+        real_tokens += length
     if batch:
         batches.append(batch)
     return batches

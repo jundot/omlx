@@ -31,6 +31,7 @@ from ..patches.modernbert_attention import patch_modernbert_attention
 from ..utils.image import _decode_input_audio_data, load_image, validate_image_data_uri
 from ..utils.video import _decode_video_frames
 from .base_model import (
+    ENCODER_BATCH_MIN_PAD_TOKENS,
     ENCODER_BATCH_TOKEN_BUDGET,
     check_media_input_length,
     last_token_pool,
@@ -1168,7 +1169,11 @@ class MLXEmbeddingModel:
         elif (
             not uses_custom_embedding_inputs
             and 1 < len(input_texts) == len(normalized_inputs)
-            and len(input_texts) * max_length > ENCODER_BATCH_TOKEN_BUDGET
+            and (
+                len(input_texts) * max_length > ENCODER_BATCH_TOKEN_BUDGET
+                or (len(input_texts) - 1) * max_length > ENCODER_BATCH_MIN_PAD_TOKENS
+            )
+            and (callable(processor) or hasattr(processor, "encode"))
         ):
             lengths = self._text_token_lengths(
                 processor, input_texts, max_length, truncation
@@ -1242,9 +1247,10 @@ class MLXEmbeddingModel:
                 texts, padding=False, truncation=truncation, max_length=max_length
             )
             return [len(ids) for ids in encoded["input_ids"]]
-        lengths = [
-            len(processor.encode(text, add_special_tokens=True).ids) for text in texts
-        ]
+        lengths = []
+        for text in texts:
+            enc = processor.encode(text, add_special_tokens=True)
+            lengths.append(len(enc.ids) if hasattr(enc, "ids") else len(enc))
         return [min(n, max_length) for n in lengths] if truncation else lengths
 
     def _embed_batch(
