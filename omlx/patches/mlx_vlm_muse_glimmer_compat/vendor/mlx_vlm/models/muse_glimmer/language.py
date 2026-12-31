@@ -507,11 +507,15 @@ class TextModel(nn.Module):
         else:
             full_mask, sliding_mask = self._masks(hidden_states, cache, verify)
 
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            mask = sliding_mask if layer.is_sliding else full_mask
-            hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
-            if flush and index in _FLUSH_AFTER:
-                mx.async_eval(hidden_states)
+        idx = self.full_attention_idx
+        with int8_prefill.prefill_window(
+            self.layers[idx].self_attn, hidden_states, cache[idx], full_mask
+        ):
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                mask = sliding_mask if layer.is_sliding else full_mask
+                hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
+                if flush and index in _FLUSH_AFTER:
+                    mx.async_eval(hidden_states)
         return self.norm(hidden_states)
 
 

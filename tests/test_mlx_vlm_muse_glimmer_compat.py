@@ -29,7 +29,7 @@ try:
     from omlx import affine4
     from omlx.cache.paged_ssd_cache import numerics_revision_for_model
     from omlx.custom_kernels import launch
-    from omlx.patches import qwen35_verify_qmm
+    from omlx.patches import qwen35_oq_a8, qwen35_verify_qmm
     from omlx.patches.mlx_lm_mtp import cache_rollback, draft_tree, packed_rows
     from omlx.patches.mlx_vlm_muse_glimmer_compat import int8_prefill
     from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
@@ -1193,6 +1193,7 @@ def test_int8_prefill_is_model_local_and_changes_cache_revision(applied, monkeyp
     assert int8_prefill.enable(first) == 1
     assert not first.language_model.layers[0].self_attn.glimmer_int8_prefill
     assert first.language_model.layers[1].self_attn.glimmer_int8_prefill
+    assert "glimmer-int8-attention-2" in numerics_revision_for_model(first)
     assert numerics_revision_for_model(first) != before
     assert numerics_revision_for_model(second) == before
 
@@ -1228,6 +1229,14 @@ def test_int8_prefill_preserves_causal_prefix_at_switch_and_partial_block(applie
     assert mx.array_equal(full[:, :, :-cut], short).item()
     resumed = run(q[:, :, -cut:], k, v)
     assert mx.array_equal(full[:, :, -cut:], resumed).item()
+    for start in (0, lead, lead + 7):
+        for length in (2, 8, 63, 64, 127, 128, 129):
+            stop = start + length
+            if stop <= lead:
+                continue
+            n = end - rows + stop
+            part = run(q[:, :, start:stop], k[:, :, :n], v[:, :, :n])
+            assert mx.array_equal(full[:, :, start:stop], part).item(), (start, length)
 
     def replace_tail(x):
         return mx.concatenate([x[:, :, :-cut], -3 * x[:, :, -cut:]], axis=2)
@@ -1240,12 +1249,47 @@ def test_int8_prefill_preserves_causal_prefix_at_switch_and_partial_block(applie
     assert 0 < error.item() < 0.025**2
 
 
+def test_int8_prefill_keeps_a8_local_to_the_long_continuation(applied):
+    muse = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    lm = muse.Model(_tiny_config()).language_model
+    attn = lm.layers[1].self_attn
+    config = qwen35_oq_a8.OqA8Config()
+    other = qwen35_oq_a8.OqA8Config()
+    attn._omlx_oq_a8_config = config
+    cache = lm.make_cache()[1]
+    x = mx.zeros((1, 127, 64), mx.bfloat16)
+    kv = mx.zeros((1, 2, int8_prefill.START, 8), mx.bfloat16)
+    cache.update_and_fetch(kv, kv)
+    with int8_prefill.prefill_window(attn, x, cache, "causal"):
+        assert not qwen35_oq_a8._shape_eligible(x, config)
+    attn.glimmer_int8_prefill = True
+    with int8_prefill.prefill_window(attn, x, cache, "causal"):
+        assert qwen35_oq_a8._shape_eligible(x, config)
+        assert not qwen35_oq_a8._shape_eligible(x, other)
+        assert not qwen35_oq_a8._shape_eligible(x[:, :1], config)
+    assert not qwen35_oq_a8._shape_eligible(x, config)
+    cache.trim(1)
+    with int8_prefill.prefill_window(attn, x, cache, "causal"):
+        assert not qwen35_oq_a8._shape_eligible(x, config)
+
+
 def test_int8_prefill_declines_short_padded_and_compressed_inputs(applied):
     q = mx.zeros((1, 32, 128, 128), dtype=mx.bfloat16)
     kv = mx.zeros((1, 2, 33024, 128), dtype=mx.bfloat16)
     short = kv[:, :, :32768]
     assert not int8_prefill.fits(q, short, short, "causal")
-    assert not int8_prefill.fits(q[:, :, :8], kv, kv, "causal")
+    assert not int8_prefill.fits(q[:, :, :1], kv, kv, "causal")
+    assert int8_prefill.fits(q[:, :, :8], kv, kv, "causal")
+    layout = packed_rows.RowLayout(mx.zeros(8, mx.int32), mx.arange(8), 1, 8)
+    with packed_rows.window(layout):
+        assert not int8_prefill.fits(q[:, :, :8], kv, kv, "causal")
+    for exact in (False, True):
+        qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=exact)
+        try:
+            assert not int8_prefill.fits(q[:, :, :8], kv, kv, "causal")
+            assert not int8_prefill.fits(q, kv, kv, "causal")
+        finally:
+            qwen35_verify_qmm.set_verify_qmm_armed(False)
     assert not int8_prefill.fits(q, kv, kv, [(7, 33024)])
     assert not int8_prefill.fits(q, (kv,), (kv,), "causal")
     assert not int8_prefill.fits(mx.concatenate([q, q]), kv, kv, "causal")

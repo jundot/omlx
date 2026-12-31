@@ -451,7 +451,7 @@ def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
         if (name := type(module).__module__) in _NUMERICS_REVISIONS
     }
     if any(getattr(m, "glimmer_int8_prefill", False) is True for m in modules):
-        revisions.add("glimmer-int8-attention-1")
+        revisions.add("glimmer-int8-attention-2")
     if yarn := _yarn_revision(modules):
         revisions.add(yarn)
     # Set by cast_bf16_params_to_fp16: KV computed before the recast is bf16.

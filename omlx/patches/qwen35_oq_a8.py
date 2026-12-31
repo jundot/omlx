@@ -19,6 +19,7 @@ import mlx.nn as nn
 
 from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
+from .mlx_vlm_muse_glimmer_compat.int8_prefill import a8_continuation
 from .mlx_vlm_mtp.qwen35_verify_linear import verify_is_armed
 from .qwen35_packed_linear import PackedLinear
 from .qwen35_q4_mlp import apply_muse_glimmer_q4_prefill_patch
@@ -51,6 +52,9 @@ class OqA8Config:
     """One model's oQ A8 settings, as the engine passed them in."""
 
     min_tokens: int = _MIN_TOKENS_DEFAULT
+
+    def accepts(self, rows: int) -> bool:
+        return rows > 1 and (rows >= self.min_tokens or a8_continuation.get() is self)
 
 
 def _config_for(module: Any) -> OqA8Config | None:
@@ -368,7 +372,7 @@ def _shape_eligible(x: mx.array, config: OqA8Config) -> bool:
         return False
     if verify_is_armed():
         return False
-    if x.shape[-2] <= 1 or x.shape[-2] < config.min_tokens:
+    if not config.accepts(x.shape[-2]):
         return False
     return x.shape[-1] % _GROUP_SIZE == 0
 
@@ -487,12 +491,7 @@ def _make_patched_mlp(orig_call):
     def patched(self, x, *args, **kwargs):
         # Skip single-token decoding before probing kernels or importing SwiGLU.
         config = getattr(self, _CONFIG_ATTR, None)
-        if (
-            config is None
-            or x.ndim < 3
-            or x.shape[-2] <= 1
-            or x.shape[-2] < config.min_tokens
-        ):
+        if config is None or x.ndim < 3 or not config.accepts(x.shape[-2]):
             return orig_call(self, x, *args, **kwargs)
         target_verify = bool(kwargs.get("target_verify", False))
         if args and isinstance(args[0], bool):
@@ -585,12 +584,7 @@ def oq_a8_muse_projections(
 def _make_patched_muse_attention(orig_call):
     def patched(self, x, mask=None, cache=None):
         config = getattr(self, _CONFIG_ATTR, None)
-        if (
-            config is None
-            or x.ndim < 3
-            or x.shape[-2] <= 1
-            or x.shape[-2] < config.min_tokens
-        ):
+        if config is None or x.ndim < 3 or not config.accepts(x.shape[-2]):
             return orig_call(self, x, mask=mask, cache=cache)
         o_plan = classify_linear(self.o_proj)
         if o_plan is None:

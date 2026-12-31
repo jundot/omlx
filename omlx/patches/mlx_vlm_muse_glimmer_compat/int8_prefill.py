@@ -6,12 +6,16 @@ this call, then use the original BF16 rows for each query's causal block.
 """
 
 import functools
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import mlx.core as mx
 
 from omlx.custom_kernels.launch import launches
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
+from omlx.patches.mlx_lm_mtp import packed_rows
+from omlx.patches.mlx_vlm_mtp.qwen35_verify_linear import verify_is_armed
 
 START = 32768
 _CENTER = 4096
@@ -482,17 +486,60 @@ def enable(model) -> int:
     return len(layers)
 
 
+def _is_prefill(rows):
+    # A short final chunk must use the same math as the start of a longer one.
+    return rows > 1 and not verify_is_armed() and not packed_rows.sharing()
+
+
+def _causal(mask, n):
+    if isinstance(mask, list):
+        return mask == [(0, n)]
+    return isinstance(mask, str) and mask == "causal"
+
+
+a8_continuation = ContextVar("glimmer_a8_continuation", default=None)
+
+
+@contextmanager
+def prefill_window(attn, x, cache, mask):
+    """Keep an opted-in model's A8 projections consistent across long prompt tails."""
+    rows = x.shape[1]
+    if not attn.glimmer_int8_prefill or rows <= 1 or cache is None:
+        yield
+        return
+    config = getattr(attn, "_omlx_oq_a8_config", None)
+    offset = getattr(cache, "_idx", cache.offset)
+    keys = getattr(cache, "keys", None)
+    if (
+        config is None
+        or rows >= config.min_tokens
+        or x.shape[0] != 1
+        or x.dtype != mx.bfloat16
+        or not isinstance(offset, int)
+        or offset < max(START, config.min_tokens)
+        or not isinstance(keys, mx.array)
+        or keys.dtype != x.dtype
+        or not _causal(mask, offset + rows)
+        or not _is_prefill(rows)
+    ):
+        yield
+        return
+    token = a8_continuation.set(config)
+    try:
+        yield
+    finally:
+        a8_continuation.reset(token)
+
+
 def fits(q, k, v, mask) -> bool:
     """Only accelerate unpadded, single-request causal BF16 prefill."""
-    if q.shape[0] != 1 or q.shape[2] < 128 or q.dtype != mx.bfloat16:
+    if q.shape[0] != 1 or q.dtype != mx.bfloat16:
         return False
     if not isinstance(k, mx.array) or not isinstance(v, mx.array):
         return False
     if k.dtype != q.dtype or v.dtype != q.dtype or k.shape != v.shape:
         return False
     n = k.shape[2]
-    if n <= START or n < q.shape[2]:
+    if n <= START or n < q.shape[2] or not _is_prefill(q.shape[2]):
         return False
-    if isinstance(mask, list):
-        return mask == [(0, n)]
-    return isinstance(mask, str) and mask == "causal"
+    return _causal(mask, n)
