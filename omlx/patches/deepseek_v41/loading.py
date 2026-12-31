@@ -564,6 +564,8 @@ def load(
         if not engram_ssd_offload:
             for table in tables:
                 table.make_resident()
+        if config.preserve_mtp:
+            model.language_model.mtp[-1].confidence_head.unpack()
         mx.eval(model.parameters())
         if engram_ssd_offload and tables:
             cache_scales(tables, get_total_memory_bytes() - mx.get_active_memory())

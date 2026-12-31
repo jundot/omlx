@@ -135,6 +135,7 @@ class TestMtpBoundaryCommit:
         draft_calls=None,
         commit_align=4,
         copied=False,
+        kept=None,
     ):
         import mlx.core as mx
 
@@ -164,6 +165,11 @@ class TestMtpBoundaryCommit:
         )
         if context_copy is not None:
             state.context_copy = context_copy
+        if kept is not None:
+            model._omlx_mtp_copies_follow_block = True
+            model._omlx_mtp_max_verify_rows = 16
+            state.depth_sizer = _RecordingSizer(kept)
+            state.draft_accept_lps = state.draft_lps
 
         def logits_for(targets):
             rows = []
@@ -259,6 +265,35 @@ class TestMtpBoundaryCommit:
             copied=True,
             context_copy=copier,
         )
+
+    @pytest.mark.parametrize("copied, accepted", [([4, 5], 5), ([9, 5], 3)])
+    def test_a_copy_is_verified_behind_the_kept_drafts(
+        self, monkeypatch, copied, accepted
+    ):
+        asked, observed = [], []
+        copier = SimpleNamespace(
+            wide_window=True,
+            extend=lambda history, committed: False,
+            propose=lambda limit, wide_limit=None: [],
+            follow=lambda drafts, limit: asked.append((drafts, limit)) or copied,
+            observe=lambda accepted, drafted: observed.append((accepted, drafted)),
+        )
+        _, state, _ = self._run_full_accept_cycle(
+            monkeypatch,
+            emitted=0,
+            drafts=5,
+            context_copy=copier,
+            commit_align=0,
+            kept=3,
+        )
+        assert asked == [([1, 2, 3], 12)]
+        assert observed == [(accepted - 3, len(copied))]
+        emitted = [token for token, _, _ in state.queue]
+        assert emitted[:accepted] == list(range(1, accepted + 1))
+        assert len(emitted) == accepted + 1
+        stats = state.stats
+        assert (stats.copy_accepted, stats.copy_drafted) == observed[0]
+        assert stats.accepts == 3 and stats.depth_accepted == [1, 1, 1, 0, 0]
 
     def test_dspark_predraft_discarded_after_dense_redraw(self, monkeypatch):
         queued = []
@@ -5892,6 +5927,36 @@ def test_stochastic_acceptance_preserves_target_marginal():
         mx.set_default_device(previous_device)
 
 
+def test_a_likely_second_draft_makes_up_for_an_unlikely_first_one():
+    q = mx.array([[0.8, 0.1, 0.1], [0.4, 0.3, 0.3]])
+    p = mx.array([[0.4, 0.3, 0.3], [0.8, 0.1, 0.1]])
+    ratio = mx.log(p[:, 0] / q[:, 0])
+    kept = {bg._accept_block(ratio, p, q)[0].item() for _ in range(64)}
+    assert kept == {2}
+
+
+def test_block_acceptance_keeps_the_law_of_the_next_two_tokens():
+    first_p, first_q = mx.array([0.1, 0.3, 0.6]), mx.array([0.6, 0.3, 0.1])
+    next_p = mx.array([[0.7, 0.2, 0.1], [0.2, 0.2, 0.6], [0.1, 0.8, 0.1]])
+    next_q = mx.array([[0.2, 0.2, 0.6], [0.5, 0.4, 0.1], [0.3, 0.5, 0.2]])
+    mx.random.seed(797)
+    count = 20000
+    first = mx.random.categorical(mx.log(first_q), shape=(count,))
+    second = mx.random.categorical(mx.log(next_q[first]))
+    p = mx.stack([mx.broadcast_to(first_p, (count, 3)), next_p[first]], axis=1)
+    q = mx.stack([mx.broadcast_to(first_q, (count, 3)), next_q[first]], axis=1)
+    drafts = mx.stack([first, second], axis=1)
+    at = drafts[..., None]
+    ratio = mx.log(mx.take_along_axis(p, at, -1) / mx.take_along_axis(q, at, -1))
+    kept, instead = bg._accept_block(ratio.squeeze(-1), p, q)
+    drawn = mx.random.categorical(mx.log(instead))
+    out = mx.where(mx.arange(2) < kept, drafts, drawn)
+    after = mx.random.categorical(mx.log(next_p[out[:, 0]]))
+    pairs = out[:, 0] * 3 + mx.where(kept[:, 0] > 0, out[:, 1], after)
+    share = (pairs[:, None] == mx.arange(9)).mean(axis=0).reshape(3, 3)
+    assert mx.all(mx.abs(share - first_p[:, None] * next_p) < 0.015).item()
+
+
 def test_sparse_stochastic_acceptance_preserves_filtered_target_marginal():
     from omlx.utils.sampling import make_sampler
 
@@ -6746,22 +6811,28 @@ def test_block_drafter_widens_after_one_matched_window(short_match, width):
 
 
 @pytest.mark.parametrize(
-    "temp, rows, align, widths",
+    "temp, rows, align, own_verify, widths",
     [
-        (0.7, 1, 0, [15, 63, 255, 511, 511]),
-        (0.7, 1, 2048, [15, 63, 255, 511, 228]),
-        (0.0, 1, 0, [15] * 5),
-        (0.7, 4, 0, [15, 31, 31, 31, 31]),
-        (0.0, 4, 0, [15, 31, 31, 31, 31]),
-        (0.7, 32, 0, [15] * 5),
+        (0.7, 1, 0, False, [15, 63, 255, 511, 511]),
+        (0.7, 1, 2048, False, [15, 63, 255, 511, 228]),
+        (0.0, 1, 0, False, [15] * 5),
+        (0.7, 4, 0, False, [15, 31, 31, 31, 31]),
+        (0.0, 4, 0, False, [15, 31, 31, 31, 31]),
+        (0.7, 32, 0, False, [15] * 5),
+        (0.7, 4, 0, True, [15, 31, 31, 31, 31]),
+        (0.0, 4, 0, True, [15] * 5),
     ],
 )
-def test_whole_copies_widen_unless_a_lone_greedy_request(temp, rows, align, widths):
+def test_whole_copies_widen_unless_greedy_rows_verify_alone(
+    temp, rows, align, own_verify, widths
+):
     source = list(range(1000, 4000))
     history = source + source[:16]
     model = _model("qwen4")
     model._omlx_drafter = SimpleNamespace(wide_after_one_window=True)
     model._omlx_mtp_commit_align = align
+    if own_verify:
+        model.mtp_shared_verify_rows = lambda: 16
     batch = SimpleNamespace(
         model=model,
         tokens=[history],
@@ -6793,6 +6864,17 @@ def test_a_copy_grows_no_longer_than_its_match_supports():
         history += copied
     copier.extend(history, [1, 2, *source[200:216]])
     assert len(copier.propose(7, wide_limit=511)) == 15
+
+
+def test_a_copy_follows_the_kept_drafts_as_far_as_their_match_supports():
+    source = list(range(1000, 1200))
+    copier = bg._context_copy.ContextCopy(True, wide_after_one_window=True)
+    copier.extend(source + [7, 8, *source[100:102]], [])
+    for drafts, width in ((1, 0), (2, 3), (6, 5), (14, 10)):
+        end = 102 + drafts
+        assert copier.follow(source[102:end], 15) == source[end : end + width]
+    assert copier.follow(source[102:116], 1) == source[116:117]
+    assert copier.follow([5, 6], 15) == []
 
 
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
@@ -8712,12 +8794,12 @@ def test_a_lone_cache_keeps_the_path_of_a_packed_step(cache_cls):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_packed_acceptance_is_the_whole_verify_cut_at_the_shared_rows():
+def test_packed_acceptance_is_each_rows_own_verify_of_its_shared_drafts():
     counts, vocab = [2, 5, 3], 256
+    limit = mx.array(counts)[:, None] - 1
     rows = [(r, d) for r, count in enumerate(counts) for d in range(count)]
     layout = packed_rows.RowLayout(*mx.array(rows, dtype=mx.int32).T, 3, 5)
     samplers = [make_sampler(temp=1.0, top_p=0.95, top_k=k) for k in (8, 16, 8)]
-    cut = 0
     for seed in range(24):
         mx.random.seed(seed)
         logits = mx.random.normal((3, 5, vocab)) * 3
@@ -8731,16 +8813,12 @@ def test_packed_acceptance_is_the_whole_verify_cut_at_the_shared_rows():
             samplers, layout.pack(logits)[None], layout, drafts, q
         )
         mx.random.seed(100 + seed)
-        whole = bg._verify_stochastic_batch(samplers, logits, drafts, q)[0]
-        for r, (line, full) in enumerate(zip(packed.tolist(), whole.tolist())):
-            assert line[0] == min(full[0], counts[r] - 1) and line[1] == counts[r]
-            assert line[2:6] == full[1:5]
-            assert anchors[r].item() == line[6 + line[0]]
-            if full[0] < counts[r] - 1 or counts[r] == 5:
-                assert anchors[r].item() == full[5 + full[0]]
-            else:
-                cut += 1
-    assert cut
+        support = bg._sparse_support(logits, [8, 16, 8], samplers, normalize=True)
+        alone = bg._verify_on_support_batch(*support, drafts, q, limit)
+        for r, (line, own) in enumerate(zip(packed.tolist(), alone.tolist())):
+            assert line[:6] == [own[0], counts[r], *own[1:5]]
+            assert line[0] < counts[r]
+            assert anchors[r].item() == line[6 + line[0]] == own[5 + own[0]]
 
 
 def test_batch_park_expires_while_cohorts_come_and_go():
@@ -8868,6 +8946,9 @@ class _RecordingSizer:
         self.seen.append(("choose", [round(value, 3) for value in conf]))
         return self.depth
 
+    def note(self, verified, accepted):
+        self.seen.append(("note", verified, accepted))
+
 
 def test_reading_sizer_clips_a_lone_block_by_its_draft_probabilities():
     state = _reading_state([0.9, 0.8, 0.5, 0.25])
@@ -8903,6 +8984,44 @@ def test_a_lone_request_with_a_reading_sizer_drafts_its_full_depth():
     assert bg._next_draft_depth(state) == 5
     state.verifies_alone = False
     assert bg._next_draft_depth(state) == 2
+
+
+@pytest.mark.parametrize(
+    "fields, clips",
+    [({}, True), ({"depth_sizer": None}, False), ({"verifies_alone": False}, False)],
+)
+def test_a_block_is_cut_and_leaves_copies_out_only_when_its_verify_clips_it(
+    fields, clips
+):
+    source, cuts = list(range(1000, 1200)), []
+
+    def sample(logits, previous, temperature, top_p, cut):
+        cuts.append(cut)
+        return mx.zeros((5,), mx.uint32), [], mx.ones((5,))
+
+    batch = SimpleNamespace(
+        model=SimpleNamespace(
+            _omlx_dspark_decode_enabled=True,
+            _omlx_mtp_copies_follow_block=True,
+            _omlx_mtp_max_verify_rows=16,
+            args=SimpleNamespace(dspark_block_size=5),
+            dspark_sample_block=sample,
+        ),
+        tokens=[source + source[:100]],
+        max_tokens=[1000],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.7)],
+        logits_processors=[],
+    )
+    sizer = SimpleNamespace(reads=True, threshold=0.3)
+    state = bg._MtpState(
+        uid=1, chain=True, depth=5, **{"depth_sizer": sizer, **fields}
+    )
+    anchor = mx.array([7], mx.uint32)
+    bg._dspark_next_drafts(batch, state, None, anchor, None, logits=mx.zeros((1, 5, 8)))
+    assert cuts == [0.3 if clips else 0.0]
+    copied = bg._context_copy_drafts(batch, state, [])
+    assert copied == ([] if clips else source[100:105])
 
 
 def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):

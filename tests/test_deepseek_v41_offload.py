@@ -133,7 +133,7 @@ def test_a_drafted_cycle_leaves_another_requests_prefill_alone(converted, monkey
         lm.prefetch_engram(first, first[:, :0], cache=filling)
         lm.prefetch_engram(second, first, cache=filling)
         mx.eval(lm(first, cache=filling))
-        lm.dspark_expect(running, 7)
+        lm.dspark_expect(running, 7, mx.array([8, 9], mx.uint32))
         lm.prefetch_engram(third, second, cache=filling)
         mx.eval(lm(second, cache=filling))
         assert filling[0].size() == 6
