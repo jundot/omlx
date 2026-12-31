@@ -718,6 +718,34 @@ def test_row_exact_verify_delta_matches_decode(shape, rank, k, n):
     assert mx.array_equal(verify, decode)
 
 
+@pytest.mark.parametrize("rows", [1, 2])
+def test_row_exact_verify_delta_matches_decode_for_switched_adapters(tmp_path, rows):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    factors = _factors()
+    (qa, qb), _ = factors.values()
+    one = str(_write(tmp_path / "one", "peft", factors))
+    two = str(_write(tmp_path / "two", "peft", {"layers.1.self_attn.q_proj": (-qa, qb)}))
+    model = _Model()
+    switch, errors = apply_adapter_set(model, [None, one, two])
+    assert errors == {}
+    x = (mx.random.normal((rows, 8, DIMS)) * 0.5).astype(mx.bfloat16)
+    y = mx.zeros((rows, 8, DIMS), dtype=mx.bfloat16)
+    for adapter in (one, two):
+        switch.select(adapter)
+        q = model.layers[1].self_attn.q_proj
+        assert isinstance(q, LoRALinear)
+        decode = mx.concatenate(
+            [q.add_delta(x[:, i : i + 1], y[:, i : i + 1]) for i in range(8)], axis=1
+        )
+        set_verify_qmm_armed(True, row_exact=True)
+        try:
+            verify = q.add_delta(x, y)
+        finally:
+            set_verify_qmm_armed(False)
+        assert mx.array_equal(verify, decode)
+
+
 @pytest.mark.parametrize("rows", [4, 8])
 def test_verify_swiglu_takes_a_lora_down_proj(rows):
     from mlx_vlm.models.qwen3_5.speculative_verifier import (
