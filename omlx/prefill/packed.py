@@ -61,8 +61,12 @@ class PackedRow:
 
 
 class PackedBatch:
-    def __init__(self, rows: Sequence[PackedRow]):
+    def __init__(self, rows: Sequence[PackedRow], checkpoint=None):
         self.rows = tuple(rows)
+        # Rows of one request are its consecutive chunks. Each layer of a row then
+        # continues from the cache that the row before it left there.
+        self.joined = len({row.request_id for row in self.rows}) < len(self.rows)
+        self.checkpoint = checkpoint
         spans = []
         start = 0
         for row in self.rows:
@@ -371,12 +375,17 @@ def _position_ids(model: Any, batch: PackedBatch) -> mx.array | None:
     return mx.concatenate(rows, axis=-1)
 
 
-def run_packed_prefill(model: Any, rows: Sequence[PackedRow]) -> Any:
+def run_packed_prefill(
+    model: Any,
+    rows: Sequence[PackedRow],
+    checkpoint: Callable[[float], None] | None = None,
+) -> Any:
     """Run one forward over ``rows`` and return the lazy model output.
 
     Prefill callers evaluate only the row caches, so logits stay unbuilt.
+    A model that joins chunks calls ``checkpoint`` with the share done before each layer.
     """
-    batch = PackedBatch(rows)
+    batch = PackedBatch(rows, checkpoint)
     layer_count = len(batch.rows[0].cache)
     caches = [
         PackedRows(batch, [row.cache[layer] for row in batch.rows])

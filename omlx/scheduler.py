@@ -2264,6 +2264,10 @@ def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_
 
 
 _HY_V4_PREFILL_FLOOR = 4096
+# Tokens whose chunks run layer by layer together, so that a layer reads its offloaded
+# experts once. Aborts and memory pressure are served between layers, so a layer must not
+# take longer than the few seconds that the memory enforcer waits.
+_MAX_JOINED_TOKENS = 32768
 
 
 def _glm5_next_prefill_floor() -> int:
@@ -4930,6 +4934,60 @@ class Scheduler:
             )
         return n_tokens, gathered_core
 
+    def _joined_chunk_sizes(self, first: int, kv_len: int, chunk_after) -> list[int]:
+        """Sizes of the chunks to run in one pass: ``first``, then as many as fit
+        under the prefill peak target."""
+        sizes = [first]
+        if self.moe_offload_releasable is None or self._contended_prefill_cap():
+            return sizes
+        language = getattr(self.model, "_language_model", self.model)
+        joins = getattr(language, "joined_chunks", None)
+        if joins is None:
+            return sizes
+        least, token_bytes = joins
+        target = Scheduler._prefill_peak_target(self)
+        usage, held = self._current_usage_bytes(), 0
+        while (
+            min(sizes[-1], size := chunk_after(sum(sizes))) >= least
+            and sum(sizes) + size <= _MAX_JOINED_TOKENS
+        ):
+            # Attention scratch is that of the widest chunk. Every further chunk adds
+            # the rows it holds through a layer and the cache at its end.
+            scratch = self._predicted_chunk_transient(max(*sizes, size), kv_len)
+            held += size * token_bytes
+            held += self._cached_prefix_bytes(kv_len + sum(sizes) + size)
+            if usage + scratch + held * self._PREFILL_TRANSIENT_SAFETY > target > 0:
+                break
+            sizes.append(size)
+        return sizes
+
+    def _prefill_joined_chunks(
+        self,
+        request: "Request",
+        prompt_cache: list[Any],
+        tokens: mx.array,
+        sizes: list[int],
+        next_size: int,
+        checkpoint: Callable[[float], None],
+    ) -> list[list[Any]]:
+        """Run chunks of ``sizes`` in one pass; return the caches at all ends but the
+        last, which ``prompt_cache`` takes."""
+        rows, start = [], 0
+        for size, following in zip(sizes, [*sizes[1:], next_size]):
+            rows.append(
+                PackedRow(
+                    request.request_id,
+                    tokens[:, start : start + size],
+                    [layer.extract(0) for layer in prompt_cache],
+                    next_prefill_tokens=following,
+                )
+            )
+            start += size
+        run_packed_prefill(self.model, rows, checkpoint)
+        prompt_cache[:] = rows[-1].cache
+        _mtp_priming.activate_request(self.model, request.request_id)
+        return [row.cache for row in rows[:-1]]
+
     def _do_external_prefill(
         self,
         request: "Request",
@@ -5118,14 +5176,47 @@ class Scheduler:
         if end_tail and whole_prompt:
             tail_at, end_tail = base_size + n_tokens - 1, False
 
-        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache, (system_at, tail_at))
-
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
             return self._qwen4_text_gathered_pricing(
                 query_tokens=n_tokens,
                 cache_tokens=cache_tokens,
                 prompt_cache=prompt_cache,
             )
+
+        def chunk_after(done: int) -> int:
+            rest = input_arr.shape[1] - done
+            if rest <= 0:
+                return 0
+            return _expected_chunk_len(
+                self._prefill_step_size_for_progress(processed_tokens + done, rest),
+                rest,
+                base_size + processed_tokens + done,
+                boundary_enabled,
+                block_size,
+                (system_at, tail_at),
+            )
+
+        def joined_sizes(done: int, first: int) -> list[int]:
+            if embeds_array is not None:
+                return [first]
+            return Scheduler._joined_chunk_sizes(
+                self,
+                first,
+                base_size + processed_tokens + done,
+                lambda more: chunk_after(done + more),
+            )
+
+        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache, (system_at, tail_at), sum(joined_sizes(0, chunk_after(0))))
+
+        def between_layers(share: float) -> None:
+            if self._consume_pressure_clear():
+                Scheduler._clear_cache(self)
+            if uid is None:
+                return
+            if self._check_pending_aborts_for_uids([uid]):
+                raise _PrefillAbortedError([uid], processed_tokens)
+            done = processed_tokens + int(share * n_to_process)
+            self._on_prompt_progress([(uid, done, total_length)])
 
         while input_arr.shape[1] > 0:
             _trace_chunk_start = time.perf_counter()
@@ -5220,6 +5311,8 @@ class Scheduler:
             # Keep token and embedding slices aligned at the final prefill chunk.
             n_to_process = min(n_to_process, remaining)
             throttled = n_to_process < span
+            chunk_sizes, chunk_ends = joined_sizes(0, n_to_process), []
+            n_to_process = sum(chunk_sizes)
             if getattr(request, "benchmark_trace", False):
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
@@ -5272,23 +5365,11 @@ class Scheduler:
                 engram_prefetch = getattr(self.model, "prefetch_engram", None)
                 rest = remaining - n_to_process
                 if embeds_array is None:
-                    next_n = (
-                        _expected_chunk_len(
-                            self._prefill_step_size_for_progress(
-                                processed_tokens + n_to_process, rest
-                            ),
-                            rest,
-                            base_size + processed_tokens + n_to_process,
-                            boundary_enabled,
-                            block_size,
-                            (system_at, tail_at),
-                        )
-                        if rest > 0
-                        else 0
-                    )
+                    next_n = chunk_after(n_to_process)
                     if engram_prefetch is not None:
+                        next_pass = sum(joined_sizes(n_to_process, next_n))
                         engram_prefetch(
-                            input_arr[:, n_to_process : n_to_process + next_n],
+                            input_arr[:, n_to_process : n_to_process + next_pass],
                             input_arr[:, :n_to_process],
                             cache=prompt_cache,
                         )
@@ -5300,19 +5381,7 @@ class Scheduler:
                 prefill_model = getattr(self.model, "_omlx_prefill", self.model)
                 if _takes_next_prefill_tokens(prefill_model):
                     # A cache-only model may skip work the next chunk replaces.
-                    after = processed_tokens + n_to_process
-                    model_kwargs["next_prefill_tokens"] = (
-                        _expected_chunk_len(
-                            self._prefill_step_size_for_progress(after, rest),
-                            rest,
-                            base_size + after,
-                            boundary_enabled,
-                            block_size,
-                            (system_at, tail_at),
-                        )
-                        if rest > 0
-                        else 0
-                    )
+                    model_kwargs["next_prefill_tokens"] = chunk_after(n_to_process)
                 chunk_start = base_size + processed_tokens
                 capture_from = self._dflash_prefill_capture(
                     request,
@@ -5323,11 +5392,26 @@ class Scheduler:
                     first_chunk=processed_tokens == 0,
                 )
                 _bind_prefill_prompt_ids(self.model, request)
-                prefill_out = prefill_model(
-                    input_arr[:, :n_to_process],
-                    cache=prompt_cache,
-                    **model_kwargs,
-                )
+                if len(chunk_sizes) > 1:
+                    prefill_out = None
+                    try:
+                        chunk_ends = self._prefill_joined_chunks(
+                            request,
+                            prompt_cache,
+                            input_arr,
+                            chunk_sizes,
+                            next_n,
+                            between_layers,
+                        )
+                    except _PrefillAbortedError:
+                        # The abort check below ends the loop.
+                        n_to_process, chunk_sizes = 0, []
+                else:
+                    prefill_out = prefill_model(
+                        input_arr[:, :n_to_process],
+                        cache=prompt_cache,
+                        **model_kwargs,
+                    )
                 if capture_from is not None:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
@@ -5399,21 +5483,26 @@ class Scheduler:
                 self._on_prompt_progress([(uid, processed_tokens, total_length)])
 
             # Boundary snapshot emission
-            if boundary_enabled:
-                total_tokens = base_size + processed_tokens
+            total_tokens = base_size + processed_tokens - n_to_process
+            for chunk_size, chunk_cache in zip(
+                chunk_sizes if boundary_enabled else (), [*chunk_ends, prompt_cache]
+            ):
+                total_tokens += chunk_size
                 if should_emit_prefill_boundary(
                     total_tokens=total_tokens,
                     block_size=block_size,
                     last_emitted_tokens=emitted_boundaries.get(request.request_id, -1),
                 ):
                     self._emit_prefill_boundary_snapshot(
-                        request, prompt_cache, total_tokens
+                        request, chunk_cache, total_tokens
                     )
                     emitted_boundaries[request.request_id] = total_tokens
                 elif total_tokens in (tail_at, system_at):
                     self._emit_prefill_tail_snapshot(
-                        request, prompt_cache, total_tokens
+                        request, chunk_cache, total_tokens
                     )
+            chunk_ends.clear()
+            chunk_cache = None
 
             Scheduler._check_post_prefill_memory(
                 self,
@@ -5461,18 +5550,7 @@ class Scheduler:
             if self._should_clear_prompt_pool(
                 n_tokens
             ) and not Scheduler._next_chunk_fits_beside_pool(
-                self,
-                _expected_chunk_len(
-                    self._prefill_step_size_for_progress(processed_tokens, rest),
-                    rest,
-                    base_size + processed_tokens,
-                    boundary_enabled,
-                    block_size,
-                    (system_at, tail_at),
-                )
-                if rest > 0
-                else 0,
-                base_size + processed_tokens,
+                self, chunk_after(0), base_size + processed_tokens
             ):
                 Scheduler._clear_cache(self)
             if vlm_embeds is None:
@@ -7644,8 +7722,10 @@ class Scheduler:
         )
         return state
 
-    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None, stops=()) -> None:
-        """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
+    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None, stops=(), pass_tokens=0) -> None:
+        """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk).
+
+        The Engram read covers the ``pass_tokens`` of all chunks that can join the first."""
         prefetch = getattr(self.model, "prefetch_ple", None)
         engram_prefetch = getattr(self.model, "prefetch_engram", None)
         if (prefetch is None and engram_prefetch is None) or embeds_array is not None or tokens.shape[1] == 0:
@@ -7657,7 +7737,7 @@ class Scheduler:
         if prefetch is not None:
             prefetch(tokens[:, :first_n], tokens[:, :0])
         if engram_prefetch is not None:
-            engram_prefetch(tokens[:, :first_n], tokens[:, :0], cache=cache)
+            engram_prefetch(tokens[:, : max(first_n, pass_tokens)], tokens[:, :0], cache=cache)
 
     def attach_prefill_helper(self, session: Any) -> None:
         """Use a Prefill Accelerator session, or stop using one with None.
