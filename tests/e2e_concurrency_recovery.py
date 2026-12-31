@@ -59,15 +59,15 @@ def make_prompt(seed, words, nonce):
 class Stream:
     """One streaming request, read on its own thread, cancelled by closing the response."""
 
-    def __init__(self, args, seed, nonce, t0):
+    def __init__(self, args, index, nonce, t0):
         self.args = args
-        self.seed = seed
+        self.index = index
         self.nonce = nonce
         self.t0 = t0
         self.txt = []
         self.ev = []  # (arrival offset in seconds, characters in that frame)
         self.error = None
-        self.done = False
+        self.ended_at = None  # set when the server ends the stream, not on cancel
         self.stop = threading.Event()
         self.response = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -87,7 +87,7 @@ class Stream:
         a = self.args
         body = {
             "model": a.model,
-            "messages": [{"role": "user", "content": make_prompt(self.seed, a.words, self.nonce)}],
+            "messages": [{"role": "user", "content": make_prompt(a.seed + self.index, a.words, self.nonce)}],
             "max_tokens": a.max_tokens,
             "temperature": a.temperature,
             "stream": True,
@@ -133,7 +133,11 @@ class Stream:
         except Exception as exc:  # a cancelled stream raises here; that is expected
             if not self.stop.is_set():
                 self.error = repr(exc)
-        self.done = True
+        finally:
+            if self.response is not None:
+                self.response.close()
+        if not self.stop.is_set():
+            self.ended_at = time.monotonic() - self.t0
 
 
 def tokens_between(stream, tokenizer, t_from, t_to):
@@ -154,7 +158,8 @@ def tokens_between(stream, tokenizer, t_from, t_to):
                 hi = mid
         return cumulative[lo - 1] if lo else 0
 
-    return len(tokenizer.encode(text[chars_before(t_from):chars_before(t_to)]).ids)
+    window = text[chars_before(t_from):chars_before(t_to)]
+    return len(tokenizer.encode(window, add_special_tokens=False).ids)
 
 
 def build_windows(cancel_at, recovery, bin_s):
@@ -226,8 +231,10 @@ def main():
         sys.exit("tokenizer.json not found for %s (pass --tokenizer)" % args.model)
     tokenizer = Tokenizer.from_file(tok_path)
 
-    if args.cancel >= args.streams:
-        sys.exit("--cancel must be smaller than --streams")
+    if not 0 <= args.cancel < args.streams:
+        sys.exit("--cancel must be at least 0 and smaller than --streams")
+    if not 0 < args.bin_s <= min(args.dwell, args.recovery):
+        sys.exit("--bin must be positive and no longer than --dwell and --recovery")
     nonce = args.nonce or str(int(time.time()))
     t0 = time.monotonic()
     streams = [Stream(args, i, nonce, t0) for i in range(args.streams)]
@@ -247,12 +254,14 @@ def main():
     for s in streams:
         s.thread.join(timeout=5)
 
-    survivors = streams[args.cancel:]
-    failed = [s for s in survivors if not s.txt]
-    if failed:
-        print("warning: %d survivor(s) produced nothing: %s"
-              % (len(failed), [s.error for s in failed]))
-        survivors = [s for s in survivors if s.txt]
+    ended = [s.index for s in streams if s.txt and s.ended_at is not None]
+    if ended:
+        print("warning: streams %s ended by themselves; rates after that are not comparable"
+              % ended)
+    for s in streams:
+        if not s.txt:
+            print("warning: stream %d produced nothing: %s" % (s.index, s.error))
+    survivors = [s for s in streams[args.cancel:] if s.txt]
     if not survivors:
         sys.exit("no survivor produced output")
 
@@ -260,17 +269,19 @@ def main():
     rows = [[tokens_between(s, tokenizer, a, b) / (b - a) for _, a, b in windows] for s in survivors]
     aggregates = [sum(r[i] for r in rows) for i in range(len(windows))]
     print("\nper-stream tok/s")
-    print("| window | " + " | ".join("stream %d" % (args.cancel + i) for i in range(len(rows)))
+    print("| window | " + " | ".join("stream %d" % s.index for s in survivors)
           + " | aggregate |")
     print("|" + "---|" * (len(rows) + 2))
     for j, (label, _, _) in enumerate(windows):
         print("| %s | " % label + " | ".join("%.1f" % r[j] for r in rows)
               + " | %.1f |" % aggregates[j])
 
-    for i, s in enumerate(survivors):
-        print("stream %d: %d frames, longest read stall %.2f s%s"
-              % (args.cancel + i, len(s.ev), longest_silence(s, stop_at),
-                 (" error: " + s.error) if s.error else ""))
+    stalls = [longest_silence(s, s.ended_at or stop_at) for s in survivors]
+    for s, stall in zip(survivors, stalls):
+        print("stream %d: %d frames, longest read stall %.2f s%s%s"
+              % (s.index, len(s.ev), stall,
+                 ", ended by itself at t=%.1f s" % s.ended_at if s.ended_at else "",
+                 ", error: " + s.error if s.error else ""))
 
     totals = [tokens_between(s, tokenizer, cancel_at, stop_at) for s in survivors]
     span = stop_at - cancel_at
@@ -290,7 +301,9 @@ def main():
                        "cancel_at": cancel_at, "stop_at": stop_at,
                        "windows": [w[0] for w in windows], "rows": rows,
                        "aggregates": aggregates,
-                       "stalls": [longest_silence(s, stop_at) for s in survivors]}, fh, indent=2)
+                       "stream_ids": [s.index for s in survivors],
+                       "ended_at": [s.ended_at for s in survivors],
+                       "stalls": stalls}, fh, indent=2)
         print("wrote %s" % args.json_out)
 
 
