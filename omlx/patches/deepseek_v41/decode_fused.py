@@ -568,8 +568,8 @@ def _cached_rows(att, kv, gate, first, dtype):
 
 
 def _normed_rows(kv, gate, ratio, norm, cos, sin, dtype, group_size, e4m3_scale):
-    width = kv.shape[-1]
-    if mx.default_device() == mx.gpu and dtype == mx.bfloat16 and width % 128 == 0:
+    width, normed = kv.shape[-1], kv.dtype if gate is None else dtype
+    if mx.default_device() == mx.gpu and normed == mx.bfloat16 and width % 128 == 0:
         return normed_kv_rows(kv, gate, ratio, norm, cos, sin, group_size, e4m3_scale)
     if gate is not None:
         shape = (1, -1, ratio, width)

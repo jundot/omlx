@@ -736,14 +736,23 @@ def test_index_query_matches_the_launches_it_replaces():
     assert mx.array_equal(weights, scaled.astype(mx.float32)).item()
 
 
-@pytest.mark.parametrize("ratio,dim,group", [(2, 512, 16), (1, 512, 16), (1, 128, 32), (1, 64, 32)])
-def test_normed_kv_rows_match_the_launches_they_replace(ratio, dim, group):
+@pytest.mark.parametrize(
+    "ratio,dim,group,dtype",
+    [
+        (2, 512, 16, mx.float32),
+        (1, 512, 16, mx.bfloat16),
+        (1, 512, 16, mx.float32),
+        (1, 128, 32, mx.bfloat16),
+        (1, 64, 32, mx.bfloat16),
+    ],
+)
+def test_normed_kv_rows_match_the_launches_they_replace(ratio, dim, group, dtype):
     mx.random.seed(31)
     norm = language.RMSNorm(dim, 1e-20)
     norm.weight = mx.random.uniform(shape=(dim,)).astype(mx.bfloat16)
     cos, sin = mx.random.normal((3, 32)), mx.random.normal((3, 32))
-    kv, gate = mx.random.normal((1, 3 * ratio, dim)), None
-    pooled = kv = kv if ratio > 1 else kv.astype(mx.bfloat16)
+    kv, gate = mx.random.normal((1, 3 * ratio, dim)).astype(dtype), None
+    pooled = kv
     if ratio > 1:
         gate = 3 * mx.random.normal(kv.shape)
         weights = mx.softmax(gate.reshape(1, 3, ratio, dim), axis=2)
