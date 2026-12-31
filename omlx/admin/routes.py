@@ -5777,10 +5777,11 @@ async def update_global_settings(
 
     # Apply model settings
     new_dirs = None
-    if request.model_dirs is not None:
-        new_dirs = [d for d in request.model_dirs if d.strip()]
-    elif request.model_dir is not None:
-        new_dirs = [request.model_dir]
+    requested_dirs = request.model_dirs
+    if requested_dirs is None and request.model_dir is not None:
+        requested_dirs = [request.model_dir]
+    if requested_dirs is not None:
+        new_dirs = [d.strip() for d in requested_dirs if d.strip()]
 
     if new_dirs is not None:
         old_dirs = global_settings.model.model_dirs

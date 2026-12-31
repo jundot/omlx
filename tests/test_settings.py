@@ -480,6 +480,46 @@ class TestModelSettings:
         assert pool.single_model_mode is True
         assert GlobalSettings.load(base_path=tmp_path).model.single_model_mode is True
 
+    @pytest.mark.parametrize("field", ["model_dirs", "model_dir"])
+    @pytest.mark.parametrize("blank", [False, True], ids=["padded", "blank"])
+    def test_admin_update_normalizes_model_directories(
+        self, tmp_path, monkeypatch, field, blank
+    ):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+        from omlx.model_settings import InitialSettingsResult
+
+        monkeypatch.delenv("OMLX_MODEL_DIR", raising=False)
+        base_path = tmp_path / "settings"
+        custom_dir = tmp_path / "custom" / "models"
+        expected_dir = base_path / "models" if blank else custom_dir
+        gs = GlobalSettings(base_path=base_path)
+        gs.huggingface.hf_cache_enabled = False
+        gs.model.model_dirs = [str(tmp_path / "old")]
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.chdir(tmp_path)
+        applied = []
+
+        async def fake_apply_model_dirs(effective_dirs, **kwargs):
+            applied.append(effective_dirs)
+            return True, "Re-discovered 0 models", InitialSettingsResult([], [])
+
+        monkeypatch.setattr(
+            admin_routes, "_apply_model_dirs_runtime", fake_apply_model_dirs
+        )
+        value = " " if blank else f" {custom_dir} "
+        request = admin_routes.GlobalSettingsRequest.model_validate(
+            {field: [value] if field == "model_dirs" else value}
+        )
+
+        asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+
+        assert applied == [[str(expected_dir)]]
+        assert GlobalSettings.load(base_path=base_path).model.model_dirs == [
+            str(expected_dir)
+        ]
+
     def test_from_dict_backward_compat(self):
         """Test from_dict migrates old model_dir to model_dirs."""
         data = {"model_dir": "/legacy/models"}
