@@ -857,6 +857,12 @@ def maybe_apply_pre_load_patches(
         if apply_deepseek_v4_patch():
             logger.info("DeepSeek V4 pre-load patch applied for %s", model_name)
 
+    if model_type == "agnes_pro":
+        from ..patches.agnes_3_1_pro import apply_agnes_3_1_pro_mlx_lm_patch
+
+        if apply_agnes_3_1_pro_mlx_lm_patch():
+            logger.info("Agnes 3.1 Pro mlx-lm registration applied for %s", model_name)
+
     if model_type == "step3p7":
         from ..patches.step3p7 import apply_step3p7_patch
 
