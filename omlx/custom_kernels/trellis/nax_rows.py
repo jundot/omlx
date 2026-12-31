@@ -314,6 +314,20 @@ STORE
     }
 """
 
+ROPE = r"""
+        const int d = row0 % HD;
+        if (d >= HD - RD) {
+            const int p = m * (RD / 2) + (d - (HD - RD)) / 2;
+            for (int j = 0; j < 4; j += 2) {
+                const float cs = cosv[p + j / 2], sn = sinv[p + j / 2];
+                const float a = as_type<float>(f2bf(zz[j]) << 16);
+                const float b = as_type<float>(f2bf(zz[j + 1]) << 16);
+                zz[j] = a * cs - b * sn;
+                zz[j + 1] = a * sn + b * cs;
+            }
+        }
+"""
+
 _KERNELS: dict = {}
 
 
@@ -330,8 +344,8 @@ def _store(code: str) -> str:
     return "\n".join(lines)
 
 
-def _kernel(code: str, fused: bool, parts: int = 1):
-    key = (code, fused, parts)
+def _kernel(code: str, fused: bool, parts: int = 1, rope: bool = False):
+    key = (code, fused, parts, rope)
     if key not in _KERNELS:
         if fused:
             xsource, space, rows = FUSED_SMALL_SOURCE, "threadgroup", "x_shape[0]"
@@ -348,8 +362,12 @@ def _kernel(code: str, fused: bool, parts: int = 1):
                 "(device uint*)(y + size_t(m) * N + row0)",
                 gemv.part_output(parts, "m", "M"),
             )
+        if rope:
+            store = "        device uint* o ="
+            source = gemv.replace_once(source, store, ROPE + store)
+            inputs = [*inputs, "cosv", "sinv"]
         _KERNELS[key] = mx.fast.metal_kernel(
-            name=f"omlx_trellis_nax_rows_{code}{'_f' if fused else ''}_p{parts}",
+            name=f"omlx_trellis_nax_rows_{code}{'_f' if fused else ''}_p{parts}{'_rope' if rope else ''}",
             input_names=inputs,
             output_names=["y", "scratch"],
             header=NAX_TILE_HEADER + codes.HELPERS,
@@ -422,8 +440,13 @@ class NaxRows:
         )
 
     def launch(
-        self, x: mx.array, rotated: tuple[mx.array, mx.array] | None = None
+        self,
+        x: mx.array,
+        rotated: tuple[mx.array, mx.array] | None = None,
+        rope: tuple[mx.array, mx.array, int] | None = None,
     ) -> list[mx.array]:
+        """The outputs of every stacked matrix. ``rope`` (cos, sin [m, RD / 2], HD)
+        turns the last RD of every HD columns of a lone matrix, pair by pair."""
         d = self.decode
         m, nblk, nsplit = x.shape[0], d.n // 128, self.nsplit
         fused = rotated is None and self._fused(m)
@@ -447,8 +470,13 @@ class NaxRows:
             ("N2", parts[2] if len(parts) > 3 else 0),
         ]
         floats = (nblk * 8 + 3) // 4 * 4 + nblk * nsplit * m * 128 if nsplit > 1 else 0
-        out = _kernel(d.code, fused, len(parts))(
-            inputs=[d.words, *inputs, d.signs, d.rs],
+        inputs = [d.words, *inputs, d.signs, d.rs]
+        if rope:
+            cos, sin, width = rope
+            inputs += [cos, sin]
+            tmpl += [("HD", width), ("RD", 2 * cos.shape[-1])]
+        out = _kernel(d.code, fused, len(parts), rope is not None)(
+            inputs=inputs,
             template=tmpl,
             grid=(nblk * nsplit * 256, 1, 1),
             threadgroup=(256, 1, 1),
