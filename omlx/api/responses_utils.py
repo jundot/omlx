@@ -373,13 +373,14 @@ def convert_responses_input_to_messages(
                 output_content = (
                     extracted if extracted is not None else json.dumps(item.output)
                 )
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": item.call_id or "",
-                    "content": output_content,
-                }
-            )
+            tool_message: Dict[str, Any] = {
+                "role": "tool",
+                "tool_call_id": item.call_id or "",
+                "content": output_content,
+            }
+            if isinstance(item.name, str) and item.name.strip():
+                tool_message["name"] = item.name.strip()
+            messages.append(tool_message)
 
         elif item.type == "additional_tools":
             pending_added_tools.append(

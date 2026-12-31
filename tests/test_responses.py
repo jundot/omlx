@@ -555,6 +555,67 @@ class TestConvertResponsesInput:
         assert messages[0]["tool_calls"][0]["function"]["name"] == "lookup"
         assert messages[0]["reasoning_content"] == "thinking"
 
+    def test_function_call_output_preserves_name_without_call_id(self):
+        """Call-less function_call_output items preserve trimmed name for chat templates."""
+        items = [
+            InputItem(type="message", role="user", content="Hello"),
+            InputItem(
+                type="function_call_output",
+                id="fco_1",
+                name="  mcp_app_context  ",
+                namespace="agent",
+                output='{"sessionId":"session:example"}',
+            ),
+            InputItem(type="message", role="user", content="Reply OK."),
+        ]
+        messages = convert_responses_input_to_messages(items)
+        assert messages[1] == {
+            "role": "tool",
+            "tool_call_id": "",
+            "content": '{"sessionId":"session:example"}',
+            "name": "mcp_app_context",
+        }
+
+    def test_function_call_output_preserves_name_with_call_id(self):
+        items = [
+            InputItem(
+                type="function_call_output",
+                call_id="call_abc",
+                name="get_weather",
+                output='{"temp": 22}',
+            ),
+        ]
+        messages = convert_responses_input_to_messages(items)
+        assert messages[0] == {
+            "role": "tool",
+            "tool_call_id": "call_abc",
+            "content": '{"temp": 22}',
+            "name": "get_weather",
+        }
+
+    def test_function_call_output_omits_blank_or_missing_name(self):
+        items = [
+            InputItem(
+                type="function_call_output",
+                call_id="call_1",
+                output="ok",
+            ),
+            InputItem(
+                type="function_call_output",
+                call_id="call_2",
+                name="   ",
+                output="ok",
+            ),
+        ]
+        messages = convert_responses_input_to_messages(items)
+        assert "name" not in messages[0]
+        assert "name" not in messages[1]
+        assert messages[0] == {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "ok",
+        }
+
 
 IMAGE_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
 
