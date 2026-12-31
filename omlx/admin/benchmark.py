@@ -135,7 +135,7 @@ class BenchmarkRequest(BaseModel):
     align_prompt_to_ane: bool = False
     force_lm_engine: bool = False
     # Ignored for external runs, which do not use this server's engines.
-    hold_other_requests: bool = True
+    hold_other_requests: bool = False
     # When set, the benchmark runs against a remote OpenAI-compatible
     # endpoint instead of a local engine and model_id is the remote
     # model name (not validated against the local catalog).
