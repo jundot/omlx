@@ -23,7 +23,7 @@ from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
-from . import exact, indexing, verify_dispatch
+from . import exact, indexing, swa_nax, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
@@ -675,7 +675,16 @@ class Attention(nn.Module):
         elif length <= _VERIFY_ROWS:
             out = self._verify(q_nope, q_pe, latent, k_pe, topk, mask, sinks)
         else:
-            out = self._prefill(q_nope, q_pe, latent, k_pe, topk, mask, sinks)
+            out = self._prefill(
+                q_nope,
+                q_pe,
+                latent,
+                k_pe,
+                topk,
+                mask,
+                sinks,
+                kv_cache=kv_cache,
+            )
         if return_values:
             return (out, gate), topk
         return self._project_output(out, gate), topk
@@ -887,12 +896,42 @@ class Attention(nn.Module):
         )
         return self.unembed_out(out)
 
-    def _prefill(self, q_nope, q_pe, latent, k_pe, topk, mask, sinks):
+    def _prefill(
+        self, q_nope, q_pe, latent, k_pe, topk, mask, sinks, *, kv_cache=None
+    ):
         if topk is not None:
             out = self._sparse_kernel(q_nope, q_pe, latent, k_pe, topk)
             if out is not None:
                 return out
         total = latent.shape[2]
+        if (
+            self.kind == "sliding"
+            and topk is None
+            and self.window is not None
+            and getattr(kv_cache, "_lengths", None) is None
+            and q_nope.shape[-1] == 192
+            and q_pe.shape[-1] == 64
+            and self.v_head_dim == 256
+            and q_nope.dtype in (mx.float16, mx.bfloat16)
+            and _nax_host()
+            and swa_nax.available()
+        ):
+            k_nope = self.embed_q(latent, transpose=False).astype(q_nope.dtype)
+            values = self.unembed_out(latent).astype(q_nope.dtype)
+            out = swa_nax.swa_attention_nax_split(
+                q_nope,
+                q_pe,
+                k_nope,
+                k_pe.astype(q_nope.dtype),
+                values,
+                self.scale,
+                self.window,
+                sinks=self.learnable_sink_param,
+                q_offset=total - q_nope.shape[2],
+                left_padding=getattr(kv_cache, "left_padding", None),
+            )
+            if out is not None:
+                return out
         if mask is None:
             length = q_nope.shape[2]
             mask = mx.arange(total - length, total)[:, None] >= mx.arange(total)
@@ -909,8 +948,6 @@ class Attention(nn.Module):
         )
         values = self.unembed_out(latent)
         queries = mx.concatenate([q_nope, q_pe], axis=-1)
-        # Sliding windows keep the block-mask kernel on M5 too: it skips the
-        # blocks outside the window (measured 7.4 ms against 9.7 ms fused).
         if (
             self.kind != "sliding"
             and queries.dtype in (mx.float16, mx.bfloat16)
