@@ -20,7 +20,9 @@ import mlx.nn as nn
 from mlx_lm.models.activations import swiglu
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.quant_matmul import fast
 
+from .mlx_lm_mtp import packed_rows
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_glimmer_compat_applied
 from .qwen35_packed_linear import PackedLinear
 
@@ -43,6 +45,7 @@ _SUPPORTED_QMM_BITS = frozenset((2, 4, 5, 6, 8))
 # Native qmm tile variant and the prompt lengths from which it beats stock MLX.
 _QMM_VARIANT = 8
 _MIN_TOKENS = 2048
+_HALF_TILE_MIN_TOKENS = 64
 _Q8_MIN_TOKENS = 16384
 # Decode and verify guard, not a profitability floor: the A8 backend applies
 # a8_prefill_min_tokens itself, and rows below this never ask it.
@@ -289,7 +292,7 @@ def _make_patched_mlp(
         target_verify = bool(kwargs.get("target_verify", False))
         if args and isinstance(args[0], bool):
             target_verify = target_verify or bool(args[0])
-        if target_verify:
+        if target_verify or packed_rows.current() is not None:
             return orig_call(self, x, *args, **kwargs)
         gate_proj = getattr(self, "gate_proj", None)
         up_proj = getattr(self, "up_proj", None)
@@ -807,6 +810,8 @@ def _make_patched_muse_attention(
     def patched(self, x, mask=None, cache=None):
         if x.ndim < 3 or x.shape[-2] < min_tokens:
             return orig_call(self, x, mask=mask, cache=cache)
+        if packed_rows.current() is not None:
+            return orig_call(self, x, mask=mask, cache=cache)
         if not all(
             _can_route_affine_linear(proj, x, min_tokens, q8_min_tokens)
             for proj in (self.q_proj, self.k_proj, self.v_proj, self.gate_proj)
@@ -885,7 +890,8 @@ def apply_muse_glimmer_q4_prefill_patch() -> bool:
         return False
 
     variant = _QMM_VARIANT
-    min_tokens = _MIN_TOKENS
+    half = fast.multiplies_half_tiles()
+    min_tokens = _HALF_TILE_MIN_TOKENS if half else _MIN_TOKENS
     q8_min_tokens = _Q8_MIN_TOKENS
 
     patched = _patch_class(

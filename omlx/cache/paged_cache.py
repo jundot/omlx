@@ -86,6 +86,7 @@ def compute_block_hash(
     token_ids: List[int],
     extra_keys: Optional[Tuple[Any, ...]] = None,
     model_name: Optional[str] = None,
+    cache_revision: Optional[str] = None,
 ) -> BlockHash:
     """
     Compute hash for a block based on its content and parent block.
@@ -98,6 +99,7 @@ def compute_block_hash(
         token_ids: Token IDs in this block
         extra_keys: Additional keys (e.g., LoRA, multimodal)
         model_name: Model name for cache isolation between different models
+        cache_revision: Numerics revision of the KV state.
 
     Returns:
         Content-based hash for this block
@@ -107,6 +109,10 @@ def compute_block_hash(
     # Include model name first to isolate caches between different models
     if model_name:
         hasher.update(model_name.encode("utf-8"))
+
+    if cache_revision:
+        hasher.update(b"\0cache-revision\0")
+        hasher.update(cache_revision.encode("utf-8"))
 
     # Include parent hash for chain
     if parent_hash:
@@ -518,6 +524,7 @@ class PagedCacheManager(CacheManager):
         self.max_blocks = max_blocks
         self.enable_caching = enable_caching
         self.model_name = model_name
+        self.cache_revision: Optional[str] = None
         self.initial_blocks = initial_blocks
 
         # Warn if model_name is not set (cache isolation may not work)
@@ -578,7 +585,9 @@ class PagedCacheManager(CacheManager):
 
         # Tail blocks by chain parent (None for a root). A tail is shorter
         # than a block, so the grid walk cannot derive its hash.
-        self._tail_index: Dict[Optional[BlockHash], "OrderedDict[BlockHash, int]"] = {}
+        self._tail_index: OrderedDict[
+            Optional[BlockHash], OrderedDict[BlockHash, int]
+        ] = OrderedDict()
         # Tails shared across conversations, capped apart from ordinary tails.
         self._shared_tails: set[BlockHash] = set()
 
@@ -935,62 +944,6 @@ class PagedCacheManager(CacheManager):
                 self.stats.misses += 1
             return block
 
-    def cache_full_blocks(
-        self,
-        blocks: List[CacheBlock],
-        token_ids: List[int],
-        num_cached_blocks: int,
-        num_full_blocks: int,
-        extra_keys: Optional[Tuple[Any, ...]] = None,
-    ) -> None:
-        """
-        Cache full blocks for prefix caching (vLLM style).
-
-        Computes chain hashes and adds blocks to the cache.
-
-        Args:
-            blocks: All blocks for the request
-            token_ids: All token IDs for the request
-            num_cached_blocks: Number of blocks already cached
-            num_full_blocks: Number of full blocks to cache
-            extra_keys: Additional keys for hash (e.g., VLM image hash)
-        """
-        if not self.enable_caching:
-            return
-
-        if num_cached_blocks >= num_full_blocks:
-            return
-
-        with self._lock:
-            # Get parent hash from last cached block
-            parent_hash = None
-            if num_cached_blocks > 0:
-                parent_hash = blocks[num_cached_blocks - 1].block_hash
-
-            for i in range(num_cached_blocks, num_full_blocks):
-                block = blocks[i]
-                if block.block_hash is not None:
-                    parent_hash = block.block_hash
-                    continue  # Already cached
-
-                # Get tokens for this block
-                start = i * self.block_size
-                end = start + self.block_size
-                block_tokens = token_ids[start:end]
-
-                # Compute chain hash
-                block_hash = compute_block_hash(
-                    parent_hash, block_tokens,
-                    extra_keys=extra_keys, model_name=self.model_name,
-                )
-                block.block_hash = block_hash
-                block.token_count = len(block_tokens)
-
-                # Add to cache
-                self.cached_block_hash_to_block.insert(block_hash, block)
-
-                parent_hash = block_hash
-
     def get_computed_blocks(
         self,
         token_ids: List[int],
@@ -1033,6 +986,7 @@ class PagedCacheManager(CacheManager):
                 block_hash = compute_block_hash(
                     parent_hash, block_tokens,
                     extra_keys=block_extra_keys, model_name=self.model_name,
+                    cache_revision=self.cache_revision,
                 )
 
                 # Look up in cache
@@ -1108,8 +1062,11 @@ class PagedCacheManager(CacheManager):
 
         with self._lock:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             block = self.cached_block_hash_to_block.get_block(block_hash)
             if block:
@@ -1141,8 +1098,11 @@ class PagedCacheManager(CacheManager):
 
         with self._lock:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             block.block_hash = block_hash
             self.cached_block_hash_to_block.insert(block_hash, block)
@@ -1166,9 +1126,10 @@ class PagedCacheManager(CacheManager):
                 parent_hash not in self._tail_index
                 and len(self._tail_index) >= _TAIL_INDEX_MAX_PARENTS
             ):
-                self._tail_index.clear()
-                self._shared_tails.clear()
+                _, evicted = self._tail_index.popitem(last=False)
+                self._shared_tails.difference_update(evicted)
             tails = self._tail_index.setdefault(parent_hash, OrderedDict())
+            self._tail_index.move_to_end(parent_hash)
             tails.pop(tail_hash, None)
             tails[tail_hash] = token_count
             if shared:
@@ -1228,6 +1189,7 @@ class PagedCacheManager(CacheManager):
                     extra_key_ranges=extra_key_ranges,
                 ),
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             if expected != tail_hash:
                 continue
@@ -1248,6 +1210,7 @@ class PagedCacheManager(CacheManager):
                 block.ref_count = 0
                 self.cached_block_hash_to_block.insert(tail_hash, block)
             tails.move_to_end(tail_hash)
+            self._tail_index.move_to_end(parent_hash)
             return block
         return None
 
@@ -1577,44 +1540,6 @@ class PagedCacheManager(CacheManager):
 
             return candidates[:count]
 
-    def mark_block_cold(self, block_id: int) -> bool:
-        """
-        Mark a block as evicted (metadata preserved).
-
-        In paged SSD-only mode, this is a no-op since block data is always on paged SSD.
-        Kept for API compatibility.
-
-        Args:
-            block_id: Block ID to mark.
-
-        Returns:
-            True if successful, False if block not found or has data users.
-        """
-        with self._lock:
-            block = self.blocks[block_id] if block_id < len(self.blocks) else None
-            if block is None:
-                logger.warning(f"Block {block_id} not found")
-                return False
-
-            if block.ref_count > 0:
-                logger.warning(
-                    f"Cannot mark block {block_id}: ref_count={block.ref_count}"
-                )
-                return False
-
-            if block.is_null:
-                logger.warning("Cannot mark null block")
-                return False
-
-            # In paged SSD-only mode, data is already on paged SSD
-            self.stats.evictions += 1
-
-            logger.debug(
-                f"Marked block {block_id} "
-                f"(hash={block.block_hash.hex()[:16] if block.block_hash else 'None'}...)"
-            )
-            return True
-
     def evict_block_permanently(self, block_id: int) -> bool:
         """
         Evict a block permanently (removes from metadata index).
@@ -1677,51 +1602,6 @@ class PagedCacheManager(CacheManager):
 
             logger.debug(f"Permanently evicted block {block_id}")
             return True
-
-    def restore_block(
-        self,
-        block_id: int,
-        cache_data: List[Tuple[Any, Any]],
-    ) -> bool:
-        """
-        Restore block data from cold storage.
-
-        In paged SSD-only mode, this is a no-op since data is always loaded
-        directly from paged SSD when needed. Kept for API compatibility.
-
-        Args:
-            block_id: Block ID to restore.
-            cache_data: KV cache data (unused in paged SSD-only mode).
-
-        Returns:
-            True if successful, False if block not found.
-        """
-        with self._lock:
-            block = self.blocks[block_id] if block_id < len(self.blocks) else None
-            if block is None:
-                logger.warning(f"Block {block_id} not found for restoration")
-                return False
-
-            block.touch()
-
-            logger.debug(
-                f"Block {block_id} touched "
-                f"(hash={block.block_hash.hex()[:16] if block.block_hash else 'None'}...)"
-            )
-            return True
-
-    def get_cold_blocks(self) -> List[CacheBlock]:
-        """
-        Get all blocks that have data on paged SSD.
-
-        In paged SSD-only mode, returns all blocks with block_hash set
-        (i.e., blocks that have data stored on paged SSD).
-
-        Returns:
-            List of blocks with paged SSD data.
-        """
-        with self._lock:
-            return [b for b in self.blocks if b.block_hash is not None and not b.is_null]
 
     @property
     def cold_block_count(self) -> int:

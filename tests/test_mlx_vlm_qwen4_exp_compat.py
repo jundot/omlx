@@ -22,17 +22,16 @@ from mlx_vlm.tools.parsers import qwen3_coder
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from omlx import memory_monitor
+from omlx import memory_monitor, oq_sensitivity
 from omlx.engine.vlm import (
     _apply_template_thinking_mode,
     _force_qwen4_exp_sanitize_on_load,
     _splice_media_token_ids,
     _strip_vision_config_if_orphaned,
 )
-from omlx.exceptions import InvalidRequestError
 from omlx.lora_adapters import LoRALinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-from omlx.patches import qwen35_yarn, row_exact_qmv
+from omlx.patches import half_products, live_rows, qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -119,6 +118,22 @@ def _tiny_config(sparse_layer_type="full_attention"):
     )
 
 
+def test_a_live_window_uses_multi_row_kernels_only_within_the_sparse_budget(monkeypatch):
+    config = _tiny_config("qwen_sparse_attention")
+    monkeypatch.setattr(qwen4_language, "_SAMPLED_MULTI_ROW_FROM", 6)
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    budget = config.text_config.indexer_budget
+    caches = [SimpleNamespace(offset=budget - 8) for _ in model.model.layers]
+    live = live_rows.window(mx.array([4]), 8)
+    assert not model._omlx_mtp_sampled_multi_row(5, caches)
+    with live:
+        assert model._omlx_mtp_sampled_multi_row(8, caches)
+        for cache in caches:
+            cache.offset += 1
+        assert not model._omlx_mtp_sampled_multi_row(8, caches)
+    assert model._omlx_mtp_sampled_multi_row(8, caches)
+
+
 def test_qwen4_exp_compat_registers_model_and_media_formatter():
     assert compat.apply_mlx_vlm_qwen4_exp_compat_patch() in {True, False}
     from mlx_vlm.models import qwen4_exp
@@ -146,7 +161,7 @@ class _SegmentTokenizer:
         return [7, 1000] if tokenize else "<|im_start|>hi <|im_end|>"
 
 
-def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
+def test_segment_chat_keeps_encoder_ids():
     tokenizer = _SegmentTokenizer()
     processor = SimpleNamespace(tokenizer=tokenizer)
     install_segment_chat(processor)
@@ -163,8 +178,31 @@ def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
         "reasoning_effort": "high",
     }
     assert tokenizer.tool_parser is qwen3_coder.parse_tool_call
-    with pytest.raises(InvalidRequestError, match="partial"):
-        processor.apply_chat_template(messages, continue_final_message=True)
+
+
+def test_segment_chat_continues_partial_assistant_turn():
+    class _ClosingTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            if tokenize:
+                return [0, 3, 9, 1, 2]
+            return "<|im_start|>assistant\n<think></think>Answer:<|im_end|>\n"
+
+        def encode(self, text):
+            return {"<|im_end|>\n": [1, 2]}[text]
+
+    processor = SimpleNamespace(tokenizer=_ClosingTokenizer())
+    install_segment_chat(processor)
+    messages = [
+        {"role": "user", "content": "Is it urgent?"},
+        {"role": "assistant", "content": "Answer:"},
+    ]
+
+    prompt = processor.tokenizer.apply_chat_template(
+        messages, continue_final_message=True
+    )
+
+    assert str(prompt) == "<|im_start|>assistant\n<think></think>Answer:"
+    assert prompt.token_ids == (0, 3, 9)
 
 
 def test_segment_chat_takes_ids_from_a_compat_tokenizer():
@@ -1250,6 +1288,64 @@ def test_qwen4_exp_tiny_text_prefill_and_decode():
     assert next_logits.logits.shape == (1, 1, 64)
 
 
+@pytest.fixture
+def emulated_bf16(monkeypatch):
+    monkeypatch.setattr(half_products, "get_apple_gpu_generation", lambda: 14)
+    for name in ("quantized_matmul", "gather_qmm"):
+        monkeypatch.setattr(mx, name, getattr(mx, name))
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("experts", [False, True])
+def test_prompt_products_on_half_operands_stay_close_to_fp32(
+    emulated_bf16, bits, experts
+):
+    mx.random.seed(20261223)
+    weight = (mx.random.normal((4, 512, 256)) * 0.05).astype(mx.bfloat16)
+    x = (mx.random.normal((96, 1, 256)) * 40.0).astype(mx.bfloat16)
+    options = {"group_size": 64, "bits": bits}
+    if experts:
+        name = "gather_qmm"
+        routes = mx.sort(mx.random.randint(0, 4, (96,)).astype(mx.uint32))
+        options |= {"rhs_indices": routes, "sorted_indices": True}
+    else:
+        name, weight, x = "quantized_matmul", weight[0], x[:, 0]
+    quantized, *factors = mx.quantize(weight, group_size=64, bits=bits)
+
+    def product(x, factors):
+        out = getattr(mx, name)(x, quantized, *factors, **options)
+        mx.eval(out)
+        return out
+
+    stock = product(x, factors)
+    with half_products.scope(half_products._MIN_ROWS - 1):
+        assert mx.array_equal(product(x, factors), stock).item()
+    with half_products.scope(64):
+        half = product(x, factors)
+    assert mx.array_equal(product(x, factors), stock).item()
+    want = product(x.astype(mx.float32), [f.astype(mx.float32) for f in factors])
+
+    def error(out):
+        return mx.abs(out.astype(mx.float32) - want).mean().item()
+
+    assert half.dtype == mx.bfloat16
+    assert not mx.array_equal(half, stock).item()
+    assert error(half) <= 1.05 * error(stock)
+
+
+def test_long_qwen4_forwards_run_their_products_on_half_operands(
+    monkeypatch, emulated_bf16
+):
+    installed = MagicMock()
+    monkeypatch.setattr(half_products, "_install", installed)
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    model(mx.array([[2] * 63], dtype=mx.int32), cache=model.make_cache())
+    assert not installed.called
+    model(mx.array([[2] * 64], dtype=mx.int32), cache=model.make_cache())
+    assert installed.called
+
+
 # The tiny config has budget 8 and ratio 2: query rows 0..8 see every block.
 @pytest.mark.parametrize(
     ("prefix", "length", "gathered_rows"),
@@ -1807,6 +1903,33 @@ def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
     assert mx.array_equal(hidden[0], inputs[-1]).item()
 
 
+def test_qwen4_batched_expert_reads_finish_per_decode_and_mtp_forward(monkeypatch):
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    finished = []
+
+    def forward(self, inputs, *args, **kwargs):
+        reads = qwen4_language.moe_verify_gather.pending_reads.get()
+        if reads is not None:
+            reads.callback(finished.append, inputs.shape)
+        return SimpleNamespace(hidden_states=[])
+
+    monkeypatch.setattr(qwen4_language.Qwen3_5LanguageModel, "__call__", forward)
+    cache = model.make_cache()
+    tokens = mx.array([[2, 3, 4], [5, 6, 7]])
+    model(tokens, cache=cache)
+    assert finished == []
+    model(tokens[:, :1], cache=cache)
+    assert finished == [(2, 1)]
+    activation = model(tokens[:, :1], cache=cache, return_hidden=True)
+    assert activation.gdn_states.active
+    activation.gdn_states.abort()
+    verified = model(tokens, cache=cache, return_hidden=True, n_confirmed=1)
+    assert finished == [(2, 1), (2, 1), (2, 3)]
+    assert verified.gdn_states.active
+    verified.gdn_states.abort()
+
+
 def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
     """A Lightning MTP window of one row (activation, depth-0 cycle) has no draft
     to roll back: it must be the serial decode step, cache and all, and leave
@@ -1925,6 +2048,17 @@ def test_qwen4_ple_partial_rollback_and_accept_match_sequential_replay():
     )
 
     _assert_ple_state_matches(partial_cache[0], replay_cache[0])
+
+
+def test_qwen4_ngram_gate_matches_the_operations_used_for_gradients():
+    mx.random.seed(3)
+    layer = qwen4_language.Qwen4ExpPLELayer(_tiny_config().text_config, 1, 0)
+    for norm in (layer.norm_key, layer.norm_query, layer.norm_conv):
+        norm.weight = 0.3 * mx.random.normal(norm.weight.shape)
+    hidden, keys = mx.random.normal((2, 1, 5, 64))
+    args = layer, hidden, keys, mx.random.normal((1, 5, 32))
+    for got, want in zip(qwen4_language._ngram_gate(*args), oq_sensitivity._ngram_gate(*args)):
+        assert mx.allclose(got, want, rtol=1e-4, atol=1e-6)
 
 
 def test_qwen4_ple_ordinary_forward_disarms_stale_snapshot():
@@ -2747,6 +2881,25 @@ def _make_bound_qwen4_language_model(config):
     owner.mtp = Qwen4ExpMTPModule(config.text_config)
     model.bind_mtp_owner(owner)
     return model, owner
+
+
+@pytest.mark.parametrize(
+    "rows,int8_from,routed",
+    [(5, None, True), (5, 4, False), (1024, None, False)],
+)
+def test_short_prefill_tries_the_sorted_expert_route(
+    monkeypatch, rows, int8_from, routed
+):
+    model, _owner = _make_bound_qwen4_language_model(_tiny_config())
+    language = importlib.import_module(type(model).__module__)
+    for layer in model.layers:
+        setattr(layer.mlp.switch_mlp, language.INT8_ROUTE_TAG, int8_from)
+    seen = []
+    monkeypatch.setattr(
+        language, "routed_nax_moe", lambda block, x: seen.append(x.shape[1])
+    )
+    model(mx.zeros((1, rows), dtype=mx.uint32), cache=model.make_cache())
+    assert (rows in seen) == routed
 
 
 def _assert_qwen4_lightning_mtp_hidden_width(model, text_config):

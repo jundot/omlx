@@ -150,3 +150,15 @@ class TestMetalReleaseLag:
         assert metal_sync.unreleased_graphics_bytes(18 * self.GB) == 1 * self.GB
         now[0] += metal_sync._RESIDUAL_WINDOW_S
         assert metal_sync.unreleased_graphics_bytes(18 * self.GB) == 0
+
+    def test_cached_lag_decays_as_graphics_footprint_settles(self, monkeypatch):
+        graphics = [20 * self.GB]
+        monkeypatch.setattr(metal_sync, "get_graphics_footprint", lambda: graphics[0])
+        metal_sync.unreleased_graphics_bytes(20 * self.GB)
+        assert metal_sync.unreleased_graphics_bytes(12 * self.GB) == 8 * self.GB
+        for footprint, lag in ((20, 8), (15, 3), (12, 0), (16, 0)):
+            graphics[0] = footprint * self.GB
+            assert (
+                metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False)
+                == lag * self.GB
+            )

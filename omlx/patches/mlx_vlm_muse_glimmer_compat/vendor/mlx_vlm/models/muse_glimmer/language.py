@@ -22,15 +22,19 @@ from ..cache import (
 from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.rope_utils import initialize_rope
 
+from omlx.affine4 import Affine4KVCache
+from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
 from omlx.patches.qwen35_deferred_realign import tails
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
+from omlx.patches.qwen35_verify_qmm import project
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
 from .config import TextConfig
 
 # mlx: the split SDPA kernel takes at most 8 query rows and no mask or window.
 _SPLIT_ROWS = 8
-_MAX_VERIFY_ROWS = 16
+_MAX_VERIFY_ROWS = 32
 _FLUSH_AFTER = (1, 9)
 
 
@@ -89,7 +93,7 @@ def _attention_sdpa(
         isinstance(mask, str) or (sliding_window and mask is None)
     )
     if (isinstance(mask, list) or (plain and queries.shape[2] > 1)) and (
-        span_attention.fits(queries, keys)
+        span_attention.fits(queries, keys, sliding_window)
     ):
         whole = ((0, keys.shape[2]),) * queries.shape[0]
         rows = whole if plain else tuple(mask)
@@ -203,7 +207,8 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+        gate, up = project(x, self.gate_proj, self.up_proj)
+        return project(swiglu(gate, up), self.down_proj)[0]
 
 
 class Attention(nn.Module):
@@ -215,6 +220,7 @@ class Attention(nn.Module):
         self.scale = self.head_dim**-0.5
         self.qk_scale_factor = args.qk_scale_factor
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
+        self.rope_base = args.layer_rope_theta[layer_idx] or None
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
         self.sliding_window = args.sliding_window if self.is_sliding else None
 
@@ -253,10 +259,16 @@ class Attention(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
+        layout = packed_rows.current()
+        if layout is not None:
+            return self._packed(x, mask, cache, layout)
         batch, length, _ = x.shape
-        queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
-        keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
-        values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+        queries, keys, values, gate = project(
+            x, self.q_proj, self.k_proj, self.v_proj, self.gate_proj
+        )
+        queries = queries.reshape(batch, length, self.n_heads, self.head_dim)
+        keys = keys.reshape(batch, length, self.n_kv_heads, self.head_dim)
+        values = values.reshape(batch, length, self.n_kv_heads, self.head_dim)
 
         queries = _rescale(self.qk_norm(queries), self.qk_scale_factor)
         queries = queries.transpose(0, 2, 1, 3)
@@ -281,8 +293,43 @@ class Attention(nn.Module):
             sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        output = output * mx.sigmoid(self.gate_proj(x))
-        return self.o_proj(output)
+        return project(output * mx.sigmoid(gate), self.o_proj)[0]
+
+    def _packed(self, x: mx.array, spans: mx.array, cache: Any, layout: Any):
+        rows = layout.total
+        queries, keys, values, gate = project(
+            x, self.q_proj, self.k_proj, self.v_proj, self.gate_proj
+        )
+        queries, keys = norm_kernels.queries_keys(
+            queries.squeeze(0),
+            keys.squeeze(0),
+            (self.n_heads, self.n_kv_heads),
+            self.qk_norm.eps,
+            self.qk_scale_factor,
+            layout.positions,
+            self.rope_base,
+        )
+        values = values.reshape(rows, self.n_kv_heads, self.head_dim)
+        keys, values = cache.append_rows(keys, values, layout)
+        plain = isinstance(keys, mx.array)
+        if plain and span_attention.reads(queries, keys):
+            output = span_attention.span_attention(
+                queries, keys, values, self.scale, spans, layout.leads, gate
+            )
+            return project(output, self.o_proj)[0]
+        queries = queries.transpose(2, 1, 0, 3)
+        if plain:
+            output = mx.fast.scaled_dot_product_attention(
+                queries,
+                keys[layout.request],
+                values[layout.request],
+                scale=self.scale,
+                mask=layout.seen(spans, keys.shape[2])[:, None, None],
+            )
+        else:
+            output = cache.attend_rows(queries, keys, values, self.scale, spans, layout)
+        output = output.transpose(2, 0, 1, 3).reshape(1, rows, -1)
+        return project(output * mx.sigmoid(gate), self.o_proj)[0]
 
 
 class DecoderLayer(nn.Module):
@@ -354,20 +401,18 @@ class TextModel(nn.Module):
             else None
         )
 
-    def __call__(
-        self,
-        inputs: Optional[mx.array],
-        cache=None,
-        inputs_embeds: Optional[mx.array] = None,
-    ) -> mx.array:
-        hidden_states = inputs_embeds
-        if hidden_states is None:
-            hidden_states = self.embed_norm(self.embed_tokens(inputs))
-        length = hidden_states.shape[1]
-        flush = cache is not None and length <= _MAX_VERIFY_ROWS
-        if cache is None:
-            cache = [None] * len(self.layers)
+    def _packed_spans(self, cache, layout):
+        offsets = mx.array(cache[0].offset).reshape(-1)
+        layout.positions = offsets[layout.request] + layout.depth
+        bounds = [layer_cache.open_rows(layout.cap) for layer_cache in cache]
+        full_mask = layout.spans(*bounds[self.full_attention_idx], None)
+        if self.sliding_attention_idx is None:
+            return full_mask, None
+        sliding = bounds[self.sliding_attention_idx]
+        return full_mask, layout.spans(*sliding, self.sliding_window)
 
+    def _masks(self, hidden_states, cache, verify):
+        length = hidden_states.shape[1]
         full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
         sliding_mask = None
         if self.sliding_attention_idx is not None:
@@ -377,12 +422,71 @@ class TextModel(nn.Module):
                     hidden_states, sliding_cache, window_size=self.sliding_window
                 )
 
-        if flush and (length > 1 or span_attention.available()):
+        if verify and (length > 1 or span_attention.available()):
             sliding = [c for c, layer in zip(cache, self.layers) if layer.is_sliding]
             full = [c for c, layer in zip(cache, self.layers) if not layer.is_sliding]
             full_mask = _row_spans(full, length) or full_mask
             if sliding:
                 sliding_mask = _row_spans(sliding, length) or sliding_mask
+        return full_mask, sliding_mask
+
+    def __call__(
+        self,
+        inputs: Optional[mx.array],
+        cache=None,
+        inputs_embeds: Optional[mx.array] = None,
+    ) -> mx.array:
+        hidden_states = inputs_embeds
+        if hidden_states is None:
+            hidden_states = self.embed_norm(self.embed_tokens(inputs))
+        layout = packed_rows.current()
+        if layout is not None:
+            hidden_states = layout.pack(hidden_states)[None]
+        elif self._is_lone_chain(hidden_states, cache):
+            return self._run_lone_chain(hidden_states, cache)
+        return self._run_layers(hidden_states, cache, layout)
+
+    def _is_lone_chain(self, hidden_states, cache) -> bool:
+        batch, length, _ = hidden_states.shape
+        return (
+            cache is not None
+            and batch == 1
+            and 1 < length <= _MAX_VERIFY_ROWS
+            and is_verify_armed()
+            and LanguageModel.packs_rows(cache)
+            and self.takes_spans()
+        )
+
+    def takes_spans(self) -> bool:
+        """Whether this GPU runs the span kernels on the model's attention."""
+        return span_attention.takes(
+            self.args.num_attention_heads,
+            self.args.num_key_value_heads,
+            self.args.head_dim,
+            self.norm.weight.dtype,
+        )
+
+    def _run_lone_chain(self, hidden_states, cache) -> mx.array:
+        length = hidden_states.shape[1]
+        depth = mx.arange(length, dtype=mx.int32)
+        layout = packed_rows.RowLayout(mx.zeros_like(depth), depth, 1, length)
+        with packed_rows.window(layout):
+            hidden_states = self._run_layers(hidden_states, cache, layout)
+        for layer_cache in cache:
+            layer_cache.commit_rows([length])
+        return hidden_states
+
+    def _run_layers(self, hidden_states, cache, layout) -> mx.array:
+        length = hidden_states.shape[1]
+        flush = cache is not None
+        verify = flush and length <= _MAX_VERIFY_ROWS
+        if cache is None:
+            cache = [None] * len(self.layers)
+
+        if layout is not None:
+            full_mask, sliding_mask = self._packed_spans(cache, layout)
+        else:
+            full_mask, sliding_mask = self._masks(hidden_states, cache, verify)
 
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             mask = sliding_mask if layer.is_sliding else full_mask
@@ -393,6 +497,10 @@ class TextModel(nn.Module):
 
 
 class LanguageModel(nn.Module):
+    _omlx_mtp_max_verify_rows = _MAX_VERIFY_ROWS
+    _omlx_mtp_wide_copy_rows = _MAX_VERIFY_ROWS
+    prefills_last_token = True
+
     def __init__(self, args: TextConfig):
         super().__init__()
         self.args = args
@@ -408,11 +516,13 @@ class LanguageModel(nn.Module):
         inputs: Optional[mx.array] = None,
         cache=None,
         inputs_embeds: Optional[mx.array] = None,
+        logits_to_keep: int = 0,
         **kwargs,
     ) -> LanguageModelOutput:
         if inputs is None:
             inputs = kwargs.get("input_ids")
         hidden_states = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        hidden_states = hidden_states[:, -logits_to_keep:]
         logits = self.lm_head(hidden_states) * self.output_multiplier
         softcap = self.final_logit_softcapping
         logits = mx.tanh(logits / softcap) * softcap
@@ -429,6 +539,19 @@ class LanguageModel(nn.Module):
     @property
     def n_kv_heads(self):
         return self.args.num_key_value_heads
+
+    @staticmethod
+    def packs_rows(cache) -> bool:
+        """Whether a verify may give each request its own number of rows."""
+        return all(
+            hasattr(type(layer), "open_rows")
+            and (not isinstance(layer, Affine4KVCache) or layer.attends_rows())
+            for layer in cache
+        )
+
+    def takes_trees(self, cache) -> bool:
+        """Whether a verify step may hold draft trees."""
+        return self.packs_rows(cache) and self.model.takes_spans()
 
     def make_cache(self):
         return [

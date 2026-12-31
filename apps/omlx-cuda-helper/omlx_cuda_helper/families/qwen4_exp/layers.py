@@ -552,23 +552,12 @@ class MoE:
     @staticmethod
     def _gather(x: mx.array, bank: tuple, experts: mx.array) -> mx.array:
         """Rows [n, 1, in] through each row's expert; ``experts`` is sorted."""
-        weight, scales, biases, quant = bank
+        quant = bank[3]
         if quant is not None and quant.get("oqh"):
             return oqh.bank_gather(x, bank, experts)
         if quant is None:
-            return mx.gather_mm(x, weight, rhs_indices=experts, sorted_indices=True)
-        return mx.gather_qmm(
-            x,
-            weight,
-            scales,
-            biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=quant["group_size"],
-            bits=quant["bits"],
-            mode=quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+            return mx.gather_mm(x, bank[0], rhs_indices=experts, sorted_indices=True)
+        return kernels.mlx_gather(x, bank, experts)
 
     @staticmethod
     def _swiglu(both: mx.array) -> mx.array:

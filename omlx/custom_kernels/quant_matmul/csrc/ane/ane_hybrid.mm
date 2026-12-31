@@ -738,13 +738,19 @@ struct AneAsyncState {
       id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
           mlx_device.mtl_device()));
       ready_event = [device newSharedEvent];
-      done_event = [device newSharedEvent];
       merge_done_event = [device newSharedEvent];
-      if (!ready_event || !done_event || !merge_done_event) {
+      bool allocated = ready_event && merge_done_event;
+      for (auto &event : done_events) {
+        event = [device newSharedEvent];
+        allocated = allocated && event;
+      }
+      if (!allocated) {
         [ready_event release];
-        [done_event release];
         [merge_done_event release];
-        ready_event = done_event = merge_done_event = nil;
+        ready_event = merge_done_event = nil;
+        for (auto &event : done_events) {
+          [event release];
+        }
         throw std::runtime_error(
             "Metal could not allocate ANE async shared events.");
       }
@@ -772,13 +778,15 @@ struct AneAsyncState {
         });
       }
       [ready_event release];
-      [done_event release];
       [merge_done_event release];
+      for (auto &event : done_events) {
+        [event release];
+      }
     }
   }
 
   id<MTLSharedEvent> ready_event = nil;
-  id<MTLSharedEvent> done_event = nil;
+  std::array<id<MTLSharedEvent>, kAneAsyncSlots> done_events{};
   id<MTLSharedEvent> merge_done_event = nil;
   std::array<Slot, kAneAsyncSlots> slots{};
   uint64_t next_ready = 1;
@@ -1347,7 +1355,7 @@ public:
       id ready_ios = ((id (*)(id, SEL))objc_msgSend)(
           ready_ev, @selector(IOSurfaceSharedEvent));
       id done_ios = ((id (*)(id, SEL))objc_msgSend)(
-          async_state_->done_event, @selector(IOSurfaceSharedEvent));
+          async_state_->done_events[slot], @selector(IOSurfaceSharedEvent));
       uint64_t done_val = 0;
       uint64_t merge_val = 0;
       {
@@ -1446,7 +1454,8 @@ public:
     if (done_val > 0) {
       id<MTLCommandBuffer> buffer =
           (__bridge id<MTLCommandBuffer>)(static_cast<void *>(command_buffer));
-      [buffer encodeWaitForEvent:async_state_->done_event value:done_val];
+      [buffer encodeWaitForEvent:async_state_->done_events[slot]
+                           value:done_val];
     }
   }
 

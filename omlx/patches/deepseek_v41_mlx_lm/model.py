@@ -185,6 +185,7 @@ def load_pipeline_stage(
         stage=lambda language_model: language_model.pipeline(group),
         engram_ssd_offload=engram_ssd_offload,
         mtp_head=is_mtp_active() and group.rank() == 0,
+        pack_head=True,
     )
     return _as_cluster_rank(model, group)
 
@@ -226,5 +227,6 @@ def load_tensor_shard(
         a8_prefill_min_tokens=a8_prefill_min_tokens,
         mtp_head=is_mtp_active() and group.rank() == 0,
         tensor_split=TensorSplit.from_dict(tensor_split),
+        pack_head=True,
     )
     return _as_cluster_rank(model, group)

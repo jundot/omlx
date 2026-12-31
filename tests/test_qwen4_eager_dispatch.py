@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Per-layer eager dispatch in Qwen4ExpModel: fires for decode/verify rows only and never changes outputs."""
 from __future__ import annotations
 
 import sys
@@ -46,7 +45,7 @@ def _count_dispatches(monkeypatch, language, rows: int):
     return len(calls), out
 
 
-@pytest.mark.parametrize("rows,expected", [(1, True), (4, True), (64, True), (65, False), (200, False)])
+@pytest.mark.parametrize("rows,expected", [(1, True), (4, True), (1024, True), (1025, False)])
 @pytest.mark.parametrize("every,warmup", [(1, 1), (3, 1), (3, 2), (2, 0)])
 def test_dispatches_warmup_layers_then_every_nth_layer_for_small_row_counts(
     monkeypatch, rows, expected, every, warmup

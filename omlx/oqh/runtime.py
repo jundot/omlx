@@ -389,14 +389,15 @@ def install(model: nn.Module) -> int:
     return count
 
 
-def release_wrapped(model: nn.Module) -> int:
+def release_wrapped(model: nn.Module) -> list[tuple[nn.Module, type]]:
     """Give fused MLPs whose projections are not all oQh linears their own forward.
 
     A wrapper around an oQh projection, such as a LoRA adapter, has no
     matmul_rotated; the class forward calls each projection, and the norm
-    fusion still hands the rotated input to the wrapped oQh linear.
+    fusion still hands the rotated input to the wrapped oQh linear. Returns the
+    released modules with the fused class that gives them their fusion back.
     """
-    count = 0
+    released = []
     names = ("gate_proj", "up_proj", "down_proj")
     for _, module in model.named_modules():
         cls = type(module)
@@ -406,5 +407,5 @@ def release_wrapped(model: nn.Module) -> int:
             continue
         # _rebase built cls as (mixin, original class).
         module.__class__ = cls.__bases__[1]
-        count += 1
-    return count
+        released.append((module, cls))
+    return released

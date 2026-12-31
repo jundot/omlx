@@ -31,6 +31,11 @@ from transformers import (
     XLMRobertaModel,
 )
 
+from omlx.adapter.output_parser import (
+    OutputParserFactory,
+    OutputParserFinalizeResult,
+    OutputParserTokenResult,
+)
 from omlx.admin import routes as admin_routes
 from omlx.cache import transformers_cache
 from omlx.engine import transformers_engine, transformers_llm
@@ -519,6 +524,29 @@ async def test_llm_without_prefix_cache_skips_the_cache_layout_check(
 
 
 @needs_mps
+async def test_llm_cut_tool_call_keeps_length_finish(tmp_path):
+    engine = TransformersLLMEngine(str(_tiny_qwen3(tmp_path / "tiny")))
+    await engine.start()
+    session = SimpleNamespace(
+        process_token=lambda token: OutputParserTokenResult(),
+        finalize=lambda: OutputParserFinalizeResult(
+            tool_calls=[{"name": "write", "arguments": "{}"}],
+            finish_reason="tool_calls",
+        ),
+    )
+    engine._engine.engine.runner._parser = OutputParserFactory(
+        kind="test", create_session=lambda tokenizer: session
+    )
+    output = await engine._engine.generate(
+        prompt=[4, 5, 6],
+        sampling_params=SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True),
+    )
+    await engine.stop()
+
+    assert output.finish_reason == "length"
+
+
+@needs_mps
 async def test_engine_pool_sees_transformers_requests_and_skips_specprefill(
     tmp_path,
 ):
@@ -692,17 +720,21 @@ async def test_vlm_keys_cache_blocks_by_image_and_matches_transformers(tmp_path)
 
 @needs_torch
 @pytest.mark.parametrize(
-    "params, history, drawn",
+    "params, history, output, drawn",
     [
-        (SamplingParams(temperature=1.0, top_p=0.7), [], {0, 1}),
-        (SamplingParams(temperature=1.0, top_p=1.0, top_k=1), [], {0}),
-        (SamplingParams(temperature=1.0, top_p=1.0, min_p=0.4), [], {0, 1}),
-        (SamplingParams(temperature=0.0, repetition_penalty=3.0), [0], {1}),
+        (SamplingParams(temperature=1.0, top_p=0.7), [], [], {0, 1}),
+        (SamplingParams(temperature=1.0, top_p=1.0, top_k=1), [], [], {0}),
+        (SamplingParams(temperature=1.0, top_p=1.0, min_p=0.4), [], [], {0, 1}),
+        (SamplingParams(temperature=0.0, repetition_penalty=3.0), [0], [], {1}),
+        (SamplingParams(temperature=0.0, presence_penalty=2.0), [0], [], {0}),
+        (SamplingParams(temperature=0.0, presence_penalty=2.0), [], [0] + [2] * 20, {1}),
     ],
 )
-def test_sampling_filters_follow_the_mlx_sampler(params, history, drawn):
+def test_sampling_filters_follow_the_mlx_sampler(params, history, output, drawn):
     torch = transformers_engine.torch
     logits = torch.tensor([0.6, 0.3, 0.1]).log()
     generator = torch.Generator().manual_seed(0)
 
-    assert {_sample(logits, params, history, generator) for _ in range(200)} == drawn
+    assert {
+        _sample(logits, params, history, output, generator) for _ in range(200)
+    } == drawn

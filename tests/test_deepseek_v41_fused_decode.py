@@ -9,6 +9,7 @@ projections the affine layouts of oQ2-oQ3 exports instead, and build(fmt="oqh") 
 oQh routed experts.
 """
 
+import sys
 import zlib
 from dataclasses import replace
 from functools import lru_cache
@@ -687,6 +688,10 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     block_h, block_ids = h.reshape(1, batch, c.hc_mult, c.dim), ids.reshape(1, batch, -1)
     block = engram(block_h, block_ids, verify=True)
     assert mx.array_equal(block.reshape(single.shape), single).item()
+    h = h.astype(mx.bfloat16)
+    fused, by_ops = engram(h, ids), engram(h, ids, mx.zeros((batch, 1), mx.bool_))
+    np.testing.assert_allclose(fused.astype(mx.float32), by_ops.astype(mx.float32), rtol=2**-7, atol=1e-6)
+    assert mx.array_equal(fused[1:2], engram(h[1:2], ids[1:2])).item()
 
 
 @pytest.mark.parametrize(
@@ -969,7 +974,7 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         assert result[uid][:8] == want
 
 
-def _dspark_build(fmt="affine"):
+def _dspark_build(fmt="affine", **overrides):
     return build(
         fmt=fmt,
         vocab_size=4096,
@@ -979,6 +984,7 @@ def _dspark_build(fmt="affine"):
         dspark_noise_token_id=2,
         dspark_target_layer_ids=(2, 3, 4),
         dspark_markov_rank=32,
+        **overrides,
     )
 
 
@@ -1014,9 +1020,8 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
         assert batched[0].extract(r).size() == cache[0].size()
 
 
-def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
-    model = _dspark_build("mxfp")
-    c = model._config
+def _release_drafter(**overrides):
+    model = _dspark_build("mxfp", **overrides)
     for stage in model.mtp:
         att, ffn = stage.attn, stage.ffn
         packed, scales = mx.quantize(att.wo_a.weight, group_size=32, bits=8, mode="mxfp8")[:2]
@@ -1030,6 +1035,12 @@ def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
                 packed, scales = mx.quantize(getattr(owner, name).weight, group_size=32, bits=bits, mode=mode)[:2]
                 setattr(owner, name, QuantizedProjection(packed, scales, bits, mode))
     mx.eval(model.parameters())
+    return model
+
+
+def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+    model = _release_drafter()
+    c = model._config
     rng = np.random.default_rng(11)
     taps = len(c.dspark_target_layer_ids) * c.dim
     caches = []
@@ -1059,6 +1070,68 @@ def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
     for got, want in zip(fused, drafts()):
         got, want = np.asarray(got.astype(mx.float32)), np.asarray(want.astype(mx.float32))
         assert np.sqrt(np.mean((got - want) ** 2) / np.mean(want**2)) < 0.05
+
+
+@pytest.mark.parametrize("accepted", [0, 2, 3])
+def test_a_block_queued_before_the_accept_count_is_known_matches(accepted):
+    model = _release_drafter(dspark_n_routed_experts=16, dspark_n_activated_experts=1)
+    c = model._config
+    rng = np.random.default_rng(12)
+    taps = len(c.dspark_target_layer_ids) * c.dim
+    rows = mx.array(rng.normal(0, 0.5, (1, c.window_size + 9, taps)).astype(np.float32)).astype(mx.bfloat16)
+    queued, plain = model.make_mtp_cache(), model.make_mtp_cache()
+    for cache in (queued, plain):
+        model.dspark_append_context(rows[:, :-4], cache)
+    verified, anchor, count = rows[:, -4:], mx.array([7]), accepted + 1
+    build = model.dspark_prepare_block(None, verified, mx.array([accepted]), anchor, 3, 3, queued)
+    got = build()
+    model.dspark_commit_block(queued, count)
+    want, _ = model.dspark_forward(verified[:, :count], anchor[None], plain, draft_length=3)
+    assert mx.allclose(got, want, rtol=1e-2, atol=1e-2)
+    for ring, other in zip(queued, plain):
+        assert ring.offset == other.offset
+        assert mx.allclose(ring.keys, other.keys, rtol=1e-2, atol=1e-3)
+
+
+@pytest.mark.parametrize("drafts", [True, False])
+def test_no_step_launches_a_kernel_that_loading_did_not_compile(monkeypatch, drafts):
+    for name, module in list(sys.modules.items()):
+        if name.startswith(("omlx.patches.deepseek_v41.", "omlx.custom_kernels.trellis.")):
+            for value in list(vars(module).values()):
+                if hasattr(value, "cache_clear"):
+                    value.cache_clear()
+    launched, metal_kernel = set(), mx.fast.metal_kernel
+
+    def recorded(**spec):
+        kernel = metal_kernel(**spec)
+
+        def launch(**call):
+            launched.add((spec["name"], str(call.get("template")), str([a.dtype for a in call["inputs"]])))
+            return kernel(**call)
+
+        return launch
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", recorded)
+    model = _release_drafter(index_n_heads=16)
+    model.configure_mtp(drafts, 3)
+    model.compile_step_kernels()
+    ids, caches = mx.arange(3, 23)[None], [model.make_cache() for _ in range(3)]
+    for cache in caches:
+        mx.eval(model._omlx_prefill(ids, cache=cache), [item.state for item in cache])
+    compiled = set(launched)
+    launched.clear()
+    merged = [DeepseekV41Cache.merge(rows) for rows in zip(*caches)]
+    mx.eval(model(ids[:, :3].T, cache=merged))
+    if drafts:
+        for rows in (2, 5, 13):
+            _, hidden = model(ids[:, :rows], cache=caches[0], return_hidden=True, n_confirmed=1)
+            model.mtp_partial_rollback(caches[0], 0, rows - 1)
+        mx.eval(model.mtp_verify_rows(ids[:, :8].reshape(2, 4), caches[1:])[0])
+        rings = model.make_mtp_cache()
+        model.dspark_append_context(hidden, rings)
+        mx.eval(model.dspark_prepare_block(None, hidden, ids[0, :1], ids[0, :1], 12, 3, rings)())
+        mx.eval(model.dspark_hidden_rows([hidden[:, :2]] * 3, [ids[:, :1]] * 3, [rings] * 3, draft_length=3))
+    assert launched and launched <= compiled
 
 
 def test_requests_activate_drafting_in_one_forward(monkeypatch):
@@ -1357,7 +1430,7 @@ def test_nax_affine_exactness_and_row_invariance(bits, gs):
     for sl in (slice(0, 1), slice(0, 6), slice(8, 16)):
         sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
         assert mx.array_equal(wide[sl], sub).item()
-    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(16)])
+    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj)[0] for r in range(16)])
     np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
 
 
@@ -1375,6 +1448,24 @@ def test_nax_head_bf16_matches_reference_and_is_row_invariant():
     for n_sub in (1, 4, 8):
         sub = head.project_logits(x[:n_sub], w)
         assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
+
+
+def test_packed_head_keeps_every_bf16_value():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(5)
+    values = rng.normal(0, 0.05, (4096, 256)).astype(np.float32)
+    values[rng.random(values.shape) < 5e-4] *= 1e-6
+    values[17, 3], values[4095, 255] = 0.0, -1e-30
+    w = mx.array(values).astype(mx.bfloat16)
+    packed = head.PackedHead.pack(w)
+    x = mx.array(rng.normal(0, 1.0, (16, 256)).astype(np.float32)).astype(mx.bfloat16)
+    np.testing.assert_allclose(packed(x), head.project_logits(x, w), rtol=1e-5, atol=1e-5)
+    for rows in (1, 5):
+        assert mx.array_equal(packed(x)[:rows], packed(x[:rows])).item()
+    columns = mx.eye(256, dtype=mx.bfloat16)
+    assert mx.array_equal(packed(columns), w.astype(mx.float32).T).item()
+    assert mx.allclose(packed(columns, draft=True), w.astype(mx.float32).T, rtol=1 / 16, atol=1e-4).item()
 
 
 def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):
@@ -1626,17 +1717,17 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
         mx.eval(model(mx.array([prompt]), cache=cache))
         return cache
 
-    c_seq = prefill()
+    # Invariant: prefill all caches before solo decode lazily converts layers[1..].attn.wo_a to MXFP8.
+    c_seq, c_ver, c_b0, c_b1 = (prefill() for _ in range(4))
     solo = [model(mx.array([[t]]), cache=c_seq)[0, -1] for t in block_ids]
     mx.eval(*solo)
     solo_all = mx.stack(solo)
 
-    c_ver = prefill()
     ver_lg = model(mx.array([block_ids]), cache=c_ver, n_confirmed=1)[0]
     mx.eval(ver_lg)
     assert mx.array_equal(ver_lg, solo_all).item()
 
-    b2_lg, _, _ = model.mtp_verify_rows(mx.array([block_ids, block_ids]), [prefill(), prefill()])
+    b2_lg, _, _ = model.mtp_verify_rows(mx.array([block_ids, block_ids]), [c_b0, c_b1])
     mx.eval(b2_lg)
     assert mx.array_equal(b2_lg[0], solo_all).item()
     assert mx.array_equal(b2_lg[1], solo_all).item()

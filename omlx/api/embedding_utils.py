@@ -11,10 +11,18 @@ Provides:
 import base64
 import math
 import struct
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from ..exceptions import InvalidRequestError
 from .embedding_models import EmbeddingInputItem
+
+_INPUT_TYPE_PROMPT_NAMES = {
+    "query": ("query",),
+    "search_query": ("query",),
+    "document": ("document", "passage"),
+    "passage": ("document", "passage"),
+    "search_document": ("document", "passage"),
+}
 
 
 def encode_embedding_base64(embedding: List[float]) -> str:
@@ -139,17 +147,15 @@ def normalize_input(
     - OpenAI-style multimodal content parts, e.g.
       ``[{"type": "text", "text": "..."},
         {"type": "image_url", "image_url": {"url": "data:..."}}]``
-      Any dict inside the list marks the whole list as the content parts of
-      a *single* embedding input, so plain strings cannot be mixed in.
-      Parts collapse into one structured item of the same shape ``items``
-      produces, so content-part clients and ``items`` clients reach the
-      engine through one path.
+      A flat list of parts describes one input.
+    - An OpenRouter-style batch of objects with a ``content`` array each
+      produces one structured input per object, in order.
 
     Args:
         input_data: Single string, list of strings, or list of content parts
 
     Returns:
-        List of strings (text batch) or a single structured item dict
+        List of strings or structured embedding items.
 
     Raises:
         InvalidRequestError: When content parts are malformed or use
@@ -160,18 +166,22 @@ def normalize_input(
     items = list(input_data)
     if all(isinstance(item, str) for item in items):
         return items
-    if not items:
-        return items
+    if all(
+        isinstance(item, dict) and isinstance(item.get("content"), list)
+        for item in items
+    ):
+        return [_item_from_content_parts(item["content"]) for item in items]
     return [_item_from_content_parts(items)]
 
 
 def _content_part_url(part: Dict[str, Any], field: str) -> str:
-    """Extract a media reference from a part whose value is a str or {"url": str}."""
     payload = part.get(field)
     if isinstance(payload, str) and payload:
         return payload
     if isinstance(payload, dict):
         url = payload.get("url")
+        if field == "input_video" and not url:
+            url = payload.get("data")
         if isinstance(url, str) and url:
             return url
     raise InvalidRequestError(f"Embedding content part '{field}' requires a non-empty url")
@@ -299,3 +309,35 @@ def normalize_embedding_items(
     return normalized
 
 
+def resolve_embedding_prompt(
+    input_type: Optional[str],
+    prompt_name: Optional[str],
+    prompts: Mapping[str, str],
+    query_prompt: Optional[str] = None,
+    document_prompt: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Pick the prompt an embedding request asks for.
+
+    ``prompt_name`` selects one of the model's named ``prompts`` and fails
+    when the model has no such prompt. ``input_type`` selects the per-model
+    ``query_prompt`` / ``document_prompt`` setting when set, else the model's
+    prompt of that name. Unknown ``input_type`` values select nothing.
+
+    Returns:
+        The prompt text, or None when the request selects no prompt
+    """
+    if prompt_name is not None:
+        if prompt_name not in prompts:
+            available = ", ".join(sorted(prompts)) or "none"
+            raise ValueError(
+                f"Unknown prompt_name {prompt_name!r}; this model has: {available}"
+            )
+        return prompts[prompt_name]
+    if input_type not in _INPUT_TYPE_PROMPT_NAMES:
+        return None
+    names = _INPUT_TYPE_PROMPT_NAMES[input_type]
+    setting = query_prompt if names[0] == "query" else document_prompt
+    if setting is not None:
+        return setting
+    return next((prompts[name] for name in names if name in prompts), None)

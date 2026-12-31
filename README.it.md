@@ -52,7 +52,13 @@
 
 ### App macOS
 
-Scarica il file `.dmg` da [Releases](https://github.com/jundot/omlx/releases), trascina l'app in Applicazioni e il gioco è fatto. L'app integra l'aggiornamento automatico, quindi per le versioni successive basta un clic. L'app macOS installa anche `~/.omlx/bin/omlx`, un leggero shim della CLI che permette ai comandi da terminale e a Comandi Rapidi di Apple di controllare il server gestito dall'app.
+Installa con Homebrew (senza aggiungere tap):
+
+```bash
+brew install --cask omlx
+```
+
+Oppure scarica il file `.dmg` da [Releases](https://github.com/jundot/omlx/releases), trascina l'app in Applicazioni e il gioco è fatto. L'app integra l'aggiornamento automatico, quindi per le versioni successive basta un clic. L'app macOS installa anche `~/.omlx/bin/omlx`, un leggero shim della CLI che permette ai comandi da terminale e a Comandi Rapidi di Apple di controllare il server gestito dall'app.
 
 ### Homebrew
 
@@ -62,7 +68,7 @@ brew install jundot/omlx/omlx --with-custom-kernel   # Con i kernel personalizza
 # Senza Xcode completo? brew install jundot/omlx/omlx installa senza i kernel
 
 # Aggiorna all'ultima versione
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Esegui come servizio in background (si riavvia automaticamente in caso di crash)
 omlx start
@@ -179,7 +185,7 @@ Un Mac abbinato può anche accelerare il prefill senza suddividere il modello: i
 [Prefill Accelerator](docs/experimental/prefill-accelerator.md) esegue i primi
 livelli dei prompt lunghi sull'altro Mac, mentre il modello, la sua cache e la
 decodifica restano su questo (DeepSeek V4.1, GLM-5.3, Qwen3.8 Flash-Next,
-Qwen3.8 27B, MiniMax M3 e Inkling 2). L'helper può essere anche una macchina Linux con
+Qwen3.8 27B, MiniMax M3, Inkling 2 e Muse Glimmer 1.5). L'helper può essere anche una macchina Linux con
 GPU NVIDIA che esegue [omlx-cuda-helper](apps/omlx-cuda-helper/README.md).
 
 ### Modelli visione-linguaggio

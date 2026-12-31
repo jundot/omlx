@@ -7,4 +7,6 @@ struct ServerInfoDTO: Codable, Equatable, Sendable {
     let host: String
     let port: Int
     let aliases: [String]
+    let installMethod: String?
+    let naxKernelsMissing: Bool?
 }

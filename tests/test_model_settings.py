@@ -434,7 +434,11 @@ class TestModelSettingsManager:
             settings_file.write_text("{not json")
             manager = ModelSettingsManager(Path(tmpdir))
 
-            assert manager.add_initial_settings({"new": {"top_k": 20}}) == []
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+
+            assert result.added == []
+            assert result.pending == ["new"]
+            assert result.error
             assert settings_file.read_text() == "{not json"
 
     def test_initial_settings_keep_records_on_disk(self):
@@ -447,15 +451,31 @@ class TestModelSettingsManager:
             )
             manager = ModelSettingsManager(Path(tmpdir))
 
-            added = manager.add_initial_settings(
+            result = manager.add_initial_settings(
                 {"old": {"top_k": 1}, "broken": {"top_k": 1}, "new": {"top_k": 20}}
             )
 
-            assert added == ["new"]
+            assert result.added == ["new"]
+            assert result.pending == []
+            assert result.error is None
             models = json.loads(settings_file.read_text())["models"]
             assert models["old"] == old
             assert models["broken"] == broken
             assert models["new"]["top_k"] == 20
+
+    @pytest.mark.parametrize("mode", [0o000, 0o555])
+    def test_initial_settings_blocked_directory_reports_pending(self, tmp_path, mode):
+        manager = ModelSettingsManager(tmp_path)
+        tmp_path.chmod(mode)
+        try:
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+        finally:
+            tmp_path.chmod(0o755)
+
+        assert result.added == []
+        assert result.pending == ["new"]
+        assert "Permission denied" in result.error
+        assert not manager.has_settings("new")
 
     def test_set_settings(self):
         """Test setting and saving settings."""
@@ -690,6 +710,21 @@ class TestModelSettingsManager:
             manager.set_settings("test-model", settings)
             loaded = manager.get_settings("test-model")
             assert loaded.model_alias is None
+
+    def test_additional_aliases_persist_and_resolve(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ModelSettingsManager(Path(tmpdir))
+            manager.set_settings(
+                "test-model",
+                ModelSettings(model_alias="main", additional_aliases=["a", "b"]),
+            )
+
+            manager2 = ModelSettingsManager(Path(tmpdir))
+            loaded = manager2.get_settings("test-model")
+            assert loaded.additional_aliases == ["a", "b"]
+            assert manager2.get_model_id_for_alias("main") == "test-model"
+            assert manager2.get_model_id_for_alias("b") == "test-model"
+            assert manager2.get_model_id_for_alias("c") is None
 
     def test_model_type_override_persist(self):
         """Test model_type_override survives save/load cycle."""
@@ -990,19 +1025,19 @@ def test_prefill_conflict_resolution_leaves_clean_dicts_alone():
 def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
     """Paths that skip the wrapped projections cannot run with an adapter; a
     profile merged over such a base keeps the adapter and drops the others."""
-    with pytest.raises(ValueError, match="DFlash"):
-        ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    with pytest.raises(ValueError, match="VLM MTP"):
+        ModelSettings(lora_adapter="/a", vlm_mtp_enabled=True)
     resolved, names = resolve_lora_conflicts(
         {
             "lora_adapter": "/a",
-            "dflash_enabled": True,
+            "vlm_mtp_enabled": True,
             "prefill_helper_node_id": "m5",
             "max_tokens": 4,
         }
     )
-    assert names == ["dflash_enabled", "prefill_helper_node_id"]
+    assert names == ["vlm_mtp_enabled", "prefill_helper_node_id"]
     settings = ModelSettings.from_dict(resolved)
-    assert (settings.dflash_enabled, settings.prefill_helper_node_id) == (False, None)
+    assert (settings.vlm_mtp_enabled, settings.prefill_helper_node_id) == (False, None)
     assert (settings.lora_adapter, settings.max_tokens) == ("/a", 4)
 
     # A hand-edited file keeps the model's other settings.
@@ -1010,12 +1045,21 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
         json.dumps(
             {
                 "version": SETTINGS_VERSION,
-                "models": {"m": {"lora_adapter": "/a", "dflash_enabled": True}},
+                "models": {"m": {"lora_adapter": "/a", "vlm_mtp_enabled": True}},
             }
         )
     )
     loaded = ModelSettingsManager(tmp_path).get_settings("m")
-    assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
+    assert (loaded.lora_adapter, loaded.vlm_mtp_enabled) == ("/a", False)
+
+
+def test_lora_adapter_runs_with_dflash():
+    """DFlash verifies with the target's own wrapped projections."""
+    data = {"lora_adapter": "/a", "dflash_enabled": True}
+    assert lora_adapter_conflict(data) is None
+    assert resolve_lora_conflicts(data) == (data, [])
+    settings = ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    assert (settings.lora_adapter, settings.dflash_enabled) == ("/a", True)
 
 
 def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():

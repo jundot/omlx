@@ -626,6 +626,46 @@ def test_cache_bypass_discards_drafter_context(mock_model, mock_tokenizer):
         scheduler.shutdown()
 
 
+def test_image_chat_restores_context_only_for_its_own_images(
+    mock_model, mock_tokenizer
+):
+    drafter = _tiny_drafter()
+    mock_model._omlx_drafter = drafter
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    tokens = list(range(12))
+
+    def request(request_id, *ranges):
+        request = Request(request_id, tokens, SamplingParams())
+        request.prompt_token_ids = tokens
+        if ranges:
+            request.vlm_cache_key_start, _ = ranges[0]
+            _, request.vlm_image_hash = ranges[-1]
+            request.vlm_cache_key_ranges = list(ranges)
+        return request
+
+    def restored_rows(request, cached):
+        scheduler._dflash_prepare_request(request, cached)
+        restored = drafter._request_restored.get(request.request_id)
+        return 0 if restored is None else restored[0].shape[1]
+
+    try:
+        scheduler.running["a"] = request("a", (2, "cat"), (6, "cat+dog"))
+        drafter.bind_uid("a", 0)
+        row = drafter._row(0)
+        row.history, row.history_end = [mx.zeros((1, 10, HIDDEN))], 10
+        scheduler._cleanup_finished({"a"})
+
+        same = request("same", (2, "cat"), (6, "cat+dog"), (11, "cat+dog+owl"))
+        assert restored_rows(same, 9) == 9
+        assert restored_rows(request("first", (2, "fox"), (6, "fox+dog")), 9) == 0
+        assert restored_rows(request("second", (2, "cat"), (6, "cat+fox")), 9) == 0
+        assert restored_rows(request("text"), 9) == 0
+        before_second_image = request("early", (2, "cat"), (6, "cat+fox"))
+        assert restored_rows(before_second_image, 6) == 6
+    finally:
+        scheduler.shutdown()
+
+
 def test_prefix_hit_restores_context_kept_quantized():
     context = mx.random.normal((1, 10, 64))
     tokens = list(range(50, 70))
@@ -1216,6 +1256,18 @@ def test_wide_block_is_drafted_only_with_the_default_block_size():
     assert wide._next_block([state]) == wide.block_size
 
 
+@pytest.mark.parametrize(
+    ("tensor_units", "blocks"), [(True, [8, 8, 8, 8]), (False, [8, 6, 3, 3])]
+)
+def test_a_group_shares_its_draft_rows(monkeypatch, tensor_units, blocks):
+    monkeypatch.setattr(dd.drafter, "is_nax_available", lambda: tensor_units)
+    drafter = dd.DFlashDrafter(
+        _tiny_drafter().model, block_size=16, sizes_verify=True, source_path="tiny"
+    )
+    state = SimpleNamespace(shares_rows=True)
+    assert [drafter._next_block([state] * n) for n in (2, 4, 8, 16)] == blocks
+
+
 def test_conv_kernel_matches_grouped_dynamic_convolve():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
         GroupedDynamicCausalConv,
@@ -1292,7 +1344,16 @@ def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
     assert len(calls) == timed
 
 
-def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():
+def test_default_block_fills_one_matrix_tile_without_tensor_units(monkeypatch):
+    model = SimpleNamespace(config=SimpleNamespace(block_size=16))
+    monkeypatch.setattr(dd, "is_nax_available", lambda: False)
+    assert dd.resolve_block_size(model, None) == 8
+    assert dd.resolve_block_size(model, 9) == 9
+    assert dd.resolve_block_size(model, None, max_rows=6) == 6
+
+
+def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit(monkeypatch):
+    monkeypatch.setattr(dd, "is_nax_available", lambda: True)
     model = SimpleNamespace(config=SimpleNamespace(block_size=8))
     assert dd.resolve_block_size(model, None) == 8
     assert dd.resolve_block_size(model, 5) == 5
@@ -1850,3 +1911,31 @@ def test_load_dflash_drafter_skips_requantizing_prequantized_config(
     dd.load_dflash_drafter(str(tmp_path), _tiny_target(), quant_enabled=quant_enabled)
     assert bool(calls) is expect_quantize
 
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_quantized_drafter_load_never_holds_the_full_drafter(tmp_path, dtype):
+    config = _tiny_params(
+        architectures=["DFlash2DraftModel"], intermediate_size=8192, num_hidden_layers=8
+    )
+    config["layer_types"] = ["sliding_attention"] * 8
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    weights = {
+        key: mx.random.normal(value.shape).astype(dtype)
+        for key, value in nn.utils.tree_flatten(model.parameters())
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    full = sum(value.nbytes for value in weights.values())
+    del model, weights
+    target = _tiny_target()
+    target.language_model.model.embed_tokens.set_dtype(mx.float16)
+    mx.eval(target.language_model.model.embed_tokens.parameters())
+
+    gc.collect()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    draft = dd.load_dflash_drafter(
+        str(tmp_path), target, quant_enabled=True, quant_group_size=32
+    )
+    assert draft.model.layers[0].mlp.up_proj.scales.dtype == mx.float16
+    assert mx.get_peak_memory() - before < 0.75 * full

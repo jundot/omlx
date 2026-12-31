@@ -15,13 +15,17 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3_5 as lm_q35
 from mlx_vlm.models import qwen3_5 as vlm_q35
 from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
+from mlx_vlm.utils import load_model
 
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
 from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
+from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from tests.test_oq import _qwen3_5_stream_source
 
 
 def test_mtp_rounds_share_the_wrapper_generation_stream():
@@ -707,6 +711,21 @@ def test_qwen_gdn_padded_prefill_matches_unpadded_state(chunk_size):
             assert mx.allclose(
                 cache[state][row : row + 1], reference[state], atol=1e-6, rtol=1e-5
             ).item()
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("mtp_enabled", [False, True])
+def test_vlm_load_keeps_mtp_head_only_when_enabled(
+    tmp_path, monkeypatch, model_type, mtp_enabled
+):
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", False)
+    source = tmp_path / "source"
+    _qwen3_5_stream_source(source, model_type, vlm=True, mtp=True)
+    settings = SimpleNamespace(mtp_enabled=mtp_enabled)
+    maybe_apply_pre_load_patches(str(source), settings, for_vlm=True)
+    model = load_model(source)
+    names = [name for name, _ in tree_flatten(model.parameters())]
+    assert any("mtp" in name.split(".") for name in names) == mtp_enabled
 
 
 def test_dense_vlm_runtime_delegates_foreign_subclasses_unchanged():

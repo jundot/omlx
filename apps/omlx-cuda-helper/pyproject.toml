@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omlx-cuda-helper"
-version = "0.1.10"
+version = "0.1.12"
 description = "Prefill Accelerator helper for oMLX on Linux with NVIDIA GPUs"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
@@ -13,7 +13,7 @@ dependencies = [
     # mDNS announce so the oMLX Cluster tab finds this helper.
     "zeroconf>=0.131.0",
     # DeepSeek V4.1 hashes n-grams of the tokenizer's compressed token ids.
-    "tokenizers",
+    "tokenizers>=0.23.1,<0.24",
 ]
 
 [project.optional-dependencies]

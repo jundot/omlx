@@ -4,13 +4,25 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import numpy as np
 
 from . import checkpoint, oqh, trellis
 from .wire import HostArray
+
+if TYPE_CHECKING:
+    from .streaming import LayerStream
+
+DTYPES = {
+    "U8": mx.uint8,
+    "U32": mx.uint32,
+    "I64": mx.int64,
+    "F16": mx.float16,
+    "BF16": mx.bfloat16,
+    "F32": mx.float32,
+}
 
 # Cache rows grow every chunk, so a freed buffer never fits again; cap what MLX keeps.
 _CACHE_BYTES = 1 << 30
@@ -33,6 +45,18 @@ def peak_bytes() -> int:
     peak = mx.get_peak_memory()
     mx.reset_peak_memory()
     return peak
+
+
+def held_bytes(value: Any) -> int:
+    """Bytes of the arrays in *value*, in what it contains and in its attributes,
+    without the rows of the last chunk that caches pass on as ``appended``."""
+    if isinstance(value, mx.array):
+        return value.nbytes
+    if not isinstance(value, (list, tuple, dict)):
+        own = getattr(value, "__dict__", {})
+        value = [part for name, part in own.items() if name != "appended"]
+    parts = value.values() if isinstance(value, dict) else value
+    return sum(held_bytes(part) for part in parts)
 
 
 def check_backend() -> None:
@@ -89,9 +113,16 @@ weights_on_gpu = False
 # layers.
 packed_weights = False
 
+stream: LayerStream | None = None
+
 
 def load(model_dir: str | Path, names: list[str]) -> dict[str, mx.array]:
-    """The named tensors, lazy until evaluated. Each shard is opened once."""
+    """The named tensors, lazy until evaluated. Each shard is opened once.
+
+    While a layer takes its turn in ``stream`` they view its upload buffer.
+    """
+    if stream is not None and stream.views is not None:
+        return {name: stream.views[name] for name in names}
     root = Path(model_dir)
     index = checkpoint.tensors(root)
     shards: dict[str, dict[str, mx.array]] = {}
@@ -99,8 +130,8 @@ def load(model_dir: str | Path, names: list[str]) -> dict[str, mx.array]:
     for name in names:
         file = index[name].file
         if file not in shards:
-            stream = mx.gpu if weights_on_gpu else None
-            shards[file] = mx.load(str(root / file), stream=stream)
+            device = mx.gpu if weights_on_gpu else None
+            shards[file] = mx.load(str(root / file), stream=device)
         out[name] = shards[file][name]
     return out
 
@@ -127,6 +158,29 @@ def unpack(
         return dense.astype(target)
     # The floating point modes store exponents, not scales of a float type.
     return mx.dequantize(weight, scales, mode=mode, dtype=dtype or mx.bfloat16, **sizes)
+
+
+class Embedding:
+    """The token embedding ``name`` of a checkpoint. Its table stays in system
+    RAM; only the rows of a chunk go to the GPU."""
+
+    def __init__(self, model_dir: str | Path, name: str, quant: dict[str, Any] | None):
+        index, self._quant = checkpoint.tensors(model_dir), quant
+        self._tables = []
+        for part in ("weight", "scales", "biases"):
+            if (tensor := index.get(f"{name}.{part}")) is not None:
+                path, size = Path(model_dir) / tensor.file, tensor.nbytes
+                table = np.fromfile(path, np.uint8, size, offset=tensor.offset)
+                rows = table.reshape(tensor.shape[0], -1)
+                self._tables.append((rows, DTYPES[tensor.dtype]))
+
+    def __call__(self, tokens: mx.array | np.ndarray) -> mx.array:
+        ids = np.asarray(tokens)
+        rows = [mx.array(table[ids]).view(dtype) for table, dtype in self._tables]
+        weight, scales, biases = (*rows, None, None)[:3]
+        if scales is None:
+            return weight
+        return unpack(weight, scales, biases, self._quant)
 
 
 class Linear:

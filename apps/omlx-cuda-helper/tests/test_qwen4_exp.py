@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +14,10 @@ mx = pytest.importorskip("mlx.core")
 
 from omlx_cuda_helper import checkpoint, families, oqh  # noqa: E402
 from omlx_cuda_helper.families import qwen4_exp  # noqa: E402
+from omlx_cuda_helper.families.deepseek_v41 import layers as deepseek_v41  # noqa: E402
+from omlx_cuda_helper.families.glm5_next import model as glm5_next  # noqa: E402
+from omlx_cuda_helper.families.inkling2 import layers as inkling2  # noqa: E402
+from omlx_cuda_helper.families.minimax_m3_vl import stage as minimax_m3_vl  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp import kernels  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp.attention import Attention  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp.layers import (  # noqa: E402
@@ -146,7 +151,7 @@ def test_plan_counts_the_trellis_linears_a_stage_unpacks(tmp_path):
 
 
 @pytest.mark.skipif(not kernels.available(), reason="CUDA kernels")
-@pytest.mark.parametrize("bits", (2, 3, 4, 5))
+@pytest.mark.parametrize("bits", (2, 3, 4, 5, 6))
 def test_kernels_pass_their_self_checks_on_the_checkpoint_geometry(bits):
     # Qwen3.8 Flash-Next shapes with random bf16 weights: a kernel that fails
     # its check would only log a warning and leave the slow path in place.
@@ -275,6 +280,51 @@ def test_the_oqh_expert_kernel_matches_the_rebuilt_experts(bits, group, limit):
     for got, ref in ((act, want), (y, want_y)):
         got, ref = got.astype(mx.float32), ref.astype(mx.float32)
         assert (mx.linalg.norm(got - ref) / mx.linalg.norm(ref)).item() < 1e-3
+
+
+@pytest.mark.skipif(not kernels.available(), reason="CUDA kernels")
+@pytest.mark.parametrize("bits", (2, 3, 4, 5, 6))
+def test_the_expert_gather_gives_the_bits_of_the_mlx_gather(bits, monkeypatch):
+    keys = mx.random.split(mx.random.key(bits), 2)
+    quant = {"group_size": 64, "bits": bits}
+    dense = (0.02 * mx.random.normal((8, 256, 512), key=keys[0])).astype(mx.bfloat16)
+    bank = (*mx.quantize(dense, **quant), quant)
+    experts = mx.array([0] * 3 + [2] * 400 + [7] * 9, dtype=mx.uint32)
+    x = mx.random.normal((412, 1, 512), key=keys[1]).astype(mx.bfloat16)
+    want = kernels.mlx_gather(x, bank, experts)
+    assert kernels._gather_matches(bits)
+    with monkeypatch.context() as patched:
+        patched.setattr(kernels, "mlx_gather", None)
+        got = kernels.gather_experts(x, bank, experts)
+    assert mx.array_equal(got, want).item()
+    monkeypatch.setattr(kernels, "expert_gemm", None)
+    few = kernels.gather_experts(x[:7], bank, experts[:7])
+    assert mx.array_equal(few, kernels.mlx_gather(x[:7], bank, experts[:7])).item()
+    monkeypatch.setattr(kernels, "_gather_matches", lambda bits: False)
+    assert mx.array_equal(kernels.gather_experts(x, bank, experts), want).item()
+
+
+def test_every_family_sends_packed_experts_to_the_expert_kernel(monkeypatch):
+    quant = {"group_size": 64, "bits": 5, "mode": "affine"}
+    dense = mx.random.normal((2, 128, 64)).astype(mx.bfloat16)
+    packed = mx.quantize(dense, group_size=64, bits=5)
+    weights = dict(zip(("b.weight", "b.scales", "b.biases"), packed))
+    quantized = SimpleNamespace(quantized={"b": quant})
+    banks = [
+        glm5_next.ExpertBank.load(weights, "b", lambda name: quant),
+        minimax_m3_vl._Bank(weights, "b", {"quantization": quant}),
+        deepseek_v41.ExpertBank(weights, "b", quantized),
+        inkling2.Experts.Bank(weights, "b", quant),
+    ]
+    out = mx.ones((9, 128), mx.bfloat16)
+    monkeypatch.setattr(kernels, "available", lambda: True)
+    monkeypatch.setattr(kernels, "_gather_matches", lambda bits: True)
+    monkeypatch.setattr(kernels, "expert_gemm", lambda x, bank, offsets: out)
+    monkeypatch.setattr(kernels, "mlx_gather", None)
+    experts = mx.array([0] * 4 + [1] * 5, dtype=mx.uint32)
+    for bank in banks:
+        got = bank(mx.ones((9, 1, 64), mx.bfloat16), experts)
+        assert mx.array_equal(got, out[:, None])
 
 
 def test_qwen4_moe_shares_the_qwen4_exp_family():

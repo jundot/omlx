@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 # so distinct schemas cannot grow the process footprint without limit.
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
 
+JSON_CONTAINER_SCHEMA = {"type": ["object", "array"]}
+
 
 def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dict:
     """Allow a tool response independently of the final answer's format.
@@ -59,7 +61,7 @@ def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dic
                 {
                     "type": "json_schema",
                     "json_schema": output_format["json_schema"]
-                    or {"type": ["object", "array"]},
+                    or JSON_CONTAINER_SCHEMA,
                     "max_whitespace_cnt": 32,
                 },
                 whitespace,
@@ -145,6 +147,33 @@ def compile_qwen4_grammar(
     return mark_grammar_thinking_phase(
         compiler.compile_structural_tag({"type": "structural_tag", "format": output}),
         enabled=thinking,
+    )
+
+
+def compile_mistral5_grammar(compiler, fmt: dict, *, max_whitespace_cnt: int):
+    """Compile an answer after Mistral 5's model-opened [THINK] phase."""
+    if fmt["type"] == "json_schema":
+        fmt = {
+            "type": "sequence",
+            "elements": [
+                {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
+                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+            ],
+        }
+    thought = {
+        "type": "tag",
+        "begin": "[THINK]",
+        "content": {"type": "any_text", "excludes": ["[THINK]", "[/THINK]"]},
+        "end": "[/THINK]",
+    }
+    output = {
+        "type": "or",
+        "elements": [{"type": "sequence", "elements": [thought, fmt]}, fmt],
+    }
+    return mark_grammar_thinking_phase(
+        compiler.compile_structural_tag({"type": "structural_tag", "format": output}),
+        enabled=True,
+        optional=True,
     )
 
 

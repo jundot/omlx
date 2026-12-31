@@ -26,7 +26,8 @@ import numpy as np
 
 
 def seed_request_stream(seed: int | None) -> None:
-    mx.random.seed(secrets.randbits(64) if seed is None else seed)
+    # mlx: mx.random.seed takes only an unsigned 64-bit integer.
+    mx.random.seed(secrets.randbits(64) if seed is None else seed % 2**64)
 
 
 def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
@@ -439,12 +440,10 @@ def top_k_indices_wide(values: mx.array, k: int) -> mx.array:
 
 def apply_top_k(logprobs: mx.array, top_k: int) -> mx.array:
     """Top-k filtering — keep only the ``top_k`` highest-probability tokens."""
-    vocab_size = logprobs.shape[-1]
-    if not isinstance(top_k, int) or not (0 < top_k < vocab_size):
-        raise ValueError(
-            f"`top_k` has to be an integer in the (0, {vocab_size}] interval,"
-            f" but is {top_k}."
-        )
+    if not isinstance(top_k, int) or top_k <= 0:
+        raise ValueError(f"`top_k` has to be a positive integer, but is {top_k}.")
+    if top_k >= logprobs.shape[-1]:
+        return logprobs
     keep = top_k_indices(logprobs, top_k)
     out = mx.full(logprobs.shape, -float("inf"), dtype=logprobs.dtype)
     return mx.put_along_axis(
@@ -529,6 +528,22 @@ def make_no_repeat_ngram_processor(
         return mx.where(banned[:vocab], -mx.inf, logits)
 
     return no_repeat_ngram_processor
+
+
+def make_presence_penalty_processor(
+    penalty: float, prompt_length: int
+) -> Callable[[mx.array, mx.array], mx.array]:
+    """Lower every token generated so far once, leaving out the prompt."""
+
+    def presence_penalty_processor(tokens: mx.array, logits: mx.array) -> mx.array:
+        output = tokens[prompt_length:]
+        if len(output) == 0:
+            return logits
+        seen = mx.zeros((logits.shape[-1],), dtype=mx.bool_)
+        seen[output] = True
+        return mx.where(seen, logits - penalty, logits)
+
+    return presence_penalty_processor
 
 
 def make_logit_bias_processor(

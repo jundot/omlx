@@ -18,6 +18,8 @@ import numpy as np
 from mlx_vlm.models.base import load_chat_template
 from PIL import Image
 
+from ...utils.image import flatten_transparency
+
 _IMAGE_TOKEN = "<｜hy_image▁pad:opensource｜>"
 _VIDEO_TOKEN = "<｜hy_video▁pad:opensource｜>"
 # Largest aspect ratio smart_resize accepts.
@@ -65,11 +67,7 @@ def _to_rgb(image) -> Image.Image:
             scale = 255.0 if array.max() <= 1.0 else 1.0
             array = np.clip(array * scale, 0, 255).astype(np.uint8)
         image = Image.fromarray(array)
-    if "A" in image.getbands() or image.info.get("transparency") is not None:
-        rgba = image.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return Image.alpha_composite(background, rgba).convert("RGB")
-    return image.convert("RGB")
+    return flatten_transparency(image).convert("RGB")
 
 
 class HyV4ImageProcessor:

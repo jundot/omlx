@@ -88,6 +88,7 @@ class OutputParserFactory:
     thinking_start_output_text: str | None = None
     thinking_end_text: str | None = None
     thinking_end_trailing_text: str | None = None
+    thinking_optional: bool = False
     # Alternative (open, close) pairs when the prompt selects one of several.
     thinking_marker_pairs: tuple[tuple[str, str], ...] = ()
     # Marker strings that must survive special-token stripping so the
@@ -861,7 +862,7 @@ def _is_muse_glimmer_model(
 ) -> bool:
     # Muse Spark speaks the same channel protocol as Muse Glimmer.
     model_type = model_config.get("model_type") if model_config else None
-    if model_type in ("muse_glimmer", "muse_spark"):
+    if model_type in ("muse_glimmer", "muse_glimmer_text", "muse_spark"):
         return True
     lowered = model_name.lower()
     return "muse" in lowered and ("glimmer" in lowered or "spark" in lowered)
@@ -1424,7 +1425,7 @@ class Ernie55OutputParserSession:
             if opens == self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = opens
-            return self._emit(self._flush() + ("<think>\n" if opens else "</think>"))
+            return self._emit(self._flush() + ("<think>" if opens else "</think>"))
         return self._emit(
             _decode_output_token(self._tokenizer, self._detokenizer, token_id)
         )
@@ -1572,6 +1573,11 @@ def detect_output_parser(
             create_session=lambda session_tokenizer: DeepSeekV41OutputParserSession(
                 session_tokenizer, model_path=session_model_path
             ),
+            create_session_with_tools=lambda session_tokenizer, tools: (
+                DeepSeekV41OutputParserSession(
+                    session_tokenizer, model_path=session_model_path, tools=tools
+                )
+            ),
             stop_token_ids=set(),
             protocol_marker_texts=("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
         )
@@ -1662,6 +1668,8 @@ def detect_output_parser(
                 )
             ),
             stop_token_ids=muse_stop_ids,
+            thinking_start_text="=self" + _MUSE_MESSAGE,
+            thinking_optional=True,
             thinking_start_output_text="<think>",
             # A forced thinking close ends the reasoning message and opens
             # the visible-answer message.

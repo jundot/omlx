@@ -52,7 +52,8 @@ class EmbeddingRequest(BaseModel):
     Accepts a single string, a list of strings, or OpenAI-style multimodal
     content parts (a list containing ``{"type": "text"|"image_url"|
     "input_audio", ...}`` dicts), which describe one multimodal input and
-    are folded into the same internal shape as ``items``.
+    are folded into the same internal shape as ``items``. In an OpenRouter-style
+    batch, each object with a ``content`` array produces one embedding.
     """
 
     items: Optional[List[EmbeddingInputItem]] = None
@@ -85,6 +86,19 @@ class EmbeddingRequest(BaseModel):
     truncation: bool = True
     """
     Whether to truncate inputs longer than max_length.
+    """
+
+    input_type: Optional[str] = None
+    """
+    What the inputs are used for: ``query`` (or ``search_query``) or
+    ``document`` (or ``passage``, ``search_document``). Selects the model's
+    query or document prompt. Other values are ignored.
+    """
+
+    prompt_name: Optional[str] = None
+    """
+    Name of a prompt from the model's ``config_sentence_transformers.json``.
+    Takes precedence over ``input_type``.
     """
 
     @model_validator(mode="after")
