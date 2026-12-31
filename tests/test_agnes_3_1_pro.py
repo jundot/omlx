@@ -331,3 +331,34 @@ def test_ngram_ssd_plan_and_reader(tmp_path):
     finally:
         ngram_ssd.end_ngram_ssd_load(token)
     assert not ngram_ssd.ngram_ssd_active()
+
+
+def test_sharded_ngram_reads_each_row_once():
+    import mlx.nn as mxnn
+
+    from omlx.patches.agnes_3_1_pro.model import ShardedNGramEmbedding
+
+    class CountingReader(mxnn.Module):
+        def __init__(self, rows: int, dim: int):
+            super().__init__()
+            self.weight = mx.arange(rows * dim, dtype=mx.bfloat16).reshape(rows, dim)
+            self.read_rows = 0
+
+        def __call__(self, idx):
+            self.read_rows += idx.size
+            return self.weight[idx]
+
+    rows, dim, shards = 64, 4, 4
+    readers = [CountingReader(rows, dim) for _ in range(shards)]
+    emb = ShardedNGramEmbedding(rows, shards, dim, readers=readers)
+    idx = mx.random.randint(0, rows * shards, (32,))
+    out = emb(idx).reshape(-1, dim)
+    flat = idx.reshape(-1)
+    expected = mx.stack(
+        [
+            readers[int(flat[p]) // rows].weight[int(flat[p]) % rows]
+            for p in range(flat.size)
+        ]
+    )
+    assert mx.allclose(out, expected)
+    assert sum(reader.read_rows for reader in readers) == flat.size

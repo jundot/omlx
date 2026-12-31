@@ -18,14 +18,14 @@ from mlx_lm.models.base import (
 )
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
+from mlx_lm.models.rope_utils import initialize_rope
+from mlx_lm.models.switch_layers import SwitchGLU
 
 from .ngram_ssd import (
     is_ple_shard_key,
     ngram_ssd_active,
     open_ngram_embeddings,
 )
-from mlx_lm.models.rope_utils import initialize_rope
-from mlx_lm.models.switch_layers import SwitchGLU
 
 _MASK64 = (1 << 64) - 1
 _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
@@ -231,11 +231,19 @@ class ShardedNGramEmbedding(nn.Module):
         flat = indices.reshape(-1)
         shard = flat // self.shard_rows
         local = flat - shard * self.shard_rows
-        dtype = mx.bfloat16 if self._disk else self.shard_0.weight.dtype
-        out = mx.zeros((flat.size, self.dims), dtype=dtype)
-        for index in range(self.num_shards):
-            values = getattr(self, f"shard_{index}")(local)
-            out = mx.where((shard == index).reshape(-1, 1), values, out)
+        # Group positions by shard so each shard reads only its own rows:
+        # reading every index per shard and masking afterwards would multiply
+        # the disk reads by num_shards.
+        order = mx.argsort(shard)
+        bounds = mx.searchsorted(shard[order], mx.arange(self.num_shards))
+        bounds = mx.concatenate([bounds, mx.full((1,), flat.size, dtype=bounds.dtype)])
+        mx.eval(bounds)
+        blocks = mx.split(local[order], bounds.tolist()[1:-1])
+        gathered = [
+            getattr(self, f"shard_{index}")(block) for index, block in enumerate(blocks)
+        ]
+        # Gather back with the inverse permutation: this mlx has no scatter.
+        out = mx.concatenate(gathered)[mx.argsort(order)]
         return out.reshape(*indices.shape, self.dims)
 
 
