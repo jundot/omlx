@@ -314,32 +314,24 @@ class MCPClient:
 
     async def _cleanup_resources(self):
         """Clean up connection resources without acquiring lock."""
-        try:
-            if self._session:
-                await self._session.__aexit__(None, None, None)
-                self._session = None
-
-            if hasattr(self, "_stdio_client") and self._stdio_client:
-                await self._stdio_client.__aexit__(None, None, None)
-                self._stdio_client = None
-
-            if hasattr(self, "_sse_client") and self._sse_client:
-                await self._sse_client.__aexit__(None, None, None)
-                self._sse_client = None
-
-            if (
-                hasattr(self, "_streamable_http_client")
-                and self._streamable_http_client
-            ):
-                await self._streamable_http_client.__aexit__(None, None, None)
-                self._streamable_http_client = None
-
-            if hasattr(self, "_http_client") and self._http_client:
-                await self._http_client.__aexit__(None, None, None)
-                self._http_client = None
-
-        except Exception as e:
-            logger.warning(f"Error cleaning up resources for '{self.name}': {e}")
+        for attr in (
+            "_session",
+            "_stdio_client",
+            "_sse_client",
+            "_streamable_http_client",
+            "_http_client",
+        ):
+            resource = getattr(self, attr, None)
+            if not resource:
+                continue
+            try:
+                await resource.__aexit__(None, None, None)
+            except Exception as e:
+                logger.warning(
+                    f"Error cleaning up resources for '{self.name}': {e}"
+                )
+            finally:
+                setattr(self, attr, None)
 
     async def disconnect(self):
         """Disconnect from the MCP server."""

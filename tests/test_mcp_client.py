@@ -373,6 +373,28 @@ class TestMCPClientConnect:
         http_client.__aexit__.assert_awaited_once_with(None, None, None)
 
     @pytest.mark.asyncio
+    async def test_cleanup_closes_http_client_when_session_exit_raises(
+        self, streamable_http_client: MCPClient
+    ):
+        session = MagicMock()
+        session.__aexit__ = AsyncMock(side_effect=RuntimeError("wrong task"))
+        transport = MagicMock()
+        transport.__aexit__ = AsyncMock()
+        http_client = MagicMock()
+        http_client.__aexit__ = AsyncMock()
+        streamable_http_client._session = session
+        streamable_http_client._streamable_http_client = transport
+        streamable_http_client._http_client = http_client
+
+        await streamable_http_client._cleanup_resources()
+
+        transport.__aexit__.assert_awaited_once_with(None, None, None)
+        http_client.__aexit__.assert_awaited_once_with(None, None, None)
+        assert streamable_http_client._session is None
+        assert streamable_http_client._streamable_http_client is None
+        assert streamable_http_client._http_client is None
+
+    @pytest.mark.asyncio
     async def test_connect_sse_passes_headers(self, sse_client: MCPClient):
         sse_client.config.headers = {"Authorization": "Bearer token"}
         with patch("mcp.client.sse.sse_client") as mock_sse, patch("mcp.ClientSession"):
