@@ -1137,6 +1137,48 @@ def test_native_index_selection_matches_mlx(monkeypatch, kind):
     assert np.mean(overlap) > 0.995 and np.min(overlap) > 0.95
 
 
+@pytest.mark.skipif(not indexing.available(), reason="needs sparse_index kernels")
+@pytest.mark.parametrize(
+    ("batch", "length", "count"),
+    [(1, 1, 4096), (2, 1, 2048), (1, 5, 32768)],
+)
+def test_flash_decode_16h_matches_mlx(batch, length, count):
+    if not indexing.decode_rows_ready(16, 4096, mx.bfloat16):
+        pytest.skip("needs 16-head dsa_decode_scores kernel")
+    mx.random.seed(17 + batch + length)
+    q = (mx.random.normal((batch, 16, length, 128)) * 0.3).astype(mx.bfloat16)
+    keys = (mx.random.normal((batch, 1, count, 128)) * 0.3).astype(mx.bfloat16)
+    w = (mx.random.normal((batch, length, 16)) * 0.3).astype(mx.float32)
+
+    if batch == 1 and length == 1:
+        assert indexing.scores(q, keys[:, :, :2048, :], w, causal=False) is None
+    got = (
+        indexing.scores(q, keys, w, causal=False)
+        if length == 1
+        else indexing.decode_batch_scores(q, keys, w)
+    )
+    assert got is not None
+    assert got.shape == (batch, 1, length, count)
+    dots = q.astype(mx.float32) @ keys.astype(mx.float32).swapaxes(-1, -2)
+    ref = (mx.maximum(dots, 0.0) * w.swapaxes(-1, -2)[..., None]).sum(
+        axis=1, keepdims=True
+    )
+    g_np, r_np = np.array(got.astype(mx.float32)), np.array(ref)
+    assert np.max(np.abs(g_np - r_np)) / max(np.max(np.abs(r_np)), 1e-6) < 2e-2
+
+    indexer = CompressedIndexer(ModelConfig.from_dict(_flash_config()).text_config)
+    own = mx.full((batch, length), count, dtype=mx.int32)
+    valid = mx.ones((batch, count), dtype=mx.bool_)
+    native = indexer._native_select(q, keys[:, 0], w, own, valid, 511)
+    assert native is not None
+    chosen, picked = native
+    assert bool(mx.all(picked).item())
+    ref_top = np.array(mx.argpartition(-ref[:, 0], kth=510, axis=-1)[..., :511])
+    got_top = np.array(chosen)
+    for a, b_row in zip(got_top.reshape(-1, 511), ref_top.reshape(-1, 511)):
+        assert len(set(a) & set(b_row)) / 511 > 0.98
+
+
 def _sparse_reference(q, kv, idx, scale, q_pe, k_pe, sinks):
     """fp32 sparse MLA with sinks: softmax over each row's usable slots."""
     total, length = kv.shape[2], q.shape[2]
