@@ -5400,8 +5400,11 @@
             startStatsRefresh() {
                 this.stopStatsRefresh();
                 this.loadStats();
-                this._statsRefreshTimer = setInterval(() => {
-                    this.loadStats(false);
+                this._statsRefreshTimer = setInterval(async () => {
+                    if (this._statsRefreshPending) return;
+                    this._statsRefreshPending = true;
+                    await this.loadStats(false);
+                    this._statsRefreshPending = false;
                 }, 500);
             },
 
