@@ -1322,6 +1322,44 @@ class TestEngineCoreAbortAllRequests:
                 engine.close()
 
     @pytest.mark.asyncio
+    async def test_outputs_made_inside_a_step_reach_collectors_at_once(
+        self, mock_model, mock_tokenizer
+    ):
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            sink = engine.scheduler._mid_step_output_sink
+            token = RequestOutput(request_id="r", new_text="a", completion_tokens=1)
+            # No loop yet: the scheduler keeps the outputs for the step.
+            assert sink([token]) is False
+
+            try:
+                await engine.start()
+                engine.scheduler.has_requests = lambda: False
+                request_id = await engine.add_request(prompt="Hello")
+                token.request_id = request_id
+                last = RequestOutput(
+                    request_id=request_id,
+                    new_text="b",
+                    completion_tokens=2,
+                    finished=True,
+                    finish_reason="stop",
+                )
+                # The scheduler calls the sink on the MLX thread, mid-step.
+                loop = asyncio.get_running_loop()
+                assert await loop.run_in_executor(None, sink, [token, last]) is True
+                await asyncio.sleep(0)
+
+                collector = engine._output_collectors[request_id]
+                assert collector.get_nowait() is not None
+                assert engine._finished_events[request_id].is_set()
+            finally:
+                await engine.stop()
+                engine.close()
+            assert sink([token]) is False
+
+    @pytest.mark.asyncio
     async def test_abort_all_requests_keeps_request_that_finished_generating(
         self, mock_model, mock_tokenizer
     ):
@@ -1947,6 +1985,46 @@ class TestStepBurst:
             assert len(outs) == 4
             assert engine.scheduler.step.call_count == 4
         finally:
+            engine.close()
+
+    @pytest.mark.asyncio
+    async def test_outputs_made_inside_a_step_follow_the_bursts_earlier_ones(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=3, budget=60)
+        seen = []
+        engine._output_collectors["a"] = MagicMock(
+            put=lambda output: seen.append(output.new_text)
+        )
+        engine._loop = asyncio.get_running_loop()
+        engine._running = True
+
+        def token(n):
+            return RequestOutput(request_id="a", new_text=str(n), completion_tokens=n)
+
+        steps = iter([[token(1)], None, [token(4)]])
+
+        def step():
+            made = next(steps)
+            if made is None:
+                # A prefill chunk: decode steps inside it stream at once.
+                assert engine.scheduler._mid_step_output_sink([token(2)]) is True
+                made = [token(3)]
+            return SchedulerOutput(has_work=True, outputs=made)
+
+        try:
+            engine.scheduler.step = step
+            engine.scheduler.has_requests = MagicMock(return_value=True)
+            engine.scheduler.running = {"a": MagicMock(first_text_released=True)}
+            loop = asyncio.get_running_loop()
+            burst = await loop.run_in_executor(None, engine._step_burst)
+            for output in burst:
+                engine._distribute_outputs(output.outputs)
+            assert seen == ["1", "2", "3", "4"]
+            assert engine._burst_steps is None
+        finally:
+            engine._running = False
+            engine._loop = None
             engine.close()
 
     @pytest.mark.parametrize("first_tokens", [[11], [11, 12, 13]])

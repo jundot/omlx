@@ -471,6 +471,21 @@ def activate_request(model, request_id):
         state.active = request_id
 
 
+@contextmanager
+def hold_active(model):
+    """Keep the prefilling request selected across decode steps inside its chunk."""
+    host, state = _owned(model)
+    if state is None:
+        yield
+        return
+    previous, active = _slot(host), state.active
+    try:
+        yield
+    finally:
+        state.active = active
+        _restore_slot(host, previous)
+
+
 def owned_capture(host, capture):
     """Run a host-specific ``capture()`` on the context of its owner.
 

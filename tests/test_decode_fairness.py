@@ -21,6 +21,8 @@ from omlx.scheduler import (
     _CONTENDED_PREFILL_CHUNK,
     Scheduler,
     SchedulerConfig,
+    SchedulerOutput,
+    _ChunkYield,
 )
 from omlx.settings import GlobalSettings
 
@@ -431,6 +433,182 @@ class TestAdaptiveDecodeShare:
         s.running = {}
         s._prefill_gate_open()
         assert s._row_decode_tps is None
+
+
+class TestDecodeInsidePrefillChunk:
+    """A model that calls back between prefill layers lets decodes step there."""
+
+    @staticmethod
+    def _scheduler(clock, step_s=0.04, queued=()):
+        s = _make_scheduler()
+        s._yields_in_prefill = True
+        s._qwen4_wide_prefill_step = 8192
+        s.running = {"r1": MagicMock()}
+        s._queued = list(queued)
+
+        def next_generated():
+            clock[0] += step_s
+            return iter(["response"])
+
+        s.batch_generator.next_generated.side_effect = next_generated
+        s._process_batch_responses = MagicMock(
+            side_effect=lambda responses: ([f"out@{clock[0]:.2f}"], set())
+        )
+        return s
+
+    @pytest.fixture
+    def clock(self):
+        now = [100.0]
+        with (
+            patch("omlx.scheduler.time.perf_counter", lambda: now[0]),
+            patch("omlx.scheduler.mx.eval"),
+        ):
+            yield now
+
+    @pytest.fixture(autouse=True)
+    def _no_queue(self):
+        with patch("omlx.scheduler.mtp_tokens_queued", lambda generator: False):
+            yield
+
+    def test_contended_chunks_follow_the_longer_target(self):
+        s = self._scheduler([0.0])
+        s._prefill_tps_best = 1000.0
+        # 2 s of prefill on the 64-token grid.
+        assert s._contended_prefill_cap() == 1984
+        s._prefill_tps_best = 100000.0
+        assert s._contended_prefill_cap() == 8192
+        # Another engine's decodes cannot step inside this engine's chunk.
+        get_decode_activity().publish("other-engine", 1)
+        s._prefill_tps_best = 1000.0
+        assert s._contended_prefill_cap() == 448
+
+    def test_models_without_the_hook_keep_the_stall_target(self):
+        s = self._scheduler([0.0])
+        s._yields_in_prefill = False
+        s._prefill_tps_best = 1000.0
+        assert s._contended_prefill_cap() == 448
+
+    def test_steps_repay_the_layers_before_them(self, clock):
+        s = self._scheduler(clock)
+        sink = MagicMock(return_value=True)
+        s._mid_step_output_sink = sink
+        chunk = _ChunkYield(mark=clock[0] - 0.2)
+        s._yield_to_decode(chunk)
+        # 200 ms of prefill at the fixed half share owes 100 ms: three 40 ms steps.
+        assert s.batch_generator.next_generated.call_count == 3
+        assert s._decode_time_owed_s == 0.0
+        sink.assert_called_once_with(["out@100.04", "out@100.08", "out@100.12"])
+        assert s._yielded_outputs == []
+        assert chunk.decode_s == pytest.approx(0.12)
+        assert chunk.mark == pytest.approx(clock[0])
+        # The next layers are charged from the end of the decode steps.
+        clock[0] += 0.02
+        s._yield_to_decode(chunk)
+        assert s.batch_generator.next_generated.call_count == 3
+        assert s._decode_time_owed_s == pytest.approx(0.01)
+
+    def test_a_small_debt_waits_for_more_layers(self, clock):
+        s = self._scheduler(clock)
+        chunk = _ChunkYield(mark=clock[0] - 0.02)
+        s._yield_to_decode(chunk)
+        assert s.batch_generator.next_generated.call_count == 0
+        assert s._decode_time_owed_s == pytest.approx(0.01)
+        # A step is known to take 100 ms: it runs once half of that is owed.
+        chunk.step_s = 0.1
+        clock[0] += 0.06
+        s._yield_to_decode(chunk)
+        assert s.batch_generator.next_generated.call_count == 0
+        clock[0] += 0.03
+        s._yield_to_decode(chunk)
+        assert s.batch_generator.next_generated.call_count == 2
+        assert s._decode_time_owed_s == 0.0
+
+    def test_the_remainder_of_a_yielding_chunk_keeps_the_gate_open(self, clock):
+        s = self._scheduler(clock)
+        s._yield_to_decode(_ChunkYield(mark=clock[0] - 0.2))
+        assert s._yield_step_s == pytest.approx(0.04)
+        # Less than one decode step is owed: the next chunk repays it inside.
+        s._decode_time_owed_s = 0.03
+        assert s._prefill_gate_open()
+        s._decode_time_owed_s = 0.05
+        assert not s._prefill_gate_open()
+        # Without the hook any debt closes the gate.
+        s._yields_in_prefill = False
+        s._decode_time_owed_s = 0.001
+        assert not s._prefill_gate_open()
+
+    def test_a_waiting_request_goes_ahead_of_every_chunk(self, clock):
+        s = self._scheduler(clock)
+        s.prefilling.append(MagicMock())
+        s.waiting.append(MagicMock())
+        order = []
+        s.batch_generator.next_generated.side_effect = lambda: iter([])
+        with (
+            patch.object(
+                s, "_advance_chunked_prefills", lambda *a, **k: order.append("chunk")
+            ),
+            patch.object(
+                s, "_schedule_waiting", lambda: order.append("admit") or ([], [])
+            ),
+        ):
+            s.step()
+            s.step()
+        assert order == ["admit", "chunk", "admit", "chunk"]
+        # Without the hook the two take turns at going first.
+        s._yields_in_prefill = False
+        order.clear()
+        with (
+            patch.object(
+                s, "_advance_chunked_prefills", lambda *a, **k: order.append("chunk")
+            ),
+            patch.object(
+                s, "_schedule_waiting", lambda: order.append("admit") or ([], [])
+            ),
+        ):
+            s.step()
+            s.step()
+        assert order == ["chunk", "admit", "admit", "chunk"]
+
+    def test_queued_tokens_leave_with_their_cycle(self, clock):
+        s = self._scheduler(clock)
+        left = [True, True, False]
+        chunk = _ChunkYield(mark=clock[0] - 0.06)
+        with patch("omlx.scheduler.mtp_tokens_queued", lambda generator: left.pop(0)):
+            s._yield_to_decode(chunk)
+        # One step repays the 30 ms; two more only empty the queue.
+        assert s.batch_generator.next_generated.call_count == 3
+
+    def test_outputs_wait_for_the_step_without_a_sink(self, clock):
+        s = self._scheduler(clock)
+        s._process_batch_responses = MagicMock(return_value=(["out"], {"r1"}))
+        s._cleanup_finished = MagicMock()
+        s._yield_to_decode(_ChunkYield(mark=clock[0] - 0.06))
+        s._cleanup_finished.assert_not_called()
+        output = SchedulerOutput()
+        s._settle_yielded_decode(output)
+        assert output.outputs == ["out"] and output.has_work
+        assert output.finished_request_ids == {"r1"}
+        s._cleanup_finished.assert_called_once_with({"r1"})
+        s._settle_yielded_decode(SchedulerOutput())
+        s._cleanup_finished.assert_called_once()
+
+    def test_a_refusing_sink_leaves_outputs_for_the_step(self, clock):
+        s = self._scheduler(clock)
+        s._mid_step_output_sink = MagicMock(return_value=False)
+        s._yield_to_decode(_ChunkYield(mark=clock[0] - 0.06))
+        assert s._yielded_outputs == ["out@100.04"]
+
+    def test_a_decode_error_surfaces_after_the_chunk(self, clock):
+        s = self._scheduler(clock)
+        s.batch_generator.next_generated.side_effect = ValueError("broken cache")
+        chunk = _ChunkYield(mark=clock[0] - 0.06)
+        s._yield_to_decode(chunk)
+        clock[0] += 1.0
+        s._yield_to_decode(chunk)
+        assert s.batch_generator.next_generated.call_count == 1
+        with pytest.raises(ValueError, match="broken cache"):
+            s._settle_yielded_decode(SchedulerOutput())
+        s._settle_yielded_decode(SchedulerOutput())
 
 
 class TestConcurrentPrioritySetting:

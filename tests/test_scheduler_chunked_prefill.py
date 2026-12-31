@@ -1880,6 +1880,39 @@ def test_a_kept_pool_is_dropped_before_a_chunk_is_cut():
     evict.assert_not_called()
 
 
+def test_two_chunks_that_decodes_step_inside_split_a_block_evenly():
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=_RecordingModel("mistral_large5"),
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=8192, chunked_prefill=True, paged_cache_block_size=0
+        ),
+    )
+    scheduler.running = {"decoding": MagicMock()}
+    scheduler.batch_generator = MagicMock()
+    state = _make_prefill_state(
+        scheduler, _make_request("long", n_tokens=20001), n_remaining=20000
+    )
+    state.boundary_enabled, state.block_size = True, 8192
+
+    def plan_from_block_start(cap):
+        state.tokens_processed = 8192
+        with patch.object(scheduler, "_contended_prefill_cap", return_value=cap):
+            return scheduler._plan_prefill_chunk(state, guarded=False).tokens
+
+    with patch("omlx.scheduler._sync_and_clear_cache"):
+        assert plan_from_block_start(4416) == 4096
+        # Three forwards keep the cap, so the rate it is measured on can grow.
+        assert plan_from_block_start(3264) == 3264
+        # A step size off the 64-token grid is not a contended cap.
+        assert plan_from_block_start(1000) == 1000
+        # Without the hook a chunk stalls decodes, so it stays at the cap.
+        scheduler._yields_in_prefill = False
+        assert plan_from_block_start(4416) == 4416
+
+
 # ---------------------------------------------------------------------------
 # Packed prefill
 # ---------------------------------------------------------------------------
