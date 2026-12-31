@@ -94,6 +94,35 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(settings["turboquant_kv_enabled"]?.value as? Bool, true)
     }
 
+    func testMtpDepthOptionsFormatLocalizedTokensTemplate() throws {
+        XCTAssertEqual(ModelSettingsScreenVM.mtpDepthOptions.map(\.0), ["", "3", "4", "5", "6", "7", "8"])
+
+        let englishBundle = try XCTUnwrap(Bundle(url: XCTUnwrap(Bundle.main.url(forResource: "en", withExtension: "lproj"))))
+        let template = NSLocalizedString("settings.acceleration.mtp.depth.option",
+                                         bundle: englishBundle, value: "%lld tokens", comment: "")
+        XCTAssertEqual(template, "%lld tokens")
+
+        for depth in 3...8 {
+            let label = ModelSettingsScreenVM.mtpDepthLabel(format: template, depth: depth)
+            XCTAssertEqual(label, "\(depth) tokens")
+            XCTAssertTrue(label.contains("\(depth)"))
+        }
+    }
+
+    func testMtpDepthOptionCatalogKeepsPlaceholderAcrossLocales() throws {
+        for language in ["en", "de", "it", "ru", "zh-Hans", "ja", "ko", "zh-Hant"] {
+            let bundle = try XCTUnwrap(Bundle(url: XCTUnwrap(Bundle.main.url(forResource: language, withExtension: "lproj"))))
+            let template = NSLocalizedString("settings.acceleration.mtp.depth.option",
+                                             bundle: bundle, value: "__missing__", comment: "")
+            XCTAssertNotEqual(template, "__missing__", language)
+            XCTAssertNotEqual(template, "settings.acceleration.mtp.depth.option", language)
+            XCTAssertTrue(template.contains("%lld"), language)
+            let label = ModelSettingsScreenVM.mtpDepthLabel(format: template, depth: 5)
+            XCTAssertFalse(label.contains("%lld"), language)
+            XCTAssertTrue(label.contains("5"), language)
+        }
+    }
+
     func testLightningMtpAdaptiveMaxDepthInWorkingProfile() throws {
         let vm = ModelSettingsScreenVM()
         vm.mtpEnabled = true

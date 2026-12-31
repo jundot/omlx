@@ -167,11 +167,16 @@ final class ModelSettingsScreenVM {
         let adaptive = String(localized: "settings.acceleration.mtp.depth.adaptive",
                               defaultValue: "Model default",
                               comment: "Lightning MTP depth option that keeps the model's own default maximum")
+        let format = String(localized: "settings.acceleration.mtp.depth.option",
+                            defaultValue: "%lld tokens",
+                            comment: "Lightning MTP depth option; placeholder is the maximum draft token count")
         return [("", adaptive)] + (3...8).map { depth in
-            ("\(depth)", String(localized: "settings.acceleration.mtp.depth.option",
-                                defaultValue: "\(depth) tokens",
-                                comment: "Lightning MTP depth option; placeholder is the maximum draft token count"))
+            ("\(depth)", mtpDepthLabel(format: format, depth: depth))
         }
+    }
+
+    static func mtpDepthLabel(format: String, depth: Int) -> String {
+        String(format: format, Int64(depth))
     }
 
     /// `config_model_type` values that surface IndexCache in the HTML
