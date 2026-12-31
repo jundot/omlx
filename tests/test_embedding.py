@@ -58,6 +58,10 @@ from omlx.engine.vlm import _patch_video_processor_bug
 from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import detect_model_type
 from omlx.model_settings import ModelSettings
+from omlx.models.base_model import (
+    ENCODER_BATCH_TOKEN_BUDGET,
+    token_budget_batches,
+)
 from omlx.models.embedding import EmbeddingOutput, MLXEmbeddingModel
 from omlx.models.jina_omni_embedding import JinaOmniModel
 from omlx.models.ministral3_embedding import Model as Ministral3Embedding
@@ -714,9 +718,8 @@ class TestEmbeddingCompileFallback:
         model._is_compiled = False
         model._compiled_embed = None
         model.model = MagicMock()
-        model.processor = MagicMock(spec=["encode"])
-        model.processor.encode.side_effect = lambda text, add_special_tokens: (
-            text.split()
+        model.processor = SimpleNamespace(
+            encode=lambda text, add_special_tokens: SimpleNamespace(ids=text.split())
         )
 
         mock_outputs = MagicMock(spec=[])
@@ -2049,13 +2052,118 @@ class TestNativeEmbeddingLoading:
 
             model.model = recording_forward
             with patch("omlx.models.embedding.ENCODER_BATCH_TOKEN_BUDGET", 48):
-                batched = model.embed(texts, max_length=64)
+                batched = model.embed(texts, max_length=512)
 
         assert len(shapes) == 3
         assert all(batch * width <= 48 for batch, width in shapes)
         for got, single in zip(batched.embeddings, singles):
             assert got == pytest.approx(single.embeddings[0], abs=1e-5)
         assert batched.total_tokens == sum(single.total_tokens for single in singles)
+
+    def test_token_budget_batches_splits_outliers_and_keeps_uniform(self):
+        budget = ENCODER_BATCH_TOKEN_BUDGET
+        assert token_budget_batches([320, 379, 623, 8192], budget) == [
+            [0, 1, 2],
+            [3],
+        ]
+        assert token_budget_batches([1500] * 8 + [2900], budget) == [
+            list(range(8)),
+            [8],
+        ]
+        assert len(token_budget_batches([400 + i * 23 for i in range(16)], budget)) == 1
+        assert token_budget_batches([8, 12, 24], budget) == [[0, 1, 2]]
+        assert token_budget_batches([50000], budget) == [[0]]
+        assert token_budget_batches([0, 2000], budget) == [[0, 1]]
+        assert token_budget_batches([0] * 14 + [500, 2000], budget) == [
+            list(range(15)),
+            [15],
+        ]
+
+        skewed = [8192, 320, 50, 2000, 623, 379, 100, 100]
+        batches = token_budget_batches(skewed, budget)
+        assert sorted(i for b in batches for i in b) == list(range(len(skewed)))
+        assert all(
+            len(b) * max(skewed[i] for i in b) <= budget
+            for b in batches
+            if len(b) > 1
+        )
+
+    def test_embed_splits_skewed_batch_within_token_budget(self):
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model._using_native = True
+        model._is_compiled = False
+        model._pooling_mode = "mean"
+        model.processor = self.MockNativeTokenizer(vocab_size=128)
+
+        shapes = []
+
+        def fake_model(input_ids, attention_mask):
+            shapes.append(input_ids.shape)
+            lengths = attention_mask.sum(axis=1, keepdims=True).astype(mx.float32)
+            # Encode each row's unpadded length and a constant so vectors stay
+            # distinct after L2 normalization.
+            row_vec = mx.concatenate([lengths, mx.ones_like(lengths)], axis=1)
+            hidden = mx.broadcast_to(
+                row_vec[:, None, :], (input_ids.shape[0], input_ids.shape[1], 2)
+            )
+            return SimpleNamespace(last_hidden_state=hidden)
+
+        model.model = fake_model
+        # MockNativeTokenizer adds BOS and EOS, so lengths are [8192, 320, 623, 379]
+        # and 4 * 8192 == 32768 == ENCODER_BATCH_TOKEN_BUDGET.
+        texts = ["w " * 8190, "x " * 318, "y " * 621, "z " * 377]
+        singles = [model.embed([text], max_length=8192) for text in texts]
+        shapes.clear()
+
+        batched = model.embed(texts, max_length=8192)
+
+        assert shapes == [(3, 623), (1, 8192)]
+        for got, single in zip(batched.embeddings, singles):
+            assert got == pytest.approx(single.embeddings[0], abs=1e-5)
+        assert batched.total_tokens == 8192 + 320 + 623 + 379
+
+    def test_embed_empty_string_with_long_text_keeps_non_empty_batch(self):
+        class NoSpecialTokensTokenizer:
+            def __call__(
+                self,
+                texts,
+                *,
+                padding=True,
+                truncation=True,
+                max_length=512,
+                return_tensors="np",
+            ):
+                del truncation, return_tensors
+                encoded = [[5] * min(len(text.split()), max_length) for text in texts]
+                width = max(len(ids) for ids in encoded) if padding and encoded else 0
+                return {
+                    "input_ids": [ids + [0] * (width - len(ids)) for ids in encoded],
+                    "attention_mask": [
+                        [1] * len(ids) + [0] * (width - len(ids)) for ids in encoded
+                    ],
+                }
+
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model._using_native = True
+        model._is_compiled = False
+        model._pooling_mode = "lasttoken"
+        model.processor = NoSpecialTokensTokenizer()
+        shapes = []
+
+        def fake_model(input_ids, attention_mask):
+            shapes.append(input_ids.shape)
+            hidden = mx.ones((input_ids.shape[0], input_ids.shape[1], 2))
+            return SimpleNamespace(last_hidden_state=hidden)
+
+        model.model = fake_model
+        output = model.embed(["", "w " * 2000], max_length=8192)
+
+        assert shapes == [(2, 2000)]
+        assert len(output.embeddings) == 2
+        assert all(math.isfinite(v) for row in output.embeddings for v in row)
+        assert output.total_tokens == 2000
 
 
 class TestGetEmbeddingMaxLength:

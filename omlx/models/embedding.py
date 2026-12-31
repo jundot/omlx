@@ -31,6 +31,7 @@ from ..patches.modernbert_attention import patch_modernbert_attention
 from ..utils.image import _decode_input_audio_data, load_image, validate_image_data_uri
 from ..utils.video import _decode_video_frames
 from .base_model import (
+    ENCODER_BATCH_LAUNCH_OVERHEAD_TOKENS,
     ENCODER_BATCH_TOKEN_BUDGET,
     check_media_input_length,
     last_token_pool,
@@ -1168,7 +1169,10 @@ class MLXEmbeddingModel:
         elif (
             not uses_custom_embedding_inputs
             and 1 < len(input_texts) == len(normalized_inputs)
-            and len(input_texts) * max_length > ENCODER_BATCH_TOKEN_BUDGET
+            and (
+                not truncation
+                or len(input_texts) * max_length > ENCODER_BATCH_LAUNCH_OVERHEAD_TOKENS
+            )
         ):
             lengths = self._text_token_lengths(
                 processor, input_texts, max_length, truncation

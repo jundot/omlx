@@ -124,6 +124,52 @@ class TestXLMRobertaReranker:
         assert len(shapes) == 3
         assert all(batch * width <= 12 for batch, width in shapes)
 
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    def test_seq_classification_splits_outlier_within_token_budget(self, tmp_path):
+        class PairTokenizer:
+            def __call__(self, queries, documents, max_length, truncation):
+                del queries, truncation
+                return {
+                    "input_ids": [
+                        [5] * min(len(doc.split()), max_length) for doc in documents
+                    ]
+                }
+
+            def pad(self, encoded, return_tensors):
+                del return_tensors
+                rows = encoded["input_ids"]
+                width = max(len(row) for row in rows)
+                return {
+                    "input_ids": np.array(
+                        [row + [0] * (width - len(row)) for row in rows]
+                    ),
+                    "attention_mask": np.array(
+                        [[1] * len(row) + [0] * (width - len(row)) for row in rows]
+                    ),
+                }
+
+        shapes = []
+
+        def fake_model(input_ids, attention_mask):
+            shapes.append(input_ids.shape)
+            outputs = MagicMock(spec=[])
+            outputs.pooler_output = attention_mask.sum(axis=1, keepdims=True).astype(
+                mx.float32
+            )
+            return outputs
+
+        model = MLXRerankerModel(str(tmp_path))
+        model.processor = PairTokenizer()
+        model.model = fake_model
+        docs = ["w " * 8192, "a " * 320, "b " * 623, "c " * 379]
+
+        result = model._rerank_seq_classification("query", docs, max_length=8192)
+
+        assert shapes == [(3, 623), (1, 8192)]
+        assert result.scores == [8192.0, 320.0, 623.0, 379.0]
+        assert result.indices == [0, 2, 3, 1]
+        assert result.total_tokens == 8192 + 320 + 623 + 379
+
 
 class TestCausalLMReranker:
     """Tests for CausalLM reranker (e.g., Qwen3-Reranker) functionality."""
