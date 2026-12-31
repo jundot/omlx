@@ -141,7 +141,7 @@ private struct ExternalEnginesSection: View {
                               defaultValue: "KV Cache Precision",
                               comment: "Row label for the Splash KV cache format"),
                 sublabel: String(localized: "integrations.splash.kv_format.sub",
-                                 defaultValue: "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. q4_gs32_zpf16 holds more again on Muse Glimmer alone, the KV that model was trained with; its sliding windows stay bf16. Needs Splash 1.8.0 or later (q4: 1.9.3 or later).",
+                                 defaultValue: "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. Needs Splash 1.8.0 or later. q4_gs32_zpf16 stores Muse Glimmer's trained 4-bit KV (its sliding windows stay bf16), which takes more memory than int8; prefer it for fidelity, int8 for capacity. Needs Splash 1.9.3 or later.",
                                  comment: "Sublabel for the Splash KV cache format")) {
                 Popup(selection: vm.bind($vm.splashKvFormat, save: {
                     Task { await vm.save(.splashKvFormat, client: client) }
