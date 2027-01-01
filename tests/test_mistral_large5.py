@@ -2445,7 +2445,46 @@ def test_gdp_single_token_decode_compile_matches_eager(
         for a, b in zip(actual, reference):
             assert a.shape == b.shape and a.dtype == b.dtype
             assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
-    assert compiled == 4
+    assert compiled == 2
+
+
+@needs_metal
+def test_staged_moe_layers_match_one_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mx.random.seed(31)
+    lm = Model(_tiny_config(pattern="M-MME*E")).language_model
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    mx.eval(lm.parameters())
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    block = mx.array([[21, 29, 37]], dtype=mx.int32)
+
+    def run():
+        cache = lm.make_cache()
+        out = [lm(prefix, cache=cache).logits]
+        verify = lm(block, cache=cache, return_hidden=True)
+        out += [verify.logits, verify.hidden_states]
+        out += [lm(mx.array([[41]], dtype=mx.int32), cache=cache).logits]
+        out += [
+            value
+            for _, value in tree_flatten([verify.gdn_states, [c.state for c in cache]])
+            if isinstance(value, mx.array)
+        ]
+        mx.eval(out)
+        return out
+
+    with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
+        staged = run()
+    moe_layers = sum(layer.spec.is_moe for layer in lm.model.layers)
+    assert moe_layers == 2 and handed.call_count == 4 * moe_layers * 3
+
+    monkeypatch.setattr(mx, "async_eval", lambda *_, **__: None)
+    whole = run()
+    assert len(staged) == len(whole)
+    for a, b in zip(staged, whole):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
 
 
 @needs_metal
