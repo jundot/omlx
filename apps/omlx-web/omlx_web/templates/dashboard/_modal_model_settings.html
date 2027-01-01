@@ -861,7 +861,6 @@
                                                x-model.number="modelSettings.moe_expert_offload_resident_percent"
                                                @input="onMoeExpertOffloadResidentPercent()"
                                                @blur="onMoeExpertOffloadResidentBlur()"
-                                               :class="moeExpertOffloadResidentInvalid() && modelSettings.moe_expert_offload_resident_touched ? 'border-red-200 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                class="field w-24">
                                         <span class="text-sm font-medium text-neutral-500">%</span>
 <span class="text-xs text-neutral-500">{{ t('modal.model_settings.moe_expert_offload_resident_range') }}</span>

@@ -29,6 +29,7 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 | Pick one of a few | `segmented`, `segmented--sm`; `segmented__item`, `segmented__item--active`. The same control draws the sub-tabs, and `segmented--menus` is its pill form for the navbar |
 | Turn on or off | `<button role="switch" class="switch" :aria-checked="...">`. State comes from `aria-checked`; `switch--danger` opens a security risk |
 | Pick from many, or type | `field`, `field--sm` on `input`, `select`, `textarea` |
+| Mark a wrong value | `aria-invalid` on the `field`, with the reason in red below it |
 | Set an amount | `<input type="range" class="slider">` |
 | Pick one per list | `radio` with `aria-checked` |
 | Open a list of actions | `menu`, `menu__item`, `menu__item--active`, `menu__item--danger`; `menu--hover` on a menu that opens on hover, so the pointer can cross the gap to it |

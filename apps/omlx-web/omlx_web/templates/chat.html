@@ -6055,9 +6055,12 @@
             return;
         }
         // Open upward when the menu would be clipped by the bottom of the scrolling list.
-        const list = this.$refs.chatList;
-        this.chatMenuUp = !!list && button.getBoundingClientRect().bottom + 80 > list.getBoundingClientRect().bottom;
+        this.chatMenuUp = false;
         this.chatMenuId = chatId;
+        this.$nextTick(() => {
+            const menu = button.parentElement.querySelector('.menu').getBoundingClientRect();
+            this.chatMenuUp = menu.bottom > this.$refs.chatList.getBoundingClientRect().bottom;
+        });
     },
 
     saveRenamedChat(chatId) {

@@ -149,11 +149,12 @@
         background-color: var(--bg-primary);
         transition: border-color var(--motion);
     }
-    .field:hover:not(:disabled) { border-color: var(--text-tertiary); }
+    .field:hover:where(:not(:disabled)) { border-color: var(--text-tertiary); }
     .field--sm { height: 1.75rem; min-height: 1.75rem; padding-inline: 0.5rem; font-size: 0.75rem; line-height: 1rem; }
     :where(textarea).field { height: auto; padding-block: 0.5rem; }
     .field:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: 0 0 0 1px var(--focus-ring-color); }
-
+    .field[aria-invalid="true"] { border-color: var(--text-danger); }
+    .field[aria-invalid="true"]:focus { box-shadow: 0 0 0 1px var(--text-danger); }
 
     .console {
         display: block;
