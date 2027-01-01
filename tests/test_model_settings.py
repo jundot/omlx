@@ -1258,3 +1258,31 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+def test_save_preserves_records_that_failed_to_load(tmp_path):
+    """A record that fails to load must survive the next save of another model."""
+    poisoned = {"max_concurrent_requests": 0, "temperature": 0.7}
+    settings_file = tmp_path / "model_settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "version": SETTINGS_VERSION,
+                "models": {
+                    "model-a": {"temperature": 0.5},
+                    "model-b": poisoned,
+                },
+            }
+        )
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert set(manager._settings) == {"model-a"}
+
+    updated = manager.get_settings("model-a")
+    updated.temperature = 0.9
+    manager.set_settings("model-a", updated)
+
+    saved = json.loads(settings_file.read_text())
+    assert saved["models"]["model-a"]["temperature"] == 0.9
+    assert saved["models"]["model-b"] == poisoned

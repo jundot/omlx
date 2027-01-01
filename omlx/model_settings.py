@@ -898,6 +898,7 @@ class ModelSettingsManager:
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
+        self._unloaded: dict[str, dict[str, Any]] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
 
@@ -1027,6 +1028,7 @@ class ModelSettingsManager:
 
         If the file doesn't exist or is invalid, starts with empty settings.
         """
+        self._unloaded = {}
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
             self._settings = {}
@@ -1050,6 +1052,7 @@ class ModelSettingsManager:
             dflash_ui_values = isinstance(version, int) and version < 4
 
             for model_id, model_data in models_data.items():
+                raw_record = copy.deepcopy(model_data)
                 model_data = rename_legacy_fields(model_data)
                 if ui_default_depth:
                     _drop_ui_default_mtp_depth(model_data)
@@ -1094,6 +1097,7 @@ class ModelSettingsManager:
                     logger.warning(
                         f"Failed to load settings for model '{model_id}': {e}"
                     )
+                    self._unloaded[model_id] = raw_record
 
             logger.info(f"Loaded settings for {len(self._settings)} models")
 
@@ -1111,14 +1115,21 @@ class ModelSettingsManager:
         """
         if settings is None:
             settings = self._settings
+        self._unloaded = {
+            model_id: raw
+            for model_id, raw in self._unloaded.items()
+            if model_id not in settings
+        }
+        models = dict(self._unloaded)
+        models.update(
+            {model_id: value.to_dict() for model_id, value in settings.items()}
+        )
         data = {
             "version": SETTINGS_VERSION,
-            "models": {
-                model_id: value.to_dict() for model_id, value in settings.items()
-            },
+            "models": models,
         }
         self._write_settings_file(data)
-        logger.debug(f"Saved settings for {len(settings)} models")
+        logger.debug(f"Saved settings for {len(models)} models")
 
     def _write_settings_file(self, data: dict) -> None:
         """Replace the settings file with ``data`` atomically."""
