@@ -1976,6 +1976,7 @@ class TestEnginePoolAsync:
         self, pool_with_mock_engines, engine_type, draft_status
     ):
         pool = pool_with_mock_engines
+        pool._scheduler_config.max_num_seqs = 8
         entry = pool.get_entry("model-a")
         entry.engine_type = engine_type
         entry.model_type = "vlm" if engine_type == "vlm" else "llm"
