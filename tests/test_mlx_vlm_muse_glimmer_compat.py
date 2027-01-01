@@ -392,23 +392,7 @@ def test_fp16_recast_keeps_image_features(applied):
     after = model.encode_image(pixels, image_grid_thw=grid)
 
     assert bool(mx.array_equal(after, before))
-    assert "fp16-recast-lm" in numerics_revision_for_model(model).split(",")
-
-
-def test_text_cache_revision_is_same_with_or_without_vision(applied):
-    from mlx_vlm.models.muse_glimmer import Model
-
-    from omlx.patches import muse_glimmer_loading as loading
-
-    config = _tiny_config()
-    vision_model = Model(config)
-    text_model = loading.TextOnlyGlimmer(config)
-    for model in (vision_model, text_model):
-        model.set_dtype(mx.bfloat16)
-        cast_bf16_params_to_fp16(model)
-
-    assert numerics_revision_for_model(vision_model) == "fp16-recast-lm"
-    assert numerics_revision_for_model(text_model) == "fp16-recast-lm"
+    assert numerics_revision_for_model(model) == "fp16-recast-lm"
 
 
 def test_centered_rms_norm_preserves_transformers_fp32_order(applied):

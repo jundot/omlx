@@ -3612,8 +3612,6 @@ class VLMBatchedEngine(BaseEngine):
         )
         if isinstance(processor, GlimmerVideoProcessor):
             sampling += ":glimmer:" + processor.cache_key
-        if self.model_type == "muse_glimmer":
-            sampling += ":glimmer-position-ij-1"
         return hashlib.sha256(
             f"video:{sampling}:{','.join(video_hashes)}".encode()
         ).hexdigest()
@@ -4695,12 +4693,6 @@ class VLMBatchedEngine(BaseEngine):
             # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
             # A new image key keeps those cached blocks from being restored.
             cumulative_hashes = [f"{h}:mrope-hw" for h in cumulative_hashes]
-        elif model_type == "muse_glimmer":
-            # oMLX swaps the position grid axes of non-square images, so the
-            # image key carries that revision without touching text cache.
-            cumulative_hashes = [
-                f"{h}:glimmer-position-ij-1" for h in cumulative_hashes
-            ]
 
         # Normalize audio to numpy float32 arrays expected by processor.
         # Request-facing string paths are rejected before this point; remaining
