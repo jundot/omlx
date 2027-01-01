@@ -499,8 +499,24 @@ class MLXEmbeddingModel:
             for wf in weight_files:
                 weights.update(mx.load(str(wf)))
 
-            weights = model_instance.sanitize(weights)
             quantization = config_dict.get("quantization")
+            quantization_config = config_dict.get("quantization_config")
+            scaled_nvfp4 = False
+            if quantization is None and isinstance(quantization_config, dict):
+                # compressed-tensors NVFP4 checkpoints (e.g. NVIDIA
+                # Nemotron-3.5-Embed-*-NVFP4) store packed FP4 weights plus
+                # FP8 block scales and a per-tensor global scale. Transform
+                # them into the MLX nvfp4 layout before sanitizing keys.
+                from mlx_vlm.quantization.checkpoint import transform_quantized_weights
+
+                weights, transformed_quantization = transform_quantized_weights(
+                    weights, quantization_config
+                )
+                if transformed_quantization is not None:
+                    quantization = transformed_quantization
+                    scaled_nvfp4 = quantization.get("mode") == "nvfp4"
+
+            weights = model_instance.sanitize(weights)
             if isinstance(quantization, dict):
                 nn.quantize(
                     model_instance,
@@ -510,6 +526,12 @@ class MLXEmbeddingModel:
                     class_predicate=lambda p, m: hasattr(m, "to_quantized")
                     and f"{p}.scales" in weights,
                 )
+                if scaled_nvfp4:
+                    from mlx_vlm.quantization.nvfp4 import (
+                        replace_scaled_quantized_linears,
+                    )
+
+                    replace_scaled_quantized_linears(model_instance, weights)
             self._validate_native_weights(model_instance, weights)
             model_instance.load_weights(list(weights.items()), strict=False)
             mx.eval(model_instance.parameters())
