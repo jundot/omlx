@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from .model_settings import ModelSettingsManager
 
 import mlx.core as mx
+from mlx_lm.utils import maybe_set_recommended_wired_limit
 
 from . import gguf
 from .engine import BaseEngine, BatchedEngine
@@ -4859,6 +4860,8 @@ class EnginePool:
             early_helper = hasattr(
                 type(engine), "prefill_helper"
             ) and self._start_prefill_helper_early(entry, model_settings)
+            if effective_type in ("batched", "vlm"):
+                maybe_set_recommended_wired_limit()
             try:
                 await self._start_engine(engine)
                 if isinstance(engine, SplashEngine):
