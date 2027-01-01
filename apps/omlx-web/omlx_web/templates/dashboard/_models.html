@@ -23,7 +23,7 @@
 
                         <!-- Local Models Section -->
                         <div class="card overflow-hidden">
-                            <div class="card__head">
+                            <div class="card__head flex-wrap">
                                 <div class="flex items-center gap-3">
                                     <i data-lucide="hard-drive" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="eyebrow">{{ t('models.manager.local_models') }}</span>
@@ -425,7 +425,7 @@
                         <!-- Model List Section (Trending / Popular / Search Results) -->
                         <div class="card overflow-hidden mb-6">
                             <div class="card__head flex-wrap">
-                                <div class="flex items-center gap-3">
+                                <div class="flex flex-wrap items-center gap-3">
                                     <i data-lucide="star" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="eyebrow">{{ t('models.browse.section_label') }}</span>
                                     <span x-show="globalSettings.system.total_memory" x-cloak
@@ -990,7 +990,7 @@
                                     <!-- MS Model List Section (Recommended / Search Results) -->
                                     <div class="card overflow-hidden mb-6">
                                         <div class="card__head flex-wrap">
-                                            <div class="flex items-center gap-3">
+                                            <div class="flex flex-wrap items-center gap-3">
                                                 <i data-lucide="star" class="w-4 h-4 text-neutral-500"></i>
                                                 <span class="eyebrow">{{ t('models.browse.section_label') }}</span>
                                                 <span x-show="globalSettings.system.total_memory" x-cloak
@@ -1852,9 +1852,9 @@
                                         <!-- Completed: HF repo link -->
                                         <div x-show="task.status === 'completed' && task.repo_url" x-cloak class="mt-2">
                                             <a :href="task.repo_url" target="_blank" rel="noopener noreferrer"
-                                               class="text-link text-xs whitespace-nowrap flex items-center gap-1">
+                                               class="text-link text-xs flex items-center gap-1">
                                                 <i data-lucide="external-link" class="w-3 h-3"></i>
-                                                <span x-text="task.repo_url"></span>
+                                                <span class="min-w-0 break-all" x-text="task.repo_url"></span>
                                             </a>
                                         </div>
                                     </div>

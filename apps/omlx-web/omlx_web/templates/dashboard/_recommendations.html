@@ -278,7 +278,7 @@
                                         <p class="text-xs text-neutral-500 mt-1"
                                            x-text="window.t('models.recommend.unlock.wired.body').replace('{percent}', recMetalPercent())"></p>
                                         <div class="mt-3 flex items-center gap-2 min-w-0">
-                                            <code class="px-2.5 py-1 rounded-lg bg-neutral-900 text-white text-xs truncate" x-text="recWiredCommand()"></code>
+                                            <code class="px-2.5 py-1 rounded-lg bg-neutral-900 text-white text-xs break-all" x-text="recWiredCommand()"></code>
                                             <button type="button" @click="copyWiredLimitCommand(recWiredCommand())"
                                                     class="icon-btn"
                                                     :class="wiredLimitCopied ? 'text-green-700' : ''"

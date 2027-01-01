@@ -55,5 +55,5 @@
         else show(el);
     });
     document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
-    document.addEventListener('scroll', hide, { capture: true, passive: true });
+    document.addEventListener('scroll', event => { if (event.target.contains(owner)) hide(); }, { capture: true, passive: true });
 })();

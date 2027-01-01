@@ -36,7 +36,7 @@
     }
     .btn svg,
     .btn .spinner { width: 1rem; height: 1rem; }
-    .btn:hover { color: var(--text-primary); background-color: var(--hover-fill); }
+    .btn:where(:hover) { color: var(--text-primary); background-color: var(--hover-fill); }
     .btn--sm {
         gap: 0.375rem;
         height: 1.75rem;
@@ -77,8 +77,7 @@
     .icon-btn--xs { width: 1rem; height: 1rem; border-radius: 0.25rem; }
     .icon-btn--xs svg { width: 0.75rem; height: 0.75rem; }
     .icon-btn--quiet { color: rgb(var(--text-scale-300)); }
-    .icon-btn:hover,
-    .icon-btn[aria-expanded="true"] { color: var(--text-primary); background-color: var(--hover-fill); }
+    .icon-btn:where(:hover, [aria-expanded="true"]) { color: var(--text-primary); background-color: var(--hover-fill); }
     .btn[aria-expanded="true"] { color: var(--text-primary); background-color: var(--bg-tertiary); }
     .icon-btn--active { color: var(--text-primary); background-color: var(--bg-tertiary); }
     .icon-btn--corner { border-radius: 9999px; background-color: var(--bg-primary); box-shadow: 0 0 0 1px var(--border-normal); }
@@ -88,7 +87,8 @@
     .icon-btn--danger:hover { color: var(--text-danger); background-color: var(--bg-danger-hover); }
 
     :is(.btn, .icon-btn, .switch, .field):disabled { opacity: 0.5; cursor: not-allowed; }
-    :is(.btn, .model-status, .icon-btn, .switch, .menu__item, .segmented__item, .text-link, .hint, .radio, .option, .disclosure):focus-visible {
+    :is(.btn, .model-status, .icon-btn, .switch, .menu__item, .segmented__item, .text-link, .hint, .radio, .option, .disclosure):focus-visible,
+    label.btn:has(:focus-visible) {
         outline: 2px solid var(--focus-ring-color);
         outline-offset: 2px;
     }
@@ -154,8 +154,6 @@
     :where(textarea).field { height: auto; padding-block: 0.5rem; }
     .field:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: 0 0 0 1px var(--focus-ring-color); }
 
-    .field[type="number"] { appearance: textfield; }
-    .field[type="number"]::-webkit-inner-spin-button { display: none; }
 
     .console {
         display: block;
@@ -251,6 +249,7 @@
     .option--active,
     .option--active:hover { border-color: var(--btn-primary); background-color: var(--bg-tertiary); }
     .option--tile { flex-direction: column; gap: 0.5rem; padding: 0.5rem 0.25rem; border-color: transparent; }
+    .option--tile.option--active { border-color: var(--border-normal); }
     .option:disabled { opacity: 0.5; cursor: not-allowed; }
 
     .spinner {
@@ -356,7 +355,7 @@
     }
     button.card__head:hover { background-color: var(--bg-tertiary); }
     .card__head > :first-child { min-width: 0; }
-    .card__head .eyebrow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    :where(.card__head) .eyebrow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
     @media (min-width: 640px) {
         .card__head { padding-inline: 1.5rem; }
     }
@@ -430,6 +429,7 @@
         color: var(--text-tertiary);
         cursor: help;
         transition: color var(--motion);
+        pointer-events: auto;
     }
     .hint svg { width: 0.875rem; height: 0.875rem; }
     .hint:hover { color: var(--text-primary); }

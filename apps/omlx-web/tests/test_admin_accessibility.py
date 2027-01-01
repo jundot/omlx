@@ -230,6 +230,7 @@ def test_state_classes_win_over_the_resting_variant():
         source.index(f".btn--{name} {{") for name in ("secondary", "primary", "danger")
     ]
     assert order == sorted(order)
+    assert not re.findall(r"^    \.(?:btn|icon-btn):hover", source, re.MULTILINE)
 
 
 def test_hover_menus_bridge_the_gap_to_their_button():

@@ -120,14 +120,14 @@
         <div x-show="wizardState() === 'error'" x-cloak
              class="mb-6 rounded-xl border border-red-200 bg-red-50 overflow-hidden"
              data-cluster-state="error" data-cluster-error>
-            <div class="flex items-start gap-3 px-4 py-3 text-sm text-red-600">
+            <div class="flex items-start gap-3 px-4 py-3 text-sm text-red-700">
                 <i data-lucide="circle-alert" class="w-4 h-4 mt-0.5 flex-shrink-0"></i>
                 <div class="min-w-0 flex-1">
                     <div class="font-semibold">{{ t('cluster.error.title') }}</div>
-                    <div class="text-xs text-red-600 mt-1">
+                    <div class="text-xs text-red-700 mt-1">
                         {{ t('cluster.error.detail') }}
                     </div>
-                    <div class="text-xs font-mono text-red-600 mt-2 break-all" x-text="devicesError"></div>
+                    <div class="text-xs font-mono text-red-700 mt-2 break-all" x-text="devicesError"></div>
                     <div class="flex flex-wrap gap-2 mt-3">
                         <button type="button" @click="retryConnection()"
                                 class="btn btn--sm btn--secondary">
@@ -790,15 +790,15 @@
                                             <template x-for="device in splitDevices().filter((peer) => checks.probes[peer.node_id]?.ok === false)" :key="device.node_id">
                                                 <form class="mt-4"
                                                       @submit.prevent="saveSSHUser(device)" data-cluster-ssh-user>
-                                                    <div class="flex items-center gap-1"><label class="block text-xs font-medium text-neutral-900">
-                                                        {{ t('cluster.device.ssh_user') }}
+                                                    <label class="block text-xs font-medium text-neutral-900">
+                                                        <span class="flex items-center gap-1">{{ t('cluster.device.ssh_user') }}{{ ui.hint(t('cluster.device.ssh_user_help')) }}</span>
                                                         <input type="text" autocomplete="off" autocapitalize="none" spellcheck="false"
                                                                :value="sshUserDrafts[device.node_id] ?? device.ssh_user ?? ''"
                                                                @input="sshUserDrafts[device.node_id] = $event.target.value"
                                                                pattern="[A-Za-z_][A-Za-z0-9_.\-]{0,63}" maxlength="64"
                                                                :disabled="sshUserSaving[device.node_id] || checks.running || planLoading"
                                                                class="field field--sm mt-1 w-full">
-                                                    </label>{{ ui.hint(t('cluster.device.ssh_user_help')) }}</div>
+                                                    </label>
                                                     <button type="submit" :disabled="sshUserSaving[device.node_id] || checks.running || planLoading"
                                                             class="btn btn--sm btn--secondary mt-2">
                                                         {{ t('cluster.device.ssh_user_save') }}
@@ -867,7 +867,7 @@
                              x-text="modelsError || window.t('cluster.plan.no_models')"></div>
                         <template x-for="model in filteredModels()" :key="model.model_path">
                             <button type="button" @click="selectModel(model)"
-                                    class="menu__item justify-between"
+                                    class="menu__item justify-between h-auto py-2.5"
                                     :class="selectedModelPath === model.model_path ? 'bg-neutral-50' : ''">
                                 <span class="min-w-0">
                                     <span class="block text-xs font-semibold text-neutral-900 truncate"

@@ -46,7 +46,7 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 - Explanations go behind `ui.hint`. The surface keeps labels, values, warnings, errors and empty states. A finger cannot open a tooltip inside a button, so text that only a button explains stays visible.
 - Only the navbar and the section list stay in place while a page scrolls. The sub-tabs scroll away, and switching to another screen starts it at the top.
 - A control that shows text is named by that text. `aria-label` is only for controls with an icon alone.
-- A state class such as `btn--primary` comes after the resting variant in `input.css`, so it wins when both are present.
+- A state class such as `btn--primary` comes after the resting variant in `input.css`, so it wins when both are present. The base hover rules sit in `:where()`, so a state color such as `text-green-700` stays while the pointer is on the button.
 - Only running text wraps. Buttons, tabs, labels, badges and table heads stay on one line (an app name under its tile may take two); a tab row slides when it does not fit, and `ui.segmented` keeps the selected tab in view.
 - Every control answers hover and `:focus-visible`. Small controls get a 44px target on touch.
 - Color means state: green running or done, blue working, amber attention, red failed or destructive. Parameters and capabilities are neutral.
