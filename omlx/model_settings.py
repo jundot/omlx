@@ -1052,12 +1052,12 @@ class ModelSettingsManager:
             dflash_ui_values = isinstance(version, int) and version < 4
 
             for model_id, model_data in models_data.items():
-                raw_record = copy.deepcopy(model_data)
                 model_data = rename_legacy_fields(model_data)
                 if ui_default_depth:
                     _drop_ui_default_mtp_depth(model_data)
                 if dflash_ui_values:
                     _drop_dflash_ui_values(model_data)
+                record = model_data
                 # Settings saved before the vlm_mtp exclusivity rule may
                 # combine vlm_mtp_enabled with processor-backed settings;
                 # __post_init__ would raise and the except below would drop
@@ -1097,7 +1097,7 @@ class ModelSettingsManager:
                     logger.warning(
                         f"Failed to load settings for model '{model_id}': {e}"
                     )
-                    self._unloaded[model_id] = raw_record
+                    self._unloaded[model_id] = record
 
             logger.info(f"Loaded settings for {len(self._settings)} models")
 
@@ -1108,28 +1108,28 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self, settings: dict[str, ModelSettings] | None = None) -> None:
+    def _save(
+        self,
+        settings: dict[str, ModelSettings] | None = None,
+        unloaded: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         """Save settings to the JSON file.
 
         Must be called while holding the lock.
         """
         if settings is None:
             settings = self._settings
-        self._unloaded = {
-            model_id: raw
-            for model_id, raw in self._unloaded.items()
-            if model_id not in settings
-        }
-        models = dict(self._unloaded)
-        models.update(
-            {model_id: value.to_dict() for model_id, value in settings.items()}
-        )
+        if unloaded is None:
+            unloaded = self._unloaded
+        models = {model_id: value.to_dict() for model_id, value in settings.items()}
+        for model_id, record in unloaded.items():
+            models.setdefault(model_id, record)
         data = {
             "version": SETTINGS_VERSION,
             "models": models,
         }
         self._write_settings_file(data)
-        logger.debug(f"Saved settings for {len(models)} models")
+        logger.debug(f"Saved settings for {len(settings)} models")
 
     def _write_settings_file(self, data: dict) -> None:
         """Replace the settings file with ``data`` atomically."""
@@ -1254,14 +1254,20 @@ class ModelSettingsManager:
         with self._lock:
             updated = self._settings.copy()
             updated[model_id] = ModelSettings.from_dict(settings.to_dict())
+            unloaded = self._unloaded
             if settings.is_default:
                 for mid, current in self._settings.items():
                     if mid != model_id and current.is_default:
                         updated[mid] = copy.copy(current)
                         updated[mid].is_default = False
+                unloaded = {
+                    mid: {k: v for k, v in record.items() if k != "is_default"}
+                    for mid, record in unloaded.items()
+                }
 
-            self._save(updated)
+            self._save(updated, unloaded)
             self._settings = updated
+            self._unloaded = unloaded
             logger.info(f"Updated settings for model '{model_id}'")
 
     def delete_settings(self, model_id: str) -> bool:
@@ -1278,8 +1284,9 @@ class ModelSettingsManager:
         """
         with self._lock:
             removed = False
-            if model_id in self._settings:
-                del self._settings[model_id]
+            if model_id in self._settings or model_id in self._unloaded:
+                self._settings.pop(model_id, None)
+                self._unloaded.pop(model_id, None)
                 self._save()
                 removed = True
             if model_id in self._profiles:
