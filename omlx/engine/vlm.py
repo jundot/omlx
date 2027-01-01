@@ -611,6 +611,7 @@ _IMAGE_LIMIT_NAMES = (
     "min_pixels",
     "max_pixels",
     "max_soft_tokens",
+    "min_image_tokens",
     "max_image_tokens",
 )
 
@@ -3603,7 +3604,6 @@ class VLMBatchedEngine(BaseEngine):
         return prompt, image_message_ranges, formatted_messages, template_target
 
     def _image_cache_keys(self, image_hashes: list[str]) -> list[str]:
-        """Add the processor's size limits, which decide how an image is encoded."""
         image_processor = getattr(self._processor, "image_processor", None)
         limits = [
             f"{name}={value}"

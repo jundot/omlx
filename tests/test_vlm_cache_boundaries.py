@@ -21,12 +21,12 @@ def prepare_case(
     spans=None,
     counts=(1, 1),
     model_type="qwen3_5",
-    min_pixels=None,
+    **image_limits,
 ):
     engine = VLMBatchedEngine(model_name="boundary-test")
     engine._processor = MagicMock()
     engine._processor.image_processor.merge_size = 2
-    engine._processor.image_processor.min_pixels = min_pixels
+    engine._processor.image_processor.configure_mock(**image_limits)
     engine._processor.image_token_id = 99
     engine._processor.image_break_token_id = 98
     engine._processor.apply_chat_template.side_effect = lambda messages, **kwargs: str(
@@ -231,18 +231,17 @@ def test_qwen4_exp_image_keys_skip_kv_without_hw_mrope():
     assert reused_tokens(tokens, old, ranges, old_hash, whole_hash) == 4
 
 
-def test_image_keys_follow_the_processor_size_limits():
-    """Blocks inside an image hold the same tokens at any size, so only the key
-    can tell a small encoding from a large one."""
+@pytest.mark.parametrize("limit", ["min_pixels", "min_image_tokens"])
+def test_image_keys_follow_the_processor_size_limits(limit):
     full = [1] * 4 + [99] * 4 + [2] * 8
 
-    def prepare(min_pixels):
+    def prepare(value):
         result, _, _ = prepare_case(
             full,
             {1: [7] * 100},
             counts=(1,),
             grid=[[1, 4, 4]],
-            min_pixels=min_pixels,
+            **{limit: value},
         )
         return result[5], result[3]
 
