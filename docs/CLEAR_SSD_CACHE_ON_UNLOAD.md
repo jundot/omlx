@@ -31,14 +31,11 @@ omlx serve --model-dir ~/models
 
 ### 3. 配置文件
 
-在 `~/.omlx/settings.json` 中添加：
+在 `~/.omlx/settings.json` 的 `cache` 段添加：
 
 ```json
 {
-  "paged_ssd_cache": {
-    "enabled": true,
-    "cache_dir": "~/.omlx/cache",
-    "max_size": "100GB",
+  "cache": {
     "clear_on_unload": true
   }
 }
@@ -122,18 +119,17 @@ async def benchmark_with_auto_clear():
         "mlx-community/Mistral-7B-Instruct",
     ]
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:8001") as client:
         for model in models:
             print(f"测试模型: {model}")
 
-            # 加载模型（通过 API）
-            await client.post("/api/load", json={"model": model})
+            # 加载模型（通过 admin API）
+            await client.post(f"/admin/api/models/{model}/load")
 
-            # 运行基准测试
-            await run_benchmark(model)
+            # 运行基准测试（此处省略：调用 /v1/chat/completions 计量）
 
             # 卸载模型
-            await client.post("/api/unload", json={"model": model})
+            await client.post(f"/admin/api/models/{model}/unload")
 
             # SSD cache 会自动清理（如果启用了 --paged-ssd-cache-clear-on-unload）
             print(f"完成测试: {model}")

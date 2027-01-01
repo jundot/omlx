@@ -130,21 +130,21 @@ uv.lock
 tq_batch_memory.md
 
 # User local configurations and tools
-MEMORY/
-benchmark_qwen35.py
-config/
-scripts/check_omlx_model.sh
-scripts/client.py
-scripts/quick_test.sh
-scripts/test_connection.sh
+/MEMORY/
+/benchmark_qwen35.py
+/config/
+/scripts/check_omlx_model.sh
+/scripts/client.py
+/scripts/quick_test.sh
+/scripts/test_connection.sh
 
 # Graphify output directory
-graphify-out/
+/graphify-out/
 
 # User-specific configuration files
-.graphify_python
-GITHUB_ISSUE_TEMPLATE.md
-hfd.sh
+/.graphify_python
+/GITHUB_ISSUE_TEMPLATE.md
+/hfd.sh
 
 # Local working notes and session tooling — never part of a PR
 .audit/
