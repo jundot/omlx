@@ -80,7 +80,9 @@ def test_syntax_colours_contrast_with_the_code_background(mode):
 
 
 SCALES = {
-    r"text-(?:\[.*|caption|xs|sm|base|lg|xl|\dxl)": r"text-(?:caption|xs|sm|base|lg|2xl)",
+    r"text-(?:\[.*|caption|xs|sm|base|lg|xl|\dxl|display)": (
+        r"text-(?:caption|xs|sm|base|lg|2xl|display)"
+    ),
     r"font-(?:thin|extralight|light|normal|medium|semibold|bold|extrabold|black)": (
         r"font-(?:normal|medium|semibold)"
     ),

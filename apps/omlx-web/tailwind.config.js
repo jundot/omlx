@@ -14,6 +14,7 @@ module.exports = {
       // The caption step below text-xs (see docs/web-ui-design.md).
       fontSize: {
         caption: ['10px', '1rem'],
+        display: ['32px', '40px'],
       },
       fontFamily: {
         sans: ['Inter', 'system-ui', 'sans-serif'],

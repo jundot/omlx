@@ -6,7 +6,7 @@ One job, one component. One property, one short scale. This book covers every pa
 
 | Property | Steps | Notes |
 |---|---|---|
-| Type | 10/16, 12/16, 14/20, 16/24, 18/28, 24/32 px | `text-caption` `text-xs` `text-sm` `text-base` `text-lg` `text-2xl`. Line heights sit on a 4px grid, so no `leading-*`. 16px is for markdown headings and touch input |
+| Type | 10/16, 12/16, 14/20, 16/24, 18/28, 24/32, 32/40 px | `text-caption` `text-xs` `text-sm` `text-base` `text-lg` `text-2xl` `text-display`. `text-display` is only for the Serving Stats figures, from `lg`. Line heights sit on a 4px grid, so no `leading-*`. 16px is for markdown headings and touch input |
 | Weight | 400, 500, 600 | Body, controls and labels, headings |
 | Tracking | 0, `tight` from 18px, `wider` on uppercase | |
 | Text color | `neutral-900`, `neutral-600`, `neutral-500` | Primary, secondary, tertiary. Chat uses `text-fg`, `-secondary`, `-tertiary` |
