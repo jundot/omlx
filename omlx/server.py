@@ -6136,8 +6136,9 @@ async def create_chat_completion(
             tool_markup_residue = count_tool_markup_residue(cleaned_text)
             if tool_markup_residue:
                 logger.warning(
-                    "Tool markup residue in content: count=%d, finish_reason=%s "
-                    "(likely degraded long-context turn)",
+                    "Tool markup residue in content: model=%s, count=%d, "
+                    "finish_reason=%s (likely degraded long-context turn)",
+                    resolved_model or request.model,
                     tool_markup_residue,
                     finish_reason,
                 )
@@ -8115,8 +8116,9 @@ async def stream_chat_completion(
         tool_markup_residue = count_tool_markup_residue(cleaned_text)
         if tool_markup_residue:
             logger.warning(
-                "Tool markup residue in content: count=%d, finish_reason=%s "
-                "(likely degraded long-context turn)",
+                "Tool markup residue in content: model=%s, count=%d, "
+                "finish_reason=%s (likely degraded long-context turn)",
+                resolved_model or request.model,
                 tool_markup_residue,
                 finish_reason,
             )

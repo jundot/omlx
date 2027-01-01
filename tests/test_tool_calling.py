@@ -5546,15 +5546,6 @@ def test_think_tags_in_ambiguous_calls_stay_reasoning(
     assert [json.loads(c.function.arguments)["content"] for c in calls] == contents
 
 
-def test_template_grammar_reasoning_tolerates_unprepared_prompt():
-    from omlx.server import _template_grammar_reasoning
-
-    assert _template_grammar_reasoning(SimpleNamespace(model_type="qwen3"), None) == (
-        None,
-        None,
-    )
-
-
 @pytest.mark.parametrize(
     "before,value,after",
     [

@@ -2594,3 +2594,12 @@ class TestListGrammarParsers:
         by_value = {p["value"]: p for p in data}
         assert by_value["qwen"]["models"] == ["Qwen3"]
         assert by_value["harmony"]["models"] == ["gpt-oss"]
+
+
+def test_template_grammar_reasoning_tolerates_unprepared_prompt():
+    from omlx.server import _template_grammar_reasoning
+
+    assert _template_grammar_reasoning(SimpleNamespace(model_type="qwen3"), None) == (
+        None,
+        None,
+    )
