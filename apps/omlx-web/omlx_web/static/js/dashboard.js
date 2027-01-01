@@ -6551,6 +6551,7 @@
                     ane_aligned_prompt: 'bench.upload_skipped.reason_ane_aligned_prompt',
                     custom_generation_length: 'bench.upload_skipped.reason_custom_generation_length',
                     lora_adapter: 'bench.upload_skipped.reason_lora_adapter',
+                    cluster: 'bench.upload_skipped.reason_cluster',
                 };
                 return window.t(keys[reason] || 'bench.upload_skipped.reason_default');
             },
