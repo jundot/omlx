@@ -1220,12 +1220,14 @@ def _join_scheduler(monkeypatch, *, bank, running, incoming, profile=None):
     scheduler._prefill_memory_guard = True
     scheduler.batch_generator = MagicMock()
     scheduler.batch_generator._generation_batch.prompt_cache = [bank]
+    scheduler.batch_generator._generation_batch.uids = [41]
     scheduler.batch_generator.insert.return_value = [42]
     scheduler._ensure_batch_generator = MagicMock()
     scheduler._build_sampler_and_processors = MagicMock(return_value=(None, []))
     scheduler._build_state_machine = MagicMock(return_value=None)
     scheduler._do_external_prefill = MagicMock(return_value=([], [8]))
-    _add(scheduler, "running", running)
+    peer = _add(scheduler, "running", running)
+    peer.batch_uid = 41
     scheduler.running["running"] = scheduler.waiting.popleft()
     alone = scheduler._admission_estimate(
         num_prompt_tokens=incoming, cached_tokens=0, current=0
@@ -1339,3 +1341,39 @@ def test_join_width_padding_admits_two_short_requests(monkeypatch):
     )
 
     assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
+
+
+def test_join_width_waits_for_an_unallocated_packed_prefill(monkeypatch):
+    scheduler = _make_scheduler()
+    scheduler.config.chunked_prefill = True
+    scheduler.config.prefill_step_size = 256
+    scheduler._decode_fairness = False
+    scheduler._prefill_memory_guard = True
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._packed_min_row_tokens = 1
+    scheduler.batch_generator = MagicMock()
+    scheduler.batch_generator._generation_batch.prompt_cache = []
+    scheduler.batch_generator._generation_batch.uids = []
+    cell_bytes = scheduler.memory_monitor.estimate_prompt_kv_bytes(1)
+    scheduler._memory_hard_limit_bytes = int(70_000 * cell_bytes)
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(scheduler_mod, "get_phys_footprint", lambda: 0)
+    monkeypatch.setattr(scheduler_mod, "make_prompt_cache", lambda model: [KVCache()])
+    monkeypatch.setattr(
+        scheduler, "_admission_transient_bound", lambda *args, **kwargs: 1_000 * cell_bytes
+    )
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: True)
+    first = _add(scheduler, "first", 40_000)
+    second = _add(scheduler, "second", 20_000)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [first]
+    assert list(scheduler.waiting) == [second]
+    assert scheduler._prefill_states["first"].tokens_processed == 0
+
+    scheduler.abort_request("first")
+    scheduler._process_pending_aborts()
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [second]
+    assert list(scheduler.waiting) == []

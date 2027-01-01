@@ -1925,6 +1925,17 @@ def _reserved_spare_bytes(caches: Any, tokens: int | None = None) -> int:
     return spare
 
 
+def _prefill_cache_cells(state: _PrefillState) -> int:
+    return min(
+        (
+            c.keys.shape[2] if c.keys is not None else 0
+            for c in _iter_leaf_caches(state.cache)
+            if type(c) in _STEP_GROWN_KV_CACHE_TYPES
+        ),
+        default=state.base_size + state.tokens_processed,
+    )
+
+
 # Holds the restored TurboQuant cache on the dense layer that replaces it
 # during a long suffix prefill.
 _RESTORED_TQ_PREFIX_ATTR = "_omlx_restored_turboquant_prefix"
@@ -14297,17 +14308,28 @@ class Scheduler:
 
     def _join_growth_bytes(self, prompt_tokens: int) -> int:
         # vlm_mtp rows decode outside the batch.
-        lengths = [
-            r.num_tokens
-            for r in (*self.running.values(), *self.prefilling)
+        running = [
+            r
+            for r in self.running.values()
             if r.batch_uid not in self._vlm_mtp_active
         ]
+        lengths = [r.num_tokens for r in (*running, *self.prefilling)]
         if not lengths:
             return 0
+        generation = self.batch_generator._generation_batch
+        banked = sum(r.num_tokens for r in running if r.batch_uid in generation.uids)
+        unbanked = sum(
+            r.num_tokens - 1 for r in running if r.batch_uid not in generation.uids
+        ) + sum(
+            _prefill_cache_cells(self._prefill_states[r.request_id])
+            for r in self.prefilling
+        )
         cells = join_growth_cells(
-            _iter_leaf_caches(self.batch_generator._generation_batch.prompt_cache),
+            _iter_leaf_caches(generation.prompt_cache),
             lengths,
             prompt_tokens,
+            banked_cells=banked,
+            unbanked_cells=unbanked,
         )
         # Batch padding does not grow a sliding-window layer past its window.
         return int(self.memory_monitor.estimate_prompt_kv_bytes(cells, chunk_tokens=1))

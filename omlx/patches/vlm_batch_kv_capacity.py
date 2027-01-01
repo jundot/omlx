@@ -87,14 +87,22 @@ def _join_capacity(width: int, step: int) -> int:
     return _ladder_capacity(width + step, step, _BANK_FRACTION)
 
 
-def join_growth_cells(caches, lengths: list[int], joining: int) -> int:
+def join_growth_cells(
+    caches,
+    lengths: list[int],
+    joining: int,
+    *,
+    banked_cells: int,
+    unbanked_cells: int,
+) -> int:
     """Return the KV cells a ``joining``-token row adds to the batch beyond its own.
 
     ``caches`` are the decoding batch's layer caches and ``lengths`` the token
-    counts of the admitted rows, which may not have reached that batch yet.
+    projected token counts of the admitted rows. Only resident cells are
+    credited: the decoding bank's capacity (or ``banked_cells`` without a
+    managed bank), plus ``unbanked_cells`` held outside that bank.
     """
     rows, width = len(lengths) + 1, max(joining, *lengths)
-    held = sum(lengths)
     bank = next(
         (
             c
@@ -109,9 +117,9 @@ def join_growth_cells(caches, lengths: list[int], joining: int) -> int:
         if rows <= bank_rows and width <= capacity:
             return 0
         rows = max(rows, bank_rows)
-        held = max(held, bank_rows * capacity)
+        banked_cells = bank_rows * capacity
     cells = rows * _join_capacity(width, LMBatchKVCache.step)
-    return max(0, cells - held - joining)
+    return max(0, cells - banked_cells - unbanked_cells - joining)
 
 
 class _CapacityMethods:
