@@ -8,9 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .. import qwen35_verify_qmm, row_exact_gemv
-from ..mlx_lm_mtp.draft_scan import DRAFT_SCAN_GROUP as DRAFT_SCAN_GROUP
-from ..mlx_lm_mtp.draft_scan import draft_scan as draft_scan
-from ..mlx_lm_mtp.draft_scan import draft_scan_rows as draft_scan_rows
+from ..mlx_lm_mtp.draft_scan import draft_scan
 
 _WIDE_READ_RMS_SOURCE = """
     // Grid: (256, N, 1), threadgroup: (256, 1, 1)

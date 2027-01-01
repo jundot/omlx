@@ -2035,8 +2035,6 @@ def _sample_draft_sparse(sampler, logits, top_k: int):
     return token, ids.reshape(-1).astype(mx.int32), logq
 
 
-# Draft chains scan each step's vocabulary with a 1-bit GS128 copy of the
-# lm_head and rescore only its best candidates with the exact weights.
 _COARSE_GREEDY_CANDIDATES = 128
 _COARSE_SAMPLED_CANDIDATES = 256
 _COARSE_SAMPLE_WIDTH = 64

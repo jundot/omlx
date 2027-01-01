@@ -207,24 +207,17 @@ def draft(batch, jobs):
     mx.async_eval(result)
     owner.head = _HeadCache(states, cache, 0 if head_clone else depth - 1)
     elapsed = (time.perf_counter() - started) * 1000 / len(states)
-    vocab = bg._head_vocab(coarse.lang.lm_head) if coarse is not None else 0
     for index, state in enumerate(states):
         state.hist_offset += sizes[index]
         state.drafts = result[index]
-        if coarse is not None:
-            state.draft_lps = []
-            state.draft_accept_lps = (
-                []
-                if greedy
-                else bg.SparseDraftQ(
-                    mx.stack(row_sparse_ids[index]),
-                    mx.stack(row_accept_lps[index]),
-                    vocab,
-                )
+        state.draft_lps = [lp[index] for lp in probabilities]
+        state.draft_accept_lps = [lp[index] for lp in acceptance]
+        if row_sparse_ids[index]:
+            state.draft_accept_lps = bg.SparseDraftQ(
+                mx.stack(row_sparse_ids[index]),
+                mx.stack(row_accept_lps[index]),
+                bg._head_vocab(coarse.lang.lm_head),
             )
-        else:
-            state.draft_lps = [lp[index] for lp in probabilities]
-            state.draft_accept_lps = [lp[index] for lp in acceptance]
         state.stats.mtp_head_ms += elapsed
         # The authoritative cache is owner.head until flush restores rows.
         state.mtp_cache = None

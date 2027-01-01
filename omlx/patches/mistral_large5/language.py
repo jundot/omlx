@@ -14,6 +14,7 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
+from ..mlx_lm_mtp.draft_scan import draft_scan_rows
 from ..moe_verify_gather import ExpertReads
 from ..qwen35_verify_sdpa_split import ChainKVCache
 from . import kv_affine8
@@ -25,7 +26,6 @@ from .kernels import (
     affine_q4_decode_head,
     decode_exact_linear,
     draft_candidate_head,
-    draft_scan_rows,
     wide_read2_rms_norm,
 )
 from .moe import (
