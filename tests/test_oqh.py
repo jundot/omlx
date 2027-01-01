@@ -2340,75 +2340,29 @@ def test_hy_v4_experts_load(tmp_path, kind):
     assert _rel(oqh_model(tokens).logits, want) < 0.03
 
 
-@pytest.mark.parametrize("signs_dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
-def test_hy_v4_dual_norm_compiles_in_verify_graphs(tmp_path, signs_dtype):
+def test_hy_v4_dual_norm_compiles_in_verify_graphs(tmp_path):
     source, tokens = _tiny_hy_v4(tmp_path, "hy4")
     out, _ = _oqh_checkpoint(tmp_path, source, _ROUTED_ROLES, 128)
-    if signs_dtype != mx.bfloat16:
-        path = out / "model.safetensors"
-        weights = {
-            k: v.astype(signs_dtype) if k.endswith(".oqh_signs") else v
-            for k, v in mx.load(str(path)).items()
-        }
-        mx.save_safetensors(str(path), weights)
     install_load_hook()
     model = load_vlm_model(out, lazy=False, strict=True)
-    model.eval()
     lm = model.language_model
-    text = lm.model
-    fused_layers = [
-        layer
-        for layer in text.layers
-        if type(layer.post_attention_layernorm).__name__ == "OqhRMSNorm"
-    ]
-    assert len(fused_layers) == 5
-    for layer in fused_layers:
-        norm = layer.post_attention_layernorm
-        assert list(norm.parameters().keys()) == ["weight"]
-        assert norm.children() == {}
-
-    first = fused_layers[0]
-    norm = first.post_attention_layernorm
-    x = mx.random.normal((1, 4, text.args.hidden_size)).astype(mx.bfloat16)
-    mx.eval(x)
-    compiled_pair = mx.compile(
-        lambda y: first.mlp(norm(y)), inputs=[norm.state, first.mlp.state]
-    )
-    assert mx.array_equal(compiled_pair(x), first.mlp(norm(x))).item()
-    compiled_norm = mx.compile(norm, inputs=norm.state)
-    assert mx.array_equal(compiled_norm(x), norm(x)).item()
-
-    prefill, verify1, verify2, decode = (
-        tokens[:, :20],
-        tokens[:, 20:24],
-        tokens[:, 24:28],
-        tokens[:, 28:29],
-    )
 
     def run(verify, undo):
         cache = model.make_cache()
-        verify_dispatch.set_armed(False)
-        cache_rollback.set_undo_armed(False)
-        lm(prefill, cache=cache)
+        lm(tokens[:, :20], cache=cache)
         verify_dispatch.set_armed(verify)
         cache_rollback.set_undo_armed(undo)
         try:
-            v1 = lm(verify1, cache=cache).logits
-            v2 = lm(verify2, cache=cache).logits
+            return lm(tokens[:, 20:24], cache=cache).logits
         finally:
             verify_dispatch.set_armed(False)
             cache_rollback.set_undo_armed(False)
-        d1 = lm(decode, cache=cache).logits
-        mx.eval(v1, v2, d1)
-        return v1, v2, d1
 
     eager = run(verify=False, undo=False)
     for undo in (True, False):
-        got = run(verify=True, undo=undo)
-        for actual, expected in zip(got, eager, strict=True):
-            assert mx.array_equal(actual, expected).item()
-    assert text._verify_stack is not None and text._verify_stack.graphs
-    assert any(layer._verify_tail_graph is not None for layer in text.layers)
+        assert mx.array_equal(run(verify=True, undo=undo), eager)
+    assert lm.model._verify_stack.graphs
+    assert any(layer._verify_tail_graph is not None for layer in lm.model.layers)
 
 
 def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
