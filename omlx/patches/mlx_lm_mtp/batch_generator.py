@@ -4441,59 +4441,38 @@ def _retain_head_for_handoff(
     gen_batch: Any,
     state: _MtpState,
     fed_hidden: Any = None,
-    *,
-    fed: bool = False,
     fail_closed: bool = False,
-) -> bool:
-    """Hand a singleton's committed head history and snapshot plan to prompt priming.
-
-    ``fed`` says the handoff fed the last committed token (``fed_hidden`` is
-    that forward's hidden); otherwise the token is still outside the cache.
-    The next activation of this UID resumes the head, and keeps publishing
-    head snapshots at the block boundaries its reply crosses, instead of
-    starting an empty head. With ``fail_closed`` any failure only drops the
-    history.
-    """
+) -> None:
     if not (
         state.chain
         and state.head_history_primed
-        and state.mtp_cache
         and _dspark_host(gen_batch.model) is None
-    ) or (fed and fed_hidden is None):
-        return False
-    try:
-        pending = _head_input(gen_batch.model, fed_hidden[:, -1:]) if fed else None
-        if not state.head_clone:
-            _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
-        return _prompt_priming.retain_parked_head_history(
-            gen_batch.model,
-            state.uid,
-            state.mtp_cache,
-            state.hist_offset,
-            pending,
-            gen_batch.prompt_cache,
-            state.history_target,
-            fail_closed=fail_closed,
-        )
-    except Exception as exc:
-        if not fail_closed:
-            raise
-        logger.debug("MTP head history handoff failed closed: %s", exc)
-        return False
+    ):
+        return
+    if not state.head_clone:
+        _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+    pending = None
+    if fed_hidden is not None:
+        pending = _head_input(gen_batch.model, fed_hidden[:, -1:])
+    _prompt_priming.retain_parked_head_history(
+        gen_batch.model,
+        state.uid,
+        state.mtp_cache,
+        state.hist_offset,
+        pending,
+        gen_batch.prompt_cache,
+        state.history_target,
+        fail_closed=fail_closed,
+    )
 
 
 def _feed_next_main_to_standard(
-    gen_batch: Any,
-    state: _MtpState,
-    retain_head: bool = False,
-    fail_closed: bool = False,
+    gen_batch: Any, state: _MtpState, fail_closed: bool = False
 ) -> bool:
     """Materialize the committed main token and sample its successor.
 
     A failed one-token handoff retries once by rebuilding committed history.
     Only an absent main token returns False; failed recovery stops decoding.
-    ``retain_head`` hands the committed head history to prompt priming;
-    ``fail_closed`` drops it on any failure instead.
     """
     import mlx.core as mx
 
@@ -4515,10 +4494,7 @@ def _feed_next_main_to_standard(
         )
         if drafter is not None:
             drafter.observe(gen_batch.uids, captured)
-        if retain_head:
-            _retain_head_for_handoff(
-                gen_batch, state, hidden, fed=True, fail_closed=fail_closed
-            )
+        _retain_head_for_handoff(gen_batch, state, hidden, fail_closed)
         last = _apply_processors(procs, prev_buf, logits[:, -1, :])
         lp_2d = _logprobs(last)
         next_tok = _ensure_uint32(_resolve_sampler(gen_batch)(lp_2d))
@@ -4550,7 +4526,7 @@ def _park_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     without the MTP loop tax. A later singleton probe creates a fresh depth
     controller; repeated failed probes exponentially extend the cooldown.
     """
-    if not _feed_next_main_to_standard(gen_batch, state, retain_head=True):
+    if not _feed_next_main_to_standard(gen_batch, state):
         return False
     park_state = _mtp_park_state_for_batch(gen_batch)
     if state.reentry_probe and park_state is not None:
@@ -4597,16 +4573,13 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
 
     if len(state.queue) > 1:
         return False
-    # The merged batch resumes this head instead of starting an empty one.
     if len(state.queue) == 1:
         token_id, logprobs_1d, _src = state.queue[0]
         gen_batch._next_tokens = mx.array([int(token_id)], dtype=mx.uint32)
         gen_batch._next_logprobs = [logprobs_1d]
         _clear_rollback(gen_batch.prompt_cache)
         _retain_head_for_handoff(gen_batch, state, fail_closed=True)
-    elif not _feed_next_main_to_standard(
-        gen_batch, state, retain_head=True, fail_closed=True
-    ):
+    elif not _feed_next_main_to_standard(gen_batch, state, fail_closed=True):
         return False
     if state.reentry_probe:
         park_state = _mtp_park_state_for_batch(gen_batch)
