@@ -2375,7 +2375,7 @@ _SAMPLING_NUMBER_RANGES = (
     ("xtc_probability", 0.0, 1.0),
     ("xtc_threshold", 0.0, 0.5),
     ("repetition_penalty", 0.0, None),
-    ("temperature", None, None),
+    ("temperature", 0.0, None),
     ("top_p", None, None),
     ("presence_penalty", None, None),
     ("frequency_penalty", None, None),

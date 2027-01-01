@@ -2108,6 +2108,7 @@ def test_responses_request_sampling_params_reach_the_engine(
         ("/v1/chat/completions", "min_p", 99),
         ("/v1/completions", "min_p", 99),
         ("/v1/completions", "repetition_penalty", -1),
+        ("/v1/completions", "temperature", -0.5),
         ("/v1/responses", "min_p", 99),
         ("/v1/responses", "xtc_probability", 1.5),
         ("/v1/responses", "presence_penalty", "abc"),
