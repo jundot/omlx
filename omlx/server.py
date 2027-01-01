@@ -5745,6 +5745,14 @@ async def create_chat_completion(
             )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
+            elif "response_format" not in merged_ct_kwargs:
+                template_rf = _template_response_format(
+                    engine,
+                    structured_outputs=structured_outputs,
+                    response_format=response_format,
+                )
+                if template_rf is not None:
+                    merged_ct_kwargs["response_format"] = template_rf
 
         # Resolve template defaults before preparing the prompt for reuse.
         _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
@@ -6354,6 +6362,23 @@ def _json_instruction_for_request(
                 "json_schema": {"schema": fmt["json_schema"]},
             }
     return build_json_system_prompt(response_format, tools_available=bool(tools))
+
+
+def _template_response_format(
+    engine: BaseEngine,
+    *,
+    structured_outputs=None,
+    response_format=None,
+) -> dict | None:
+    if getattr(engine, "model_type", None) not in MUSE_GLIMMER_MODEL_TYPES:
+        return None
+    fmt = _build_format_element(structured_outputs, response_format)
+    if fmt is None or fmt.get("type") != "json_schema":
+        return None
+    schema = fmt.get("json_schema")
+    if not isinstance(schema, dict) or not schema:
+        return None
+    return {"type": "json_schema", "json_schema": {"schema": schema}}
 
 
 def _patch_output_format(tag_dict: dict, user_grammar: dict) -> bool:
@@ -9662,6 +9687,13 @@ async def create_response(
                     )
                     if json_instruction:
                         messages = _inject_json_instruction(messages, json_instruction)
+                    elif "response_format" not in merged_ct_kwargs:
+                        template_rf = _template_response_format(
+                            engine,
+                            response_format=rf,
+                        )
+                        if template_rf is not None:
+                            merged_ct_kwargs["response_format"] = template_rf
             else:
                 compiled_grammar = None
 
