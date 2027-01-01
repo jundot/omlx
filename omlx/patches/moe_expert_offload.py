@@ -30,7 +30,9 @@ assertion policy).
 
 from __future__ import annotations
 
+import fcntl
 import json
+import sys
 import logging
 import math
 import os
@@ -92,6 +94,8 @@ _ReadPlan = namedtuple("_ReadPlan", "fd offset nbytes np_dtype mx_view shape")
 # safetensors dtype tag -> (numpy transport dtype, mlx dtype to view as).
 # bf16 has no numpy equivalent, so it travels as raw uint16 and is
 # reinterpreted on the mlx side; everything else converts directly.
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45 if sys.platform == "darwin" else None)
+
 _DTYPES = {
     "BF16": (np.uint16, mx.bfloat16),
     "F16": (np.float16, None),
@@ -175,7 +179,13 @@ class CheckpointExpertStore:
             # Opened once here, read-only and never mutated afterwards: the
             # store is fully populated before any fetch, which is what makes
             # concurrent reads against it safe without a lock.
-            self._fds[shard] = os.open(shard, os.O_RDONLY)
+            fd = os.open(shard, os.O_RDONLY)
+            if _F_RDAHEAD is not None:
+                try:
+                    fcntl.fcntl(fd, _F_RDAHEAD, 0)
+                except OSError:
+                    pass
+            self._fds[shard] = fd
 
     def __del__(self):
         for fd in self._fds.values():
@@ -227,20 +237,52 @@ class CheckpointExpertStore:
     @staticmethod
     def read(plan: _ReadPlan) -> bytes:
         """The plan's raw bytes. Thread-safe: positional reads only."""
-        chunks = []
-        got = 0
-        while got < plan.nbytes:
-            chunk = os.pread(plan.fd, plan.nbytes - got, plan.offset + got)
-            if not chunk:
-                raise OSError(f"short read of {plan.nbytes} bytes at {plan.offset}")
-            chunks.append(chunk)
-            got += len(chunk)
-        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        buf = bytearray(plan.nbytes)
+        CheckpointExpertStore.read_into(plan, memoryview(buf))
+        return bytes(buf)
 
     @staticmethod
-    def to_mx(plan: _ReadPlan, raw: bytes) -> mx.array:
-        """Reinterpret a plan's bytes as its array (host-side, one copy)."""
-        out = mx.array(np.frombuffer(raw, dtype=plan.np_dtype).reshape(plan.shape))
+    def read_into(plan: _ReadPlan, dst: memoryview) -> None:
+        """Read ``plan.nbytes`` directly into ``dst`` without an intermediate buffer."""
+        if len(dst) < plan.nbytes:
+            raise ValueError(
+                f"destination buffer too small: {len(dst)} < {plan.nbytes}"
+            )
+        got = 0
+        has_preadv = hasattr(os, "preadv")
+        while got < plan.nbytes:
+            if has_preadv:
+                n = os.preadv(plan.fd, [dst[got : plan.nbytes]], plan.offset + got)
+            else:
+                chunk = os.pread(plan.fd, plan.nbytes - got, plan.offset + got)
+                if not chunk:
+                    raise EOFError(
+                        f"short read of {plan.nbytes} bytes at {plan.offset}"
+                    )
+                dst[got : got + len(chunk)] = chunk
+                got += len(chunk)
+                continue
+            if n <= 0:
+                raise EOFError(f"short read of {plan.nbytes} bytes at {plan.offset}")
+            got += n
+
+    @staticmethod
+    def read_array(plan: _ReadPlan) -> np.ndarray:
+        """Read ``plan`` directly into a numpy array via ``read_into``."""
+        arr = np.empty(plan.shape, dtype=plan.np_dtype)
+        view = memoryview(arr).cast("B")
+        CheckpointExpertStore.read_into(plan, view[: plan.nbytes])
+        return arr
+
+    @staticmethod
+    def to_mx(plan: _ReadPlan, raw: bytes | np.ndarray) -> mx.array:
+        """Reinterpret a plan's bytes or array as its array (host-side)."""
+        arr = (
+            raw
+            if isinstance(raw, np.ndarray)
+            else np.frombuffer(raw, dtype=plan.np_dtype).reshape(plan.shape)
+        )
+        out = mx.array(arr)
         return out.view(plan.mx_view) if plan.mx_view is not None else out
 
     def fetch_expert(self, name: str, expert: int) -> mx.array:
