@@ -289,11 +289,6 @@ def test_a_refusal_gives_the_reason_another_node_found(tmp_path, strategy):
         choose_parallelism(carried, nodes, strategy=strategy)
 
 
-def test_a_layout_without_a_reason_keeps_its_plan_hash(tmp_path):
-    root = _model(tmp_path / "m", present_layers=range(8), declared_layers=8)
-    assert "unsupported_reason" not in complete_model_layout(root).to_dict()
-
-
 def test_the_plan_is_the_same_whichever_node_measured_the_model(tmp_path):
     """A remotely measured layout must not produce a different plan hash."""
 

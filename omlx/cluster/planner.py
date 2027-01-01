@@ -247,9 +247,9 @@ class ModelLayout:
             "kv_bytes_per_token_per_layer": self.kv_bytes_per_token_per_layer,
             "kv_replicated_across_tp": self.kv_replicated_across_tp,
         }
-        # Omitted when empty so existing plan hashes stay the same.
         if self.unsupported_reason:
             payload["unsupported_reason"] = self.unsupported_reason
+        # Omitted when unrestricted so existing plan hashes stay the same.
         if self.pipeline_stage_starts:
             payload["pipeline_stage_starts"] = list(self.pipeline_stage_starts)
         if self.kv_growth_slot_layers:
