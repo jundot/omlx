@@ -563,7 +563,7 @@ class TestCompatibility:
     @pytest.mark.parametrize(
         "text_config, quantization, match",
         [
-            ({**QWEN38_TEXT, "hidden_size": 4096}, None, "Splash serves"),
+            ({**QWEN38_TEXT, "hidden_size": 4096}, None, "models Splash supports"),
             (None, {"bits": 8, "group_size": 64, "lm_head": {"bits": 8}}, "4-bit"),
         ],
     )
@@ -2784,8 +2784,7 @@ class TestAdminAPI:
                 "id": "transformers",
                 "label": "Transformers",
                 "compatible": False,
-                "reason": "The Transformers engine loads Hugging Face weights, and "
-                "this checkpoint is quantized for MLX",
+                "reason": "Not available for models quantized for MLX",
                 "note": "",
                 "draft_repo": None,
             },

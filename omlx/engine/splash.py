@@ -815,8 +815,7 @@ def _check_model(
         return "failed to read config.json"
     family = splash_family(config)
     if family is None:
-        *others, last = SPLASH_FAMILIES
-        return f"Splash serves {', '.join(others)} and {last} only"
+        return "Available only for models Splash supports"
     text = _text_config(config) or {}
     source = _gguf_source(config)
     minimum = _FAMILY_VERSIONS.get(family)
