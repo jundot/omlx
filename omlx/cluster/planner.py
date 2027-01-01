@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..model_discovery import _VISION_WEIGHT_PREFIXES
+from ..model_settings import LINEAR_ATTENTION_LAYER_TYPES
 from ..oqh import format as oqh_format
 from .node_role import ROLES
 from .performance import ExecutionProfileName, NodePerformanceProfile
@@ -1402,7 +1403,7 @@ def _hybrid_kv_average(per_layer: int, config: dict[str, Any]) -> int:
         and all(isinstance(t, str) for t in layer_types)
     ):
         total = len(layer_types)
-        full = sum(t != "linear_attention" for t in layer_types)
+        full = sum(t not in LINEAR_ATTENTION_LAYER_TYPES for t in layer_types)
     elif isinstance(kda, list):
         full = total - len(kda)
     elif interval > 1:

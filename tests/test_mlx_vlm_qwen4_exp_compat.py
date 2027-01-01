@@ -30,6 +30,7 @@ from omlx.engine.vlm import (
     _strip_vision_config_if_orphaned,
 )
 from omlx.lora_adapters import LoRALinear
+from omlx.oq import _streamed_qwen4_exp_state
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import half_products, live_rows, qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
@@ -153,6 +154,29 @@ def test_qwen4_moe_resolves_to_vendored_qwen4_exp():
         "qwen4_moe", "inspect", "user", num_images=1, skip_image_token=False
     )
     assert message["content"][0]["type"] == "image"
+
+
+def test_agnes_pro_runs_on_the_vendored_qwen4_exp():
+    module, _ = vlm_utils.get_model_and_args({"model_type": "agnes_pro"})
+    assert module.__name__ == "mlx_vlm.models.qwen4_exp"
+    text = vars(_tiny_config().text_config)
+    layer_types = ["agnes_delta_attention", "agnes_global_attention"]
+    raw = {**text, "model_type": "agnes_pro_text", "layer_types": layer_types}
+    layers = module.LanguageModel(module.TextConfig(**raw)).model.layers
+    assert [layer.is_linear for layer in layers] == [True, False]
+    _, masks, _ = _streamed_qwen4_exp_state(
+        {"text_config": raw}, mx.zeros((1, 4), dtype=mx.int32), mx.zeros((1, 4, 32))
+    )
+    assert [mask is None for mask in masks] == [True, False]
+
+
+def test_qwen4_exp_text_layout_with_ngram_constants_keeps_zero_centered_norms():
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    model = qwen4.Model(_tiny_config())
+    params = dict(tree_flatten(model.language_model.parameters()))
+    norm = "model.layers.0.attn_hyper_connection.hc_norm.weight"
+    sanitized = model.sanitize(dict(params))
+    assert mx.array_equal(sanitized[f"language_model.{norm}"], params[norm])
 
 
 class _SegmentTokenizer:
@@ -2243,19 +2267,23 @@ def test_qwen4_sanitize_dequantizes_and_stacks_fp8_experts(tmp_path, mtp_num_exp
         configure_mtp_runtime(tmp_path, enabled=False)
 
 
-@pytest.mark.parametrize("indexed", [True, False])
-def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
+@pytest.mark.parametrize(
+    "indexed, root",
+    [(True, "model.language_model"), (False, "model.language_model"), (True, "model")],
+)
+def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed, root):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
 
     prefix = (
         "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
     )
+    stored = prefix.replace("model.language_model", root)
     tensors = {
-        f"{prefix}.shard_0.weight": mx.arange(16, dtype=mx.float32)
+        f"{stored}.shard_0.weight": mx.arange(16, dtype=mx.float32)
         .reshape(4, 4)
         .astype(mx.bfloat16),
-        f"{prefix}.shard_1.weight": mx.arange(16, 32, dtype=mx.float32)
+        f"{stored}.shard_1.weight": mx.arange(16, 32, dtype=mx.float32)
         .reshape(4, 4)
         .astype(mx.bfloat16),
     }
@@ -2273,7 +2301,7 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
     )
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
     mx.eval(values)
-    expected = mx.stack([tensors[f"{prefix}.shard_0.weight"][1], tensors[f"{prefix}.shard_1.weight"][2]])[None]
+    expected = mx.stack([tensors[f"{stored}.shard_0.weight"][1], tensors[f"{stored}.shard_1.weight"][2]])[None]
     assert mx.array_equal(values, expected).item()
     assert embedding.last_touched_shards == (0, 1)
     assert embedding.rows_read == 2

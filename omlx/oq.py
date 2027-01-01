@@ -82,7 +82,11 @@ from omlx.model_discovery import (
     decision_kind,
     is_unsupported_pplx,
 )
-from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from omlx.model_settings import (
+    LINEAR_ATTENTION_LAYER_TYPES,
+    QWEN4_EXP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
+)
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
 from omlx.patches.bailing_moe_v3_vl import apply_ling_vl_patch, with_nextn_default
 
@@ -11252,7 +11256,7 @@ def _streamed_qwen4_exp_state(config: dict, calib_data, embedded):
     causal_mask = nn.MultiHeadAttention.create_additive_causal_mask(seq_len)
     causal_mask = causal_mask.astype(inputs.dtype)
     layer_masks = [
-        None if layer_type == "linear_attention" else causal_mask
+        None if layer_type in LINEAR_ATTENTION_LAYER_TYPES else causal_mask
         for layer_type in layer_types
     ]
     position_ids = mx.broadcast_to(
