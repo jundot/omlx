@@ -1570,15 +1570,27 @@ async def _apply_model_dirs_runtime(
 
     # Unload all loaded models
     loaded_models = pool.get_loaded_model_ids()
-    for model_id in loaded_models:
+    for completed, model_id in enumerate(loaded_models):
         try:
             await pool._unload_engine(model_id)
         except Exception as e:
             logger.warning(f"Error unloading {model_id}: {e}")
+            message = (
+                f"Failed to unload {model_id}. Completed unloads: {completed}. "
+                "Model directories unchanged. Earlier unloads were not rolled back."
+            )
+            return False, message, InitialSettingsResult([], [])
 
-    # Clear entries
+    # Admissions can add or start an engine while an unload yields.
+    if any(e.engine is not None or e.is_loading for e in pool._entries.values()):
+        message = (
+            "Model pool changed during reload. Model directories unchanged. "
+            "Completed unloads were not rolled back."
+        )
+        return False, message, InitialSettingsResult([], [])
+
+    # Detached engines release their own charges after settlement.
     pool._entries.clear()
-    pool._current_model_memory = 0
 
     # Update downloader model directories
     global _hf_downloader, _ms_downloader, _oq_manager, _hf_uploader
