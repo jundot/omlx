@@ -30,9 +30,16 @@ _MINIMAX_CLOSE_TAG = "</mm:think>"
 _HY3_OPEN_TAG = "<think:opensource>"
 _HY3_CLOSE_TAG = "</think:opensource>"
 
-# Prepended to content recovered from an unclosed thinking block so an
-# interrupted reasoning body is not mistaken for a real answer.
-_UNCLOSED_THINKING_NOTE = "[note: unclosed thinking recovered as the answer]"
+
+class ThinkingSplit(Tuple[str, str]):
+    """``(thinking, content)``; ``recovered`` marks an unclosed block handed over as the answer."""
+
+    recovered: bool
+
+    def __new__(cls, thinking: str, content: str, recovered: bool = False):
+        pair = super().__new__(cls, (thinking, content))
+        pair.recovered = recovered
+        return pair
 
 
 def normalize_think_tags(text: str) -> str:
@@ -218,7 +225,7 @@ def extract_thinking(
     truncated: bool = False,
     start_in_thinking: bool = False,
     leading_only: bool = False,
-) -> Tuple[str, str]:
+) -> ThinkingSplit:
     """Extract thinking and content from complete text.
 
     Handles:
@@ -227,12 +234,11 @@ def extract_thinking(
     - Partial (no open tag): ``reasoning</think>answer`` → ``("reasoning", "answer")``
     - Empty think: ``<think></think>answer`` → ``("", "answer")``
     - Think only: ``<think>reasoning</think>`` → ``("reasoning", "")``
-    - Malformed (open with no close): ``<think>everything...`` →
-      ``("", note + "everything...")`` — recovery for V4-style models that
+    - Malformed (open with no close): ``<think>everything…`` →
+      ``("", "everything…")`` — recovery for V4-style models that
       occasionally skip the ``</think>`` boundary token. Without this
       fallback the entire body would be classified as thinking and the
-      visible answer would be empty. The recovered body is prefixed with
-      ``_UNCLOSED_THINKING_NOTE``.
+      visible answer would be empty.
 
     With ``truncated=True``, unfinished thinking stays in the thinking channel,
     including a block the prompt opened (``start_in_thinking``).
@@ -261,10 +267,11 @@ def extract_thinking(
         leading_only: Only a block at the start of ``text`` is thinking.
 
     Returns:
-        Tuple of (thinking_content, regular_content).
+        ThinkingSplit of (thinking_content, regular_content); ``recovered``
+        is set when an unclosed block was handed over as content.
     """
     if not text:
-        return ("", "")
+        return ThinkingSplit("", "")
 
     text = normalize_think_tags(text)
 
@@ -292,7 +299,7 @@ def extract_thinking(
 
     if thinking_parts:
         thinking = "\n".join(thinking_parts).strip()
-        return (thinking, remaining.strip())
+        return ThinkingSplit(thinking, remaining.strip())
 
     # Handle partial: content before </think> without <think> tag
     if '</think>' in text and '<think>' not in text:
@@ -300,43 +307,41 @@ def extract_thinking(
         if match:
             thinking = match.group(1).strip()
             remaining = text[match.end():].strip()
-            return (thinking, remaining)
+            return ThinkingSplit(thinking, remaining)
 
     # Malformed: <think> opened but never closed. Drop the open tag and
-    # treat the remainder as content so the answer body is not empty, with
-    # a note that it was recovered from an unclosed thinking block.
+    # treat the remainder as content so the answer body is not empty.
     if '<think>' in text and '</think>' not in text:
         idx = text.index('<think>')
         before = text[:idx]
         after = text[idx + _OPEN_LEN:]
         logger.warning("unclosed thinking block recovered as content")
-        return ("", _UNCLOSED_THINKING_NOTE + "\n\n" + (before + after).strip())
+        return ThinkingSplit("", (before + after).strip(), recovered=True)
 
-    return ("", text)
+    return ThinkingSplit("", text)
 
 
 def _extract_leading_thinking(
     text: str, truncated: bool, start_in_thinking: bool
-) -> Tuple[str, str]:
+) -> ThinkingSplit:
     body = text.lstrip()
     if body.startswith(_OPEN_TAG):
         body = body[_OPEN_LEN:]
     elif body.startswith(_CLOSE_TAG):
         # The model skipped thinking and wrote only the close tag, which
         # ThinkingParser drops before the answer too.
-        return ("", body[_CLOSE_LEN:].strip())
+        return ThinkingSplit("", body[_CLOSE_LEN:].strip())
     elif not start_in_thinking:
-        return ("", text)
+        return ThinkingSplit("", text)
     end = body.find(_CLOSE_TAG)
     if end < 0:
         # Unclosed: thinking when cut off by the length limit, otherwise the
-        # same recovery as extract_thinking (the body is the answer, with
-        # the recovery note).
+        # same recovery as extract_thinking (the body is the answer).
         if truncated:
-            return (body.strip(), "")
+            return ThinkingSplit(body.strip(), "")
         logger.warning("unclosed thinking block recovered as content")
-        return ("", _UNCLOSED_THINKING_NOTE + "\n\n" + body.strip())
-    return (body[:end].strip(), body[end + _CLOSE_LEN :].strip())
+        return ThinkingSplit("", body.strip(), recovered=True)
+    return ThinkingSplit(body[:end].strip(), body[end + _CLOSE_LEN :].strip())
 
 
 class ThinkingParser:
@@ -492,16 +497,16 @@ class ThinkingParser:
 
     def finish(
         self, *, truncated: bool = False, has_tool_calls: bool = False
-    ) -> Tuple[str, str]:
+    ) -> ThinkingSplit:
         """Flush any remaining buffered content.
 
         Should be called when the stream is complete to emit any
         buffered characters that were waiting for potential tag completion.
-        Unless truncated or ended by tool calls, recover an unclosed thinking block as content when no answer was emitted, prefixed with ``_UNCLOSED_THINKING_NOTE``.
+        Unless truncated or ended by tool calls, recover an unclosed thinking block as content when no answer was emitted; the split's ``recovered`` marks it.
 
         Returns:
-            Tuple of (thinking_text, content_text) from remaining buffer
-            (plus recovered content if applicable).
+            ThinkingSplit of (thinking_text, content_text) from remaining
+            buffer (plus recovered content if applicable).
         """
         partial = self._buffer
         self._buffer = ""
@@ -509,12 +514,11 @@ class ThinkingParser:
         # Recovery: prompt opened a thinking block (or model echoed
         # ``<think>`` itself), the close tag never arrived, and nothing
         # ever streamed as content. Re-emit the accumulated thinking text
-        # as content so the answer body is not empty, with a note that it
-        # was recovered. The thinking events already streamed live cannot
-        # be retracted, so the client sees the same text twice - once in
-        # the thinking panel, once as the answer. UX trade-off documented
-        # in the chat template plan. A tool-call turn is not empty, so its
-        # reasoning stays in thinking.
+        # as content so the answer body is not empty. The thinking events
+        # already streamed live cannot be retracted, so the client sees
+        # the same text twice — once in the thinking panel, once as the
+        # answer. UX trade-off documented in the chat template plan.
+        # A tool-call turn is not empty, so its reasoning stays in thinking.
         if (
             not truncated
             and not has_tool_calls
@@ -529,18 +533,18 @@ class ThinkingParser:
                 len(recovered),
             )
             self._content_emitted = True
-            return ("", _UNCLOSED_THINKING_NOTE + "\n\n" + recovered)
+            return ThinkingSplit("", recovered, recovered=True)
 
         if not partial:
-            return ("", "")
+            return ThinkingSplit("", "")
 
         # Partial tag never completed — emit it as-is in the current mode.
         if self._in_thinking:
             self._thinking_accumulated.append(partial)
-            return (partial, "")
+            return ThinkingSplit(partial, "")
         else:
             self._content_emitted = True
-            return ("", partial)
+            return ThinkingSplit("", partial)
 
     @staticmethod
     def _could_be_tag(text: str) -> bool:

@@ -1192,7 +1192,13 @@ def apply_history_reasoning_policy(
             continue
         msg.pop("reasoning_content", None)
         content = msg.get("content")
-        if isinstance(content, str) and "<think>" in content:
+        # Only a closed block can be split into reasoning and answer; an
+        # unclosed one is the answer body and stays as it is.
+        if (
+            isinstance(content, str)
+            and "<think>" in content
+            and "</think>" in content
+        ):
             _, stripped = extract_thinking(content)
             msg["content"] = stripped
     return messages

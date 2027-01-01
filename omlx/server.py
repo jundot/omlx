@@ -6055,7 +6055,7 @@ async def create_chat_completion(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
-            thinking_content, regular_content = extract_thinking_outside_calls(
+            thinking_split = extract_thinking_outside_calls(
                 raw_text,
                 engine.tokenizer,
                 tools_for_template,
@@ -6065,6 +6065,8 @@ async def create_chat_completion(
                     engine, messages, chat_kwargs
                 ),
             )
+            thinking_content, regular_content = thinking_split
+            thinking_recovered = thinking_split.recovered
             cleaned_thinking = sanitize_tool_call_markup(
                 thinking_content, engine.tokenizer
             )
@@ -6171,6 +6173,7 @@ async def create_chat_completion(
                         reasoning_tokens=reasoning_token_count,
                     ),
                     tool_markup_residue_count=tool_markup_residue,
+                    thinking_recovery_count=int(thinking_recovered),
                     model_load_duration=(
                         round(model_load_duration, 2)
                         if model_load_duration > 1.0
@@ -7765,12 +7768,15 @@ async def stream_chat_completion(
         await _aclose_async_iterator(engine_stream)
 
     # Flush remaining buffered content from thinking/tool-call parsers
+    thinking_recovered = False
     if stream_content:
-        thinking_delta, content_delta = thinking_parser.finish(
+        final_split = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
+        thinking_delta, content_delta = final_split
+        thinking_recovered = final_split.recovered
         if thinking_delta:
             if thinking_filter:
                 thinking_delta = thinking_filter.feed(thinking_delta)
@@ -8163,6 +8169,7 @@ async def stream_chat_completion(
                         reasoning_tokens=reasoning_token_count,
                     ),
                     tool_markup_residue_count=tool_markup_residue,
+                    thinking_recovery_count=int(thinking_recovered),
                     model_load_duration=(
                         round(model_load_duration, 2)
                         if model_load_duration > 1.0
@@ -8404,11 +8411,12 @@ async def stream_anthropic_messages(
         await _aclose_async_iterator(engine_stream)
 
     # Flush remaining buffered content from thinking parser
-    thinking_delta, content_delta = thinking_parser.finish(
+    final_split = thinking_parser.finish(
         truncated=last_output is not None and last_output.finish_reason == "length",
         has_tool_calls=bool(last_output and last_output.tool_calls)
         or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
+    thinking_delta, content_delta = final_split
     if thinking_delta:
         if thinking_filter:
             thinking_delta = thinking_filter.feed(thinking_delta)
@@ -10523,11 +10531,12 @@ async def stream_responses_api(
 
     # Flush remaining content from parsers
     if stream_content:
-        thinking_delta, content_delta = thinking_parser.finish(
+        final_split = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
+        thinking_delta, content_delta = final_split
         if thinking_delta:
             if thinking_filter:
                 thinking_delta = thinking_filter.feed(thinking_delta)

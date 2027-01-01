@@ -9,11 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from omlx.api.thinking import (
-    _UNCLOSED_THINKING_NOTE,
-    ThinkingParser,
-    extract_thinking,
-)
+from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.cluster.deployment import ClusterDeployment, ClusterHost
 from omlx.cluster.performance import execution_profile
 from omlx.cluster.planner import PipelineAssignment
@@ -1545,10 +1541,7 @@ async def test_distributed_chat_recovers_reasoning_only_reply_as_content():
     finally:
         await engine._client.aclose()
 
-    assert extract_thinking(output.text) == (
-        "",
-        _UNCLOSED_THINKING_NOTE + "\n\nParis is the answer.",
-    )
+    assert extract_thinking(output.text) == ("", "Paris is the answer.")
 
 
 @pytest.mark.asyncio
@@ -1580,4 +1573,4 @@ async def test_distributed_stream_chat_recovers_reasoning_only_reply_as_content(
     parser = ThinkingParser()
     for output in outputs:
         parser.feed(output.new_text)
-    assert parser.finish() == ("", _UNCLOSED_THINKING_NOTE + "\n\nParis is it.")
+    assert parser.finish() == ("", "Paris is it.")

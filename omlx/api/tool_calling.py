@@ -34,6 +34,7 @@ from jsonschema.exceptions import UndefinedTypeCheck
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import (
+    ThinkingSplit,
     extract_thinking,
     leading_thinking_only,
     normalize_think_tags,
@@ -4495,8 +4496,12 @@ def extract_thinking_outside_calls(
     truncated: bool = False,
     start_in_thinking: bool = False,
     leading_only: bool = False,
-) -> tuple[str, str]:
-    """Run ``extract_thinking`` but keep think tags inside tool-call arguments."""
+) -> ThinkingSplit:
+    """Run ``extract_thinking`` but keep think tags inside tool-call arguments.
+
+    ``recovered`` is set when an unclosed thinking block was handed over as
+    content.
+    """
     masked = text
     if not leading_only:
         opened = normalize_think_tags(text).lstrip().startswith("<think>")
@@ -4505,15 +4510,19 @@ def extract_thinking_outside_calls(
         masked = mask_call_think_tags(text, tokenizer, tools, truncated=truncated)
         if _THINK_OPEN_RE.split(masked, 1)[0] != _THINK_OPEN_RE.split(text, 1)[0]:
             masked = "<think></think>" + masked
-    thinking, content = extract_thinking(
+    split = extract_thinking(
         masked,
         truncated=truncated,
         start_in_thinking=start_in_thinking,
         leading_only=leading_only,
     )
     if _MASK_CHAR in text:
-        return thinking, content
-    return thinking.replace(_MASKED_LT, "<"), content.replace(_MASKED_LT, "<")
+        return ThinkingSplit(split[0], split[1], split.recovered)
+    return ThinkingSplit(
+        split[0].replace(_MASKED_LT, "<"),
+        split[1].replace(_MASKED_LT, "<"),
+        split.recovered,
+    )
 
 
 def convert_tools_for_template(

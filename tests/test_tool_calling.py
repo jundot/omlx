@@ -16,7 +16,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from omlx.api.thinking import _UNCLOSED_THINKING_NOTE
 from omlx.api.openai_models import (
     FunctionCall,
     ResponseFormat,
@@ -5557,20 +5556,18 @@ def test_template_grammar_reasoning_tolerates_unprepared_prompt():
 
 
 @pytest.mark.parametrize(
-    "before,value,after,recovered",
+    "before,value,after",
     [
-        ("", "<think></think>", f"{_WRITE_OPEN}<think> <tool_call>{_WRITE_CLOSE}", False),
-        ("The </think> tag. ", "<think></think>", "", False),
-        ("<think>Unclosed plan.", "<think> </thinking>", "", True),
+        ("", "<think></think>", f"{_WRITE_OPEN}<think> <tool_call>{_WRITE_CLOSE}"),
+        ("The </think> tag. ", "<think></think>", ""),
+        ("<think>Unclosed plan.", "<think> </thinking>", ""),
     ],
 )
 def test_tagged_call_leaves_the_rest_of_the_reply_alone(
-    final_qwen_parser, before, value, after, recovered
+    final_qwen_parser, before, value, after
 ):
     raw = f"{before}{_WRITE_OPEN}{value}{_WRITE_CLOSE}{after}"
     expected = ("", raw.removeprefix("<think>"))
-    if recovered:
-        expected = ("", _UNCLOSED_THINKING_NOTE + "\n\n" + expected[1])
     assert extract_thinking_outside_calls(raw, *final_qwen_parser) == expected
 
 

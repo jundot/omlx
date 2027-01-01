@@ -513,6 +513,10 @@ class Usage(BaseUsage):
     # emits these with finish_reason=stop, so the count is the only reliable
     # signal; 0 on healthy turns.
     tool_markup_residue_count: int = 0
+    # oMLX extension. 1 when an unclosed thinking block was recovered and
+    # handed over as the answer content, so an interrupted reasoning body is
+    # not mistaken for a real answer; 0 otherwise.
+    thinking_recovery_count: int = 0
 
 
 class ChatCompletionResponse(BaseModel):

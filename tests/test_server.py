@@ -2962,6 +2962,110 @@ async def test_chat_completion_usage_reports_tool_markup_residue(
     assert "Tool markup residue in content" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_chat_stream_usage_reports_thinking_recovery():
+    from omlx.api.openai_models import ChatCompletionRequest, Message, StreamOptions
+    from omlx.server import stream_chat_completion
+
+    unclosed = "<think>step one step two"
+
+    class _StubTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return [0] * len(text.split())
+
+    class _UnclosedThinkingEngine:
+        tokenizer = _StubTokenizer()
+
+        async def stream_chat(self, messages, **kwargs):
+            yield GenerationOutput(
+                text=unclosed,
+                new_text=unclosed,
+                prompt_tokens=10,
+                cached_tokens=0,
+                completion_tokens=6,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    request = ChatCompletionRequest(
+        model="model",
+        messages=[Message(role="user", content="hello")],
+        stream=True,
+        stream_options=StreamOptions(include_usage=True),
+    )
+    payloads = []
+    content = []
+    async for chunk in stream_chat_completion(
+        _UnclosedThinkingEngine(),
+        [{"role": "user", "content": "hello"}],
+        request,
+        response_id="cc-2",
+    ):
+        body = chunk.removeprefix("data: ").strip()
+        if body == "[DONE]":
+            continue
+        payload = json.loads(body)
+        payloads.append(payload)
+        for choice in payload.get("choices", []):
+            delta_content = choice.get("delta", {}).get("content")
+            if delta_content:
+                content.append(delta_content)
+
+    assert "".join(content) == "step one step two"
+    assert payloads[-1]["usage"]["thinking_recovery_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_usage_reports_thinking_recovery(
+    monkeypatch, prepared_chat_engine, caplog
+):
+    unclosed = "<think>partial plan never closed"
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(
+        return_value=GenerationOutput(
+            text=unclosed,
+            prompt_tokens=10,
+            cached_tokens=0,
+            completion_tokens=5,
+            finished=True,
+            finish_reason="stop",
+        )
+    )
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Hi"}],
+    }
+
+    with (
+        caplog.at_level(logging.WARNING, logger="omlx.api.thinking"),
+        TestClient(srv.app, raise_server_exceptions=False) as client,
+    ):
+        response = client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["choices"][0]["message"]["content"] == "partial plan never closed"
+    assert "note:" not in data["choices"][0]["message"]["content"]
+    assert data["usage"]["thinking_recovery_count"] == 1
+    assert "unclosed thinking block recovered as content" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("stream", "field_name", "compile_error"),
     [
