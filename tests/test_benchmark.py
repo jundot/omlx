@@ -39,6 +39,7 @@ from omlx.admin.benchmark import (
     get_run,
     run_benchmark,
 )
+from omlx.model_settings import ModelSettings
 
 # =============================================================================
 # BenchmarkRequest validation tests
@@ -2717,6 +2718,28 @@ class TestBenchmarkConcurrencyLift:
 
         assert pool.applied == [8]
         assert pool._scheduler_config.max_num_seqs == 12
+
+    @pytest.mark.asyncio
+    async def test_model_limit_is_lifted_and_restored(self):
+        pool = _CapPool(cap=16, engine=_CapEngine(cap=1))
+        pool._settings_manager = _FakeSettingsManager(
+            ModelSettings(max_concurrent_requests=1)
+        )
+        limits = []
+
+        async def apply_model_concurrency_limit(model_id, value=None):
+            limits.append((model_id, value))
+            pool._engine._engine.cap = value or 1
+
+        pool.apply_model_concurrency_limit = apply_model_concurrency_limit
+        run = _batch_run([8])
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        assert pool._engine._engine.peak_running == 8
+        assert limits == [("m", 8), ("m", None)]
 
     @pytest.mark.asyncio
     async def test_cap_restored_when_batch_phase_fails(self):

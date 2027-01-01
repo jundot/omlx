@@ -44,6 +44,7 @@ from omlx.api.openai_models import (
 from omlx.api.responses_utils import ResponseStore
 from omlx.engine import splash as splash_mod
 from omlx.engine.base import GenerationOutput
+from omlx.engine.batched import BatchedEngine
 from omlx.engine.splash import (
     SplashBinary,
     SplashEngine,
@@ -94,7 +95,12 @@ INKLING2_TEXT = {
     "head_dim": 128,
 }
 MUSE_TEXT = dict(splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"])
-NEMOCHONK_TEXT = dict(splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"])
+NEMOCHONK_TEXT = {
+    **splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"],
+    "model_type": "mistral_large5",
+    "n_routed_experts": 512,
+}
+NEMOCHONK_TEXT.pop("num_experts")
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -527,6 +533,64 @@ class TestCompatibility:
         config["quantization_config"] = {"quant_method": "fractional_q4"}
         (model / "config.json").write_text(json.dumps(config))
         assert resolve_splash_target(model, None, [str(draft)])[0] is not None
+
+    def test_nemochonk_mlx_needs_splash_1_9_3_and_72_layer_draft(
+        self, tmp_path, launchers
+    ):
+        quant = {
+            **MLX_4BIT,
+            "language_model.model.layers.3.mlp.switch_mlp.w1": {
+                "group_size": 32,
+                "bits": 4,
+                "mode": "mxfp4",
+            },
+        }
+        text = NEMOCHONK_TEXT
+        model = _write_model(
+            tmp_path / "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp", text, quant
+        )
+        config = json.loads((model / "config.json").read_text())
+        config["model_type"] = "mistral_large5"
+        config["vision_config"] = {
+            "model_type": "pixtral",
+            "patch_size": 14,
+            "image_size": 1540,
+        }
+        (model / "config.json").write_text(json.dumps(config))
+        draft_40 = _write_draft(tmp_path / "draft-40", text, target_layers=40)
+        draft_72 = _write_draft(tmp_path / "draft-72", text, target_layers=72)
+
+        launchers("splash", version="1.9.2")
+        assert resolve_splash_target(model, None, [str(draft_72)]) == (
+            None,
+            "NemoChonk-Nano-95B-A7B needs Splash 1.9.3 or later",
+        )
+
+        launchers("splash", version="1.9.3")
+        assert splash_mod.splash_draft_to_download(model, None, [str(draft_40)]) == (
+            "tlwu/NemoChonk-Nano-95B-A7B-DFlash2"
+        )
+        target, reason = resolve_splash_target(
+            model, None, [str(draft_40), str(draft_72)]
+        )
+        assert reason == ""
+        assert target.family == "NemoChonk-Nano-95B-A7B"
+        assert target.draft_path == draft_72
+        assert target.max_context == target.native_context == 1048576
+        assert splash_mod.splash_has_vision(config)
+
+        snapshot = stage_model(model, REPO_ID, tmp_path / "hub")
+        assert not (snapshot / "preprocessor_config.json").exists()
+
+        oqh = {**config, "omlx_oqh": {"version": 2, "tensors": {}}}
+        (model / "config.json").write_text(json.dumps(oqh))
+        target, reason = resolve_splash_target(model, None, [str(draft_72)])
+        assert target is None and "oQh" in reason
+
+        pruned = {**config, "text_config": {**text, "n_routed_experts": 256}}
+        (model / "config.json").write_text(json.dumps(pruned))
+        target, reason = resolve_splash_target(model, None, [str(draft_72)])
+        assert target is None and "all 512 routed experts" in reason
 
     def test_flash_next_mlx_checkpoint_explains_gguf_requirement(
         self, tmp_path, launchers
@@ -2920,7 +2984,9 @@ class TestNativeResponseFormat:
             captured.update(kwargs)
             raise HTTPException(status_code=418, detail="Captured")
 
-        engine = MagicMock(supports_native_response_format=native)
+        engine = MagicMock(
+            supports_native_response_format=native, grammar_compiler=None
+        )
         engine.preflight_chat = AsyncMock(side_effect=preflight)
         with serve_engine(engine) as client:
             response = client.post(
@@ -2938,6 +3004,32 @@ class TestNativeResponseFormat:
             assert "Warning" not in response.headers
         else:
             assert "response_format" not in captured
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("engine_class", [SplashEngine, BatchedEngine])
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    def test_only_splash_receives_tool_strict(
+        self, serve_engine, path, engine_class, strict
+    ):
+        engine = MagicMock(
+            enforces_strict_tools=getattr(engine_class, "enforces_strict_tools", False)
+        )
+        engine.preflight_chat = AsyncMock(side_effect=HTTPException(status_code=418))
+        function = {"name": "read", "strict": strict}
+        if path == "/v1/responses":
+            body = {"input": "hi", "tools": [{"type": "function", **function}]}
+        else:
+            body = {
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": function}],
+            }
+        with serve_engine(engine) as client:
+            response = client.post(path, json={"model": "m", **body})
+
+        assert response.status_code == 418
+        (tool,) = engine.preflight_chat.call_args.kwargs["tools"]
+        expected = strict if engine_class is SplashEngine else None
+        assert tool["function"].get("strict") is expected
 
     @pytest.mark.parametrize("stream", [True, False])
     def test_responses_api(self, serve_engine, stream):

@@ -11,6 +11,7 @@ their chain-of-thought reasoning in <think>...</think> tags.
 
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
@@ -138,14 +139,17 @@ def leading_thinking_only(tokenizer) -> bool:
     MiniMax M3 wraps the reasoning of a turn in one ``<mm:think>`` block
     before the response and starts a new turn to think again, so a think tag
     later in the output is text the model wrote (code that handles such tags,
-    for example), not a reasoning boundary. Qwen3, Qwen4, and Gemma 4 chat
+    for example), not a reasoning boundary. Qwen3, Qwen4, Agnes, and Gemma 4 chat
     templates put the reasoning of a turn in one leading block the same way.
     """
     if _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG:
         return True
     name = _safe_tokenizer_attr(tokenizer, "name_or_path")
     return isinstance(name, str) and (
-        is_qwen3_model(name) or "qwen4" in name.lower() or is_gemma4_model(name)
+        is_qwen3_model(name)
+        or "qwen4" in name.lower()
+        or "agnes-3.1-pro" in name.lower()
+        or is_gemma4_model(name)
     )
 
 
@@ -363,6 +367,19 @@ class ThinkingParser:
         self._close_seen: bool = False
         self._thinking_accumulated: List[str] = []
         self._content_emitted: bool = False
+        self._fed_len = 0
+        self._content_len = 0
+        self._content_resumes: list[tuple[int, int]] = []
+
+    def input_offset(self, content_offset: int) -> int:
+        """Return where the character at ``content_offset`` was in the input."""
+        index = bisect_right(
+            self._content_resumes, content_offset, key=lambda resume: resume[0]
+        )
+        if not index:
+            return content_offset
+        content_start, input_start = self._content_resumes[index - 1]
+        return input_start + content_offset - content_start
 
     def feed(self, text: str) -> Tuple[str, str]:
         """Feed a text chunk, return (thinking_delta, content_delta).
@@ -376,6 +393,7 @@ class ThinkingParser:
         if not text:
             return ("", "")
 
+        self._fed_len += len(text)
         # Prepend any buffered partial tag content
         text = self._buffer + text
         self._buffer = ""
@@ -408,13 +426,13 @@ class ThinkingParser:
 
                 # Try to match </think>
                 if remaining.startswith(_CLOSE_TAG):
-                    self._close_thinking()
                     i += _CLOSE_LEN
+                    self._close_thinking(len(content_out), len(text) - i)
                     continue
 
                 if remaining.startswith(_HY3_CLOSE_TAG):
-                    self._close_thinking()
                     i += len(_HY3_CLOSE_TAG)
+                    self._close_thinking(len(content_out), len(text) - i)
                     continue
 
                 # Check if it could be a partial tag (not enough chars yet)
@@ -449,9 +467,13 @@ class ThinkingParser:
             self._thinking_accumulated.append(thinking_delta)
         if content_delta:
             self._content_emitted = True
+            self._content_len += len(content_delta)
         return (thinking_delta, content_delta)
 
-    def _close_thinking(self) -> None:
+    def _close_thinking(self, content_out_len: int, text_left: int) -> None:
+        self._content_resumes.append(
+            (self._content_len + content_out_len, self._fed_len - text_left)
+        )
         self._in_thinking = False
         self._close_seen = True
         if self._leading_only:

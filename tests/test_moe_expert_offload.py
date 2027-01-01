@@ -23,6 +23,7 @@ import pytest
 try:
     import mlx.core as mx
     import mlx.nn as nn
+    from mlx.utils import tree_flatten
     from mlx_lm.models.switch_layers import SwitchGLU
 
     HAS_MLX = True
@@ -181,6 +182,25 @@ class TestApplyAndForward:
         for layer in model.layers:
             assert isinstance(layer.experts.switch_glu, OffloadSwitchGLU)
             assert layer.experts.switch_glu.cache.capacity == 8  # 25% of 32
+
+    def test_materialize_bounds_each_eval_to_one_layer(self, tmp_path, monkeypatch):
+        model, _ = self._wrapped_model(tmp_path)
+        apply_moe_expert_offload(model, tmp_path, resident_fraction=0.25)
+        cache = model.layers[0].experts.switch_glu.cache
+        layer_bytes = cache.capacity * cache.expert_bytes + cache.map.nbytes
+        submitted = []
+        evaluate = mx.eval
+
+        def measure(*args):
+            submitted.append(
+                sum(a.nbytes for _, a in tree_flatten(args) if isinstance(a, mx.array))
+            )
+            evaluate(*args)
+
+        monkeypatch.setattr(mx, "eval", measure)
+        offload_module.materialize_offload_state(model)
+        assert sum(submitted) == 2 * layer_bytes
+        assert max(submitted) <= layer_bytes
 
     def test_materialize_reaches_every_cache_the_module_walk_cannot(self):
         """The caches' slot maps and resident slots live on plain attributes,
@@ -909,6 +929,22 @@ class TestSlotRelease:
         hits = cache.hits
         cache.ensure(mx.array(hot))
         assert (cache.hits - hits, reads) == (12, [])
+
+    def test_in_place_release_frees_active_memory(self, tmp_path):
+        model, _ = self._switch(tmp_path, seed=45)
+        cache = model.layers[0].experts.switch_glu.cache
+        cache.ensure(mx.arange(24))
+        hot = cache.slot_expert[:12].tolist()
+        cache.ensure(mx.array(hot))
+        mx.eval(cache.map, cache.resident)
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        freed = cache.release_slots(12)
+        mx.synchronize()
+        mx.clear_cache()
+        assert before - mx.get_active_memory() >= freed
+        assert cache.slot_expert.tolist() == hot
 
     def test_restore_keeps_every_resident_expert(self, tmp_path):
         model, (glu,) = self._switch(tmp_path, seed=41)

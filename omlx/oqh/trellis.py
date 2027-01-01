@@ -169,6 +169,13 @@ class TrellisLinear(_Tensors):
                 )
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
+    def nax_rope_rows(self, x: mx.array, cos, sin, width: int) -> mx.array:
+        """``nax_rows`` of at most 16 bf16 rows ``x`` [M, K] with ``NaxRows.launch``'s
+        RoPE on its outputs."""
+        if self._nax is None:
+            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+        return self._nax.launch(x, rope=(cos, sin, width))[0]
+
     def _nax_rotated(self, x, flat, nax) -> tuple[mx.array, mx.array] | None:
         key = self._input_key
         if key is None or nax._fused(flat.shape[0]):
@@ -288,7 +295,7 @@ class _PagedBlock:
     def slots(self, x, indices):
         return self(x, indices, None)
 
-    def _prefill(self, x, indices, scores, residual):
+    def _prefill(self, x, indices, scores, residual, a8):
         ids = np.asarray(indices).reshape(-1)
         k = self.top_k
         cache = self.cache
@@ -308,7 +315,7 @@ class _PagedBlock:
                     cache.read_ahead(sorted_ids[cuts[i + 1] : cuts[i + 2]].tolist())
                 block = self.build(1, None)
                 part, inv = block._prefill_contributions(
-                    rows[pos // k], slots, weights[pos]
+                    rows[pos // k], slots, weights[pos], a8
                 )
                 parts.append(part[inv])
                 mx.eval(parts[-1])
@@ -319,7 +326,9 @@ class _PagedBlock:
             return mx.concatenate(parts)[inverse].astype(x.dtype)
         if self.shared is not None:
             block = self.build(0)
-            shared, inv = block._prefill_contributions(rows, indices[:, :0], weights)
+            shared, inv = block._prefill_contributions(
+                rows, indices[:, :0], weights, a8
+            )
             parts.append(shared)
             inverse = mx.concatenate(
                 [inverse.reshape(-1, k), (ids.size + inv)[:, None]], axis=1
@@ -332,7 +341,7 @@ class _PagedBlock:
             x.dtype,
         )
 
-    def __call__(self, x, indices, scores, residual=None):
+    def __call__(self, x, indices, scores, residual=None, a8=False):
         hidden, k = x.shape[-1], indices.shape[-1]
         shape = x.shape if scores is not None else (*indices.shape, hidden)
         if not indices.size:
@@ -342,7 +351,7 @@ class _PagedBlock:
         weights = scores.reshape(-1, k) if scores is not None else None
         skip = residual.reshape(-1, hidden) if residual is not None else None
         if len(rows) > moe.decode_rows():
-            return self._prefill(rows, ids, weights, skip).reshape(shape)
+            return self._prefill(rows, ids, weights, skip, a8).reshape(shape)
         step = self.cache.capacity // k
         outputs = []
         for start in range(0, len(rows), step):

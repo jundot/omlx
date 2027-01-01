@@ -12,7 +12,8 @@ The shared expert runs as further tiles of the same launch.
 
 The down projection of a tile starts as soon as its gate and up are done, next
 to other experts' gate and up. It waits on a counter for a bounded time, then
-leaves its columns to the threadgroup that finishes the tile's gate and up.
+leaves its columns to the threadgroup that finishes the tile's gate and up. The M2
+runs the down projections in a launch of their own.
 """
 
 from __future__ import annotations
@@ -377,19 +378,20 @@ WEIGHTS
 };
 """.replace("WEIGHTS", _WEIGHTS)
 
-_EXPERTS_SOURCE = """
-    const int M = x_shape[0];
+_LAYOUT_SOURCE = """
+    const int M = routes_shape[0];
     constexpr int HALF = BLOCKS / 2;
     constexpr int GATE_UPS = 2 * NI / (BLOCKS * BLOCK * NSG);
     constexpr int DOWNS = N / (BLOCKS * BLOCK * NSG);
-    constexpr int WORDS = (DOWNS + 31) / 32;
     const int SHARED = (M + TILE_ROWS - 1) / TILE_ROWS;
     const int live = SHARED + int(tile_count[0]);
     const int first_gate = live * GATE_UPS;
     const int first_down = first_gate + (M + NSG - 1) / NSG;
     const int index = int(threadgroup_position_in_grid.x);
     const int sg = int(simdgroup_index_in_threadgroup);
-    if (index >= first_down + live * DOWNS) return;
+"""
+
+_SCALAR_GATE_SOURCE = """
     if (index >= first_gate && index < first_down) {
         const int row = (index - first_gate) * NSG + sg;
         if (row >= M) return;
@@ -405,9 +407,9 @@ _EXPERTS_SOURCE = """
         if (lane == 0) gate[row] = 1.0f / (1.0f + metal::precise::exp(-dot));
         return;
     }
-    const bool gate_up = index < first_gate;
-    const int tile = gate_up ? index / GATE_UPS : (index - first_down) / DOWNS;
-    const int part = gate_up ? index % GATE_UPS : (index - first_down) % DOWNS;
+"""
+
+_TILE_SOURCE = """
     const bool routed = tile >= SHARED;
     const Lane at;
     int rows[2], places[2], count = min(TILE_ROWS, M - TILE_ROWS * tile);
@@ -427,38 +429,82 @@ _EXPERTS_SOURCE = """
         }
         places[i] = rows[i] * (TOPK + 1) + slot;
     }
+"""
+
+_GATE_UP_SOURCE = """
+    const int n0 = (part * NSG + sg) * HALF * BLOCK;
+    float sums[BLOCKS][2][LANE_COLUMNS];
+    if (routed) {
+        const ulong first = ulong(expert) * (2 * NI) + n0;
+        Product<T, K, RB, RG> p;
+        OMLX_UNROLL
+        for (int f = 0; f < HALF; ++f) {
+            p.weights(f, rt_w, rt_s, rt_b, first + f * BLOCK);
+            p.weights(HALF + f, rt_w, rt_s, rt_b, first + NI + f * BLOCK);
+        }
+        p.run(at, x, rows, count, sums);
+    } else {
+        Product<T, K, SB, SG> p;
+        OMLX_UNROLL
+        for (int f = 0; f < HALF; ++f) {
+            p.weights(f, sg_w, sg_s, sg_b, ulong(n0 + f * BLOCK));
+            p.weights(HALF + f, su_w, su_s, su_b, ulong(n0 + f * BLOCK));
+        }
+        p.run(at, x, rows, count, sums);
+    }
+    OMLX_UNROLL
+    for (int e = 0; e < HALF * 2 * LANE_COLUMNS; ++e) {
+        const int f = e / (2 * LANE_COLUMNS), i = e / LANE_COLUMNS % 2, c = e % LANE_COLUMNS;
+        const float g = sums[f][i][c];
+        if (at.line(i) < count) {
+            inner[places[i] * NI + n0 + at.column + f * BLOCK + c] = T(g / (1.0f + metal::exp(-g)) * sums[HALF + f][i][c]);
+        }
+    }
+"""
+
+_DOWN_SOURCE = """
+    const int n0 = (down * NSG + sg) * BLOCKS * BLOCK;
+    float sums[BLOCKS][2][LANE_COLUMNS];
+    if (routed) {
+        Product<T, NI, RB, RG> p;
+        OMLX_UNROLL
+        for (int f = 0; f < BLOCKS; ++f) p.weights(f, rd_w, rd_s, rd_b, ulong(expert) * N + n0 + f * BLOCK);
+        p.run(at, from, places, count, sums);
+    } else {
+        Product<T, NI, SB, SG> p;
+        OMLX_UNROLL
+        for (int f = 0; f < BLOCKS; ++f) p.weights(f, sd_w, sd_s, sd_b, ulong(n0 + f * BLOCK));
+        p.run(at, from, places, count, sums);
+    }
+    OMLX_UNROLL
+    for (int e = 0; e < BLOCKS * 2 * LANE_COLUMNS; ++e) {
+        const int f = e / (2 * LANE_COLUMNS), i = e / LANE_COLUMNS % 2, c = e % LANE_COLUMNS;
+        if (at.line(i) < count) y[ulong(places[i]) * N + n0 + at.column + f * BLOCK + c] = T(sums[f][i][c]);
+    }
+"""
+
+_ONE_LAUNCH_SOURCE = (
+    _LAYOUT_SOURCE
+    + """
+    if (index >= first_down + live * DOWNS) return;
+"""
+    + _SCALAR_GATE_SOURCE
+    + """
+    const bool gate_up = index < first_gate;
+    const int tile = gate_up ? index / GATE_UPS : (index - first_down) / DOWNS;
+    const int part = gate_up ? index % GATE_UPS : (index - first_down) % DOWNS;
+"""
+    + _TILE_SOURCE
+    + """
+    constexpr int WORDS = (DOWNS + 31) / 32;
     device coherent(device) T* inner = (device coherent(device) T*)hidden;
+    const device coherent(device) T* from = inner;
     device atomic_uint* done = (device atomic_uint*)passes + tile * (1 + WORDS);
     threadgroup uint todo[WORDS];
     if (gate_up) {
-        const int n0 = (part * NSG + sg) * HALF * BLOCK;
-        float sums[BLOCKS][2][LANE_COLUMNS];
-        if (routed) {
-            const ulong first = ulong(expert) * (2 * NI) + n0;
-            Product<T, K, RB, RG> p;
-            OMLX_UNROLL
-            for (int f = 0; f < HALF; ++f) {
-                p.weights(f, rt_w, rt_s, rt_b, first + f * BLOCK);
-                p.weights(HALF + f, rt_w, rt_s, rt_b, first + NI + f * BLOCK);
-            }
-            p.run(at, x, rows, count, sums);
-        } else {
-            Product<T, K, SB, SG> p;
-            OMLX_UNROLL
-            for (int f = 0; f < HALF; ++f) {
-                p.weights(f, sg_w, sg_s, sg_b, ulong(n0 + f * BLOCK));
-                p.weights(HALF + f, su_w, su_s, su_b, ulong(n0 + f * BLOCK));
-            }
-            p.run(at, x, rows, count, sums);
-        }
-        OMLX_UNROLL
-        for (int e = 0; e < HALF * 2 * LANE_COLUMNS; ++e) {
-            const int f = e / (2 * LANE_COLUMNS), i = e / LANE_COLUMNS % 2, c = e % LANE_COLUMNS;
-            const float g = sums[f][i][c];
-            if (at.line(i) < count) {
-                inner[places[i] * NI + n0 + at.column + f * BLOCK + c] = T(g / (1.0f + metal::exp(-g)) * sums[HALF + f][i][c]);
-            }
-        }
+"""
+    + _GATE_UP_SOURCE
+    + """
         threadgroup_barrier(mem_flags::mem_device);
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         if (thread_index_in_threadgroup == 0) {
@@ -481,28 +527,40 @@ _EXPERTS_SOURCE = """
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     for (int w = 0; w < WORDS; ++w) {
         for (uint rest = todo[w]; rest != 0; rest &= rest - 1) {
-            const int n0 = ((32 * w + int(ctz(rest))) * NSG + sg) * BLOCKS * BLOCK;
-            const device coherent(device) T* from = inner;
-            float sums[BLOCKS][2][LANE_COLUMNS];
-            if (routed) {
-                Product<T, NI, RB, RG> p;
-                OMLX_UNROLL
-                for (int f = 0; f < BLOCKS; ++f) p.weights(f, rd_w, rd_s, rd_b, ulong(expert) * N + n0 + f * BLOCK);
-                p.run(at, from, places, count, sums);
-            } else {
-                Product<T, NI, SB, SG> p;
-                OMLX_UNROLL
-                for (int f = 0; f < BLOCKS; ++f) p.weights(f, sd_w, sd_s, sd_b, ulong(n0 + f * BLOCK));
-                p.run(at, from, places, count, sums);
-            }
-            OMLX_UNROLL
-            for (int e = 0; e < BLOCKS * 2 * LANE_COLUMNS; ++e) {
-                const int f = e / (2 * LANE_COLUMNS), i = e / LANE_COLUMNS % 2, c = e % LANE_COLUMNS;
-                if (at.line(i) < count) y[ulong(places[i]) * N + n0 + at.column + f * BLOCK + c] = T(sums[f][i][c]);
-            }
+            const int down = 32 * w + int(ctz(rest));
+"""
+    + _DOWN_SOURCE
+    + """
         }
     }
 """
+)
+
+# Metal: before macOS 27, coherent(device) memory can hang M1 and M2 GPUs.
+_GATE_UP_LAUNCH_SOURCE = (
+    _LAYOUT_SOURCE
+    + """
+    if (index >= first_down) return;
+"""
+    + _SCALAR_GATE_SOURCE
+    + """
+    const int tile = index / GATE_UPS;
+    const int part = index % GATE_UPS;
+"""
+    + _TILE_SOURCE
+    + _GATE_UP_SOURCE
+)
+
+_DOWN_LAUNCH_SOURCE = (
+    _LAYOUT_SOURCE
+    + """
+    if (index >= live * DOWNS) return;
+    const int tile = index / DOWNS;
+    const int down = index % DOWNS;
+"""
+    + _TILE_SOURCE
+    + _DOWN_SOURCE
+)
 
 _COMBINE_SOURCE = """
     const uint row = thread_position_in_grid.y;
@@ -513,6 +571,11 @@ _COMBINE_SOURCE = """
     }
     ((device vec<T, 4>*)(y + row * N))[n] = vec<T, 4>(sum);
 """
+
+
+_ROUTES = ["routes", "tiles", "tile_count"]
+_GATE_UP_WEIGHTS = "rt_w rt_s rt_b sg_w sg_s sg_b su_w su_s su_b g_w g_s g_b".split()
+_DOWN_WEIGHTS = "rd_w rd_s rd_b sd_w sd_s sd_b".split()
 
 
 @cache
@@ -531,34 +594,24 @@ def _kernels(nax: bool):
         ),
         make(
             name="omlx_moe_grouped_experts",
-            input_names=[
-                "x",
-                "routes",
-                "tiles",
-                "tile_count",
-                "passes",
-                "rt_w",
-                "rt_s",
-                "rt_b",
-                "rd_w",
-                "rd_s",
-                "rd_b",
-                "sg_w",
-                "sg_s",
-                "sg_b",
-                "su_w",
-                "su_s",
-                "su_b",
-                "g_w",
-                "g_s",
-                "g_b",
-                "sd_w",
-                "sd_s",
-                "sd_b",
-            ],
+            input_names=["x", *_ROUTES, *_GATE_UP_WEIGHTS, *_DOWN_WEIGHTS, "passes"],
             output_names=["y", "gate", "hidden"],
             header=lanes,
-            source=_EXPERTS_SOURCE,
+            source=_ONE_LAUNCH_SOURCE,
+        ),
+        make(
+            name="omlx_moe_grouped_gate_up",
+            input_names=["x", *_ROUTES, *_GATE_UP_WEIGHTS],
+            output_names=["inner", "gate"],
+            header=lanes,
+            source=_GATE_UP_LAUNCH_SOURCE,
+        ),
+        make(
+            name="omlx_moe_grouped_down",
+            input_names=["from", *_ROUTES, *_DOWN_WEIGHTS],
+            output_names=["y"],
+            header=lanes,
+            source=_DOWN_LAUNCH_SOURCE,
         ),
         make(
             name="omlx_moe_grouped_combine",
@@ -628,7 +681,7 @@ def grouped_rows(x, logits, top_k: int, routed, shared, formats):
     tiles_at_most = slots - (-rows // tile_rows)
     downs = hidden // _GROUP_COLUMNS
     counters = 1 - (-downs // 32)
-    make_tiles, run_experts, combine = _kernels(nax)
+    make_tiles, run_experts, run_gate_up, run_down, combine = _kernels(nax)
     routes, scores, tiles, tile_count, passes = make_tiles(
         inputs=[logits],
         template=[
@@ -651,41 +704,51 @@ def grouped_rows(x, logits, top_k: int, routed, shared, formats):
         ],
         output_dtypes=[mx.uint32, x.dtype, mx.uint32, mx.uint32, mx.uint32],
     )
-    groups = tiles_at_most * (2 * inner // _GROUP_COLUMNS + downs) - (
-        -rows // _SIMDGROUPS
-    )
-    outputs, gate, _ = run_experts(
-        inputs=[
-            x,
-            routes,
-            tiles,
-            tile_count,
-            passes,
-            *gate_up,
-            *down,
-            *shared_gate_up,
-            *shared_down,
-        ],
-        template=[
-            ("T", x.dtype),
-            ("K", hidden),
-            ("NI", inner),
-            ("N", hidden),
-            ("TOPK", top_k),
-            ("E", experts),
-            ("RB", bits),
-            ("RG", group),
-            ("SB", shared_bits),
-            ("SG", shared_group),
-            ("GATE_GS", gate_group),
-            ("NSG", _SIMDGROUPS),
-            ("WAITS", _WAITS),
-        ],
-        grid=(32 * _SIMDGROUPS * groups, 1, 1),
-        threadgroup=(32 * _SIMDGROUPS, 1, 1),
-        output_shapes=[(rows, top_k + 1, hidden), (rows,), (rows, top_k + 1, inner)],
-        output_dtypes=[x.dtype, mx.float32, x.dtype],
-    )
+    template = [
+        ("T", x.dtype),
+        ("K", hidden),
+        ("NI", inner),
+        ("N", hidden),
+        ("TOPK", top_k),
+        ("E", experts),
+        ("RB", bits),
+        ("RG", group),
+        ("SB", shared_bits),
+        ("SG", shared_group),
+        ("GATE_GS", gate_group),
+        ("NSG", _SIMDGROUPS),
+    ]
+    threads = 32 * _SIMDGROUPS
+    gate_ups = tiles_at_most * (2 * inner // _GROUP_COLUMNS) - (-rows // _SIMDGROUPS)
+    routing = [routes, tiles, tile_count]
+    gate_up_inputs = [x, *routing, *gate_up, *shared_gate_up]
+    inner_shape, output_shape = (rows, top_k + 1, inner), (rows, top_k + 1, hidden)
+    if matrix_rows_qmm.runs_here():
+        inner_rows, gate = run_gate_up(
+            inputs=gate_up_inputs,
+            template=template,
+            grid=(threads * gate_ups, 1, 1),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[inner_shape, (rows,)],
+            output_dtypes=[x.dtype, mx.float32],
+        )
+        (outputs,) = run_down(
+            inputs=[inner_rows, *routing, *down, *shared_down],
+            template=template,
+            grid=(threads * tiles_at_most * downs, 1, 1),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[output_shape],
+            output_dtypes=[x.dtype],
+        )
+    else:
+        outputs, gate, _ = run_experts(
+            inputs=[*gate_up_inputs, *down, *shared_down, passes],
+            template=[*template, ("WAITS", _WAITS)],
+            grid=(threads * (gate_ups + tiles_at_most * downs), 1, 1),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[output_shape, (rows,), inner_shape],
+            output_dtypes=[x.dtype, mx.float32, x.dtype],
+        )
     return combine(
         inputs=[outputs, gate, scores],
         template=[("T", x.dtype), ("N", hidden), ("TOPK", top_k)],

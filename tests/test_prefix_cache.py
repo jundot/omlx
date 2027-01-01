@@ -7,6 +7,7 @@ PagedCacheManager for block-based storage with SSD persistence.
 """
 
 import logging
+import os
 import sys
 import time
 import types
@@ -3578,6 +3579,7 @@ class TestWalkBackTruncation:
             ([kv_slice, placeholder], metadata),  # block 0: placeholder
             ([kv_slice, real_state], metadata),  # block 1: real state (turn 1 last)
             ([kv_slice, placeholder], metadata),  # block 2: placeholder
+            ([kv_slice, real_state], metadata),
         ]
 
         result = cache.reconstruct_cache(block_table)
@@ -3642,6 +3644,7 @@ class TestWalkBackTruncation:
             ([kv_slice, placeholder], metadata),  # block 0: placeholder
             ([kv_slice, rotating_real], metadata),  # block 1: real rotating state
             ([kv_slice, placeholder], metadata),  # block 2: placeholder
+            ([kv_slice, rotating_real], metadata),
         ]
 
         result = cache.reconstruct_cache(block_table)
@@ -4593,26 +4596,26 @@ class TestTurboQuantMixedPayloadReconstruction:
         """
         from mlx_lm.models.cache import KVCache
 
+        hdim = 257
+        handler = CacheTypeRegistry.get_handler_by_class_name("TurboQuantKVCache")
         cache, paged_cache, mock_ssd = self._make_cache(num_layers=1)
         block_table = self._alloc_block_table(paged_cache, 3)
 
         # Blocks 0-1: TurboQuant-converted store (8 tokens quantized)
-        full_keys = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, self.HDIM))
-        full_values = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, self.HDIM))
+        full_keys = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, hdim))
+        full_values = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, hdim))
         tq, ks, vs, ref_keys, ref_values = self._tq_quantize(
             mx, tq_mod, full_keys, full_values
         )
 
         # Block 2: plain dense store (skipped TQ conversion), stored
         # without layer_cache_types metadata.
-        plain_k = mx.random.normal((1, self.HEADS, self.BLOCK, self.HDIM)).astype(
-            mx.float16
-        )
-        plain_v = mx.random.normal((1, self.HEADS, self.BLOCK, self.HDIM)).astype(
-            mx.float16
-        )
+        plain_k = mx.random.normal((1, self.HEADS, self.BLOCK, hdim)).astype(mx.float16)
+        plain_v = mx.random.normal((1, self.HEADS, self.BLOCK, hdim)).astype(mx.float16)
 
-        tq_metadata = self._metadata(["TurboQuantKVCache"], [tq.meta_state], 1)
+        tq_metadata = self._metadata(
+            ["TurboQuantKVCache"], [handler.serialize_meta_state(tq)], 1
+        )
         plain_metadata = self._metadata(None, [()], 1)
 
         mock_ssd.load_block_with_metadata.side_effect = [
@@ -4628,7 +4631,7 @@ class TestTurboQuantMixedPayloadReconstruction:
         layer0 = result[0]
         assert isinstance(layer0, KVCache)
         assert layer0.offset == 3 * self.BLOCK
-        assert layer0.keys.shape == (1, self.HEADS, 3 * self.BLOCK, self.HDIM)
+        assert layer0.keys.shape == (1, self.HEADS, 3 * self.BLOCK, hdim)
         # Healed layer is cast back to the dense blocks' stored dtype so an
         # fp32 layer never leaks into batch merge on non-requantizing servers.
         assert layer0.keys.dtype == mx.float16
@@ -4976,6 +4979,65 @@ class TestTurboQuantMixedPayloadReconstruction:
         ]
 
         assert cache.reconstruct_cache(block_table) is None
+
+    def test_tq_ssd_roundtrip_preserves_head_dims(self, mx, tq_mod, tmp_path):
+        handler = CacheTypeRegistry.get_handler_by_class_name("TurboQuantKVCache")
+        tokens = list(range(100, 100 + 2 * self.BLOCK))
+        keys = mx.random.normal((1, self.HEADS, len(tokens), 257))
+        values = mx.random.normal((1, self.HEADS, len(tokens), 192))
+        tq, ks, vs, ref_keys, ref_values = self._tq_quantize(mx, tq_mod, keys, values)
+        layer_data = [
+            {
+                "state": (ks, vs),
+                "meta_state": handler.serialize_meta_state(tq),
+                "class_name": "TurboQuantKVCache",
+                "cache_type": "KVCache",
+            }
+        ]
+
+        prefix, ssd = _make_cache(tmp_path, num_layers=1, ssd_only=True)
+        prefix.store_cache("req-store", tokens, layer_data)
+        ssd.wait_for_pending_writes(10.0)
+        ssd.close()
+
+        prefix, ssd = _make_cache(tmp_path, num_layers=1, ssd_only=True)
+        block_table, _ = prefix.fetch_cache("req-restore", tokens + [999])
+        restored = prefix.reconstruct_cache(block_table)
+        ssd.close()
+
+        got_keys, got_values = restored[0].dequantize()
+        assert mx.array_equal(got_keys, ref_keys).item()
+        assert mx.array_equal(got_values, ref_values).item()
+
+    def test_tq_chain_legacy_and_explicit_dim_blocks_stay_quantized(self, mx, tq_mod):
+        handler = CacheTypeRegistry.get_handler_by_class_name("TurboQuantKVCache")
+        cache, paged_cache, mock_ssd = self._make_cache(num_layers=1)
+        block_table = self._alloc_block_table(paged_cache, 2)
+
+        keys = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, 257))
+        values = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, 257))
+        tq, ks, vs, ref_keys, ref_values = self._tq_quantize(mx, tq_mod, keys, values)
+        explicit_meta = handler.serialize_meta_state(tq)
+        legacy_meta = explicit_meta[:5]
+
+        mock_ssd.load_block_with_metadata.side_effect = [
+            (
+                [self._tq_block_payload(tq_mod, ks, vs, 0)],
+                self._metadata(["TurboQuantKVCache"], [legacy_meta], 1),
+            ),
+            (
+                [self._tq_block_payload(tq_mod, ks, vs, 1)],
+                self._metadata(["TurboQuantKVCache"], [explicit_meta], 1),
+            ),
+        ]
+
+        result = cache.reconstruct_cache(block_table)
+
+        assert result is not None
+        assert isinstance(result[0], tq_mod.TurboQuantKVCache)
+        got_keys, got_values = result[0].dequantize()
+        assert mx.array_equal(got_keys, ref_keys).item()
+        assert mx.array_equal(got_values, ref_values).item()
 
 
 class TestReconstructionSilentFallbackHardening:
@@ -5537,6 +5599,53 @@ def test_branch_restores_the_window_of_a_block_promoted_without_it(
         )
         assert restored_tokens == blocks * BLOCK_SIZE
         _assert_restored_windows(restored, blocks * BLOCK_SIZE)
+    ssd.close()
+
+
+@pytest.mark.parametrize("hot_cache", [False, True])
+def test_restore_keeps_the_blocks_before_a_failed_read(
+    tmp_path, monkeypatch, hot_cache
+):
+    cache, ssd = _make_cache(
+        tmp_path / "ssd", num_layers=2, ssd_only=not hot_cache, hot_cache_only=False
+    )
+    total = _store_windows(cache)
+    ssd.clear_hot_cache()
+    assert ssd.wait_for_pending_writes(10)
+    table, _ = cache.fetch_cache("hashes", list(range(total)) + [99])
+    block = cache.paged_cache.allocated_blocks[table.block_ids[2]]
+    path = ssd.get_block_metadata(block.block_hash).file_path
+    cache.release_cache("hashes")
+    load = mx.load
+
+    def load_then_truncate(file, **kwargs):
+        loaded = load(file, **kwargs)
+        if file == str(path):
+            os.truncate(path, 64)
+        return loaded
+
+    monkeypatch.setattr(mx, "load", load_then_truncate)
+    restored, tokens = _restore(cache, total, "restore")
+
+    assert tokens == 2 * BLOCK_SIZE
+    _assert_restored_windows(restored, tokens)
+    ssd.close()
+
+
+def test_restore_survives_the_error_of_an_earlier_read(tmp_path):
+    cache, ssd = _make_cache(tmp_path / "ssd", num_layers=2, ssd_only=True)
+    total = _store_windows(cache)
+    assert ssd.wait_for_pending_writes(10)
+    earlier = str(tmp_path / "earlier.safetensors")
+    mx.save_safetensors(earlier, {"a": mx.zeros((1 << 16,))})
+    unread = mx.load(earlier)["a"]
+    os.truncate(earlier, 64)
+    mx.async_eval(unread)
+
+    restored, tokens = _restore(cache, total, "restore")
+
+    assert tokens == total
+    _assert_restored_windows(restored, total)
     ssd.close()
 
 

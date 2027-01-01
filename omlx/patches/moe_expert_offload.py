@@ -491,7 +491,7 @@ class ExpertCache:
         index = mx.array(slots, dtype=mx.int32)
 
         def rows(a: mx.array) -> mx.array:
-            if n == capacity and not in_place:
+            if n == capacity:
                 return mx.take(a, index, axis=0)
             out = mx.zeros((capacity,) + a.shape[1:], dtype=a.dtype)
             if n:
@@ -1745,13 +1745,8 @@ def materialize_offload_state(model) -> int:
     ``apply_moe_expert_offload``; returns the number of layers materialized.
     """
     caches = moe_offload_caches(model)
-    arrays = []
     for cache in caches:
-        arrays.append(cache.map)
-        for triple in cache.resident.values():
-            arrays.extend(a for a in triple if a is not None)
-    if arrays:
-        mx.eval(*arrays)
+        mx.eval(cache.map, cache.resident)
     return len(caches)
 
 

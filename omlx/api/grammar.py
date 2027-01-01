@@ -37,6 +37,53 @@ logger = logging.getLogger(__name__)
 # so distinct schemas cannot grow the process footprint without limit.
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
 
+JSON_CONTAINER_SCHEMA = {"type": ["object", "array"]}
+_NAMED_SCHEMAS = ("properties", "patternProperties", "$defs", "definitions")
+
+
+def _search_pattern(pattern: str) -> str:
+    flag = "(?i)" if pattern.startswith("(?i)") else ""
+    branches: list[list[str]] = [[]]
+    depth = 0
+    tokens = re.findall(r"\\.|\[(?:\\.|[^\]\\])*\]|.", pattern[len(flag) :], re.DOTALL)
+    for token in tokens:
+        depth += (token == "(") - (token == ")")
+        if token == "|" and depth == 0:
+            branches.append([])
+        else:
+            branches[-1].append(token)
+    if any("^" in branch[1:] or "$" in branch[:-1] for branch in branches):
+        return pattern
+    any_text = r"[\s\S]*"
+    return flag + "|".join(
+        ("" if branch[:1] == ["^"] else any_text)
+        + "".join(branch)
+        + ("" if branch[-1:] == ["$"] else any_text)
+        for branch in branches
+    )
+
+
+def with_search_patterns(schema):
+    """Rewrite every ``pattern`` of a JSON Schema to match anywhere in the string."""
+    # xgrammar: patterns match the whole string, https://github.com/mlc-ai/xgrammar/issues/838
+    if isinstance(schema, list):
+        return [with_search_patterns(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    converted = {}
+    for key, value in schema.items():
+        if key == "pattern" and isinstance(value, str):
+            value = _search_pattern(value)
+        elif key in _NAMED_SCHEMAS and isinstance(value, dict):
+            rename = _search_pattern if key == "patternProperties" else str
+            value = {
+                rename(name): with_search_patterns(item) for name, item in value.items()
+            }
+        elif key not in ("const", "enum", "default", "examples"):
+            value = with_search_patterns(value)
+        converted[key] = value
+    return converted
+
 
 def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dict:
     """Allow a tool response independently of the final answer's format.
@@ -59,7 +106,7 @@ def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dic
                 {
                     "type": "json_schema",
                     "json_schema": output_format["json_schema"]
-                    or {"type": ["object", "array"]},
+                    or JSON_CONTAINER_SCHEMA,
                     "max_whitespace_cnt": 32,
                 },
                 whitespace,

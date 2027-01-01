@@ -890,7 +890,7 @@ class TestEngineCoreErrorPropagation:
         engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
         engine._running = True
 
-        def recover():
+        def recover(keep_waiting):
             engine._running = False
             return []
 
@@ -2365,7 +2365,7 @@ class TestStepBurst:
             failed_step_refs.append(weakref.ref(failed_step_local))
             raise ValueError("QSA boom")
 
-        def fail_all_requests():
+        def fail_all_requests(keep_waiting):
             fail_started.set()
             assert allow_fail_return.wait(timeout=3.0)
             return []
@@ -2410,6 +2410,54 @@ class TestStepBurst:
                 async for _ in engine.stream_outputs("a", timeout=3.0):
                     pass
             assert str(exc.value) == message
+        finally:
+            await engine.stop()
+            engine.close()
+
+    @pytest.mark.asyncio
+    async def test_metal_allocation_refusal_keeps_unstarted_requests(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=1)
+        scheduler = engine.scheduler
+        message = "[metal::malloc] Resource limit (499000) exceeded."
+        requests = {
+            rid: Request(request_id=rid, prompt="hi", sampling_params=SamplingParams())
+            for rid in ("running", "admitting", "requeued", "paused", "new1", "new2")
+        }
+        requests["requeued"].generation_started_at = 1.0
+        requests["paused"].prefill_started_at = 1.0
+        scheduler.requests.update(requests)
+        scheduler.running["running"] = requests["running"]
+        scheduler.waiting.extend(
+            requests[rid] for rid in ("requeued", "paused", "new1", "new2")
+        )
+        collectors = {rid: RequestOutputCollector() for rid in requests}
+        engine._output_collectors.update(collectors)
+        both_steps_handled = threading.Event()
+
+        def has_requests():
+            if scheduler.step.call_count == 2:
+                both_steps_handled.set()
+            return scheduler.step.call_count < 2
+
+        try:
+            scheduler.step = MagicMock(side_effect=RuntimeError(message))
+            scheduler.has_requests = has_requests
+            await engine.start()
+            assert await asyncio.to_thread(both_steps_handled.wait, 3.0)
+
+            outputs = {rid: c.get_nowait() for rid, c in collectors.items()}
+            assert {
+                rid: (output.error, output.error_code)
+                for rid, output in outputs.items()
+                if output is not None
+            } == {
+                rid: (message, "decode_memory_exceeded")
+                for rid in ("running", "admitting", "requeued", "paused", "new1")
+            }
+            assert [r.request_id for r in scheduler.waiting] == ["new2"]
+            assert list(scheduler.requests) == ["new2"]
         finally:
             await engine.stop()
             engine.close()

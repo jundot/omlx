@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -57,7 +58,6 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
-from . import settings
 from .affine4 import Affine4KVCache
 from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
@@ -97,6 +97,7 @@ from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
+    grow_kv_capacity,
     take_early_kv_growth,
 )
 from .prefill.packed import (
@@ -146,6 +147,7 @@ from .utils.metal_sync import (
     _default_generation_stream,
     _mx_buffer_access_lock,
     _sync_and_clear_cache,
+    chunk_peak,
     clear_thread_streams,
     set_chunk_memory_limit,
     unreleased_graphics_bytes,
@@ -1919,21 +1921,6 @@ def _reserved_spare_bytes(caches: Any, tokens: int | None = None) -> int:
     return spare
 
 
-def _grow_kv_capacity(cache_obj: Any, capacity: int) -> list[mx.array]:
-    """Move a plain KV cache into buffers of ``capacity`` tokens."""
-    offset = cache_obj.offset
-    grown = []
-    for name in ("keys", "values"):
-        old = getattr(cache_obj, name)
-        # Writing into a fresh zeros buffer reuses it in place, so the grow
-        # allocates one buffer per array instead of a pad plus a concat.
-        new = mx.zeros((*old.shape[:2], capacity, old.shape[3]), dtype=old.dtype)
-        new[..., :offset, :] = old[..., :offset, :]
-        setattr(cache_obj, name, new)
-        grown.append(new)
-    return grown
-
-
 # Holds the restored TurboQuant cache on the dense layer that replaces it
 # during a long suffix prefill.
 _RESTORED_TQ_PREFIX_ATTR = "_omlx_restored_turboquant_prefix"
@@ -2373,6 +2360,7 @@ class SchedulerConfig:
         None  # Path for paged SSD cache storage (None = disabled)
     )
     hot_cache_only: bool = False
+    cache_compression: bool = False
     # When True (and the hot cache is enabled), every saved block is kept in
     # RAM *and* persisted to SSD immediately, instead of deferring the SSD
     # write to hot-cache eviction or shutdown.
@@ -2670,6 +2658,9 @@ class _BoundarySnapshotProvider:
             if snap is not None:
                 yield snap
 
+    def staged_snapshot(self, token_count: int) -> Path | None:
+        return self._store and self._store._file_path(self._request_id, token_count)
+
     def commit_gdn_checkpoint(
         self,
         token_count: int,
@@ -2814,6 +2805,7 @@ class Scheduler:
         # "RuntimeError: Already borrowed" from the HuggingFace tokenizers
         # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
         self.tokenizer = copy.deepcopy(tokenizer)
+        self.model._omlx_copy_tokenizer = self.tokenizer
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
         serial_model_type = _serial_model_type(model)
@@ -2844,14 +2836,10 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
-        self._mistral_offload_step = 0
-        if (
+        self._groups_offloaded_experts = (
             self.config.moe_offload_active
             and getattr(model, "model_type", None) == "mistral_large5"
-            and settings.get_system_memory() >= 64 * 1024**3
-            and nax.is_nax_available()
-        ):
-            self._mistral_offload_step = 8192
+        )
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -3895,10 +3883,8 @@ class Scheduler:
             arrays_floor=max(
                 self._qwen35_prefill_floor,
                 self._qwen4_wide_prefill_step,
-                self._mistral_offload_step if self.config.prefill_speed_priority else 0,
             ),
         )
-        self._mistral_offload_step = min(self._mistral_offload_step, block_size)
         if block_size != self.config.paged_cache_block_size:
             logger.info(
                 "Paged cache block_size=%s set to %s for the model's cache layers",
@@ -4001,7 +3987,7 @@ class Scheduler:
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
             if model_type == "mistral_large5":
-                wide = nax.is_nax_available() and not self.config.moe_offload_active
+                wide = self.config.moe_offload_active or nax.is_nax_available()
                 return _MISTRAL5_WIDE_PREFILL_STEP if wide else 0
             if not is_qwen4_exp_model_type(model_type):
                 return 0
@@ -5250,7 +5236,11 @@ class Scheduler:
             # fence, the synchronization pattern implicated in the #2197 and
             # #2183 engine hangs on macOS 26.
             _trace_model_start = time.perf_counter()
-            with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+            with (
+                Scheduler._chunk_backpressure(self),
+                chunk_peak(_pre_active) as peak,
+                mx.stream(self._stream),
+            ):
                 model_kwargs = Scheduler._prefill_forward_kwargs(
                     self,
                     n_to_process,
@@ -5384,6 +5374,7 @@ class Scheduler:
                 requested_step=prefill_step_size,
                 throttled=throttled,
                 gathered_core=gathered_core,
+                peak_growth_bytes=peak.growth_bytes,
                 unowned_pool_bytes=Scheduler._unowned_pool_bytes(
                     self,
                     n_to_process,
@@ -5652,6 +5643,11 @@ class Scheduler:
         )
         return max(base_prediction, reallocation_prediction)
 
+    def full_chunk_bytes(self) -> int:
+        """Memory the prefill guard predicts for one chunk of the full size."""
+        step = self._base_prefill_step_size(0, sys.maxsize)
+        return int(self._predicted_chunk_transient(step, step))
+
     def _admission_transient_bound(
         self, n_tokens: int, kv_len: int, *, gathered_core: bool = False
     ) -> float:
@@ -5801,6 +5797,25 @@ class Scheduler:
         if any(rid != request_id for rid in getattr(self, "running", {})):
             return False
         return releasable() > 0
+
+    def _releasable_offload_bytes(self) -> int:
+        releasable = self.moe_offload_releasable
+        return releasable() if releasable is not None else 0
+
+    def _waits_for_offload_slots(self, request: "Request") -> bool:
+        if self.running and self._moe_offload_slots_released:
+            return True
+        return (
+            request.prefill_eviction_retries >= self._MAX_PREFILL_EVICTION_RETRIES
+            and not getattr(request, "_prefill_resumed", False)
+            and self._num_admitted_requests() > 0
+            and self._releasable_offload_bytes() > 0
+            and self.preflight_eviction_request(
+                num_prompt_tokens=request.num_prompt_tokens,
+                cached_tokens=request.cached_tokens,
+            )
+            is not None
+        )
 
     def _raise_prefill_eviction_if_available(
         self,
@@ -6487,7 +6502,7 @@ class Scheduler:
         with mx.stream(self._stream):
             for c, capacity in plans:
                 if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
-                    mx.eval(_grow_kv_capacity(c, capacity))
+                    mx.eval(grow_kv_capacity(c, capacity))
                 else:
                     mx.eval(c.reserve_prefill_capacity(capacity))
                 # Return each replaced buffer before growing the next cache,
@@ -6921,6 +6936,7 @@ class Scheduler:
         requested_step: int | None = None,
         throttled: bool = False,
         gathered_core: bool = False,
+        peak_growth_bytes: int | None = None,
         unowned_pool_bytes: int = 0,
     ) -> None:
         """Record footprint growth after a completed prefill chunk.
@@ -6938,6 +6954,8 @@ class Scheduler:
             and isinstance(monitor, MemoryMonitor)
             and monitor.uses_flat_overhead_accounting()
         ):
+            if peak_growth_bytes is None:
+                return
             min_chunk = max(1, self._prefill_min_chunk_tokens)
             representative = n_tokens >= min_chunk and not (
                 getattr(self, "_prefill_speed_priority", False)
@@ -6951,19 +6969,19 @@ class Scheduler:
             ) + monitor.estimate_prompt_kv_bytes(n_tokens)
             self._prefill_transient_tracker.observe_flat_overhead(
                 n_tokens,
-                delta,
+                peak_growth_bytes,
                 static_bytes=static,
                 gathered_core=gathered_core,
                 representative=representative,
             )
             logger.debug(
                 "[throttle:%s] flat-overhead rid=%s n=%d kv_len=%d "
-                "delta=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
+                "peak=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
                 loop_label,
                 request_id,
                 n_tokens,
                 kv_len,
-                delta / 1024**2,
+                peak_growth_bytes / 1024**2,
                 static / 1024**2,
                 self._prefill_transient_tracker.flat_overhead_bytes_for(
                     gathered_core
@@ -7055,7 +7073,7 @@ class Scheduler:
             kwargs["logits_to_keep"] = 1
         elif self._supports_skip_lm_head():
             kwargs["skip_lm_head"] = True
-        if self._mistral_offload_step and n > self.config.prefill_step_size:
+        if self._groups_offloaded_experts and n > self.config.prefill_step_size:
             kwargs["expert_batch_step"] = self.config.prefill_step_size
         return kwargs
 
@@ -7521,8 +7539,6 @@ class Scheduler:
             floor = getattr(self, "_qwen35_prefill_floor", 0)
             if floor and size < floor:
                 size = floor
-            if self._mistral_offload_step and self._prefill_speed_priority:
-                size = max(size, self._mistral_offload_step)
             wide = getattr(self, "_qwen4_wide_prefill_step", 0)
             if wide and (
                 processed_tokens > 0 or getattr(self, "_qwen4_wide_first_chunk", False)
@@ -8108,7 +8124,11 @@ class Scheduler:
         # The chunk views stay inside it for the same reason (single-stream
         # chunk eval graph, #2197/#2183).
         _trace_model_start = time.perf_counter()
-        with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+        with (
+            Scheduler._chunk_backpressure(self),
+            chunk_peak(_pre_active) as peak,
+            mx.stream(self._stream),
+        ):
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
             else:
@@ -8151,6 +8171,7 @@ class Scheduler:
             requested_step=head.requested_step,
             throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
+            peak_growth_bytes=peak.growth_bytes,
             unowned_pool_bytes=_unowned_pool,
         )
         for plan in plans:
@@ -10252,6 +10273,8 @@ class Scheduler:
                     mx.eval(leaves)
             return (self._PREFILL_SNAPSHOT_MARKER, extracted)
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug("Failed to extract prefill boundary snapshot: %s", e)
             return None
 
@@ -10930,6 +10953,8 @@ class Scheduler:
                 return None
             return extracted_cache, model_cache_config
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug(
                 "Failed to extract live cache for parser-stop cache store %s: %s",
                 request_id,
@@ -12737,6 +12762,7 @@ class Scheduler:
                     auto_size=self.config.paged_ssd_cache_auto_size,
                     hot_cache_max_bytes=self.config.hot_cache_max_size,
                     hot_cache_only=self.config.hot_cache_only,
+                    compression=self.config.cache_compression,
                     hot_cache_write_through=self.config.hot_cache_write_through,
                     hot_cache_budget=self.config.hot_cache_budget,
                     expected_model_name=name,
@@ -13997,8 +14023,8 @@ class Scheduler:
                     e,
                 )
 
-    def fail_all_requests(self) -> list[str]:
-        """Remove all running and waiting requests after unrecoverable error.
+    def fail_all_requests(self, keep_waiting: bool = False) -> list[str]:
+        """Remove running and waiting requests after unrecoverable error.
 
         Used as a safety net by engine_core when step() raises an
         unexpected exception, to prevent infinite loops.
@@ -14007,9 +14033,25 @@ class Scheduler:
         is called for non-corruption errors — corruption is already
         handled inside step().
 
+        Args:
+            keep_waiting: Leave queued requests that never started a prefill
+                or decode. At least one request is removed either way.
+
         Returns:
             List of failed request IDs.
         """
+        kept: list[Request] = []
+        if keep_waiting:
+            kept = [
+                request
+                for request in self.waiting
+                if request.prefill_started_at is None
+                and request.generation_started_at is None
+            ]
+            unfinished = self.requests.keys() - self._inflight_store_futures.keys()
+            if unfinished.issubset(request.request_id for request in kept):
+                del kept[:1]
+        kept_ids = {request.request_id for request in kept}
         failed_ids: list[str] = []
         for request_id in list(self.running):
             failed_ids.append(request_id)
@@ -14029,6 +14071,8 @@ class Scheduler:
         self.prefilling.clear()
         self._prefill_states.clear()
         for request in list(self.waiting):
+            if request.request_id in kept_ids:
+                continue
             failed_ids.append(request.request_id)
             req = self.requests.pop(request.request_id, None)
             self._clear_request_admission_bookkeeping(request.request_id)
@@ -14036,6 +14080,7 @@ class Scheduler:
                 req._extracted_cache = None
                 req.prompt_cache = None
         self.waiting.clear()
+        self.waiting.extend(kept)
         # Catch in-flight orphans: a request popped from self.waiting but
         # not yet added to self.running (or self.prefilling) sits as a
         # local in _schedule_waiting. If _do_external_prefill raises, the
@@ -14053,7 +14098,7 @@ class Scheduler:
         # success for non-streaming ``generate()`` callers (engine_core
         # returns the last queued output).
         for request_id in list(self.requests):
-            if request_id in self._inflight_store_futures:
+            if request_id in self._inflight_store_futures or request_id in kept_ids:
                 continue
             failed_ids.append(request_id)
             req = self.requests.pop(request_id, None)
@@ -14107,11 +14152,6 @@ class Scheduler:
         tracker = get_prefill_tracker()
         for rid in failed_ids:
             tracker.remove(rid)
-        # Republish the admin snapshot now that the queues are empty. The
-        # snapshot is normally published at the end of a successful step();
-        # when step() raises, the last published snapshot still lists the
-        # failed requests, so the dashboard and the macOS app keep showing
-        # them as "generating" until the next successful step (#2126).
         self._publish_admin_snapshot()
         return failed_ids
 
@@ -14405,11 +14445,13 @@ class Scheduler:
 
             request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
 
-        hot_cache_credit = self._releasable_hot_cache_credit(
+        # Invariant: slots return at the next decode step, so they lend no room to KV.
+        credit = min(self._releasable_offload_bytes(), est.transient)
+        credit += self._releasable_hot_cache_credit(
             self._cached_prefix_bytes(cached_tokens)
         )
         admission_limit = self._admission_limit_bytes()
-        if est.estimated - hot_cache_credit > admission_limit:
+        if est.estimated - credit > admission_limit:
             message = self._format_rejection_message(
                 estimated=est.estimated,
                 current=current,
@@ -14434,7 +14476,7 @@ class Scheduler:
         safety_rejection = self._preflight_safety_rejection(
             est=est,
             current_usage_bytes=current,
-            hot_cache_credit=hot_cache_credit,
+            hot_cache_credit=credit,
         )
         if safety_rejection is None:
             return
@@ -14726,6 +14768,8 @@ class Scheduler:
                 break
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
+            if self._waits_for_offload_slots(request):
+                break
             if self._should_defer_for_cache_freshness(request):
                 break
             if (
@@ -15108,12 +15152,13 @@ class Scheduler:
                     self._cleanup_prefill_abort_request(request)
                     continue
                 except Exception as e:
-                    if is_command_buffer_error(e):
-                        raise
                     from .patches.specprefill import cleanup_rope
 
-                    logger.error(f"SpecPrefill sparse prefill failed: {e}")
                     cleanup_rope(self.model)
+                    if is_command_buffer_error(e):
+                        raise
+
+                    logger.error(f"SpecPrefill sparse prefill failed: {e}")
                     request.specprefill_indices = None
                     tracker.remove(request.request_id)
                     if cache_to_use is not None:
@@ -15872,6 +15917,8 @@ class Scheduler:
                                     f"for request {request_id}"
                                 )
                     except Exception as e:
+                        if is_command_buffer_error(e):
+                            raise
                         logger.debug(f"Failed to extract cache for {request_id}: {e}")
 
                 self.total_completion_tokens += request.num_output_tokens
@@ -16332,6 +16379,8 @@ class Scheduler:
                                 )
                             self.block_aware_cache.clear_request_entry(request_id)
                         except Exception as e:
+                            if is_command_buffer_error(e):
+                                raise
                             logger.debug(
                                 f"Failed to submit async store for {request_id}: {e}"
                             )
@@ -18302,7 +18351,7 @@ class Scheduler:
                 )
             return None
         layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
-        numerics = numerics_revision_for_model(self.model)
+        numerics = numerics_revision_for_model(self.model, self.config.model_path)
 
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
@@ -18417,6 +18466,7 @@ class Scheduler:
                 auto_size=self.config.paged_ssd_cache_auto_size,
                 hot_cache_max_bytes=self.config.hot_cache_max_size,
                 hot_cache_only=self.config.hot_cache_only,
+                compression=self.config.cache_compression,
                 hot_cache_write_through=self.config.hot_cache_write_through,
                 hot_cache_budget=self.config.hot_cache_budget,
                 gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
@@ -18453,6 +18503,8 @@ class Scheduler:
                             if self.config.gdn_ssd_split_enabled
                             else "fp32"
                         ),
+                        compression=self.config.cache_compression,
+                        gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
                     )
                     if self.block_aware_cache is not None:
                         self.block_aware_cache.set_gdn_checkpoint_loader(

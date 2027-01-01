@@ -19,7 +19,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingTCPServer
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import uvicorn
@@ -227,6 +227,29 @@ class TestLifecycleCommand:
         assert cli.lifecycle_command(self._args("start")) == 0
         send.assert_called_once_with("start", timeout=1.0)
         wait.assert_called_once_with({"running", "unresponsive"}, 1.0)
+
+    def test_app_bundle_restart_is_not_resent_after_reply_timeout(
+        self, monkeypatch, capsys
+    ):
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(cli, "_open_macos_app", MagicMock())
+        send = MagicMock(
+            side_effect=[
+                ConnectionRefusedError(),
+                TimeoutError("timed out"),
+                {"ok": True, "state": "starting", "port": 8000},
+            ]
+        )
+        monkeypatch.setattr(cli, "_send_app_control", send)
+
+        args = self._args("restart", timeout=30.0, no_wait=True)
+        assert cli.lifecycle_command(args) == 1
+        assert send.call_args_list == [call("restart", timeout=30.0)] * 2
+        assert capsys.readouterr().out.strip() == (
+            "Failed to control oMLX.app: oMLX.app did not reply within 30s; "
+            "the restart may still finish"
+        )
 
     def test_homebrew_start_delegates_to_brew_services(self, monkeypatch):
         """Homebrew installs use the Homebrew service supervisor."""

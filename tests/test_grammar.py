@@ -12,6 +12,7 @@ Covers:
 
 import importlib
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -640,6 +641,10 @@ class TestMuseGlimmerStructuralTag:
         for token in tokens:
             assert matcher.accept_token(self._VOCAB.index(token)), token
 
+    def test_text_only_model_type_uses_muse_parser(self):
+        engine = SimpleNamespace(model_type="muse_glimmer_text")
+        assert _grammar_reasoning_parser(engine, None) == "muse_glimmer"
+
     @requires_xgrammar
     @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_spark"])
     @pytest.mark.parametrize("lead", [" to", "to"])
@@ -905,6 +910,38 @@ class TestCompileGrammarForRequest:
             ),
             max_whitespace_cnt=32,
         )
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        ("pattern", "accepted", "rejected"),
+        [
+            (r"\S", "two words", "  "),
+            ("^A", "A title", "No A"),
+            ("^a|b$", "xb", "xa"),
+            ("(?i)foo", "a FOO b", "bar"),
+            ("(^foo|bar)$", "foo", "xfoo"),
+        ],
+    )
+    def test_json_schema_pattern_matches_anywhere(self, pattern, accepted, rejected):
+        vocab = [chr(i) for i in range(32, 127)] + ["</s>"]
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab))
+        schema = {
+            "type": "object",
+            "properties": {"default": {"type": "string", "pattern": pattern}},
+            "patternProperties": {"^x-": {"type": "integer"}},
+            "required": ["default"],
+            "additionalProperties": False,
+        }
+        compiled = self._call(
+            _make_engine(grammar_compiler=compiler),
+            response_format={"type": "json_schema", "json_schema": {"schema": schema}},
+        )
+
+        def accepts(value):
+            return xgr.GrammarMatcher(compiled).accept_string(json.dumps(value))
+
+        assert accepts({"default": accepted, "x-id": 1})
+        assert not accepts({"default": rejected})
 
     def test_bare_regex(self):
         compiler = MagicMock()
@@ -1172,6 +1209,17 @@ class TestToolCallAlternative:
         for invalid in ("123", '"abc"'):
             assert not self._accepts(grammar, invalid)
 
+    def test_reasoning_json_object_stays_object_or_array(self, tool_compiler):
+        grammar = _compile_grammar_for_request(
+            _make_engine(grammar_compiler=tool_compiler),
+            response_format={"type": "json_object"},
+            reasoning_parser="qwen_3_5",
+        )
+        for valid in ('{"a":1}', "[1]"):
+            assert self._accepts(grammar, "Checked.</think>\n\n" + valid)
+        for invalid in ("123", '"abc"'):
+            assert not self._accepts(grammar, "Checked.</think>\n\n" + invalid)
+
     @pytest.mark.parametrize("thinking", [False, True])
     def test_reasoning_keeps_tools_and_final_json(self, tool_compiler, thinking):
         grammar = self._compile(
@@ -1300,27 +1348,25 @@ class TestToolCallAlternative:
         assert _json_instruction_for_request(None, None, response_format=rf) is None
 
 
-@requires_xgrammar
-@pytest.mark.parametrize("partial", [False, True])
-def test_qwen4_exp_request_grammar_follows_thinking(
-    monkeypatch, tool_compiler, partial
+def _grammar_request_engine(
+    monkeypatch, compiler, model_type, apply_chat_template, **tokenizer_attrs
 ):
     parser = importlib.import_module("mlx_lm.tool_parsers.qwen3_coder")
     engine = BatchedEngine(model_name="test-model")
     engine._loaded = True
-    engine._model = SimpleNamespace(config=SimpleNamespace(model_type="qwen4_exp"))
+    engine._model = SimpleNamespace(config=SimpleNamespace(model_type=model_type))
     engine._tokenizer = SimpleNamespace(
-        encode=lambda *args, **kwargs: [11],
         tool_call_start=parser.tool_call_start,
         tool_call_end=parser.tool_call_end,
+        **tokenizer_attrs,
     )
     engine._preprocess_messages = lambda messages: messages
-    engine._apply_chat_template = MagicMock(return_value="prompt")
+    engine._apply_chat_template = apply_chat_template
     engine.start = AsyncMock()
     engine.preflight_chat = AsyncMock()
     engine.chat = AsyncMock(return_value=GenerationOutput(text=_TOOL_FINAL))
     monkeypatch.setattr(
-        BatchedEngine, "grammar_compiler", property(lambda _self: tool_compiler)
+        BatchedEngine, "grammar_compiler", property(lambda _self: compiler)
     )
     state = srv.ServerState()
     state.engine_pool = MagicMock()
@@ -1332,6 +1378,21 @@ def test_qwen4_exp_request_grammar_follows_thinking(
     monkeypatch.setattr(srv, "validate_context_window", MagicMock())
     monkeypatch.setitem(
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    return engine
+
+
+@requires_xgrammar
+@pytest.mark.parametrize("partial", [False, True])
+def test_qwen4_exp_request_grammar_follows_thinking(
+    monkeypatch, tool_compiler, partial
+):
+    engine = _grammar_request_engine(
+        monkeypatch,
+        tool_compiler,
+        "qwen4_exp",
+        MagicMock(return_value="prompt"),
+        encode=lambda *args, **kwargs: [11],
     )
     prefill = {"role": "assistant", "content": "Answer:", "partial": True}
     body = {
@@ -1355,6 +1416,120 @@ def test_qwen4_exp_request_grammar_follows_thinking(
         assert matcher.accept_token(256)
         assert matcher.is_terminated()
     assert not xgr.GrammarMatcher(grammar).accept_string(prefix + '{"answer":"maybe"}')
+
+
+_THOUGHT = "Check.</think>\n\n"
+_THINK_OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+_CHECK_CALL = {"name": "check", "arguments": "{}"}
+_TOOL_TURN = {
+    "messages": [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": _CHECK_CALL}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ],
+    "input": [
+        {"role": "user", "content": "Hi"},
+        {"type": "function_call", "call_id": "c1", **_CHECK_CALL},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+    ],
+}
+
+
+@requires_xgrammar
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize(
+    "model_type,opener,extra,accepted,rejected,budget",
+    [
+        (
+            "qwen3_5",
+            "<think>\n",
+            {},
+            [_THOUGHT + _TOOL_FINAL, _THOUGHT + _TOOL_CALL],
+            [_TOOL_FINAL],
+            50,
+        ),
+        (
+            "gemma4",
+            "<|think|>",
+            {},
+            ["<|channel>thought\nCheck.<channel|>" + _TOOL_FINAL, _TOOL_FINAL],
+            ["Check.<channel|>" + _TOOL_FINAL],
+            50,
+        ),
+        (
+            "minimax_m3_vl",
+            "<mm:think>",
+            {},
+            ["Check.</mm:think>" + _TOOL_FINAL],
+            [_TOOL_FINAL],
+            50,
+        ),
+        ("qwen3", "", {}, [_TOOL_FINAL], ["<think>"], None),
+        ("qwen3_5", "<think>\n", _THINK_OFF, [_TOOL_FINAL], [_THOUGHT], None),
+        ("deepseek_v3", "<think>\n", _TOOL_TURN, [_TOOL_FINAL], [_THOUGHT], None),
+    ],
+)
+def test_template_thinking_state_selects_request_grammar(
+    monkeypatch,
+    tool_compiler,
+    path,
+    model_type,
+    opener,
+    extra,
+    accepted,
+    rejected,
+    budget,
+):
+    def apply_chat_template(messages, tools=None, chat_template_kwargs=None, **_):
+        if (chat_template_kwargs or {}).get("enable_thinking") is False:
+            return "<think>\n\n</think>\n\n"
+        return "" if messages[-1]["role"] == "tool" else opener
+
+    engine = _grammar_request_engine(
+        monkeypatch,
+        tool_compiler,
+        model_type,
+        apply_chat_template,
+        encode=lambda text, **kwargs: [
+            {"<think>": 300, "</think>": 301}.get(part, 1)
+            for part in re.findall(r"</?think>|.", text, re.DOTALL)
+        ],
+        chat_template="{% if role == 'tool' %}{{ tool_calls }}{% endif %}",
+        think_start_id=300,
+        think_end_id=301,
+    )
+    schema = {"name": "answer", "schema": _TOOL_SCHEMA}
+    if path == "/v1/responses":
+        body = {
+            "input": "Hi",
+            "text": {"format": {"type": "json_schema", **schema}},
+            "tools": [{"type": "function", "name": "check"}],
+            "max_output_tokens": 100,
+        }
+    else:
+        body = {
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {"type": "json_schema", "json_schema": schema},
+            "tools": _TOOLS,
+            "max_tokens": 100,
+        }
+
+    response = TestClient(srv.app).post(
+        path, json={"model": "test-model", **body, **extra}
+    )
+
+    assert response.status_code == 200, response.text
+    grammar = engine.chat.call_args.kwargs["compiled_grammar"]
+    for text in accepted:
+        matcher = xgr.GrammarMatcher(grammar)
+        assert matcher.accept_string(text) and matcher.accept_token(256), text
+    for text in rejected:
+        matcher = xgr.GrammarMatcher(grammar)
+        assert not (matcher.accept_string(text) and matcher.accept_token(256)), text
+    assert engine.chat.call_args.kwargs.get("thinking_budget") == budget
 
 
 class TestResponseFormatRequestsStrict:

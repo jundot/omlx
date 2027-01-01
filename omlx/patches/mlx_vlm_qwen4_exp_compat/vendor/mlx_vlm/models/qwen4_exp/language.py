@@ -5068,6 +5068,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 f"{runtime_prefix}.shard_{shard_index}",
                 f"{runtime_prefix}.shards.{shard_index}",
                 f"{mlx_lm_prefix}.{shard_index}",
+                f"{mlx_lm_prefix}.shard_{shard_index}",
             )
             base = next(
                 (

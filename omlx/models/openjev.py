@@ -15,7 +15,6 @@ is kept, so later requests about the same state and image reuse it.
 """
 
 import ast
-import copy
 import json
 import math
 from collections.abc import Generator
@@ -30,6 +29,7 @@ from .decision import (
     DecisionBackbone,
     DecisionContextLengthError,
     DecisionRequestError,
+    clone_cache,
     decode_images,
     image_digest,
     round4,
@@ -49,6 +49,9 @@ NOUL_CLIP = 1e-4
 RAW_IMAGE_MIN_CHARS = 2000
 HISTORY_KEYS = ("previous_actions", "history", "recent_actions")
 SCORE_SUFFIX = " Rate along the ordered levels below (lowest first)."
+_FORWARD_PASS_TOKENS = 32
+_MAX_TAIL_BATCH = 16
+_TAIL_BATCH_MEMORY_LIMIT = 2 * 1024**3
 
 
 @dataclass
@@ -380,32 +383,42 @@ class OpenJevModel:
     ) -> Generator[int, None, dict]:
         """Run every readout, yielding per prefill chunk, then build answers."""
         first = [ids for item in plan.items for ids in item.group_ids]
+        first_counts = [len(group) for item in plan.items for group in item.groups]
         shared = yield from self._prefill_shared_prefix(plan, first, chunk_size)
-        answers = {}
-        input_tokens = 0
+        first_probs = yield from self._run_readouts(
+            plan, first, first_counts, shared, chunk_size
+        )
+        answers: dict[str, dict] = {}
+        input_tokens = sum(len(ids) for ids in first)
         cached_tokens = 0 if shared is None else shared[3]
+        offset = 0
+        grouped: list[tuple[_Question, list[list[float]], np.ndarray, int]] = []
         for item in plan.items:
-            parts = []
-            for group, ids in zip(item.groups, item.group_ids, strict=True):
-                probs = yield from self._readout(
-                    plan, ids, len(group), shared, chunk_size
-                )
-                parts.append(probs)
-                input_tokens += len(ids)
-            if len(parts) == 1:
-                probs = parts[0]
+            num_groups = len(item.groups)
+            parts = first_probs[offset : offset + num_groups]
+            offset += num_groups
+            if num_groups == 1:
+                answers[item.question_id] = self._answer(item, plan.questions, parts[0])
             else:
                 winners = [
                     item.options[group[int(np.argmax(p))]]
                     for group, p in zip(item.groups, parts, strict=True)
                 ]
                 ids = self._prompt_ids(plan, item.instructions, winners)
-                final = yield from self._readout(
-                    plan, ids, len(winners), shared, chunk_size
-                )
                 input_tokens += len(ids)
+                answers[item.question_id] = {}
+                grouped.append((item, parts, ids, len(winners)))
+        if grouped:
+            final_probs = yield from self._run_readouts(
+                plan,
+                [g[2] for g in grouped],
+                [g[3] for g in grouped],
+                shared,
+                chunk_size,
+            )
+            for (item, parts, _, _), final in zip(grouped, final_probs, strict=True):
                 probs = compose_groups(parts, final)
-            answers[item.question_id] = self._answer(item, plan.questions, probs)
+                answers[item.question_id] = self._answer(item, plan.questions, probs)
         return {
             "answers": answers,
             "input_tokens": input_tokens,
@@ -415,7 +428,6 @@ class OpenJevModel:
     def _prefill_shared_prefix(
         self, plan: OpenJevPlan, readouts: list[np.ndarray], chunk_size: ChunkSize
     ) -> Generator[int, None, tuple | None]:
-        """Prefill the longest token prefix common to every first readout."""
         backbone = self.backbone
         if backbone.prefix_cache is None and len(readouts) < 2:
             return None
@@ -442,7 +454,7 @@ class OpenJevModel:
             images=plan.images,
         )
         last_position = shared.last_position
-        if length > stored:
+        if (len(readouts) - 1) * (length - stored) >= _FORWARD_PASS_TOKENS:
             tail = reference[stored:length]
             embeds, positions = backbone.embed_continuation(tail, last_position)
             yield from backbone.prefill(
@@ -450,8 +462,11 @@ class OpenJevModel:
             )
             if positions is not None:
                 last_position = positions[:, :, -1]
+            prefix_len = length
+        else:
+            prefix_len = stored
         cached_tokens = stored if shared.cached else 0
-        return reference[:length], shared.cache, last_position, cached_tokens
+        return reference[:prefix_len], shared.cache, last_position, cached_tokens
 
     def _common_length(self, plan: OpenJevPlan, readouts: list[np.ndarray]) -> int:
         length = min(len(ids) for ids in readouts) - 1
@@ -467,41 +482,106 @@ class OpenJevModel:
                 return 0
         return length
 
-    def _readout(
+    def _scores_to_probs(
+        self, hidden: mx.array, counts: list[int]
+    ) -> list[list[float]]:
+        letter_ids = mx.array(self._letter_ids[: max(counts)])
+        rows = self.backbone.output_rows(letter_ids).astype(mx.float32)
+        logits = hidden.astype(mx.float32) @ rows.T
+        table = np.asarray(logits.tolist(), dtype=np.float64)
+        probs = []
+        for row, count in enumerate(counts):
+            scores = table[row, :count]
+            if not np.all(np.isfinite(scores)):
+                raise RuntimeError("option letter scores are not finite")
+            z = scores / self.readout_temperature
+            weights = np.exp(z - z.max())
+            probs.append((weights / weights.sum()).tolist())
+        return probs
+
+    def _group_tail_batches(
+        self,
+        indices: list[int],
+        readouts: list[np.ndarray],
+        max_batch: int,
+    ) -> list[list[int]]:
+        batches: list[list[int]] = []
+        previous = 0
+        for idx in sorted(indices, key=lambda i: len(readouts[i])):
+            length = len(readouts[idx])
+            if (
+                not batches
+                or len(batches[-1]) >= max_batch
+                or len(batches[-1]) * (length - previous) > _FORWARD_PASS_TOKENS
+            ):
+                batches.append([])
+            batches[-1].append(idx)
+            previous = length
+        return batches
+
+    def _run_readouts(
         self,
         plan: OpenJevPlan,
-        ids: np.ndarray,
-        count: int,
+        readouts: list[np.ndarray],
+        counts: list[int],
         shared: tuple | None,
         chunk_size: ChunkSize,
-    ) -> Generator[int, None, list[float]]:
-        """Return the probabilities of the first ``count`` option letters."""
+    ) -> Generator[int, None, list[list[float]]]:
+        results: list[list[float]] = [[] for _ in readouts]
+        batched: list[int] = []
+        unshared: list[int] = []
+        prefix = None if shared is None else shared[0]
+        for idx, ids in enumerate(readouts):
+            if (
+                prefix is not None
+                and len(ids) > len(prefix)
+                and np.array_equal(ids[: len(prefix)], prefix)
+            ):
+                batched.append(idx)
+            else:
+                unshared.append(idx)
+
         backbone = self.backbone
-        if shared is not None and np.array_equal(ids[: len(shared[0])], shared[0]):
+        if shared is not None and batched:
             prefix, prefix_cache, last_position, _ = shared
-            # Caches update in place; each readout continues from its own copy.
-            cache = copy.deepcopy(prefix_cache)
-            tail = ids[len(prefix) :]
-            embeds, positions = backbone.embed_continuation(tail, last_position)
-        else:
-            cache = backbone.make_cache()
-            tail = ids
+            prefix_len = len(prefix)
+            max_batch = min(
+                _MAX_TAIL_BATCH,
+                max(1, _TAIL_BATCH_MEMORY_LIMIT // sum(c.nbytes for c in prefix_cache)),
+            )
+            for group_indices in self._group_tail_batches(batched, readouts, max_batch):
+                tails = [readouts[i][prefix_len:] for i in group_indices]
+                lengths = [len(t) for t in tails]
+                padded = np.zeros((len(tails), max(lengths)), dtype=np.int32)
+                for row, tail in enumerate(tails):
+                    padded[row, : len(tail)] = tail
+                cache = clone_cache(prefix_cache, len(tails))
+                embeds, positions = backbone.embed_continuations(padded, last_position)
+                hidden = yield from backbone.prefill_batched(
+                    padded, lengths, embeds, positions, cache, chunk_size
+                )
+                probs_batch = self._scores_to_probs(
+                    hidden, [counts[i] for i in group_indices]
+                )
+                for idx, probs in zip(group_indices, probs_batch, strict=True):
+                    results[idx] = probs
+
+        for idx in unshared:
+            ids = readouts[idx]
             embeds, positions = backbone.embed(
                 ids, plan.pixel_values, plan.image_grid_thw
             )
-        hidden = yield from backbone.prefill(
-            tail, embeds, positions, cache, chunk_size, keep_all=False
-        )
-        logits = backbone.logits(hidden).astype(mx.float32)
-        logprobs = logits - mx.logsumexp(logits)
-        scores = np.asarray(
-            logprobs[mx.array(self._letter_ids[:count])].tolist(), dtype=np.float64
-        )
-        if not np.all(np.isfinite(scores)):
-            raise RuntimeError("option letter scores are not finite")
-        z = scores / self.readout_temperature
-        weights = np.exp(z - z.max())
-        return (weights / weights.sum()).tolist()
+            hidden = yield from backbone.prefill(
+                ids,
+                embeds,
+                positions,
+                backbone.make_cache(),
+                chunk_size,
+                keep_all=False,
+            )
+            results[idx] = self._scores_to_probs(hidden[None], [counts[idx]])[0]
+
+        return results
 
     def _answer(self, item: _Question, questions: dict, probs: list[float]) -> dict:
         if item.kind == "choice":
