@@ -296,7 +296,7 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "head_dim": 128,
     },
     _NEMOCHONK_FAMILY: {
-        "model_type": "nemochonk",
+        "model_type": frozenset({"nemochonk", "mistral_large5"}),
         "max_position_embeddings": _NEMOCHONK_CONTEXT,
         "hidden_size": 3072,
         "num_hidden_layers": 40,
@@ -320,7 +320,7 @@ _FAMILY_VERSIONS = {
 }
 _MLX_FAMILY_VERSIONS = {"Flint": (1, 7, 1)}
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
-_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _NEMOCHONK_FAMILY})
+_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset(
@@ -621,6 +621,8 @@ def _experts_problem(family: str, text: dict, gguf: bool, binary: SplashBinary) 
     count, or ""."""
     full = SPLASH_FAMILIES[family].get("num_experts")
     experts = text.get("num_experts")
+    if experts is None:
+        experts = text.get("n_routed_experts")
     if full is None or experts in (None, full):
         return ""
     if not gguf:
@@ -726,11 +728,12 @@ def _quantization_problem(config: dict, binary: SplashBinary, family: str) -> st
 def _is_splash_draft(draft: dict, text: dict) -> bool:
     architectures = draft.get("architectures") or []
     target_layers = text.get("num_hidden_layers")
+    family = splash_family({"text_config": text})
     if text.get("model_type") == _INKLING2_TEXT_TYPE:
         target_layers = _INKLING2_LAYER_VISITS
-    elif splash_family({"text_config": text}) == _QWEN4_FAMILY:
+    elif family == _QWEN4_FAMILY:
         target_layers = None
-    elif text.get("model_type") == "nemochonk":
+    elif family == _NEMOCHONK_FAMILY:
         target_layers = _NEMOCHONK_DRAFT_TARGET_LAYERS
     return (
         "DFlash2DraftModel" in architectures
