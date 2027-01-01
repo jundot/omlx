@@ -1204,7 +1204,6 @@ def extract_text_content(
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-    model_name: str | None = None,
     history_reasoning: str | None = None,
 ) -> List[dict]:
     """
@@ -1227,7 +1226,6 @@ def extract_text_content(
             behavior by moving system messages to the front. Server code can
             set this to False and call ``prepare_system_messages_for_template``
             after tools/template kwargs are known.
-        model_name: Model name for model-specific content handling.
         history_reasoning: ``"drop"`` discards echoed reasoning on every
             historical assistant message; ``"trim"`` keeps only the last
             assistant message's. None/``"keep"`` keeps everything.
@@ -1377,9 +1375,7 @@ def extract_text_content(
             # Simple text message
             processed_messages.append({"role": role, "content": content, **_extra})
         elif isinstance(content, list):
-            # Content array - extract text parts
-            # Note: For translate-gemma models, batched.py's _preprocess_translate_gemma_messages
-            # will handle the conversion to the required format
+            # Content array - extract text parts only
             combined_text = _extract_text_from_content_list(content)
             processed_messages.append(
                 {"role": role, "content": combined_text, **_extra}
