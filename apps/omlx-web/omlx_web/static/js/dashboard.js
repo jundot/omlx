@@ -160,6 +160,10 @@
             _customThemeSavedTimer: null,
             _customThemeJsonCopiedTimer: null,
             _customThemeReady: false,
+            // Theme pack picker: the draft is the folder name, '' means stock.
+            themePackDraft: '',
+            themePackSaving: false,
+            themePackError: '',
 
             // Global settings section rail
             settingsActiveSection: 'settings-language',
@@ -1350,6 +1354,8 @@
                     const response = await fetch('/admin/api/global-settings');
                     if (response.ok) {
                         const data = await response.json();
+                        // Keep an unsaved pack choice; only an untouched draft follows the server.
+                        const previousPack = this.themePackSaved;
                         // Deep merge to preserve defaults for missing fields
                         // Handle model_dirs: prefer list, fallback to single model_dir
                         const modelDirs = data.model?.model_dirs?.length
@@ -1378,6 +1384,9 @@
                             system: { ...this.globalSettings.system, ...data.system },
                         };
                         this.globalSettings.ui = { language: 'en', dashboard_layout: null, ...(data.ui || {}) };
+                        if (this.themePackDraft === previousPack) this.themePackDraft = this.themePackSaved;
+                        // The x-for options render after x-model has run; show the saved pack once they exist.
+                        this.$nextTick(() => this.syncThemePackSelect());
                         this.showApiKey = false;
                         this.revealedStoredApiKey = '';
                         const layoutLib = this._dashLayoutLib();
@@ -8295,6 +8304,59 @@
             async confirmCustomThemeRestore() {
                 this.showCustomThemeRestoreConfirm = false;
                 await this.saveCustomTheme(null);
+            },
+
+            // =================================================================
+            // Theme pack
+            // =================================================================
+            get installedThemePacks() {
+                const packs = this.globalSettings.ui.installed_theme_packs;
+                return Array.isArray(packs) ? packs.filter(pack => typeof pack === 'string' && pack) : [];
+            },
+
+            get themePackSaved() {
+                const pack = this.globalSettings.ui.theme_pack;
+                return typeof pack === 'string' ? pack : '';
+            },
+
+            get themePackDirty() {
+                return this.themePackDraft !== this.themePackSaved;
+            },
+
+            syncThemePackSelect() {
+                const select = this.$refs?.themePackSelect;
+                if (select && select.value !== this.themePackDraft) select.value = this.themePackDraft;
+            },
+
+            themePackEmptyHint() {
+                const base = this.globalSettings.base_path || '~/.omlx';
+                return window.t('settings.theme.pack.empty')
+                    .replace('{path}', `${base}/themes/<name>/theme.css`);
+            },
+
+            // Every page links the pack before first paint, so a save reloads the page.
+            async applyThemePack() {
+                if (this.themePackSaving || !this.themePackDirty) return;
+                this.themePackSaving = true;
+                this.themePackError = '';
+                const pack = this.themePackDraft || null;
+                try {
+                    const response = await fetch('/admin/api/global-settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ ui_theme_pack: pack }),
+                    });
+                    if (!response.ok) throw new Error(await response.text() || response.statusText);
+                    this.globalSettings.ui.theme_pack = pack;
+                    window.location.reload();
+                } catch (error) {
+                    this.themePackDraft = this.themePackSaved;
+                    this.$nextTick(() => this.syncThemePackSelect());
+                    this.themePackError = window.t('settings.theme.pack.save_failed');
+                    console.error('Failed to save theme pack:', error);
+                } finally {
+                    this.themePackSaving = false;
+                }
             },
 
             openCustomThemeSettings() {

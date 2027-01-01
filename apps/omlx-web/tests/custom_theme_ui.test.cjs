@@ -33,6 +33,15 @@ test('only known tokens with opaque colors reach the stylesheet', () => {
     assert.doesNotMatch(css, /dark/);
 });
 
+test('neutral hover and disabled steps follow the theme', () => {
+    const css = theme.css({
+        light: {'bg-tertiary': '#112233', 'text-tertiary': '#445566'},
+        dark: {},
+    });
+    assert.match(css, /--surface-scale-200: 17 34 51;/);
+    assert.match(css, /--text-scale-300: 68 85 102;/);
+});
+
 test('muted leaves text-neutral-400 on the tertiary channel', () => {
     assert.doesNotMatch(theme.css({light: {'text-muted': '#94a3b9'}, dark: {}}), /--text-scale-400/);
     assert.match(theme.css({light: {'text-tertiary': '#555555'}, dark: {}}), /--text-scale-400: 85 85 85;/);
@@ -128,4 +137,110 @@ test('loading partial JSON keeps the other draft colors', () => {
     assert.equal(state.customThemeDraft.light['bg-primary'], '#fafafa');
     assert.equal(state.customThemeDraft.dark['link-color'], '#88aaff');
     assert.equal(state.customThemeDraft.dark['text-primary'], '#111111');
+});
+
+// The page state with the theme pack picker's server calls stubbed.
+function loadDashboard({fetch: fetchImpl, strings = {}} = {}) {
+    const source = fs.readFileSync(path.join(WEB, 'static/js/dashboard.js'), 'utf8');
+    let reloads = 0;
+    const state = vm.runInNewContext(source + '\n dashboard;', {
+        localStorage: {getItem: () => null},
+        THEME_STORAGE_KEY: 'theme', ENHANCED_READABILITY_KEY: 'readability',
+        window: {
+            t: key => (key in strings ? strings[key] : key),
+            OmlxCustomTheme: theme,
+            location: {reload: () => { reloads += 1; }},
+        },
+        navigator: {language: 'en'}, document: {},
+        console: {error: () => {}, debug: () => {}, log: () => {}},
+        fetch: fetchImpl,
+    })();
+    // Alpine's magic; the vm state has no reactive DOM to schedule against.
+    state.$nextTick = callback => { callback(); return Promise.resolve(); };
+    return {state, reloads: () => reloads};
+}
+
+test('the pack draft starts at the saved pack and turns dirty on a choice', () => {
+    const {state} = loadDashboard();
+    state.globalSettings.ui = {installed_theme_packs: ['midnight', 'sand'], theme_pack: 'midnight'};
+    state.themePackDraft = 'midnight';
+    assert.deepEqual(JSON.parse(JSON.stringify(state.installedThemePacks)), ['midnight', 'sand']);
+    assert.equal(state.themePackSaved, 'midnight');
+    assert.equal(state.themePackDirty, false);
+    state.themePackDraft = 'sand';
+    assert.equal(state.themePackDirty, true);
+});
+
+test('loading settings fills an untouched pack draft but keeps a choice', async () => {
+    let ui = {language: 'en', theme_pack: 'midnight', installed_theme_packs: ['midnight', 'sand']};
+    const {state} = loadDashboard({fetch: async () => ({ok: true, json: async () => ({ui})})});
+    await state.loadGlobalSettings();
+    assert.equal(state.themePackDraft, 'midnight');
+    assert.equal(state.themePackDirty, false);
+
+    state.themePackDraft = 'sand';
+    await state.loadGlobalSettings();
+    assert.equal(state.themePackDraft, 'sand');
+    assert.equal(state.themePackDirty, true);
+
+    // The server changed and the draft is no longer tied to the old value.
+    ui = {language: 'en', theme_pack: 'dusk', installed_theme_packs: ['dusk', 'midnight', 'sand']};
+    await state.loadGlobalSettings();
+    assert.equal(state.themePackDraft, 'sand');
+});
+
+test('applying a pack posts ui_theme_pack and reloads the page', async () => {
+    const posts = [];
+    const {state, reloads} = loadDashboard({fetch: async (url, options) => {
+        posts.push({url, options});
+        return {ok: true, text: async () => ''};
+    }});
+    state.globalSettings.ui = {installed_theme_packs: ['midnight', 'sand'], theme_pack: 'midnight'};
+    state.themePackDraft = 'sand';
+    await state.applyThemePack();
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].url, '/admin/api/global-settings');
+    assert.equal(posts[0].options.method, 'POST');
+    assert.deepEqual(JSON.parse(posts[0].options.body), {ui_theme_pack: 'sand'});
+    assert.equal(state.globalSettings.ui.theme_pack, 'sand');
+    assert.equal(state.themePackError, '');
+    assert.equal(reloads(), 1);
+});
+
+test('choosing stock clears ui_theme_pack with null', async () => {
+    const posts = [];
+    const {state, reloads} = loadDashboard({fetch: async (url, options) => {
+        posts.push({url, options});
+        return {ok: true, text: async () => ''};
+    }});
+    state.globalSettings.ui = {installed_theme_packs: ['midnight'], theme_pack: 'midnight'};
+    state.themePackDraft = '';
+    await state.applyThemePack();
+    assert.deepEqual(JSON.parse(posts[0].options.body), {ui_theme_pack: null});
+    assert.equal(state.globalSettings.ui.theme_pack, null);
+    assert.equal(reloads(), 1);
+});
+
+test('a failed pack save shows an error and restores the saved selection', async () => {
+    const {state, reloads} = loadDashboard({fetch: async () => ({
+        ok: false, status: 400, statusText: 'Bad Request', text: async () => '{"detail":"nope"}',
+    })});
+    state.globalSettings.ui = {installed_theme_packs: ['midnight', 'sand'], theme_pack: 'midnight'};
+    state.themePackDraft = 'sand';
+    await state.applyThemePack();
+    assert.equal(state.themePackDraft, 'midnight');
+    assert.equal(state.themePackError, 'settings.theme.pack.save_failed');
+    assert.equal(state.themePackSaving, false);
+    assert.equal(state.globalSettings.ui.theme_pack, 'midnight');
+    assert.equal(reloads(), 0);
+});
+
+test('the empty pack hint names the folder to create', () => {
+    const {state} = loadDashboard({strings: {
+        'settings.theme.pack.empty': 'Add one at {path} and reload.',
+    }});
+    state.globalSettings.base_path = '/srv/omlx';
+    assert.equal(state.themePackEmptyHint(), 'Add one at /srv/omlx/themes/<name>/theme.css and reload.');
+    state.globalSettings.base_path = '';
+    assert.equal(state.themePackEmptyHint(), 'Add one at ~/.omlx/themes/<name>/theme.css and reload.');
 });

@@ -1,10 +1,14 @@
 <!DOCTYPE html>
-<html lang="{{ current_lang }}">
+{% set theme_pack_folder = theme_pack() %}
+<html lang="{{ current_lang }}"{% if theme_pack_folder %} data-theme-pack="{{ theme_pack_folder.name }}"{% endif %}>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}{{ t('app.title') }}{% endblock %}</title>
     <link rel="icon" type="image/svg+xml" href="/admin/static/favicon.svg">
+    <!-- Machine-readable theming contract for agents: see also the comment on
+         the Theme Settings tab and docs/web-ui-design.md. -->
+    <meta name="omlx-theme-api" content="Theme state: {base_path}/settings.json ui.custom_theme + ui.theme_pack. Read/write: GET/POST /admin/api/global-settings with 'Authorization: Bearer &lt;api_key&gt;'. Payload: {&quot;ui_custom_theme&quot;:{&quot;light&quot;:{&quot;&lt;token&gt;&quot;:&quot;#rrggbb&quot;},&quot;dark&quot;:{...}}} or {&quot;ui_theme_pack&quot;:&quot;&lt;name under {base_path}/themes/&gt;&quot;}. 22 tokens, opaque hex, omitted tokens keep stock colours.">
 
     <!-- Inter Font (self-hosted, Latin) -->
     <link rel="stylesheet" href="/admin/static/fonts/inter/inter.css">
@@ -30,6 +34,11 @@
     <link rel="stylesheet" href="{{ static('css/tailwind.css') }}">
     <!-- Status roles, on every page after the utilities they replace -->
     <link rel="stylesheet" href="{{ static('css/status.css') }}">
+
+    <!-- Theme pack: decked styling layered over the color tokens -->
+    {% if theme_pack_folder %}
+    <link rel="stylesheet" href="/admin/theme/theme.css?v={{ theme_pack_version() }}">
+    {% endif %}
 
     <!-- Alpine.js -->
     <script defer src="/admin/static/js/alpine.min.js"></script>

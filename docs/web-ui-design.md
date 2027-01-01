@@ -13,6 +13,8 @@ The palette and the light semantic colors are defined in `apps/omlx-web/omlx_web
 - Only these neutral utilities resolve through the `*-scale-*` channels: `bg-white`, `bg-neutral-50/100/200`, `border-neutral-100/200/300` (and the matching `divide-*`), the `from-`, `via-` and `to-neutral-50/100` gradient stops, and `text-neutral-300` through `text-neutral-900`. `bg-neutral-300` and above are fixed palette values. `tailwind.config.js` maps the 16 Tailwind hue families plus `white` and `black`; `slate`, `zinc`, `stone`, `yellow`, `lime` and `fuchsia` are not mapped and keep Tailwind's defaults.
 - Families outside Tailwind's palette: `night-*` (dark mode surfaces and text), `signal-red-*` (the readability red), `mid-gray` (empty cells in the usage strip), and the non-standard `zinc-450` step used by the dark channels.
 
+Two more channels close the neutral ramp: `bg-tertiary` also paints `surface-scale-200` (the `bg-neutral-200` hover/disabled step) and `text-tertiary` also paints `text-scale-300` (`text-neutral-300`). The OFF switch track reads `--border-normal` directly, so it stays visible on a themed `bg-tertiary`.
+
 Where to use what:
 
 | Place | Use |
@@ -47,6 +49,42 @@ These steps are the danger role: `status.css` resolves `text-red-500/600/700` th
 Column chrome never reads the draft, so editing a surface token does not flip a column. Clicking a part of the Preview focuses its input, so every part must be registered in `theme_preview.js` `hit()`.
 
 The server checks only the shape: `#rrggbb` (six digits), a token name matching `[a-z][a-z0-9-]{0,47}`, and at most 64 entries per mode. Contrast is the editor's job.
+
+### For agents
+
+Tooling that has to theme oMLX should not reverse-engineer the editor:
+
+- state lives in `{base_path}/settings.json` under `ui.custom_theme` and `ui.theme_pack`; do not edit that file while the server runs, it saves from memory;
+- read and write with `GET`/`POST /admin/api/global-settings` and `Authorization: Bearer <api_key>`;
+- `ui_custom_theme` takes `{"light": {"<token>": "#rrggbb"}, "dark": {...}}`, omitted tokens keep stock colours;
+- `ui_theme_pack` takes a folder name under `{base_path}/themes/`, or `null`.
+
+The same contract is in a `<meta name="omlx-theme-api">` tag on every admin page and in an HTML comment at the top of the Theme Settings tab, so an agent that opens the page finds it without a round trip.
+
+### Theme packs
+
+Tokens cover colour roles; they cannot express art direction (sky gradients, textures, glass, display type). A theme pack is the layer for that: `ui.theme_pack` names a folder under `{base_path}/themes/`, and every page links `<base_path>/themes/<name>/theme.css` before first paint.
+
+- The server validates the name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`) and refuses to select a folder that does not exist. `None` restores stock styling.
+- `GET /admin/theme/<path>` serves the pack file by file (CSS, SVG, images, fonts). It resolves the target against the pack root and rejects anything that escapes it; responses are `Cache-Control: no-cache`, and the stylesheet URL is versioned by mtime.
+- `base.html` links the pack after `status.css` and sets `data-theme-pack="<name>"` on `<html>`, so a pack can scope every rule without touching the token layer.
+- Packs load on the login page too, so a signed-out first visit is themed.
+- Theme Settings lists the installed packs in an **Installed pack** picker (`Stock` clears `ui.theme_pack`); `GET /admin/api/global-settings` returns the same sorted folder names as `ui.installed_theme_packs`, and when none are installed the picker shows the `{base_path}/themes/<name>/theme.css` location to create.
+
+A pack is a directory:
+
+```
+themes/<name>/
+  theme.css        required
+  assets/…         any files the stylesheet references
+```
+
+Authoring rules:
+
+- Scope selectors under `html[data-theme-pack="<name>"]`; the stock UI must stay untouched when the pack is off.
+- Keep text on the token colours. A pack may restyle surfaces, decoration and typography, but a custom theme's contrast checks only cover tokens; if a pack changes a text colour it owns the contrast.
+- Never put a filter (`backdrop-filter`, `filter`) on an element that positions absolutely positioned descendants (the navbar and its tab pill, cards with menus): filters become their containing block and squeeze or shift them. Put the blur on a pseudo-element instead.
+- Packs are not signed or sandboxed: they are arbitrary CSS from the user's own directory. Do not select a pack the user did not place there.
 
 ### How the dark draft is generated
 
