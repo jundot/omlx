@@ -918,10 +918,12 @@ class TestExceptionHandlers:
         [
             {"type": "input_file", "file_id": "file-1"},
             {"type": "file", "file": {"filename": "a.pdf", "file_data": "aGVsbG8="}},
+            {"type": "input_image", "file_id": "file-1"},
+            {"type": "input_image"},
         ],
     )
     def test_responses_file_part_returns_400(self, client, part):
-        """File parts are dropped silently by the Responses conversion."""
+        """File-referenced parts are dropped silently by the Responses conversion."""
         response = client.post(
             "/v1/responses",
             content=json.dumps(
@@ -942,6 +944,30 @@ class TestExceptionHandlers:
         )
         assert response.status_code == 400
         assert response.json()["error"]["param"] == "input[0].content[1]"
+
+    def test_responses_image_with_data_uri_passes_boundary(self, client):
+        """A usable image part is not rejected at the boundary."""
+        response = client.post(
+            "/v1/responses",
+            content=json.dumps(
+                {
+                    "model": "m",
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code != 400
 
     @pytest.mark.parametrize(
         ("exc", "status", "code"),

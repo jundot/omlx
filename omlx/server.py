@@ -9500,19 +9500,32 @@ def _store_response_state(
 
 
 def _reject_responses_file_parts(request: ResponsesRequest) -> None:
-    # The Responses input conversion drops file parts silently (this route has
-    # no MarkItDown preprocessing), so reject them at the request boundary.
+    # The Responses input conversion drops file-referenced parts silently
+    # (this route has no MarkItDown preprocessing and no file resolution),
+    # so reject them at the request boundary.
     items = request.input if isinstance(request.input, list) else []
     for i, item in enumerate(items):
         content = item.content
         if not isinstance(content, list):
             continue
         for j, part in enumerate(content):
-            if isinstance(part, dict) and part.get("type") in ("input_file", "file"):
-                field = f"input[{i}].content[{j}]"
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            field = f"input[{i}].content[{j}]"
+            if part_type in ("input_file", "file"):
                 raise InvalidRequestError(
                     f"Invalid content part in '{field}': file parts are not "
                     "supported by /v1/responses; use /v1/chat/completions",
+                    field=field,
+                )
+            if part_type == "input_image" and not (
+                part.get("image_url") or part.get("url")
+            ):
+                raise InvalidRequestError(
+                    f"Invalid content part in '{field}': image parts must "
+                    "include a base64 data URI in 'image_url'; file references "
+                    "are not supported by /v1/responses",
                     field=field,
                 )
 
