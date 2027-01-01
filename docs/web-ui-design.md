@@ -25,7 +25,7 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 | Job | Class |
 |---|---|
 | Do something | `btn`, with `btn--primary`, `btn--secondary` or `btn--danger`; `btn--sm` inside a card, a table or a toolbar. One primary button per card |
-| Do something, icon only | `icon-btn`, `icon-btn--sm` beside text, `icon-btn--danger` |
+| Do something, icon only | `icon-btn`, `icon-btn--sm` beside text, `icon-btn--xs` in the request rows of Active Models, `icon-btn--danger` |
 | Pick one of a few | `segmented`, `segmented--sm`; `segmented__item`, `segmented__item--active`. The same control draws the navbar and the sub-tabs |
 | Turn on or off | `<button role="switch" class="switch" :aria-checked="...">`. State comes from `aria-checked`; `switch--danger` opens a security risk |
 | Pick from many, or type | `field`, `field--sm` on `input`, `select`, `textarea` |

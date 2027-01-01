@@ -188,7 +188,7 @@
                                       x-text="'(' + Math.round(pp.speed).toLocaleString('en') + ' tok/s' + (pp.eta != null ? ', ' + (Math.round(pp.eta) >= 60 ? Math.floor(Math.round(pp.eta) / 60) + 'm ' + (Math.round(pp.eta) % 60) + 's' : Math.round(pp.eta) + 's') + ' left' : '') + ')'"></span>
                                 <button x-show="m.request_abort" @click="abortRequest(m.id, pp.request_id)"
                                         :data-tip="window.t('status.active_models.stop_request')"
-                                        class="icon-btn icon-btn--sm icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
+                                        class="icon-btn icon-btn--xs icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
                                     <i data-lucide="circle-stop"></i>
                                 </button>
                             </div>
@@ -213,7 +213,7 @@
                                       x-text="formatDurationShort(gen.elapsed_seconds)"></span>
                                 <button x-show="m.request_abort" @click="abortRequest(m.id, gen.request_id)"
                                         :data-tip="window.t('status.active_models.stop_request')"
-                                        class="icon-btn icon-btn--sm icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
+                                        class="icon-btn icon-btn--xs icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
                                     <i data-lucide="circle-stop"></i>
                                 </button>
                             </div>
@@ -248,7 +248,7 @@
                                 <span x-show="wait.prompt_tokens > 0" class="text-caption text-neutral-500" x-text="window.t('status.active_models.waiting_prompt_tokens').replace('{count}', formatTokenCount(wait.prompt_tokens))"></span>
                                 <button x-show="m.request_abort" @click="abortRequest(m.id, wait.request_id)"
                                         :data-tip="window.t('status.active_models.stop_request')"
-                                        class="icon-btn icon-btn--sm icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
+                                        class="icon-btn icon-btn--xs icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
                                     <i data-lucide="circle-stop"></i>
                                 </button>
                             </div>

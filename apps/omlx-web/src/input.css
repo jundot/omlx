@@ -72,6 +72,8 @@
     .icon-btn svg { width: 1rem; height: 1rem; }
     .icon-btn--sm { width: 1.5rem; height: 1.5rem; }
     .icon-btn--sm svg { width: 0.875rem; height: 0.875rem; }
+    .icon-btn--xs { width: 1rem; height: 1rem; border-radius: 0.25rem; }
+    .icon-btn--xs svg { width: 0.75rem; height: 0.75rem; }
     .icon-btn:hover,
     .icon-btn[aria-expanded="true"] { color: var(--text-primary); background-color: var(--hover-fill); }
     .btn[aria-expanded="true"] { color: var(--text-primary); background-color: var(--bg-tertiary); }
@@ -392,6 +394,7 @@
     @media (pointer: coarse) {
         :where(.btn--sm, .icon-btn, .switch, .hint, .radio, .text-link, button.eyebrow) { position: relative; }
         :is(.btn--sm, .icon-btn, .switch, .hint, .radio, .text-link, button.eyebrow)::before { content: ''; position: absolute; inset: -0.5rem; }
+        .icon-btn--xs::before { inset: -0.1875rem; }
         .field,
         .field--sm,
         .menu__item { height: 2.75rem; }
