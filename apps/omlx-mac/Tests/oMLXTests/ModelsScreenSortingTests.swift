@@ -99,7 +99,11 @@ final class ModelsScreenSortingTests: XCTestCase {
     }
 
     func testReloadRefreshesModelsAndKeepsReloadError() async {
-        let (client, session) = makeMockClient()
+        ModelsReloadURLProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ModelsReloadURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let client = OMLXClient(host: "127.0.0.1", port: 18162, session: session)
         let vm = ModelsScreenVM()
         defer {
             vm.stop()
@@ -143,56 +147,27 @@ final class ModelsScreenSortingTests: XCTestCase {
         XCTAssertEqual(ModelsReloadURLProtocol.loadTimeout, 600.0)
     }
 
-    func testFilesActionOnlyForLocalModelsWithARepo() async {
-        let modelsJSON = #"""
-        {"models":[
-          {"id":"hf-local","loaded":false,"is_loading":false,"estimated_size":0,"source_type":"local","source_repo_id":"org/repo"},
-          {"id":"hf-cached","loaded":false,"is_loading":false,"estimated_size":0,"source_type":"hf_cache","source_repo_id":"org/repo"},
-          {"id":"flat","loaded":false,"is_loading":false,"estimated_size":0}
-        ]}
-        """#
-        let (client, session) = makeMockClient(modelsJSON)
-        let vm = ModelsScreenVM()
-        defer {
-            vm.stop()
-            session.invalidateAndCancel()
-            ModelsReloadURLProtocol.reset()
-        }
+    func testFilesActionOnlyForLocalModelsWithARepo() throws {
+        let local = try makeModel("model", sourceType: "local", sourceRepoID: "org/model")
+        let cached = try makeModel("model", sourceType: "hf_cache", sourceRepoID: "org/model")
+        let flat = try makeModel("model", sourceType: "local")
 
-        await vm.reload(client: client)
-
-        XCTAssertEqual(vm.filesRepoID(id: "hf-local"), "org/repo")
-        XCTAssertNil(vm.filesRepoID(id: "hf-cached"))
-        XCTAssertNil(vm.filesRepoID(id: "flat"))
-        XCTAssertNil(vm.filesRepoID(id: "missing"))
-
-        vm.showFiles(id: "hf-local")
-        XCTAssertEqual(vm.cardTarget?.repoId, "org/repo")
-        XCTAssertEqual(vm.cardTarget?.startTab, .files)
-
-        vm.showFiles(id: "flat")
-        XCTAssertEqual(vm.cardTarget?.repoId, "org/repo")
-    }
-
-    /// Mock server client serving `modelsJSON` from /admin/api/models and
-    /// a successful /admin/api/reload; resets the protocol state first.
-    private func makeMockClient(_ modelsJSON: String? = nil) -> (OMLXClient, URLSession) {
-        ModelsReloadURLProtocol.reset()
-        if let modelsJSON { ModelsReloadURLProtocol.modelsJSON = modelsJSON }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ModelsReloadURLProtocol.self]
-        let session = URLSession(configuration: configuration)
-        return (OMLXClient(host: "127.0.0.1", port: 18162, session: session), session)
+        XCTAssertEqual(local.localRepoID, "org/model")
+        XCTAssertNil(cached.localRepoID)
+        XCTAssertNil(flat.localRepoID)
     }
 
     private func makeModel(
-        _ id: String, displayName: String? = nil, settings: Any? = nil
+        _ id: String, displayName: String? = nil, settings: Any? = nil,
+        sourceType: String? = nil, sourceRepoID: String? = nil
     ) throws -> ModelDTO {
         var json: [String: Any] = [
             "id": id, "loaded": false, "is_loading": false, "estimated_size": 0,
         ]
         json["display_name"] = displayName
         json["settings"] = settings
+        json["source_type"] = sourceType
+        json["source_repo_id"] = sourceRepoID
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(ModelDTO.self, from: JSONSerialization.data(withJSONObject: json))

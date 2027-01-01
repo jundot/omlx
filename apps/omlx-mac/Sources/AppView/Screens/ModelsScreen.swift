@@ -42,7 +42,7 @@ struct ModelsScreen: View {
                 onLoad: { id in vm.load(id: id, client: services.client) },
                 onUnload: { id in vm.unload(id: id, client: services.client) },
                 onOpenSettings: { id in services.modelDetailID = id },
-                onShowFiles: { id in vm.showFiles(id: id) },
+                onShowFiles: { repo in vm.showFiles(repo: repo) },
                 onRequestRemove: { id in vm.pendingRemoveID = id },
                 onToggleFavorite: { id, fav in vm.setFavorite(id: id, favorite: fav, client: services.client) }
             )
@@ -410,7 +410,6 @@ private struct LibraryRow: View {
 
     private var isFavorite: Bool { model.isFavorite ?? false }
     private var showsHoverActions: Bool { isHovered || deletingID == model.id }
-    private var filesRepoID: String? { updates.filesRepoID(id: model.id) }
 
     var body: some View {
         FreeRow(isLast: isLast, verticalPadding: 8) {
@@ -426,8 +425,8 @@ private struct LibraryRow: View {
                 Button(Self.copyAliasLabel) { copy(alias) }
             }
             Button(Self.settingsLabel) { onOpenSettings(model.id) }
-            if filesRepoID != nil {
-                Button(Self.filesLabel) { onShowFiles(model.id) }
+            if let repo = model.localRepoID {
+                Button(Self.filesLabel) { onShowFiles(repo) }
             }
             Divider()
             Button(Self.removeLabel, role: .destructive) { onRequestRemove(model.id) }
@@ -453,8 +452,8 @@ private struct LibraryRow: View {
             Spacer(minLength: 8)
             HStack(spacing: 10) {
                 HStack(spacing: 2) {
-                    if filesRepoID != nil {
-                        filesButton
+                    if let repo = model.localRepoID {
+                        filesButton(repo: repo)
                     }
                     CopyIconButton(value: model.apiModelName,
                                    helpText: model.displayAlias == nil ? Self.copyIDLabel : Self.copyAliasLabel)
@@ -566,9 +565,9 @@ private struct LibraryRow: View {
         .help(Self.removeLabel)
     }
 
-    private var filesButton: some View {
+    private func filesButton(repo: String) -> some View {
         Button {
-            onShowFiles(model.id)
+            onShowFiles(repo)
         } label: {
             Image(systemName: "list.bullet")
                 .font(.system(size: 11))

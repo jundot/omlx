@@ -16,8 +16,7 @@ final class ModelsScreenVM {
     /// double-tap deletes against a model the server is still unloading.
     private(set) var deletingID: String?
 
-    /// Model card sheet target: opened from the update badge or a
-    /// library row's Files action.
+    /// Files tab of the model card opened from an update badge or a row's Files action.
     var cardTarget: ModelCardTarget?
     private(set) var isCheckingUpdates = false
     private(set) var isReloading = false
@@ -42,22 +41,10 @@ final class ModelsScreenVM {
 
     func showUpdate(for id: String) {
         guard let repo = repoByModel[id] else { return }
-        cardTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
+        showFiles(repo: repo)
     }
 
-    /// Hub repo the Files action manages for a library row, or nil when
-    /// the model is not a local download with a known repo.
-    func filesRepoID(id: String) -> String? {
-        guard let model = allModels.first(where: { $0.id == id }),
-              model.sourceType == "local",
-              let repo = model.sourceRepoId, !repo.isEmpty else { return nil }
-        return repo
-    }
-
-    /// Opens the card's Files tab for a library row: which files are on
-    /// disk, and which ones to fetch next.
-    func showFiles(id: String) {
-        guard let repo = filesRepoID(id: id) else { return }
+    func showFiles(repo: String) {
         cardTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
     }
 
