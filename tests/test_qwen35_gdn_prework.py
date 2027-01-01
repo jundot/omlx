@@ -1765,7 +1765,7 @@ def test_qwen4_verify_plan_selects_8bit_tiles_and_matches_serial(qwen4_verify):
     assert plan8 is not None and plan6 is not None
     assert plan8[0]._geometry(4) == (4, 4)
     assert plan8[0]._geometry(8) == (4, 4)
-    assert plan8[1]._geometry(2) == (2, 2)
+    assert plan8[1]._geometry(2) == ((4, 2) if prework_mod._IS_M1 else (2, 2))
     assert plan6[0]._geometry(4) == (4, 2)
     assert plan6[1]._geometry(2) == (4, 1)
 

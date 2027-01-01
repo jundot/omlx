@@ -46,6 +46,7 @@ from mlx_vlm.speculative.ops import linear as vlm_linear
 from ..custom_kernels import matrix_rows_qmm
 from ..lora_adapters import lora_base
 from ..oqh.trellis import TrellisLinear
+from ..utils.hardware import get_apple_gpu_generation
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .mlx_lm_mtp import packed_rows
 from .module_cache import cached_per_module, stacked_weights
@@ -1657,11 +1658,12 @@ def _decode_quantized_linears_fused(linears, x, product=None):
     return tuple(mx.split(output, split_indices, axis=-1))
 
 
+_IS_M1 = get_apple_gpu_generation() == 13
 # Output columns per simdgroup of the planned one-row projections (stock
 # qmv_fast owns 4): the tiles that measured fastest in a chain of 36 decode
-# layers on M5 Ultra.
+# layers on M5 Ultra, and the out tile in a chain of 30 on a 24-core M1 Max.
 _QWEN4_IN_QMV_RPS = 2
-_QWEN4_OUT_QMV_RPS = 1
+_QWEN4_OUT_QMV_RPS = 4 if _IS_M1 else 1
 
 
 def _one_row_fused_dense_projections(linears, dtype):
@@ -1842,6 +1844,10 @@ _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3),
 _QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4), 12: (4, 4)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
 _QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2), 12: (2, 4)}
+if _IS_M1:
+    # A 24-core M1 Max is fastest on fewer, wider tiles.
+    _QWEN4_VERIFY_IN_TILES_8BIT |= {2: (4, 2), 3: (4, 3)}
+    _QWEN4_VERIFY_OUT_TILES_8BIT |= {2: (4, 2), 4: (4, 4)}
 
 
 def _qwen4_verify_in_tile(rows):

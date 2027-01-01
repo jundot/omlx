@@ -2098,9 +2098,12 @@ def _fused_tile(rows: int) -> tuple[int, int, bool]:
     grouped projection and ``o_proj`` launches; every tile gives each row its
     one-row bits. One row keeps stock ``qmv_fast``'s rolled loop with half its
     columns per simdgroup (more threadgroups stream the weights); verify rows
-    take the unrolled tile inside ``unrolled_tile_ok``."""
+    take the unrolled tile inside ``unrolled_tile_ok``. On M1 three or four rows
+    share one pass over the weights."""
     if rows == 1:
         return 1, 2, False
+    if rows in (3, 4) and get_apple_gpu_generation() == 13:
+        return rows, 4, True
     return (2, 4, True) if rows % 2 == 0 else (1, 4, True)
 
 
