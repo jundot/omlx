@@ -358,6 +358,57 @@ final class MenubarVisibilityWatcherTests: XCTestCase {
             menuBarVisible: false, onScreen: true, underNotch: true
         ))
     }
+
+    @MainActor
+    func testAlertStaysOpenWithoutAModalSessionUntilAButtonIsClicked() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        let watcher = MenubarVisibilityWatcher(initial: item) { item }
+        let alert = NSAlert()
+        for title in ["First", "Second", "Third", "Fourth"] {
+            alert.addButton(withTitle: title)
+        }
+
+        var responses: [Int] = []
+        for button in alert.buttons {
+            watcher.present(alert) { responses.append($0.rawValue) }
+            XCTAssertTrue(alert.window.isVisible)
+            XCTAssertNil(NSApp.modalWindow)
+            button.performClick(nil)
+            XCTAssertFalse(alert.window.isVisible)
+        }
+        XCTAssertEqual(responses, [1000, 1001, 1002, 1003])
+    }
+}
+
+/// Item frame and window bounds come from three 1504x846 displays side by side.
+final class MenubarFullScreenTests: XCTestCase {
+    private let item = CGRect(x: 811, y: 816, width: 38, height: 30)
+
+    private func covers(_ bounds: CGRect, layer: Int = 0) -> Bool {
+        MenubarFullScreen.covers(
+            itemFrame: item,
+            primaryScreenHeight: 846,
+            windows: [[
+                kCGWindowLayer as String: layer,
+                kCGWindowBounds as String: bounds.dictionaryRepresentation
+            ]]
+        )
+    }
+
+    func testFullScreenWindowOnTheItemsDisplayCoversTheItem() {
+        XCTAssertTrue(covers(CGRect(x: 0, y: 0, width: 1504, height: 846)))
+        XCTAssertFalse(covers(CGRect(x: -1504, y: 0, width: 1504, height: 846)))
+    }
+
+    func testWindowBelowTheMenuBarDoesNotCoverTheItem() {
+        XCTAssertFalse(covers(CGRect(x: 0, y: 30, width: 1504, height: 816)))
+    }
+
+    func testDesktopAndMenuBarWindowsDoNotCoverTheItem() {
+        XCTAssertFalse(covers(CGRect(x: 0, y: 0, width: 1504, height: 846), layer: -2_147_483_622))
+        XCTAssertFalse(covers(CGRect(x: 0, y: 0, width: 1504, height: 30), layer: 24))
+    }
 }
 
 /// 14-inch MacBook Pro at 1512x982: the notch spans x 663...848. Item x

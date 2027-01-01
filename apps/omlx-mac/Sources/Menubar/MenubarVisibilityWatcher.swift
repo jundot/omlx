@@ -26,6 +26,8 @@ final class MenubarVisibilityWatcher {
     private var didCheckOnce = false
     private var didRecreate = false
     private var didAlertOnce = false
+    private var openAlert: NSAlert?
+    private var alertResponse: ((NSApplication.ModalResponse) -> Void)?
 
     init(initial: NSStatusItem, recreate: @escaping () -> NSStatusItem) {
         self.statusItem = initial
@@ -74,7 +76,7 @@ final class MenubarVisibilityWatcher {
               let window = item.button?.window, window.isVisible else { return true }
         if window.occlusionState.contains(.visible) { return false }
         return Self.occlusionIndicatesHiddenItem(
-            menuBarVisible: NSMenu.menuBarVisible(),
+            menuBarVisible: NSMenu.menuBarVisible() && !isUnderFullScreenApp(),
             onScreen: window.screen?.frame.contains(window.frame) == true,
             underNotch: isUnderNotch()
         )
@@ -85,6 +87,20 @@ final class MenubarVisibilityWatcher {
     ) -> Bool {
         // AppKit: an on-screen status item reads as occluded while the whole menu bar is hidden.
         menuBarVisible || !onScreen || underNotch
+    }
+
+    /// `NSMenu.menuBarVisible()` stays true while another app's full-screen
+    /// Space hides the menu bar on the item's display.
+    private func isUnderFullScreenApp() -> Bool {
+        guard let window = statusItem?.button?.window,
+              let primaryScreen = NSScreen.screens.first,
+              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+                as? [[String: Any]] else { return false }
+        return MenubarFullScreen.covers(
+            itemFrame: window.frame,
+            primaryScreenHeight: primaryScreen.frame.height,
+            windows: windows
+        )
     }
 
     /// A full menu bar parks new items behind the notch, where StatusKit
@@ -122,7 +138,8 @@ final class MenubarVisibilityWatcher {
         } ?? "none"
         return """
         hidden=\(isHidden()) api=\(item.isVisible) window=\(window.isVisible) \
-        occlusion=\(window.occlusionState.contains(.visible)) frame=\(frameText) screen=\(screenText) \
+        occlusion=\(window.occlusionState.contains(.visible)) menubar=\(NSMenu.menuBarVisible()) \
+        fullscreen=\(isUnderFullScreenApp()) frame=\(frameText) screen=\(screenText) \
         notch=\(isUnderNotch())
         """
     }
@@ -179,23 +196,45 @@ final class MenubarVisibilityWatcher {
             alert.addButton(withTitle: "Dismiss")
         }
 
-        alert.window.level = .floating
-        let response = alert.runModal()
-
-        if MenubarIconRecovery.isTahoeOrNewer {
-            switch response {
-            case .alertFirstButtonReturn:
-                MenubarIconRecovery.runAutofixFlow()
-            case .alertSecondButtonReturn:
-                MenubarIconRecovery.openMenuBarSettings()
-            case .alertThirdButtonReturn:
+        present(alert) { response in
+            if MenubarIconRecovery.isTahoeOrNewer {
+                switch response {
+                case .alertFirstButtonReturn:
+                    MenubarIconRecovery.runAutofixFlow()
+                case .alertSecondButtonReturn:
+                    MenubarIconRecovery.openMenuBarSettings()
+                case .alertThirdButtonReturn:
+                    MenubarLog.open()
+                default:
+                    break
+                }
+            } else if response == .alertFirstButtonReturn {
                 MenubarLog.open()
-            default:
-                break
             }
-        } else if response == .alertFirstButtonReturn {
-            MenubarLog.open()
         }
+    }
+
+    /// Shows the alert without a modal session, which would block Quit and
+    /// every main-actor task, including the control socket, until dismissed.
+    func present(_ alert: NSAlert, onResponse: @escaping (NSApplication.ModalResponse) -> Void) {
+        openAlert = alert
+        alertResponse = onResponse
+        for button in alert.buttons {
+            button.target = self
+            button.action = #selector(alertButtonClicked(_:))
+        }
+        alert.layout()
+        alert.window.level = .floating
+        alert.window.center()
+        alert.window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func alertButtonClicked(_ sender: NSButton) {
+        let onResponse = alertResponse
+        openAlert?.window.close()
+        openAlert = nil
+        alertResponse = nil
+        onResponse?(NSApplication.ModalResponse(rawValue: sender.tag))
     }
 
     /// No Auto-Fix here: the approval is fine, the menu bar is just full.
@@ -216,15 +255,16 @@ final class MenubarVisibilityWatcher {
         }
         alert.addButton(withTitle: "View Log")
         alert.addButton(withTitle: "Dismiss")
-        alert.window.level = .floating
 
-        switch (offersSettings, alert.runModal()) {
-        case (true, .alertFirstButtonReturn):
-            MenubarIconRecovery.openMenuBarSettings()
-        case (true, .alertSecondButtonReturn), (false, .alertFirstButtonReturn):
-            MenubarLog.open()
-        default:
-            break
+        present(alert) { response in
+            switch (offersSettings, response) {
+            case (true, .alertFirstButtonReturn):
+                MenubarIconRecovery.openMenuBarSettings()
+            case (true, .alertSecondButtonReturn), (false, .alertFirstButtonReturn):
+                MenubarLog.open()
+            default:
+                break
+            }
         }
     }
 
@@ -257,6 +297,31 @@ enum MenubarNotch {
         let notchMaxX = screenFrame.maxX - rightAreaWidth
         guard notchMaxX > notchMinX else { return false }
         return itemFrame.minX < notchMaxX && itemFrame.maxX > notchMinX
+    }
+}
+
+enum MenubarFullScreen {
+    /// Normal-level windows sit below the menu bar, so one that fills the
+    /// item's spot means a full-screen Space has replaced the bar there.
+    /// `windows` comes from `CGWindowListCopyWindowInfo`, whose bounds
+    /// start at the top left of the primary screen.
+    static func covers(
+        itemFrame: CGRect,
+        primaryScreenHeight: CGFloat,
+        windows: [[String: Any]]
+    ) -> Bool {
+        let itemBounds = CGRect(
+            x: itemFrame.minX,
+            y: primaryScreenHeight - itemFrame.maxY,
+            width: itemFrame.width,
+            height: itemFrame.height
+        )
+        return windows.contains { window in
+            guard window[kCGWindowLayer as String] as? Int == 0,
+                  let boundsInfo = window[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsInfo) else { return false }
+            return bounds.contains(itemBounds)
+        }
     }
 }
 
