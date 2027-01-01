@@ -2964,6 +2964,8 @@
                 searxngUrlSet: false,
                 ddgsBackendsSet: false,
                 exaKeySet: false,
+                tavilyKeySet: false,
+                serperKeySet: false,
             },
             // Audio (ASR) Upload State — File object kept in memory only,
             // never base64-encoded and never persisted to localStorage
@@ -4523,7 +4525,11 @@
         const s = this.webSearchSettings;
         if (s.provider === 'brave') return s.braveKeySet;
         if (s.provider === 'searxng') return s.searxngUrlSet;
-        if (s.provider === 'exa') return s.exaKeySet;
+        // Mirrors the server failover chain: exa, tavily and serper serve any
+        // keyed primary that has at least one saved key.
+        if (s.provider === 'exa' || s.provider === 'tavily' || s.provider === 'serper') {
+            return s.exaKeySet || s.tavilyKeySet || s.serperKeySet;
+        }
         if (s.provider === 'ddgs_custom') return s.ddgsBackendsSet;
         return true; // ddgs total / duckduckgo need no configuration
     },
@@ -5293,6 +5299,8 @@
                     searxngUrlSet: Boolean(integrations.web_search_searxng_url),
                     ddgsBackendsSet: Boolean(integrations.web_search_ddgs_backends),
                     exaKeySet: Boolean(integrations.web_search_exa_api_key),
+                    tavilyKeySet: Boolean(integrations.web_search_tavily_api_key),
+                    serperKeySet: Boolean(integrations.web_search_serper_api_key),
                 };
             }
             this._mirrorAliasModelTypes();

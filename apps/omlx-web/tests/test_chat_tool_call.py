@@ -350,6 +350,8 @@ class TestBuiltinWebToolDispatch:
             return settings.get("searxngUrlSet", False)
         if provider == "ddgs_custom":
             return settings.get("ddgsBackendsSet", False)
+        if provider in ("exa", "tavily", "serper"):
+            return any(settings.get(field, False) for field in ("exaKeySet", "tavilyKeySet", "serperKeySet"))
         return True
 
     def tools_active(self, enabled, settings):
@@ -414,6 +416,31 @@ class TestBuiltinWebToolDispatch:
         assert self.tools_active(True, settings) is False
         settings["ddgsBackendsSet"] = True
         assert self.tools_active(True, settings) is True
+
+    def test_tavily_without_key_is_inactive(self):
+        settings = {"provider": "tavily", "tavilyKeySet": False}
+        assert self.tools_active(True, settings) is False
+        settings["tavilyKeySet"] = True
+        assert self.tools_active(True, settings) is True
+
+    def test_serper_without_key_is_inactive(self):
+        settings = {"provider": "serper", "serperKeySet": False}
+        assert self.tools_active(True, settings) is False
+        settings["serperKeySet"] = True
+        assert self.tools_active(True, settings) is True
+
+    def test_keyed_provider_without_own_key_uses_a_fallback_key(self):
+        # The server tries exa, tavily, serper in order, so another
+        # provider's saved key makes the selected one ready.
+        for provider, own_key, fallback_key in (
+            ("exa", "exaKeySet", "tavilyKeySet"),
+            ("tavily", "tavilyKeySet", "serperKeySet"),
+            ("serper", "serperKeySet", "exaKeySet"),
+        ):
+            settings = {"provider": provider, own_key: False, fallback_key: False}
+            assert self.tools_active(True, settings) is False
+            settings[fallback_key] = True
+            assert self.tools_active(True, settings) is True
 
 
 class TestToolRoundSegmentChain:
