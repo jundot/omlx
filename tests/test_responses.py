@@ -207,6 +207,24 @@ class TestConvertResponsesInput:
         assert messages[2]["tool_call_id"] == "call_abc"
         assert messages[2]["content"] == '{"temp": 22}'
 
+    def test_function_call_output_preserves_name_without_call_id(self):
+        """Call-less tool outputs keep name so templates can resolve the tool."""
+        items = [
+            InputItem(type="message", role="user", content="Hello"),
+            InputItem(
+                type="function_call_output",
+                name="mcp_app_context",
+                output='{"sessionId":"session:example","context":null}',
+            ),
+        ]
+        messages = convert_responses_input_to_messages(items)
+        assert messages[1] == {
+            "role": "tool",
+            "tool_call_id": "",
+            "content": '{"sessionId":"session:example","context":null}',
+            "name": "mcp_app_context",
+        }
+
     def test_multiple_function_calls_grouped(self):
         """Multiple consecutive function_calls should be grouped into one assistant message."""
         items = [

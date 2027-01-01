@@ -373,13 +373,15 @@ def convert_responses_input_to_messages(
                 output_content = (
                     extracted if extracted is not None else json.dumps(item.output)
                 )
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": item.call_id or "",
-                    "content": output_content,
-                }
-            )
+            tool_message = {
+                "role": "tool",
+                "tool_call_id": item.call_id or "",
+                "content": output_content,
+            }
+            # Call-less tool messages need name; templates cannot match an empty call_id.
+            if item.name:
+                tool_message["name"] = item.name
+            messages.append(tool_message)
 
         elif item.type == "additional_tools":
             pending_added_tools.append(
