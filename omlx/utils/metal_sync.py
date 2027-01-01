@@ -47,10 +47,10 @@ _active_decodes = 0
 
 @dataclass(eq=False)
 class ChunkPeak:
-    """Active peak and net allocator growth of one prefill chunk."""
+    """Active peak and reclaim accounting for one prefill chunk."""
 
     growth_bytes: int | None = None
-    net_growth_bytes: int = 0
+    reclaim_delta_bytes: int = 0
     shared: bool = False
 
 
@@ -74,7 +74,7 @@ def decode_memory_activity() -> Iterator[None]:
 
 @contextmanager
 def chunk_peak() -> Iterator[ChunkPeak]:
-    """Measure active peak and net allocator growth for an isolated prefill chunk."""
+    """Measure an isolated prefill chunk's active peak and reclaim delta."""
     global _peak_before_chunk
     peak = ChunkPeak()
     with _peak_lock:
@@ -93,9 +93,10 @@ def chunk_peak() -> Iterator[ChunkPeak]:
             _running_chunk_peaks.remove(peak)
             if not peak.shared:
                 peak.growth_bytes = max(0, int(mx.get_peak_memory()) - active_bytes)
-                peak.net_growth_bytes = (
-                    int(mx.get_active_memory()) + int(mx.get_cache_memory()) - resident_bytes
-                )
+                post_active = int(mx.get_active_memory())
+                active_growth = post_active - active_bytes
+                resident_growth = post_active + int(mx.get_cache_memory()) - resident_bytes
+                peak.reclaim_delta_bytes = max(resident_growth, min(0, active_growth))
 
 
 def reset_peak_memory() -> None:

@@ -918,7 +918,7 @@ def test_adaptive_throttle_charges_recently_reclaimed_footprint():
         loop_label="test",
         requested_step=512,
         peak_growth_bytes=128 * 1024**2,
-        net_growth_bytes=-released,
+        reclaim_delta_bytes=-released,
     )
 
     assert _call(ns, 2048, kv_len=147_680) < 2048
@@ -1054,7 +1054,7 @@ def test_predicted_transient_does_not_double_count_reclaim_covered_by_raw():
         loop_label="test",
         requested_step=512,
         peak_growth_bytes=0,
-        net_growth_bytes=-released,
+        reclaim_delta_bytes=-released,
     )
 
     predicted = ns._predicted_chunk_transient(512, 186_368)
@@ -1076,7 +1076,7 @@ def test_sub_floor_tail_release_is_charged():
         loop_label="test",
         requested_step=2048,
         peak_growth_bytes=128 * 1024**2,
-        net_growth_bytes=-released,
+        reclaim_delta_bytes=-released,
     )
 
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
@@ -1109,7 +1109,7 @@ def test_skipped_positive_sample_clears_reclaim_charge():
         loop_label="test",
         requested_step=512,
         peak_growth_bytes=0,
-        net_growth_bytes=-released,
+        reclaim_delta_bytes=-released,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
 
@@ -1121,7 +1121,7 @@ def test_skipped_positive_sample_clears_reclaim_charge():
         loop_label="test",
         requested_step=2048,
         peak_growth_bytes=5 * _GB,
-        net_growth_bytes=5 * _GB,
+        reclaim_delta_bytes=5 * _GB,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == 0
 
@@ -1140,7 +1140,7 @@ def test_speed_partial_positive_clears_reclaim_charge():
         loop_label="test",
         requested_step=512,
         peak_growth_bytes=0,
-        net_growth_bytes=-released,
+        reclaim_delta_bytes=-released,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
 
@@ -1150,7 +1150,7 @@ def test_speed_partial_positive_clears_reclaim_charge():
         loop_label="test",
         requested_step=512,
         peak_growth_bytes=5 * _GB,
-        net_growth_bytes=5 * _GB,
+        reclaim_delta_bytes=5 * _GB,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == 0
 
@@ -1633,7 +1633,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         throttled=False,
         gathered_core=expected_gathered,
         peak_growth_bytes=2 * _GB,
-        net_growth_bytes=2 * _GB + 64,
+        reclaim_delta_bytes=2 * _GB + 64,
     )
 
 

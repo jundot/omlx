@@ -5367,7 +5367,7 @@ class Scheduler:
                 throttled=throttled,
                 gathered_core=gathered_core,
                 peak_growth_bytes=peak.growth_bytes,
-                net_growth_bytes=peak.net_growth_bytes,
+                reclaim_delta_bytes=peak.reclaim_delta_bytes,
             )
             self._maybe_record_fixed_state_bytes(prompt_cache)
             # Enforcer-requested hard-pressure drain. The flag's normal
@@ -6888,7 +6888,7 @@ class Scheduler:
         n_tokens: int,
         *,
         peak_growth_bytes: int | None,
-        net_growth_bytes: int = 0,
+        reclaim_delta_bytes: int = 0,
         request_id: str,
         loop_label: str,
         kv_len: int = 0,
@@ -6900,8 +6900,8 @@ class Scheduler:
 
         Qwen4 subtracts static work and records residual allocator overhead
         without scaling it by token count. Other models retain token-linear
-        observations. Net allocator growth accounts for buffer release and
-        reallocation. Partial speed-priority chunks do not replace
+        observations. The reclaim delta tracks released active memory and
+        resident growth. Partial speed-priority chunks do not replace
         representative overhead or full-step measurements.
         """
         if peak_growth_bytes is None:
@@ -6950,9 +6950,9 @@ class Scheduler:
             )
             return
         delta = peak_growth_bytes
-        if net_growth_bytes < 0:
-            self._prefill_transient_tracker.record_reclaim(-net_growth_bytes)
-        elif net_growth_bytes > 0:
+        if reclaim_delta_bytes < 0:
+            self._prefill_transient_tracker.record_reclaim(-reclaim_delta_bytes)
+        elif reclaim_delta_bytes > 0:
             self._prefill_transient_tracker.clear_reclaim()
         min_chunk = max(1, self._prefill_min_chunk_tokens)
         if n_tokens < min_chunk:
@@ -8107,7 +8107,7 @@ class Scheduler:
             throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
             peak_growth_bytes=peak.growth_bytes,
-            net_growth_bytes=peak.net_growth_bytes,
+            reclaim_delta_bytes=peak.reclaim_delta_bytes,
         )
         for plan in plans:
             if len(plans) > 1:

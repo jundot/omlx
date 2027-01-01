@@ -242,16 +242,19 @@ def test_prefill_sample_is_the_peak_of_a_chunk_that_ran_alone(
 
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize(
-    ("schedule", "learned_mib", "released_mib"),
+    ("schedule", "active_change_mib", "pool_change_mib", "learned_mib", "released_mib"),
     [
-        ("same engine decode", 128, 0),
-        ("foreign decode joins", 0, 0),
-        ("prefill joins foreign decode", 0, 0),
-        ("pool release", 128, 512),
+        ("same engine decode", 0, 0, 128, 0),
+        ("foreign decode joins", 0, 0, 0, 0),
+        ("prefill joins foreign decode", 0, 0, 0, 0),
+        ("pool clear", 0, -512, 128, 0),
+        ("active and pool release", -512, -512, 128, 512),
+        ("active release retained in pool", -512, 512, 128, 0),
+        ("pool reuse", 128, -128, 128, 0),
     ],
 )
 def test_prefill_peak_and_reclaim_follow_isolated_chunks(
-    chunked, schedule, learned_mib, released_mib, monkeypatch
+    chunked, schedule, active_change_mib, pool_change_mib, learned_mib, released_mib, monkeypatch
 ):
     mib = 1024**2
     baseline = 2048 * mib
@@ -265,10 +268,12 @@ def test_prefill_peak_and_reclaim_follow_isolated_chunks(
     scheduler, model = _make_recording_scheduler("llama")
     scheduler._decode_fairness = False
     scheduler._prefill_min_chunk_tokens = 32
-    request = _make_request("prefill", n_tokens=513)
     record_forward = type(model).__call__
+    overlap_after = schedule in {"pool clear", "active and pool release"}
+    overlapping = False
 
     def prefill():
+        request = _make_request("prefill", n_tokens=513)
         if chunked:
             scheduler._step_prefill_chunk(_make_prefill_state(scheduler, request, 512))
         else:
@@ -279,7 +284,7 @@ def test_prefill_peak_and_reclaim_follow_isolated_chunks(
         counters.peak = max(counters.peak, counters.active + counters.pool)
 
     def decode():
-        if schedule == "prefill joins foreign decode":
+        if schedule == "prefill joins foreign decode" or overlapping:
             prefill()
         else:
             reuse_pool()
@@ -287,20 +292,22 @@ def test_prefill_peak_and_reclaim_follow_isolated_chunks(
 
     def forward(self, tokens, **kwargs):
         record_forward(self, tokens, **kwargs)
-        counters.active = baseline + 128 * mib
+        active_before, pool_before = counters.active, counters.pool
+        growth = (768 if overlapping else 128) * mib
+        counters.active += growth
+        counters.pool -= min(pool_before, growth)
         counters.peak = max(counters.peak, counters.active)
         if schedule == "foreign decode joins":
             decoder.step()
         elif schedule == "prefill joins foreign decode":
             reuse_pool()
-        counters.active = baseline
-        if schedule == "pool release":
-            counters.pool = 0
+        counters.active = active_before + (0 if overlapping else active_change_mib) * mib
+        counters.pool = pool_before + (0 if overlapping else pool_change_mib) * mib
 
     monkeypatch.setattr(type(model), "__call__", forward)
     decoder = (
         _make_scheduler()
-        if schedule in {"foreign decode joins", "prefill joins foreign decode"}
+        if overlap_after or schedule in {"foreign decode joins", "prefill joins foreign decode"}
         else scheduler
     )
     decoder.running["decode"] = _make_request("decode")
@@ -309,13 +316,18 @@ def test_prefill_peak_and_reclaim_follow_isolated_chunks(
     if decoder is scheduler:
         scheduler._schedule_waiting = prefill
         scheduler.step()
-    elif schedule == "foreign decode joins":
-        prefill()
-    else:
+    elif schedule == "prefill joins foreign decode":
         decoder.step()
+    else:
+        prefill()
+        if overlap_after:
+            overlapping = True
+            for _ in range(3):
+                decoder.step()
 
     tracker = scheduler._prefill_transient_tracker
-    assert model.chunk_lengths == [512]
+    assert model.chunk_lengths == [512] * (4 if overlap_after else 1)
+    assert tracker.samples == int(learned_mib > 0)
     assert tracker.last_delta_bytes == learned_mib * mib
     assert tracker.recent_reclaim_bytes == released_mib * mib
 
