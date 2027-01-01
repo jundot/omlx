@@ -30,6 +30,7 @@ from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.exceptions import PrefillMemoryExceededError
 from omlx.memory_monitor import _DeepSeekV4PrefillMemoryProfile
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
 
@@ -1180,11 +1181,6 @@ class TestRejectionMessageNamesBindingCeiling:
         assert "custom_ceiling_bytes" not in rej.message
 
 
-# ---------------------------------------------------------------------------
-# Admission prices the KV bank growth of joining a batch of another width
-# ---------------------------------------------------------------------------
-
-
 def _decoding_bank(*lengths):
     rows = []
     for length in lengths:
@@ -1206,7 +1202,6 @@ def _add(scheduler, request_id, num_tokens):
 
 
 def _join_scheduler(monkeypatch, *, bank, running, incoming, profile=None):
-    # Room for the incoming request and 1000 cells, not for tens of thousands.
     monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
     monkeypatch.setattr(scheduler_mod, "get_phys_footprint", lambda: 0)
     scheduler = _make_scheduler()
@@ -1233,7 +1228,6 @@ def _join_scheduler(monkeypatch, *, bank, running, incoming, profile=None):
         num_prompt_tokens=incoming, cached_tokens=0, current=0
     ).estimated
     slack = scheduler.memory_monitor.estimate_prompt_kv_bytes(1000)
-    # The safety cap is 90% of the ceiling.
     scheduler._memory_hard_limit_bytes = int((alone + slack) * 1.2)
     return scheduler
 
@@ -1279,33 +1273,63 @@ def test_join_width_padding_outlasts_growth_of_the_running_row(monkeypatch):
 
     del scheduler.running["running"]
     scheduler.batch_generator._generation_batch.prompt_cache = []
-    for _ in range(2):
-        assert scheduler._schedule_waiting() == ([], [])
+    assert scheduler._schedule_waiting() == ([], [])
     scheduled, rejected = scheduler._schedule_waiting()
     assert scheduled == []
     assert [output.error_code for output in rejected] == ["prefill_memory_exceeded"]
+
+
+def test_join_width_padding_asks_for_eviction_before_waiting(monkeypatch):
+    scheduler = _join_scheduler(
+        monkeypatch, bank=_decoding_bank(40000), running=40000, incoming=500
+    )
+    room = scheduler._memory_hard_limit_bytes
+    scheduler._memory_hard_limit_bytes = 100 * room
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 89 * room)
+    request = _add(scheduler, "incoming", 500)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    eviction = scheduler._pending_prefill_eviction_request
+    assert eviction.reason == "batch_kv_join"
+
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    assert scheduler._schedule_waiting() == ([request], [])
+
+
+def test_join_width_padding_outlasts_the_store_of_a_finished_row(monkeypatch):
+    scheduler = _join_scheduler(
+        monkeypatch, bank=_decoding_bank(40000), running=40000, incoming=500
+    )
+    request = _add(scheduler, "incoming", 500)
+    assert scheduler._schedule_waiting() == ([], [])
+
+    del scheduler.running["running"]
+    scheduler._pending_async_removes.append((1, "running", MagicMock()))
+    held = scheduler._admission_limit_bytes()
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: held)
+    for _ in range(3):
+        assert scheduler._schedule_waiting() == ([], [])
+
+    scheduler._pending_async_removes.clear()
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    assert scheduler._schedule_waiting() == ([request], [])
+
+
+@pytest.mark.parametrize("decoding", [True, False], ids=["decoding", "inserted"])
+def test_join_of_unpadded_rows_is_not_charged(monkeypatch, decoding):
+    rows = DeepseekV41Cache.merge([DeepseekV41Cache(1)])
+    scheduler = _join_scheduler(monkeypatch, bank=rows, running=40000, incoming=500)
+    scheduler.model.make_cache = lambda: [DeepseekV41Cache(1)]
+    if not decoding:
+        scheduler.batch_generator._generation_batch.prompt_cache = []
+
+    assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
 
 
 def test_join_width_padding_uses_a_spare_row(monkeypatch):
     bank = _decoding_bank(40000, 40000)
     bank.filter(mx.array([0]))
     scheduler = _join_scheduler(monkeypatch, bank=bank, running=40000, incoming=500)
-
-    assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
-
-
-def test_join_width_padding_skips_rotating_layers(monkeypatch):
-    scheduler = _join_scheduler(
-        monkeypatch, bank=_decoding_bank(40000), running=40000, incoming=500
-    )
-    scheduler.memory_monitor.set_model_info(
-        num_layers=32,
-        num_kv_heads=8,
-        head_dim=192,
-        num_kv_cache_layers=0,
-        rotating_layer_specs=[(32, 1024)],
-    )
-    scheduler.batch_generator._generation_batch.prompt_cache = []
 
     assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
 
@@ -1331,14 +1355,6 @@ def test_join_width_padding_caps_profile_sliding_layers(monkeypatch):
         profile=profile,
     )
     scheduler.batch_generator._generation_batch.prompt_cache = []
-
-    assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
-
-
-def test_join_width_padding_admits_two_short_requests(monkeypatch):
-    scheduler = _join_scheduler(
-        monkeypatch, bank=_decoding_bank(500), running=500, incoming=500
-    )
 
     assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
 

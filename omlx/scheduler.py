@@ -290,7 +290,6 @@ class _PreflightRejection:
     limit_bytes: int
 
 
-# The request fits by itself, but not yet beside the rows it would widen.
 _JOIN_WAIT = _PreflightRejection("waiting for batch KV headroom", 0, 0)
 
 
@@ -14188,10 +14187,9 @@ class Scheduler:
         Returns:
             ``_PreflightRejection`` carrying the message + numeric
             estimated / limit bytes if the request should be rejected,
-            ``_JOIN_WAIT`` if it should stay queued, otherwise ``None``.
-            The structured return lets the server layer populate
-            ``PrefillMemoryExceededError.estimated_bytes`` / ``limit_bytes``
-            without parsing the human string.
+            otherwise ``None``. The structured return lets the server
+            layer populate ``PrefillMemoryExceededError.estimated_bytes``
+            / ``limit_bytes`` without parsing the human string.
         """
         if not self._prefill_memory_guard:
             return None
@@ -14229,31 +14227,18 @@ class Scheduler:
             cached_tokens=cached_tokens,
             current=current,
         )
-        hard_limit = self._admission_limit_bytes()
-        join_bytes = self._join_growth_bytes(prompt_tokens)
         if est is None:
-            # A fully cached prompt has nothing to estimate but still adds a row.
-            if join_bytes and current + join_bytes > hard_limit:
-                request.join_waited = True
-                return _JOIN_WAIT
-            return None  # can't estimate, skip
+            return self._join_wait(request, prompt_tokens, current, current)
 
+        hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
-
-        # Once queued for a join, outlast the running rows instead of failing.
-        if (
-            request.join_waited
-            and (self.running or self.prefilling)
-            and (
-                est.estimated > hard_limit
-                or self._preflight_safety_rejection(
-                    est=est, current_usage_bytes=current
-                )
-            )
-        ):
-            return _JOIN_WAIT
+        outlasts_rows = request.join_waited and (
+            self.running or self.prefilling or self._pending_async_removes
+        )
 
         if est.estimated > hard_limit:
+            if outlasts_rows:
+                return _JOIN_WAIT
             # Try LRU eviction first (upstream's predictive-throttle
             # path): if eviction can free enough headroom this raises
             # ``_PrefillEvictionNeeded`` and the request is paused for
@@ -14285,6 +14270,8 @@ class Scheduler:
             current_usage_bytes=current,
         )
         if safety_rejection is not None:
+            if outlasts_rows:
+                return _JOIN_WAIT
             self._raise_prefill_eviction_if_available(
                 request_id=request.request_id,
                 current=current,
@@ -14296,18 +14283,28 @@ class Scheduler:
                 reason="prefill_safety_cap",
             )
             return safety_rejection
-        if join_bytes and (
-            est.estimated + join_bytes > hard_limit
-            or self._preflight_safety_rejection(
-                est=est, current_usage_bytes=current + join_bytes
-            )
-        ):
+        return self._join_wait(request, prompt_tokens, current, est.estimated)
+
+    def _join_wait(
+        self, request: Request, prompt_tokens: int, current: int, estimated: int
+    ) -> _PreflightRejection | None:
+        join_bytes = self._join_growth_bytes(prompt_tokens)
+        limit = min(self._admission_limit_bytes(), self._prefill_abort_cap())
+        if not join_bytes or estimated + join_bytes <= limit:
+            return None
+        if not request.join_waited:
             request.join_waited = True
-            return _JOIN_WAIT
-        return None
+            self._raise_prefill_eviction_if_available(
+                request_id=request.request_id,
+                current=current,
+                target_cap=limit,
+                predicted_transient=estimated + join_bytes - current,
+                requested_tokens=prompt_tokens,
+                reason="batch_kv_join",
+            )
+        return _JOIN_WAIT
 
     def _join_growth_bytes(self, prompt_tokens: int) -> int:
-        # vlm_mtp rows decode outside the batch.
         running = [
             r
             for r in self.running.values()
@@ -14316,10 +14313,18 @@ class Scheduler:
         lengths = [r.num_tokens for r in (*running, *self.prefilling)]
         if not lengths:
             return 0
+        rows, width = len(lengths) + 1, max(prompt_tokens, *lengths)
+        if any(
+            hasattr(c, "unpadded_rows") and c.unpadded_rows(rows, width)
+            for c in _iter_leaf_caches(make_prompt_cache(self.model))
+        ):
+            return 0
         generation = self.batch_generator._generation_batch
         banked = sum(r.num_tokens for r in running if r.batch_uid in generation.uids)
         pending = [
-            (r.num_tokens, r.num_tokens - 1) for r in running if r.batch_uid not in generation.uids
+            (r.num_tokens, r.num_tokens - 1)
+            for r in running
+            if r.batch_uid not in generation.uids
         ]
         pending.extend(
             (r.num_tokens, _prefill_cache_cells(self._prefill_states[r.request_id]))
@@ -14332,7 +14337,6 @@ class Scheduler:
             banked_cells=banked,
             pending_rows=pending,
         )
-        # Batch padding does not grow a sliding-window layer past its window.
         return int(self.memory_monitor.estimate_prompt_kv_bytes(cells, chunk_tokens=1))
 
     def _admission_estimate(
