@@ -61,7 +61,7 @@ _TILES_SOURCE = """
         atomic_store_explicit(&picked[i], 0u, memory_order_relaxed);
     }
     for (uint row = sg; row < LIVE; row += THREADS / 32) {
-        omlx_router_topk<T, E>::template write<TOPK>(
+        omlx_router_topk<T, E>::template write<TOPK, NORMALIZE>(
             logits + row * E, lane, routes + row * TOPK, scores + row * TOPK);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
@@ -667,7 +667,7 @@ def grouped_formats(gate_up, down, shared_gate_up, shared_down, gate, inner: int
     return routed, shared, gate.group_size
 
 
-def grouped_rows(x, logits, top_k: int, routed, shared, formats):
+def grouped_rows(x, logits, top_k: int, routed, shared, formats, *, norm_topk_prob: bool):
     """The expert block's output for rows ``x`` ([M, K]).
 
     ``logits`` are the rows' router scores [M, experts]. ``routed`` holds the operands of
@@ -693,6 +693,7 @@ def grouped_rows(x, logits, top_k: int, routed, shared, formats):
             ("T", x.dtype),
             ("TOPK", top_k),
             ("E", experts),
+            ("NORMALIZE", int(norm_topk_prob)),
             ("THREADS", _TILE_THREADS),
             ("ROWS", tile_rows),
             ("ROUTE_WORDS", _ROUTE_WORDS),

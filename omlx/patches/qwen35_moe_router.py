@@ -116,7 +116,7 @@ METAL_FUNC void omlx_router_softmax_row(
 # (probability, expert) pair: equal probabilities resolve to the highest
 # index, as in the per-row launch. ``nth(logits, lane, n)`` is the expert of
 # selection n alone (every lane returns it), ``write<K>`` stores the top K
-# and their renormalized scores.
+# and their scores, renormalized by default.
 #
 # The generic scan (the FP32 test instantiations) is the per-row launch's: a
 # lane's values ascend in expert index, so ">=" keeps the highest index of
@@ -170,7 +170,7 @@ struct omlx_router_topk {
     return i;
   }
 
-  template <int K>
+  template <int K, bool NORMALIZE = true>
   static METAL_FUNC void write(
       const device T* logits, uint lane, device uint32_t* indices, device T* scores) {
     float vals[PER];
@@ -184,7 +184,7 @@ struct omlx_router_topk {
     for (int j = 0; j < K; ++j) {
       select(vals, taken, lane, sel_p[j], sel_i[j]);
     }
-    omlx_router_topk_store<T, K>(sel_p, sel_i, lane, indices, scores);
+    omlx_router_topk_store<T, K, NORMALIZE>(sel_p, sel_i, lane, indices, scores);
   }
 };
 
@@ -249,7 +249,7 @@ struct omlx_router_topk<bfloat16_t, NE> {
     return sel == 0u ? uint(NE) : (sel & 0xffffu);
   }
 
-  template <int K>
+  template <int K, bool NORMALIZE = true>
   static METAL_FUNC void write(
       const device bfloat16_t* logits, uint lane, device uint32_t* indices,
       device bfloat16_t* scores) {
@@ -265,23 +265,26 @@ struct omlx_router_topk<bfloat16_t, NE> {
       sel_p[j] = sel == 0u ? -INFINITY : as_type<float>(((sel >> 16) - 1u) << 16);
       sel_i[j] = sel == 0u ? uint(NE) : (sel & 0xffffu);
     }
-    omlx_router_topk_store<bfloat16_t, K>(sel_p, sel_i, lane, indices, scores);
+    omlx_router_topk_store<bfloat16_t, K, NORMALIZE>(sel_p, sel_i, lane, indices, scores);
   }
 };
 """
 
-# Lane 0 renormalizes the selection over its own sum and stores it.
+# Lane 0 stores the selection and can renormalize it over its own sum.
 _TOPK_STORE_HEADER = """
-template <typename T, int K>
+template <typename T, int K, bool NORMALIZE>
 METAL_FUNC void omlx_router_topk_store(
     thread const float* sel_p, thread const uint* sel_i, uint lane,
     device uint32_t* indices, device T* scores) {
   if (lane == 0) {
-    float total = 0.0f;
-    for (uint j = 0; j < K; ++j) {
-      total += sel_p[j];
+    float inv = 1.0f;
+    if (NORMALIZE) {
+      float total = 0.0f;
+      for (uint j = 0; j < K; ++j) {
+        total += sel_p[j];
+      }
+      inv = 1.0f / total;
     }
-    float inv = 1.0f / total;
     for (uint j = 0; j < K; ++j) {
       indices[j] = sel_i[j];
       scores[j] = T(sel_p[j] * inv);

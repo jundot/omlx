@@ -1315,6 +1315,7 @@ def routed_grouped_rows(block, x, prompt: bool = False, sampled: bool = False):
         (plan.gate_up_operands, plan.down_operands),
         (plan.shared_gate_up_operands, plan.shared_down_operands),
         plan.grouped_formats,
+        norm_topk_prob=block.norm_topk_prob,
     )
     return y.reshape(x.shape)
 
