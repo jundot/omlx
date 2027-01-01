@@ -109,7 +109,6 @@ from ..utils.video import (
     probe_video,
     write_video_data_uri,
 )
-from ..utils.tokenizer import get_tokenizer_config
 from .base import (
     BaseEngine,
     GenerationOutput,
@@ -543,47 +542,6 @@ def _load_text_model_with_tokenizer_fallback(
 
 
 _video_processor_patched = False
-
-
-def _patch_gemma4_tokenizer_config(model_path: str) -> None:
-    """Patch Gemma 4 tokenizer_config.json to fix extra_special_tokens format.
-
-    Some Gemma 4 models have extra_special_tokens as a list instead of a dict,
-    which causes AttributeError in transformers. This function converts it to
-    the correct dict format.
-    """
-    from pathlib import Path
-
-    tokenizer_config_path = Path(model_path) / "tokenizer_config.json"
-    if not tokenizer_config_path.exists():
-        logger.debug(f"No tokenizer_config.json found at {model_path}")
-        return
-
-    import json
-
-    try:
-        with open(tokenizer_config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
-
-        # Check if extra_special_tokens is a list
-        extra_tokens = config.get("extra_special_tokens")
-        if isinstance(extra_tokens, list):
-            logger.warning(
-                f"Patching tokenizer_config.json: extra_special_tokens is a list "
-                f"({len(extra_tokens)} items), converting to dict"
-            )
-            # Convert list to dict format
-            config["extra_special_tokens"] = {
-                token: token for token in extra_tokens if token
-            }
-
-            # Write back the fixed config
-            with open(tokenizer_config_path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2, ensure_ascii=False)
-
-            logger.info(f"Patched tokenizer_config.json at {model_path}")
-    except Exception as e:
-        logger.warning(f"Failed to patch tokenizer_config.json: {e}")
 
 
 def _patch_video_processor_bug():
@@ -2297,21 +2255,12 @@ class VLMBatchedEngine(BaseEngine):
         except Exception as e:
             logger.debug(f"pre-load patches skipped: {e}")
 
-        # Build tokenizer config with model-specific fixes (e.g., Gemma 4)
-        tokenizer_config = get_tokenizer_config(
-            self._model_name,
-            trust_remote_code=self._trust_remote_code,
-        )
-
         # Load VLM model on the global MLX executor to avoid blocking the event loop
         # while ensuring no concurrent Metal operations. See issue #85.
         from ..engine_core import get_mlx_executor
 
         def _load_vlm_sync():
             _patch_video_processor_bug()
-
-            # Patch Gemma 4 tokenizer_config.json if extra_special_tokens is a list
-            _patch_gemma4_tokenizer_config(self._model_name)
             apply_pixtral_torch_free_patch()
             apply_gemma4_audio_patch()
             with (
@@ -2465,7 +2414,6 @@ class VLMBatchedEngine(BaseEngine):
                             return load_text_only(self._model_name, **load_kwargs)
                     loaded = vlm_load(
                         self._model_name,
-                        tokenizer_config=tokenizer_config,
                         **load_kwargs,
                     )
                     return loaded
