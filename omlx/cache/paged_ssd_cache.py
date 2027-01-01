@@ -39,7 +39,6 @@ from typing import Any
 import numpy as np
 
 from omlx.utils.formatting import format_bytes
-from omlx.ssd_warm import ROTATING_CACHE_TYPES, rotating_prefixes
 
 from ..utils.fatal import fatal_exit, is_command_buffer_error
 from .interface import CacheManager

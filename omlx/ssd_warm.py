@@ -17,24 +17,8 @@ far more than the bytes they save.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import threading
-
-ROTATING_CACHE_TYPES = (
-    "RotatingKVCache",
-    "BatchRotatingKVCache",
-    "BufferedRotatingKVCache",
-    "PrefillReadyRotatingKVCache",
-)
-
-
-def rotating_prefixes(layer_cache_types: list[str] | None) -> tuple[str, ...]:
-    return tuple(
-        f"layer_{i}_"
-        for i, kind in enumerate(layer_cache_types or ())
-        if kind in ROTATING_CACHE_TYPES
-    )
 
 
 def warm_files(
