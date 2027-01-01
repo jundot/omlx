@@ -29,13 +29,14 @@ import mlx.core as mx
 import numpy as np
 
 from omlx.prefill_progress import get_prefill_tracker
-from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
+from omlx.utils.sampling import fused_topk_logprobs, top_k_indices, top_k_indices_wide
 
 from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
 from .batch_policy import BatchPolicy, ParkMemory, StepPolicy
+from .draft_scan import DRAFT_SCAN_GROUP, draft_scan, draft_scan_rows
 
 logger = logging.getLogger(__name__)
 
@@ -2034,13 +2035,12 @@ def _sample_draft_sparse(sampler, logits, top_k: int):
     return token, ids.reshape(-1).astype(mx.int32), logq
 
 
-# Draft chains score each step's whole vocabulary with a 3-bit copy of the
-# lm_head and rescore only its best candidates with the real weights. On
-# code, the coarse top-64 holds 99.8% of the exact top-20 (Flash-Next: 91% at
-# 2 bits), and a step reads about 30-60% fewer bytes.
-_COARSE_HEAD_BITS = 3
-_COARSE_HEAD_GROUP = 128
-_COARSE_CANDIDATES = 64
+# Draft chains scan each step's vocabulary with a 1-bit GS128 copy of the
+# lm_head and rescore only its best candidates with the exact weights.
+_COARSE_GREEDY_CANDIDATES = 128
+_COARSE_SAMPLED_CANDIDATES = 256
+_COARSE_SAMPLE_WIDTH = 64
+_COARSE_MAX_BATCH = 4
 _COARSE_MIN_VOCAB = 65536
 _COARSE_HEADS: Dict[int, Any] = {}
 _DENSE_RESCORE_KERNEL: Any = None
@@ -2132,46 +2132,62 @@ class _CoarseDraftHead:
         out = self.mtp(hidden_states, tokens, self.lang.model.embed_tokens, cache)
         return out if isinstance(out, tuple) else (out, out)
 
-    def _candidate_logits(self, h):
-        import mlx.core as mx
+    def _candidate_logits(self, h, k: int):
         import mlx.nn as nn
-
-        from omlx.utils.sampling import top_k_indices
 
         head = self.lang.lm_head
         h_row = h[:, -1, :]
-        approx = self.coarse(h_row).astype(mx.float32)
-        ids = top_k_indices(approx, _COARSE_CANDIDATES)
+        rows = int(h_row.shape[0])
+        bits, meta = self.coarse
+        approx = draft_scan(h_row.astype(mx.float32)[None, :, :], bits, meta)
+        ids = top_k_indices_wide(approx, k)
         if type(head) is nn.Linear:
-            exact = _dense_rescore(h_row, head, ids, self._w_view)
+            if rows == 1:
+                exact = _dense_rescore(h_row, head, ids, self._w_view)
+            else:
+                gathered = head.weight[ids.reshape(-1)].reshape(rows, k, -1)
+                exact = (
+                    (h_row[:, None, :] @ mx.swapaxes(gathered, -1, -2))
+                    .reshape(rows, k)
+                    .astype(mx.float32)
+                )
         else:
-            exact = mx.quantized_matmul(
-                h_row,
-                *_head_rows(head, ids.reshape(-1)),
-                transpose=True,
-                group_size=head.group_size,
-                bits=head.bits,
-            ).astype(mx.float32)
+            parts = _head_rows(head, ids.reshape(-1))
+            if rows > 1:
+                parts = [part.reshape(rows, k, -1) for part in parts]
+                x_in = h_row[:, None, :]
+            else:
+                x_in = h_row
+            exact = (
+                mx.quantized_matmul(
+                    x_in,
+                    *parts,
+                    transpose=True,
+                    group_size=head.group_size,
+                    bits=head.bits,
+                )
+                .reshape(rows, k)
+                .astype(mx.float32)
+            )
         return ids, exact
 
     def candidates(self, h):
-        """Vocab ids ``(1, M)`` and their log-probabilities for hidden ``h``.
+        """Vocab ids ``(B, 64)`` and their log-probabilities for hidden ``h``.
 
         The candidates normalize among themselves: the coarse logits are too
         narrow to estimate the vocabulary's normalizer.
         """
-        import mlx.core as mx
-
-        ids, exact = self._candidate_logits(h)
+        ids, exact = self._candidate_logits(h, _COARSE_SAMPLED_CANDIDATES)
+        keep = top_k_indices(exact, _COARSE_SAMPLE_WIDTH)
+        ids = mx.take_along_axis(ids, keep, axis=-1)
+        exact = mx.take_along_axis(exact, keep, axis=-1)
         return ids, exact - mx.logsumexp(exact, axis=-1, keepdims=True)
 
     def greedy_token(self, h):
-        """Exact argmax token among the coarse candidates for hidden ``h``."""
-        import mlx.core as mx
-
-        ids, exact = self._candidate_logits(h)
-        best = mx.argmax(exact, axis=-1)
-        return mx.take(ids.reshape(-1), best)
+        """Exact argmax token ``(B,)`` among the coarse candidates for hidden ``h``."""
+        ids, exact = self._candidate_logits(h, _COARSE_GREEDY_CANDIDATES)
+        best = mx.argmax(exact, axis=-1, keepdims=True)
+        return mx.take_along_axis(ids, best, axis=-1).reshape(-1)
 
 
 def _head_rows(head, rows):
@@ -2372,13 +2388,13 @@ def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
             width = head.scales.shape[1] * head.group_size
         else:
             width = head.input_dims
-        if width % _COARSE_HEAD_GROUP:
+        rows = _head_vocab(head)
+        if width % DRAFT_SCAN_GROUP or width // 32 > 1024 or rows % 4:
             return None
         _quantize_mtp_fc(mtp)
-        rows = _head_vocab(head)
-        parts = []
-        for start in range(0, rows, 16384):
-            end = min(rows, start + 16384)
+        chunks = []
+        for start in range(0, rows, 4096):
+            end = min(rows, start + 4096)
             if is_dense:
                 weight = head.weight[start:end]
             else:
@@ -2387,22 +2403,13 @@ def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
                     group_size=head.group_size,
                     bits=head.bits,
                 )
-            part = mx.quantize(
-                weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
-            )
-            mx.eval(part)
-            parts.append(part)
-        coarse = nn.QuantizedLinear(
-            width,
-            rows,
-            bias=False,
-            group_size=_COARSE_HEAD_GROUP,
-            bits=_COARSE_HEAD_BITS,
+            chunk = draft_scan_rows(weight)
+            mx.eval(chunk)
+            chunks.append(chunk)
+        coarse = tuple(
+            mx.concatenate([chunk[i] for chunk in chunks], axis=0) for i in range(2)
         )
-        coarse.weight, coarse.scales, coarse.biases = (
-            mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
-        )
-        mx.eval(coarse.parameters())
+        mx.eval(coarse)
         w_view = _leading_row_view(head.weight) if is_dense else None
         cached = (coarse, w_view)
         _COARSE_HEADS[id(head)] = cached
