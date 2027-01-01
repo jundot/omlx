@@ -844,6 +844,36 @@ class TestCompletionsThinkingBudget:
                 thinking_budget=-1,
             )
 
+    def test_negative_thinking_budget_is_rejected_on_anthropic_messages(self):
+        """Mirror the OpenAI routes: a negative budget has no semantics in
+        the enforcement chain, so reject it at the API boundary instead of
+        accepting it silently."""
+        import pytest
+        from pydantic import ValidationError
+
+        from omlx.api.anthropic_models import MessagesRequest
+
+        with pytest.raises(ValidationError):
+            MessagesRequest(
+                model="m",
+                max_tokens=64,
+                messages=[{"role": "user", "content": "hi"}],
+                thinking={"type": "enabled", "budget_tokens": -1},
+            )
+
+    def test_zero_thinking_budget_is_accepted_on_anthropic_messages(self):
+        """Zero stays valid, matching the OpenAI request models."""
+        from omlx.api.anthropic_models import MessagesRequest
+
+        req = MessagesRequest(
+            model="m",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "hi"}],
+            thinking={"type": "enabled", "budget_tokens": 0},
+        )
+        assert req.thinking is not None
+        assert req.thinking.budget_tokens == 0
+
     def test_zero_thinking_budget_is_accepted(self):
         """Zero is meaningful (thinking off), keep it valid."""
         from omlx.api.openai_models import CompletionRequest
