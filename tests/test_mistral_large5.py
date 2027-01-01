@@ -63,13 +63,10 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     DRAFT_SCAN_BLOCK,
-    DRAFT_SCAN_GROUP,
     affine_decode_head,
     affine_q4_decode_head,
     clamped_relu2_fast,
     draft_candidate_head,
-    draft_scan,
-    draft_scan_rows,
     indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
@@ -92,6 +89,11 @@ from omlx.patches.moe_expert_offload import (
 )
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import batched_head
+from omlx.patches.mlx_lm_mtp.draft_scan import (
+    DRAFT_SCAN_GROUP,
+    draft_scan,
+    draft_scan_rows,
+)
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.moe_verify_gather import ExpertReads
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
