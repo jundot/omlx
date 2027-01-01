@@ -5140,6 +5140,11 @@ async def create_completion(
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
+    if isinstance(request.prompt, list) and not request.prompt:
+        raise InvalidRequestError(
+            "prompt must be a string or a non-empty list of strings.",
+            field="prompt",
+        )
     unsupported = [
         name
         for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
