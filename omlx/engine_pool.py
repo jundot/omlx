@@ -641,12 +641,12 @@ class EnginePool:
             else entry.estimated_size
         )
 
+    @staticmethod
     def _mistral5_compaction_saving(
-        self, entry: EngineEntry, runtime_settings: object
+        entry: EngineEntry, runtime_settings: object
     ) -> int:
         if (
             entry.config_model_type != "mistral_large5"
-            or self.external_engine_id(entry.model_id, runtime_settings)
             or getattr(runtime_settings, "moe_expert_offload_enabled", False)
             or not is_nax_available()
         ):

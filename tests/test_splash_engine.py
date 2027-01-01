@@ -545,14 +545,7 @@ class TestCompatibility:
                 "mode": "mxfp4",
             },
         }
-        text = {
-            **NEMOCHONK_TEXT,
-            "index_head_dim": 128,
-            "hybrid_layer_pattern": (
-                "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*"
-                "EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
-            ),
-        }
+        text = NEMOCHONK_TEXT
         model = _write_model(
             tmp_path / "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp", text, quant
         )
@@ -598,17 +591,6 @@ class TestCompatibility:
         (model / "config.json").write_text(json.dumps(pruned))
         target, reason = resolve_splash_target(model, None, [str(draft_72)])
         assert target is None and "all 512 routed experts" in reason
-
-        flat = {**text, "quantization": quant}
-        (model / "config.json").write_text(json.dumps(flat))
-        assert resolve_splash_target(model, None, [str(draft_72)])[0] is None
-
-        flash = {
-            **config,
-            "text_config": {**text, "hidden_size": 5632, "num_hidden_layers": 52},
-        }
-        (model / "config.json").write_text(json.dumps(flash))
-        assert resolve_splash_target(model, None, [str(draft_72)])[0] is None
 
     def test_flash_next_mlx_checkpoint_explains_gguf_requirement(
         self, tmp_path, launchers
@@ -2711,34 +2693,6 @@ class TestEnginePool:
         assert rows[entry.model_id]["external_engine"] == "splash"
         assert rows["mlx"]["external_engine"] is None
 
-    def test_mistral5_compaction_scan_skipped_for_splash(self, tmp_path):
-        pool = EnginePool()
-        entry = EngineEntry(
-            model_id="NemoChonk-MLX",
-            model_path=str(tmp_path / "NemoChonk-MLX"),
-            model_type="vlm",
-            engine_type="vlm",
-            config_model_type="mistral_large5",
-            estimated_size=60 * GIB,
-        )
-        pool._entries[entry.model_id] = entry
-
-        with (
-            patch("omlx.engine_pool.is_nax_available", return_value=True),
-            patch(
-                "omlx.engine_pool.compaction_saving_bytes", return_value=250
-            ) as compact,
-        ):
-            assert (
-                pool._mistral5_compaction_saving(
-                    entry, ModelSettings(external_engine="splash")
-                )
-                == 0
-            )
-            compact.assert_not_called()
-            assert pool._mistral5_compaction_saving(entry, ModelSettings()) == 250
-            compact.assert_called_once_with(entry.model_path)
-
 
 # -- admin API -------------------------------------------------------------------------
 
@@ -3300,24 +3254,6 @@ class TestMemoryEstimate:
         monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 0)
         weights = (model / "model.safetensors").stat().st_size
         assert engine.process_memory_bytes() == weights + streamed
-
-    def test_nemochonk_kv_counts_full_layers_from_hybrid_layer_pattern(self):
-        pattern = (
-            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*"
-            "EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
-        )
-        text = {
-            **NEMOCHONK_TEXT,
-            "index_head_dim": 128,
-            "hybrid_layer_pattern": pattern,
-        }
-        assert splash_mod._kv_bytes_per_token(text, "int8") == 5216
-        assert splash_mod._kv_bytes_per_token(text, "bf16") == 9248
-
-        empty_pattern = {**text, "hybrid_layer_pattern": ""}
-        assert splash_mod._kv_bytes_per_token(empty_pattern, "int8") == 40 * (
-            512 + 8 + 132
-        )
 
 
 class TestProcessMemory:

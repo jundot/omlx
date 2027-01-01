@@ -969,9 +969,7 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     layers = sum(1 for kind in layer_types if kind == "full_attention")
     if text.get("model_type") == _INKLING2_TEXT_TYPE:
         layers = _INKLING2_FULL_ATTENTION_VISITS
-    elif not layers and isinstance(text.get("hybrid_layer_pattern"), str):
-        layers = text["hybrid_layer_pattern"].count("*")
-    if not layers:
+    elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
     index_dim = text.get("index_head_dim")
