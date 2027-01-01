@@ -9,6 +9,7 @@ gate even when ``_prefill_memory_guard`` was flipped on by the enforcer.
 These tests pin the wiring so a future refactor cannot silently revert it.
 """
 
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -646,6 +647,152 @@ def test_preflight_rejection_path_invokes_release_helper():
 
     release_spy.assert_any_call(req.request_id)
     assert req.request_id not in scheduler.requests
+
+
+def _force_preflight_reject(scheduler, req):
+    """Queue ``req`` and force the preflight check to reject it."""
+    from omlx.scheduler import _PreflightRejection
+
+    scheduler.requests[req.request_id] = req
+    scheduler.waiting.append(req)
+    scheduler.batch_generator = MagicMock()
+    return patch.object(
+        scheduler,
+        "_preflight_memory_check",
+        side_effect=lambda _r: _PreflightRejection(
+            message="forced rejection for test",
+            estimated_bytes=1,
+            limit_bytes=1,
+        ),
+    )
+
+
+def test_prefill_memory_rejection_defers_while_requests_are_admitted():
+    """A guard rejection next to admitted work requeues instead of erroring.
+
+    Running requests are about to free KV cache, so the request waits at the
+    head of the queue with its prefix state attached rather than failing
+    with prefill_memory_exceeded.
+    """
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1  # forces rejection
+
+    req = _make_request(65536)
+    scheduler.running["first"] = _make_request(1)
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert scheduled == []
+    assert rejected == []
+    assert list(scheduler.waiting) == [req]
+    assert req.request_id in scheduler.requests
+    assert req.prefill_memory_wait_deadline is not None
+    assert req.prefill_memory_wait_not_before > 0
+
+
+def test_prefill_memory_wait_covers_cache_store_and_deferred_clear():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    scheduler._PREFILL_MEMORY_WAIT_RETRY_SECONDS = 0
+    req = _make_request(65536)
+    store = Future()
+    scheduler._pending_async_removes.append((None, "finished", store))
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        assert scheduler._schedule_waiting() == ([], [])
+        assert list(scheduler.waiting) == [req]
+        deadline = req.prefill_memory_wait_deadline
+        assert deadline is not None
+
+        store.set_result(None)
+        scheduler._drain_pending_async_removes()
+        assert scheduler._schedule_waiting() == ([], [])
+        assert req.prefill_memory_wait_deadline == deadline
+
+        scheduler._deferred_clear_at = None
+        _, rejected = scheduler._schedule_waiting()
+
+    assert [output.request_id for output in rejected] == [req.request_id]
+
+
+def test_prefill_memory_rejection_fails_when_idle():
+    """Reject immediately when neither active work nor cleanup can free memory."""
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+
+    req = _make_request(65536)
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert scheduled == []
+    assert len(rejected) == 1
+    assert rejected[0].request_id == req.request_id
+    assert rejected[0].finish_reason == "error"
+    assert list(scheduler.waiting) == []
+    assert req.request_id not in scheduler.requests
+    assert req.prefill_memory_wait_deadline is None
+
+
+@pytest.mark.parametrize("pending_store", [False, True], ids=["running", "cache-store"])
+def test_prefill_memory_defer_rejects_after_deadline(pending_store):
+    """An expired wait deadline falls through to the normal rejection."""
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+
+    req = _make_request(65536)
+    req.prefill_memory_wait_deadline = float("-inf")
+    if pending_store:
+        scheduler._pending_async_removes.append((None, "finished", Future()))
+    else:
+        scheduler.running["first"] = _make_request(1)
+
+    with (
+        _force_preflight_reject(scheduler, req),
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert scheduled == []
+    assert len(rejected) == 1
+    assert list(scheduler.waiting) == []
+    assert req.request_id not in scheduler.requests
+
+
+def test_prefill_memory_wait_throttles_guard_retries():
+    """Inside the retry interval the head request is not re-evaluated."""
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+
+    req = _make_request(65536)
+    scheduler.running["first"] = _make_request(1)
+
+    with (
+        _force_preflight_reject(scheduler, req) as check,
+        patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+    ):
+        scheduler._schedule_waiting()
+        assert check.call_count == 1
+        scheduler._schedule_waiting()
+        # Still inside _PREFILL_MEMORY_WAIT_RETRY_SECONDS: the throttled head
+        # breaks the pass before the guard runs again.
+        assert check.call_count == 1
+        assert list(scheduler.waiting) == [req]
 
 
 def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):

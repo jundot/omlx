@@ -107,18 +107,15 @@ async def _run_scheduler_preflight_with_cleanup_retry(
     started = time.monotonic()
     deadline = started + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S
     waited_for_cleanup = False
+    memory_deadline = None
 
-    while True:
+    while memory_deadline is None or time.monotonic() < memory_deadline:
         eviction_request = scheduler.preflight_eviction_request(
             num_prompt_tokens=num_prompt_tokens,
             request_id=request_id,
         )
         if eviction_request is None:
-            scheduler.preflight_or_raise(
-                num_prompt_tokens=num_prompt_tokens,
-                request_id=request_id,
-            )
-            return
+            break
 
         cleanup_pending_fn = getattr(
             scheduler, "has_pending_route_preflight_cleanup", None
@@ -143,7 +140,7 @@ async def _run_scheduler_preflight_with_cleanup_retry(
                     "post-request cache cleanup settles",
                     request_id or "preflight",
                 )
-            await asyncio.sleep(_PREFLIGHT_CLEANUP_POLL_INTERVAL_S)
+            await asyncio.sleep(min(_PREFLIGHT_CLEANUP_POLL_INTERVAL_S, deadline - now))
             continue
 
         # An idle scheduler has no step boundary to refresh its executor-owned
@@ -172,7 +169,7 @@ async def _run_scheduler_preflight_with_cleanup_retry(
             if executor is not None and callable(refresh_usage):
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(executor, refresh_usage)
-            await asyncio.sleep(_PREFLIGHT_CLEANUP_POLL_INTERVAL_S)
+            await asyncio.sleep(min(_PREFLIGHT_CLEANUP_POLL_INTERVAL_S, deadline - now))
             continue
 
         if cleanup_pending and waited_for_cleanup:
@@ -197,11 +194,30 @@ async def _run_scheduler_preflight_with_cleanup_retry(
             if executor is not None and callable(refresh_usage):
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(executor, refresh_usage)
-        scheduler.preflight_or_raise(
-            num_prompt_tokens=num_prompt_tokens,
-            request_id=request_id,
+
+        if scheduler._num_admitted_requests() == 0:
+            break
+        if eviction_callback is not None:
+            # Recheck after reclaim without repeating pool eviction on each retry.
+            eviction_callback = None
+            continue
+
+        if memory_deadline is None:
+            memory_deadline = now + scheduler._PREFILL_MEMORY_WAIT_SECONDS
+        await asyncio.sleep(
+            min(scheduler._PREFILL_MEMORY_WAIT_RETRY_SECONDS, memory_deadline - now)
         )
-        return
+
+        # A long decode may only start releasing KV after the first cleanup window.
+        deadline = min(
+            memory_deadline, time.monotonic() + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S
+        )
+        waited_for_cleanup = False
+
+    scheduler.preflight_or_raise(
+        num_prompt_tokens=num_prompt_tokens,
+        request_id=request_id,
+    )
 
 
 @dataclass

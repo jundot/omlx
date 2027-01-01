@@ -199,6 +199,7 @@ async def test_batched_engine_preflight_runs_eviction_before_final_check():
     scheduler = MagicMock()
     eviction_request = SimpleNamespace(request_id="req-evict")
     scheduler.preflight_eviction_request.return_value = eviction_request
+    scheduler._num_admitted_requests.return_value = 0
     order = []
     scheduler.preflight_or_raise.side_effect = lambda **kwargs: order.append(
         ("final", "checked")
@@ -434,6 +435,55 @@ async def test_post_callback_refresh_preserves_admission_guard(
     assert scheduler._last_mlx_active_memory_bytes == remaining_gb * _GB
     assert len(sample_threads) == 1
     assert sample_threads[0] != event_loop_thread
+
+
+@pytest.mark.asyncio
+async def test_route_preflight_stops_waiting_at_deadline(monkeypatch):
+    scheduler = _post_eviction_scheduler(monkeypatch)
+    scheduler.prefilling.append(MagicMock())
+    scheduler._PREFILL_MEMORY_WAIT_SECONDS = 1.5
+    monkeypatch.setattr("omlx.scheduler.get_phys_footprint", lambda: 0)
+    delays = []
+
+    async def advance(delay):
+        delays.append(delay)
+        assert len(delays) <= 2
+
+    clock = SimpleNamespace(monotonic=lambda: sum(delays))
+    monkeypatch.setattr("omlx.engine.base.time", clock)
+    monkeypatch.setattr("omlx.engine.base.asyncio.sleep", advance)
+    engine = _build_engine_with_stub_scheduler(BatchedEngine, scheduler)
+    with pytest.raises(PrefillMemoryExceededError) as exc:
+        await engine.preflight_completion("hello", request_id="still-busy")
+
+    assert delays == [1.0, 0.5]
+    assert exc.value.request_id == "still-busy"
+
+
+@pytest.mark.asyncio
+async def test_route_preflight_allows_cleanup_after_a_long_decode(monkeypatch):
+    scheduler = _post_eviction_scheduler(monkeypatch)
+    scheduler.running["active"] = MagicMock()
+    monkeypatch.setattr("omlx.scheduler.get_phys_footprint", lambda: 0)
+    now = 0.0
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+        if now == 6.0:
+            scheduler.running.clear()
+            scheduler._deferred_clear_at = 1
+        elif now > 6.0:
+            scheduler._deferred_clear_at = None
+            scheduler._last_mlx_active_memory_bytes = 80 * _GB
+
+    monkeypatch.setattr("omlx.engine.base.time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr("omlx.engine.base.asyncio.sleep", advance)
+    engine = _build_engine_with_stub_scheduler(BatchedEngine, scheduler)
+    await engine._preflight_or_raise_with_eviction(
+        scheduler, num_prompt_tokens=2048, request_id="after-decode"
+    )
+    assert now == 6.05
 
 
 @pytest.mark.asyncio
