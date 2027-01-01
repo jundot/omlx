@@ -1450,7 +1450,13 @@ class ModelSettingsManager:
                 if model_changed:
                     logger.info(f"Migrated profile api names for model '{model_id}'")
             if changed:
-                self._save_profiles()
+                try:
+                    self._save_profiles()
+                except Exception as e:
+                    logger.warning(
+                        f"Could not persist the profile migration; keeping the "
+                        f"loaded profiles in memory: {e}"
+                    )
         except Exception as e:
             logger.error(f"Failed to load profiles file: {e}")
             self._profiles = {}

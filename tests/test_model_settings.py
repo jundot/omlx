@@ -1350,3 +1350,41 @@ def test_reassigned_default_and_alias_survive_the_record_loading_again(tmp_path)
     assert not manager.get_settings("b").is_default
     assert manager.get_default_model_id() == "a"
     assert manager.get_model_id_for_alias("x") == "a"
+
+
+def test_failed_migration_save_keeps_loaded_profiles(tmp_path):
+    """A failed migration save during profile load must not clear profiles.
+
+    _load_profiles persists migrations inside its try block, so a save failure
+    (read-only directory, full disk) fell into the load exception handler,
+    which cleared every loaded profile while the on-disk file stayed intact.
+    A later save would then persist the empty state and lose all profiles.
+    """
+    import json
+    import os
+
+    from omlx.model_settings import ModelSettingsManager
+
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "profiles": {
+                    "model-a": {
+                        "default": {
+                            "display_name": "Default",
+                            "settings": {"temperature": 0.5, "ttl_seconds": 60},
+                        }
+                    }
+                },
+            }
+        )
+    )
+    os.chmod(tmp_path, 0o555)
+    try:
+        manager = ModelSettingsManager(tmp_path)
+    finally:
+        os.chmod(tmp_path, 0o755)
+
+    assert len(manager.list_profiles("model-a")) == 1
+    assert manager.get_profile("model-a", "default") is not None
