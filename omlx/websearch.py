@@ -8,13 +8,19 @@ tools are never merged into /v1/chat/completions requests, so external
 API clients are unaffected.
 
 Providers:
-- duckduckgo (default): ddgs library, no credentials required. Note that
-  ddgs performs HTTP through primp, which may not honor the proxy
-  environment variables applied from NetworkSettings; the brave and
-  searxng paths use httpx and inherit them.
+- ddgs (default): ddgs library over every engine it knows, no credentials
+  required. Note that ddgs performs HTTP through primp, which may not honor
+  the proxy environment variables applied from NetworkSettings; every other
+  provider uses httpx and inherits them.
+- duckduckgo: ddgs over the DuckDuckGo engine only.
+- ddgs_custom: ddgs over the engines picked in the settings.
 - brave: Brave Search API with a user-supplied subscription token.
 - searxng: an external SearXNG instance reachable via a base URL. The
   instance must have the JSON output format enabled.
+- exa, tavily, serper: search APIs with a user-supplied API key.
+
+When the configured provider fails, the other key-based providers (exa,
+tavily, serper) that have a saved key are tried in that order.
 
 Every entry point returns a payload dict instead of raising: successes
 as {"ok": True, ...} and failures as {"ok": False, "error": {...}} so
@@ -47,8 +53,6 @@ SUPPORTED_PROVIDERS = (
     "serper",
 )
 
-# Key-based providers tried in this fixed order when the configured provider
-# fails; candidates without a configured key are skipped.
 _FAILOVER_ORDER = ("exa", "tavily", "serper")
 _PROVIDER_SETTINGS_KEYS = {
     "exa": "web_search_exa_api_key",
