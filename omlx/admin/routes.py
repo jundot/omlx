@@ -1577,6 +1577,7 @@ async def _apply_model_dirs_runtime(
             logger.warning(f"Error unloading {model_id}: {e}")
 
     # Clear entries
+    had_models = bool(pool.get_model_ids())
     pool._entries.clear()
     pool._current_model_memory = 0
 
@@ -1605,9 +1606,7 @@ async def _apply_model_dirs_runtime(
     except Exception as e:
         return False, f"Failed to discover models: {e}", settings_result
 
-    default = _server_state.default_model
-    if default is not None and default not in pool.get_model_ids():
-        _select_default_model(pool)
+    _select_default_model(pool, had_models=had_models)
 
     dir_count = len(active_model_dirs)
     return (
@@ -9333,7 +9332,7 @@ async def delete_hf_model(
 
 def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) -> None:
     """Forget a deleted model's entry and settings, then re-discover."""
-    from ..server import _select_default_model, _server_state
+    from ..server import _select_default_model
 
     if engine_pool is None:
         return
@@ -9355,9 +9354,7 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     )
     if settings_manager:
         engine_pool.apply_settings_overrides(settings_manager)
-    default = _server_state.default_model
-    if default is not None and default not in engine_pool.get_model_ids():
-        _select_default_model(engine_pool)
+    _select_default_model(engine_pool, had_models=True)
     logger.info("Model pool refreshed after deletion")
 
 

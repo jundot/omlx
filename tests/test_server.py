@@ -3376,7 +3376,6 @@ class TestModelsStatusSettings:
 
 @pytest.mark.asyncio
 async def test_download_refresh_assigns_default_when_none(tmp_path, monkeypatch):
-    """A first download after an empty start makes the new model the default."""
     models = tmp_path / "models"
     models.mkdir()
     settings_dir = tmp_path / "settings"

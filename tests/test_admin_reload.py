@@ -3,7 +3,6 @@
 
 import asyncio
 import json
-import shutil
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,7 +13,11 @@ from fastapi.testclient import TestClient
 import omlx.server  # noqa: F401 — ensure server module is imported first
 import omlx.admin.routes as admin_routes
 from omlx.engine_pool import EnginePool
-from omlx.model_settings import InitialSettingsResult, ModelSettingsManager
+from omlx.model_settings import (
+    InitialSettingsResult,
+    ModelSettings,
+    ModelSettingsManager,
+)
 
 
 def _setup_mocks(
@@ -449,15 +452,11 @@ def test_global_settings_reports_initial_settings_pending(monkeypatch):
 
 
 def _default_model_client(tmp_path, monkeypatch, model_names=("model-a", "model-b")):
-    """Real pool, settings manager and fake model folders, with server state exposed."""
     models = tmp_path / "models"
     for name in model_names:
         model = models / name
         model.mkdir(parents=True)
         (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
-        (model / "generation_config.json").write_text(
-            json.dumps({"temperature": 0.6, "top_p": 0.9, "top_k": -1})
-        )
         (model / "model.safetensors").write_bytes(b"0" * 1024)
 
     settings_dir = tmp_path / "settings"
@@ -488,17 +487,6 @@ def _default_model_client(tmp_path, monkeypatch, model_names=("model-a", "model-
     return TestClient(app), pool, manager, state
 
 
-def test_deleting_default_model_reselects_remaining_default(tmp_path, monkeypatch):
-    client, pool, manager, state = _default_model_client(tmp_path, monkeypatch)
-    state.default_model = "model-a"
-
-    response = client.delete("/admin/api/hf/models/model-a")
-
-    assert response.status_code == 200
-    assert pool.get_model_ids() == ["model-b"]
-    assert state.default_model == "model-b"
-
-
 def test_deleting_last_model_clears_default(tmp_path, monkeypatch):
     client, pool, manager, state = _default_model_client(
         tmp_path, monkeypatch, model_names=("model-a",)
@@ -512,31 +500,38 @@ def test_deleting_last_model_clears_default(tmp_path, monkeypatch):
     assert state.default_model is None
 
 
-def test_model_dirs_change_reselects_stale_default(tmp_path, monkeypatch):
+def test_saved_default_returns_with_its_folder(tmp_path, monkeypatch):
     client, pool, manager, state = _default_model_client(tmp_path, monkeypatch)
-    state.default_model = "model-a"
-    shutil.rmtree(tmp_path / "models" / "model-a")
+    manager.set_settings("model-b", ModelSettings(is_default=True))
+    state.default_model = "model-b"
+    models = tmp_path / "models"
 
-    success, msg, _ = asyncio.run(
-        admin_routes._apply_model_dirs_runtime([str(tmp_path / "models")])
-    )
+    (models / "model-b").rename(tmp_path / "model-b")
+    asyncio.run(admin_routes._apply_model_dirs_runtime([str(models)]))
+    assert state.default_model == "model-a"
 
-    assert success is True
-    assert pool.get_model_ids() == ["model-b"]
+    (tmp_path / "model-b").rename(models / "model-b")
+    asyncio.run(admin_routes._apply_model_dirs_runtime([str(models)]))
     assert state.default_model == "model-b"
 
 
-def test_deleting_default_prefers_saved_default(tmp_path, monkeypatch):
-    client, pool, manager, state = _default_model_client(
-        tmp_path, monkeypatch, model_names=("model-a", "model-b", "model-c")
-    )
-    settings = manager.get_settings("model-c")
-    settings.is_default = True
-    manager.set_settings("model-c", settings)
-    state.default_model = "model-a"
+def test_model_dirs_change_after_empty_start_selects_default(tmp_path, monkeypatch):
+    client, pool, manager, state = _default_model_client(tmp_path, monkeypatch)
+    pool._entries.clear()
 
-    response = client.delete("/admin/api/hf/models/model-a")
+    asyncio.run(admin_routes._apply_model_dirs_runtime([str(tmp_path / "models")]))
 
-    assert response.status_code == 200
-    assert pool.get_model_ids() == ["model-b", "model-c"]
-    assert state.default_model == "model-c"
+    assert state.default_model == "model-a"
+
+
+def test_cleared_default_stays_cleared_when_models_change(tmp_path, monkeypatch):
+    client, pool, manager, state = _default_model_client(tmp_path, monkeypatch)
+
+    asyncio.run(omlx.server._refresh_models_after_download())
+    assert state.default_model is None
+
+    asyncio.run(admin_routes._apply_model_dirs_runtime([str(tmp_path / "models")]))
+    assert state.default_model is None
+
+    client.delete("/admin/api/hf/models/model-a")
+    assert state.default_model is None
