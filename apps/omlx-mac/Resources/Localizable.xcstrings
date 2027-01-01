@@ -38163,6 +38163,18 @@
             "value" : "Predefinito del modello"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル既定"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38173,6 +38185,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "模型默认"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
           }
         }
       }
@@ -38199,6 +38217,18 @@
             "value" : "%lld token"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld トークン"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38209,6 +38239,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld 个 Token"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
           }
         }
       }
