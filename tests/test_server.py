@@ -3372,3 +3372,40 @@ class TestModelsStatusSettings:
         assert no_sm["settings_sources"]["temperature"] == "global"
         assert no_sm["settings"]["min_p"] == 0.0
         assert no_sm["settings_sources"]["min_p"] == "default"
+
+
+class TestValidateSamplingParams:
+    """Tests for _validate_sampling_params range enforcement."""
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("temperature", -0.5),
+            ("repetition_penalty", 0),
+            ("repetition_penalty", 0.0),
+            ("top_k", -5),
+            ("top_k", 0),
+        ],
+    )
+    def test_rejects_out_of_range_values(self, field, value):
+        request = SimpleNamespace(**{field: value})
+        with pytest.raises(InvalidRequestError) as exc_info:
+            srv._validate_sampling_params(request)
+        assert exc_info.value.field == field
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("temperature", 0.0),
+            ("temperature", 0.7),
+            ("repetition_penalty", 1.0),
+            ("repetition_penalty", 1.2),
+            ("top_k", -1),
+            ("top_k", 1),
+            ("top_k", 32),
+            ("min_p", 0.5),
+        ],
+    )
+    def test_accepts_valid_values(self, field, value):
+        request = SimpleNamespace(**{field: value})
+        srv._validate_sampling_params(request)

@@ -2374,7 +2374,7 @@ _SAMPLING_NUMBER_RANGES = (
     ("xtc_probability", 0.0, 1.0),
     ("xtc_threshold", 0.0, 0.5),
     ("repetition_penalty", 0.0, None),
-    ("temperature", None, None),
+    ("temperature", 0.0, None),
     ("top_p", None, None),
     ("presence_penalty", None, None),
     ("frequency_penalty", None, None),
@@ -2382,6 +2382,15 @@ _SAMPLING_NUMBER_RANGES = (
 
 
 def _validate_sampling_params(request) -> None:
+    # vLLM clients send top_k -1 for "off"; keep accepting it.
+    top_k = getattr(request, "top_k", None)
+    if top_k is not None and top_k != -1 and (
+        isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1
+    ):
+        raise InvalidRequestError(
+            f"top_k must be -1 (off) or an integer of at least 1, but is {top_k!r}.",
+            field="top_k",
+        )
     for name, low, high in _SAMPLING_NUMBER_RANGES:
         if name == "xtc_threshold" and not getattr(request, "xtc_probability", None):
             continue
@@ -2394,6 +2403,7 @@ def _validate_sampling_params(request) -> None:
             or not math.isfinite(value)
             or (low is not None and value < low)
             or (high is not None and value > high)
+            or (name == "repetition_penalty" and value == 0)
         ):
             expected = "a finite number"
             if low is not None and high is not None:
