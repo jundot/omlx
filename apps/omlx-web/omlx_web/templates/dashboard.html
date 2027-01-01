@@ -30,6 +30,8 @@
                         class="flex-shrink-0 px-4 py-1.5 text-sm font-medium rounded-full bg-amber-600 text-white hover:bg-amber-700">{{ t('dashboard.prefill_lending_stop') }}</button>
             </div>
 
+            {# Each tab holds its fields in a form so that the iCloud Passwords extension stops
+               reading at the next field of a hidden tab, not at the end of the page. #}
             <!-- Status Main Tab -->
             {% include "dashboard/_status.html" %}
 

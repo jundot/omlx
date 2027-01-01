@@ -8,6 +8,8 @@
     ('engine_versions', '_engine_versions.html'),
 ] %}
             <div x-show="mainTab === 'status'" x-cloak role="tabpanel" id="panel-status" aria-labelledby="tab-status">
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     {% include "dashboard/_nax_build_banner.html" %}
                     <!-- First-run guide: only when the first model list was empty. -->
@@ -248,4 +250,5 @@
                         {% endfor %}
                     </div>
                 </div>
+                </form>
             </div>

@@ -1,5 +1,7 @@
 {% import "components/ui.html" as ui %}
                 <div x-show="benchTab === 'accuracy'" x-cloak>
+                <form novalidate @submit.prevent>
+                <button type="submit" disabled hidden></button>
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8">
@@ -559,4 +561,5 @@
                         </div>
                     </div>
                 </div>
+                </form>
                 </div>
