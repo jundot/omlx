@@ -3592,3 +3592,90 @@ def test_inference_opt_in_keeps_network_management_requirements(
         allow_unauthenticated_inference=True,
     )
     assert any("non-loopback" in error for error in settings.validate())
+
+
+class TestValidateReportsInvalidFileValues:
+    """A bad value in settings.json must be reported by validate() rather than
+    crashing or passing silently (issue #7371, problem 3)."""
+
+    def _load_with(self, tmp_path, data):
+        (tmp_path / "settings.json").write_text(json.dumps(data))
+        return GlobalSettings.load(base_path=tmp_path)
+
+    @pytest.mark.parametrize("bad_port", [None, "8000", 8000.0, True, [8000]])
+    def test_server_port_of_wrong_type_is_reported(self, tmp_path, bad_port):
+        settings = self._load_with(tmp_path, {"server": {"port": bad_port}})
+        errors = settings.validate()
+        assert f"Invalid port: {bad_port!r} (must be 1-65535)" in errors
+
+    @pytest.mark.parametrize("bad_port", [None, "8443", 8443.0, True, [8443]])
+    def test_tls_port_of_wrong_type_is_reported(self, tmp_path, bad_port):
+        settings = self._load_with(tmp_path, {"tls": {"port": bad_port}})
+        errors = settings.validate()
+        assert f"Invalid TLS port: {bad_port!r} (must be 1-65535)" in errors
+
+    @pytest.mark.parametrize(
+        "bad_ceiling", [float("inf"), float("-inf"), float("nan")]
+    )
+    def test_non_finite_custom_ceiling_is_reported(self, tmp_path, bad_ceiling):
+        settings = self._load_with(
+            tmp_path,
+            {
+                "memory": {
+                    "memory_guard_tier": "custom",
+                    "memory_guard_custom_ceiling_gb": bad_ceiling,
+                }
+            },
+        )
+        errors = settings.validate()
+        assert "memory_guard_custom_ceiling_gb must be finite" in errors
+
+    @pytest.mark.parametrize(
+        "bad_ceiling", [float("inf"), float("-inf"), float("nan")]
+    )
+    def test_non_finite_ceiling_is_reported_for_every_tier(
+        self, tmp_path, bad_ceiling
+    ):
+        settings = self._load_with(
+            tmp_path, {"memory": {"memory_guard_custom_ceiling_gb": bad_ceiling}}
+        )
+        errors = settings.validate()
+        assert "memory_guard_custom_ceiling_gb must be finite" in errors
+
+    def test_reported_infinity_input_is_rejected(self, tmp_path):
+        (tmp_path / "settings.json").write_text(
+            '{"memory": {"memory_guard_tier": "custom",'
+            ' "memory_guard_custom_ceiling_gb": 1e999}}'
+        )
+        settings = GlobalSettings.load(base_path=tmp_path)
+        errors = settings.validate()
+        assert "memory_guard_custom_ceiling_gb must be finite" in errors
+
+    def test_valid_port_and_ceiling_still_pass(self, tmp_path):
+        settings = self._load_with(
+            tmp_path,
+            {
+                "server": {"port": 8001},
+                "memory": {
+                    "memory_guard_tier": "custom",
+                    "memory_guard_custom_ceiling_gb": 16.0,
+                },
+            },
+        )
+        assert settings.validate() == []
+
+    def test_custom_tier_with_zero_ceiling_still_rejected(self, tmp_path):
+        settings = self._load_with(
+            tmp_path,
+            {
+                "memory": {
+                    "memory_guard_tier": "custom",
+                    "memory_guard_custom_ceiling_gb": 0,
+                }
+            },
+        )
+        errors = settings.validate()
+        assert (
+            "memory_guard_custom_ceiling_gb must be > 0 when "
+            "memory_guard_tier is 'custom'"
+        ) in errors
