@@ -277,6 +277,9 @@ class CacheTypeHandler(ABC):
                 cache_obj._idx,
             )
         meta_state = getattr(cache_obj, "meta_state", ())
+        if type(cache_obj).__name__ == "TurboQuantKVCache" and cache_obj.key_codec:
+            dims = (cache_obj.key_codec.dim, cache_obj.value_codec.dim)
+            return (*meta_state, *map(str, dims))
         if meta_state in (None, ""):
             return ()
         if isinstance(meta_state, tuple):
