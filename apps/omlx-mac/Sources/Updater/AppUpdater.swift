@@ -360,24 +360,10 @@ final class AppUpdater {
                 return
             }
             if received == 0 {
-                let contentRangeTotal = http?.value(forHTTPHeaderField: "Content-Range")
-                    .flatMap(Self.contentRangeTotal)
-                total = response.expectedContentLength > 0
-                    ? response.expectedContentLength
-                    : (contentRangeTotal ?? expectedSize ?? 0)
+                total = response.expectedContentLength
                 self.etag = etag
-            } else if total <= 0 {
-                let contentRangeTotal = http?.value(forHTTPHeaderField: "Content-Range")
-                    .flatMap(Self.contentRangeTotal)
-                total = contentRangeTotal ?? expectedSize ?? 0
             }
             completionHandler(.allow)
-        }
-
-        private static func contentRangeTotal(_ header: String) -> Int64? {
-            guard let slash = header.lastIndex(of: "/") else { return nil }
-            let suffix = header[header.index(after: slash)...]
-            return suffix == "*" ? nil : Int64(suffix)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -389,14 +375,15 @@ final class AppUpdater {
                 return
             }
             received += Int64(data.count)
-            guard total > 0 else { return }
-            let pct = min(100, Int(received * 100 / total))
+            let progressTotal = total > 0 ? total : (expectedSize ?? 0)
+            guard progressTotal > 0 else { return }
+            let pct = min(100, Int(received * 100 / progressTotal))
             lock.lock()
             let shouldReport = pct != lastReportedPct
             if shouldReport { lastReportedPct = pct }
             lock.unlock()
             if shouldReport {
-                onProgress(pct, received, total)
+                onProgress(pct, received, progressTotal)
             }
         }
 
