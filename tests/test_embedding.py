@@ -2123,7 +2123,17 @@ class TestNativeEmbeddingLoading:
             assert got == pytest.approx(single.embeddings[0], abs=1e-5)
         assert batched.total_tokens == 8192 + 320 + 623 + 379
 
-    def test_embed_empty_string_with_long_text_keeps_non_empty_batch(self):
+    @pytest.mark.parametrize(
+        ("length", "max_length", "truncation", "expected_shapes"),
+        [
+            (2000, 8192, True, [(2, 2000)]),
+            (16384, 512, False, [(2, 16384)]),
+            (16385, 512, False, [(1, 1), (1, 16385)]),
+        ],
+    )
+    def test_embed_empty_string_with_long_text_within_token_budget(
+        self, length, max_length, truncation, expected_shapes
+    ):
         class NoSpecialTokensTokenizer:
             def __call__(
                 self,
@@ -2134,11 +2144,15 @@ class TestNativeEmbeddingLoading:
                 max_length=512,
                 return_tensors="np",
             ):
-                del truncation, return_tensors
-                encoded = [[5] * min(len(text.split()), max_length) for text in texts]
-                width = max(len(ids) for ids in encoded) if padding and encoded else 0
+                del return_tensors
+                encoded = [[5] * len(text.split()) for text in texts]
+                if truncation:
+                    encoded = [ids[:max_length] for ids in encoded]
+                if not padding:
+                    return {"input_ids": encoded}
+                width = max_length if padding == "max_length" else max(map(len, encoded))
                 return {
-                    "input_ids": [ids + [0] * (width - len(ids)) for ids in encoded],
+                    "input_ids": [ids + [3] * (width - len(ids)) for ids in encoded],
                     "attention_mask": [
                         [1] * len(ids) + [0] * (width - len(ids)) for ids in encoded
                     ],
@@ -2154,16 +2168,15 @@ class TestNativeEmbeddingLoading:
 
         def fake_model(input_ids, attention_mask):
             shapes.append(input_ids.shape)
-            hidden = mx.ones((input_ids.shape[0], input_ids.shape[1], 2))
+            hidden = mx.stack([input_ids == 3, input_ids == 5], axis=-1).astype(mx.float32)
             return SimpleNamespace(last_hidden_state=hidden)
 
         model.model = fake_model
-        output = model.embed(["", "w " * 2000], max_length=8192)
+        output = model.embed(["w " * length, ""], max_length=max_length, truncation=truncation)
 
-        assert shapes == [(2, 2000)]
-        assert len(output.embeddings) == 2
-        assert all(math.isfinite(v) for row in output.embeddings for v in row)
-        assert output.total_tokens == 2000
+        assert shapes == expected_shapes
+        assert output.embeddings == [[0.0, 1.0], [1.0, 0.0]]
+        assert output.total_tokens == length
 
 
 class TestGetEmbeddingMaxLength:

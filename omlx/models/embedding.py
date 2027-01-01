@@ -15,7 +15,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -874,7 +874,7 @@ class MLXEmbeddingModel:
         processor,
         inputs: Union[List[str], List[Dict[str, str]]],
         max_length: int,
-        padding: bool,
+        padding: bool | Literal["max_length"],
         truncation: bool,
     ):
         """
@@ -919,7 +919,7 @@ class MLXEmbeddingModel:
         normalized_inputs,
         input_texts,
         max_length: int,
-        padding: bool,
+        padding: bool | Literal["max_length"],
         truncation: bool,
     ):
         """Eager forward for tokenizer-style processors, keeping the mask.
@@ -1164,6 +1164,7 @@ class MLXEmbeddingModel:
             )
 
         batches = [list(range(len(normalized_inputs)))]
+        lengths = None
         if isinstance(processor, _SiglipEmbeddingInputs):
             batches = processor.split_by_modality(normalized_inputs)
         elif (
@@ -1183,11 +1184,12 @@ class MLXEmbeddingModel:
         rows: list[list[float]] = []
         total_tokens: int | None = 0
         for batch in batches:
+            pad_only = padding and lengths is not None and lengths[batch[-1]] == 0
             batch_rows, batch_tokens = self._embed_batch(
                 processor,
                 [normalized_inputs[i] for i in batch],
-                max_length,
-                padding,
+                1 if pad_only else max_length,
+                "max_length" if pad_only else padding,
                 truncation,
                 uses_custom_embedding_inputs,
             )
@@ -1256,7 +1258,7 @@ class MLXEmbeddingModel:
         processor,
         normalized_inputs: list[dict[str, str]],
         max_length: int,
-        padding: bool,
+        padding: bool | Literal["max_length"],
         truncation: bool,
         uses_custom_embedding_inputs: bool,
     ) -> tuple[list[list[float]], int | None]:
@@ -1285,7 +1287,9 @@ class MLXEmbeddingModel:
                     if truncation:
                         ids = ids[:max_length]
                     encoded_ids.append(ids)
-                max_len = max(len(ids) for ids in encoded_ids)
+                max_len = (
+                    max_length if padding == "max_length" else max(map(len, encoded_ids))
+                )
                 padded = []
                 for ids in encoded_ids:
                     pad_len = max_len - len(ids)

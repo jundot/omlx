@@ -72,7 +72,7 @@ def token_budget_batches(lengths: list[int], budget: int) -> list[list[int]]:
             run_end[start] = run_end[start + 1]
         end = start
         while end < n:
-            width = lengths[order[end]]
+            width = max(lengths[order[end]], 1)
             last = run_end[end]
             if (last - start) * width > budget:
                 last = max(start + budget // width, end, start + 1)
