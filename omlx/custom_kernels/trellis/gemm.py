@@ -184,8 +184,7 @@ SPLIT_SUM = r"""
     }
 """
 
-GEMM_NAX = (
-    r"""
+GEMM_NAX = r"""
     using namespace omlx_nax;
     constexpr int BM = BMT, BN = 128, BK = 64, WM = BM / 16, WN = 4 / WM;
     constexpr int BKP = BK + 8;
@@ -283,12 +282,9 @@ GEMM_NAX = (
             }
         }
     }
-"""
-    + SPLIT_SUM
-)
+""" + SPLIT_SUM
 
-GEMM_SIMD = (
-    r"""
+GEMM_SIMD = r"""
     constexpr int BM = 32, BN = 128, BK = 32;
     constexpr int BKP = BK + 8;
     constexpr int W4 = W / 4, NB = W4 - 4;
@@ -386,9 +382,7 @@ GEMM_SIMD = (
             o[1] = f2bf(z[2]) | (f2bf(z[3]) << 16);
         }
     }
-"""
-    + SPLIT_SUM
-)
+""" + SPLIT_SUM
 
 EXPAND = r"""
     constexpr int BN = 128, BK = 64, BKP = BK + 8;
@@ -917,7 +911,7 @@ def quantize_rows(x: mx.array, group: int) -> tuple[mx.array, mx.array, mx.array
 
 @functools.cache
 def _silu_table(normalized: bool) -> mx.array:
-    # MLX computes the GDN gate in fp32, but rounds the MLP gate to bf16.
+    # mlx-vlm: the GDN norm takes its gate SiLU in fp32, the MLP rounds it to bf16.
     gate = mx.arange(65536, dtype=mx.uint16).view(mx.bfloat16)
     silu = nn.silu(gate.astype(mx.float32) if normalized else gate)
     mx.eval(silu)
