@@ -213,7 +213,7 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
     def check_answer(self, predicted: str, item: dict) -> bool:
         """Execute code and check against test cases.
 
-        Runs the first 1 test case to keep execution time reasonable.
+        Runs the first 3 test cases to keep execution time reasonable.
         """
         if not predicted.strip():
             return False
