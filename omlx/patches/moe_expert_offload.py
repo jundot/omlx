@@ -54,6 +54,7 @@ from mlx_lm.models.switch_layers import (
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging, load_routes
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..custom_kernels.quant_matmul import fast as quant_fast
+from ..model_discovery import is_ernie5_5_release_config
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
@@ -96,6 +97,8 @@ _DTYPES = {
     "U32": (np.uint32, None),
     "I32": (np.int32, None),
     "U8": (np.uint8, None),
+    "I8": (np.int8, mx.uint32),
+    "F8_E8M0": (np.uint8, None),
 }
 
 
@@ -276,6 +279,15 @@ class _GLUStoreView:
 
     def has(self, proj: str, field: str) -> bool:
         return self._store.has(self._name(proj, field, 0))
+
+    def spec(self, proj: str, field: str, expert: int = 0):
+        """Fetched shape and stored dtype."""
+        shape, dtype = self._store.spec(self._name(proj, field, expert))
+        np_dtype, mx_view = _DTYPES.get(dtype, (None, None))
+        if mx_view is not None:
+            ratio = mx_view.size // np.dtype(np_dtype).itemsize
+            shape = (*shape[:-1], shape[-1] // ratio)
+        return shape, dtype
 
     def plan(self, proj: str, field: str, expert: int) -> _ReadPlan:
         if self._per_expert:
@@ -1324,7 +1336,7 @@ def _qwen35_checkpoint_prefix(store, path):
 
 
 def _resolve_store_view(
-    glu: SwitchGLU, store: CheckpointExpertStore, path: str
+    glu: SwitchGLU, store: CheckpointExpertStore, path: str, view=None
 ) -> tuple[_GLUStoreView | None, str | None]:
     """Validate coverage and return a view in whichever naming scheme the
     checkpoint uses, or ``(None, reason)``.
@@ -1360,28 +1372,28 @@ def _resolve_store_view(
             ["biases"] if lin.get("biases") is not None else []
         )
 
-    stacked = _GLUStoreView(store, path)
-    parent = path.rsplit(".", 1)[0] if "." in path else ""
-    view = (
-        stacked
-        if stacked.has("gate_proj", "weight")
-        else _GLUStoreView(store, parent, per_expert=True)
-    )
+    if view is None:
+        stacked = _GLUStoreView(store, path)
+        parent = path.rsplit(".", 1)[0] if "." in path else ""
+        view = (
+            stacked
+            if stacked.has("gate_proj", "weight")
+            else _GLUStoreView(store, parent, per_expert=True)
+        )
 
     for proj in _PROJS:
         lin = getattr(glu, proj)
         for field in fields_of[proj]:
             module_shape = tuple(lin[field].shape)
-            if view is stacked:
-                checks = [(view._name(proj, field, 0), module_shape)]
+            if view._per_expert:
+                checks = [(e, module_shape[1:]) for e in range(n)]
             else:
-                checks = [
-                    (view._name(proj, field, e), module_shape[1:]) for e in range(n)
-                ]
-            for name, want_shape in checks:
+                checks = [(0, module_shape)]
+            for expert, want_shape in checks:
+                name = view._name(proj, field, expert)
                 if not store.has(name):
                     return None, f"checkpoint has no tensor {name!r}"
-                shape, dtype = store.spec(name)
+                shape, dtype = view.spec(proj, field, expert)
                 if shape != want_shape:
                     return None, f"{name!r} shape {shape} != expected {want_shape}"
                 if dtype not in _DTYPES:
@@ -1526,6 +1538,7 @@ def apply_moe_expert_offload(
             model, model_dir, resident_fraction
         )
     total_bytes = resident_bytes = 0
+    ernie_release = is_ernie5_5_release_config(config)
     staging_requested = (
         is_qwen4_exp_model_type(kind)
         and not mtp_resident
@@ -1546,7 +1559,12 @@ def apply_moe_expert_offload(
         )
         if layout and checkpoint_path not in layout:
             continue
-        view, reason = _resolve_store_view(glu, store, checkpoint_path)
+        view = None
+        if ernie_release:
+            from .ernie5_5.moe_offload import ErnieReleaseGluView
+
+            view = ErnieReleaseGluView(store, checkpoint_path)
+        view, reason = _resolve_store_view(glu, store, checkpoint_path, view=view)
         if view is None:
             logger.info("moe expert offload: skipping %s (%s)", path, reason)
             continue
@@ -1650,6 +1668,10 @@ def estimate_offload_admission_bytes(
                 return full_size - saved
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
+            if is_ernie5_5_release_config(config):
+                from .ernie5_5.moe_offload import estimate_expert_savings
+
+                return full_size - estimate_expert_savings(model_dir, resident_fraction)
             if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
