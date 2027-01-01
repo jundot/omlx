@@ -4460,8 +4460,7 @@ class TestHistoryReasoningPolicy:
         apply_history_reasoning_policy(dicts, "keep")
         assert dicts[0]["reasoning_content"] == "R"
 
-    @pytest.mark.parametrize("mode", ["drop", "trim"])
-    def test_cache_reasoning_output_disabled_by_policy(self, mode):
+    def test_cache_reasoning_output_disabled_by_drop(self):
         # The next turn will not render this reasoning, so its output tokens
         # can never prefix-match a later prompt.
         assert (
@@ -4469,9 +4468,22 @@ class TestHistoryReasoningPolicy:
                 ModelSettings(),
                 native_reasoning=True,
                 chat_template_kwargs={},
-                history_reasoning=mode,
+                history_reasoning="drop",
             )
             is False
+        )
+
+    def test_cache_reasoning_output_kept_under_trim(self):
+        # trim keeps the last assistant turn's reasoning, and next turn that
+        # is this request's output.
+        assert (
+            cache_reasoning_output(
+                ModelSettings(),
+                native_reasoning=True,
+                chat_template_kwargs={},
+                history_reasoning="trim",
+            )
+            is True
         )
 
     def test_explicit_cache_setting_beats_policy(self):

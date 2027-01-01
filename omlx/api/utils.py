@@ -104,7 +104,7 @@ def cache_reasoning_output(
     forced = getattr(settings, "cache_reasoning_output", None)
     if forced is not None:
         return bool(forced)
-    if history_reasoning in ("drop", "trim"):
+    if history_reasoning == "drop":
         # The next turn will not render this reasoning, so its output tokens
         # can never prefix-match a later prompt.
         return False
