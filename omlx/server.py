@@ -119,7 +119,7 @@ from .api.embedding_utils import (
 from .api.grammar import (
     JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
-    compile_qwen4_grammar,
+    compile_prefilled_think_grammar,
     with_search_patterns,
     with_tool_call_alternative,
 )
@@ -6504,6 +6504,7 @@ _TEMPLATE_GRAMMAR_PARSERS = {
         ("minimax_m3", "minimax_m3 minimax_m3_vl"),
         ("kimi", "kimi_k25"),
         ("gemma_4", "gemma4 gemma4_text gemma4_unified"),
+        ("hy_v4", "hy_v4_vl hy_v4_flash"),
     )
     for model_type in model_types.split()
 }
@@ -6564,7 +6565,7 @@ def _compile_with_structural_tag(
     if reasoning_parser == "qwen4":
         template_kwargs = dict(ct_kwargs)
         _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
-        return compile_qwen4_grammar(
+        return compile_prefilled_think_grammar(
             compiler,
             fmt,
             thinking=(
@@ -6572,6 +6573,15 @@ def _compile_with_structural_tag(
                 and template_kwargs.get("reasoning_effort") != "off"
             ),
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
+    if reasoning_parser == "hy_v4":
+        return compile_prefilled_think_grammar(
+            compiler,
+            fmt,
+            thinking=True,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            open_tag="<think:opensource>",
+            close_tag="</think:opensource>",
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
