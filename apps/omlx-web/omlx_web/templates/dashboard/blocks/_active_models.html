@@ -9,7 +9,7 @@
         <div class="flex items-center gap-3">
             <!-- Memory progress bar -->
             <div class="flex items-center gap-2">
-                <div class="meter w-36 relative">
+                <div class="meter h-2.5 w-36 relative">
                     <div class="rounded-full transition-colors"
                          :style="activeModelsPressureBarStyle"></div>
                     <div x-show="stats.active_models.memory_pressure && stats.active_models.memory_pressure.enabled && activeModelsSoftPercent > 0"
@@ -40,7 +40,7 @@
                             <div class="text-sm font-medium text-neutral-900 min-w-0 break-words" x-text="m.id"></div>
                             <button x-data="{ copied: false }"
                                     @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                    class="icon-btn icon-btn--sm"
+                                    class="icon-btn icon-btn--sm icon-btn--quiet"
                                     :class="copied ? 'text-green-700' : ''"
                                     :data-tip="window.t('status.active_models.copy_model_name_tooltip')" :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
                                 <svg x-show="!copied" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
@@ -57,7 +57,7 @@
                         <div class="mt-1.5 space-y-1 min-w-0">
                             <template x-if="m.is_loading">
                                 <div class="flex items-center gap-1.5 min-w-0 text-xs text-blue-700 font-medium">
-                                    <span class="spinner"></span>
+                                    <span class="spinner spinner--sm text-blue-700"></span>
                                     <span class="min-w-0" x-text="'Loading' + (m.loading_elapsed_seconds != null ? ' · ' + formatDurationShort(m.loading_elapsed_seconds) : '') + (m.loading_remaining_seconds_estimate != null ? ' · ~' + formatDurationShort(m.loading_remaining_seconds_estimate) + ' left' : '')"></span>
                                 </div>
                             </template>
@@ -102,7 +102,7 @@
                         <span class="text-sm font-medium text-neutral-900" x-text="m.id"></span>
                         <button x-data="{ copied: false }"
                                 @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                class="icon-btn icon-btn--sm"
+                                class="icon-btn icon-btn--sm icon-btn--quiet"
                                 :class="copied ? 'text-green-700' : ''"
                                 :data-tip="window.t('status.active_models.copy_model_name_tooltip')" :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
                             <svg x-show="!copied" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
@@ -125,7 +125,7 @@
                             <!-- Loading spinner -->
                             <template x-if="m.is_loading">
                                 <div class="flex items-center gap-1.5">
-                                    <span class="spinner"></span>
+                                    <span class="spinner spinner--sm text-blue-700"></span>
                                     <span class="text-xs text-blue-700 font-medium" x-text="'Loading' + (m.loading_elapsed_seconds != null ? ' · ' + formatDurationShort(m.loading_elapsed_seconds) : '') + (m.loading_remaining_seconds_estimate != null ? ' · ~' + formatDurationShort(m.loading_remaining_seconds_estimate) + ' left' : '')"></span>
                                 </div>
                             </template>
@@ -161,7 +161,7 @@
                         <span class="text-xs text-neutral-500 font-mono w-60 text-right" x-text="modelSizeLabel(m)"></span>
                         <!-- Unload button -->
                         <button x-show="!m.is_loading" @click="unloadModel(m.id)"
-                                class="icon-btn icon-btn--danger reveal"
+                                class="icon-btn icon-btn--danger icon-btn--quiet reveal"
                                 :data-tip="window.t('status.active_models.unload')"
                                 :aria-label="window.t('status.active_models.unload')">
                                 <i data-lucide="log-out"></i>
@@ -188,7 +188,7 @@
                                       x-text="'(' + Math.round(pp.speed).toLocaleString('en') + ' tok/s' + (pp.eta != null ? ', ' + (Math.round(pp.eta) >= 60 ? Math.floor(Math.round(pp.eta) / 60) + 'm ' + (Math.round(pp.eta) % 60) + 's' : Math.round(pp.eta) + 's') + ' left' : '') + ')'"></span>
                                 <button x-show="m.request_abort" @click="abortRequest(m.id, pp.request_id)"
                                         :data-tip="window.t('status.active_models.stop_request')"
-                                        class="icon-btn icon-btn--xs icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
+                                        class="icon-btn icon-btn--xs icon-btn--danger icon-btn--quiet" :aria-label="window.t('status.active_models.stop_request')">
                                     <i data-lucide="circle-stop"></i>
                                 </button>
                             </div>
@@ -213,7 +213,7 @@
                                       x-text="formatDurationShort(gen.elapsed_seconds)"></span>
                                 <button x-show="m.request_abort" @click="abortRequest(m.id, gen.request_id)"
                                         :data-tip="window.t('status.active_models.stop_request')"
-                                        class="icon-btn icon-btn--xs icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
+                                        class="icon-btn icon-btn--xs icon-btn--danger icon-btn--quiet" :aria-label="window.t('status.active_models.stop_request')">
                                     <i data-lucide="circle-stop"></i>
                                 </button>
                             </div>
@@ -248,7 +248,7 @@
                                 <span x-show="wait.prompt_tokens > 0" class="text-caption text-neutral-500" x-text="window.t('status.active_models.waiting_prompt_tokens').replace('{count}', formatTokenCount(wait.prompt_tokens))"></span>
                                 <button x-show="m.request_abort" @click="abortRequest(m.id, wait.request_id)"
                                         :data-tip="window.t('status.active_models.stop_request')"
-                                        class="icon-btn icon-btn--xs icon-btn--danger" :aria-label="window.t('status.active_models.stop_request')">
+                                        class="icon-btn icon-btn--xs icon-btn--danger icon-btn--quiet" :aria-label="window.t('status.active_models.stop_request')">
                                     <i data-lucide="circle-stop"></i>
                                 </button>
                             </div>

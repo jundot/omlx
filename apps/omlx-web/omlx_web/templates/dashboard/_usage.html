@@ -56,7 +56,7 @@
                                             <span x-text="row.model_id"></span>
                                             <button x-data="{ copied: false }"
                                                     @click="copyToClipboard(apiModelName(row.model_id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                                    class="icon-btn icon-btn--sm"
+                                                    class="icon-btn icon-btn--sm icon-btn--quiet"
                                                     :class="copied ? 'text-green-700' : ''"
                                                     :data-tip="window.t('usage.copy_model_name_tooltip')" :aria-label="window.t('usage.copy_model_name_tooltip')">
                                                 <svg x-show="!copied" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>

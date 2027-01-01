@@ -85,7 +85,7 @@ function usageHistory() {
             }
             const compact = window.omlxCount?.eastAsian?.(value, locale);
             if (compact != null) return compact;
-            return new Intl.NumberFormat(locale, value >= 1e7 ? {notation: 'compact', maximumFractionDigits: 1} : {}).format(value || 0);
+            return new Intl.NumberFormat(locale, {notation: 'compact', maximumFractionDigits: 1}).format(value || 0);
         },
         speed(value) { return value == null ? '—' : value.toFixed(1); },
     };

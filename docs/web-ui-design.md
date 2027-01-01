@@ -25,7 +25,7 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 | Job | Class |
 |---|---|
 | Do something | `btn`, with `btn--primary`, `btn--secondary` or `btn--danger`; `btn--sm` inside a card, a table or a toolbar. One primary button per card |
-| Do something, icon only | `icon-btn`, `icon-btn--sm` beside text, `icon-btn--xs` in the request rows of Active Models, `icon-btn--danger` |
+| Do something, icon only | `icon-btn`, `icon-btn--sm` beside text, `icon-btn--xs` in the request rows of Active Models, `icon-btn--danger`; `icon-btn--quiet` for an action that repeats on every row |
 | Pick one of a few | `segmented`, `segmented--sm`; `segmented__item`, `segmented__item--active`. The same control draws the navbar and the sub-tabs |
 | Turn on or off | `<button role="switch" class="switch" :aria-checked="...">`. State comes from `aria-checked`; `switch--danger` opens a security risk |
 | Pick from many, or type | `field`, `field--sm` on `input`, `select`, `textarea` |
@@ -34,8 +34,8 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 | Group content | `card`, `card__head`, `eyebrow` |
 | Go somewhere | `text-link` |
 | Name a state | `badge` with `bg-<tone>-50 text-<tone>-700 border-<tone>-200` |
-| Show progress | `meter`, `meter__fill`. Neutral unless the color states a problem |
-| Wait | `spinner`, `spinner--lg` |
+| Show progress | `meter`, `meter__fill`. Neutral unless the color states a problem. The cache gauges are amber |
+| Wait | `spinner`, `spinner--sm`, `spinner--lg` |
 | Explain | `data-tip` on the element, or `{{ ui.hint(t('key')) }}` after a label |
 | Show on hover | `reveal` inside `group`. Always visible where there is no hover |
 
@@ -46,7 +46,7 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 - Every control answers hover and `:focus-visible`. Small controls get a 44px target on touch.
 - Color means state: green running or done, blue working, amber attention, red failed or destructive. Parameters and capabilities are neutral.
 - The screen says what is true now. A waiting task shows no speed and no time left.
-- Numbers use `formatServingCount` (counts), `formatTokenCount` (tokens, `K` and `M`), `formatTokenSpeed` (`2,874.3 tok/s`), `formatSizeBytes` (`31.2 GB`) and `formatDurationShort` (`1m 4s`).
+- Numbers use `formatServingCount` (counts), `number` in `usage.js` (Usage History, `12.9K`), `formatTokenCount` (tokens, `K` and `M`), `formatTokenSpeed` (`2,874.3 tok/s`), `formatSizeBytes` (`31.2 GB`) and `formatDurationShort` (`1m 4s`).
 
 ## Colors
 
