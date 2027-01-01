@@ -1834,6 +1834,7 @@
   "bench.upload_skipped.reason_ane_aligned_prompt": "ANE 对齐的提示词结果不会上传到 omlx.ai 社区基准测试，因为其提示词长度与标准 PP 档位不匹配。",
   "bench.upload_skipped.reason_custom_generation_length": "生成长度不是 128 Token 的结果不会上传到 omlx.ai 社区基准测试，以保持与其他提交的可比性。",
   "bench.upload_skipped.reason_lora_adapter": "使用 LoRA 适配器的结果在排行榜上会归入基础模型，因此不会上传到 omlx.ai 社区基准测试。",
+  "bench.upload_skipped.reason_cluster": "集群的结果不会上传到 omlx.ai 社区基准测试，因为排行榜会将每条结果归入单台 Mac。",
   "bench.upload_skipped.reason_default": "这些结果不会上传到 omlx.ai 社区基准测试。",
   "bench.upload.flags_label": "加速标志",
   "bench.metrics.section_label": "指标参考",

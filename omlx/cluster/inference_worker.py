@@ -438,13 +438,6 @@ def _sample_with_stated_parameters(mlx_server: Any):
 
 @contextmanager
 def _accept_token_id_prompts(mlx_server: Any):
-    """Serve ``list[int]`` completion prompts without a tokenizer round trip.
-
-    The coordinator can send a pretokenized prompt to rank zero's
-    ``/v1/completions``. MLX-LM's text path calls ``tokenizer.encode`` on the
-    prompt, which rejects a list, so the ids pass through with the same shape
-    its own completions branch returns.
-    """
     response_generator_type = mlx_server.ResponseGenerator
     original_tokenize = response_generator_type._tokenize
 

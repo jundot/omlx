@@ -744,8 +744,6 @@ async def test_distributed_stream_waits_for_usage_before_final_output():
 
 @pytest.mark.asyncio
 async def test_distributed_stream_accepts_pretokenized_prompt():
-    # Benchmark prompts are token-id lists; BatchedEngine accepts them and the
-    # distributed engine must not route them through tokenizer.encode.
     events = [
         {"choices": [{"text": "A", "finish_reason": None}]},
         {"choices": [{"text": "B", "finish_reason": "stop"}]},
