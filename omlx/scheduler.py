@@ -4343,6 +4343,15 @@ class Scheduler:
         bg._generation_batch._omlx_row_store_start = self._finished_row_store_start
         bg._generation_batch._omlx_drop_unstorable_state = self._drop_unstorable_state
 
+        def request_key(uid: int) -> object | None:
+            request_id = self.uid_to_request_id.get(uid)
+            if request_id is None:
+                return None
+            request = self.requests.get(request_id)
+            return request._mtp_cohort_key if request is not None else None
+
+        bg._generation_batch._omlx_mtp_request_key = request_key
+
         return bg
 
     def _finished_row_store_start(self, uid: int, banks: list[Any]) -> int | None:
