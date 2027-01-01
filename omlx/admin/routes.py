@@ -1528,7 +1528,7 @@ async def _apply_model_dirs_runtime(
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
     """
-    from ..server import _server_state
+    from ..server import _select_default_model, _server_state
 
     if _server_state.engine_pool is None:
         return False, "Engine pool not initialized", InitialSettingsResult([], [])
@@ -1604,6 +1604,10 @@ async def _apply_model_dirs_runtime(
             )
     except Exception as e:
         return False, f"Failed to discover models: {e}", settings_result
+
+    default = _server_state.default_model
+    if default is not None and default not in pool.get_model_ids():
+        _select_default_model(pool)
 
     dir_count = len(active_model_dirs)
     return (
@@ -9329,6 +9333,8 @@ async def delete_hf_model(
 
 def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) -> None:
     """Forget a deleted model's entry and settings, then re-discover."""
+    from ..server import _select_default_model, _server_state
+
     if engine_pool is None:
         return
     settings_manager = _get_settings_manager()
@@ -9349,6 +9355,9 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     )
     if settings_manager:
         engine_pool.apply_settings_overrides(settings_manager)
+    default = _server_state.default_model
+    if default is not None and default not in engine_pool.get_model_ids():
+        _select_default_model(engine_pool)
     logger.info("Model pool refreshed after deletion")
 
 
