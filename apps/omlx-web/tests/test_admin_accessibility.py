@@ -142,6 +142,7 @@ CONTROL = re.compile(
 )
 COMPONENTS = {
     "btn",
+    "model-status",
     "icon-btn",
     "segmented__item",
     "switch",

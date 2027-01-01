@@ -33,6 +33,7 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 | Open a list of actions | `menu`, `menu__item`, `menu__item--active`, `menu__item--danger`; `menu--hover` on a menu that opens on hover, so the pointer can cross the gap to it |
 | Group content | `card`, `card__head`, `eyebrow` |
 | Go somewhere | `text-link` |
+| Load or unload a model | `ui.model_status`, drawn with `model-status` in every state |
 | Name a state | `badge` with `bg-<tone>-50 text-<tone>-700 border-<tone>-200` |
 | Show progress | `meter`, `meter__fill`. Neutral unless the color states a problem. The cache gauges are amber |
 | Wait | `spinner`, `spinner--sm`, `spinner--lg` |

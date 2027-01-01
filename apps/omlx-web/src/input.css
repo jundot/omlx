@@ -84,7 +84,7 @@
     .icon-btn--danger:hover { color: var(--text-danger); background-color: var(--bg-danger-hover); }
 
     :is(.btn, .icon-btn, .switch, .field):disabled { opacity: 0.5; cursor: not-allowed; }
-    :is(.btn, .icon-btn, .switch, .menu__item, .segmented__item, .text-link, .hint, .radio, .option, .disclosure):focus-visible {
+    :is(.btn, .model-status, .icon-btn, .switch, .menu__item, .segmented__item, .text-link, .hint, .radio, .option, .disclosure):focus-visible {
         outline: 2px solid var(--focus-ring-color);
         outline-offset: 2px;
     }
@@ -255,6 +255,21 @@
     .badge svg,
     .badge .spinner { width: 0.75rem; height: 0.75rem; }
 
+    .model-status {
+        display: inline-flex;
+        flex-shrink: 0;
+        align-items: center;
+        gap: 0.25rem;
+        padding: 0.125rem 0.5rem;
+        border: 1px solid transparent;
+        border-radius: 9999px;
+        font-size: 0.75rem;
+        line-height: 1rem;
+        font-weight: 500;
+        white-space: nowrap;
+        transition: color var(--motion), background-color var(--motion), border-color var(--motion);
+    }
+
     .brand { font-size: 1.25rem; line-height: 1; font-weight: 700; letter-spacing: -0.025em; }
     .brand__version { font-size: 10px; line-height: 1; }
 
@@ -400,8 +415,8 @@
     }
 
     @media (pointer: coarse) {
-        :where(.btn--sm, .icon-btn, .switch, .hint, .radio, .text-link, button.eyebrow) { position: relative; }
-        :is(.btn--sm, .icon-btn, .switch, .hint, .radio, .text-link, button.eyebrow)::before { content: ''; position: absolute; inset: -0.5rem; }
+        :where(.btn--sm, button.model-status, .icon-btn, .switch, .hint, .radio, .text-link, button.eyebrow) { position: relative; }
+        :is(.btn--sm, button.model-status, .icon-btn, .switch, .hint, .radio, .text-link, button.eyebrow)::before { content: ''; position: absolute; inset: -0.5rem; }
         .icon-btn--xs::before { inset: -0.1875rem; }
         .field,
         .field--sm,
