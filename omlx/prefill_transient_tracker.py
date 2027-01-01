@@ -125,8 +125,6 @@ class PrefillTransientTracker:
         if transient_bytes <= 0:
             return
 
-        self._recent_reclaim_bytes = 0
-
         history = self._history(gathered_core)
         if cut_short and n_tokens < history.last_n_tokens:
             return

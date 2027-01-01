@@ -51,6 +51,7 @@ from omlx.scheduler import (
     _PrefillState,
 )
 from omlx.speculative.dflash import depth as draft_depth
+from omlx.utils import metal_sync
 from omlx.utils.metal_sync import chunk_peak, get_peak_memory, reset_peak_memory
 
 # ---------------------------------------------------------------------------
@@ -206,7 +207,7 @@ def test_prefill_sample_is_the_peak_of_a_chunk_that_ran_alone(
     forward = type(model).__call__
 
     def leave_many_sizes_in_the_pool(self, *args, **kwargs):
-        with chunk_peak(0) if other_engine == "joins" else nullcontext():
+        with chunk_peak() if other_engine == "joins" else nullcontext():
             for size in (96, 112, 128, 144):
                 allocate(size)
         return forward(self, *args, **kwargs)
@@ -219,7 +220,7 @@ def test_prefill_sample_is_the_peak_of_a_chunk_that_ran_alone(
     request = _make_request("peak", n_tokens=33)
     with (
         patch("omlx.scheduler._sync_and_clear_cache"),
-        chunk_peak(0) if other_engine == "already running" else nullcontext(),
+        chunk_peak() if other_engine == "already running" else nullcontext(),
     ):
         if chunked:
             state = _make_prefill_state(scheduler, request, n_remaining=32)
@@ -237,6 +238,86 @@ def test_prefill_sample_is_the_peak_of_a_chunk_that_ran_alone(
     else:
         assert sample == 0
     assert get_peak_memory() - active >= 300 * mb
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize(
+    ("schedule", "learned_mib", "released_mib"),
+    [
+        ("same engine decode", 128, 0),
+        ("foreign decode joins", 0, 0),
+        ("prefill joins foreign decode", 0, 0),
+        ("pool release", 128, 512),
+    ],
+)
+def test_prefill_peak_and_reclaim_follow_isolated_chunks(
+    chunked, schedule, learned_mib, released_mib, monkeypatch
+):
+    mib = 1024**2
+    baseline = 2048 * mib
+    counters = SimpleNamespace(active=baseline, pool=512 * mib, peak=0)
+    monkeypatch.setattr(metal_sync, "_peak_before_chunk", 0)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: counters.active)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: counters.pool)
+    monkeypatch.setattr(mx, "get_peak_memory", lambda: counters.peak)
+    monkeypatch.setattr(mx, "reset_peak_memory", lambda: setattr(counters, "peak", 0))
+    monkeypatch.setattr(scheduler_module, "_sync_and_clear_cache", lambda stream: None)
+    scheduler, model = _make_recording_scheduler("llama")
+    scheduler._decode_fairness = False
+    scheduler._prefill_min_chunk_tokens = 32
+    request = _make_request("prefill", n_tokens=513)
+    record_forward = type(model).__call__
+
+    def prefill():
+        if chunked:
+            scheduler._step_prefill_chunk(_make_prefill_state(scheduler, request, 512))
+        else:
+            scheduler._do_external_prefill(request, list(range(513)), [])
+        return [], []
+
+    def reuse_pool():
+        counters.peak = max(counters.peak, counters.active + counters.pool)
+
+    def decode():
+        if schedule == "prefill joins foreign decode":
+            prefill()
+        else:
+            reuse_pool()
+        return []
+
+    def forward(self, tokens, **kwargs):
+        record_forward(self, tokens, **kwargs)
+        counters.active = baseline + 128 * mib
+        counters.peak = max(counters.peak, counters.active)
+        if schedule == "foreign decode joins":
+            decoder.step()
+        elif schedule == "prefill joins foreign decode":
+            reuse_pool()
+        counters.active = baseline
+        if schedule == "pool release":
+            counters.pool = 0
+
+    monkeypatch.setattr(type(model), "__call__", forward)
+    decoder = (
+        _make_scheduler()
+        if schedule in {"foreign decode joins", "prefill joins foreign decode"}
+        else scheduler
+    )
+    decoder.running["decode"] = _make_request("decode")
+    decoder.batch_generator = SimpleNamespace(next_generated=decode)
+
+    if decoder is scheduler:
+        scheduler._schedule_waiting = prefill
+        scheduler.step()
+    elif schedule == "foreign decode joins":
+        prefill()
+    else:
+        decoder.step()
+
+    tracker = scheduler._prefill_transient_tracker
+    assert model.chunk_lengths == [512]
+    assert tracker.last_delta_bytes == learned_mib * mib
+    assert tracker.recent_reclaim_bytes == released_mib * mib
 
 
 def test_prefill_chunk_is_not_learned_as_a_lone_request_cycle_cost(monkeypatch):

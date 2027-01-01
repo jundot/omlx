@@ -42,13 +42,15 @@ _mx_buffer_access_lock = threading.RLock()
 
 _peak_lock = threading.Lock()
 _peak_before_chunk = 0
+_active_decodes = 0
 
 
 @dataclass(eq=False)
 class ChunkPeak:
-    """How far one prefill chunk raised MLX's active memory, None if unknown."""
+    """Active peak and net allocator growth of one prefill chunk."""
 
     growth_bytes: int | None = None
+    net_growth_bytes: int = 0
     shared: bool = False
 
 
@@ -56,18 +58,32 @@ _running_chunk_peaks: set[ChunkPeak] = set()
 
 
 @contextmanager
-def chunk_peak(active_bytes: int) -> Iterator[ChunkPeak]:
-    """Measure the peak of one prefill chunk above ``active_bytes``.
+def decode_memory_activity() -> Iterator[None]:
+    """Exclude prefill samples that overlap decode on another engine."""
+    global _active_decodes
+    with _peak_lock:
+        _active_decodes += 1
+        for peak in _running_chunk_peaks:
+            peak.shared = True
+    try:
+        yield
+    finally:
+        with _peak_lock:
+            _active_decodes -= 1
 
-    MLX keeps one peak per process, so chunks of two engines that overlap get no growth.
-    """
+
+@contextmanager
+def chunk_peak() -> Iterator[ChunkPeak]:
+    """Measure active peak and net allocator growth for an isolated prefill chunk."""
     global _peak_before_chunk
     peak = ChunkPeak()
     with _peak_lock:
+        active_bytes = int(mx.get_active_memory())
+        resident_bytes = active_bytes + int(mx.get_cache_memory())
         _peak_before_chunk = max(_peak_before_chunk, int(mx.get_peak_memory()))
         mx.reset_peak_memory()
         _running_chunk_peaks.add(peak)
-        if len(_running_chunk_peaks) > 1:
+        if _active_decodes or len(_running_chunk_peaks) > 1:
             for running in _running_chunk_peaks:
                 running.shared = True
     try:
@@ -76,7 +92,10 @@ def chunk_peak(active_bytes: int) -> Iterator[ChunkPeak]:
         with _peak_lock:
             _running_chunk_peaks.remove(peak)
             if not peak.shared:
-                peak.growth_bytes = int(mx.get_peak_memory()) - active_bytes
+                peak.growth_bytes = max(0, int(mx.get_peak_memory()) - active_bytes)
+                peak.net_growth_bytes = (
+                    int(mx.get_active_memory()) + int(mx.get_cache_memory()) - resident_bytes
+                )
 
 
 def reset_peak_memory() -> None:

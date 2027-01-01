@@ -149,6 +149,7 @@ from .utils.metal_sync import (
     _sync_and_clear_cache,
     chunk_peak,
     clear_thread_streams,
+    decode_memory_activity,
     set_chunk_memory_limit,
     unreleased_graphics_bytes,
 )
@@ -5221,7 +5222,6 @@ class Scheduler:
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
 
-            _pre_active = max(0, int(mx.get_active_memory()))
             # External prefill bypasses BatchGenerator, so it must establish
             # the per-engine stream context itself. Native lazy primitives
             # otherwise bind to the worker's unrelated default stream and can
@@ -5235,7 +5235,7 @@ class Scheduler:
             _trace_model_start = time.perf_counter()
             with (
                 Scheduler._chunk_backpressure(self),
-                chunk_peak(_pre_active) as peak,
+                chunk_peak() as peak,
                 mx.stream(self._stream),
             ):
                 model_kwargs = Scheduler._prefill_forward_kwargs(
@@ -5367,6 +5367,7 @@ class Scheduler:
                 throttled=throttled,
                 gathered_core=gathered_core,
                 peak_growth_bytes=peak.growth_bytes,
+                net_growth_bytes=peak.net_growth_bytes,
             )
             self._maybe_record_fixed_state_bytes(prompt_cache)
             # Enforcer-requested hard-pressure drain. The flag's normal
@@ -6887,6 +6888,7 @@ class Scheduler:
         n_tokens: int,
         *,
         peak_growth_bytes: int | None,
+        net_growth_bytes: int = 0,
         request_id: str,
         loop_label: str,
         kv_len: int = 0,
@@ -6898,9 +6900,9 @@ class Scheduler:
 
         Qwen4 subtracts static work and records residual allocator overhead
         without scaling it by token count. Other models retain token-linear
-        observations. Negative deltas record released buffers; positive deltas
-        repay reallocation charges. Partial speed-priority chunks do not
-        replace representative overhead or full-step measurements.
+        observations. Net allocator growth accounts for buffer release and
+        reallocation. Partial speed-priority chunks do not replace
+        representative overhead or full-step measurements.
         """
         if peak_growth_bytes is None:
             return
@@ -6948,14 +6950,9 @@ class Scheduler:
             )
             return
         delta = peak_growth_bytes
-        # The reclaim ledger sees every measurement, including samples the
-        # EWMA gates below skip: a release on a sub-floor tail must still be
-        # priced, and any positive growth confirms the pool reallocation and
-        # drops the one-shot charge — leaving it armed after the footprint
-        # recovered would double count against the guard's gates.
-        if delta <= 0:
-            self._prefill_transient_tracker.record_reclaim(-delta)
-        else:
+        if net_growth_bytes < 0:
+            self._prefill_transient_tracker.record_reclaim(-net_growth_bytes)
+        elif net_growth_bytes > 0:
             self._prefill_transient_tracker.clear_reclaim()
         min_chunk = max(1, self._prefill_min_chunk_tokens)
         if n_tokens < min_chunk:
@@ -6972,7 +6969,7 @@ class Scheduler:
         if delta <= 0:
             logger.debug(
                 "[throttle:%s] measure rid=%s n=%d delta=%dB "
-                "(excluded from EWMA; tracked as reclaim)",
+                "(skipped: no peak growth)",
                 loop_label,
                 request_id,
                 n_tokens,
@@ -8065,7 +8062,6 @@ class Scheduler:
                     int(plan.requested_step)
                 )
 
-        _pre_active = max(0, int(mx.get_active_memory()))
         # Chunked prefill also bypasses BatchGenerator and must establish the
         # same per-engine stream context as the regular external prefill path.
         # The chunk views stay inside it for the same reason (single-stream
@@ -8073,7 +8069,7 @@ class Scheduler:
         _trace_model_start = time.perf_counter()
         with (
             Scheduler._chunk_backpressure(self),
-            chunk_peak(_pre_active) as peak,
+            chunk_peak() as peak,
             mx.stream(self._stream),
         ):
             if len(plans) == 1:
@@ -8111,6 +8107,7 @@ class Scheduler:
             throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
             peak_growth_bytes=peak.growth_bytes,
+            net_growth_bytes=peak.net_growth_bytes,
         )
         for plan in plans:
             if len(plans) > 1:
@@ -17314,85 +17311,86 @@ class Scheduler:
             if (
                 self.batch_generator is not None or self._vlm_mtp_active
             ) and self.running:
-                if self._moe_offload_slots_released:
-                    self._moe_offload_slots_released = False
-                    self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
-                _t_decode_start = time.perf_counter()
-                if self.batch_generator is not None:
-                    responses = list(self.batch_generator.next_generated())
-                else:
-                    responses = []
-                # Drive vlm_mtp generators alongside BatchGenerator. Order
-                # matters only for log determinism; _process_batch_responses
-                # is per-uid.
-                if self._vlm_mtp_active:
-                    responses.extend(self._step_vlm_mtp())
-                _decode_dt = time.perf_counter() - _t_decode_start
-                self._repay_decode_debt(_decode_dt)
-                self._sample_row_decode_rate(len(responses), _decode_dt)
-                self._sample_decode_rate(len(responses), _decode_dt)
-                output.has_work = True
+                with decode_memory_activity():
+                    if self._moe_offload_slots_released:
+                        self._moe_offload_slots_released = False
+                        self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
+                    _t_decode_start = time.perf_counter()
+                    if self.batch_generator is not None:
+                        responses = list(self.batch_generator.next_generated())
+                    else:
+                        responses = []
+                    # Drive vlm_mtp generators alongside BatchGenerator. Order
+                    # matters only for log determinism; _process_batch_responses
+                    # is per-uid.
+                    if self._vlm_mtp_active:
+                        responses.extend(self._step_vlm_mtp())
+                    _decode_dt = time.perf_counter() - _t_decode_start
+                    self._repay_decode_debt(_decode_dt)
+                    self._sample_row_decode_rate(len(responses), _decode_dt)
+                    self._sample_decode_rate(len(responses), _decode_dt)
+                    output.has_work = True
 
-                if responses:
-                    outputs, finished_ids = self._process_batch_responses(responses)
-                    output.outputs.extend(outputs)
-                    output.finished_request_ids.update(finished_ids)
+                    if responses:
+                        outputs, finished_ids = self._process_batch_responses(responses)
+                        output.outputs.extend(outputs)
+                        output.finished_request_ids.update(finished_ids)
 
-                    # Periodic decode cache materialization for models whose
-                    # KV cache update graph can otherwise grow for thousands of
-                    # tokens. MiniMax-M3 has one lazy cache-update chain per
-                    # layer; evaluating the cache state periodically cuts those
-                    # references before Metal's resource-count limit is hit.
-                    self._row_steps_since_kv_cache_eval = getattr(
-                        self, "_row_steps_since_kv_cache_eval", 0
-                    ) + len({response.uid for response in responses})
-                    kv_eval_interval = self._decode_eval_kv_cache_interval
-                    if (
-                        kv_eval_interval > 0
-                        and self._row_steps_since_kv_cache_eval >= kv_eval_interval
-                    ):
-                        with mx.stream(self._stream):
-                            evaluated = _eval_generation_batch_cache(
-                                self.batch_generator
+                        # Periodic decode cache materialization for models whose
+                        # KV cache update graph can otherwise grow for thousands of
+                        # tokens. MiniMax-M3 has one lazy cache-update chain per
+                        # layer; evaluating the cache state periodically cuts those
+                        # references before Metal's resource-count limit is hit.
+                        self._row_steps_since_kv_cache_eval = getattr(
+                            self, "_row_steps_since_kv_cache_eval", 0
+                        ) + len({response.uid for response in responses})
+                        kv_eval_interval = self._decode_eval_kv_cache_interval
+                        if (
+                            kv_eval_interval > 0
+                            and self._row_steps_since_kv_cache_eval >= kv_eval_interval
+                        ):
+                            with mx.stream(self._stream):
+                                evaluated = _eval_generation_batch_cache(
+                                    self.batch_generator
+                                )
+                            logger.debug(
+                                "Materialized decode KV cache state: %d arrays",
+                                evaluated,
                             )
-                        logger.debug(
-                            "Materialized decode KV cache state: %d arrays",
-                            evaluated,
-                        )
-                        self._row_steps_since_kv_cache_eval = 0
+                            self._row_steps_since_kv_cache_eval = 0
 
-                    self._cleanup_finished(finished_ids)
+                        self._cleanup_finished(finished_ids)
 
-                    # Periodic Metal allocator cleanup during long decodes.
-                    # mx.random.categorical inside the sampler allocates a
-                    # tiny scalar via gumbel → uniform on every call.
-                    # omlx ships its own non-compiled sampler
-                    # (omlx/utils/sampling.py) so that RNG state actually
-                    # advances in the server, but the trade-off is that
-                    # those scalars accumulate in the IOGPU residency set
-                    # — macOS aborts at ~4096 entries. Long contexts
-                    # (50k+) decoding thousands of tokens hit that limit
-                    # mid-stream. Synchronise the generation stream first
-                    # so any in-flight Metal command buffer that still
-                    # references buffers we're about to drop has
-                    # completed; the allocator only releases pool entries
-                    # whose ref count is zero, but the sync guarantees
-                    # there is no race window. Decode-only path —
-                    # next_generated() returns nothing during prefill, so
-                    # we never disrupt prefill activation buffers.
-                    self._tokens_since_clear_cache = getattr(
-                        self, "_tokens_since_clear_cache", 0
-                    ) + len(responses)
-                    if self._tokens_since_clear_cache >= 1024:
-                        Scheduler._clear_cache(self)
-                        self._tokens_since_clear_cache = 0
-                        # Refresh the executor-owned MLX active-memory sample.
-                        # The background enforcer reads this cached value
-                        # during active decode; without a decode-side refresh
-                        # it stays frozen at the last prefill's reading for
-                        # the whole generation, blinding the hard-watermark
-                        # abort to decode-time growth (#3226).
-                        self._current_usage_bytes()
+                        # Periodic Metal allocator cleanup during long decodes.
+                        # mx.random.categorical inside the sampler allocates a
+                        # tiny scalar via gumbel → uniform on every call.
+                        # omlx ships its own non-compiled sampler
+                        # (omlx/utils/sampling.py) so that RNG state actually
+                        # advances in the server, but the trade-off is that
+                        # those scalars accumulate in the IOGPU residency set
+                        # — macOS aborts at ~4096 entries. Long contexts
+                        # (50k+) decoding thousands of tokens hit that limit
+                        # mid-stream. Synchronise the generation stream first
+                        # so any in-flight Metal command buffer that still
+                        # references buffers we're about to drop has
+                        # completed; the allocator only releases pool entries
+                        # whose ref count is zero, but the sync guarantees
+                        # there is no race window. Decode-only path —
+                        # next_generated() returns nothing during prefill, so
+                        # we never disrupt prefill activation buffers.
+                        self._tokens_since_clear_cache = getattr(
+                            self, "_tokens_since_clear_cache", 0
+                        ) + len(responses)
+                        if self._tokens_since_clear_cache >= 1024:
+                            Scheduler._clear_cache(self)
+                            self._tokens_since_clear_cache = 0
+                            # Refresh the executor-owned MLX active-memory sample.
+                            # The background enforcer reads this cached value
+                            # during active decode; without a decode-side refresh
+                            # it stays frozen at the last prefill's reading for
+                            # the whole generation, blinding the hard-watermark
+                            # abort to decode-time growth (#3226).
+                            self._current_usage_bytes()
 
         except _PrefillAbortedError:
             # Prefill was interrupted by a pending abort.
