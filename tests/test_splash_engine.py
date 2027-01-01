@@ -3309,7 +3309,10 @@ class TestProcessMemory:
 
 
 def _bench_engine(prompt_tokens=10_000) -> MagicMock:
-    engine = MagicMock(lora_adapters=None)
+    # deployment=None mirrors a local engine: the upload-skip logic in
+    # admin/benchmark.py checks it before the splash branch, and a bare
+    # MagicMock auto-creates the attribute, which misroutes the skip reason.
+    engine = MagicMock(lora_adapters=None, deployment=None)
     engine.benchmark_endpoint.return_value = {
         "base_url": "http://127.0.0.1:8123/v1",
         "api_key": "key",
