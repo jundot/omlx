@@ -152,7 +152,6 @@ class TestBuildProvider:
         assert build_provider("exa", exa_api_key="k").name == "exa"
         assert build_provider("tavily", tavily_api_key="k").name == "tavily"
         assert build_provider("serper", serper_api_key="k").name == "serper"
-        assert build_provider("exa", exa_api_key="k").name == "exa"
 
     def test_unknown_provider_raises(self):
         with pytest.raises(WebSearchError) as exc_info:
@@ -473,6 +472,40 @@ class TestFailoverChain:
         ]
         assert hosts == ["api.exa.ai", "api.tavily.com"]
 
+    @pytest.mark.parametrize("provider", ["ddgs", "duckduckgo"])
+    async def test_ddgs_error_falls_back_to_tavily(self, monkeypatch, provider):
+        from ddgs.exceptions import RatelimitException
+
+        visited = []
+
+        def fake_text(query, max_results, backend):
+            visited.append("ddgs")
+            raise RatelimitException("429")
+
+        def handler(request):
+            visited.append(request.url.host)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"title": "T", "url": "https://example.com/", "content": "C"}
+                    ]
+                },
+            )
+
+        monkeypatch.setattr(websearch, "_ddgs_text", fake_text)
+        payload = await run_web_search(
+            "mlx",
+            make_integrations(provider=provider, web_search_tavily_api_key="tvly-key"),
+            transport=self._transport(handler),
+        )
+        assert payload["ok"] is True
+        assert payload["provider"] == "tavily"
+        assert payload["results"] == [
+            {"title": "T", "url": "https://example.com/", "snippet": "C"}
+        ]
+        assert visited == ["ddgs", "api.tavily.com"]
+
     async def test_unconfigured_primary_skipped_to_configured_fallback(self):
         def handler(request):
             assert request.url.host == "api.tavily.com"
@@ -503,8 +536,13 @@ class TestFailoverChain:
         assert payload["error"]["user_action_required"] is True
 
     async def test_all_failures_preserve_primary_error(self):
+        hosts = []
+
         def handler(request):
-            return httpx.Response(429)
+            hosts.append(request.url.host)
+            if request.url.host == "api.exa.ai":
+                return httpx.Response(429)
+            return httpx.Response(500)
 
         payload = await run_web_search(
             "mlx",
@@ -518,6 +556,7 @@ class TestFailoverChain:
         )
         assert payload["ok"] is False
         assert payload["error"]["code"] == "rate_limited"
+        assert hosts == ["api.exa.ai", "api.tavily.com", "google.serper.dev"]
 
     async def test_blank_query_stops_the_chain(self):
         def handler(request):
@@ -679,6 +718,42 @@ class TestRunWebSearch:
         )
         payload = await run_web_search_test("duckduckgo", max_results=7)
         assert len(payload["results"]) == 7
+
+    @pytest.mark.parametrize(
+        "provider,kwargs,url,credential,body",
+        [
+            (
+                "tavily",
+                {"tavily_api_key": "tvly-key"},
+                "https://api.tavily.com/search",
+                ("Authorization", "Bearer tvly-key"),
+                {"query": "omlx web search connectivity check", "max_results": 3},
+            ),
+            (
+                "serper",
+                {"serper_api_key": "serper-key"},
+                "https://google.serper.dev/search",
+                ("X-API-KEY", "serper-key"),
+                {"q": "omlx web search connectivity check", "num": 3},
+            ),
+        ],
+    )
+    async def test_run_web_search_test_sends_pending_key(
+        self, provider, kwargs, url, credential, body
+    ):
+        seen = {}
+
+        def handler(request):
+            seen["url"] = str(request.url)
+            seen["credential"] = request.headers.get(credential[0])
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json={})
+
+        payload = await run_web_search_test(
+            provider, transport=httpx.MockTransport(handler), **kwargs
+        )
+        assert seen == {"url": url, "credential": credential[1], "body": body}
+        assert payload == {"ok": True, "provider": provider, "results": []}
 
 
 class TestSsrfGuard:
