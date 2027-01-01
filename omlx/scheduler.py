@@ -6904,14 +6904,14 @@ class Scheduler:
         resident growth. Partial speed-priority chunks do not replace
         representative overhead or full-step measurements.
         """
-        if peak_growth_bytes is None:
-            return
         monitor = getattr(self, "memory_monitor", None)
         if (
             MemoryMonitor is not None
             and isinstance(monitor, MemoryMonitor)
             and monitor.uses_flat_overhead_accounting()
         ):
+            if peak_growth_bytes is None:
+                return
             min_chunk = max(1, self._prefill_min_chunk_tokens)
             representative = n_tokens >= min_chunk and not (
                 getattr(self, "_prefill_speed_priority", False)
@@ -6949,11 +6949,13 @@ class Scheduler:
                 / 1024**2,
             )
             return
+        if reclaim_delta_bytes > 0:
+            self._prefill_transient_tracker.clear_reclaim()
+        if peak_growth_bytes is None:
+            return
         delta = peak_growth_bytes
         if reclaim_delta_bytes < 0:
             self._prefill_transient_tracker.record_reclaim(-reclaim_delta_bytes)
-        elif reclaim_delta_bytes > 0:
-            self._prefill_transient_tracker.clear_reclaim()
         min_chunk = max(1, self._prefill_min_chunk_tokens)
         if n_tokens < min_chunk:
             logger.debug(

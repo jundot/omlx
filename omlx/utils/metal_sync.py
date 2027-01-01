@@ -74,7 +74,7 @@ def decode_memory_activity() -> Iterator[None]:
 
 @contextmanager
 def chunk_peak() -> Iterator[ChunkPeak]:
-    """Measure an isolated prefill chunk's active peak and reclaim delta."""
+    """Measure prefill residency growth and attribute peaks and release on isolated chunks."""
     global _peak_before_chunk
     peak = ChunkPeak()
     with _peak_lock:
@@ -93,10 +93,10 @@ def chunk_peak() -> Iterator[ChunkPeak]:
             _running_chunk_peaks.remove(peak)
             if not peak.shared:
                 peak.growth_bytes = max(0, int(mx.get_peak_memory()) - active_bytes)
-                post_active = int(mx.get_active_memory())
-                active_growth = post_active - active_bytes
-                resident_growth = post_active + int(mx.get_cache_memory()) - resident_bytes
-                peak.reclaim_delta_bytes = max(resident_growth, min(0, active_growth))
+            post_active = int(mx.get_active_memory())
+            resident_growth = post_active + int(mx.get_cache_memory()) - resident_bytes
+            active_growth = 0 if peak.shared else post_active - active_bytes
+            peak.reclaim_delta_bytes = max(resident_growth, min(0, active_growth))
 
 
 def reset_peak_memory() -> None:
