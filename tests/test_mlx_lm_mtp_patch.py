@@ -7996,6 +7996,7 @@ def _batched_decode_spy(monkeypatch, nax=False, bits=4, out=288):
     monkeypatch.setattr(batched_decode_qmm, "_PATCHED", False)
     monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: nax)
     monkeypatch.setattr(qwen35_verify_qmm.matrix_rows_qmm, "runs_here", lambda: False)
+    monkeypatch.setattr(qwen35_verify_qmm, "_m1_route", lambda *args: None)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_SG8_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_MMA_ROUTE_N", 256)

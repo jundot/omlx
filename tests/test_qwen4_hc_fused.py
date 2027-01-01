@@ -1983,9 +1983,14 @@ def test_live_window_rows_keep_verify_bits(live, with_write):
         mx.eval(out)
         return out
 
-    want = run(live)
+    want = [a[:, :live] for a in run(8)]
     with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
         got = run(8)
     assert len(got) == len(want) > 0
     for a, b in zip(got, want, strict=True):
         assert mx.array_equal(a[:, :live], b).item()
+    # Without tensor units this path runs MLX's matmul, whose kernel (and so
+    # its rounding) changes with the row count.
+    if hc_fused._nax_available():
+        for a, b in zip(run(live), want, strict=True):
+            assert mx.array_equal(a, b).item()
