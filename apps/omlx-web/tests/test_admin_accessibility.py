@@ -185,6 +185,16 @@ def test_controls_use_a_shared_component():
     assert not stray, "\n".join(stray)
 
 
+def test_hover_menus_bridge_the_gap_to_their_button():
+    navbar = (ROOT / "omlx_web/templates/dashboard/_navbar.html").read_text(
+        encoding="utf-8"
+    )
+    opened = re.findall(r'@mouseleave="\w+Dropdown = false"', navbar)
+    assert (
+        len(opened) == len(re.findall(r'class="[^"]*\bmenu menu--hover\b', navbar)) == 4
+    )
+
+
 def test_no_component_is_compiled_as_important():
     source = (ROOT / "src/input.css").read_text(encoding="utf-8")
     components = set(re.findall(r"\.([a-z][\w-]*)", source))

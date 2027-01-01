@@ -1072,6 +1072,7 @@
                 if (tab === 'cluster' && !this.globalSettings.server.distributed_inference_active) return;
                 this.mainTab = tab;
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
             },
 
             handleMainTabKeydown(event) {
@@ -1112,6 +1113,7 @@
                 this.mainTab = 'settings';
                 if (tab === 'theme') this.initCustomThemeEditor();
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
             },
 
             settingsGoToSection(id) {
@@ -1226,6 +1228,7 @@
                 this.modelsTab = tab;
                 this.mainTab = 'models';
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
                 if (tab === 'quantizer') {
                     this.loadOQModels();
                 }
@@ -6567,6 +6570,7 @@
                 this.benchTab = tab;
                 this.mainTab = 'bench';
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
                 if (tab === 'throughput') {
                     this.loadBenchDeviceInfo();
                     this.loadBenchState();
@@ -8276,7 +8280,6 @@
 
             openCustomThemeSettings() {
                 this.setSettingsTab('theme');
-                window.scrollTo({ top: 0 });
             },
 
             applyTheme() {

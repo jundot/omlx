@@ -255,6 +255,9 @@
     .badge svg,
     .badge .spinner { width: 0.75rem; height: 0.75rem; }
 
+    .brand { font-size: 1.25rem; line-height: 1; font-weight: 700; letter-spacing: -0.025em; }
+    .brand__version { font-size: 10px; line-height: 1; }
+
     .segmented {
         display: inline-flex;
         align-items: center;
@@ -286,7 +289,9 @@
     .segmented__item svg { width: 1rem; height: 1rem; }
     .segmented__item:hover { color: var(--text-primary); }
     .segmented__item:disabled { opacity: 0.5; cursor: not-allowed; }
-    .segmented--menus { overflow: visible; }
+    .segmented--menus { overflow: visible; border-radius: 9999px; }
+    .segmented--menus :is([role="tab"], a) { gap: 0.375rem; padding: 0.375rem 1rem; border-radius: 9999px; }
+    .segmented--menus .segmented__item--active { box-shadow: var(--shadow-raised); }
     @media (max-width: 1279px) {
         .segmented--menus :is([role="tab"], a) > svg { display: none; }
     }
@@ -330,6 +335,7 @@
         border-radius: 0.75rem;
         box-shadow: var(--shadow-menu);
     }
+    .menu--hover::before { content: ''; position: absolute; z-index: -1; inset-inline: 0; top: -0.5rem; height: 1.25rem; }
     .menu__item {
         display: flex;
         align-items: center;

@@ -251,19 +251,8 @@
     .dash-grid .ui-resizable-handle.ui-resizable-w { width: 12px; }
 
     /* === Sub-tab row === */
-    /* Pins under the sticky navbar. <main> must not clip overflow, or it becomes
-       the scroll container and nothing inside it sticks (see dashboard.html). */
-    :root {
-        --dashboard-topbar-height: 77px;
-        --dashboard-subtabs-height: 57px;
-    }
-    .page-tabs {
-        position: sticky;
-        top: var(--dashboard-topbar-height);
-        z-index: 30;
-        background-color: var(--bg-primary);
-        padding-block: 0.5rem 0.75rem;
-    }
+    :root { --dashboard-topbar-height: 77px; }
+    .page-tabs { padding-block: 0.5rem 0.75rem; }
 
     /* Half-filled smarts dot on the Recommended downloader tab. */
     .rec-dot-half {
@@ -279,20 +268,13 @@
         gap: 1.5rem;
         align-items: start;
     }
-    /* The sub-tab row is the mask cards scroll under; extend it to the rail's
-       top so the cards and the rail are cut at the same line. The static layout
-       is unchanged: the added padding comes out of the margin (mb-6). */
-    .page-tabs.page-tabs--settings-rail {
-        padding-bottom: 1.5rem;
-        margin-bottom: 0.75rem;
-    }
     .settings-section {
-        scroll-margin-top: calc(var(--dashboard-topbar-height) + var(--dashboard-subtabs-height) + 0.75rem);
+        scroll-margin-top: calc(var(--dashboard-topbar-height) + 0.75rem);
     }
     .settings-rail {
         position: sticky;
-        top: calc(var(--dashboard-topbar-height) + var(--dashboard-subtabs-height) + 0.75rem);
-        max-height: calc(100vh - var(--dashboard-topbar-height) - var(--dashboard-subtabs-height) - 1.5rem);
+        top: calc(var(--dashboard-topbar-height) + 0.75rem);
+        max-height: calc(100vh - var(--dashboard-topbar-height) - 1.5rem);
         overflow-y: auto;
         display: flex;
         flex-direction: column;
@@ -550,7 +532,7 @@
         .theme-editor__aside {
             order: 0;
             position: sticky;
-            top: calc(var(--dashboard-topbar-height) + var(--dashboard-subtabs-height) + 1rem);
+            top: calc(var(--dashboard-topbar-height) + 1rem);
             align-self: start;
         }
     }

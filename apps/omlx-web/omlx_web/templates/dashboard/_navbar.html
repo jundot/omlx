@@ -1,4 +1,4 @@
-    <nav class="w-full py-5 px-6 md:px-12 border-b border-neutral-200 bg-white sticky top-0 z-50">
+    <nav class="w-full py-5 px-6 md:px-12 border-b border-neutral-100 bg-white sticky top-0 z-50">
         <div class="max-w-7xl mx-auto flex items-center relative">
             <!-- Logo -->
             <div class="flex items-center gap-2">
@@ -7,9 +7,9 @@
                     <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX" class="w-9 h-9" x-cloak>
                 </a>
                 <div class="flex flex-col gap-0">
-                    <a href="/admin/dashboard" class="font-semibold tracking-tight text-lg hover:text-neutral-600 transition-colors">oMLX</a>
+                    <a href="/admin/dashboard" class="brand">oMLX</a>
                     <a :href="updateAvailable && releaseUrl ? releaseUrl : 'https://github.com/jundot/omlx'" target="_blank"
-                       class="text-caption text-neutral-500 hover:text-neutral-900 transition-colors"
+                       class="brand__version text-neutral-500 hover:text-neutral-900 transition-colors"
                        :data-tip="updateAvailable && latestVersion
                                   ? window.t('navbar.update_available').replace('{version}', latestVersion)
                                   : window.t('navbar.go_to_github')">
@@ -89,7 +89,7 @@
                     <!-- Dropdown menu -->
                     <div
                         x-show="modelsDropdown"
-                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-44 menu z-50"
+                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-44 menu menu--hover z-50"
                         x-cloak
                     >
                         <button
@@ -152,7 +152,7 @@
                         </button>
                     <div
                         x-show="settingsDropdown"
-                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-52 menu z-50"
+                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-52 menu menu--hover z-50"
                         x-cloak
                     >
                         <button
@@ -229,7 +229,7 @@
                     </button>
                     <div
                         x-show="benchDropdown"
-                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-44 menu z-50"
+                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-44 menu menu--hover z-50"
                         x-cloak
                     >
                         <button
@@ -303,7 +303,7 @@
                     <div
                         id="dashboard-theme-menu"
                         x-show="themeDropdown"
-                        class="absolute right-0 mt-1.5 w-64 menu z-50"
+                        class="absolute right-0 mt-1.5 w-64 menu menu--hover z-50"
                         x-cloak
                     >
                         <button
