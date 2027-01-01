@@ -54,6 +54,7 @@ from mlx_lm.models.switch_layers import (
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging, load_routes
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..custom_kernels.quant_matmul import fast as quant_fast
+from ..model_discovery import is_ernie5_5_release_config
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
@@ -96,8 +97,6 @@ _DTYPES = {
     "U32": (np.uint32, None),
     "I32": (np.int32, None),
     "U8": (np.uint8, None),
-    # HF mxfp4 releases (ERNIE 5.5 FP4): int8 E2M1 pairs and E8M0 scales,
-    # both consumed as pure views (I8 -> uint32 divides the last axis by 4).
     "I8": (np.int8, mx.uint32),
     "F8_E8M0": (np.uint8, None),
 }
@@ -282,13 +281,7 @@ class _GLUStoreView:
         return self._store.has(self._name(proj, field, 0))
 
     def spec(self, proj: str, field: str, expert: int = 0):
-        """Shape and dtype a fetch produces, which view dtypes can change.
-
-        Validation compares against what lands in a slot, not against the
-        file: an I8 tensor read as uint32 has a quarter of the last axis.
-        An unrecognized dtype passes through unconverted; the caller's
-        ``_DTYPES`` membership check rejects the layer.
-        """
+        """Fetched shape and stored dtype."""
         shape, dtype = self._store.spec(self._name(proj, field, expert))
         np_dtype, mx_view = _DTYPES.get(dtype, (None, None))
         if mx_view is not None:
@@ -1545,11 +1538,7 @@ def apply_moe_expert_offload(
             model, model_dir, resident_fraction
         )
     total_bytes = resident_bytes = 0
-    ernie_release = kind == "ernie5_5_moe" and "quantization" not in config
-    if ernie_release:
-        from .ernie5_5.moe_offload import is_release_mxfp4
-
-        ernie_release = is_release_mxfp4(config)
+    ernie_release = is_ernie5_5_release_config(config)
     staging_requested = (
         is_qwen4_exp_model_type(kind)
         and not mtp_resident
@@ -1679,20 +1668,10 @@ def estimate_offload_admission_bytes(
                 return full_size - saved
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind == "ernie5_5_moe" and "quantization" not in config:
-                from .ernie5_5.moe_offload import (
-                    estimate_expert_savings,
-                    is_release_mxfp4,
-                )
+            if is_ernie5_5_release_config(config):
+                from .ernie5_5.moe_offload import estimate_expert_savings
 
-                if is_release_mxfp4(config):
-                    try:
-                        saved = estimate_expert_savings(
-                            model_dir, resident_fraction
-                        )
-                    except (KeyError, ValueError):
-                        return full_size
-                    return max(0, full_size - saved)
+                return full_size - estimate_expert_savings(model_dir, resident_fraction)
             if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 

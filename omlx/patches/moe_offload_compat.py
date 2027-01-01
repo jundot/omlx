@@ -7,6 +7,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from ..model_discovery import is_ernie5_5_release_config
 from ..oqh import offload as trellis_offload
 from ..oqh.format import CONFIG_KEY, is_oqh_config
 from .mistral_large5.config import TextConfig
@@ -65,8 +66,14 @@ def moe_offload_compatibility(model_path):
 def _inspect(path, signature):
     raw = json.loads((Path(path) / "config.json").read_text())
     kind = raw["model_type"]
-    if kind == "deepseek_v41":
-        from .deepseek_v41.moe_offload import estimate_expert_savings
+    ernie_release = is_ernie5_5_release_config(raw)
+    if ernie_release and raw["quantization_config"].get("expert_dtype") != "mxfp4":
+        return False, "MoE expert offload does not read the FP8 release layout yet."
+    if kind == "deepseek_v41" or ernie_release:
+        if ernie_release:
+            from .ernie5_5.moe_offload import estimate_expert_savings
+        else:
+            from .deepseek_v41.moe_offload import estimate_expert_savings
 
         try:
             if estimate_expert_savings(path, 0.125) > 0:
@@ -92,31 +99,6 @@ def _inspect(path, signature):
         return True, ""
 
     text = raw.get("text_config", raw)
-    if kind == "ernie5_5_moe" and "quantization" not in raw:
-        from ..model_discovery import is_ernie5_5_release_config
-
-        if is_ernie5_5_release_config(raw):
-            from .ernie5_5.moe_offload import (
-                estimate_expert_savings,
-                is_release_mxfp4,
-            )
-
-            if not is_release_mxfp4(raw):
-                return (
-                    False,
-                    "MoE expert offload does not read the FP8 release layout yet.",
-                )
-            try:
-                if estimate_expert_savings(path, 0.125) > 0:
-                    return True, ""
-            except KeyError as error:
-                return (
-                    False,
-                    f"Could not read the expert layout: missing {error.args[0]}",
-                )
-            except ValueError as error:
-                return False, f"Could not read the expert layout: {error}"
-            return False, "The checkpoint has no offloadable routed experts."
     if kind == "bailing_hybrid":
         count = int(text.get("num_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
@@ -129,13 +111,13 @@ def _inspect(path, signature):
         "ernie5_5_moe",
     ):
         count = int(text.get("n_routed_experts") or 0)
-        first_moe = int(text.get("first_k_dense_replace") or 0)
+        dense_default = 1 if kind == "ernie5_5_moe" else 0
+        first_moe = int(text.get("first_k_dense_replace", dense_default) or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
     else:
         count = int(text.get("num_experts") or 0)
         first_moe, moe_freq = 0, 1
     layers = int(text.get("num_hidden_layers") or 0)
-    # ERNIE experts run in the MoE latent, not the model hidden width.
     hidden = int(
         text.get("moe_latent_size" if kind == "ernie5_5_moe" else "hidden_size") or 0
     )

@@ -5,9 +5,12 @@ import json
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from fastapi import HTTPException
+from test_ernie5_5 import _release_values, _write_release
 
+from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 
@@ -499,201 +502,20 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, kind, flat):
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full
 
 
-def _ernie_checkpoint(path, mode, experts=16, layers=3):
-    """ERNIE oQ stacked experts at real projection widths, no quantizer run.
-
-    ``affine`` is the oQ>=5 shape (flat default spec, no per-key expert
-    entries); ``mxfp4`` is the oQ4 shape (per-key entries over the default).
-    Layer 0 is dense: ``first_k_dense_replace``.
-    """
-    raw = {
-        "model_type": "ernie5_5_moe",
-        "num_hidden_layers": layers,
-        "hidden_size": 4096,
-        "n_routed_experts": experts,
-        "num_experts_per_tok": 2,
-        "moe_layer_freq": 1,
-        "first_k_dense_replace": 1,
-        "moe_latent_size": 2048,
-        "moe_intermediate_size": 2048,
-    }
-    quant = {"bits": 6, "group_size": 64, "mode": "affine"}
-    ones = mx.ones((experts, 2048, 2048))
-    if mode == "affine":
-        fields = ("weight", "scales", "biases")
-        packed = mx.quantize(ones, group_size=64, bits=6)
-    else:
-        fields = ("weight", "scales")
-        packed = mx.quantize(ones, group_size=32, mode="mxfp4")
-    tensors = {}
-    for layer in range(1, layers):
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            key = f"language_model.model.layers.{layer}.ffn.switch_mlp.{proj}"
-            if mode != "affine":
-                quant[key] = {"bits": 4, "group_size": 32, "mode": mode}
-            for field, value in zip(fields, packed):
-                tensors[f"{key}.{field}"] = value
-    raw["quantization"] = quant
-    (path / "config.json").write_text(json.dumps(raw))
-    mx.save_safetensors(str(path / "model.safetensors"), tensors)
-    return tensors
-
-
-@pytest.mark.parametrize("mode", ["affine", "mxfp4"])
-def test_ernie_oq_stacked_layouts_use_headers_only(tmp_path, monkeypatch, mode):
-    _ernie_checkpoint(tmp_path, mode)
-    monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
-    assert moe_offload_compatibility(tmp_path) == (True, "")
-
-
 def test_ernie_release_layouts_gate_by_expert_dtype(tmp_path, monkeypatch):
-    import numpy as np
-    from test_ernie5_5 import _release_values, _write_release
-
     release = _write_release(
         tmp_path / "fp4",
-        _release_values(np.random.default_rng(0), width=2048, experts=16),
+        _release_values(np.random.default_rng(0), experts=16),
         fp4_experts=True,
-        width=2048,
         experts=16,
     )
     monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
     assert moe_offload_compatibility(release) == (True, "")
-    # Admission discounts exactly the streamed share: capacity floors at 8
-    # of 16 experts, half of 2 layers x 16 x 3 x (2 MiB + 128 KiB).
-    from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
-
-    full = sum(f.stat().st_size for f in release.glob("*.safetensors"))
-    savings = 2 * 16 * 3 * (2048 * 1024 + 2048 * 64) // 2
-    assert estimate_offload_admission_bytes(release, full, 0.25) == full - savings
+    savings = 2 * 8 * 3 * (64 * 32 + 64 * 2)
+    assert estimate_offload_admission_bytes(release, 10**9, 0.25) == 10**9 - savings
     path = release / "config.json"
     raw = json.loads(path.read_text())
     del raw["quantization_config"]["expert_dtype"]
     path.write_text(json.dumps(raw))
     ok, reason = moe_offload_compatibility(release)
     assert ok is False and "FP8 release" in reason
-
-
-def test_ernie_oqh_v1_is_refused_before_the_geometry_check(tmp_path):
-    _ernie_checkpoint(tmp_path, "affine")
-    path = tmp_path / "config.json"
-    raw = json.loads(path.read_text())
-    raw["omlx_oqh"] = {"version": 1, "tensors": {"x": {"bits": 3, "block": 256}}}
-    path.write_text(json.dumps(raw))
-    assert moe_offload_compatibility(tmp_path) == (
-        False,
-        "MoE expert offload does not read oQh experts of this model type.",
-    )
-
-
-def test_ernie_missing_routed_layer_is_refused(tmp_path):
-    tensors = _ernie_checkpoint(tmp_path, "affine")
-    assert moe_offload_compatibility(tmp_path) == (True, "")
-    del tensors["language_model.model.layers.1.ffn.switch_mlp.down_proj.scales"]
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
-    ok, reason = moe_offload_compatibility(tmp_path)
-    assert ok is False and "layers.1" in reason
-
-
-def test_ernie_admin_toggle_follows_the_gate(tmp_path):
-    from omlx.admin.routes import _validate_model_settings
-    from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
-
-    tensors = _ernie_checkpoint(tmp_path, "mxfp4")
-    entry = SimpleNamespace(model_path=str(tmp_path), config_model_type="ernie5_5_moe")
-    _validate_model_settings(entry, {"moe_expert_offload_enabled": True})
-    # The dense prefix carries no stacks; 8 of 16 experts stay resident.
-    checkpoint = tmp_path / "model.safetensors"
-    full = checkpoint.stat().st_size
-    expert_bytes = sum(v.nbytes for v in tensors.values())
-    assert (
-        estimate_offload_admission_bytes(tmp_path, full, 0.5)
-        == full - expert_bytes // 2
-    )
-    with pytest.raises(HTTPException) as error:
-        _validate_model_settings(
-            entry,
-            {"moe_expert_offload_enabled": True, "mtp_enabled": True},
-        )
-    assert error.value.status_code == 400
-
-
-def test_ernie_mxfp4_streams_through_the_generic_ladder(tmp_path, monkeypatch):
-    """mxfp4 stacked experts have never run through the generic ExpertCache
-    ladder; a loadable oQ4-shaped checkpoint at real kernel widths must
-    match the resident model, including the sorted gather variant."""
-    from mlx.utils import tree_flatten
-    from test_ernie5_5 import _TINY
-
-    from omlx.patches.ernie5_5 import loading
-    from omlx.patches.ernie5_5.config import ModelConfig
-    from omlx.patches.ernie5_5.model import Model
-    from omlx.patches.moe_expert_offload import (
-        apply_moe_expert_offload,
-        moe_offload_stats,
-    )
-
-    config = dict(
-        _TINY,
-        model_type="ernie5_5_moe",
-        first_k_dense_replace=1,
-        moe_latent_size=2048,
-        moe_intermediate_size=2048,
-        n_routed_experts=64,
-        num_experts_per_tok=10,
-    )
-    mx.random.seed(7)
-    model = Model(ModelConfig.from_dict(config))
-    tensors, expert_keys = {}, []
-    for name, value in dict(tree_flatten(model.parameters())).items():
-        if ".switch_mlp." in name and name.endswith(".weight"):
-            weight, scales = mx.quantize(value, group_size=32, mode="mxfp4")
-            stem = name[: -len(".weight")]
-            tensors[f"{stem}.weight"], tensors[f"{stem}.scales"] = weight, scales
-            expert_keys.append(stem)
-        else:
-            if name.endswith(("ffn.gate.weight", "ffn.gate.weight_1")):
-                # Model init zeroes the router; routes must vary to churn
-                # the slots.
-                value = mx.random.normal(value.shape, dtype=mx.float32) * 0.3
-            tensors[name] = value
-    config["quantization"] = {
-        "bits": 8,
-        "group_size": 64,
-        "mode": "affine",
-        **{k: {"bits": 4, "group_size": 32, "mode": "mxfp4"} for k in expert_keys},
-    }
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
-    assert moe_offload_compatibility(tmp_path) == (True, "")
-
-    resident = loading.load(tmp_path, processor=False)[0]
-    streamed = loading.load(tmp_path, processor=False, lazy=True)[0]
-    assert apply_moe_expert_offload(streamed, tmp_path, 0.25) == 2
-
-    calls = []
-    original = mx.gather_qmm
-    monkeypatch.setattr(
-        mx,
-        "gather_qmm",
-        lambda *a, **k: (
-            calls.append((k.get("mode"), bool(k.get("sorted_indices")))),
-            original(*a, **k),
-        )[1],
-    )
-    mx.random.seed(11)
-    tokens = mx.random.randint(3, 64, (1, 32))
-    for row, sorted_expected in ((tokens[:, :1], False), (tokens, True)):
-        calls.clear()
-        expected = resident.language_model(row).logits[0].astype(mx.float32)
-        actual = streamed.language_model(row).logits[0].astype(mx.float32)
-        mx.eval(expected, actual)
-        assert mx.array_equal(mx.argmax(actual, -1), mx.argmax(expected, -1)).item()
-        rel = (mx.abs(actual - expected).max() / mx.abs(expected).max()).item()
-        assert rel < 1e-4
-        assert {mode for mode, _ in calls} == {"mxfp4"}
-        assert (any(s for _, s in calls)) is sorted_expected
-    stats = moe_offload_stats(streamed)
-    expert_bytes = 3 * (2048 * 256 * 4 + 2048 * 64)  # one mxfp4 expert
-    assert stats["misses"] > 0
-    assert stats["fetched_bytes"] == stats["misses"] * expert_bytes

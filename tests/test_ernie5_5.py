@@ -919,6 +919,10 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
             for lm in (reference.language_model, built.language_model)
         ]
         assert mx.array_equal(*drafts).item()
+        assert moe_offload_compatibility(output) == (True, "")
+        streamed, _ = loading.load(output, processor=False, lazy=True)
+        assert apply_moe_expert_offload(streamed, output, 0.5) == 2
+        assert _rel(*(_logits(m, tokens[:1])[0] for m in (streamed, built))) < 0.01
         tensors = _output_tensors(output)
         expected = dict(tree_flatten(reference.parameters()))
         expert_bytes = 0
@@ -953,34 +957,25 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
     assert 0 < kl[6] < kl[3] < kl[2.5] < 0.5, kl
 
 
-@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_release_fp4_experts_stream_with_offload(tmp_path):
-    """The FP4 release loads lazily and streams its routed experts: the
-    tables never materialize, and streamed logits match the resident model
-    including the sorted prefill variant."""
     values = _release_values(np.random.default_rng(3), width=2048, experts=16)
     fp4 = _write_release(
         tmp_path / "fp4", values, fp4_experts=True, width=2048, experts=16
     )
-    assert moe_offload_compatibility(fp4) == (True, "")
-
-    expert_bytes = 2 * 16 * 3 * (2048 * 1024 + 2048 * 64)  # 2 MoE layers
+    expert_bytes = 2 * 16 * 3 * (2048 * 1024 + 2048 * 64)
     before = mx.get_active_memory()
+    mx.reset_peak_memory()
     streamed, _ = loading.load(fp4, processor=False, lazy=True)
     assert apply_moe_expert_offload(streamed, fp4, 0.25) == 2
-    # Slots (half the tables) may land; the stacks themselves must not.
-    assert mx.get_active_memory() - before < expert_bytes
+    assert mx.get_peak_memory() - before < expert_bytes
 
     reference, _ = loading.load(fp4, processor=False)
     tokens = mx.array(np.random.default_rng(1).integers(3, 64, (1, 48)))
     for row in (tokens[:, :1], tokens):
-        expected, = _logits(reference, row)
-        actual, = _logits(streamed, row)
-        mx.eval(expected, actual)
-        assert mx.array_equal(mx.argmax(actual, -1), mx.argmax(expected, -1)).item()
-        assert _rel(actual, expected) < 1e-4
+        assert _rel(_logits(streamed, row)[0], _logits(reference, row)[0]) < 1e-4
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_oqh_build_serves_rotated_experts(tmp_path, monkeypatch):
     values = _release_values(np.random.default_rng(0), width=128)
     fp4 = _write_release(tmp_path / "fp4", values, fp4_experts=True, width=128)

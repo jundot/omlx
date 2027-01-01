@@ -89,8 +89,6 @@ def _convert_shard(raw, pending, n_experts, draft=False, lazy=False):
         out[stem + ".weight"] = mx.stack([experts[e][0] for e in range(n_experts)])
         out[stem + ".scales"] = mx.stack([experts[e][1] for e in range(n_experts)])
     if not lazy:
-        # Wrap-before-materialize keeps the expert stacks lazy; the offload
-        # wrapper drops them before anything evaluates them.
         mx.eval(out)
     return out
 
