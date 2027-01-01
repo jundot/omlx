@@ -312,6 +312,9 @@ def _patch_vlm_language_model(q35_lang: Any) -> None:
 
             self._omlx_mtp_chain = True
             self._omlx_mtp_batch_rollback = True
+            self._omlx_mtp_max_verify_rows = 256
+            self._omlx_mtp_wide_copy_rows = 256
+            self._omlx_mtp_wide_after_one_window = True
             self._omlx_mtp_depth = get_mtp_depth()
             self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
             # Prompt-priming capture runs inside the inner Qwen3_5Model
