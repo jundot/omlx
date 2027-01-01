@@ -4137,7 +4137,7 @@ def _shares_rows(gen_batch, states) -> bool:
 
 
 def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> Any:
-    from .fused_batch import _independent_verify, advance
+    from .fused_batch import advance
 
     states = [batch_state.states[uid] for uid in gen_batch.uids]
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
@@ -4187,14 +4187,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                         else state.depth
                     ),
                 )
-    # Rows that verify alone anyway gain nothing from a common width, and it
-    # would cut a wide copy to another request's drafts.
-    if not (
-        _wide_copy_rows(gen_batch.model) is not None
-        and not _shared_verify_width(gen_batch.model)
-        and _independent_verify(gen_batch.model)
-    ):
-        _clip_to_shared_window(states)
+    _clip_to_shared_window(states)
     sync = _cluster_mtp(gen_batch.model)
     started = time.perf_counter()
     try:

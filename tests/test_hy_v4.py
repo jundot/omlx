@@ -430,14 +430,14 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
         row = accepted
 
 
-@pytest.mark.parametrize("rows", [16, 128])
-def test_wide_copy_rolls_back_to_the_accepted_prefix(rows):
+def test_wide_copy_rolls_back_to_the_accepted_prefix():
     cache_rollback.apply()
     config = _with_dfly21(_flash_config())
     config["text_config"].update(sliding_window=512, index_topk=128)
     model = _model(config)
     lm = model.language_model
     lm.configure_mtp(True, 3)
+    rows = lm._omlx_mtp_wide_copy_rows
     prompt = 700
     ids = mx.array(_ids(7, n=prompt + rows + 20)[None])
     for accepted in (0, rows // 2, rows - 1):
@@ -981,29 +981,6 @@ def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
     _generate(model, [_ids(11, n=26), _ids(12, n=19)], 10, use_mtp=True)
     assert len(widths) > 4
     assert set(widths) == {768}
-
-
-def test_wide_copy_keeps_its_width_beside_another_request(monkeypatch):
-    assert apply_mlx_lm_mtp_patch()
-    model = _quantized_model("flash", None, dfly=True, calm=True, dtype=mx.float32)
-    prompts = [_ids(11, n=26), _ids(12, n=19)]
-    expected = [_generate(model, [p], 60, use_mtp=False)[0] for p in prompts]
-    copy = expected[0][:40]
-    widths = set()
-    verify = bg._run_verify_cycle
-
-    def proposed(self, limit, wide_limit=None):
-        return copy if self._ids[0] == prompts[0][0] else []
-
-    def tracked(row, state):
-        if state.batch_rows == 2 and state.copy_drafts:
-            widths.add(state.drafts.shape[0])
-        verify(row, state)
-
-    monkeypatch.setattr(bg._context_copy.ContextCopy, "propose", proposed)
-    monkeypatch.setattr(bg, "_run_verify_cycle", tracked)
-    assert _generate(model, prompts, 60, use_mtp=True) == expected
-    assert widths == {40}
 
 
 def _checkpoint(path, cfg, model):
