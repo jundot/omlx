@@ -8226,6 +8226,20 @@ _needs_metal = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def draft_device(request, monkeypatch):
+    if request.param != "cpu":
+        yield request.param
+        return
+
+    def forbid_scan(*args, **kwargs):
+        raise AssertionError("one-bit draft scan requires a Metal GPU")
+
+    monkeypatch.setattr(bg, "draft_scan", forbid_scan)
+    with mx.stream(mx.cpu):
+        yield request.param
+
+
 @_needs_metal
 @pytest.mark.parametrize("packed", [False, True])
 def test_coarse_draft_head_rescores_candidates_with_exact_weights(packed):
@@ -8390,8 +8404,10 @@ def test_dense_rescore_falls_back_on_multi_row():
     assert mx.array_equal(got, expected).item()
 
 
-@_needs_metal
-def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
+@pytest.mark.parametrize(
+    "draft_device", ["cpu", pytest.param("metal", marks=_needs_metal)], indirect=True
+)
+def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch, draft_device):
     class Mtp(nn.Module):
         def __call__(self, hidden_states, tokens, embed_tokens, cache):
             return hidden_states, hidden_states
@@ -8406,8 +8422,13 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
             self.mtp = Mtp()
             self.lm_head = nn.Linear(256, 1 << 16, bias=False)
 
-        def mtp_forward(self, *args, **kwargs):
-            raise AssertionError("greedy coarse path must not call mtp_forward")
+        def mtp_forward(self, hidden, tokens, cache, return_hidden=False, logits_keep=0):
+            assert draft_device == "cpu"
+            source, chain = self.mtp(hidden, tokens, self.model.embed_tokens, cache)
+            if logits_keep:
+                source = source[:, -logits_keep:, :]
+            logits = self.lm_head(source)
+            return (logits, chain) if return_hidden else logits
 
     Language.mtp_forward._omlx_lm_head_logits = True
     mx.random.seed(14)
@@ -8438,12 +8459,22 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
     mx.eval(state.drafts)
 
-    expected_tok = mx.argmax(lang.lm_head(hidden[:, -1, :]).astype(mx.float32)).item()
-    assert len(greedy_calls) == 3
+    logits = lang.lm_head(hidden[:, -1, :])
+    if draft_device == "cpu":
+        expected_lp = bg._logprobs(logits).squeeze(0)
+        expected_tok = mx.argmax(expected_lp).item()
+        assert greedy_calls == []
+        assert len(state.draft_lps) == len(state.draft_accept_lps) == 3
+        for draft_lp, accept_lp in zip(state.draft_lps, state.draft_accept_lps):
+            assert mx.array_equal(draft_lp, expected_lp).item()
+            assert mx.array_equal(accept_lp, expected_lp).item()
+    else:
+        expected_tok = mx.argmax(logits.astype(mx.float32)).item()
+        assert len(greedy_calls) == 3
+        assert state.draft_accept_lps == []
+        assert state.draft_lps == []
     assert state.drafts.shape == (3,)
     assert state.drafts.tolist() == [expected_tok] * 3
-    assert state.draft_accept_lps == []
-    assert state.draft_lps == []
     assert state.hist_offset == 2
 
 
@@ -8511,11 +8542,20 @@ def test_coarse_draft_head_uses_onebit_scan_and_saves_memory():
     assert bg._coarse_draft_head(bad) is None
 
 
-@_needs_metal
 @pytest.mark.parametrize("head_prenorm", [False, True])
-@pytest.mark.parametrize("size", [2, 4, 5, 8])
+@pytest.mark.parametrize(
+    ("size", "draft_device"),
+    [
+        pytest.param(2, "metal", marks=_needs_metal),
+        pytest.param(4, "metal", marks=_needs_metal),
+        (5, "default"),
+        (8, "default"),
+        (2, "cpu"),
+    ],
+    indirect=["draft_device"],
+)
 def test_batched_head_uses_onebit_coarse_head_for_m_le_4_and_falls_back(
-    monkeypatch, head_prenorm, size
+    monkeypatch, head_prenorm, size, draft_device
 ):
     class Cache:
         _omlx_mtp_batched_head_cache = True
@@ -8599,7 +8639,7 @@ def test_batched_head_uses_onebit_coarse_head_for_m_le_4_and_falls_back(
         monkeypatch.setattr(nn.Linear, "__call__", wrapped_call)
 
     batched_head.draft(batch, jobs)
-    if size <= 4:
+    if draft_device == "metal":
         assert coarse_calls == [size, size]
         assert lang.full_calls == 0
         assert head_calls[0] == 0
@@ -8609,6 +8649,7 @@ def test_batched_head_uses_onebit_coarse_head_for_m_le_4_and_falls_back(
     else:
         assert coarse_calls == []
         assert lang.full_calls > 0 or head_calls[0] > 0
+        assert id(orig_head) not in bg._COARSE_HEADS
         batched_h = mx.concatenate([h[:, -1:, :] for h in hiddens], axis=0)
         expected = (
             mx.argmax(bg._logprobs(orig_head(batched_h)[:, -1, :]), axis=-1)

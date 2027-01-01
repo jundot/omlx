@@ -2357,6 +2357,9 @@ def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
     import mlx.core as mx
     import mlx.nn as nn
 
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+
     lang = _mtp_language_model(model)
     head = getattr(lang, "lm_head", None)
     mtp = _mtp_module(lang)
