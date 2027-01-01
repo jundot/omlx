@@ -59,6 +59,7 @@ from .utils.fatal import (
 )
 from .utils.hardware import format_bytes
 from .utils.metal_sync import clear_thread_streams
+from .utils.thread_priority import prioritize_mlx_thread
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +298,7 @@ def get_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
         _global_mlx_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="mlx-global",
+            initializer=prioritize_mlx_thread,
         )
     return _global_mlx_executor
 
@@ -440,6 +442,7 @@ class EngineCore:
         self._mlx_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix=f"mlx-engine-{self._engine_id[:8]}",
+            initializer=prioritize_mlx_thread,
         )
 
         # Create scheduler with per-engine stream

@@ -14,6 +14,10 @@ Note: Uses pytest-asyncio for async tests.
 
 import asyncio
 import concurrent.futures
+import ctypes
+import errno
+import os
+import sys
 import threading
 import time
 import weakref
@@ -30,6 +34,7 @@ from omlx.engine_core import (
     EngineConfig,
     EngineCore,
     _raise_request_output_error,
+    get_mlx_executor,
 )
 from omlx.exceptions import (
     DecodeMemoryExceededError,
@@ -40,7 +45,7 @@ from omlx.exceptions import (
 from omlx.output_collector import RequestOutputCollector
 from omlx.request import Request, RequestOutput, RequestStatus, SamplingParams
 from omlx.scheduler import SchedulerConfig, SchedulerOutput
-
+from omlx.utils import thread_priority
 
 @pytest.fixture(autouse=True)
 def _mock_explicit_gc(monkeypatch):
@@ -1631,6 +1636,31 @@ class TestGlobalMLXExecutor:
             finally:
                 engine1.close()
                 engine2.close()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="QoS classes are macOS only")
+    def test_mlx_threads_run_between_default_work_and_the_ui(
+        self, mock_model, mock_tokenizer
+    ):
+        """Both MLX threads run at user-initiated QoS."""
+        qos_class_self = ctypes.CDLL(None).qos_class_self
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+
+            try:
+                for pool in (engine._mlx_executor, get_mlx_executor()):
+                    assert pool.submit(qos_class_self).result(timeout=30) == 0x19
+                with concurrent.futures.ThreadPoolExecutor(1) as plain:
+                    assert plain.submit(qos_class_self).result(timeout=30) < 0x19
+            finally:
+                engine.close()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="QoS classes are macOS only")
+    def test_a_refused_priority_is_logged(self, monkeypatch, caplog):
+        libc = SimpleNamespace(pthread_set_qos_class_self_np=lambda *_: errno.EPERM)
+        monkeypatch.setattr(thread_priority.ctypes, "CDLL", lambda _: libc)
+        thread_priority.prioritize_mlx_thread()
+        assert os.strerror(errno.EPERM) in caplog.text
 
     @pytest.mark.skipif(
         not quant_fast.has_symbol("share_command_queue"),
