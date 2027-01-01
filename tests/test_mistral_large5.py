@@ -2445,8 +2445,6 @@ def test_gdp_single_token_decode_compile_matches_eager(
         for a, b in zip(actual, reference):
             assert a.shape == b.shape and a.dtype == b.dtype
             assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
-    # One block per capture mode for the layer without a MoE; the MoE layer is
-    # handed over in pieces instead of compiled.
     assert compiled == 2
 
 
@@ -2479,7 +2477,6 @@ def test_staged_moe_layers_match_one_evaluation(
     with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
         staged = run()
     moe_layers = sum(layer.spec.is_moe for layer in lm.model.layers)
-    # Reads, mixer, shared expert, routed experts: per MoE layer and forward.
     assert moe_layers == 2 and handed.call_count == 4 * moe_layers * 3
 
     monkeypatch.setattr(mx, "async_eval", lambda *_, **__: None)

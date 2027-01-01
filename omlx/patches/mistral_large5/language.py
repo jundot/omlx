@@ -44,9 +44,6 @@ def _is_recurrent_cache(cache: Any) -> bool:
     return isinstance(cache, ArraysCache)
 
 
-# Largest step whose MoE layers go to the GPU in stages (see _forward). An
-# 8,192-token prefill chunk gains 1% from it and peaks 0.8 GiB higher, because the
-# two branches' intermediates are then alive together.
 _STAGED_MAX_TOKENS = 4096
 
 
@@ -109,7 +106,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                 and cache is not None
                 and streams.shape[0] * streams.shape[1] <= _STAGED_MAX_TOKENS
                 and mx.default_device() == mx.gpu
-                # Offloaded experts overlap their reads through prepared routes.
                 and not self.mlp.switch_mlp.offloaded
             )
             return self._forward(
@@ -193,6 +189,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.input_layernorm.eps,
             )
             if staged:
+                # mlx: in one eval, reading an earlier output is a full encoder barrier
                 mx.async_eval(mixer_in, shortcut_in)
             switch = self.mlp.switch_mlp
             if (
@@ -243,19 +240,6 @@ class MistralLarge5DecoderLayer(nn.Module):
         expert_reads=None,
         staged=False,
     ):
-        """Run the layer. ``staged`` hands a MoE layer to the GPU in four pieces.
-
-        MLX encodes one evaluation into one command encoder, and there a kernel
-        that reads anything written earlier in the encoder waits for every kernel
-        before it. Separate command buffers wait only for the buffers that wrote
-        their inputs. The routed experts read the layer input, not the mixer
-        output, so handed over on their own they run beside the mixer and the
-        shared expert instead of between them. The pieces, in the order the GPU
-        needs them: the two residual reads; the mixer up to the FFN's residual
-        read; the shared expert; the routed experts. The final sum and residual
-        write go out with the next layer's reads. Same kernels and same values as
-        the unstaged order.
-        """
         streams, next_topk, ffn_in, shortcut_in, routes = self._prepare_ffn(
             streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads, staged
         )

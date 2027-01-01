@@ -352,10 +352,7 @@ class MistralLatentMoE(nn.Module):
         routes: tuple[mx.array, mx.array, mx.array | None] | None = None,
         staged: bool = False,
     ) -> mx.array:
-        if staged and routes is None:
-            # Two independent branches, each handed to the GPU on its own (see
-            # MistralLarge5DecoderLayer._forward). The shared expert goes first:
-            # it continues the mixer's chain, which the next layer waits for.
+        if staged:
             shared_out = self.shared_experts(ffn_input)
             mx.async_eval(shared_out)
             routed_out = self._routed_up(
