@@ -3,7 +3,10 @@
 # IndexShare lets "shared" DSA layers reuse the top-k indices of the last
 # "full" layer, which carries the only indexer weights in the checkpoint.
 
+import logging
 import math
+import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +24,8 @@ from mlx_lm.models.mla import MultiLinear
 from mlx_lm.models.pipeline import PipelineMixin
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_lm.models.switch_layers import SwitchGLU
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -469,8 +474,19 @@ class Backbone(PipelineMixin, nn.Module):
             h = mx.distributed.recv_like(h, (pipeline_rank + 1))
 
         topk = None
-        for layer, c in zip(self.pipeline_layers, cache):
-            h, topk = layer(h, mask, c, topk)
+        profile = os.environ.get("XING_PREFILL_PROFILE", "0") == "1"
+        for layer_idx, (layer, c) in enumerate(zip(self.pipeline_layers, cache)):
+            if profile:
+                t0 = time.perf_counter()
+                h, topk = layer(h, mask, c, topk)
+                mx.eval(h)
+                logger.info(
+                    "xing-profile layer %d: %.1f ms",
+                    layer_idx,
+                    (time.perf_counter() - t0) * 1e3,
+                )
+            else:
+                h, topk = layer(h, mask, c, topk)
 
         if pipeline_rank != 0:
             h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
