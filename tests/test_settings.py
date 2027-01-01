@@ -1281,6 +1281,73 @@ class TestMemorySettings:
         assert enforcer.memory_guard_tier == "balanced"
 
 
+class TestUpdateGlobalSettingsCacheSize:
+    """admin update_global_settings must reject an invalid ssd_cache_max_size
+    before it reaches the runtime cache apply."""
+
+    def _gs(self, tmp_path, monkeypatch):
+        from omlx.admin import routes as admin_routes
+        from omlx.server import _server_state
+
+        gs = GlobalSettings(base_path=tmp_path)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        pool = MagicMock()
+        pool.get_loaded_model_ids.return_value = []
+        monkeypatch.setattr(_server_state, "engine_pool", pool)
+        return gs
+
+    def test_invalid_ssd_cache_max_size_returns_400(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from fastapi import HTTPException
+
+        from omlx.admin import routes as admin_routes
+
+        gs = self._gs(tmp_path, monkeypatch)
+        request = admin_routes.GlobalSettingsRequest.model_validate(
+            {"ssd_cache_max_size": "bogus"}
+        )
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                admin_routes.update_global_settings(request=request, is_admin=True)
+            )
+        assert exc.value.status_code == 400
+        assert gs.cache.ssd_cache_max_size == "auto"
+
+    def test_zero_ssd_cache_max_size_returns_400(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from fastapi import HTTPException
+
+        from omlx.admin import routes as admin_routes
+
+        gs = self._gs(tmp_path, monkeypatch)
+        request = admin_routes.GlobalSettingsRequest.model_validate(
+            {"ssd_cache_max_size": "0"}
+        )
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                admin_routes.update_global_settings(request=request, is_admin=True)
+            )
+        assert exc.value.status_code == 400
+        assert gs.cache.ssd_cache_max_size == "auto"
+
+    def test_valid_ssd_cache_max_size_is_applied(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        gs = self._gs(tmp_path, monkeypatch)
+        request = admin_routes.GlobalSettingsRequest.model_validate(
+            {"ssd_cache_max_size": "1GB"}
+        )
+        result = asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+        assert result["success"] is True
+        assert gs.cache.ssd_cache_max_size == "1GB"
+
+
 class TestGlobalSettings:
     """Tests for GlobalSettings class."""
 

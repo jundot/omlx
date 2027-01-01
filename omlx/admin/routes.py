@@ -6132,6 +6132,22 @@ async def update_global_settings(
             cache_changed = True
     if request.ssd_cache_max_size is not None:
         if request.ssd_cache_max_size != global_settings.cache.ssd_cache_max_size:
+            from ..config import parse_size
+
+            normalized = request.ssd_cache_max_size.strip()
+            if normalized.lower() != "auto":
+                try:
+                    size = parse_size(normalized)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid ssd_cache_max_size: {exc}",
+                    ) from exc
+                if size <= 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="ssd_cache_max_size must be positive",
+                    )
             global_settings.cache.ssd_cache_max_size = request.ssd_cache_max_size
             cache_changed = True
     if request.hot_cache_only is not None:
