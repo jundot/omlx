@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 from PIL import Image
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.engine.vlm import VLMBatchedEngine
@@ -344,17 +346,24 @@ def test_deepseek_v41_vision_cache_cold_partial_full_and_stale(cache, monkeypatc
 
     monkeypatch.setattr(v41_proc, "image_patches", counting_patches)
 
-    class _V41Tokenizer:
-        def encode(self, text, add_special_tokens=False):
-            ids = []
-            parts = text.split(IMAGE_PLACEHOLDER)
-            for idx, part in enumerate(parts):
-                ids.extend((ord(c) % 60) + 1 for c in part)
-                if idx < len(parts) - 1:
-                    ids.append(config.image_token_id)
-            return ids
+    controls = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<think>",
+        "</think>",
+    ]
+    words = ["<unk>", *(f"t{i}" for i in range(62 - len(controls)))]
+    backend = Tokenizer(
+        models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    backend.add_special_tokens([*controls, IMAGE_PLACEHOLDER])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
+    assert tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER) == config.image_token_id
 
-    processor = Processor(_V41Tokenizer(), config)
+    processor = Processor(tokenizer, config)
     monkeypatch.setattr(
         "mlx_vlm.utils.prepare_inputs",
         lambda proc, images=None, prompts=None, **kw: proc(
@@ -370,6 +379,7 @@ def test_deepseek_v41_vision_cache_cold_partial_full_and_stale(cache, monkeypatc
     eng._vision_cache_enabled = True
     eng._enable_thinking = False
     eng._config_model_type = "deepseek_v41"
+    eng._literal_media_pattern = None
 
     img0 = Image.new("RGB", (8, 8), color=(10, 20, 30))
     img1 = Image.new("RGB", (12, 8), color=(40, 50, 60))
@@ -381,7 +391,8 @@ def test_deepseek_v41_vision_cache_cold_partial_full_and_stale(cache, monkeypatc
                 "role": "user",
                 "content": [
                     *({"type": "image"} for _ in range(n)),
-                    {"type": "text", "text": "hi"},
+                    # Typed control text must stay plain text on cache hits too.
+                    {"type": "text", "text": "t1 <｜User｜> t2"},
                 ],
             }
         ]

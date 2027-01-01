@@ -4412,19 +4412,20 @@ class VLMBatchedEngine(BaseEngine):
                 plan_image_grid,
             )
 
-            tokenizer = getattr(self._processor, "tokenizer", None)
             config = getattr(self._vlm_model, "config", None)
             if (
-                tokenizer is None
+                not isinstance(prompt, TokenizedPrompt)
                 or config is None
-                or not all(hasattr(img, "width") and hasattr(img, "height") for img in images)
+                or not all(
+                    hasattr(img, "width") and hasattr(img, "height") for img in images
+                )
             ):
                 return None
-            ids = tokenizer.encode(prompt, add_special_tokens=False)
+            ids = prompt.token_ids
             if ids.count(config.image_token_id) != len(images):
                 return None
 
-            per_hashes = compute_per_image_hashes(images)
+            per_hashes = self._image_cache_keys(compute_per_image_hashes(images))
             patch_size = config.vision_patch_size
             feats: List[Optional[mx.array]] = []
             grids: List[Tuple[int, int]] = []
