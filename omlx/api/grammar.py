@@ -205,18 +205,6 @@ def compile_prefilled_think_grammar(
     )
 
 
-def compile_qwen4_grammar(
-    compiler, fmt: dict, *, thinking: bool, max_whitespace_cnt: int
-):
-    """Compile an answer after Qwen4's prefilled thinking control tokens."""
-    return compile_prefilled_think_grammar(
-        compiler,
-        fmt,
-        thinking=thinking,
-        max_whitespace_cnt=max_whitespace_cnt,
-    )
-
-
 def compile_mistral5_grammar(compiler, fmt: dict, *, max_whitespace_cnt: int):
     """Compile an answer after Mistral 5's model-opened [THINK] phase."""
     if fmt["type"] == "json_schema":

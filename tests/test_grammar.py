@@ -1481,14 +1481,6 @@ _TOOL_TURN = {
             [_TOOL_FINAL, "<think:opensource>Check.</think:opensource>" + _TOOL_FINAL],
             50,
         ),
-        (
-            "hy_v4_flash",
-            "<think:opensource>",
-            _THINK_OFF,
-            [_TOOL_FINAL],
-            ["Check.</think:opensource>" + _TOOL_FINAL],
-            None,
-        ),
     ],
 )
 def test_template_thinking_state_selects_request_grammar(
@@ -1513,13 +1505,8 @@ def test_template_thinking_state_selects_request_grammar(
         model_type,
         apply_chat_template,
         encode=lambda text, **kwargs: [
-            {
-                "<think>": 300,
-                "</think>": 301,
-                "<think:opensource>": 300,
-                "</think:opensource>": 301,
-            }.get(part, 1)
-            for part in re.findall(r"</?think(?::opensource)?>|.", text, re.DOTALL)
+            {"<think>": 300, "</think>": 301, "<think:opensource>": 300}.get(part, 1)
+            for part in re.findall(r"</?think>|<think:opensource>|.", text, re.DOTALL)
         ],
         chat_template="{% if role == 'tool' %}{{ tool_calls }}{% endif %}",
         think_start_id=300,
@@ -2010,12 +1997,11 @@ _BUDGET_VOCAB = [bytes([i]) for i in range(256)] + [
     b"<|start|>",
     b"<|message|>",
     b"<|eom|>",
-    b"<think:opensource>",
     b"</think:opensource>",
 ]
 _THINK_END, _THINK_START, _BUDGET_STOP = 256, 257, 258
 _M5_THINK_START, _M5_THINK_END = 271, 272
-_HY4_THINK_START, _HY4_THINK_END = 276, 277
+_HY4_THINK_END = 276
 _MM_THINK_START, _MM_THINK_END = 265, 266
 _INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
 _MUSE_START_TOK, _MUSE_MESSAGE_TOK, _MUSE_EOM_TOK = 273, 274, 275
@@ -2207,31 +2193,17 @@ class TestGrammarThinkingBudget:
             preferred=lambda token: ord("x") if token == _THINK_END else token,
         )
 
-    @pytest.mark.parametrize(
-        "ct_kwargs, thinking",
-        [({}, True), ({"reasoning_effort": "off"}, False)],
-    )
-    def test_hy4_budget_close_and_json_object_contract(
-        self, compiler, ct_kwargs, thinking
-    ):
+    def test_hy4_budget_close_starts_json_container(self, compiler):
         compiled = _compile_with_structural_tag(
-            compiler,
-            {"type": "json_schema", "json_schema": {}},
-            "hy_v4",
-            ct_kwargs,
+            compiler, {"type": "json_schema", "json_schema": {}}, "hy_v4", {}
         )
-        assert getattr(compiled, "_omlx_has_thinking_phase", False) is thinking
-        prefix = [_HY4_THINK_END] if thinking else []
         _sample_through(
             _budget_processors(compiled, think_end=_HY4_THINK_END),
-            [*prefix, *b'{"ok":true}', _BUDGET_STOP],
+            [_HY4_THINK_END, *b'{"ok":true}', _BUDGET_STOP],
             preferred=lambda token: ord("x") if token == _HY4_THINK_END else token,
         )
         matcher = xgr.GrammarMatcher(compiled)
-        if thinking:
-            assert not matcher.accept_token(_HY4_THINK_START)
-            matcher = xgr.GrammarMatcher(compiled)
-            assert matcher.accept_token(_HY4_THINK_END)
+        assert matcher.accept_token(_HY4_THINK_END)
         assert not matcher.accept_string("42")
 
     @pytest.mark.parametrize(

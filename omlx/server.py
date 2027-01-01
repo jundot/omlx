@@ -120,7 +120,6 @@ from .api.grammar import (
     JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
     compile_prefilled_think_grammar,
-    compile_qwen4_grammar,
     with_search_patterns,
     with_tool_call_alternative,
 )
@@ -240,11 +239,7 @@ from .api.utils import (
 from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import (
-    MINIMAX_M3_MODEL_TYPES,
-    _apply_hy_v4_reasoning_mode,
-    _apply_qwen4_moe_reasoning_mode,
-)
+from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
@@ -6544,7 +6539,7 @@ def _compile_with_structural_tag(
     if reasoning_parser == "qwen4":
         template_kwargs = dict(ct_kwargs)
         _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
-        return compile_qwen4_grammar(
+        return compile_prefilled_think_grammar(
             compiler,
             fmt,
             thinking=(
@@ -6554,16 +6549,10 @@ def _compile_with_structural_tag(
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
         )
     if reasoning_parser == "hy_v4":
-        if reasoning_mode is not None:
-            thinking = reasoning_mode not in (False, "disabled")
-        else:
-            template_kwargs = dict(ct_kwargs)
-            _apply_hy_v4_reasoning_mode("hy_v4_flash", template_kwargs)
-            thinking = template_kwargs.get("reasoning_effort") != "no_think"
         return compile_prefilled_think_grammar(
             compiler,
             fmt,
-            thinking=thinking,
+            thinking=True,
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
             open_tag="<think:opensource>",
             close_tag="</think:opensource>",
