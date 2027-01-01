@@ -1950,14 +1950,12 @@ async def get_engine_for_model(
     Raises:
         HTTPException: If model not found or memory error
     """
-    # Resolve model alias before getting engine
-    resolved_model = resolve_model_id(model) or model
     if lease is None:
-        return await get_engine(resolved_model, EngineType.LLM, _allow_embedding=allow_embedding)
+        return await get_engine(model, EngineType.LLM, _allow_embedding=allow_embedding)
 
     leased: list[str] = []
     engine = await get_engine(
-        resolved_model,
+        model,
         EngineType.LLM,
         _lease=True,
         _leased_out=leased,
