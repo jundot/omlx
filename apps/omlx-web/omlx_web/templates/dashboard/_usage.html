@@ -35,7 +35,7 @@
             </div>
             <p class="text-sm text-neutral-500 mb-3" x-show="data.totals.requests === 0">{{ t('usage.empty') }}</p>
             <div class="card overflow-hidden mb-6">
-                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="{{ t('usage.heading') }}">
+                <div class="usage-models overflow-x-auto" tabindex="0" role="region" aria-label="{{ t('usage.heading') }}">
                     <table class="usage-model-table w-full text-sm text-right">
                         <thead class="bg-neutral-50 text-xs text-neutral-500">
                             <tr>
@@ -64,10 +64,10 @@
                                             </button>
                                         </div>
                                     </th>
-                                    <template x-for="key in ['requests', 'prompt_tokens', 'completion_tokens', 'cached_tokens', 'total_tokens']" :key="key">
-                                        <td class="p-3" x-text="number(row[key])" :data-tip="row[key].toLocaleString()"></td>
+                                    <template x-for="[key, label] in [['requests', 'requests'], ['prompt_tokens', 'prompt'], ['completion_tokens', 'output'], ['cached_tokens', 'cached'], ['total_tokens', 'total']]" :key="key">
+                                        <td class="p-3" :data-label="window.t('usage.' + label)" x-text="number(row[key])" :data-tip="row[key].toLocaleString()"></td>
                                     </template>
-                                    <td class="p-3" x-text="speed(row.generation_tps)"></td>
+                                    <td class="p-3" data-label="{{ t('usage.speed') }}" x-text="speed(row.generation_tps)"></td>
                                 </tr>
                             </template>
                         </tbody>

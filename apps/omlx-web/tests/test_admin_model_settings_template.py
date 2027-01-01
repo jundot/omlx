@@ -1061,15 +1061,15 @@ assert.equal(app.statsNumberScale, 'exact');
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_model_settings_header_wraps_only_below_sm():
+def test_model_settings_header_wraps_only_below_lg():
     header = _section(_model_settings_template(), "<!-- Title bar;", "</h4>")
     actions = _section(
         _model_settings_template(), "</h4>", '<i data-lucide="x"'
     )
-    assert "max-sm:flex-wrap" in header
-    assert "flex-shrink-0 max-sm:flex-shrink" in actions
-    assert "max-sm:justify-end max-sm:ml-auto" in actions
-    assert "max-sm:absolute max-sm:right-2" in actions
+    assert "max-lg:flex-wrap" in header
+    assert "flex-shrink-0 max-lg:flex-shrink" in actions
+    assert "max-lg:justify-end max-lg:ml-auto" in actions
+    assert "max-lg:absolute max-lg:right-2" in actions
 
 
 def test_gpu_power_limit_row_follows_thinking_budget():

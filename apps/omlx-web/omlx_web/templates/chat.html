@@ -4274,6 +4274,10 @@
             this._sidebarTransitionTimer = setTimeout(() => this.computeTimelineDots(), 260);
         });
 
+        window.matchMedia('(min-width: 768px)').addEventListener('change', ({ matches }) => {
+            this.sidebarOpen = matches;
+        });
+
         this.$watch('sidebarOpen', (val) => {
             clearTimeout(this._sidebarShowTimer);
             if (val) {
