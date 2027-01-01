@@ -107,7 +107,7 @@
                 <span class="text-xs font-semibold text-blue-700 tabular-nums"
                       x-text="activationProgressPercent() + '%'">0%</span>
             </div>
-            <div class="mt-2 h-2 rounded-full bg-blue-50 overflow-hidden"
+            <div class="mt-2 h-2 rounded-full bg-blue-100 overflow-hidden"
                  role="progressbar" aria-label="{{ t('cluster.progress.aria_label') }}"
                  :aria-valuenow="activationProgressPercent()" aria-valuemin="0" aria-valuemax="100">
                 <div class="meter__fill bg-blue-500"
@@ -365,19 +365,24 @@
                         <!-- The same pairing; only which Mac types the code differs. -->
                         <div class="mt-4 grid grid-cols-2 gap-2"
                              x-show="!device.is_self && !device.paired && device.state !== 'awaiting_approval'">
-                            <button type="button" @click="beginPairing(device)"
-                                    :disabled="deviceLoopbackOnly(device)"
-                                    class="btn btn--sm btn--secondary min-w-0"
-                                    :data-tip="window.t('cluster.device.pair_hint').replace('{name}', deviceName(device))"
-                                    data-cluster-pair-button><i data-lucide="link-2"></i>{{ t('cluster.device.pair') }}
-                            </button>
-                            <button type="button" @click="beginJoinAsJoiner(device)"
-                                    x-show="!deviceHelperOnly(device)"
-                                    :disabled="join.busy || deviceLoopbackOnly(device)"
-                                    class="btn btn--sm btn--secondary min-w-0"
-                                    :data-tip="window.t('cluster.device.join_hint').replace('{name}', deviceName(device))"
-                                    data-cluster-show-code><i data-lucide="key-round"></i><span class="truncate" x-text="window.t('cluster.device.join').replace('{name}', deviceName(device))"></span>
-                            </button>
+                            <div class="min-w-0">
+                                <button type="button" @click="beginPairing(device)"
+                                        :disabled="deviceLoopbackOnly(device)"
+                                        class="btn btn--sm btn--secondary w-full"
+                                        data-cluster-pair-button><i data-lucide="link-2"></i>{{ t('cluster.device.pair') }}
+                                </button>
+                                <p class="mt-1 text-center text-caption text-neutral-500"
+                                   x-text="window.t('cluster.device.pair_hint').replace('{name}', deviceName(device))"></p>
+                            </div>
+                            <div class="min-w-0" x-show="!deviceHelperOnly(device)">
+                                <button type="button" @click="beginJoinAsJoiner(device)"
+                                        :disabled="join.busy || deviceLoopbackOnly(device)"
+                                        class="btn btn--sm btn--secondary w-full"
+                                        data-cluster-show-code><i data-lucide="key-round"></i><span class="truncate" x-text="window.t('cluster.device.join').replace('{name}', deviceName(device))"></span>
+                                </button>
+                                <p class="mt-1 text-center text-caption text-neutral-500"
+                                   x-text="window.t('cluster.device.join_hint').replace('{name}', deviceName(device))"></p>
+                            </div>
                         </div>
                         <p class="mt-2 text-caption text-amber-700"
                            x-show="!device.is_self && !device.paired && deviceLoopbackOnly(device)"
@@ -896,7 +901,7 @@
                                         planStrategy === option.key ? 'segmented__item--active' : '',
                                         option.disabled ? 'opacity-50 cursor-not-allowed' : '',
                                     ]"
-                                    :data-cluster-strategy="option.key" :aria-label="option.disabledReason">
+                                    :data-cluster-strategy="option.key">
                                 <span x-text="option.label"></span>
                                 <span x-show="recommendedStrategy() === option.key"
                                       class="badge bg-green-50 border-green-200 text-green-700"
@@ -929,8 +934,8 @@
                                     class="option flex-col items-start text-left"
                                     :class="executionProfile === option.key ? 'option--active' : ''">
                                 <span class="block text-xs font-semibold" x-text="option.label"></span>
-                                <span class="block text-caption mt-0.5 opacity-50" x-text="option.limits"></span>
-                                <span class="block text-caption mt-1 opacity-50" x-text="option.detail"></span>
+                                <span class="block text-caption mt-0.5" x-text="option.limits"></span>
+                                <span class="block text-caption mt-1" x-text="option.detail"></span>
                             </button>
                         </template>
                     </div>

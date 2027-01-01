@@ -22,7 +22,7 @@
             <button x-show="(statsScope === 'session' && !showClearStatsConfirm) || (statsScope === 'alltime' && !showClearAlltimeConfirm)"
                     @click="statsScope === 'session' ? showClearStatsConfirm = true : showClearAlltimeConfirm = true"
                     class="btn btn--sm"
-                    :data-tip="statsScope === 'session' ? window.t('status.clear_tooltip') : window.t('status.clear_alltime_tooltip')" :aria-label="statsScope === 'session' ? window.t('status.clear_tooltip') : window.t('status.clear_alltime_tooltip')">
+                    :data-tip="statsScope === 'session' ? window.t('status.clear_tooltip') : window.t('status.clear_alltime_tooltip')">
                 <i data-lucide="rotate-ccw"></i>
                 {{ t('status.clear') }}
             </button>

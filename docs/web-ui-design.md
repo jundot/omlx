@@ -25,10 +25,11 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 | Job | Class |
 |---|---|
 | Do something | `btn`, with `btn--primary`, `btn--secondary` or `btn--danger`; `btn--sm` inside a card, a table or a toolbar. One primary button per card |
-| Do something, icon only | `icon-btn`, `icon-btn--sm` beside text, `icon-btn--xs` in the request rows of Active Models, `icon-btn--danger`; `icon-btn--quiet` for an action that repeats on every row |
+| Do something, icon only | `icon-btn`, `icon-btn--sm` beside text, `icon-btn--xs` in the request rows of Active Models, `icon-btn--danger`; `icon-btn--quiet` for an action that repeats on every row, `icon-btn--float` over scrolling content |
 | Pick one of a few | `segmented`, `segmented--sm`; `segmented__item`, `segmented__item--active`. The same control draws the sub-tabs, and `segmented--menus` is its pill form for the navbar |
 | Turn on or off | `<button role="switch" class="switch" :aria-checked="...">`. State comes from `aria-checked`; `switch--danger` opens a security risk |
 | Pick from many, or type | `field`, `field--sm` on `input`, `select`, `textarea` |
+| Set an amount | `<input type="range" class="slider">` |
 | Pick one per list | `radio` with `aria-checked` |
 | Open a list of actions | `menu`, `menu__item`, `menu__item--active`, `menu__item--danger`; `menu--hover` on a menu that opens on hover, so the pointer can cross the gap to it |
 | Group content | `card`, `card__head`, `eyebrow` |
@@ -42,9 +43,11 @@ Defined in `apps/omlx-web/src/input.css` under `@layer components`, so a layout 
 
 ## Behavior
 
-- Explanations go behind `ui.hint`. The surface keeps labels, values, warnings, errors and empty states.
+- Explanations go behind `ui.hint`. The surface keeps labels, values, warnings, errors and empty states. A finger cannot open a tooltip inside a button, so text that only a button explains stays visible.
 - Only the navbar and the section list stay in place while a page scrolls. The sub-tabs scroll away, and switching to another screen starts it at the top.
-- Only running text wraps. Buttons, tabs, labels, badges and table heads stay on one line; a tab row slides when it does not fit, and `ui.segmented` keeps the selected tab in view.
+- A control that shows text is named by that text. `aria-label` is only for controls with an icon alone.
+- A state class such as `btn--primary` comes after the resting variant in `input.css`, so it wins when both are present.
+- Only running text wraps. Buttons, tabs, labels, badges and table heads stay on one line (an app name under its tile may take two); a tab row slides when it does not fit, and `ui.segmented` keeps the selected tab in view.
 - Every control answers hover and `:focus-visible`. Small controls get a 44px target on touch.
 - Color means state: green running or done, blue working, amber attention, red failed or destructive. Parameters and capabilities are neutral.
 - The screen says what is true now. A waiting task shows no speed and no time left.

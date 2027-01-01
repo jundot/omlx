@@ -47,7 +47,7 @@
     <button type="button" @click="downloadRecommended({{ item }}.repo_id)"
             :disabled="hfDownloading || recDiskShort({{ item }})"
             :data-tip="recDiskShort({{ item }}) ? window.t('models.recommend.not_enough_space') : ''"
-            class="btn btn--primary{{ ' btn--sm' if row else '' }}" :aria-label="recDiskShort({{ item }}) ? window.t('models.recommend.not_enough_space') : ''">
+            class="btn btn--primary{{ ' btn--sm' if row else '' }}">
         <i data-lucide="download"></i>{{ t('models.recommend.download') }}
     </button>
 </template>
@@ -233,9 +233,10 @@
                     <div>
                         <div class="flex items-center gap-2">
                             <span class="w-7 h-7 rounded-lg grid place-items-center bg-amber-50 border border-amber-200 text-amber-700"><i data-lucide="lock-open" class="w-4 h-4"></i></span>
-                            <h3 class="text-lg font-semibold text-neutral-900" data-tip="{{ t('models.recommend.unlock.subtitle') }}">{{ t('models.recommend.unlock.title') }}</h3>
+                            <h3 class="text-lg font-semibold text-neutral-900">{{ t('models.recommend.unlock.title') }}</h3>
                             <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('models.recommend.unlock.badge') }}</span>
                         </div>
+                        <p class="text-sm text-neutral-600 mt-1 ml-9">{{ t('models.recommend.unlock.subtitle') }}</p>
                     </div>
                     <span class="text-sm text-neutral-500 group-hover:text-neutral-900 transition-colors mt-1 shrink-0" x-text="recUnlockOpen() ? window.t('models.recommend.unlock.hide') : window.t('models.recommend.unlock.show')"></span>
                 </button>

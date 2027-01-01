@@ -186,6 +186,52 @@ def test_controls_use_a_shared_component():
     assert not stray, "\n".join(stray)
 
 
+class TextControls(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.open = []
+        self.renamed = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        for control in self.open:
+            control["text"] |= "x-text" in attrs
+        if tag in {"button", "a"}:
+            self.open.append({"attrs": attrs, "text": "x-text" in attrs})
+
+    def handle_data(self, data):
+        if re.sub(r"\{[#%].*?[#%]\}", "", data, flags=re.DOTALL).strip():
+            for control in self.open:
+                control["text"] = True
+
+    def handle_endtag(self, tag):
+        if tag not in {"button", "a"} or not self.open:
+            return
+        control = self.open.pop()
+        names = {name.lstrip(":") for name in control["attrs"]}
+        if control["text"] and {"aria-label", "data-tip"} <= names:
+            self.renamed.append(self.getpos()[0])
+
+
+def test_a_tooltip_does_not_rename_a_control_with_text():
+    renamed = {}
+    for page in PAGES:
+        if page.suffix == ".html":
+            parser = TextControls()
+            parser.feed(page.read_text(encoding="utf-8"))
+            if parser.renamed:
+                renamed[page.name] = parser.renamed
+    assert not renamed
+
+
+def test_state_classes_win_over_the_resting_variant():
+    source = (ROOT / "src/input.css").read_text(encoding="utf-8")
+    order = [
+        source.index(f".btn--{name} {{") for name in ("secondary", "primary", "danger")
+    ]
+    assert order == sorted(order)
+
+
 def test_hover_menus_bridge_the_gap_to_their_button():
     navbar = (ROOT / "omlx_web/templates/dashboard/_navbar.html").read_text(
         encoding="utf-8"

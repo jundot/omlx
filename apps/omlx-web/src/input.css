@@ -1,6 +1,8 @@
 @tailwind base;
 
 @layer base {
+    ::selection { color: rgb(var(--palette-white)); background-color: rgb(var(--palette-neutral-900)); }
+    [data-theme="dark"] ::selection { color: var(--text-primary); background-color: rgb(var(--palette-zinc-700)); }
     b,
     strong,
     th { font-weight: 600; }
@@ -46,14 +48,14 @@
     .btn--sm .spinner { width: 0.875rem; height: 0.875rem; }
     .btn--page { min-width: 1.75rem; padding-inline: 0; }
     .btn--round { width: 2.25rem; padding-inline: 0; }
-    .btn--primary { color: var(--btn-primary-text); background-color: var(--btn-primary); }
-    .btn--primary:hover { color: var(--btn-primary-text); background-color: var(--btn-primary-hover); }
     .btn--secondary {
         color: var(--text-primary);
         background-color: var(--bg-primary);
         border-color: var(--border-normal);
     }
     .btn--secondary:hover { background-color: var(--bg-tertiary); }
+    .btn--primary { color: var(--btn-primary-text); background-color: var(--btn-primary); }
+    .btn--primary:hover { color: var(--btn-primary-text); background-color: var(--btn-primary-hover); }
     .btn--danger { color: rgb(var(--palette-white)); background-color: var(--danger-bg-600, rgb(var(--palette-red-600))); }
     .btn--danger:hover { color: rgb(var(--palette-white)); background-color: var(--danger-bg-700, rgb(var(--palette-red-700))); }
 
@@ -81,6 +83,8 @@
     .icon-btn--active { color: var(--text-primary); background-color: var(--bg-tertiary); }
     .icon-btn--corner { border-radius: 9999px; background-color: var(--bg-primary); box-shadow: 0 0 0 1px var(--border-normal); }
     .icon-btn--corner:hover { background-color: var(--bg-tertiary); }
+    .icon-btn--float { background-color: var(--bg-primary); box-shadow: 0 0 0 1px var(--border-faint), var(--shadow-raised); }
+    .icon-btn--float:hover { background-color: var(--bg-tertiary); }
     .icon-btn--danger:hover { color: var(--text-danger); background-color: var(--bg-danger-hover); }
 
     :is(.btn, .icon-btn, .switch, .field):disabled { opacity: 0.5; cursor: not-allowed; }
@@ -94,6 +98,7 @@
         text-decoration: underline;
         text-decoration-color: var(--border-normal);
         text-underline-offset: 2px;
+        text-align: inherit;
         transition: text-decoration-color var(--motion);
     }
     .text-link:hover { text-decoration-color: currentColor; }
@@ -146,9 +151,8 @@
     }
     .field:hover:not(:disabled) { border-color: var(--text-tertiary); }
     .field--sm { height: 1.75rem; min-height: 1.75rem; padding-inline: 0.5rem; font-size: 0.75rem; line-height: 1rem; }
-    textarea.field { height: auto; padding-block: 0.5rem; }
+    :where(textarea).field { height: auto; padding-block: 0.5rem; }
     .field:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: 0 0 0 1px var(--focus-ring-color); }
-    .field--error { border-color: var(--text-danger); }
 
     .field[type="number"] { appearance: textfield; }
     .field[type="number"]::-webkit-inner-spin-button { display: none; }
@@ -185,6 +189,22 @@
         width: 100%;
         text-align: left;
         cursor: pointer;
+    }
+
+    .slider {
+        appearance: none;
+        height: 0.375rem;
+        border-radius: 9999px;
+        background-color: var(--border-faint);
+        cursor: pointer;
+    }
+    .slider::-webkit-slider-thumb {
+        appearance: none;
+        width: 0.75rem;
+        height: 0.75rem;
+        border-radius: 9999px;
+        background-color: var(--switch-on);
+        box-shadow: var(--shadow-raised);
     }
 
     .meter {
@@ -429,7 +449,7 @@
         .field--sm,
         .menu__item { height: 2.75rem; }
         .field { font-size: 1rem; }
-        textarea.field { height: auto; }
+        :where(textarea).field { height: auto; }
         .segmented__item,
         .segmented--sm .segmented__item { padding-block: 0.625rem; }
     }

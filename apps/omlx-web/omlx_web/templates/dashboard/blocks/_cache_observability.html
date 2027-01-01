@@ -7,7 +7,7 @@
         </div>
         <div class="flex flex-wrap items-center gap-2">
             <!-- Memory gauge (only when hot cache is enabled AND models are loaded) -->
-            <div x-show="stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0" class="flex items-center gap-2">
+            <div x-show="stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0" class="flex flex-wrap items-center gap-2">
                 <span class="text-xs text-neutral-500">{{ t('status.runtime_cache.tier_memory') }}</span>
                 <div class="meter h-2 w-20">
                     <div class="meter__fill bg-amber-400"

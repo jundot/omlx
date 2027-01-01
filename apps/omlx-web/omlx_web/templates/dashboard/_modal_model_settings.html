@@ -251,7 +251,7 @@
                                     :data-tip="t('modal.model_settings.profiles.expose_as_model')"
                                     :aria-pressed="!!newProfile.expose_as_model"
                                     :class="newProfile.expose_as_model ? 'btn--primary' : ''"
-                                    class="btn btn--sm btn--secondary" :aria-label="t('modal.model_settings.profiles.expose_as_model')">
+                                    class="btn btn--sm btn--secondary">
                                 API
                                 <span x-text="newProfile.expose_as_model ? t('modal.model_settings.profiles.expose_as_model_on') : t('modal.model_settings.profiles.expose_as_model_off')"></span>
                             </button>
@@ -286,7 +286,7 @@
                                             :data-tip="t('modal.model_settings.profiles.expose_as_model')"
                                             :aria-pressed="!!(p._editExposeAsModel ?? p.expose_as_model)"
                                             :class="(p._editExposeAsModel ?? p.expose_as_model) ? 'btn--primary' : ''"
-                                            class="btn btn--sm btn--secondary" :aria-label="t('modal.model_settings.profiles.expose_as_model')">
+                                            class="btn btn--sm btn--secondary">
                                         API
                                         <span x-text="(p._editExposeAsModel ?? p.expose_as_model) ? t('modal.model_settings.profiles.expose_as_model_on') : t('modal.model_settings.profiles.expose_as_model_off')"></span>
                                     </button>

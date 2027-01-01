@@ -178,7 +178,7 @@
                                                           x-text="accGroupSelected(group).length + ' / ' + group.benchmarks.length + ' · ' + accGroupSamples(group).toLocaleString() + ' ' + window.t('acc_bench.config.samples_unit')"></span>
                                                     <button type="button" @click="applyGroupFull(group)"
                                                             data-tip="{{ t('acc_bench.config.group_full_hint') }}"
-                                                            class="btn btn--sm btn--secondary" aria-label="{{ t('acc_bench.config.group_full_hint') }}">
+                                                            class="btn btn--sm btn--secondary">
                                                         {{ t('acc_bench.presets.full') }}
                                                     </button>
                                                 </div>
@@ -199,7 +199,7 @@
                                                             <!-- Benchmark name -->
                                                             <div class="text-lg font-semibold mb-1" x-text="b.label"></div>
                                                             <!-- Description -->
-                                                            <div class="text-caption mb-3 opacity-50" x-text="b.desc"></div>
+                                                            <div class="text-caption mb-3" x-text="b.desc"></div>
                                                             <!-- Sample size selector -->
                                                             <select x-model.number="accSampleSizes[b.key]"
                                                                     x-init="$nextTick(() => $el.value = accSampleSizes[b.key])"

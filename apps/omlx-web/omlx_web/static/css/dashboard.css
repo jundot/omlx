@@ -92,20 +92,9 @@
     .focus\:ring-neutral-900:focus { --tw-ring-color: var(--focus-ring-color); }
 
 
-    /* === Range slider === */
-    [data-theme="dark"] input[type="range"] {
-        background-color: var(--border-faint) !important;
-    }
-    input[type="range"]::-webkit-slider-thumb {
-        background-color: var(--switch-on);
-    }
-
     /* Small "API" tag inside the emerald profile pill. */
     [data-theme="dark"] .bg-white\/70 { background-color: rgb(var(--palette-white) / 0.12) !important; }
 
-
-    /* === Selection text === */
-    [data-theme="dark"] ::selection { background-color: rgb(var(--palette-zinc-700)); color: var(--text-primary); }
 
     /* === Disabled states === */
     [data-theme="dark"] .disabled\:opacity-50:disabled { opacity: 0.5; }

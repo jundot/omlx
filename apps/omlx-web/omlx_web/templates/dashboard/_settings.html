@@ -176,7 +176,8 @@
                                 </div>
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div>
-                                        <div class="flex items-center gap-1"><label class="text-sm text-neutral-900">{{ t('settings.auth.skip_verification') }}</label>{{ ui.hint(t('settings.auth.skip_verification_hint')) }}</div>
+                                        <label class="text-sm text-neutral-900">{{ t('settings.auth.skip_verification') }}</label>
+                                        <p class="text-xs text-neutral-500 mt-0.5">{{ t('settings.auth.skip_verification_hint') }}</p>
                                         <p class="text-xs text-red-600 mt-0.5"
                                            x-show="!isLoopbackBindHost(globalSettings.server.host)" x-cloak>{{ t('settings.auth.skip_verification_warning') }}</p>
                                     </div>
@@ -556,10 +557,10 @@
                                                     <code class="text-xs font-mono text-fg break-all" x-text="memoryGuardWiredLimitCommand"></code>
                                                     <button type="button"
                                                             @click="copyWiredLimitCommand()"
-                                                            :class="wiredLimitCopied ? 'text-green-700' : 'text-fg-tertiary hover:text-fg'"
                                                             class="icon-btn icon-btn--sm"
                                                             :data-tip="wiredLimitCopied ? 'Copied' : 'Copy'" :aria-label="wiredLimitCopied ? 'Copied' : 'Copy'">
-                                                        <i data-lucide="copy"></i>
+                                                        <i data-lucide="copy" x-show="!wiredLimitCopied"></i>
+                                                        <i data-lucide="check" x-show="wiredLimitCopied" x-cloak></i>
                                                     </button>
                                                 </div>
                                             </div>
@@ -608,7 +609,7 @@
                                         <input type="range" min="0" max="50" step="1"
                                                x-model.number="hotCachePercent"
                                                @input="updateHotCacheFromSlider()"
-                                               class="meter w-32 appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:bg-black [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-sm">
+                                               class="slider w-32">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-text="hotCachePercent === 0 ? window.t('settings.resource.off') : hotCachePercent + '%'"></span>
                                             <span class="text-neutral-500 ml-1">(</span><span x-show="!editingHotCache" @click="editingHotCache = true" class="cursor-pointer hover:text-neutral-900" x-text="hotCacheSizeGB"></span><input x-show="editingHotCache"
@@ -619,7 +620,7 @@
                                                    @keydown.enter="updateHotCacheFromInput($event.target.value); editingHotCache = false"
                                                    @keydown.escape="editingHotCache = false"
                                                    x-init="if (editingHotCache) { $nextTick(() => $el.focus()) }"
-                                                   class="field w-12 text-right"
+                                                   class="field field--sm w-12 px-1 text-right"
                                                    min="0"
                                                    step="1"><span class="text-neutral-500 ml-1">GB)</span>
                                         </span>
@@ -648,7 +649,7 @@
                                                x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'"
                                                x-model.number="cachePercent"
                                                @input="updateCacheFromSlider()"
-                                               class="meter w-32 appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:bg-black [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-sm">
+                                               class="slider w-32">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" x-text="cachePercent + '%'"></span>
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-500 ml-1">(</span><span x-show="!editingCache" @click="editingCache = true" class="cursor-pointer hover:text-neutral-900" x-text="cacheSizeGB"></span><input x-show="editingCache"
@@ -659,7 +660,7 @@
                                                    @keydown.enter="updateCacheFromInput($event.target.value); editingCache = false"
                                                    @keydown.escape="editingCache = false"
                                                    x-init="if (editingCache) { $nextTick(() => $el.focus()) }"
-                                                   class="field w-12 text-right"
+                                                   class="field field--sm w-12 px-1 text-right"
                                                    min="0"
                                                    step="1"><span class="text-neutral-500 ml-1" x-text="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'GB' : 'GB)'"></span>
                                         </span>
@@ -866,7 +867,7 @@
                                     <div class="flex items-center gap-3">
                                         <input type="range" min="0" max="2" step="0.1"
                                                x-model.number="globalSettings.sampling.temperature"
-                                               class="meter w-24 appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:bg-black [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:cursor-pointer">
+                                               class="slider w-24">
                                         <input type="number" x-model.number="globalSettings.sampling.temperature" step="0.1" min="0" max="2"
                                                class="field w-20 text-right">
                                     </div>
@@ -878,7 +879,7 @@
                                     <div class="flex items-center gap-3">
                                         <input type="range" min="0" max="1" step="0.05"
                                                x-model.number="globalSettings.sampling.top_p"
-                                               class="meter w-24 appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:bg-black [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:cursor-pointer">
+                                               class="slider w-24">
                                         <input type="number" x-model.number="globalSettings.sampling.top_p" step="0.05" min="0" max="1"
                                                class="field w-20 text-right">
                                     </div>
@@ -2170,7 +2171,7 @@
                                     <button type="button" @click="saveThemePreviewImage({{ version | tojson | forceescape }})"
                                             :disabled="themeImageBusy"
                                             data-tip="{{ t('settings.theme.image_hint') }}"
-                                            class="btn btn--sm btn--secondary" aria-label="{{ t('settings.theme.image_hint') }}">
+                                            class="btn btn--sm btn--secondary">
                                         <i data-lucide="image-down"></i>{{ t('settings.theme.save_image') }}
                                     </button>
                                 </div>
@@ -2187,7 +2188,7 @@
                                                     <span x-text="window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')"></span>
                                                     <button type="button" x-show="mode === 'dark'" @click="generateDarkCustomTheme()"
                                                             data-tip="{{ t('settings.theme.generate_dark_hint') }}"
-                                                            class="btn btn--sm btn--secondary ml-auto" aria-label="{{ t('settings.theme.generate_dark_hint') }}">
+                                                            class="btn btn--sm btn--secondary ml-auto">
                                                         <i data-lucide="wand-sparkles"></i>{{ t('settings.theme.generate_dark') }}
                                                     </button>
                                                 </div>

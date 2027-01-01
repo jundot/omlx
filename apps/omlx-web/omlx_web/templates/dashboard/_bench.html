@@ -202,7 +202,7 @@
                                 <button @click="requestBenchConfirm('throughput')"
                                         :disabled="(benchExternalEnabled ? !externalConfigValid() : !benchModelId) || Object.values(benchPromptLengths).every(v => !v) || benchOtherActive !== null"
                                         :data-tip="benchOtherActive ? window.t('bench.other_active.already_running') : ''"
-                                        class="btn btn--primary" :aria-label="benchOtherActive ? window.t('bench.other_active.already_running') : ''">
+                                        class="btn btn--primary">
                                     <i data-lucide="play"></i>
                                     <span x-text="benchRunning ? window.t('bench.config.add_to_queue') : window.t('bench.config.run_button')"></span>
                                 </button>

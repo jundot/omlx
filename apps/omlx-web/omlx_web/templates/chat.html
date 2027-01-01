@@ -24,11 +24,6 @@
 <script defer src="/admin/static/js/katex-auto-render.min.js"></script>
 
 <style>
-    [data-theme="dark"] ::selection {
-        background-color: rgb(var(--palette-zinc-700));
-        color: var(--text-primary);
-    }
-
     body {
         background-color: var(--bg-primary) !important;
         color: var(--text-primary) !important;
@@ -519,37 +514,6 @@
         transition: opacity var(--motion);
     }
 
-    .user-message-action-btn {
-        width: 28px;
-        height: 28px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        border-radius: 0.5rem;
-        border: none;
-        background: transparent;
-        color: var(--text-tertiary);
-        cursor: pointer;
-        transition: color var(--motion), background-color var(--motion), border-color var(--motion);
-    }
-
-    @media (hover: none) {
-        .user-message-actions,
-        .code-btn-row { opacity: 1 !important; }
-        .code-copy-btn,
-        .svg-render-btn,
-        .response-tab,
-        .composer-menu-item { min-height: 2.75rem; }
-    }
-
-    .user-message:hover .user-message-actions {
-        opacity: 1;
-    }
-
-    .user-message-action-btn:hover {
-        background: var(--bg-secondary);
-        color: var(--text-secondary);
-    }
 
     /* Inline edit */
     .inline-edit-textarea {
@@ -569,6 +533,8 @@
         line-height: 1.25rem;
         outline: none;
     }
+
+    .inline-edit-textarea:focus { border-color: var(--focus-ring-color); }
 
     .inline-edit-actions {
         display: flex;
@@ -1212,7 +1178,7 @@
                             class="w-8 h-8" x-cloak>
                     </a>
                     <div class="flex flex-col gap-0">
-                        <a href="/admin/dashboard" class="font-semibold whitespace-nowrap" data-tip="{{ t('chat.go_to_admin') }}" aria-label="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
+                        <a href="/admin/dashboard" class="font-semibold whitespace-nowrap" data-tip="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
                         <a :href="updateAvailable && releaseUrl ? releaseUrl : 'https://github.com/jundot/omlx'" target="_blank"
                            class="text-caption text-fg-tertiary hover:text-fg transition-colors"
                            :data-tip="updateAvailable && latestVersion
@@ -1344,13 +1310,13 @@
     <div class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative">
         <!-- Floating Sidebar Toggles -->
         <button @click="sidebarOpen = true"
-            class="icon-btn absolute z-[100]"
+            class="icon-btn icon-btn--float absolute z-[100]"
             style="top: 1rem; left: 1rem; color: var(--text-primary);"
             x-show="showLeftToggle">
             <i data-lucide="menu"></i>
         </button>
 
-        <button @click="openRightDrawer()" class="icon-btn absolute z-[100]"
+        <button @click="openRightDrawer()" class="icon-btn icon-btn--float absolute z-[100]"
             style="top: 1rem; right: 1rem; color: var(--text-primary);"
             :data-tip="window.t('chat.show_settings_tooltip')"
             x-show="showRightToggle" :aria-label="window.t('chat.show_settings_tooltip')">
@@ -1358,7 +1324,7 @@
         </button>
 
         <button @click="toggleTemporaryChat()" :disabled="messages.length > 0"
-            class="icon-btn absolute z-[100]"
+            class="icon-btn icon-btn--float absolute z-[100]"
             style="top: 1rem; right: 3.75rem; color: var(--text-primary);"
             :aria-pressed="isTemporaryChat().toString()"
             :data-tip="window.t(messages.length > 0
@@ -1940,7 +1906,7 @@
                 <button x-show="chatSettings.showScrollButton && !autoScrollEnabled && isCurrentChatStreaming()"
                     x-transition.opacity @click="forceScrollToBottom()" x-cloak
                     class="btn btn--sm btn--secondary pointer-events-auto"
-                    :data-tip="window.t('chat.jump_to_latest')" :aria-label="window.t('chat.jump_to_latest')">
+                    :data-tip="window.t('chat.jump_to_latest')">
                     <i data-lucide="arrow-down"></i>
                     <span x-text="window.t('chat.jump_to_latest')"></span>
                 </button>
@@ -2070,7 +2036,7 @@
                                 <div x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
                                     class="my-1 border-t border-line"></div>
                                 <button x-show="!hasAsrSupport()" class="composer-menu-item" @click="toggleWebSearch()"
-                                    :data-tip="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')" :aria-label="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')">
+                                    :data-tip="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')">
                                     <i data-lucide="globe" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span class="flex-1">{{ t('chat.composer.web_search') }}</span>
                                     <span class="composer-switch" :class="{ 'is-on': chatSettings.webSearchEnabled }"></span>
@@ -2081,7 +2047,7 @@
                         <!-- Web search chip (visible while enabled) -->
                         <button x-show="chatSettings.webSearchEnabled && !hasAsrSupport()" x-cloak
                             @click="toggleWebSearch()" class="composer-pill composer-pill--active"
-                            :data-tip="window.t('chat.web_search_on')" :aria-label="window.t('chat.web_search_on')">
+                            :data-tip="window.t('chat.web_search_on')">
                             <i data-lucide="globe" class="w-3.5 h-3.5"></i>
                             <span>{{ t('chat.composer.search_chip') }}</span>
                             <i data-lucide="x" class="w-3 h-3"></i>
@@ -2161,7 +2127,7 @@
                             @click.outside="open = false"
                             @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
                             <button @click="open = !open" class="composer-pill" :class="{ 'is-open': open }"
-                                :data-tip="window.t('chat.switch_model')" :aria-expanded="open" style="max-width: 100%;" :aria-label="window.t('chat.switch_model')">
+                                :data-tip="window.t('chat.switch_model')" :aria-expanded="open" style="max-width: 100%;">
                                 <i data-lucide="box" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span class="truncate min-w-0" :data-tip="(availableModels.find(m => m.id === currentModel)?.name) || currentModel" x-text="(availableModels.find(m => m.id === currentModel)?.name) || currentModel"></span>
                                 <i data-lucide="chevron-down" class="w-3.5 h-3.5 flex-shrink-0"></i>
@@ -2171,7 +2137,7 @@
                                 style="--popover-w: 17rem; max-height: 20rem;">
                                 <template x-for="model in availableModels" :key="model.id">
                                     <button @click="selectModel(model.id); open = false" :data-tip="model.name"
-                                        class="composer-menu-item" :class="model.id === currentModel ? 'font-semibold' : ''" :aria-label="model.name">
+                                        class="composer-menu-item" :class="model.id === currentModel ? 'font-semibold' : ''">
                                         <span class="w-3.5 h-3.5 flex-shrink-0 flex items-center justify-center"
                                             :style="'color: var(--timeline-accent); visibility:' + (model.id === currentModel ? 'visible' : 'hidden')">
                                             <i data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -2191,7 +2157,7 @@
                             @click.outside="open = false"
                             @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
                             <button @click="open = !open" class="composer-pill" :class="{ 'is-open': open }"
-                                :data-tip="window.t('chat.reasoning.label')" :aria-expanded="open" :aria-label="window.t('chat.reasoning.label')">
+                                :data-tip="window.t('chat.reasoning.label')" :aria-expanded="open">
                                 <i data-lucide="brain" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span x-text="reasoningPillLabel()"></span>
                                 <i data-lucide="chevron-down" class="w-3.5 h-3.5 flex-shrink-0"></i>
@@ -2406,12 +2372,12 @@
                                         <template x-if="profileDeleteConfirm === p.name">
                                             <span class="flex items-center gap-0.5">
                                                 <button @click.stop="deletePromptProfile(p.name)"
-                                                    class="icon-btn icon-btn--sm">
-                                                    <i data-lucide="check"></i>
+                                                    class="icon-btn icon-btn--sm" aria-label="{{ t('chat.profile_delete_tooltip') }}">
+                                                    <i data-lucide="check" class="text-green-700"></i>
                                                 </button>
                                                 <button @click.stop="profileDeleteConfirm = null"
-                                                    class="icon-btn icon-btn--sm">
-                                                    <i data-lucide="x"></i>
+                                                    class="icon-btn icon-btn--sm" aria-label="{{ t('chat.edit_cancel') }}">
+                                                    <i data-lucide="x" class="text-danger"></i>
                                                 </button>
                                             </span>
                                         </template>
@@ -2497,10 +2463,7 @@
                 <div class="flex justify-center pt-1">
                     <button @click="savePromptProfile()"
                         :disabled="!activePromptProfile || !promptDirty"
-                        class="btn btn--sm"
-                        :class="promptDirty && activePromptProfile
-                            ? 'bg-accent text-accent-fg hover:bg-accent-hover'
-                            : 'bg-neutral-200 text-neutral-500 cursor-not-allowed'">
+                        class="btn btn--sm btn--primary">
                         <i data-lucide="save"></i>
                         <span>{{ t('chat.save_settings') }}</span>
                     </button>

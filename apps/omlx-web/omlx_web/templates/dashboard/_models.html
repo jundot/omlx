@@ -147,7 +147,7 @@
                                                 <button x-show="hfUpdateFor(model)" x-cloak
                                                         @click.stop="openModelDetail(model.repo_id, 'files')"
                                                         class="btn btn--sm btn--secondary"
-                                                        :data-tip="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''" :aria-label="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''">
+                                                        :data-tip="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''">
                                                     <span
                                                           x-text="window.t('models.manager.update_available')"></span>
                                                 </button>
@@ -355,7 +355,7 @@
                                             class="btn btn--sm">
                                         <i data-lucide="sliders-horizontal"></i>
                                         {{ t('models.search.filters') }}
-                                        <span x-show="hfSearchFiltersActive" x-cloak class="w-1.5 h-1.5 rounded-full bg-white"></span>
+                                        <span x-show="hfSearchFiltersActive" x-cloak class="w-1.5 h-1.5 rounded-full bg-current"></span>
                                     </button>
                                     <span x-show="hfSearchResults.length > 0" x-cloak class="text-xs text-neutral-500">
                                         <span x-text="hfSearchResults.length"></span> {{ t('models.search.results') }}
@@ -554,12 +554,12 @@
                                                                 <span class="text-xs text-neutral-500 tabular-nums" x-text="'#' + model.rank"></span>
                                                                 <button @click="openModelDetail(model.repo_id)"
                                                                         :data-tip="model.name"
-                                                                        class="text-link text-sm truncate block flex-1 min-w-0 max-w-64" x-text="model.name" :aria-label="model.name"></button>
+                                                                        class="text-link text-sm truncate block flex-1 min-w-0 max-w-64" x-text="model.name"></button>
                                                             </div>
                                                             <!-- Desktop: name -->
                                                             <button @click="openModelDetail(model.repo_id)"
                                                                     :data-tip="model.name"
-                                                                    class="text-link max-md:hidden block text-sm truncate max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.name" :aria-label="model.name"></button>
+                                                                    class="text-link max-md:hidden block text-sm truncate max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.name"></button>
                                                             <!-- Desktop: only params shown below name -->
                                                             <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-500" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
                                                             <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-50 text-neutral-600 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
@@ -708,7 +708,7 @@
                                                             <td class="px-4 py-3">
                                                                 <button @click="openModelDetail(model.repo_id)"
                                                                         :data-tip="model.repo_id"
-                                                                        class="text-link text-sm truncate block font-mono text-xs max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.repo_id" :aria-label="model.repo_id"></button>
+                                                                        class="text-link text-sm truncate block font-mono text-xs max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.repo_id"></button>
                                                                 <!-- Desktop: only params shown below name -->
                                                                 <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-500" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
                                                                 <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-50 text-neutral-600 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
@@ -840,14 +840,10 @@
                                                                     <span x-text="formatProgress(task)"></span>
                                                                 </template>
                                                                 <template x-if="task.total_size <= 0">
-                                                                    <span>{{ t('models.queue.downloading') }} &middot; <span x-text="(task.speed_bps ? formatSpeed(task) : '')"></span></span>
+                                                                    <span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span>
                                                                 </template>
                                                             </div>
                                                         </div>
-                                                    </template>
-                                                    <!-- Queued rows read the same explicit 0 B/s the app shows. -->
-                                                    <template x-if="task.status === 'pending'">
-                                                        <p class="text-xs text-neutral-500 mt-1.5" x-text="(task.speed_bps ? formatSpeed(task) : '')"></p>
                                                     </template>
                                                 </div>
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
@@ -1270,14 +1266,10 @@
                                                                                 <span x-text="formatProgress(task)"></span>
                                                                             </template>
                                                                             <template x-if="task.total_size <= 0">
-                                                                                <span>{{ t('models.queue.downloading') }} &middot; <span x-text="(task.speed_bps ? formatSpeed(task) : '')"></span></span>
+                                                                                <span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span>
                                                                             </template>
                                                                         </div>
                                                                     </div>
-                                                                </template>
-                                                                <!-- Queued rows read the same explicit 0 B/s the app shows. -->
-                                                                <template x-if="task.status === 'pending'">
-                                                                    <p class="text-xs text-neutral-500 mt-1.5" x-text="(task.speed_bps ? formatSpeed(task) : '')"></p>
                                                                 </template>
                                                             </div>
                                                             <div class="flex items-center gap-2 ml-4 shrink-0">
@@ -2111,7 +2103,7 @@
                                                     class="btn btn--sm btn--primary">
                                                 <i data-lucide="cloud-download"></i>
                                                 {{ t('models.detail.update') }}
-                                                <span x-show="hfUpdateSize()" class="text-neutral-500" x-text="formatFileSize(hfUpdateSize())"></span>
+                                                <span x-show="hfUpdateSize()" x-text="formatFileSize(hfUpdateSize())"></span>
                                             </button>
                                         </template>
                                         <template x-if="hfModelDetail.unsupported_reason">
@@ -2131,7 +2123,7 @@
                                                         class="btn btn--sm btn--primary">
                                                     <i data-lucide="download"></i>
                                                     {{ t('models.detail.download_selected') }}
-                                                    <span x-show="hfSelectionSize()" class="text-neutral-500" x-text="formatFileSize(hfSelectionSize())"></span>
+                                                    <span x-show="hfSelectionSize()" x-text="formatFileSize(hfSelectionSize())"></span>
                                                 </button>
                                             </div>
                                         </template>

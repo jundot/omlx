@@ -47,7 +47,7 @@
         const el = tipOf(event);
         if (el?.matches(':focus-visible')) show(el);
     });
-    document.addEventListener('focusout', hide);
+    document.addEventListener('focusout', event => { if (tipOf(event) === owner) hide(); });
     document.addEventListener('pointerup', event => {
         if (!isTouch(event)) return;
         const el = tipOf(event);

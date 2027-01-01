@@ -89,7 +89,7 @@
                     <!-- Dropdown menu -->
                     <div
                         x-show="modelsDropdown"
-                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-44 menu menu--hover z-50"
+                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-max min-w-44 menu menu--hover z-50"
                         x-cloak
                     >
                         <button
@@ -152,7 +152,7 @@
                         </button>
                     <div
                         x-show="settingsDropdown"
-                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-52 menu menu--hover z-50"
+                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-max min-w-52 menu menu--hover z-50"
                         x-cloak
                     >
                         <button
@@ -229,7 +229,7 @@
                     </button>
                     <div
                         x-show="benchDropdown"
-                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-44 menu menu--hover z-50"
+                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-max min-w-44 menu menu--hover z-50"
                         x-cloak
                     >
                         <button
@@ -341,7 +341,7 @@
                             :data-tip="window.t('chat.enhanced_readability_desc')"
                             class="menu__item"
                             :class="enhancedReadability
-                                ? 'menu__item--active' : ''" :aria-label="window.t('chat.enhanced_readability_desc')">
+                                ? 'menu__item--active' : ''">
                             <i data-lucide="eye"></i>
                             <span class="flex-1">{{ t('chat.enhanced_readability') }}</span>
                             <i data-lucide="check" x-show="enhancedReadability" x-cloak></i>
@@ -461,7 +461,7 @@
                     :data-tip="window.t('chat.enhanced_readability_desc')"
                     class="menu__item"
                     :class="enhancedReadability
-                        ? 'menu__item--active' : ''" :aria-label="window.t('chat.enhanced_readability_desc')">
+                        ? 'menu__item--active' : ''">
                     <i data-lucide="eye"></i>
                     <span class="flex-1 text-left">{{ t('chat.enhanced_readability') }}</span>
                     <i data-lucide="check" x-show="enhancedReadability" x-cloak></i>

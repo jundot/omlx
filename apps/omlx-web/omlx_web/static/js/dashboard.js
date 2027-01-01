@@ -8632,7 +8632,7 @@
                 const pct = Math.round(task.progress || 0);
                 const dlGB = (task.downloaded_size / (1024 ** 3)).toFixed(1);
                 const totalGB = (task.total_size / (1024 ** 3)).toFixed(1);
-                const base = `${pct}% \u00b7 ${dlGB} GB / ${totalGB} GB` + (task.speed_bps ? ` \u00b7 ${this.formatSpeed(task)}` : '');
+                const base = `${pct}% \u00b7 ${dlGB} GB / ${totalGB} GB` + ` \u00b7 ${this.formatSpeed(task)}`;
                 const eta = this.formatEta(task.eta_seconds);
                 return eta ? `${base} \u00b7 ${eta}` : base;
             },
