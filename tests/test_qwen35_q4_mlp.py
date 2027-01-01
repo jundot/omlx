@@ -19,7 +19,6 @@ from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_p
 
 @pytest.fixture(autouse=True)
 def _fresh_mlp_patch(monkeypatch):
-    # An install keeps its token limits, so drop the one of an earlier file.
     monkeypatch.setattr(q4patch, "_PATCHED", False)
     for cls in (qwen3_5.MLP, Qwen3_5MLP):
         stock = getattr(cls, "_omlx_q4_mlp_original_call", cls.__call__)
