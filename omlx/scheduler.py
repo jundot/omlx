@@ -14320,11 +14320,13 @@ class Scheduler:
         banked = sum(r.num_tokens for r in running if r.batch_uid in generation.uids)
         unbanked = sum(
             r.num_tokens - 1 for r in running if r.batch_uid not in generation.uids
-        ) + sum(
-            _prefill_cache_cells(self._prefill_states[r.request_id])
-            for r in self.prefilling
         )
-        cells = join_growth_cells(
+        prefill_growth = 0
+        for request in self.prefilling:
+            held = _prefill_cache_cells(self._prefill_states[request.request_id])
+            unbanked += held
+            prefill_growth += max(0, request.num_tokens - held)
+        bank_growth = join_growth_cells(
             _iter_leaf_caches(generation.prompt_cache),
             lengths,
             prompt_tokens,
@@ -14332,6 +14334,7 @@ class Scheduler:
             unbanked_cells=unbanked,
         )
         # Batch padding does not grow a sliding-window layer past its window.
+        cells = max(prefill_growth, bank_growth)
         return int(self.memory_monitor.estimate_prompt_kv_bytes(cells, chunk_tokens=1))
 
     def _admission_estimate(

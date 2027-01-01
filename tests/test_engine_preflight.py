@@ -1377,3 +1377,55 @@ def test_join_width_waits_for_an_unallocated_packed_prefill(monkeypatch):
     assert scheduler._schedule_waiting() == ([], [])
     assert list(scheduler.prefilling) == [second]
     assert list(scheduler.waiting) == []
+
+
+@pytest.mark.parametrize(
+    ("allocated", "waits"),
+    [(0, True), (10_240, True), (40_192, False)],
+    ids=["cold", "partial", "fully-allocated"],
+)
+def test_join_width_prices_inflight_prefill_with_spare_rows(monkeypatch, allocated, waits):
+    bank = _decoding_bank(40_000, 40_000, 40_000, 40_000)
+    bank.filter(mx.array([0]))
+    scheduler = _join_scheduler(monkeypatch, bank=bank, running=40_000, incoming=20_000)
+    scheduler.config.chunked_prefill = True
+    scheduler.config.prefill_step_size = 256
+    scheduler._decode_fairness = False
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._packed_min_row_tokens = 1
+    cell_bytes = scheduler.memory_monitor.estimate_prompt_kv_bytes(1)
+    bank_cells = bank._keys.shape[0] * bank._keys.shape[2]
+    active_cells = bank_cells
+    scheduler._memory_hard_limit_bytes = int((bank_cells + allocated + 50_000) * cell_bytes)
+    monkeypatch.setattr(
+        scheduler_mod.mx, "get_active_memory", lambda: int(active_cells * cell_bytes)
+    )
+    monkeypatch.setattr(scheduler_mod, "make_prompt_cache", lambda model: [KVCache()])
+    monkeypatch.setattr(
+        scheduler, "_admission_transient_bound", lambda *args, **kwargs: 1_000 * cell_bytes
+    )
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: True)
+    first = _add(scheduler, "first", 40_000)
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [first]
+
+    if allocated:
+        state = scheduler._prefill_states["first"]
+        cache = state.cache[0]
+        cache.keys = cache.values = mx.zeros((1, 1, allocated, 1))
+        cache.offset = state.tokens_processed = 256
+        state.tokens_remaining = state.tokens_remaining[:, 256:]
+    active_cells += allocated
+    second = _add(scheduler, "second", 20_000)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == ([first] if waits else [first, second])
+    assert list(scheduler.waiting) == ([second] if waits else [])
+
+    if waits:
+        scheduler.abort_request("first")
+        scheduler._process_pending_aborts()
+        active_cells = bank_cells
+        assert scheduler._schedule_waiting() == ([], [])
+        assert list(scheduler.prefilling) == [second]
+        assert list(scheduler.waiting) == []
