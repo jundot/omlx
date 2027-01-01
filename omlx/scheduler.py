@@ -793,11 +793,15 @@ def _run_ssd_prefetch_subprocess(
     the prefix restore hits it at memory speed. Returns (0, 0) when
     cancelled or when the worker fails.
     """
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "omlx.ssd_warm"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-    )
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "omlx.ssd_warm"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+    except OSError as exc:
+        logger.warning("SSD prefetch subprocess failed to start: %s", exc)
+        return 0, 0
     payload = json.dumps(
         {"files": [[str(path), size] for path, size in files]}
     ).encode()
@@ -806,11 +810,13 @@ def _run_ssd_prefetch_subprocess(
         proc.stdin.close()
     except OSError as exc:
         proc.kill()
+        proc.wait()
         logger.warning("SSD prefetch subprocess failed to start: %s", exc)
         return 0, 0
     while True:
         if stop.is_set():
             proc.kill()
+            proc.wait()
             return 0, 0
         if proc.poll() is not None:
             break

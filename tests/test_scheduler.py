@@ -17,8 +17,11 @@ Note: BatchGenerator is mocked; step() coverage is limited to targeted paths.
 
 import concurrent.futures
 import copy
+import errno
 import gc
+import io
 import json
+import logging
 import sys
 import threading
 import weakref
@@ -10305,3 +10308,66 @@ class TestSchedulerAdapterGrouping:
         assert producer.prefix_published_tokens == waiter.cached_tokens == 1024
         assert waiter.output_token_ids == later.output_token_ids == [12, 12]
         assert other.output_token_ids == [14, 14]
+
+
+class TestSsdPrefetchSubprocess:
+    """The prefetch runner reports (0, 0) for every failure instead of raising."""
+
+    class _Proc:
+        def __init__(self, returncode=None, stdout=b""):
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(stdout)
+            self.returncode = returncode
+            self.killed = False
+            self.waited = False
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self):
+            self.waited = True
+            return self.returncode
+
+    def test_spawn_failure_reads_nothing(self, monkeypatch, caplog):
+        def refuse(*args, **kwargs):
+            raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+
+        monkeypatch.setattr(scheduler_module.subprocess, "Popen", refuse)
+        with caplog.at_level(logging.WARNING, logger="omlx.scheduler"):
+            assert (
+                scheduler_module._run_ssd_prefetch_subprocess([], threading.Event())
+                == (0, 0)
+            )
+        assert "SSD prefetch subprocess failed to start" in caplog.text
+
+    def test_cancel_kills_and_reaps_the_worker(self, monkeypatch):
+        proc = self._Proc()
+        monkeypatch.setattr(scheduler_module.subprocess, "Popen", lambda *a, **k: proc)
+        stop = threading.Event()
+        stop.set()
+        assert scheduler_module._run_ssd_prefetch_subprocess([], stop) == (0, 0)
+        assert (proc.killed, proc.waited) == (True, True)
+
+    @pytest.mark.parametrize(
+        "returncode, stdout",
+        [(1, b""), (0, b"not json"), (0, b'{"files": "one"}')],
+    )
+    def test_failed_worker_reads_nothing(self, monkeypatch, returncode, stdout):
+        proc = self._Proc(returncode=returncode, stdout=stdout)
+        monkeypatch.setattr(scheduler_module.subprocess, "Popen", lambda *a, **k: proc)
+        assert scheduler_module._run_ssd_prefetch_subprocess([], threading.Event()) == (
+            0,
+            0,
+        )
+
+    def test_worker_counts_are_returned(self, monkeypatch):
+        proc = self._Proc(returncode=0, stdout=b'{"files": 3, "bytes": 512}')
+        monkeypatch.setattr(scheduler_module.subprocess, "Popen", lambda *a, **k: proc)
+        assert scheduler_module._run_ssd_prefetch_subprocess([], threading.Event()) == (
+            3,
+            512,
+        )
