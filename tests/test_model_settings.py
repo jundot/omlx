@@ -685,6 +685,24 @@ class TestModelSettingsManager:
             assert loaded.forced_ct_kwargs == ["enable_thinking"]
             assert loaded.chat_template_kwargs == {"enable_thinking": False}
 
+    def test_get_settings_does_not_share_mutable_fields(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "test-model",
+            ModelSettings(
+                chat_template_kwargs={"nested": {"flag": True}},
+                forced_ct_kwargs=["enable_thinking"],
+            ),
+        )
+
+        returned = manager.get_settings("test-model")
+        returned.chat_template_kwargs["nested"]["flag"] = False
+        returned.forced_ct_kwargs.append("other")
+
+        stored = manager.get_settings("test-model")
+        assert stored.chat_template_kwargs == {"nested": {"flag": True}}
+        assert stored.forced_ct_kwargs == ["enable_thinking"]
+
     def test_model_alias_persist(self):
         """Test model_alias survives save/load cycle."""
         with tempfile.TemporaryDirectory() as tmpdir:
