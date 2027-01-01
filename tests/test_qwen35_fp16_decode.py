@@ -7,6 +7,7 @@ import copy
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen3_5 import language
@@ -14,6 +15,7 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 
 from omlx.patches import qwen35_gdn_prework as prework
+from tests.test_qwen4_hc_fused import _trellis_linear
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -172,6 +174,24 @@ def test_decode_matches_stock_over_prefill_decode_and_restored_cache(
     expected = stock(module, inputs, cache=expected_cache)
     _assert_equal((actual, *restored.state), (expected, *expected_cache.state))
     assert len(calls) == 7
+
+
+def test_trellis_prefill_matches_stock_across_chunks_and_decode(monkeypatch):
+    mx.random.seed(71)
+    module = _module(mx.bfloat16, 1024, 8, 16)
+    module.in_proj_qkv = _trellis_linear(
+        np.random.default_rng(71), module.conv_dim, 1024
+    )
+    stock = type(module).__call__
+    expected_cache, actual_cache = ArraysCache(2), ArraysCache(2)
+    assert prework.apply_qwen35_gdn_prework_patch()
+    calls = _record_kernel(monkeypatch)
+    for length in (256, 265, 1):
+        x = mx.random.normal((1, length, 1024)).astype(mx.bfloat16)
+        expected = stock(module, x, cache=expected_cache)
+        actual = module(x, cache=actual_cache)
+        _assert_equal((actual, *actual_cache.state), (expected, *expected_cache.state))
+    assert calls == [((1, n, module.conv_dim), mx.bfloat16) for n in (256, 265, 1)]
 
 
 @pytest.mark.parametrize(
