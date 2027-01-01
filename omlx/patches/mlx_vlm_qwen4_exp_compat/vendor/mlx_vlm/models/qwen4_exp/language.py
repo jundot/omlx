@@ -679,6 +679,10 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def merge(cls, caches):
         return BatchQSAKVCache.merge(caches)
 
+    @staticmethod
+    def unpadded_rows(rows, width):
+        return rows <= qsa_verify._MAX_SEPARATE_ROWS and _separate_kv_width(width)
+
     def _kv_bytes_per_token(self) -> int:
         return (self.keys.nbytes + self.values.nbytes) // max(1, self.keys.shape[2])
 
