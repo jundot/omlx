@@ -2998,7 +2998,8 @@ class _DepthController:
     parks at 0 when every speculative depth loses and re-enters through
     the existing bidirectional probes. ``t[0]`` gets its first real
     measurement from the warmup sweep (which ends with one depth-0
-    cycle) and stays fresh via parked cycles and the staleness explorer.
+    cycle) and stays fresh via parked cycles and the staleness explorer;
+    before a hand-off it is the median of ``EXIT_BASELINE`` new plain steps.
     Parking alone is not enough on fast backbones — a parked cycle still
     pays the MTP loop's synchronous host round-trip that the standard
     decoder pipelines away — so a sustained park hands the sequence back
@@ -3034,8 +3035,8 @@ class _DepthController:
     # the loop's synchronous host round-trip that the standard decoder
     # pipelines away. Speculation that cannot beat this taxed baseline by
     # EXIT_MARGIN is losing to the real standard step; after EXIT_STREAK
-    # consecutive losing decisions the sequence leaves the MTP path
-    # entirely (_park_mtp_to_standard). EXIT_MARGIN is only the
+    # losing decisions that new plain steps confirm, the sequence leaves the
+    # MTP path entirely (_park_mtp_to_standard). EXIT_MARGIN is only the
     # pre-measurement fallback (like MARGINAL_MS): each hand-off measures
     # the actual standard-step rate right after it and stores the real
     # loop tax on the model instance, which seeds later controllers via
@@ -3052,8 +3053,11 @@ class _DepthController:
     # depth 1 beats the plain step). 16 cycles let the acceptance EMA
     # (ALPHA 0.08) climb back from a dip; in simulation 8 cycles still
     # parked ~40% of stale dips, 16 parks ~6%, and truly losing content
-    # exits by cycle ~37 (24 before this gate).
+    # exits by cycle ~37 (24 before this gate), plus ``EXIT_BASELINE``.
     EXIT_CONFIRM = 16
+    # New plain steps before a hand-off: a GPU clock that fell since the last
+    # one makes every speculative depth look slow. The median rides out spikes.
+    EXIT_BASELINE = 6
 
     def __init__(
         self,
@@ -3080,6 +3084,8 @@ class _DepthController:
         self.probe_left = 0
         self.exit_streak = 0
         self._streak_spec = 0  # speculative cycles in the current losing streak
+        # The last plain steps measured for this streak.
+        self._baseline: deque[float] = deque(maxlen=self.EXIT_BASELINE)
         self._ms_probe = 0.0  # wall-time since any probe burst
         self._ms_explore = 0.0  # wall-time since a staleness-exploration burst
         # Measure each depth once (max..1), then the depth-0 plain step
@@ -3129,6 +3135,9 @@ class _DepthController:
         cycle_ms = max(0.0, float(cycle_ms))
         if time_sample:
             self._update_time(used, cycle_ms)
+            if used == 0 and self._confirmed_spec():
+                self._baseline.append(cycle_ms)
+                self.t[0] = median(self._baseline)
         for d in list(self.t_age):
             self.t_age[d] += cycle_ms
         if time_sample:
@@ -3140,9 +3149,10 @@ class _DepthController:
             self.exit_streak += 1
             if used > 0 and time_sample:
                 self._streak_spec += 1
-        else:
+        elif not self._baseline or len(self._baseline) >= self.EXIT_BASELINE:
             self.exit_streak = 0
             self._streak_spec = 0
+            self._baseline.clear()
 
         # Warmup sweep: keep walking max..1 until every depth is measured once.
         if self._warmup:
@@ -3167,6 +3177,9 @@ class _DepthController:
             self.cur = max(range(1, self.max_depth + 1), key=self._score)
             self.probe_left = self.EXIT_CONFIRM - self._streak_spec
             self._ms_probe = 0.0
+            return
+        if self._confirmed_spec() and len(self._baseline) < self.EXIT_BASELINE:
+            self.cur = 0
             return
 
         # Finishing a probe burst.
@@ -3287,14 +3300,18 @@ class _DepthController:
         best = max(self._score(d) for d in range(1, self.max_depth + 1))
         return best < base * self.EXIT_MARGIN
 
-    def should_exit(self) -> bool:
-        """Sustained losing speculation: hand the sequence back to the
-        standard decoder. The streak must include EXIT_CONFIRM speculative
-        cycles, so the verdict is not just the estimate that led to depth 0."""
+    def _confirmed_spec(self) -> bool:
         return (
             self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec >= self.EXIT_CONFIRM
         )
+
+    def should_exit(self) -> bool:
+        """Sustained losing speculation: hand the sequence back to the
+        standard decoder. The streak must include EXIT_CONFIRM speculative
+        cycles and then EXIT_BASELINE plain ones, so the verdict is not just
+        the estimate that led to depth 0 and compares costs of the same time."""
+        return self._confirmed_spec() and len(self._baseline) >= self.EXIT_BASELINE
 
     def describe(self) -> str:
         """Compact state for debug logs: costs, acceptance and scores."""
@@ -3438,9 +3455,23 @@ def _make_depth_sizer(gen_batch, drafter, depth: int):
     return sizer if _live_window_ready(gen_batch) else None
 
 
+def _plain_step_is_due(state) -> bool:
+    controller = state.controller
+    return (
+        controller is not None
+        and controller.cur == 0
+        and controller.exit_streak >= controller.EXIT_STREAK
+    )
+
+
 def _clips_next_block(state) -> bool:
     sizer = state.depth_sizer
-    return sizer is not None and sizer.reads and state.verifies_alone
+    return (
+        sizer is not None
+        and sizer.reads
+        and state.verifies_alone
+        and not _plain_step_is_due(state)
+    )
 
 
 def _next_draft_depth(state) -> int:
@@ -4772,7 +4803,11 @@ def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
     width = int(state.drafts.shape[0])
     conf = None
     reading = getattr(sizer, "reading", None)
-    if not (state.copy_drafts or sync is not None or width < 2) and state.verifies_alone:
+    if (
+        not (state.copy_drafts or sync is not None or width < 2)
+        and state.verifies_alone
+        and not _plain_step_is_due(state)
+    ):
         if reading is not None and not reading(width):
             if not sizer.whole_block():
                 state.earlier_conf = None
