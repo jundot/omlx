@@ -2415,6 +2415,29 @@ class TestStepBurst:
             engine.close()
 
     @pytest.mark.asyncio
+    async def test_metal_allocation_refusal_leaves_buffer_cache_alone(
+        self, mock_model, mock_tokenizer, monkeypatch
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=1)
+        engine._output_collectors["a"] = RequestOutputCollector()
+        message = "[metal::malloc] Resource limit (499000) exceeded."
+        clear_cache = MagicMock()
+        monkeypatch.setattr(engine_core.mx, "clear_cache", clear_cache)
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=RuntimeError(message))
+            engine.scheduler.has_requests = lambda: engine.scheduler.step.call_count < 1
+            engine.scheduler.fail_all_requests = MagicMock(return_value=["a"])
+            await engine.start()
+            with pytest.raises(DecodeMemoryExceededError):
+                async for _ in engine.stream_outputs("a", timeout=3.0):
+                    pass
+            clear_cache.assert_not_called()
+        finally:
+            await engine.stop()
+            engine.close()
+
+    @pytest.mark.asyncio
     async def test_metal_allocation_refusal_keeps_unstarted_requests(
         self, mock_model, mock_tokenizer
     ):

@@ -1243,19 +1243,6 @@ class EngineCore:
                     yield output
 
                     if output.error:
-                        # A fork-side addition on top of #6937: clear the Metal
-                        # cache before the typed error path, so later requests
-                        # do not hit the same allocation refusal.
-                        if "Resource limit" in output.error and "metal::malloc" in output.error:
-                            logger.warning(
-                                f"Metal resource limit exceeded during streaming, "
-                                f"clearing cache and aborting stream..."
-                            )
-                            try:
-                                mx.synchronize()
-                                mx.clear_cache()
-                            except Exception as e:
-                                logger.warning(f"Cache clear failed: {e}")
                         _raise_request_output_error(output)
 
                     if output.finished:
@@ -1289,83 +1276,61 @@ class EngineCore:
         Returns:
             Final RequestOutput with complete text
         """
-        max_retries = 2
-        retry_count = 0
+        request_id = await self.add_request(
+            prompt=prompt,
+            sampling_params=sampling_params,
+            request_id=request_id,
+            **kwargs,
+        )
 
-        while retry_count < max_retries:
-            request_id = await self.add_request(
-                prompt=prompt,
-                sampling_params=sampling_params,
-                request_id=request_id,
-                **kwargs,
-            )
+        # Wait for completion using event instead of streaming
+        # This avoids the waiting_consumer tracking overhead
+        event = self._finished_events.get(request_id)
+        if event is None:
+            raise RuntimeError(f"No event for request {request_id}")
 
-            # Wait for completion using event instead of streaming
-            # This avoids the waiting_consumer tracking overhead
-            event = self._finished_events.get(request_id)
-            if event is None:
-                raise RuntimeError(f"No event for request {request_id}")
+        # Capture the collector reference BEFORE awaiting, mirroring
+        # stream_outputs(): the orphan reaper is pop-only and may drop the dict
+        # entry once the request is finished, but a held reference still drains.
+        # Re-fetching after the await would race the reaper if this coroutine is
+        # starved past the grace window under heavy load (#1154).
+        collector = self._output_collectors.get(request_id)
+        if collector is None:
+            raise RuntimeError(f"No collector for request {request_id}")
 
-            # Capture the collector reference BEFORE awaiting, mirroring
-            # stream_outputs(): the orphan reaper is pop-only and may drop the
-            # dict entry once the request is finished, but a held reference
-            # still drains. Re-fetching after the await would race the reaper
-            # if this coroutine is starved past the grace window under heavy
-            # load (#1154).
-            collector = self._output_collectors.get(request_id)
-            if collector is None:
-                raise RuntimeError(f"No collector for request {request_id}")
-
-            try:
-                # Wait for the request to finish
-                await event.wait()
-            except asyncio.CancelledError:
-                # Client disconnected or task was cancelled - abort the request
-                # to free scheduler/GPU resources (prevents orphaned requests)
-                logger.info(f"Request {request_id} cancelled, aborting")
-                await self.abort_request(request_id)
-                self._cleanup_request(request_id)
-                raise
-
-            # Drain all outputs and get the last one (using the captured reference)
-            final_output = None
-            first_token_at = None
-            while True:
-                output = collector.get_nowait()
-                if output is None:
-                    break
-                if first_token_at is None and output.generated_at is not None:
-                    first_token_at = output.generated_at
-                final_output = output
-
-            # Cleanup
+        try:
+            # Wait for the request to finish
+            await event.wait()
+        except asyncio.CancelledError:
+            # Client disconnected or task was cancelled - abort the request
+            # to free scheduler/GPU resources (prevents orphaned requests)
+            logger.info(f"Request {request_id} cancelled, aborting")
+            await self.abort_request(request_id)
             self._cleanup_request(request_id)
+            raise
 
-            if final_output is None:
-                raise RuntimeError(f"No output for request {request_id}")
+        # Drain all outputs and get the last one (using the captured reference)
+        final_output = None
+        first_token_at = None
+        while True:
+            output = collector.get_nowait()
+            if output is None:
+                break
+            if first_token_at is None and output.generated_at is not None:
+                first_token_at = output.generated_at
+            final_output = output
 
-            if final_output.error:
-                # Check if this is a Metal resource limit error
-                if "Resource limit" in final_output.error and "metal::malloc" in final_output.error:
-                    retry_count += 1
-                    if retry_count < max_retries:
-                        logger.warning(
-                            f"Metal resource limit exceeded (attempt {retry_count}/{max_retries}), "
-                            f"clearing cache and retrying..."
-                        )
-                        # Force clear Metal cache and retry
-                        try:
-                            mx.synchronize()
-                            mx.clear_cache()
-                        except Exception as e:
-                            logger.warning(f"Cache clear failed: {e}")
-                        # Small delay to allow Metal to release resources
-                        await asyncio.sleep(0.1)
-                        continue
-                _raise_request_output_error(final_output)
+        # Cleanup
+        self._cleanup_request(request_id)
 
-            final_output.first_token_at = first_token_at
-            return final_output
+        if final_output is None:
+            raise RuntimeError(f"No output for request {request_id}")
+
+        if final_output.error:
+            _raise_request_output_error(final_output)
+
+        final_output.first_token_at = first_token_at
+        return final_output
 
     def generate_batch_sync(
         self,
