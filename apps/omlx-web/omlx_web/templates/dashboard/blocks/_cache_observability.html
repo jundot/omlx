@@ -125,14 +125,14 @@
 
         <!-- Hot cache per model (per_model mode only) -->
         <div x-show="modelHotCacheRows.length > 0" x-cloak
-             class="border border-neutral-200 rounded-lg divide-y divide-neutral-200 text-xs sm:grid sm:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto]">
+             class="border border-neutral-200 rounded-lg text-xs sm:grid sm:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto]">
             <template x-for="m in modelHotCacheRows" :key="m.id">
-                <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 sm:grid sm:grid-cols-subgrid sm:col-span-full">
-                    <div class="flex items-center gap-1.5 min-w-0 flex-1 basis-40">
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 border-b border-neutral-200 last:border-b-0 sm:grid sm:grid-cols-subgrid sm:col-span-full">
+                    <div class="flex items-center gap-1.5 min-w-0 flex-1 order-first sm:order-none">
                         <span class="font-medium text-neutral-900 truncate" :title="m.id" x-text="m.id"></span>
                         <span x-show="m.state === 'kept'" class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">{{ t('status.runtime_cache.kept_badge') }}</span>
                     </div>
-                    <div class="meter h-2 w-20 shrink-0">
+                    <div class="meter h-2 w-full sm:w-20 shrink-0">
                         <div class="meter__fill bg-amber-400"
                              :style="'width: ' + hotCachePercentOf(m) + '%'"></div>
                     </div>
@@ -143,7 +143,7 @@
                     <button :class="confirmClearHotCacheModel === m.id && 'hidden sm:block sm:invisible'"
                             x-show="m.hot_cache_entries > 0"
                             @click="confirmClearHotCacheModel = m.id"
-                            class="icon-btn icon-btn--sm icon-btn--danger ml-auto"
+                            class="icon-btn icon-btn--sm icon-btn--danger order-first sm:order-none"
                             data-tip="{{ t('status.runtime_cache.clear_memory_tooltip') }}" aria-label="{{ t('status.runtime_cache.clear_memory_tooltip') }}">
                         <i data-lucide="trash-2"></i>
                     </button>
