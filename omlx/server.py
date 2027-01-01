@@ -9540,6 +9540,44 @@ def _reject_responses_file_parts(request: ResponsesRequest) -> None:
                 )
 
 
+def _reject_responses_media_parts(request: ResponsesRequest) -> None:
+    # The Responses input conversion only handles text parts and input_image
+    # parts, so audio, video and chat-style image parts are dropped silently.
+    # Reject them at the request boundary instead.
+    items = request.input if isinstance(request.input, list) else []
+    for i, item in enumerate(items):
+        content = item.content
+        if not isinstance(content, list):
+            continue
+        for j, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if part_type not in (
+                "input_audio",
+                "audio",
+                "video_url",
+                "input_video",
+                "video",
+                "image_url",
+                "image",
+            ):
+                continue
+            field = f"input[{i}].content[{j}]"
+            if part_type in ("image_url", "image"):
+                raise InvalidRequestError(
+                    f"Invalid content part in '{field}': chat-style image parts "
+                    "are not supported by /v1/responses; use an 'input_image' "
+                    "part with a base64 data URI",
+                    field=field,
+                )
+            raise InvalidRequestError(
+                f"Invalid content part in '{field}': {part_type} parts are not "
+                "supported by /v1/responses; use /v1/chat/completions",
+                field=field,
+            )
+
+
 @app.post("/v1/responses")
 async def create_response(
     request: ResponsesRequest,
@@ -9555,6 +9593,7 @@ async def create_response(
         )
 
     _reject_responses_file_parts(request)
+    _reject_responses_media_parts(request)
 
     logger.debug(
         f"Responses API request: model={request.model}, stream={request.stream}"
