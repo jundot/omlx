@@ -663,6 +663,58 @@ class TestCaptureFold:
             assert mx.array_equal(k, rk).item() and mx.array_equal(v, rv).item()
         prompt_priming.drop_ctx(model)
 
+    def test_reply_end_history_binds_without_a_stored_snapshot(self, strict_model):
+        model = strict_model
+        end, head_len = 15, 14
+        timeline = _tokens(end + 3, seed=70)
+        sidecar = _MemoryMtpPrefixCache(block_size=8)
+        prompt_priming.prepare_prefix_context(
+            model,
+            request_id="turn1",
+            prompt_tokens=timeline[:13].tolist(),
+            cached_tokens=0,
+            prefix_cache=sidecar,
+        )
+        plan = prompt_priming._find_plan(model)
+        mx.random.seed(71)
+        hidden = mx.random.normal((1, head_len + 1, TINY_CONFIG["hidden_size"]))
+        head = model.make_mtp_cache()
+        model.mtp_forward(hidden[:, :-1], timeline[None, 1:end], head, logits_keep=1)
+        expected = [(k + 0, v + 0) for k, v in _kv_entries(head)]
+        seam = timeline[None, end : end + 1]
+        model.mtp_forward(hidden[:, -1:], seam, head, logits_keep=1)
+
+        prompt_priming.keep_reply_end(model, plan, end, head, hidden[:, -1:], head_len)
+        prompt_priming.release_request(model, "turn1")
+        assert prompt_priming.take_reply_end(model, "turn1") is None
+        prompt_priming.keep_reply_end(model, plan, end, head, hidden[:, -1:], head_len)
+        kept = prompt_priming.take_reply_end(model, "turn1")
+        assert prompt_priming.take_reply_end(model, "turn1") is None
+        assert (kept.mtp_cache[0].offset, head[0].offset) == (head_len, head_len + 1)
+
+        for request_id, cached, restored in (
+            ("early", end - 1, False),
+            ("turn2", end, True),
+        ):
+            assert (
+                prompt_priming.prepare_prefix_context(
+                    model,
+                    request_id=request_id,
+                    prompt_tokens=timeline.tolist(),
+                    cached_tokens=cached,
+                    prefix_cache=sidecar,
+                    snapshot=kept,
+                )
+                is restored
+            )
+        warm = prompt_priming._find_ctx(model)
+        assert warm.folded == head_len and warm.expected_offset == end
+        assert mx.array_equal(warm.pending_hidden, hidden[:, -1:]).item()
+        assert sidecar.snapshots == {}
+        for (k, v), (rk, rv) in zip(_kv_entries(warm.mtp_cache), expected):
+            assert mx.array_equal(k, rk).item() and mx.array_equal(v, rv).item()
+        prompt_priming.drop_ctx(model)
+
 
 class TestCaptureSkips:
     def test_suppress_capture(self, model):

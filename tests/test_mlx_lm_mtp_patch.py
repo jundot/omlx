@@ -136,6 +136,7 @@ class TestMtpBoundaryCommit:
         commit_align=4,
         copied=False,
         kept=None,
+        max_tokens=1000,
     ):
         import mlx.core as mx
 
@@ -204,7 +205,7 @@ class TestMtpBoundaryCommit:
             fallback_sampler=greedy,
             logits_processors=[],
             _token_context=[],
-            max_tokens=[1000],
+            max_tokens=[max_tokens],
             _num_tokens=[0],
             _matchers=[SimpleNamespace(advance=lambda token: False)],
         )
@@ -396,6 +397,25 @@ class TestMtpBoundaryCommit:
             monkeypatch.setattr(bg, "_queue_lazy_cycle", lambda *_: cycle)
         self._run_full_accept_cycle(monkeypatch, emitted=3, drafts=1)
         assert calls == [("plan", [0, 1, 2, 1], 4, (1, 1, 8), 3)]
+
+    @pytest.mark.parametrize("max_tokens, kept", [(3, True), (4, False)])
+    def test_last_cycle_keeps_head_history_at_the_reply_end(
+        self, monkeypatch, max_tokens, kept
+    ):
+        head = KVCache()
+        head.update_and_fetch(mx.zeros((1, 1, 6, 1)), mx.zeros((1, 1, 6, 1)))
+        self._record_boundary_history(monkeypatch, 5, head)
+        calls = []
+
+        def keep(_model, plan, boundary, mtp_cache, pending, head_len):
+            held = mtp_cache[0] is head
+            calls.append((plan, boundary, held, pending.shape, head_len))
+
+        monkeypatch.setattr(bg._prompt_priming, "keep_reply_end", keep)
+        self._run_full_accept_cycle(
+            monkeypatch, emitted=2, drafts=2, commit_align=0, max_tokens=max_tokens
+        )
+        assert calls == ([("plan", 4, True, (1, 1, 8), 4)] if kept else [])
 
     def test_accepted_drafts_report_target_rows(self, monkeypatch):
         _, state, _ = self._run_full_accept_cycle(monkeypatch, emitted=2, drafts=2)

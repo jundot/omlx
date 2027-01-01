@@ -5946,6 +5946,7 @@ def _run_verify_cycle_chain(
         m, emit_last_id, seed = sync.share_cycle_result(m, emit_last_id)
         # Every branch above emits from row m.
         emit_last_lp = combined_lp[m]
+    ends_reply = m == limit
 
     # Rewind budget-capable processors to the last emitted position.
     # Rows 0..m produced the m+1 emitted tokens (m accepted drafts + the
@@ -6063,6 +6064,15 @@ def _run_verify_cycle_chain(
                 depth=0 if copied else None,
                 prepared_block=prepared_block if m == m_gpu and not copied else None,
             )
+            if ends_reply and state.history_target is not None and not state.head_clone:
+                _prompt_priming.keep_reply_end(
+                    gen_batch.model,
+                    state.history_target,
+                    len(gen_batch.tokens[0]) + m,
+                    state.mtp_cache,
+                    _head_input(gen_batch.model, hidden_rows[:, m:]),
+                    state.hist_offset - 1,
+                )
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if draft_jobs is None and 0 < to_boundary == m:

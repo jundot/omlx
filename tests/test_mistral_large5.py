@@ -4,7 +4,9 @@ import base64
 import dataclasses
 import errno
 import json
+import logging
 import os
+import re
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -87,6 +89,7 @@ from omlx.patches.moe_expert_offload import (
     estimate_offload_admission_bytes,
     moe_offload_caches,
 )
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, prompt_priming
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import batched_head
 from omlx.patches.mlx_lm_mtp.draft_scan import (
@@ -2815,7 +2818,13 @@ class _SpaceTok:
         return " ".join(str(i) for i in ids)
 
 
-def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: bool):
+def _kept_turn_rig(cache_dir: str) -> tuple[Model, Scheduler]:
+    assert apply_mlx_lm_mtp_patch()
+    mx.random.seed(7)
+    model = Model(_tiny_config(with_vision=False, index_topk=8))
+    model.language_model.attach_mtp()
+    model.language_model.configure_mtp(True)
+    mx.eval(model.parameters())
     sched = Scheduler(
         VLMModelAdapter(model),
         _SpaceTok(),
@@ -2829,6 +2838,11 @@ def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: 
             prefill_step_size=512,
         ),
     )
+    return model, sched
+
+
+def _run_rounds(cache_dir: str, rounds: list[list[int]], *, keep: bool, echo: bool):
+    _, sched = _kept_turn_rig(cache_dir)
     rebuilds = []
     rebuild = sched.block_aware_cache.reconstruct_cache
     sched.block_aware_cache.reconstruct_cache = lambda table, **kw: (
@@ -2863,39 +2877,136 @@ def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: 
             ):
                 sched.step()
             for c, request in zip(group, requests):
-                turns.append((c, request.cached_tokens, list(request.output_token_ids)))
-                prompts[c] += list(request.output_token_ids) + [50 + n, 51, 52, 53]
+                reply = list(request.output_token_ids)
+                turns.append((c, request.cached_tokens, list(reply)))
+                if not echo:
+                    reply[0] ^= 1
+                prompts[c] += reply + [50 + n, 51, 52, 53]
     finally:
         sched.shutdown()
     return turns, rebuilds
 
 
 @pytest.mark.parametrize(
-    ("rounds", "kept_turns"),
+    ("rounds", "echo", "kept_turns", "reply_ends"),
     [
-        ([[0], [0], [0]], 2),
-        ([[0], [0], [1], [0]], 1),
-        ([[0, 1], [0, 1], [1], [1, 0], [0, 1], [1, 0]], None),
+        ([[0], [0], [0]], True, 2, {1: 703}),
+        ([[0], [0], [0]], False, 2, {}),
+        ([[0], [0], [1], [0]], True, 1, {1: 703}),
+        ([[0, 1], [0, 1], [1], [1, 0], [0, 1], [1, 0]], True, None, None),
     ],
 )
 def test_scheduler_hands_a_finished_turn_its_cache_on_the_next_turn(
-    tmp_path, rounds, kept_turns
+    tmp_path, caplog, monkeypatch, rounds, echo, kept_turns, reply_ends
 ) -> None:
-    mx.random.seed(7)
-    model = Model(_tiny_config(with_vision=False, index_topk=8))
-    model.language_model.attach_mtp()
-    model.language_model.configure_mtp(True)
-    mx.eval(model.parameters())
+    caplog.set_level(logging.INFO, logger=mtp_bg.__name__)
+    take_primed = prompt_priming.take_primed
+    heads = []
 
-    from_blocks, block_rebuilds = _run_rounds(
-        model, str(tmp_path / "blocks"), rounds, keep=False
-    )
-    kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
+    def keep_head(*args, **kwargs):
+        primed = take_primed(*args, **kwargs)
+        if primed is not None:
+            heads.append([c.keys[..., : c.offset, :] for c in primed[0]])
+        return primed
+
+    monkeypatch.setattr(prompt_priming, "take_primed", keep_head)
+    arms = []
+    for keep in (False, True):
+        caplog.clear()
+        heads.clear()
+        turns, rebuilds = _run_rounds(
+            str(tmp_path / str(keep)), rounds, keep=keep, echo=echo
+        )
+        primed = [
+            int(count)
+            for record in caplog.records
+            for count in re.findall(r"primed=(\d+)", record.getMessage())
+        ]
+        arms.append((turns, rebuilds, primed, list(heads)))
+    from_blocks, block_rebuilds, block_primed, block_heads = arms[0]
+    kept, kept_rebuilds, kept_primed, kept_heads = arms[1]
 
     assert sum(cached > 0 for _, cached, _ in from_blocks) == len(block_rebuilds)
-    assert kept == from_blocks
     saved = len(block_rebuilds) - len(kept_rebuilds)
     assert saved == kept_turns if kept_turns is not None else saved > 0
+    assert [turn[::2] for turn in kept] == [turn[::2] for turn in from_blocks]
+    stored = [cached for _, cached, _ in from_blocks]
+    restored = [cached for _, cached, _ in kept]
+    if reply_ends is None:
+        # Which turn finishes alone, and so is kept with its reply, varies.
+        replies: dict[int, list[int]] = {}
+        for (c, cached, reply), end in zip(kept, stored):
+            assert cached in (end, end + len(replies.get(c, [])))
+            replies[c] = reply
+        return
+    assert restored == [reply_ends.get(i, end) for i, end in enumerate(stored)]
+    sizes, prompt_sizes = [700, 650], []
+    for c, _, reply in kept:
+        prompt_sizes.append(sizes[c])
+        sizes[c] += len(reply) + 4
+    assert kept_primed == block_primed == prompt_sizes
+    assert len(kept_heads) == len(block_heads) == len(kept)
+    for got, want in zip(kept_heads, block_heads):
+        assert all(mx.allclose(a, b, atol=1e-2).item() for a, b in zip(got, want))
+
+
+def _kept_first_turn(cache_dir: str, prompt: list[int], stop: list[int] | None):
+    model, sched = _kept_turn_rig(cache_dir)
+    first = Request(
+        request_id="first",
+        prompt=" ".join(str(t) for t in prompt),
+        prompt_token_ids=list(prompt),
+        num_prompt_tokens=len(prompt),
+        sampling_params=SamplingParams(
+            max_tokens=9, temperature=0.0, stop_token_ids=stop
+        ),
+    )
+    sched.add_request(first)
+    while not first.is_finished() or sched._pending_async_removes:
+        sched.step()
+    return model, sched, first
+
+
+@pytest.mark.parametrize(
+    ("prompt_size", "stops_at", "stored"),
+    [(700, None, 699), (700, 5, 699), (8185, None, 8192)],
+)
+def test_kept_reply_end_gives_the_logits_of_a_cold_forward(
+    tmp_path, caplog, prompt_size, stops_at, stored
+) -> None:
+    caplog.set_level(logging.INFO, logger="omlx.scheduler")
+    prompt = [10 + (i % 100) for i in range(prompt_size)]
+    stop = None
+    if stops_at is not None:
+        _, sched, first = _kept_first_turn(str(tmp_path / "reply"), prompt, None)
+        sched.shutdown()
+        stop = [first.output_token_ids[stops_at]]
+    model, sched, first = _kept_first_turn(str(tmp_path / "kept"), prompt, stop)
+    try:
+        reply = first.output_token_ids
+        assert len(reply) == (9 if stops_at is None else stops_at)
+        tokens = prompt + reply + [50, 51, 52, 53]
+        # The last token of a reply that ran to its limit is not forwarded.
+        reply_end = len(prompt) + len(reply) - (stops_at is None)
+        assert f"storing {stored}/{len(prompt) + len(reply)} tokens" in caplog.text
+        following = Request(
+            request_id="following",
+            prompt="",
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(max_tokens=1),
+        )
+        lm = model.language_model
+        with mx.stream(sched._stream), prompt_priming.suppress_capture():
+            sched._prepare_prefix_cache_for_request(following)
+            assert following.cached_tokens == reply_end
+            assert prompt_priming.prime_ctx_stats(sched.model) == reply_end - 1
+            warm = lm(mx.array([tokens[reply_end:]]), cache=following.prompt_cache)
+            cold = lm(mx.array([tokens]), cache=lm.make_cache())
+            mx.eval(warm.logits, cold.logits)
+        # One token off would move these logits by about 1.
+        assert mx.allclose(warm.logits[:, -1], cold.logits[:, -1], atol=1e-2).item()
+    finally:
+        sched.shutdown()
 
 
 def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
