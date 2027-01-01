@@ -1429,3 +1429,59 @@ def test_join_width_prices_inflight_prefill_with_spare_rows(monkeypatch, allocat
         assert scheduler._schedule_waiting() == ([], [])
         assert list(scheduler.prefilling) == [second]
         assert list(scheduler.waiting) == []
+
+
+def test_join_width_prices_first_widening_before_other_rows_join(monkeypatch):
+    bank = _decoding_bank(9000, 9000, 9000, 9000)
+    bank.filter(mx.array([0]))
+    scheduler = _join_scheduler(monkeypatch, bank=bank, running=9000, incoming=20_000)
+    scheduler.config.chunked_prefill = True
+    scheduler._decode_fairness = False
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._packed_min_row_tokens = 1
+    cell_bytes = scheduler.memory_monitor.estimate_prompt_kv_bytes(1)
+    active_cells = 40_960
+    scheduler._memory_hard_limit_bytes = int((active_cells + 150_000) * cell_bytes)
+    monkeypatch.setattr(
+        scheduler_mod.mx, "get_active_memory", lambda: int(active_cells * cell_bytes)
+    )
+    monkeypatch.setattr(scheduler_mod, "make_prompt_cache", lambda model: [KVCache()])
+    monkeypatch.setattr(
+        scheduler, "_admission_transient_bound", lambda *args, **kwargs: 1_000 * cell_bytes
+    )
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: True)
+    first = _add(scheduler, "first", 40_000)
+    second = _add(scheduler, "second", 20_000)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [first]
+    assert list(scheduler.waiting) == [second]
+
+    state = scheduler._prefill_states["first"]
+    kv = mx.zeros((1, 1, 39_999, 1))
+    state.cache[0].update_and_fetch(kv, kv)
+    state.tokens_remaining = state.tokens_remaining[:, :0]
+    state.tokens_processed = 39_999
+    scheduled, rejected = [], []
+    scheduler._advance_chunked_prefills(scheduled, rejected)
+    assert (scheduled, rejected) == ([first], [])
+    active_cells += 39_999
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.waiting) == [second]
+
+    bank.extend(_decoding_bank(40_000))
+    generation = scheduler.batch_generator._generation_batch
+    generation.uids.append(first.batch_uid)
+    active_cells = bank._keys.shape[0] * bank._keys.shape[2]
+    assert active_cells == 180_224
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.waiting) == [second]
+
+    scheduler.abort_request("first")
+    scheduler._process_pending_aborts()
+    bank.filter(mx.array([0]))
+    generation.uids.remove(first.batch_uid)
+    active_cells = bank._keys.shape[0] * bank._keys.shape[2]
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [second]
+    assert list(scheduler.waiting) == []

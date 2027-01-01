@@ -93,16 +93,18 @@ def join_growth_cells(
     joining: int,
     *,
     banked_cells: int,
-    unbanked_cells: int,
+    pending_rows: list[tuple[int, int]],
 ) -> int:
-    """Return the KV cells a ``joining``-token row adds to the batch beyond its own.
+    """Return additional KV cells beyond the joining row's own prefill.
 
-    ``caches`` are the decoding batch's layer caches and ``lengths`` the token
-    projected token counts of the admitted rows. Only resident cells are
-    credited: the decoding bank's capacity (or ``banked_cells`` without a
-    managed bank), plus ``unbanked_cells`` held outside that bank.
+    ``lengths`` projects the admitted rows' widths. Each ``pending_rows``
+    entry gives the projected width and held cells of a row outside the
+    decoding bank.
     """
     rows, width = len(lengths) + 1, max(joining, *lengths)
+    unbanked_cells = sum(held for _, held in pending_rows)
+    prefill_growth = sum(max(0, length - held) for length, held in pending_rows)
+    growth = prefill_growth
     bank = next(
         (
             c
@@ -115,11 +117,16 @@ def join_growth_cells(
         bank_rows, capacity = bank._keys.shape[0], bank._keys.shape[2]
         width = max(width, bank._logical_width())
         if rows <= bank_rows and width <= capacity:
-            return 0
+            return growth
+        if width > capacity and bank._rows is not None:
+            for length, held in (*pending_rows, (joining, joining)):
+                if length > capacity:
+                    widened = bank_rows * (_join_capacity(length, bank.step) - capacity)
+                    growth = max(growth, widened + prefill_growth - max(length, held))
         rows = max(rows, bank_rows)
         banked_cells = bank_rows * capacity
     cells = rows * _join_capacity(width, LMBatchKVCache.step)
-    return max(0, cells - banked_cells - unbanked_cells - joining)
+    return max(growth, cells - banked_cells - unbanked_cells - joining)
 
 
 class _CapacityMethods:

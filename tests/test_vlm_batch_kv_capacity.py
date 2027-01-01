@@ -545,7 +545,7 @@ def test_join_growth_cells_match_the_bank_extend_allocates(lengths, joining):
     bank = make(lm_cache, lengths)
     before = bank._keys.shape[0] * bank._keys.shape[2]
     cells = capacity.join_growth_cells(
-        [bank], lengths, joining, banked_cells=sum(lengths), unbanked_cells=0
+        [bank], lengths, joining, banked_cells=sum(lengths), pending_rows=[]
     )
 
     bank.extend(make(lm_cache, [joining]))
