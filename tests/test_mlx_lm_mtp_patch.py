@@ -3989,6 +3989,68 @@ class RightThenWrongDrafts(WrongDrafts):
     first_draft_right = True
 
 
+class HeadHistoryModel(WrongDrafts):
+    def make_mtp_cache(self):
+        return [KVCache()]
+
+    def __call__(self, inputs, cache=None, return_hidden=False, n_confirmed=0):
+        result = super().__call__(inputs, cache, return_hidden, n_confirmed)
+        if not return_hidden:
+            hidden = inputs[..., None].astype(mx.float32)
+            bg._prompt_priming.maybe_capture(self, inputs, hidden, cache)
+        return result
+
+    def mtp_forward(self, hidden, tokens, cache, return_hidden=False, **kwargs):
+        cache[0].update_and_fetch(
+            tokens[:, None, :, None].astype(mx.float32), hidden[:, None]
+        )
+        return super().mtp_forward(hidden, tokens, cache, return_hidden, **kwargs)
+
+
+@pytest.mark.parametrize("queued", [0, 1])
+def test_late_join_keeps_the_head_history_and_snapshot_plan(monkeypatch, queued):
+    model = HeadHistoryModel()
+    model.first_draft_right = bool(queued)
+    plan = bg._prompt_priming._PrimePlan("first", (1, 2, 3), 8, object())
+    handoff = bg._handoff_mtp_for_late_join
+    prepare = bg._prepare_mtp_batch_state_for_next
+    queues, resumed = [], []
+
+    def planned_handoff(batch, state):
+        state.history_target = plan
+        queues.append(len(state.queue))
+        return handoff(batch, state)
+
+    def observed_prepare(batch):
+        batch_state = prepare(batch)
+        if batch_state is not None and not resumed:
+            state = batch_state.states[0]
+            tokens = batch.tokens[0] + [entry[0] for entry in state.queue]
+            head = state.mtp_cache[0]
+            pairs = [
+                rows[0, 0, : state.hist_offset, 0].tolist()
+                for rows in (head.values, head.keys)
+            ]
+            resumed.append((tokens, pairs, state.history_target))
+        return batch_state
+
+    monkeypatch.setattr(bg, "_handoff_mtp_for_late_join", planned_handoff)
+    monkeypatch.setattr(bg, "_prepare_mtp_batch_state_for_next", observed_prepare)
+    output, _ = generate(
+        model,
+        [[1, 2, 3], [10, 11, 12]],
+        [24, 20],
+        late_join=True,
+        join_step=4 + queued,
+    )
+    assert queues == [queued]
+    ((tokens, pairs, target),) = resumed
+    assert pairs == [tokens[:-1], tokens[1:]]
+    assert target is plan
+    assert output[0] == list(range(4, 28))
+    assert output[1] == list(range(13, 33))
+
+
 GRAMMAR_KINDS = ["stand-in", "xgrammar"]
 
 

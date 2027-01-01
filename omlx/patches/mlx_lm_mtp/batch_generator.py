@@ -1538,6 +1538,7 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
     states = dict(batch_state.states) if batch_state is not None else {}
 
     shared = _initial_batch_forward(gen_batch) if not states else None
+    primed = []
     for idx, uid in enumerate(gen_batch.uids):
         if uid in states:
             continue
@@ -1566,6 +1567,7 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
             _drop_mtp_batch_state(gen_batch, "batch-post-init-invalid")
             return None
         states[uid] = state
+        primed.append(f"uid={uid} primed={max(0, int(state.hist_offset) - 1)}")
         if shared is None:
             replacements[idx] = row.prompt_cache
         token_context_updates[idx] = row._token_context[0]
@@ -1580,8 +1582,9 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
         # A singleton timing decision does not describe shared verification.
         del gen_batch._omlx_mtp_park_state
     logger.info(
-        "Lightning MTP batch activated for %d sequences",
+        "Lightning MTP batch activated for %d sequences (%s)",
         len(gen_batch.uids),
+        ", ".join(primed),
     )
     return batch_state
 
@@ -4467,14 +4470,42 @@ def _feed_batch_mains_to_standard(gen_batch: Any, batch_state: _MtpBatchState) -
     return True
 
 
+def _retain_head_for_handoff(
+    gen_batch: Any,
+    state: _MtpState,
+    fed_hidden: Any = None,
+    fail_closed: bool = False,
+) -> None:
+    if not (
+        state.chain
+        and state.head_history_primed
+        and _dspark_host(gen_batch.model) is None
+    ):
+        return
+    if not state.head_clone:
+        _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+    pending = None
+    if fed_hidden is not None:
+        pending = _head_input(gen_batch.model, fed_hidden[:, -1:])
+    _prompt_priming.retain_parked_head_history(
+        gen_batch.model,
+        state.uid,
+        state.mtp_cache,
+        state.hist_offset,
+        pending,
+        gen_batch.prompt_cache,
+        state.history_target,
+        fail_closed=fail_closed,
+    )
+
+
 def _feed_next_main_to_standard(
-    gen_batch: Any, state: _MtpState, retain_head: bool = False
+    gen_batch: Any, state: _MtpState, fail_closed: bool = False
 ) -> bool:
     """Materialize the committed main token and sample its successor.
 
     A failed one-token handoff retries once by rebuilding committed history.
     Only an absent main token returns False; failed recovery stops decoding.
-    ``retain_head`` hands the committed head history to prompt priming.
     """
     import mlx.core as mx
 
@@ -4496,23 +4527,7 @@ def _feed_next_main_to_standard(
         )
         if drafter is not None:
             drafter.observe(gen_batch.uids, captured)
-        if (
-            retain_head
-            and state.chain
-            and state.head_history_primed
-            and _dspark_host(gen_batch.model) is None
-        ):
-            if not state.head_clone:
-                _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
-            _prompt_priming.retain_parked_head_history(
-                gen_batch.model,
-                state.uid,
-                state.mtp_cache,
-                state.hist_offset,
-                _head_input(gen_batch.model, hidden[:, -1:]),
-                gen_batch.prompt_cache,
-                state.history_target,
-            )
+        _retain_head_for_handoff(gen_batch, state, hidden, fail_closed)
         last = _apply_processors(procs, prev_buf, logits[:, -1, :])
         lp_2d = _logprobs(last)
         next_tok = _ensure_uint32(_resolve_sampler(gen_batch)(lp_2d))
@@ -4544,7 +4559,7 @@ def _park_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     without the MTP loop tax. A later singleton probe creates a fresh depth
     controller; repeated failed probes exponentially extend the cooldown.
     """
-    if not _feed_next_main_to_standard(gen_batch, state, retain_head=True):
+    if not _feed_next_main_to_standard(gen_batch, state):
         return False
     park_state = _mtp_park_state_for_batch(gen_batch)
     if state.reentry_probe and park_state is not None:
@@ -4596,7 +4611,8 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
         gen_batch._next_tokens = mx.array([int(token_id)], dtype=mx.uint32)
         gen_batch._next_logprobs = [logprobs_1d]
         _clear_rollback(gen_batch.prompt_cache)
-    elif not _feed_next_main_to_standard(gen_batch, state):
+        _retain_head_for_handoff(gen_batch, state, fail_closed=True)
+    elif not _feed_next_main_to_standard(gen_batch, state, fail_closed=True):
         return False
     if state.reentry_probe:
         park_state = _mtp_park_state_for_batch(gen_batch)
