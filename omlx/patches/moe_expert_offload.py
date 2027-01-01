@@ -492,7 +492,6 @@ class ExpertCache:
 
         def rows(a: mx.array) -> mx.array:
             if n == capacity:
-                # Full-slice assignment aliases a in MLX 0.33, pinning the old buffer.
                 return mx.take(a, index, axis=0)
             out = mx.zeros((capacity,) + a.shape[1:], dtype=a.dtype)
             if n:
