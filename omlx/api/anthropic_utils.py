@@ -860,6 +860,8 @@ def _extract_tool_result_content(
             if isinstance(item, dict):
                 if item.get("type") == "text":
                     text_parts.append(item.get("text", ""))
+                elif item.get("type") == "document":
+                    text_parts.append(_decode_document_block(item))
             elif isinstance(item, str):
                 text_parts.append(item)
         result_text = "\n".join(text_parts)
