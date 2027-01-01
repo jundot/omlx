@@ -672,8 +672,6 @@ class _ExpertSlots:
         # expert sits in the slot it keeps. That is the restore path, and the
         # copy covers the whole bank, so skipping the gather holds the
         # transient at old + new instead of old + gather + new.
-        # Full-slice assignment aliases previous in MLX 0.33, pinning the old
-        # buffer, so only use it when trailing empty slots keep the slice partial.
         in_place = len(order) < capacity and sorted(self.slot_of.values()) == list(
             range(len(order))
         )
@@ -693,16 +691,13 @@ class _ExpertSlots:
                     raise ValueError(
                         f"Unexpected expert bank capacity for {proj}.{field}"
                     )
-                if keep and len(keep) == capacity:
-                    resized = mx.take(previous, index, axis=0)
-                else:
-                    resized = mx.zeros((capacity, *previous.shape[1:]), previous.dtype)
-                    if keep:
-                        resized[: len(keep)] = (
-                            previous[: len(keep)]
-                            if in_place
-                            else mx.take(previous, index, axis=0)
-                        )
+                resized = mx.zeros((capacity, *previous.shape[1:]), previous.dtype)
+                if keep:
+                    resized[: len(keep)] = (
+                        previous[: len(keep)]
+                        if in_place
+                        else mx.take(previous, index, axis=0)
+                    )
                 replacements.append((lin, field, resized))
         mx.eval(*(array for _, _, array in replacements))
         for lin, field, array in replacements:
