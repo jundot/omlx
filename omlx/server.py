@@ -9499,6 +9499,24 @@ def _store_response_state(
     _server_state.responses_store.put(public_response["id"], record)
 
 
+def _reject_responses_file_parts(request: ResponsesRequest) -> None:
+    # The Responses input conversion drops file parts silently (this route has
+    # no MarkItDown preprocessing), so reject them at the request boundary.
+    items = request.input if isinstance(request.input, list) else []
+    for i, item in enumerate(items):
+        content = item.content
+        if not isinstance(content, list):
+            continue
+        for j, part in enumerate(content):
+            if isinstance(part, dict) and part.get("type") in ("input_file", "file"):
+                field = f"input[{i}].content[{j}]"
+                raise InvalidRequestError(
+                    f"Invalid content part in '{field}': file parts are not "
+                    "supported by /v1/responses; use /v1/chat/completions",
+                    field=field,
+                )
+
+
 @app.post("/v1/responses")
 async def create_response(
     request: ResponsesRequest,
@@ -9512,6 +9530,8 @@ async def create_response(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
+
+    _reject_responses_file_parts(request)
 
     logger.debug(
         f"Responses API request: model={request.model}, stream={request.stream}"
