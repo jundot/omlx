@@ -108,10 +108,17 @@ def _infer_head_dim(state, bits: int) -> int:
         raise TypeError(
             f"Cannot infer head_dim from state type: {type(state).__name__}"
         )
-    return packed_width * 32 // bits
+    head_dim = packed_width * 32 // bits
+    rounded = head_dim // 8 * 8
+    return rounded if (rounded * bits + 31) // 32 == packed_width else head_dim
 
 
-def _rebuild_codecs(tq_cache: TurboQuantKVCache, key_state, value_state) -> None:
+def _rebuild_codecs(
+    tq_cache: TurboQuantKVCache,
+    key_state,
+    value_state,
+    head_dims: tuple[int, int] | None = None,
+) -> None:
     """Rebuild TQ codecs deterministically from (head_dim, bits, seed).
 
     TQ codecs (rotation matrices, codebooks) are fully determined by
@@ -125,11 +132,17 @@ def _rebuild_codecs(tq_cache: TurboQuantKVCache, key_state, value_state) -> None
     key_bits = int(math.floor(bits) if fractional else bits)
     val_bits = int(math.ceil(bits) if fractional else bits)
 
-    head_dim = _infer_head_dim(key_state, key_bits)
+    key_dim, value_dim = head_dims or (
+        _infer_head_dim(key_state, key_bits),
+        _infer_head_dim(value_state, val_bits),
+    )
 
-    dummy = mx.zeros((1, 1, 1, head_dim))
-    tq_cache.key_codec = _build_codec(dummy, key_bits, mode="mse", seed=seed)
-    tq_cache.value_codec = _build_codec(dummy, val_bits, mode="mse", seed=seed + 1)
+    tq_cache.key_codec = _build_codec(
+        mx.zeros((1, 1, 1, key_dim)), key_bits, mode="mse", seed=seed
+    )
+    tq_cache.value_codec = _build_codec(
+        mx.zeros((1, 1, 1, value_dim)), val_bits, mode="mse", seed=seed + 1
+    )
 
 
 def _concat_state_token_axis(states):

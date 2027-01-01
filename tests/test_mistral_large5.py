@@ -63,13 +63,10 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     DRAFT_SCAN_BLOCK,
-    DRAFT_SCAN_GROUP,
     affine_decode_head,
     affine_q4_decode_head,
     clamped_relu2_fast,
     draft_candidate_head,
-    draft_scan,
-    draft_scan_rows,
     indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
@@ -92,6 +89,11 @@ from omlx.patches.moe_expert_offload import (
 )
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import batched_head
+from omlx.patches.mlx_lm_mtp.draft_scan import (
+    DRAFT_SCAN_GROUP,
+    draft_scan,
+    draft_scan_rows,
+)
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.moe_verify_gather import ExpertReads
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
@@ -2445,7 +2447,46 @@ def test_gdp_single_token_decode_compile_matches_eager(
         for a, b in zip(actual, reference):
             assert a.shape == b.shape and a.dtype == b.dtype
             assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
-    assert compiled == 4
+    assert compiled == 2
+
+
+@needs_metal
+def test_staged_moe_layers_match_one_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mx.random.seed(31)
+    lm = Model(_tiny_config(pattern="M-MME*E")).language_model
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    mx.eval(lm.parameters())
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    block = mx.array([[21, 29, 37]], dtype=mx.int32)
+
+    def run():
+        cache = lm.make_cache()
+        out = [lm(prefix, cache=cache).logits]
+        verify = lm(block, cache=cache, return_hidden=True)
+        out += [verify.logits, verify.hidden_states]
+        out += [lm(mx.array([[41]], dtype=mx.int32), cache=cache).logits]
+        out += [
+            value
+            for _, value in tree_flatten([verify.gdn_states, [c.state for c in cache]])
+            if isinstance(value, mx.array)
+        ]
+        mx.eval(out)
+        return out
+
+    with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
+        staged = run()
+    moe_layers = sum(layer.spec.is_moe for layer in lm.model.layers)
+    assert moe_layers == 2 and handed.call_count == 4 * moe_layers * 3
+
+    monkeypatch.setattr(mx, "async_eval", lambda *_, **__: None)
+    whole = run()
+    assert len(staged) == len(whole)
+    for a, b in zip(staged, whole):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
 
 
 @needs_metal
@@ -3382,3 +3423,32 @@ def test_later_turn_encodes_only_the_new_image() -> None:
         [56, 28]
     ]
     assert mx.array_equal(embeds, expected).item()
+
+
+@pytest.mark.parametrize("topk, index_dim", [(8, 16), (512, 128)])
+def test_mtp_chain_tails_match_head_cache_writes(topk: int, index_dim: int) -> None:
+    mx.random.seed(29)
+    cfg = _tiny_config(index_topk=topk)
+    cfg.text_config.mtp_config["dsa"].update(n_heads=4, head_dim=index_dim)
+    lm = Model(cfg).language_model
+    lm.attach_mtp()
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    history = topk + 32
+    cache = lm.make_mtp_cache()
+    prompt = mx.random.normal((1, history, 64)).astype(mx.bfloat16)
+    lm.mtp_forward(prompt, mx.arange(history)[None] % 128, cache)
+
+    def chain(steps: list) -> list:
+        h, tok, outs = prompt[:, :1], mx.array([[9]]), []
+        for _ in range(3):
+            logits, h = lm.mtp_forward(h, tok, steps, return_hidden=True)
+            tok = mx.argmax(logits, axis=-1)
+            outs += [logits, h]
+        mx.eval(outs)
+        return outs
+
+    tails = chain(lm.mtp_chain_caches(cache))
+    assert [c.offset for c in cache] == [history, history]
+    for got, want in zip(tails, chain(cache)):
+        assert mx.array_equal(got, want).item()

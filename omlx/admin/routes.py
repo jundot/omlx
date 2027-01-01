@@ -1531,7 +1531,7 @@ async def _apply_model_dirs_runtime(
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
     """
-    from ..server import _server_state
+    from ..server import _select_default_model, _server_state
 
     if _server_state.engine_pool is None:
         return False, "Engine pool not initialized", InitialSettingsResult([], [])
@@ -1580,6 +1580,7 @@ async def _apply_model_dirs_runtime(
             logger.warning(f"Error unloading {model_id}: {e}")
 
     # Clear entries
+    had_models = bool(pool.get_model_ids())
     pool._entries.clear()
     pool._current_model_memory = 0
 
@@ -1607,6 +1608,8 @@ async def _apply_model_dirs_runtime(
             )
     except Exception as e:
         return False, f"Failed to discover models: {e}", settings_result
+
+    _select_default_model(pool, had_models=had_models)
 
     dir_count = len(active_model_dirs)
     return (
@@ -9345,6 +9348,8 @@ async def delete_hf_model(
 
 def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) -> None:
     """Forget a deleted model's entry and settings, then re-discover."""
+    from ..server import _select_default_model
+
     if engine_pool is None:
         return
     settings_manager = _get_settings_manager()
@@ -9365,6 +9370,7 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     )
     if settings_manager:
         engine_pool.apply_settings_overrides(settings_manager)
+    _select_default_model(engine_pool, had_models=True)
     logger.info("Model pool refreshed after deletion")
 
 
@@ -10347,14 +10353,6 @@ async def start_benchmark(
             raise HTTPException(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
-            )
-        if engine_pool._distributed_deployment_for_entry(entry) is not None:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Model {bench_request.model_id} is a cluster deployment; the "
-                    "throughput benchmark runs only on models served by this Mac."
-                ),
             )
 
     if queue_busy() or get_active_run() is not None:

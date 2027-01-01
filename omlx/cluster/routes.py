@@ -664,9 +664,9 @@ def _create_cluster_plan(request: ClusterPlanRequest):
         and model.source != "synthetic"
         and not model.supports_pipeline
     ):
-        detail = (
-            "pipeline parallelism is not possible for this model: the "
-            "architecture does not implement the MLX-LM pipeline forward path"
+        detail = "pipeline parallelism is not possible for this model: " + (
+            model.unsupported_reason
+            or "the architecture does not implement the MLX-LM pipeline forward path"
         )
         if model.supports_tensor_parallel:
             detail += (

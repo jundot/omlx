@@ -38,6 +38,51 @@ logger = logging.getLogger(__name__)
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
 
 JSON_CONTAINER_SCHEMA = {"type": ["object", "array"]}
+_NAMED_SCHEMAS = ("properties", "patternProperties", "$defs", "definitions")
+
+
+def _search_pattern(pattern: str) -> str:
+    flag = "(?i)" if pattern.startswith("(?i)") else ""
+    branches: list[list[str]] = [[]]
+    depth = 0
+    tokens = re.findall(r"\\.|\[(?:\\.|[^\]\\])*\]|.", pattern[len(flag) :], re.DOTALL)
+    for token in tokens:
+        depth += (token == "(") - (token == ")")
+        if token == "|" and depth == 0:
+            branches.append([])
+        else:
+            branches[-1].append(token)
+    if any("^" in branch[1:] or "$" in branch[:-1] for branch in branches):
+        return pattern
+    any_text = r"[\s\S]*"
+    return flag + "|".join(
+        ("" if branch[:1] == ["^"] else any_text)
+        + "".join(branch)
+        + ("" if branch[-1:] == ["$"] else any_text)
+        for branch in branches
+    )
+
+
+def with_search_patterns(schema):
+    """Rewrite every ``pattern`` of a JSON Schema to match anywhere in the string."""
+    # xgrammar: patterns match the whole string, https://github.com/mlc-ai/xgrammar/issues/838
+    if isinstance(schema, list):
+        return [with_search_patterns(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    converted = {}
+    for key, value in schema.items():
+        if key == "pattern" and isinstance(value, str):
+            value = _search_pattern(value)
+        elif key in _NAMED_SCHEMAS and isinstance(value, dict):
+            rename = _search_pattern if key == "patternProperties" else str
+            value = {
+                rename(name): with_search_patterns(item) for name, item in value.items()
+            }
+        elif key not in ("const", "enum", "default", "examples"):
+            value = with_search_patterns(value)
+        converted[key] = value
+    return converted
 
 
 def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dict:
@@ -115,16 +160,26 @@ def mark_grammar_thinking_phase(
     return compiled_grammar
 
 
-def compile_qwen4_grammar(
-    compiler, fmt: dict, *, thinking: bool, max_whitespace_cnt: int
+def compile_prefilled_think_grammar(
+    compiler,
+    fmt: dict,
+    *,
+    thinking: bool,
+    max_whitespace_cnt: int,
+    open_tag: str = "<think>",
+    close_tag: str = "</think>",
 ):
-    """Compile an answer after Qwen4's prefilled thinking control tokens."""
+    """Compile an answer after a prompt-prefilled thinking tag pair."""
     if fmt["type"] == "json_schema":
         fmt = {
             "type": "sequence",
             "elements": [
                 {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
-                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+                {
+                    **fmt,
+                    "json_schema": fmt["json_schema"] or JSON_CONTAINER_SCHEMA,
+                    "max_whitespace_cnt": max_whitespace_cnt,
+                },
             ],
         }
     output = fmt
@@ -137,9 +192,9 @@ def compile_qwen4_grammar(
                     "begin": "",
                     "content": {
                         "type": "any_text",
-                        "excludes": ["<think>", "</think>"],
+                        "excludes": [open_tag, close_tag],
                     },
-                    "end": "</think>",
+                    "end": close_tag,
                 },
                 fmt,
             ],

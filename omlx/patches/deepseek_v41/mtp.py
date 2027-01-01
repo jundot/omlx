@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: MIT
 """DSpark integration with oMLX's shared speculative acceptance loop."""
 
+from contextlib import nullcontext
+
 import mlx.core as mx
 import numpy as np
+from mlx_lm.generate import wired_limit
 
 from omlx.prefill.packed import packed_batch_of
 
 from . import decode_fused, growth
+from .a8 import a16_only
 from .decode_nax import nax_enabled
+from .draft_sampling import sample_block, settle_block
 from .head import head_logits
 
 
@@ -36,7 +41,8 @@ class AcceptanceDepthController:
         return False
 
 
-_DRAFT_CUT, _TENSOR_UNIT_DRAFT_CUT = 0.6, 0.5
+_DRAFT_CUT, _TENSOR_UNIT_DRAFT_CUT = 0.6, 0.3
+_WIDE_COPY_ROWS = 512
 
 
 class ConfidenceCut:
@@ -78,6 +84,7 @@ class ConfidenceCut:
 
 class DSparkMixin:
     _omlx_mtp_multi_request = True
+    _omlx_mtp_wide_after_one_window = True
 
     def _omlx_prefill(self, input_ids, cache=None, next_prefill_tokens=0, **kwargs):
         """Scheduler cache-only entry; normal forward retains full logits."""
@@ -121,7 +128,7 @@ class DSparkMixin:
         return AcceptanceDepthController(depth)
 
     def make_mtp_depth_sizer(self, gen_batch, depth):
-        """Clip of a lone request's full draft block by the drafts' own probabilities."""
+        """Clip of a lone request's full draft block by the confidences of its drafts."""
         return ConfidenceCut(_TENSOR_UNIT_DRAFT_CUT if nax_enabled() else _DRAFT_CUT, depth)
 
     def make_mtp_cache(self):
@@ -138,7 +145,10 @@ class DSparkMixin:
 
         cache = self.make_mtp_cache() if cache is None else cache
         self.dspark_append_context(main_hidden, cache)
-        return proposal_forward(self, anchor_ids, cache, draft_length)
+        logits, states = proposal_forward(self, anchor_ids, cache, draft_length)
+        confidence = self.mtp[-1].confidence_head.split(states[0])
+        object.__setattr__(self, "_dspark_confidence", confidence)
+        return logits, states
 
     def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth, draft_cache):
         if hidden is None or hidden.shape[:2] != (1, num_drafts + 1):
@@ -148,8 +158,9 @@ class DSparkMixin:
             queued = self.mtp[0].queue_block(self, hidden, row, anchor, draft_cache, depth)
             if queued is None:
                 return None
-            logits, rows = queued
+            logits, confidence, rows = queued
             object.__setattr__(self, "_dspark_context_rows", rows)
+            object.__setattr__(self, "_dspark_confidence", confidence)
             return logits
 
         return build
@@ -159,13 +170,61 @@ class DSparkMixin:
         for item, rows in zip(draft_cache, self._dspark_context_rows, strict=True):
             item.append(rows[:, None, :count])
 
-    def dspark_expect(self, cache, token):
-        """Start reading the n-gram rows of ``token``, the next one this cache will see."""
+    def dspark_expect(self, cache, token, drafts):
+        """Start what the next verify of ``token`` and a prefix of ``drafts`` needs whatever
+        its length: the first layer over all of them, and the n-gram rows of ``token``."""
+        self._start_first_layer(cache[0].extract(0), token, drafts)
+        self._start_ngrams(cache, [[token]], tables=1)
+
+    def _start_ngrams(self, cache, ids, tables=None):
         prefetch, stage = getattr(self, "_engram_prefetch", None), self._stage()
         if prefetch is None or self._next_engram(stage, -1) is None:
             return
-        hashes, _ = self._hasher([[token]], cache[0][6])
-        self._start_engram(stage, hashes, tables=1)
+        hashes, _ = self._hasher(ids, cache[0][6])
+        self._start_engram(stage, hashes, tables=tables)
+
+    def _start_first_layer(self, item, token, drafts):
+        held = item[1]
+        if (
+            not nax_enabled()
+            or held is None
+            or drafts.size >= decode_fused.MAX_BATCH
+            or self._config.compress_ratios[0]
+            or not self._stages_decode_fused()
+        ):
+            return
+        ids = mx.concatenate([mx.array([token], drafts.dtype), drafts])
+        started = held, token, drafts, *self._first_layer_rows(ids, item, item.size())
+        object.__setattr__(self, "_first_layer", started)
+
+    def _first_layer_rows(self, ids, item, start):
+        item._mtp_verify_state = state = {}
+        streams = self._streams(ids[None])
+        h, pre = self.layers[0](*streams, item, {"_verify_rows": True}, start, None)
+        mx.async_eval(h, pre)
+        return h, pre, state["window"]
+
+    def _take_first_layer(self, ids, item):
+        started = getattr(self, "_first_layer", None)
+        object.__setattr__(self, "_first_layer", None)
+        if started is None:
+            return None
+        held, token, drafts, h, pre, window = started
+        rows, done = len(ids), h.shape[1]
+        begun = [token, *drafts.tolist()][:rows]
+        if held is not item[1] or ids[:done].tolist() != begun:
+            return None
+        state = item._mtp_verify_state
+        if rows > done:
+            item[1] = window[:, -self._config.window_size :]
+            rest = mx.array(ids[done:], mx.int32)
+            more = self._first_layer_rows(rest, item, item.size() + done)
+            window = mx.concatenate([window, more[2][:, done - rows :]], axis=1)
+            h, pre = (mx.concatenate(pair, axis=1) for pair in ((h, more[0]), (pre, more[1])))
+        end = window.shape[1] - h.shape[1] + rows
+        state["window"], item._mtp_verify_state = window[:, :end], state
+        item[1] = window[:, max(0, end - self._config.window_size) : end]
+        return h[:, :rows], pre[:, :rows]
 
     def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
         """The hidden dspark_forward returns, for several requests in one pass over the
@@ -191,6 +250,22 @@ class DSparkMixin:
     def dspark_markov(self, token_ids):
         return self.mtp[-1].markov_head(token_ids)
 
+    def dspark_sample_block(self, logits, anchor, temperature, top_p, cut):
+        """Drafts of the block dspark_prepare_block or dspark_forward last built (see
+        sample_block), or None off the tensor units."""
+        if not nax_enabled():
+            return None
+        markov = self.mtp[-1].markov_head
+        return sample_block(
+            markov, *self._dspark_confidence, logits[0], anchor, temperature, top_p, cut
+        )
+
+    def dspark_settle_block(self, logits, drafts, densities, temperature, top_p):
+        """The packet of a sampled verify (see settle_block), or None off the tensor units."""
+        if not nax_enabled():
+            return None
+        return settle_block(logits, drafts, densities, temperature, top_p)
+
     def mtp_forward(
         self, hidden, input_ids, cache=None, return_hidden=False, logits_keep=0
     ):
@@ -204,6 +279,59 @@ class DSparkMixin:
 
         return take_primed(self, cache, main_token, target_offset=cache_offset)
 
+    def compile_step_kernels(self):
+        """Run a decode or verify step and a draft of every row count once.
+
+        Metal compiles a kernel when it is first launched, which would otherwise
+        stop the first request that reaches it.
+        """
+        most = self.mtp_shared_verify_rows()
+        if not most:
+            return
+        with wired_limit(self):
+            self._run_every_step(most, self._omlx_dspark_decode_enabled)
+        mx.clear_cache()
+
+    def _run_every_step(self, most, drafts):
+        c = self._config
+        whole_index = c.index_topk * max(c.compress_ratios)
+        for length in (1, 2, 3, 4, 7, 8, max(whole_index, c.window_size, most)):
+            cache, ids = self.make_cache(), mx.zeros((1, length), mx.int32)
+            for chunk in (ids, ids[:, :2]):
+                self._omlx_prefill(chunk, cache=cache)
+                mx.eval([item.state for item in cache])
+            step = self(ids[:, :1], cache=cache, return_hidden=drafts)
+            mx.eval(step)
+            if drafts:
+                rings, _ = self.mtp_take_primed(cache, None)
+                for width in range(1, c.dspark_block_size + 1):
+                    mx.eval(self.dspark_forward(step[1], ids[:, :1], rings, draft_length=width))
+        for rows in range(1, most + 1):
+            if not drafts:
+                merged = [type(item).merge([item] * rows) for item in cache]
+                mx.eval(self(ids[:, :rows].T, cache=merged))
+                continue
+            logits, hidden = self(ids[:, :rows], cache=cache, return_hidden=True, n_confirmed=1)
+            block = self.dspark_hidden_rows([hidden[:, :1]] * rows, [ids[:, :1]] * rows, [rings] * rows, draft_length=1)
+            mx.eval(logits, self.dspark_logits(block), self.dspark_markov(ids[0, :rows]))
+            self.mtp_partial_rollback(cache, 0, rows - 1)
+            if rows > 1 and not nax_enabled():
+                mx.eval(self.mtp_verify_rows(ids[:, :rows].T, [cache] * rows)[0])
+        if drafts:
+            depth, token = self._omlx_mtp_depth, ids[0, :1]
+            block = self.dspark_prepare_block(None, hidden, token, token, rows - 1, depth, rings)()
+            if block is None:
+                block, _ = self.dspark_forward(hidden[:, :1], ids[:, :1], rings, draft_length=depth)
+            for top_p in (1.0, 0.95):
+                mx.eval(
+                    self.dspark_sample_block(block, token, 1.0, top_p, 0.0),
+                    self.dspark_settle_block(logits[0, :2], token, [logits[0, 0]], 1.0, top_p),
+                )
+            mx.eval(block)
+            wide = self._omlx_mtp_wide_copy_rows
+            for rows in (most + 1, 4 * most, wide) if wide else ():
+                mx.eval(self(mx.zeros((1, rows), mx.int32), cache=cache, return_hidden=True, n_confirmed=1))
+
     def mtp_batch_activation_ok(self, cache, rows):
         return self._batched_decode_ok((rows, 1), cache, cache[0].make_mask(1), None, True, {})
 
@@ -216,11 +344,19 @@ class DSparkMixin:
         return decode_fused.MAX_BATCH if self._stages_decode_fused() else 0
 
     @property
+    def _omlx_mtp_copies_follow_block(self):
+        return nax_enabled()
+
+    @property
     def _omlx_mtp_max_verify_rows(self):
         # Invariant: read between forwards, where pipeline ranks cannot vote on stages.
         if self.pipeline_size > 1:
             return None
         return decode_fused.MAX_BATCH if self._stages_decode_fused() else None
+
+    @property
+    def _omlx_mtp_wide_copy_rows(self):
+        return _WIDE_COPY_ROWS if self._omlx_mtp_max_verify_rows else None
 
     def mtp_cluster_batch_ok(self):
         """Whether cluster ranks may run batched Lightning MTP: pipeline ranks verify the
@@ -330,6 +466,7 @@ class DSparkMixin:
             if inputs_embeds is not None:
                 raise ValueError("DSpark verification requires text decode rows")
             if rows == 1:
+                self._start_ngrams(cache, np.asarray(input_ids))
                 before = cache[0].size()
                 snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in cache]
                 verify_states = [{} for _ in cache]
@@ -343,16 +480,17 @@ class DSparkMixin:
                     for rc in row_caches
                 ]
                 verify_states = [[{} for _ in cache] for _ in range(rows)]
-        result = self._forward(
-            input_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            token_types=token_types,
-            return_dspark_hidden=capture or prime,
-            mtp_verify_states=verify_states,
-            _dspark_prime=prime,
-            **kwargs,
-        )
+        with a16_only() if verify else nullcontext():
+            result = self._forward(
+                input_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                token_types=token_types,
+                return_dspark_hidden=capture or prime,
+                mtp_verify_states=verify_states,
+                _dspark_prime=prime,
+                **kwargs,
+            )
         if verify and rows == 1:
             cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
         elif verify:

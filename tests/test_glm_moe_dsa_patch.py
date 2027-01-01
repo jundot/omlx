@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from omlx.utils import model_loading
@@ -364,12 +365,18 @@ def test_glm_native_fused_kernels_match_reference(monkeypatch):
         y_native = quant_fast.moe_weighted_sum(x_sorted, inv_order, scores)
         x_ref = mx.squeeze(x_sorted, -2)
         x_ref = mx.take(x_ref, inv_order, axis=0)
-        x_ref = mx.reshape(x_ref, scores.shape + (dims,))
-        y_ref = mx.sum(x_ref * mx.expand_dims(scores, -1), axis=-2).astype(
-            mx.float16
+        x_ref = np.array(mx.reshape(x_ref, scores.shape + (dims,)), np.float32)
+        weights = np.array(scores)[..., None]
+        separate = np.zeros((tokens, dims), np.float32)
+        fused = separate
+        for k in range(topk):
+            x_k, w_k = x_ref[:, k], weights[:, k]
+            separate = separate + x_k * w_k
+            fused = (fused + x_k.astype(np.float64) * w_k).astype(np.float32)
+        y = np.array(y_native)
+        assert np.all(
+            (y == separate.astype(np.float16)) | (y == fused.astype(np.float16))
         )
-        mx.eval(y_native, y_ref)
-        assert float(mx.max(mx.abs(y_native - y_ref)).item()) == 0.0
 
     batch, heads, length, latent, values = 1, 64, 1, 512, 256
     x = mx.random.normal((batch, heads, length, latent), dtype=mx.float16)

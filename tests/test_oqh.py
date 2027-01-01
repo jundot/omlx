@@ -1015,6 +1015,65 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_a8_prefill_pads_to_int8_row_tiles():
+    prefill = _trellis_linear(np.random.default_rng(17), 128, 512).kernels()[1]
+    x = mx.random.normal((320, 512)).astype(mx.bfloat16)
+    packed = prefill.quantize(x[:265])
+    assert [a.shape for a in packed] == [(288, 512), (288, 1), (288, 1)]
+    assert prefill.rotate(x[:265])[0].shape == (320, 512)
+    full = prefill.a8(320, prefill.quantize(x))
+    assert mx.array_equal(prefill.a8(265, packed), full[:265])
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+@pytest.mark.parametrize(
+    "code,width",
+    [("t4", 1536), ("t4", 1024), ("t4", 2048), ("t6", 1024)],
+)
+def test_trellis_swiglu_matches_separate_bf16_activation_and_down(code, width):
+    rng = np.random.default_rng(42)
+    mlp = nn.Module()
+    mlp.gate_proj = _trellis_linear(rng, width, 512)
+    mlp.up_proj = _trellis_linear(rng, width, 512)
+    mlp.down_proj = _trellis_linear(rng, 512, width, code=code)
+    qwen35_oq_a8._tag_modules(mlp, qwen35_oq_a8.OqA8Config())
+    x = mx.array(rng.standard_normal((1, 265, 512)), dtype=mx.bfloat16)
+    swiglu = qwen35_oq_a8._swiglu()
+    expected = mlp.down_proj(swiglu(mlp.gate_proj(x), mlp.up_proj(x)))
+    got = qwen35_oq_a8.oq_a8_mlp(mlp, x, swiglu)
+    assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_trellis_gdn_norm_gate_matches_separate_bf16_projection():
+    rng = np.random.default_rng(42)
+    proj = _trellis_linear(rng, 256, 2048)
+    qwen35_oq_a8._tag_modules(proj, qwen35_oq_a8.OqA8Config())
+    language = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+    norm = language.Qwen3_5RMSNormGated(128)
+    norm.weight = mx.array(rng.uniform(0.7, 1.3, 128), dtype=mx.bfloat16)
+    x, z = (
+        mx.array(rng.standard_normal((1, 265, 16, 128)) * scale, dtype=mx.bfloat16)
+        for scale in (0.02, 3.0)
+    )
+    expected = proj(norm(x, z).reshape(1, 265, -1))
+    got = proj.trellis_norm_gate(x, z, norm)
+    assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+@pytest.mark.parametrize("code", sorted(codes.SPEC.keys() - {"t6"}))
+def test_a8_direct_matches_expanded_weights(code):
+    tensors, _ = _trellis_matrix(np.random.default_rng(42), code, 256, 1536)
+    linear = TrellisLinear("p", {f"p.{k}": mx.array(v) for k, v in tensors.items()})
+    prefill = linear.kernels()[1]
+    x = mx.random.normal((2048, 1536)).astype(mx.bfloat16)
+    full = prefill.a8(2048, prefill.quantize(x))
+    short = prefill.a8(511, prefill.quantize(x[:511]))
+    assert mx.array_equal(short.view(mx.uint16), full[:511].view(mx.uint16))
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
 @pytest.mark.parametrize("code", ["t2", "t4", "t5"])
 def test_a8_prefill_multiplies_int8_rows_in_the_rotated_basis(code):
     rng = np.random.default_rng(17)
@@ -1494,14 +1553,11 @@ def test_glm5_next_experts_load(tmp_path, group_size):
 
 
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
-def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
+def test_glm5_next_fused_decode_kernels_read_oqh_experts(glm5_fused_decode, group_size):
     from omlx.oqh import runtime
-    from omlx.patches import mlx_vlm_glm5_next_compat
     from tests.test_mlx_vlm_glm5_next_compat import _tiny_config
 
-    mlx_vlm_glm5_next_compat.apply_mlx_vlm_glm5_next_compat_patch()
-    from mlx_vlm.models.glm5_next import language
-
+    language = glm5_fused_decode
     # The fused kernels need 512-aligned inputs at 4 bits; the router kernel
     # needs 16 or more experts and fewer than 16 inputs per expert.
     text = _tiny_config().text_config
@@ -1538,8 +1594,8 @@ def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
     assert _rel(verify, reference(rows)) < 0.03
 
 
-def _trellis_linear(rng, n, k, isign=None):
-    tensors = _trellis_matrix(rng, "t4", n, k, isign)[0]
+def _trellis_linear(rng, n, k, isign=None, code="t4"):
+    tensors = _trellis_matrix(rng, code, n, k, isign)[0]
     return TrellisLinear("p", {f"p.{name}": mx.array(v) for name, v in tensors.items()})
 
 
@@ -1908,9 +1964,9 @@ def test_trellis_paged_prefill_reads_the_next_group_ahead(tmp_path, monkeypatch)
     def record_ahead(ids):
         events.append("ahead" if ahead(ids) else "idle")
 
-    def record_contrib(self, x, inds, scores):
+    def record_contrib(*args):
         events.append("contrib")
-        return contrib(self, x, inds, scores)
+        return contrib(*args)
 
     def record_read(plan):
         reads.append(plan)
@@ -2001,6 +2057,72 @@ def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
     assert mx.array_equal(got32, want16).item()
 
 
+@pytest.mark.parametrize("inter", [256, 1024, 2304, 4224])
+def test_trellis_moe_rows_that_share_experts_match_their_one_row_calls(
+    monkeypatch, inter
+):
+    monkeypatch.setattr(moe_kernels, "PAIR_MIN_BYTES", 0)
+    rng = np.random.default_rng(31)
+    mx.random.seed(31)
+    hidden, experts = 1024, 12
+
+    def words(code, *shape):
+        n = int(np.prod(shape)) // 256 * codes.SPEC[code]["W"]
+        return mx.array(rng.integers(0, 2**32, n, dtype=np.uint32))
+
+    def stack(n, k, isign):
+        return moe_kernels.Experts(
+            words("t3", experts, n, k).reshape(experts, -1),
+            mx.random.uniform(0.5, 1.5, (experts, n)) * 1e-3,
+            mx.array(_sign_bits(rng, experts * n).reshape(experts, -1)),
+            mx.array(isign),
+        )
+
+    shared = moe_kernels.Shared(
+        words("t6", 2 * inter, hidden),
+        mx.random.uniform(0.5, 1.5, (2 * inter,)) * 1e-3,
+        mx.array(_sign_bits(rng, 2 * inter)),
+        words("t6", hidden, inter),
+        mx.random.uniform(0.5, 1.5, (hidden,)) * 1e-3,
+        mx.array(_sign_bits(rng, hidden)),
+        mx.array(_sign_bits(rng, inter)),
+        mx.random.normal((1, hidden)).astype(mx.bfloat16) * 0.05,
+    )
+    block = moe_kernels.MoEBlock(
+        "t3",
+        "t6",
+        hidden,
+        inter,
+        3,
+        stack(2 * inter, hidden, _sign_bits(rng, hidden)),
+        stack(hidden, inter, _sign_bits(rng, experts * inter).reshape(experts, -1)),
+        shared,
+        ("silu", 10.0),
+    )
+    x = mx.random.normal((32, hidden)).astype(mx.bfloat16)
+    inds = mx.argsort(mx.random.uniform(shape=(32, experts)), axis=-1)[:, :3]
+    scores = mx.random.uniform(shape=(32, 3)).astype(mx.bfloat16)
+    residual = mx.random.normal((32, hidden)).astype(mx.bfloat16)
+    mx.eval(x, inds, scores, residual)
+    want = mx.concatenate(
+        [block(*(a[r : r + 1] for a in (x, inds, scores, residual))) for r in range(32)]
+    )
+    for rows in (2, 3, 7, 16, 32):
+        got = block(*(a[:rows] for a in (x, inds, scores, residual)))
+        assert mx.array_equal(got, want[:rows]).item(), rows
+    alone = [
+        block._contributions(*(a[r : r + 1] for a in (x, inds, scores)))
+        for r in range(32)
+    ]
+    for rows in (1, 2, 3, 7, 16, 32):
+        got = block.contributions(*(a[:rows] for a in (x, inds, scores)), x)
+        assert mx.array_equal(got, mx.concatenate(alone[:rows])).item(), rows
+
+    monkeypatch.setattr(moe_kernels, "_PAIRS_MATCH", {})
+    monkeypatch.setattr(moe_kernels.MoEBlock, "_paired", lambda _, x, *args: x * 0)
+    assert mx.array_equal(block(x, inds, scores, residual), want).item()
+
+
 def test_trellis_modules_take_empty_inputs():
     rng = np.random.default_rng(13)
     weights = {}
@@ -2066,8 +2188,8 @@ def test_non_gated_trellis_moe_matches_its_decoded_experts(hidden, inter, shared
     dense = [mx.array(d.astype(np.float32)) for d in (d1, d2)]
     sh = None
     if shared:
-        s1, ds1 = _trellis_matrix(rng, "t4", inter, hidden, isign)
-        s2, ds2 = _trellis_matrix(rng, "t4", hidden, inter)
+        s1, ds1 = _trellis_matrix(rng, "t6", inter, hidden, isign)
+        s2, ds2 = _trellis_matrix(rng, "t6", hidden, inter)
         gate = mx.array(rng.normal(0, 0.05, (1, hidden)), mx.bfloat16)
         names = ("tq_words", "tq_rscale", "tq_osign")
         sh = moe_kernels.Shared(
@@ -2077,9 +2199,9 @@ def test_non_gated_trellis_moe_matches_its_decoded_experts(hidden, inter, shared
         )
         shared_dense = [mx.array(d.astype(np.float32))[None] for d in (ds1, ds2)]
     block = moe_kernels.MoEBlock(
-        "t4", "t4", hidden, inter, 2, _stacked(w1), _stacked(w2), sh, ("relu2", 16.0)
+        "t4", "t6", hidden, inter, 2, _stacked(w1), _stacked(w2), sh, ("relu2", 16.0)
     )
-    for rows in (1, 3, 80):
+    for rows in (1, 3, 80, 300):
         x = (mx.random.normal((rows, hidden)) * 10).astype(mx.bfloat16)
         inds = mx.argsort(mx.random.uniform(shape=(rows, 8)), axis=-1)[:, :2]
         scores = mx.random.uniform(shape=(rows, 2)).astype(mx.bfloat16)
@@ -2089,6 +2211,8 @@ def test_non_gated_trellis_moe_matches_its_decoded_experts(hidden, inter, shared
             g = mx.sigmoid(x.astype(mx.float32) @ gate.T.astype(mx.float32))
             want += g * _non_gated_outputs(x, *shared_dense)[:, 0]
         assert _rel(block(x, inds, scores), want) < 0.02, rows
+        if block.nax and rows >= 80:
+            assert _rel(block(x, inds, scores, a8=True), want) < 0.02, rows
 
 
 @pytest.mark.parametrize("inter", [256, 512])
@@ -2270,6 +2394,31 @@ def test_hy_v4_experts_load(tmp_path, kind):
     assert fused == (kind == "hy4")
     want = twin_model(tokens).logits.astype(mx.float32)
     assert _rel(oqh_model(tokens).logits, want) < 0.03
+
+
+def test_hy_v4_dual_norm_compiles_in_verify_graphs(tmp_path):
+    source, tokens = _tiny_hy_v4(tmp_path, "hy4")
+    out, _ = _oqh_checkpoint(tmp_path, source, _ROUTED_ROLES, 128)
+    install_load_hook()
+    model = load_vlm_model(out, lazy=False, strict=True)
+    lm = model.language_model
+
+    def run(verify, undo):
+        cache = model.make_cache()
+        lm(tokens[:, :20], cache=cache)
+        verify_dispatch.set_armed(verify)
+        cache_rollback.set_undo_armed(undo)
+        try:
+            return lm(tokens[:, 20:24], cache=cache).logits
+        finally:
+            verify_dispatch.set_armed(False)
+            cache_rollback.set_undo_armed(False)
+
+    eager = run(verify=False, undo=False)
+    for undo in (True, False):
+        assert mx.array_equal(run(verify=True, undo=undo), eager)
+    assert lm.model._verify_stack.graphs
+    assert any(layer._verify_tail_graph is not None for layer in lm.model.layers)
 
 
 def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
@@ -2940,7 +3089,9 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
             lq = got - mx.logsumexp(got, -1, keepdims=True)
             assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
         assert moe_offload_compatibility(out) == (True, "")
-        streamed, _ = load_v41(out, moe_expert_offload_resident_fraction=0.75)
+        streamed, _ = load_v41(
+            out, moe_expert_offload_resident_fraction=0.75, a8_prefill=True
+        )
         try:
             slots = streamed._moe_offload_slots[0]
             layer = streamed.language_model.layers[0]
@@ -2948,6 +3099,11 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
             want = built.language_model.layers[0].ffn(x, None)
             assert mx.array_equal(layer.ffn(x, None), want).item()
             assert slots.misses > 0
+            rows = mx.random.normal((1, 200, 256)).astype(mx.bfloat16)
+            plain = built.language_model.layers[0].ffn(rows, None)
+            int8 = layer.ffn(rows, None)
+            assert mx.array_equal(int8, plain).item() != is_nax_available()
+            assert _rel(int8, plain) < 0.02
             first = layer.ffn.experts(x[:, :1], mx.array([[[0, 1]]]))
             second = layer.ffn.experts(x[:, :1], mx.array([[[2, 3]]]))
             for i, actual in enumerate((first, second)):

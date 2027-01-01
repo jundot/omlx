@@ -83,6 +83,52 @@ def _logical_kv(cache):
     return keys[..., :width, :], values[..., :width, :]
 
 
+def _join_capacity(width: int, step: int) -> int:
+    return _ladder_capacity(width + step, step, _BANK_FRACTION)
+
+
+def join_growth_cells(
+    caches,
+    lengths: list[int],
+    joining: int,
+    *,
+    banked_cells: int,
+    pending_rows: list[tuple[int, int]],
+) -> int:
+    """Return additional KV cells beyond the joining row's own prefill.
+
+    ``lengths`` projects the admitted rows' widths. Each ``pending_rows``
+    entry gives the projected width and held cells of a row outside the
+    decoding bank.
+    """
+    rows, width = len(lengths) + 1, max(joining, *lengths)
+    unbanked_cells = sum(held for _, held in pending_rows)
+    prefill_growth = sum(max(0, length - held) for length, held in pending_rows)
+    growth = prefill_growth
+    bank = next(
+        (
+            c
+            for c in caches
+            if getattr(c, "_omlx_capacity_managed", False) and c._keys is not None
+        ),
+        None,
+    )
+    if bank is not None:
+        bank_rows, capacity = bank._keys.shape[0], bank._keys.shape[2]
+        width = max(width, bank._logical_width())
+        if rows <= bank_rows and width <= capacity:
+            return growth
+        if width > capacity and bank._rows is not None:
+            for length, held in (*pending_rows, (joining, joining)):
+                if length > capacity:
+                    widened = bank_rows * (_join_capacity(length, bank.step) - capacity)
+                    growth = max(growth, widened + prefill_growth - max(length, held))
+        rows = max(rows, bank_rows)
+        banked_cells = bank_rows * capacity
+    cells = rows * _join_capacity(width, LMBatchKVCache.step)
+    return max(growth, cells - banked_cells - unbanked_cells - joining)
+
+
 class _CapacityMethods:
     # Live rows when the bank has spare rows, else None.
     _rows = None
@@ -497,8 +543,7 @@ class _CapacityMethods:
         rows = [int(k.shape[0]) for k, _ in banks]
         # Joins keep arriving while the batch runs, so the new bank keeps the spare rows.
         total = max(sum(rows), int(self._keys.shape[0]))
-        width = max_size + self.step
-        capacity = _ladder_capacity(width, self.step, _BANK_FRACTION)
+        capacity = _join_capacity(max_size, self.step)
         keys = mx.zeros((total, k0.shape[1], capacity, k0.shape[3]), k0.dtype)
         values = mx.zeros((total, v0.shape[1], capacity, v0.shape[3]), v0.dtype)
         start = 0
@@ -535,8 +580,7 @@ class _CapacityMethods:
         dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
 
         # Size for the merge plus its first append, on the capacity ladder.
-        width = max_length + cls.step
-        capacity = _ladder_capacity(width, cls.step, _BANK_FRACTION)
+        capacity = _join_capacity(max_length, cls.step)
         keys = mx.zeros((batch_size, heads, capacity, key_dim), dtype=dt)
         values = mx.zeros((batch_size, heads, capacity, value_dim), dtype=dt)
         for i, (p, c) in enumerate(zip(padding, caches)):

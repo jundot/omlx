@@ -719,7 +719,7 @@ def test_row_exact_verify_delta_matches_decode(shape, rank, k, n):
 
 
 @pytest.mark.parametrize("rows", [4, 8])
-def test_verify_swiglu_takes_a_lora_down_proj(rows):
+def test_verify_swiglu_takes_a_lora_down_proj(monkeypatch, rows):
     from mlx_vlm.models.qwen3_5.speculative_verifier import (
         Qwen3_5BatchInvariantForward,
     )
@@ -727,6 +727,7 @@ def test_verify_swiglu_takes_a_lora_down_proj(rows):
     from omlx.patches import qwen35_verify_qmm as vq
 
     vq._patch_verify_swiglu()
+    monkeypatch.setattr(vq, "_m1_route", lambda *args: None)
     k, n, rank = 2048, 4096, 8
     mx.random.seed(0)
 

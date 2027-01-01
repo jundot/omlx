@@ -3,10 +3,13 @@
 from dataclasses import replace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from test_deepseek_v41 import load_reference_weights, tiny
 
+from omlx.oqh.trellis import TrellisExperts
+from omlx.patches.deepseek_v41 import a8, language, mtp
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.mtp import ConfidenceCut
 
@@ -430,6 +433,39 @@ def test_dspark_stages_batched_across_requests_match_each_request(prompts):
         for ring, other in zip(expected, actual):
             assert other.offset == ring.offset
             np.testing.assert_allclose(other.keys, ring.keys, atol=1e-3, rtol=2e-4)
+
+
+def test_loading_warms_up_draft_stages_without_fused_kernels(monkeypatch):
+    model, seen = LanguageModel(mtp_config()), []
+    model.configure_mtp(True, 3)
+    monkeypatch.setattr(mtp, "nax_enabled", lambda: True)
+    monkeypatch.setattr(mtp, "sample_block", lambda *args: seen.append(args[3].shape))
+    model._run_every_step(4, True)
+    assert seen == [(3, 64)] * 2
+
+
+def test_a_verify_never_takes_int8_activations(monkeypatch):
+    model = LanguageModel(mtp_config(a8_prefill=True, a8_prefill_min_tokens=4))
+    experts, asked, seen = TrellisExperts.__new__(TrellisExperts), [], []
+    nn.Module.__init__(experts)
+
+    def block(x, indices, weights, a8):
+        asked.append(a8)
+        return x
+
+    def dense_pair(first, second, x):
+        asked.append(a8._tokens(x, 4, x.dtype) > 0)
+
+    for layer in model.layers:
+        layer.ffn.experts = experts
+        object.__setattr__(layer.ffn, "_trellis_block", block)
+    monkeypatch.setattr(language, "dense_a8_pair", dense_pair)
+    cache, ids = model.make_cache(), mx.arange(3, 11)[None]
+    for verify in (False, True, False):
+        model(ids, cache=cache, return_hidden=verify, n_confirmed=int(verify))
+        seen.append(set(asked))
+        asked.clear()
+    assert seen == [{True}, {False}, {True}]
 
 
 def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():

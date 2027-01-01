@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ...prefill_helper.streaming import _read as _read_pieces
+from ...prefill_helper.streaming import read_uncached
 from ...settings import get_settings
 from ..moe_expert_offload import CheckpointExpertStore
 from .compact_pack import MIN_SAVING, packed_saving
@@ -24,8 +24,7 @@ logger = logging.getLogger(__name__)
 def _tensor(plan) -> np.ndarray:
     fcntl.fcntl(plan.fd, fcntl.F_NOCACHE, 1)
     raw = np.empty(plan.nbytes, np.uint8)
-    for piece in _read_pieces(plan.fd, plan.offset, raw):
-        piece.result()
+    read_uncached(plan.fd, plan.offset, raw)
     return raw.view(plan.np_dtype).reshape(plan.shape)
 
 

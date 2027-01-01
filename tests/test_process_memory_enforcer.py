@@ -411,6 +411,7 @@ class TestCheckAndEnforce:
         enforcer._engine_pool._find_lru_victim.return_value = "model-a"
 
         async def fake_unload(model_id):
+            enforcer._engine_pool._drop_engram_codes.assert_called_once_with()
             enforcer._engine_pool._entries[model_id].engine = None
 
         enforcer._engine_pool._unload_engine.side_effect = fake_unload
