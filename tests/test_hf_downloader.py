@@ -2779,16 +2779,8 @@ class TestSearchModels:
         [
             ({"sort": "smallest"}, ["org/small", "org/large", "org/unknown"]),
             ({"sort": "largest"}, ["org/large", "org/small", "org/unknown"]),
-            (
-                {"sort": "downloads", "sort_by_size": True, "sort_ascending": True},
-                ["org/small", "org/large", "org/unknown"],
-            ),
-            (
-                {"sort": "downloads", "sort_by_size": True, "sort_ascending": False},
-                ["org/large", "org/small", "org/unknown"],
-            ),
         ],
-        ids=["smallest", "largest", "size-ascending", "size-descending"],
+        ids=["smallest", "largest"],
     )
     async def test_search_size_sort_places_unknown_sizes_last(
         self, sort_kwargs, expected

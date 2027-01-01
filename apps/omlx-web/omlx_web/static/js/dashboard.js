@@ -9507,7 +9507,6 @@
                         const aKnown = a.size > 0;
                         const bKnown = b.size > 0;
                         if (aKnown !== bKnown) return aKnown ? -1 : 1;
-                        if (!aKnown) return 0;
                         return dir * (a.size - b.size);
                     } else if (sortBy === 'params') {
                         return dir * ((a.params || 0) - (b.params || 0));
