@@ -32,7 +32,6 @@ from ..qwen35_verify_qmm import set_verify_qmm_armed
 MAX_ROWS = 16
 # The weight-once MXFP8 kernel covers this many rows per call.
 _MXFP8_ROWS = 8
-# Rows per call of the dense exact GEMV and fp32 head kernels.
 _HEAD_ROWS = 6
 _FP32_HEAD_ROWS = 8
 _STATE = threading.local()
