@@ -1440,7 +1440,7 @@ def test_join_width_prices_first_widening_before_other_rows_join(monkeypatch):
     scheduler._prefill_abort_margin = 1.0
     scheduler._packed_min_row_tokens = 1
     cell_bytes = scheduler.memory_monitor.estimate_prompt_kv_bytes(1)
-    active_cells = 40_960
+    active_cells = bank._keys.shape[0] * bank._keys.shape[2]
     scheduler._memory_hard_limit_bytes = int((active_cells + 150_000) * cell_bytes)
     monkeypatch.setattr(
         scheduler_mod.mx, "get_active_memory", lambda: int(active_cells * cell_bytes)
