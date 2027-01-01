@@ -196,6 +196,16 @@ def test_hover_menus_bridge_the_gap_to_their_button():
     )
 
 
+def test_light_status_fills_have_a_dark_step():
+    status = (ROOT / "omlx_web/static/css/status.css").read_text(encoding="utf-8")
+    used = set()
+    for page in PAGES:
+        source = page.read_text(encoding="utf-8")
+        used |= set(re.findall(r"\bbg-(?:green|amber|red|blue)-100\b", source))
+    assert used
+    assert not {name for name in used if f'[data-theme="dark"] .{name} ' not in status}
+
+
 def test_no_component_is_compiled_as_important():
     source = (ROOT / "src/input.css").read_text(encoding="utf-8")
     components = set(re.findall(r"\.([a-z][\w-]*)", source))
