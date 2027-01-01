@@ -1158,3 +1158,11 @@ def test_history_reasoning_i18n_keys_exist_in_every_locale():
     zh = json.loads((i18n_dir / "zh.json").read_text())
     assert zh["modal.model_settings.history_reasoning"] == "历史思考"
     assert zh["modal.model_settings.history_reasoning_trim"] == "仅保留最后一轮"
+
+
+def test_dump_requests_is_shown_for_chat_models_only():
+    # The server dumps /v1/chat/completions bodies only, so an embedding or
+    # reranker profile has nothing for the switch to turn on.
+    html = _model_settings_template()
+    dump = _section(html, "<!-- Dump requests:", "<!-- Thinking Budget -->")
+    assert 'x-show="{{ ms_llm }}"' in dump

@@ -1117,7 +1117,7 @@
                         </div>
 
                         <!-- Dump requests: write every chat completion body to the log directory -->
-                        <div class="px-4 py-3.5 space-y-3" x-cloak>
+                        <div class="px-4 py-3.5 space-y-3" x-show="{{ ms_llm }}" x-cloak>
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.dump_requests') }}</span>
