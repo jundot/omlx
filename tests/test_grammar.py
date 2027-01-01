@@ -125,6 +125,16 @@ class TestBuildFormatElement:
         assert result["type"] == "json_schema"
         assert result["json_schema"] == schema
 
+    def test_malformed_json_schema_string_returns_400(self):
+        """A malformed schema string must be a 400, not an uncaught
+        JSONDecodeError escaping before the compilation try block."""
+        import pytest
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as exc:
+            self._call(structured_outputs={"json": "not-json"})
+        assert exc.value.status_code == 400
+
     def test_regex(self):
         result = self._call(structured_outputs={"regex": r"\d+"})
         assert result == {"type": "regex", "pattern": r"\d+"}

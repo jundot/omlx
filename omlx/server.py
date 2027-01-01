@@ -6311,7 +6311,12 @@ def _build_format_element(structured_outputs=None, response_format=None):
         if structured_outputs.json_schema is not None:
             schema = structured_outputs.json_schema
             if isinstance(schema, str):
-                schema = _json.loads(schema)
+                try:
+                    schema = _json.loads(schema)
+                except _json.JSONDecodeError as exc:
+                    raise HTTPException(
+                        status_code=400, detail=f"Invalid json schema: {exc}"
+                    ) from exc
             return {"type": "json_schema", "json_schema": schema}
         if structured_outputs.grammar is not None:
             return {"type": "grammar", "grammar": structured_outputs.grammar}
