@@ -4704,13 +4704,10 @@ class BlockAwarePrefixCache(CacheManager):
                     try:
                         from mlx_lm.models.cache import KVCache
 
-                        resolved_entries: list[tuple[str, Any, Any, Any]] = []
-                        explicit_dims_by_cfg: dict[
-                            tuple[float, int, float, float], set[tuple[int, int]]
-                        ] = {}
+                        groups: list[tuple[str, Any, Any]] = []
                         for block_idx, kind, part_k, part_v in entries:
                             if kind == "plain":
-                                resolved_entries.append(("plain", part_k, part_v, None))
+                                groups.append(("plain", part_k, part_v))
                                 continue
                             params = self._tq_block_params(
                                 all_block_meta_states,
@@ -4727,44 +4724,6 @@ class BlockAwarePrefixCache(CacheManager):
                                     f"instead of guessing the codec width."
                                 )
                                 return None
-                            tq_bits, tq_seed, tq_kb, tq_vb, tq_kd, tq_vd = params
-                            if tq_kd is not None and tq_vd is not None:
-                                explicit_dims_by_cfg.setdefault(
-                                    (tq_bits, tq_seed, tq_kb, tq_vb), set()
-                                ).add((tq_kd, tq_vd))
-                            resolved_entries.append(("tq", part_k, part_v, params))
-
-                        groups: list[tuple[str, Any, Any]] = []
-                        for kind, part_k, part_v, params in resolved_entries:
-                            if kind == "plain":
-                                groups.append(("plain", part_k, part_v))
-                                continue
-                            tq_bits, tq_seed, tq_kb, tq_vb, tq_kd, tq_vd = params
-                            if tq_kd is None or tq_vd is None:
-                                dims_for_cfg = explicit_dims_by_cfg.get(
-                                    (tq_bits, tq_seed, tq_kb, tq_vb)
-                                )
-                                if dims_for_cfg and len(dims_for_cfg) == 1:
-                                    cand_kd, cand_vd = next(iter(dims_for_cfg))
-                                    from ..turboquant_kv import _tq_state_matches_dims
-
-                                    if _tq_state_matches_dims(
-                                        part_k,
-                                        part_v,
-                                        tq_bits,
-                                        cand_kd,
-                                        cand_vd,
-                                        key_bits=tq_kb,
-                                        value_bits=tq_vb,
-                                    ):
-                                        params = (
-                                            tq_bits,
-                                            tq_seed,
-                                            tq_kb,
-                                            tq_vb,
-                                            cand_kd,
-                                            cand_vd,
-                                        )
                             if (
                                 groups
                                 and groups[-1][0] == "tq"
@@ -4773,6 +4732,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 groups[-1][1].append((part_k, part_v))
                             else:
                                 groups.append(("tq", [(part_k, part_v)], params))
+                        head_dims = self._tq_head_dims(all_block_meta_states, layer_idx)
 
                         # Homogeneous TQ chain (single quantized run, no dense
                         # blocks): keep it quantized end-to-end like the
@@ -4787,14 +4747,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 _state_length,
                             )
 
-                            (
-                                tq_bits,
-                                tq_seed,
-                                tq_key_bits,
-                                tq_value_bits,
-                                tq_key_dim,
-                                tq_value_dim,
-                            ) = groups[0][2]
+                            tq_bits, tq_seed = groups[0][2]
                             run_states = groups[0][1]
                             cat_ks = _concat_state_token_axis(
                                 [ks for ks, _ in run_states]
@@ -4802,22 +4755,11 @@ class BlockAwarePrefixCache(CacheManager):
                             cat_vs = _concat_state_token_axis(
                                 [vs for _, vs in run_states]
                             )
-                            tq = TurboQuantKVCache(
-                                bits=tq_bits,
-                                seed=tq_seed,
-                                key_bits=tq_key_bits,
-                                value_bits=tq_value_bits,
-                            )
+                            tq = TurboQuantKVCache(bits=tq_bits, seed=tq_seed)
                             tq.keys = cat_ks
                             tq.values = cat_vs
                             tq.offset = _state_length(cat_ks)
-                            _rebuild_codecs(
-                                tq,
-                                cat_ks,
-                                cat_vs,
-                                key_dim=tq_key_dim,
-                                value_dim=tq_value_dim,
-                            )
+                            _rebuild_codecs(tq, cat_ks, cat_vs, head_dims)
                             reconstructed_caches.append(tq)
                             continue
 
@@ -4831,23 +4773,9 @@ class BlockAwarePrefixCache(CacheManager):
                                 if dense_dtype is None:
                                     dense_dtype = group[1].dtype
                                 continue
-                            (
-                                tq_bits,
-                                tq_seed,
-                                tq_key_bits,
-                                tq_value_bits,
-                                tq_key_dim,
-                                tq_value_dim,
-                            ) = group[2]
+                            tq_bits, tq_seed = group[2]
                             dq = self._dequantize_tq_run(
-                                group[1],
-                                tq_bits,
-                                tq_seed,
-                                layer_idx,
-                                key_bits=tq_key_bits,
-                                value_bits=tq_value_bits,
-                                key_dim=tq_key_dim,
-                                value_dim=tq_value_dim,
+                                group[1], tq_bits, tq_seed, layer_idx, head_dims
                             )
                             if dq is None:
                                 return None
@@ -5322,22 +5250,19 @@ class BlockAwarePrefixCache(CacheManager):
         first_block_meta_states: Any,
         block_idx: int,
         layer_idx: int,
-    ) -> tuple[float, int, float, float, int | None, int | None] | None:
-        """Resolve (bits, seed, key_bits, value_bits, key_dim, value_dim) for a TQ block.
+    ) -> tuple[float, int] | None:
+        """Resolve (bits, seed) for one block's TurboQuant payload.
 
         Prefers the block's own per-block meta_state (TurboQuantKVCache
-        stores ``(offset, bits, seed, key_bits, value_bits, key_dim, value_dim)``;
-        mixed chains can carry different parameters per block), then the first
-        block's chain-level meta, then the server-configured TurboQuant KV bit
-        depth (blocks admitted for reconstruction already passed the bit-depth
-        eligibility check, and seed 0 is the universal codec default). Returns
-        None when none of these resolve: rebuilding a codec at a guessed width
-        dequantizes to plausible-but-wrong tensors — silent output corruption
-        after a cache hit — so the caller must reject the hit and re-prefill
-        instead.
+        stores ``(offset, bits, seed)``; mixed chains can carry different
+        parameters per block), then the first block's chain-level meta, then
+        the server-configured TurboQuant KV bit depth (blocks admitted for
+        reconstruction already passed the bit-depth eligibility check, and
+        seed 0 is the universal codec default). Returns None when none of
+        these resolve: rebuilding a codec at a guessed width dequantizes to
+        plausible-but-wrong tensors — silent output corruption after a cache
+        hit — so the caller must reject the hit and re-prefill instead.
         """
-        from mlx_vlm.turboquant import DEFAULT_TURBOQUANT_SEED, resolve_kv_bits
-
         candidates = []
         if block_idx < len(all_block_meta_states):
             bms = all_block_meta_states[block_idx]
@@ -5350,44 +5275,25 @@ class BlockAwarePrefixCache(CacheManager):
                 if len(ms) > 3 and ms[3] in ("affine4", "affine8"):
                     return None
                 try:
-                    bits, seed = float(ms[1]), int(ms[2])
+                    return float(ms[1]), int(ms[2])
                 except (TypeError, ValueError):
                     continue
-                if len(ms) == 3:
-                    try:
-                        bits, k_bits, v_bits = resolve_kv_bits(bits)
-                    except (TypeError, ValueError):
-                        return None
-                    return bits, seed, k_bits, v_bits, None, None
-                if len(ms) == 5:
-                    try:
-                        bits, k_bits, v_bits = resolve_kv_bits(
-                            bits, float(ms[3]), float(ms[4])
-                        )
-                    except (TypeError, ValueError):
-                        return None
-                    return bits, seed, k_bits, v_bits, None, None
-                if len(ms) == 7:
-                    try:
-                        bits, k_bits, v_bits = resolve_kv_bits(
-                            bits, float(ms[3]), float(ms[4])
-                        )
-                        key_dim, value_dim = int(ms[5]), int(ms[6])
-                    except (TypeError, ValueError):
-                        return None
-                    if key_dim <= 0 or value_dim <= 0:
-                        return None
-                    return bits, seed, k_bits, v_bits, key_dim, value_dim
-                return None
         expected_bits = getattr(
             self.paged_ssd_cache, "_expected_turboquant_kv_bits", None
         )
         if isinstance(expected_bits, (int, float)):
-            try:
-                bits, k_bits, v_bits = resolve_kv_bits(float(expected_bits))
-            except (TypeError, ValueError):
-                return None
-            return bits, int(DEFAULT_TURBOQUANT_SEED), k_bits, v_bits, None, None
+            from mlx_vlm.turboquant import DEFAULT_TURBOQUANT_SEED
+
+            return float(expected_bits), int(DEFAULT_TURBOQUANT_SEED)
+        return None
+
+    @staticmethod
+    def _tq_head_dims(
+        all_block_meta_states: list[Any], layer_idx: int
+    ) -> tuple[int, int] | None:
+        for metas in all_block_meta_states:
+            if metas and layer_idx < len(metas) and len(metas[layer_idx]) == 7:
+                return int(metas[layer_idx][5]), int(metas[layer_idx][6])
         return None
 
     def _dequantize_tq_run(
@@ -5396,10 +5302,7 @@ class BlockAwarePrefixCache(CacheManager):
         bits: float,
         seed: int,
         layer_idx: int,
-        key_bits: float | None = None,
-        value_bits: float | None = None,
-        key_dim: int | None = None,
-        value_dim: int | None = None,
+        head_dims: tuple[int, int] | None,
     ) -> tuple[Any, Any] | None:
         """Dequantize a run of consecutive TurboQuant block slices to dense KV.
 
@@ -5421,19 +5324,8 @@ class BlockAwarePrefixCache(CacheManager):
         try:
             cat_ks = _concat_state_token_axis([ks for ks, _ in run_states])
             cat_vs = _concat_state_token_axis([vs for _, vs in run_states])
-            tq = TurboQuantKVCache(
-                bits=bits,
-                seed=seed,
-                key_bits=key_bits,
-                value_bits=value_bits,
-            )
-            _rebuild_codecs(
-                tq,
-                cat_ks,
-                cat_vs,
-                key_dim=key_dim,
-                value_dim=value_dim,
-            )
+            tq = TurboQuantKVCache(bits=bits, seed=seed)
+            _rebuild_codecs(tq, cat_ks, cat_vs, head_dims)
             return tq.dequantize(cat_ks, cat_vs)
         except Exception as e:
             logger.error(

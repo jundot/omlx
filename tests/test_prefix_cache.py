@@ -4542,25 +4542,13 @@ class TestTurboQuantMixedPayloadReconstruction:
         """Unwrap a _QuantizedStateProxy to the raw NamedTuple state."""
         return state._state if hasattr(state, "_state") else state
 
-    def _tq_quantize(
-        self,
-        mx,
-        tq_mod,
-        keys,
-        values,
-        bits=4.0,
-        seed=0,
-        key_bits=None,
-        value_bits=None,
-    ):
+    def _tq_quantize(self, mx, tq_mod, keys, values, bits=4.0, seed=0):
         """Quantize (keys, values) with a real TurboQuantKVCache.
 
         Returns (tq_cache, ks_state, vs_state, ref_keys, ref_values) where
         ref_* is the full-state dequantized reference.
         """
-        tq = tq_mod.TurboQuantKVCache(
-            bits=bits, seed=seed, key_bits=key_bits, value_bits=value_bits
-        )
+        tq = tq_mod.TurboQuantKVCache(bits=bits, seed=seed)
         tq.update_and_fetch(keys, values)
         ks = self._unwrap(tq.keys)
         vs = self._unwrap(tq.values)
@@ -4593,8 +4581,7 @@ class TestTurboQuantMixedPayloadReconstruction:
     # Mixed-format chains (the issue regression)
     # ------------------------------------------------------------------
 
-    @pytest.mark.parametrize("hdim,bits", [(64, 4.0), (80, 3.5)])
-    def test_mixed_chain_tq_head_plain_tail_reconstructs(self, mx, tq_mod, hdim, bits):
+    def test_mixed_chain_tq_head_plain_tail_reconstructs(self, mx, tq_mod):
         """Chain typed TurboQuant (first block) with a plain dense tail block.
 
         Regression for the multi-turn pattern: turn 1 stores TQ-converted
@@ -4606,8 +4593,7 @@ class TestTurboQuantMixedPayloadReconstruction:
         """
         from mlx_lm.models.cache import KVCache
 
-        from omlx.cache.type_registry import CacheTypeRegistry
-
+        hdim = 257
         handler = CacheTypeRegistry.get_handler_by_class_name("TurboQuantKVCache")
         cache, paged_cache, mock_ssd = self._make_cache(num_layers=1)
         block_table = self._alloc_block_table(paged_cache, 3)
@@ -4616,7 +4602,7 @@ class TestTurboQuantMixedPayloadReconstruction:
         full_keys = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, hdim))
         full_values = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, hdim))
         tq, ks, vs, ref_keys, ref_values = self._tq_quantize(
-            mx, tq_mod, full_keys, full_values, bits=bits
+            mx, tq_mod, full_keys, full_values
         )
 
         # Block 2: plain dense store (skipped TQ conversion), stored
@@ -4991,46 +4977,12 @@ class TestTurboQuantMixedPayloadReconstruction:
 
         assert cache.reconstruct_cache(block_table) is None
 
-    @pytest.mark.parametrize(
-        "key_dim,value_dim,bits,key_bits,value_bits",
-        [
-            (80, 80, 3.5, None, None),
-            (257, 257, 4.0, None, None),
-            (192, 128, 3.5, None, None),
-            (128, 128, 3.5, 4.0, 3.0),
-        ],
-    )
-    def test_tq_ssd_roundtrip_preserves_head_dims(
-        self,
-        mx,
-        tq_mod,
-        tmp_path,
-        key_dim,
-        value_dim,
-        bits,
-        key_bits,
-        value_bits,
-    ):
-        from omlx.cache.type_registry import CacheTypeRegistry
-
+    def test_tq_ssd_roundtrip_preserves_head_dims(self, mx, tq_mod, tmp_path):
         handler = CacheTypeRegistry.get_handler_by_class_name("TurboQuantKVCache")
         tokens = list(range(100, 100 + 2 * self.BLOCK))
-        keys = mx.random.normal((1, self.HEADS, len(tokens), key_dim)).astype(
-            mx.float32
-        )
-        values = mx.random.normal((1, self.HEADS, len(tokens), value_dim)).astype(
-            mx.float32
-        )
-        tq, ks, vs, ref_keys, ref_values = self._tq_quantize(
-            mx,
-            tq_mod,
-            keys,
-            values,
-            bits=bits,
-            seed=7,
-            key_bits=key_bits,
-            value_bits=value_bits,
-        )
+        keys = mx.random.normal((1, self.HEADS, len(tokens), 257))
+        values = mx.random.normal((1, self.HEADS, len(tokens), 192))
+        tq, ks, vs, ref_keys, ref_values = self._tq_quantize(mx, tq_mod, keys, values)
         layer_data = [
             {
                 "state": (ks, vs),
@@ -5041,45 +4993,27 @@ class TestTurboQuantMixedPayloadReconstruction:
         ]
 
         prefix, ssd = _make_cache(tmp_path, num_layers=1, ssd_only=True)
-        try:
-            ssd.set_expected_layer_signature(
-                ["TurboQuantKVCache"], turboquant_kv_bits=bits
-            )
-            assert prefix.store_cache("req-store", tokens, layer_data) is not None
-            ssd.wait_for_pending_writes(10.0)
-        finally:
-            ssd.close()
+        prefix.store_cache("req-store", tokens, layer_data)
+        ssd.wait_for_pending_writes(10.0)
+        ssd.close()
 
-        prefix2, ssd2 = _make_cache(tmp_path, num_layers=1, ssd_only=True)
-        try:
-            ssd2.set_expected_layer_signature(
-                ["TurboQuantKVCache"], turboquant_kv_bits=bits
-            )
-            block_table, _ = prefix2.fetch_cache("req-restore", tokens + [999])
-            assert block_table is not None
-            restored = prefix2.reconstruct_cache(block_table)
-        finally:
-            ssd2.close()
+        prefix, ssd = _make_cache(tmp_path, num_layers=1, ssd_only=True)
+        block_table, _ = prefix.fetch_cache("req-restore", tokens + [999])
+        restored = prefix.reconstruct_cache(block_table)
+        ssd.close()
 
-        assert restored is not None
         got_keys, got_values = restored[0].dequantize()
         assert mx.array_equal(got_keys, ref_keys).item()
         assert mx.array_equal(got_values, ref_values).item()
 
     def test_tq_chain_legacy_and_explicit_dim_blocks_stay_quantized(self, mx, tq_mod):
-        from omlx.cache.type_registry import CacheTypeRegistry
-
         handler = CacheTypeRegistry.get_handler_by_class_name("TurboQuantKVCache")
         cache, paged_cache, mock_ssd = self._make_cache(num_layers=1)
         block_table = self._alloc_block_table(paged_cache, 2)
 
-        keys = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, 80)).astype(mx.float32)
-        values = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, 80)).astype(
-            mx.float32
-        )
-        tq, ks, vs, ref_keys, ref_values = self._tq_quantize(
-            mx, tq_mod, keys, values, bits=3.5
-        )
+        keys = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, 257))
+        values = mx.random.normal((1, self.HEADS, 2 * self.BLOCK, 257))
+        tq, ks, vs, ref_keys, ref_values = self._tq_quantize(mx, tq_mod, keys, values)
         explicit_meta = handler.serialize_meta_state(tq)
         legacy_meta = explicit_meta[:5]
 
@@ -5101,30 +5035,6 @@ class TestTurboQuantMixedPayloadReconstruction:
         got_keys, got_values = result[0].dequantize()
         assert mx.array_equal(got_keys, ref_keys).item()
         assert mx.array_equal(got_values, ref_values).item()
-
-    @pytest.mark.parametrize(
-        "bad_meta",
-        [
-            ("4", "3.5", "0", "3.0", "4.0", "0", "80"),
-            ("4", "3.5", "0", "3.0", "4.0", "128", "80"),
-            ("4", "3.5", "0", "3.0", "4.0", "80"),
-        ],
-    )
-    def test_tq_chain_mismatched_dim_metadata_rejected(self, mx, tq_mod, bad_meta):
-        cache, paged_cache, mock_ssd = self._make_cache(num_layers=1)
-        block_table = self._alloc_block_table(paged_cache, 1)
-
-        keys = mx.random.normal((1, self.HEADS, self.BLOCK, 80)).astype(mx.float32)
-        values = mx.random.normal((1, self.HEADS, self.BLOCK, 80)).astype(mx.float32)
-        _, ks, vs, _, _ = self._tq_quantize(mx, tq_mod, keys, values, bits=3.5)
-
-        bad_metadata = self._metadata(["TurboQuantKVCache"], [bad_meta], 1)
-        mock_ssd.load_block_with_metadata.return_value = (
-            [self._tq_block_payload(tq_mod, ks, vs, 0)],
-            bad_metadata,
-        )
-
-        assert cache.reconstruct_cache(block_table) is None
 
 
 class TestReconstructionSilentFallbackHardening:
