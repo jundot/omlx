@@ -1482,3 +1482,59 @@ def test_ane_prefill_budget_error_rejects_invalid_causal_combinations():
         )
         is not None
     )
+
+
+@pytest.mark.asyncio
+async def test_alias_held_by_preserved_unloaded_record_is_refused(tmp_path):
+    """A preserved unloaded record's alias must block reassignment.
+
+    Records that fail load validation are preserved in the settings file but
+    are absent from get_all_settings, so the alias conflict check could not
+    see them: another model could take a preserved record's alias, and once
+    the record is repaired and reloaded both models would silently claim it.
+    """
+    from omlx.model_settings import ModelSettingsManager
+
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps(
+            {
+                "version": 4,
+                "models": {
+                    "model-b": {
+                        "model_alias": "x",
+                        "mtp_enabled": True,
+                        "dflash_enabled": True,
+                    },
+                    "model-a": {"temperature": 0.7},
+                },
+            }
+        )
+    )
+    manager = ModelSettingsManager(tmp_path)
+    assert sorted(manager._unloaded) == ["model-b"]
+
+    pool = EnginePool()
+    pool._entries["model-a"] = EngineEntry(
+        model_id="model-a",
+        model_path="/tmp/model-a",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1,
+        load_failed=True,
+        load_failure_message="boom",
+        load_failure_at=123.0,
+    )
+
+    with (
+        patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+        patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+        patch.object(admin_routes, "_get_server_state", return_value=MagicMock()),
+        pytest.raises(admin_routes.HTTPException) as excinfo,
+    ):
+        await admin_routes.update_model_settings(
+            "model-a",
+            admin_routes.ModelSettingsRequest(model_alias="x"),
+            is_admin=True,
+        )
+    assert excinfo.value.status_code == 400
+    assert "model-b" in excinfo.value.detail

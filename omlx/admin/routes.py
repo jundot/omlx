@@ -4056,12 +4056,16 @@ def _require_model(model_id: str):
 def _model_aliases(
     settings_manager, *, exclude_model_id: str | None = None
 ) -> dict[str, str]:
-    return {
+    aliases = {
         alias: mid
         for mid, ms in settings_manager.get_all_settings().items()
         if mid != exclude_model_id
         for alias in ms.all_aliases()
     }
+    for alias, mid in settings_manager.get_unloaded_alias_owners().items():
+        if mid != exclude_model_id:
+            aliases.setdefault(alias, mid)
+    return aliases
 
 
 def _raise_if_alias_taken(
