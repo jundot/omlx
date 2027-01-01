@@ -1942,6 +1942,22 @@ def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
     return value
 
 
+def _prepare_inputs_checked(processor, **kwargs):
+    """Run mlx_vlm's prepare_inputs, mapping processor rejections to a 400.
+
+    mlx_vlm raises ValueError when the processor refuses the input (for
+    example an image whose aspect ratio exceeds its limit). Left to escape,
+    that reaches the client as a 500 although the request is invalid, so
+    convert it to InvalidRequestError, which the server maps to a 400.
+    """
+    from mlx_vlm.utils import prepare_inputs
+
+    try:
+        return prepare_inputs(processor, **kwargs)
+    except ValueError as exc:
+        raise InvalidRequestError(str(exc), field="messages") from exc
+
+
 class VLMBatchedEngine(BaseEngine):
     """
     VLM engine with continuous batching, tiered KV cache, and boundary snapshots.
@@ -4660,7 +4676,8 @@ class VLMBatchedEngine(BaseEngine):
             - image_cache_key_ranges: Media boundaries with cumulative hashes
         """
         from mlx_vlm.utils import load_audio as _load_audio
-        from mlx_vlm.utils import prepare_inputs
+
+        prepare_inputs = _prepare_inputs_checked
 
         num_images = len(images)
         num_audios = len(audio) if audio else 0
