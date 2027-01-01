@@ -2775,10 +2775,6 @@ def _prepare_chat_prompt_for_request(
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
-    """Call ``prepare(engine, ...)`` in a worker thread for batched and Splash engines.
-
-    Encoding a long prompt on the event loop stalls every other stream.
-    """
     if type(engine) in (BatchedEngine, VLMBatchedEngine, SplashEngine):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)

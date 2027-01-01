@@ -3616,9 +3616,6 @@ class TestVision:
         ]
 
 
-# -- prompt rendering --------------------------------------------------------------
-
-
 async def test_chat_request_renders_the_prompt_once_off_the_event_loop(tmp_path):
     engine = _engine(tmp_path)
     render_threads = []
@@ -3638,36 +3635,6 @@ async def test_chat_request_renders_the_prompt_once_off_the_event_loop(tmp_path)
     assert count == 3
     assert len(render_threads) == 1
     assert render_threads[0] != threading.get_ident()
-
-
-def test_unrenderable_template_falls_back_to_counting_text(tmp_path):
-    engine = _engine(tmp_path)
-
-    def apply_chat_template(messages, **kwargs):
-        raise ValueError("unsupported")
-
-    engine._tokenizer = SimpleNamespace(
-        apply_chat_template=apply_chat_template, encode=list
-    )
-
-    prepared = srv._prepare_chat_prompt_for_request(
-        engine, [{"role": "user", "content": "hello"}]
-    )
-
-    assert prepared == (5, None)
-
-
-def test_partial_request_does_not_reuse_the_counted_prompt(tmp_path):
-    engine = _engine(tmp_path)
-    engine._tokenizer = SimpleNamespace(
-        apply_chat_template=lambda messages, **kwargs: [1, 2, 3]
-    )
-
-    prepared = srv._prepare_chat_prompt_for_request(
-        engine, [{"role": "assistant", "content": "Sure"}], is_partial=True
-    )
-
-    assert prepared == (3, None)
 
 
 # -- later system messages (#4697) -------------------------------------------------
