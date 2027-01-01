@@ -80,7 +80,6 @@ def _attend_packed(inputs, cache):
     for layer in cache:
         mask = layer.make_mask(1)
         keys, values = layer.update_and_fetch(hidden, hidden)
-        # The sums round with the padded key count, which a leaving row changes.
         hidden = mx.round(
             layer.attention(hidden, keys, values, scale=0.125, mask=mask), decimals=2
         )

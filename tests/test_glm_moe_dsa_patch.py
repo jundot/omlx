@@ -367,7 +367,6 @@ def test_glm_native_fused_kernels_match_reference(monkeypatch):
         x_ref = mx.take(x_ref, inv_order, axis=0)
         x_ref = np.array(mx.reshape(x_ref, scores.shape + (dims,)), np.float32)
         weights = np.array(scores)[..., None]
-        # The GPU compiler can fuse each multiply-add, which drops one rounding.
         separate = np.zeros((tokens, dims), np.float32)
         fused = separate
         for k in range(topk):

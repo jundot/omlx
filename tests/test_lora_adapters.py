@@ -727,7 +727,6 @@ def test_verify_swiglu_takes_a_lora_down_proj(monkeypatch, rows):
     from omlx.patches import qwen35_verify_qmm as vq
 
     vq._patch_verify_swiglu()
-    # An M1 runs each projection on its own kernel; this test is for the fused one.
     monkeypatch.setattr(vq, "_m1_route", lambda *args: None)
     k, n, rank = 2048, 4096, 8
     mx.random.seed(0)

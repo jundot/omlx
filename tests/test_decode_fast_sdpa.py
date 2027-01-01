@@ -41,7 +41,7 @@ def test_matches_mx_fast(dtype, B, H, Hkv, qL, kL, D, V):
         mask = mask.astype(dtype)
     else:
         mask = None
-    # MLX's own vector kernel needs more threads than an M1 gives it at D >= 192.
+    # mlx: at D >= 192 the vector SDPA kernel asks for more threads than M1/M2 allow
     ref = mx.fast.scaled_dot_product_attention(
         q, k, v, scale=scale, mask=mask, stream=mx.cpu
     )
