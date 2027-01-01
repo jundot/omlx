@@ -907,6 +907,63 @@ class TestExceptionHandlers:
         assert body["error"]["param"] == param
         assert ("type" in body) == path.startswith("/v1/messages")
 
+    @pytest.mark.parametrize(
+        ("path", "body", "param"),
+        [
+            (
+                "/v1/chat/completions",
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "text", "text": None}],
+                        }
+                    ]
+                },
+                "messages[0].content[0]",
+            ),
+            (
+                "/v1/messages",
+                {
+                    "max_tokens": 8,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "t1",
+                                    "content": [{"type": "text", "text": None}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                "messages[0].content[0].content[0]",
+            ),
+            (
+                "/v1/responses",
+                {
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "text", "text": None}],
+                        }
+                    ]
+                },
+                "input[0].content[0]",
+            ),
+        ],
+    )
+    def test_text_part_without_text_returns_400(self, client, path, body, param):
+        response = client.post(
+            path,
+            content=json.dumps({"model": "m", **body}),
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == param
+
     def test_anthropic_method_not_allowed(self, client):
         response = client.get("/v1/messages")
         assert response.status_code == 405
