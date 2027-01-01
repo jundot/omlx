@@ -1828,16 +1828,18 @@ def _layer_route(layer, rows: int, width: int, outputs: int, dtype, *, sums=None
 
 
 def choose_routes(target, drafter=None) -> None:
-    """Time the verify kernels for every projection of the loaded models.
+    """Time batched decode and verify routes for loaded models.
 
-    Runs once at load. Requests only read the verdicts, and a shape that was never
-    timed keeps its own kernel.
+    On NAX, target-only loads leave verify timing on demand.
     """
     if mx.default_device() != mx.gpu:
         return
     started = time.perf_counter()
     set_verify_qmm_armed(True)
     try:
+        nax = is_nax_available()
+        if nax and drafter is None:
+            return
         language = getattr(target, "language_model", target)
         verified = [module for _, module in language.named_modules()]
         drafting = (
@@ -1845,14 +1847,15 @@ def choose_routes(target, drafter=None) -> None:
             if drafter is not None
             else []
         )
-        if is_nax_available():
+        if nax:
             for module in verified + drafting:
                 if isinstance(module, nn.QuantizedLinear) and module.mode == "affine":
                     tensor_rows_route(module, _TENSOR_PROBE_ROWS, module.scales.dtype)
             return
         _time_routes(verified + drafting)
-        for module in filter(_calls_project, verified):
-            _time_shared_launches(module)
+        if drafter is not None or getattr(language, "_omlx_mtp_decode_enabled", False):
+            for module in filter(_calls_project, verified):
+                _time_shared_launches(module)
         for module in drafting:
             _time_shared_launches(module)
     except Exception:

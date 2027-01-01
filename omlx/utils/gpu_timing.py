@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
 import mlx.core as mx
+
+logger = logging.getLogger(__name__)
 
 _FASTER: dict = {}
 _FASTER_MARGIN = 0.9
@@ -40,4 +43,10 @@ def faster_on_this_gpu(
                 mx.synchronize()
                 fastest[index] = min(fastest[index], time.perf_counter() - started)
         verdict = _FASTER[key] = fastest[0] < margin * fastest[1]
+        logger.debug(
+            "GPU kernel timing %s: candidate=%.3f ms stock=%.3f ms",
+            key,
+            fastest[0] * 1000,
+            fastest[1] * 1000,
+        )
     return verdict
