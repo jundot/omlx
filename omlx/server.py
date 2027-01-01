@@ -236,6 +236,7 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
+from .client_identity import ClientIdentityMiddleware, set_key_identity
 from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
@@ -454,10 +455,15 @@ def _verify_presented_key(
         if global_settings is not None
         else []
     )
-    if not check_api_key(
-        request,
-        lambda: verify_any_api_key(api_key_value, _server_state.api_key, sub_keys),
-    ):
+
+    def verify_client_key() -> bool:
+        identity = identify_api_key(api_key_value, _server_state.api_key, sub_keys)
+        if identity is None:
+            return False
+        set_key_identity(*identity)
+        return True
+
+    if not check_api_key(request, verify_client_key):
         logger.warning("Rejected API key (fp=%s)", fingerprint_key(api_key_value))
         raise HTTPException(status_code=401, detail="Invalid API key")
 
@@ -897,6 +903,7 @@ from .admin.auth import (
     _RedirectToLogin,
     check_api_key,
     fingerprint_key,
+    identify_api_key,
     is_local_origin,
     is_other_site_page,
     require_admin,
@@ -1572,6 +1579,8 @@ class ClientDisconnectTrackingMiddleware:
 # passes through the same one-shot disconnect fan-out.
 app.add_middleware(ClientDisconnectTrackingMiddleware)
 app.add_middleware(DebugRequestLoggingMiddleware)
+# Per-request client label for opt-in per-client usage history.
+app.add_middleware(ClientIdentityMiddleware)
 # Outermost so oversized bodies are rejected before any buffering below
 # (the debug middleware caches the whole textual body at trace level).
 app.add_middleware(RequestBodySizeLimitMiddleware)
@@ -3041,6 +3050,9 @@ def init_server(
         stats_path=stats_path,
         usage_history_enabled=getattr(
             getattr(global_settings, "usage", None), "usage_history", True
+        ),
+        usage_by_client=getattr(
+            getattr(global_settings, "usage", None), "usage_by_client", False
         ),
     )
 
