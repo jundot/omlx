@@ -1886,9 +1886,10 @@ class TestMuseGlimmerOutputParserSession:
 
         assert stream == visible == "Checking.\n\nDone."
 
-    def test_atem_example_in_reasoning_not_parsed(self):
+    @pytest.mark.parametrize("recipient", ["self", "commentary"])
+    def test_atem_example_outside_tool_channel_not_parsed(self, recipient):
         token_map = {
-            1: " to=self",
+            1: f" to={recipient}",
             2: "<|message|>",
             3: (
                 "I could call it like "

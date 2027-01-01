@@ -573,7 +573,7 @@ def test_nonfinal_delta_omits_snapshot_tensors(tmp_path, mode, version):
         )
         blocks = [partial]
         prefix._load_final_windows(
-            blocks, BlockTable("partial", [0, 1], 6), ["DeepseekV41Cache"], True
+            blocks, BlockTable("partial", [0, 1], 6), ["DeepseekV41Cache"], True, 1
         )
         for actual, expected in zip(blocks[0][0][2], delta, strict=True):
             assert actual.dtype == expected.dtype

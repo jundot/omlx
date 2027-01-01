@@ -21,10 +21,14 @@ def prepare_case(
     spans=None,
     counts=(1, 1),
     model_type="qwen3_5",
+    **image_limits,
 ):
     engine = VLMBatchedEngine(model_name="boundary-test")
     engine._processor = MagicMock()
     engine._processor.image_processor.merge_size = 2
+    engine._processor.image_processor.configure_mock(**image_limits)
+    engine._processor.image_token_id = 99
+    engine._processor.image_break_token_id = 98
     engine._processor.apply_chat_template.side_effect = lambda messages, **kwargs: str(
         len(messages)
     )
@@ -145,6 +149,22 @@ def test_deepseek_v41_spans_avoid_prefix_processor_calls():
     ]
 
 
+def test_mistral_image_rows_avoid_prefix_processor_calls():
+    image = [99, 99, 98, 99, 99, 97]
+    full = [1] * 4 + image * 2 + [2] * 4 + image + [3] * 4
+    result, images, calls = prepare_case(
+        full,
+        {1: full[:4], 3: full[:20]},
+        counts=(2, 1),
+        model_type="mistral3",
+    )
+    assert calls == 1
+    assert result[5] == [
+        (4, compute_image_hash(images[:2])),
+        (20, compute_image_hash(images)),
+    ]
+
+
 def test_adjacent_images_and_multiple_images_per_turn():
     full = [1] * 4 + [99] * 12 + [2] * 4 + [99] * 4 + [3] * 4
     result, images, calls = prepare_case(
@@ -209,6 +229,26 @@ def test_qwen4_exp_image_keys_skip_kv_without_hw_mrope():
     old_hash = compute_image_hash(images)
     old = [(start, old_hash) for start, _ in ranges]
     assert reused_tokens(tokens, old, ranges, old_hash, whole_hash) == 4
+
+
+@pytest.mark.parametrize("limit", ["min_pixels", "min_image_tokens"])
+def test_image_keys_follow_the_processor_size_limits(limit):
+    full = [1] * 4 + [99] * 4 + [2] * 8
+
+    def prepare(value):
+        result, _, _ = prepare_case(
+            full,
+            {1: [7] * 100},
+            counts=(1,),
+            grid=[[1, 4, 4]],
+            **{limit: value},
+        )
+        return result[5], result[3]
+
+    small, small_hash = prepare(65536)
+    large, large_hash = prepare(2359296)
+    assert reused_tokens(full, small, large, small_hash, large_hash) == 4
+    assert reused_tokens(full, small, small, small_hash, small_hash) == 16
 
 
 def test_generic_receding_boundary_salts_with_all_images():

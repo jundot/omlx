@@ -55,7 +55,9 @@ _MUSE_MARKERS = (
     _MUSE_END_OF_TEXT,
 )
 
-MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_spark"})
+MUSE_GLIMMER_MODEL_TYPES = frozenset(
+    {"muse_glimmer", "muse_glimmer_text", "muse_spark"}
+)
 
 _MUSE_ANSWER_AFTER_HEADER = f"{_MUSE_START}assistant to=user{_MUSE_MESSAGE}"
 _MUSE_DIRECT_HEADERS = (f" to=user{_MUSE_MESSAGE}", f"to=user{_MUSE_MESSAGE}")
@@ -296,18 +298,6 @@ def _coerce_param_value(raw: str, schema: dict[str, Any] | None) -> Any:
 def _extract_tool_calls(
     raw_text: str, tools: list[dict] | None
 ) -> list[dict[str, str]]:
-    """Extract ATEM tool calls from tool-channel message bodies.
-
-    Only bodies whose header recipient is neither ``self`` nor ``user`` are
-    scanned, so ATEM examples the model may quote inside reasoning are never
-    parsed as calls. The first generated message has no leading
-    ``<|start|>assistant`` (the generation prompt supplied it), so one is
-    prepended before matching. The header regex allows ``\\s*`` rather than
-    ``\\s+`` because the streaming detokenizer strips the leading space off
-    the first segment: a turn that opens directly with a tool call (common
-    right after a tool-error result) arrives as ``to=bash...``, and the
-    prepend then yields ``assistantto=bash...``.
-    """
     schemas = _tool_param_schemas(tools)
     tool_calls: list[dict[str, str]] = []
 
@@ -329,7 +319,7 @@ def _extract_tool_calls(
     )
     for match in message_re.finditer(search_text):
         recipient, body = match.group(1), match.group(2)
-        if recipient in ("self", "user"):
+        if recipient in ("self", "user", "commentary"):
             continue
         for invoke in _INVOKE_RE.finditer(body):
             name = _normalize_tool_name(invoke.group(1), schemas)

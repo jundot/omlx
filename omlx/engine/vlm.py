@@ -607,6 +607,15 @@ def _patch_video_processor_bug():
     _video_processor_patched = True
 
 
+_IMAGE_LIMIT_NAMES = (
+    "min_pixels",
+    "max_pixels",
+    "max_soft_tokens",
+    "min_image_tokens",
+    "max_image_tokens",
+)
+
+
 def _fix_processor_none_pixels(processor):
     """Set sensible defaults when preprocessor_config.json has null pixels.
 
@@ -1479,6 +1488,8 @@ _PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
 _GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
 
+_MISTRAL_VISION_MODELS = {"mistral3", "mistral_large5", "pixtral"}
+
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
 # excluded: their audio-aware pipeline owns input assembly.
@@ -1524,6 +1535,17 @@ def _grid_image_token_starts(
         starts.append(start)
         offset += count
     return starts
+
+
+def _mistral_image_token_starts(
+    token_ids: list[int], image_token_id: int, break_token_id: int
+) -> list[int]:
+    image_row = (image_token_id, break_token_id)
+    return [
+        i
+        for i, (previous, token) in enumerate(itertools.pairwise(token_ids), 1)
+        if token == image_token_id and previous not in image_row
+    ]
 
 
 def _splice_media_token_ids(
@@ -2779,7 +2801,7 @@ class VLMBatchedEngine(BaseEngine):
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
                 max_memory_entries=4096,
                 max_memory_bytes=1024**3,
-                numerics=numerics_revision_for_model(self._vlm_model),
+                numerics=numerics_revision_for_model(self._vlm_model, self._model_name),
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",
@@ -3197,6 +3219,11 @@ class VLMBatchedEngine(BaseEngine):
                 get_mlx_executor(), attach_specprefill_draft, self, draft_path
             )
 
+        if self.model_type == "deepseek_v41":
+            await loop.run_in_executor(
+                get_mlx_executor(), self._vlm_model.language_model.compile_step_kernels
+            )
+
         # Inject mlx-lm tool calling support into VLM tokenizer
         self._inject_tool_calling(self._tokenizer)
 
@@ -3580,6 +3607,15 @@ class VLMBatchedEngine(BaseEngine):
                 )
 
         return prompt, image_message_ranges, formatted_messages, template_target
+
+    def _image_cache_keys(self, image_hashes: list[str]) -> list[str]:
+        image_processor = getattr(self._processor, "image_processor", None)
+        limits = [
+            f"{name}={value}"
+            for name in _IMAGE_LIMIT_NAMES
+            if isinstance(value := getattr(image_processor, name, None), int)
+        ]
+        return [":".join([h, *limits]) for h in image_hashes]
 
     def _video_cache_identity(self, video_hashes: list[str]) -> str:
         """Prefix-cache identity for a request's clips.
@@ -4245,7 +4281,7 @@ class VLMBatchedEngine(BaseEngine):
             if prompt.count(marker) != len(images):
                 return None
 
-            per_hashes = compute_per_image_hashes(images)
+            per_hashes = self._image_cache_keys(compute_per_image_hashes(images))
             feats: List[Optional[mx.array]] = []
             grids: List[Optional[List[int]]] = []
             for h in per_hashes:
@@ -4670,7 +4706,7 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
 
-        cumulative_hashes = image_hash_prefixes(images)
+        cumulative_hashes = self._image_cache_keys(image_hash_prefixes(images))
         if model_type == QWEN4_EXP_MODEL_TYPE:
             # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
             # A new image key keeps those cached blocks from being restored.
@@ -4846,6 +4882,12 @@ class VLMBatchedEngine(BaseEngine):
                         self._vlm_model.config.image_token_id,
                         self._processor.image_processor.merge_size,
                     )
+                elif model_type in _MISTRAL_VISION_MODELS:
+                    image_starts = _mistral_image_token_starts(
+                        token_ids,
+                        self._processor.image_token_id,
+                        self._processor.image_break_token_id,
+                    )
                 if image_starts is not None and (
                     len(image_starts) != num_images
                     or sum(count for _, count in image_message_ranges) != num_images
@@ -5005,7 +5047,7 @@ class VLMBatchedEngine(BaseEngine):
                 # Fast path already assembled the combined features.
                 and fast_cached_features is None
             ):
-                per_hashes = compute_per_image_hashes(images)
+                per_hashes = self._image_cache_keys(compute_per_image_hashes(images))
                 cached_per_image = [
                     self._vision_cache.get(h, self._model_name) for h in per_hashes
                 ]

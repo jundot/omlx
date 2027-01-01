@@ -527,3 +527,34 @@ app.saveEdit(0).then(() => console.log(JSON.stringify(session.messages)));
     doc = {"type": "file", "file": {"filename": "notes.txt", "file_data": "data:,x"}}
     content = [image, doc, {"type": "text", "text": "new"}]
     assert result == [{"id": "u1", "role": "user", "content": content}]
+
+
+def test_escape_in_the_message_box_stops_the_reply():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise Chat JavaScript")
+    methods = _section(
+        _template(), "// ===== Keyboard shortcuts =====", "// ===== Right drawer ====="
+    )
+    script = "const app = {" + methods + "};\n" + """
+const messageInput = {tagName: 'TEXTAREA'};
+let stops = 0;
+Object.assign(app, {
+    $refs: {messageInput},
+    isCurrentChatStreaming: () => true,
+    stopStreaming: () => { stops += 1; },
+});
+const stopsFor = (event) => {
+    stops = 0;
+    app.handleGlobalKeydown({key: 'Escape', ...event});
+    return stops;
+};
+console.log(JSON.stringify({
+    messageBox: stopsFor({target: messageInput}),
+    composing: stopsFor({target: messageInput, isComposing: true}),
+    editBox: stopsFor({target: {tagName: 'TEXTAREA'}}),
+    page: stopsFor({target: {tagName: 'BODY'}}),
+}));
+"""
+    result = json.loads(subprocess.check_output([node, "-e", script], text=True))
+    assert result == {"messageBox": 1, "composing": 0, "editBox": 0, "page": 1}

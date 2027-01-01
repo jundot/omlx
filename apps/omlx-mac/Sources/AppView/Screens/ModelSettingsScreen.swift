@@ -991,6 +991,10 @@ private struct BasicSection: View {
     @Bindable var vm: ModelSettingsScreenVM
     let client: OMLXClient
 
+    private var showsConcurrencyRow: Bool {
+        vm.isLLMLike && !vm.isDiffusionModel && vm.effectiveExternalEngine.isEmpty
+    }
+
     var body: some View {
         SectionHeader(String(localized: "settings.basic.section",
                              defaultValue: "Basic Settings",
@@ -1047,6 +1051,19 @@ private struct BasicSection: View {
                                               comment: "Placeholder shown when no TTL is configured"),
                           mono: true, suffix: "s", width: .controlCompact)
                     .onSubmit { Task { await vm.save(.ttl, client: client) } }
+            }
+            if showsConcurrencyRow {
+                Row(label: String(localized: "settings.basic.max_concurrent.label",
+                                  defaultValue: "Max Concurrent Requests",
+                                  comment: "Row label for the per-model limit on simultaneous requests"),
+                    sublabel: String(localized: "settings.basic.max_concurrent.sub",
+                                     defaultValue: "How many requests this model works on at once. The rest wait their turn. Empty = the global limit.",
+                                     comment: "Sublabel for the per-model limit on simultaneous requests")) {
+                    TextInput(text: $vm.maxConcurrentRequests,
+                              placeholder: vm.defaultMaxConcurrentRequests,
+                              mono: true, width: .controlCompact)
+                        .onSubmit { Task { await vm.save(.maxConcurrentRequests, client: client) } }
+                }
             }
             Row(label: String(localized: "settings.advanced.pin_memory.label",
                               defaultValue: "Pin in memory",

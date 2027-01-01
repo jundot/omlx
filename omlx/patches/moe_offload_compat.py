@@ -7,6 +7,9 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from mlx_lm.models.nemotron_h import ModelArgs as NemotronHArgs
+
+from ..model_discovery import is_ernie5_5_release_config
 from ..oqh import offload as trellis_offload
 from ..oqh.format import CONFIG_KEY, is_oqh_config
 from .mistral_large5.config import TextConfig
@@ -27,6 +30,8 @@ _SUPPORTED_TYPES = frozenset(
         "inkling2_loop",
         "mistral_large5",
         "bailing_hybrid",
+        "ernie5_5_moe",
+        "nemotron_h",
     }
 )
 
@@ -64,8 +69,14 @@ def moe_offload_compatibility(model_path):
 def _inspect(path, signature):
     raw = json.loads((Path(path) / "config.json").read_text())
     kind = raw["model_type"]
-    if kind == "deepseek_v41":
-        from .deepseek_v41.moe_offload import estimate_expert_savings
+    ernie_release = is_ernie5_5_release_config(raw)
+    if ernie_release and raw["quantization_config"].get("expert_dtype") != "mxfp4":
+        return False, "MoE expert offload does not read the FP8 release layout yet."
+    if kind == "deepseek_v41" or ernie_release:
+        if ernie_release:
+            from .ernie5_5.moe_offload import estimate_expert_savings
+        else:
+            from .deepseek_v41.moe_offload import estimate_expert_savings
 
         try:
             if estimate_expert_savings(path, 0.125) > 0:
@@ -95,15 +106,37 @@ def _inspect(path, signature):
         count = int(text.get("num_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
-    elif kind in ("glm_moe_dsa", "deepseek_v4", "glm5_next", "inkling2_loop"):
+    elif kind == "nemotron_h":
+        args = NemotronHArgs.from_dict(raw)
+        count = args.n_routed_experts or 0
+        first_moe, moe_freq = 0, 1
+    elif kind in (
+        "glm_moe_dsa",
+        "deepseek_v4",
+        "glm5_next",
+        "inkling2_loop",
+        "ernie5_5_moe",
+    ):
         count = int(text.get("n_routed_experts") or 0)
-        first_moe = int(text.get("first_k_dense_replace") or 0)
+        dense_default = 1 if kind == "ernie5_5_moe" else 0
+        first_moe = int(text.get("first_k_dense_replace", dense_default) or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
     else:
         count = int(text.get("num_experts") or 0)
         first_moe, moe_freq = 0, 1
     layers = int(text.get("num_hidden_layers") or 0)
-    hidden = int(text.get("hidden_size") or 0)
+    hidden = int(
+        text.get("moe_latent_size" if kind == "ernie5_5_moe" else "hidden_size") or 0
+    )
+    sparse_layers = None
+    if kind == "nemotron_h":
+        layers = args.num_hidden_layers
+        hidden = args.moe_latent_size or args.hidden_size
+        sparse_layers = {
+            i for i, t in enumerate(args.hybrid_override_pattern) if t == "E"
+        }
+        if not sparse_layers:
+            return False, "The checkpoint has no routed expert layers."
     intermediate = int(
         text.get(
             "intermediate_size"
@@ -117,7 +150,6 @@ def _inspect(path, signature):
     ):
         return False, "The model does not have the supported MoE geometry."
     # glm5_next picks sparse layers per layer, not by frequency.
-    sparse_layers = None
     if kind == "glm5_next":
         types = text.get("mlp_layer_types")
         if not isinstance(types, list) or len(types) != layers:
@@ -147,12 +179,18 @@ def _inspect(path, signature):
         elif kind == "deepseek_v4":
             parent = f"model.layers.{layer}.ffn"
             prefix = parent + ".switch_mlp"
+        elif kind == "ernie5_5_moe":
+            parent = f"language_model.model.layers.{layer}.ffn"
+            prefix = parent + ".switch_mlp"
         elif kind in ("flint", "glm5_next"):
             parent = f"language_model.model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind == "inkling2_loop":
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".experts"
+        elif kind == "nemotron_h":
+            parent = f"backbone.layers.{layer}.mixer"
+            prefix = parent + ".switch_mlp"
         else:
             parent = f"language_model.model.layers.{layer}.experts"
             prefix = parent + ".switch_glu"
@@ -234,6 +272,8 @@ def _quantized_sizes(store, raw, count, hidden, intermediate, paths):
         projs = (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
     elif kind == "mistral_large5":
         projs = (("w1", intermediate, hidden), ("w2", hidden, intermediate))
+    elif kind == "nemotron_h":
+        projs = (("fc1", intermediate, hidden), ("fc2", hidden, intermediate))
     else:
         projs = (
             ("gate_proj", intermediate, hidden),

@@ -100,6 +100,22 @@ def test_dense_rows_equal_one_row_matmul(n, k, dtype):
 
 
 @pytest.mark.parametrize(
+    "n,k,dtype", [(4096, 3072, mx.bfloat16), (4098, 2304, mx.float16)]
+)
+def test_float32_rows_over_half_weight_equal_one_row_matmul(n, k, dtype):
+    mx.random.seed(n)
+    weight = (mx.random.normal((n, k)) * 0.02).astype(dtype)
+    for rows in (1, 2, 5, 9, row_exact_gemv.MAX_ROWS):
+        x = mx.random.normal((1, rows, k)) * 3
+        serial = mx.concatenate(
+            [x[:, r : r + 1] @ weight.T for r in range(rows)], axis=1
+        )
+        out = row_exact_gemv.linear(weight, x)
+        assert out.dtype == mx.float32
+        assert _bit_equal(out, serial)
+
+
+@pytest.mark.parametrize(
     "dtype,bits,k,n",
     [
         (mx.float16, 4, 512, 8),

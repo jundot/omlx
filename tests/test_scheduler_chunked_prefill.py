@@ -10,6 +10,7 @@ patching _step_prefill_chunk directly.
 
 import logging
 from collections import deque
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +23,7 @@ from mlx_vlm.models.qwen3_5 import language as qwen3_5_language
 
 import omlx.scheduler as scheduler_module
 from omlx.exceptions import PrefillMemoryExceededError
+from omlx.memory_monitor import MemoryMonitor
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import mlx_vlm_qwen4_exp_compat
 from omlx.patches.hy_v3 import apply_hy_v3_patch
@@ -49,6 +51,7 @@ from omlx.scheduler import (
     _PrefillState,
 )
 from omlx.speculative.dflash import depth as draft_depth
+from omlx.utils.metal_sync import chunk_peak, get_peak_memory, reset_peak_memory
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -180,6 +183,55 @@ def test_prefill_interrupts_mtp_cost_timing(chunked):
     assert model.chunk_lengths == [8]
     assert policy.cycle_time_ms("mtp", 2.0, 2.02) is None
     assert abs(policy.cycle_time_ms("mtp", 2.025, 2.04) - 20) < 1e-6
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("other_engine", ["idle", "joins", "already running"])
+def test_flat_overhead_is_the_peak_of_a_chunk_that_ran_alone(
+    chunked, other_engine, monkeypatch
+):
+    mb = 1024**2
+
+    def allocate(size):
+        mx.eval(mx.ones(size * mb, dtype=mx.uint8))
+        mx.synchronize()
+
+    scheduler, model = _make_recording_scheduler("qwen3_5_moe")
+    scheduler.memory_monitor = MemoryMonitor(
+        max_kv_cache_memory=1024 * mb, eviction_enabled=False
+    )
+    scheduler._prefill_min_chunk_tokens = 32
+    monkeypatch.setattr(MemoryMonitor, "uses_flat_overhead_accounting", lambda _: True)
+    forward = type(model).__call__
+
+    def leave_many_sizes_in_the_pool(self, *args, **kwargs):
+        with chunk_peak(0) if other_engine == "joins" else nullcontext():
+            for size in (96, 112, 128, 144):
+                allocate(size)
+        return forward(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(model), "__call__", leave_many_sizes_in_the_pool)
+    reset_peak_memory()
+    active = mx.get_active_memory()
+    allocate(300)
+    request = _make_request("peak", n_tokens=33)
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache"),
+        chunk_peak(0) if other_engine == "already running" else nullcontext(),
+    ):
+        if chunked:
+            state = _make_prefill_state(scheduler, request, n_remaining=32)
+            scheduler._step_prefill_chunk(state)
+        else:
+            cache = [SimpleNamespace(state=mx.array([0]))]
+            scheduler._do_external_prefill(request, list(range(33)), cache)
+
+    overhead = scheduler._prefill_transient_tracker.flat_overhead_bytes_for(False)
+    if other_engine == "idle":
+        assert 144 * mb <= overhead < 160 * mb
+    else:
+        assert overhead == 0
+    assert get_peak_memory() - active >= 300 * mb
 
 
 def test_prefill_chunk_is_not_learned_as_a_lone_request_cycle_cost(monkeypatch):

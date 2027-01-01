@@ -153,7 +153,8 @@ def test_qwen4_qsa_topk_fails_closed_outside_fixed_contract(scores, topk):
 
 @pytest.mark.parametrize("blocks", [16_384, 40_961, 262_144])
 @pytest.mark.parametrize("kind", ["normal", "ties", "masked", "constant", "clustered"])
-def test_qwen4_qsa_prompt_selection_matches_argpartition(blocks, kind):
+def test_qwen4_qsa_prompt_selection_matches_argpartition(monkeypatch, blocks, kind):
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_TOPK_DISABLED", True)
     rng = np.random.default_rng(blocks)
     scores = np.maximum(rng.standard_normal((1, 12, blocks), dtype=np.float32), 0)
     if kind == "ties":

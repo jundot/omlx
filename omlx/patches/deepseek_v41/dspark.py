@@ -14,7 +14,7 @@ from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
 from . import decode_fused
 from .head import head_logits, project_logits
 from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
-from .quantization import pack_activation, quantize_activation
+from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
 
 class DSparkAttention(Attention):
@@ -129,9 +129,27 @@ class ConfidenceHead(nn.Module):
         super().__init__()
         self.proj = nn.Linear(c.dim + c.dspark_markov_rank, 1, bias=False)
 
+    def unpack(self):
+        p = self.proj
+        if isinstance(p, QuantizedProjection):
+            self.proj = nn.Linear(p.input_dims, 1, bias=False)
+            self.proj.weight = mx.dequantize(
+                p.weight,
+                p.scales,
+                p.get("biases"),
+                group_size=p.group_size,
+                bits=p.bits,
+                mode=p.mode,
+            )
+
     def __call__(self, h, markov):
         joined = mx.concatenate([h, markov], axis=-1).astype(mx.float32)
         return (joined @ self.proj.weight.astype(mx.float32).T).squeeze(-1)
+
+    def split(self, h):
+        """The logits of ``h`` alone, and the weights for the Markov embedding."""
+        weight = self.proj.weight[0].astype(mx.float32)
+        return h.astype(mx.float32) @ weight[: h.shape[-1]], weight[h.shape[-1] :]
 
 
 class DSparkBlock(Block):
@@ -181,8 +199,9 @@ class DSparkBlock(Block):
 
     def queue_block(self, model, main_hidden, row, anchor, cache, depth):
         """proposal_forward for a verify whose last committed row (``row``, an array) the
-        host does not know yet, from the first stage. Returns the draft logits and every
-        stage's context rows of ``main_hidden``, or None where the fused stages do not run."""
+        host does not know yet, from the first stage. Returns the draft logits, what
+        ConfidenceHead.split gives for the block, and every stage's context rows of
+        ``main_hidden``, or None where the fused stages do not run."""
         c = model._config
         ready = all(
             item.keys is not None
@@ -214,8 +233,11 @@ class DSparkBlock(Block):
             h, pre = decode_fused.draft_block_nb(
                 stage, h, pre, [ring], cos[at], sin[at], stage._config, shared
             )
-        normed = decode_fused.output_norm(model.mtp[-1].norm, h, pre, shared, c)
-        return head_logits(model.head, normed, draft=True), context
+        _, hidden, sums = decode_fused._expand(decode_fused.residual_of(h, shared), c)
+        normed = decode_fused._norm_quant(*decode_fused._normed(model.mtp[-1].norm, hidden, sums, c))[0]
+        confidence = model.mtp[-1].confidence_head.split(hidden)
+        mx.async_eval(confidence)
+        return head_logits(model.head, normed[None], draft=True), confidence, context
 
 
 def make_stages(c):

@@ -52,7 +52,8 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "mistral_large5",
 )
 
-QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
+QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe", "agnes_pro"})
+LINEAR_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "agnes_delta_attention"})
 
 
 def is_qwen4_exp_model_type(model_type: str | None) -> bool:
@@ -64,7 +65,6 @@ def is_qwen4_exp_model_type(model_type: str | None) -> bool:
 # Paths that run the targeted projections from the checkpoint weights, or
 # bypass the model forward, so an adapter would be skipped without notice.
 _LORA_CONFLICTS = (
-    ("dflash_enabled", "DFlash"),
     ("vlm_mtp_enabled", "VLM MTP"),
     ("qwen35_ane_prefill_enabled", "ANE prefill"),
     ("moe_expert_offload_enabled", "MoE expert offload"),
@@ -411,6 +411,7 @@ class ModelSettings:
         chat_template_kwargs: Extra chat template keyword arguments.
         forced_ct_kwargs: Keys in chat_template_kwargs that cannot be overridden.
         ttl_seconds: Auto-unload after idle seconds (None = no TTL).
+        max_concurrent_requests: Requests this model serves at once (None = global).
         model_type_override: "llm", "vlm", "embedding", "reranker", "decision",
             or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
@@ -550,6 +551,7 @@ class ModelSettings:
         None  # Keys that cannot be overridden by API requests
     )
     ttl_seconds: Optional[int] = None  # Auto-unload after idle seconds (None = no TTL)
+    max_concurrent_requests: int | None = None
     model_type_override: Optional[str] = (
         None  # "llm", "vlm", "embedding", "reranker", "decision", or None (auto)
     )
@@ -734,6 +736,9 @@ class ModelSettings:
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
 
+    embedding_query_prompt: Optional[str] = None
+    embedding_document_prompt: Optional[str] = None
+
     # Metadata
     display_name: Optional[str] = None
     description: Optional[str] = None
@@ -745,6 +750,11 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
+        if (
+            self.max_concurrent_requests is not None
+            and self.max_concurrent_requests < 1
+        ):
+            raise ValueError("max_concurrent_requests must be at least 1")
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping
@@ -848,9 +858,10 @@ class ModelSettings:
         # Get valid field names
         valid_fields = {f.name for f in fields(cls)}
 
-        # Filter to only valid keys
         filtered_data = {
-            k: v for k, v in rename_legacy_fields(data).items() if k in valid_fields
+            k: copy.deepcopy(v)
+            for k, v in rename_legacy_fields(data).items()
+            if k in valid_fields
         }
 
         return cls(**filtered_data)
@@ -888,6 +899,7 @@ class ModelSettingsManager:
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
+        self._unloaded: dict[str, dict[str, Any]] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
 
@@ -1017,6 +1029,7 @@ class ModelSettingsManager:
 
         If the file doesn't exist or is invalid, starts with empty settings.
         """
+        self._unloaded = {}
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
             self._settings = {}
@@ -1045,6 +1058,7 @@ class ModelSettingsManager:
                     _drop_ui_default_mtp_depth(model_data)
                 if dflash_ui_values:
                     _drop_dflash_ui_values(model_data)
+                record = model_data
                 # Settings saved before the vlm_mtp exclusivity rule may
                 # combine vlm_mtp_enabled with processor-backed settings;
                 # __post_init__ would raise and the except below would drop
@@ -1084,6 +1098,7 @@ class ModelSettingsManager:
                     logger.warning(
                         f"Failed to load settings for model '{model_id}': {e}"
                     )
+                    self._unloaded[model_id] = record
 
             logger.info(f"Loaded settings for {len(self._settings)} models")
 
@@ -1094,18 +1109,25 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self, settings: dict[str, ModelSettings] | None = None) -> None:
+    def _save(
+        self,
+        settings: dict[str, ModelSettings] | None = None,
+        unloaded: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         """Save settings to the JSON file.
 
         Must be called while holding the lock.
         """
         if settings is None:
             settings = self._settings
+        if unloaded is None:
+            unloaded = self._unloaded
+        models = {model_id: value.to_dict() for model_id, value in settings.items()}
+        for model_id, record in unloaded.items():
+            models.setdefault(model_id, record)
         data = {
             "version": SETTINGS_VERSION,
-            "models": {
-                model_id: value.to_dict() for model_id, value in settings.items()
-            },
+            "models": models,
         }
         self._write_settings_file(data)
         logger.debug(f"Saved settings for {len(settings)} models")
@@ -1233,14 +1255,20 @@ class ModelSettingsManager:
         with self._lock:
             updated = self._settings.copy()
             updated[model_id] = ModelSettings.from_dict(settings.to_dict())
+            unloaded = self._unloaded
             if settings.is_default:
                 for mid, current in self._settings.items():
                     if mid != model_id and current.is_default:
                         updated[mid] = copy.copy(current)
                         updated[mid].is_default = False
+                unloaded = {
+                    mid: {k: v for k, v in record.items() if k != "is_default"}
+                    for mid, record in unloaded.items()
+                }
 
-            self._save(updated)
+            self._save(updated, unloaded)
             self._settings = updated
+            self._unloaded = unloaded
             logger.info(f"Updated settings for model '{model_id}'")
 
     def delete_settings(self, model_id: str) -> bool:
@@ -1257,8 +1285,9 @@ class ModelSettingsManager:
         """
         with self._lock:
             removed = False
-            if model_id in self._settings:
-                del self._settings[model_id]
+            if model_id in self._settings or model_id in self._unloaded:
+                self._settings.pop(model_id, None)
+                self._unloaded.pop(model_id, None)
                 self._save()
                 removed = True
             if model_id in self._profiles:

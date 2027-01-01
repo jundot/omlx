@@ -49,9 +49,7 @@ Missing experts are read by 12 threads, with at most 48 experts' reads in flight
 
 ## Performance
 
-On a NAX Mac with at least 64 GB of memory, speed priority lets offloaded Mistral Large 5 process 8,192 tokens per prefill step. Attention and routing keep the configured chunk size. Compatible chunks share a pass over the expert weights. A short final chunk runs separately if it would otherwise use a different expert kernel.
-
-With the prefix cache enabled, select speed priority before loading the model. Switching later keeps the existing cache block size, which limits the step until reload.
+Offloaded Mistral Large 5 processes 8,192 tokens per prefill step on every Mac. With context priority, the memory guard shrinks the step when it does not fit. Speed priority keeps the step and refuses a prompt that cannot fit. The prefix cache uses blocks of the same size. Attention and routing keep the configured chunk size, and compatible chunks share a pass over the expert weights. A short final chunk runs separately if it would otherwise use a different expert kernel. oQh experts run the whole step, attention included, in one pass, which needs more memory.
 
 `gemma-4-26b-a4b-it-4bit`, 585-token prompt, 256 generated tokens, warm
 cache (second request; the cold first request additionally pays the initial
@@ -116,7 +114,7 @@ In decode, a slow read no longer leaves the GPU idle. The routing readback class
 
 ## Supported models
 
-The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, and `flint` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
+The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, `ernie5_5_moe`, `flint`, and `nemotron_h` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
 
 For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, RecursiveSI Flint and Mistral Large 5 (NemoChonk). The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers; Mistral Large 5 needs every routed backbone layer trellis coded. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
 
@@ -127,6 +125,8 @@ Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, qua
 On Nano with equally sized experts, the fraction sets the total budget across the 28 routed layers. At 50%, the first nine routed layers keep all 512 experts, fourteen keep 135 each, and five keep 134 each. That is 7,168 slots, the same as 256 per layer. The memory guard can still release slots from any of these layers.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
+
+ERNIE 5.5 Flash streams routed experts from the FP4 release checkpoint (per-expert mxfp4 under the original HF names, fetched as pure byte views) and from MLX-converted builds with stacked quantized `switch_mlp` projections (oQ, oQe and equivalent conversions; oQh v2 builds stream through the trellis path). The FP8 release is not streamable yet. With the toggle on, the release loader skips the expert tables entirely: a 162 GB checkpoint reaches serving state in seconds at 44 GB resident with 25% residency. Lightning MTP cannot be combined with offload for this family.
 
 The common adapter supports stacked `[num_experts, ...]` quantized
 `SwitchGLU` projections and the per-expert layout used by OLMoE conversions.

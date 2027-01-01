@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reuse spare KV capacity in mlx-vlm and mlx-lm ``BatchKVCache``.
+"""Reuse spare KV capacity in mlx-vlm and mlx-lm KV caches.
 
 The stock classes regrow by concatenation, so every 256-token step, merge,
 join and filter copies the whole bank. These methods keep the stock logical
@@ -9,6 +9,7 @@ place. A later join writes into those spare rows (``_rows``), and a ragged
 rollback rolls the bank in place.
 Prefix restore builds mlx-lm caches even for VLM models, so both backends are
 patched in place. Capacity layout adapted from PR #4030.
+A lone row's ``KVCache`` keeps the stock layout and only grows on the ladder.
 """
 
 import weakref
@@ -33,6 +34,8 @@ _MOVE_CHUNK_BYTES = 512 * 1024**2
 # Smaller banks grow all layers in the step that needs the columns.
 _EARLY_GROWTH_MIN_BYTES = 256 * 1024**2
 _early_growth = {"allowed": False, "grown": False}
+_replaced = {"bytes": 0}
+_LONE_LADDER_MIN_STEPS = 32
 
 # mlx: a pending read makes the next write copy the bank; a copy this small costs less than an eval.
 _COPIED_BANK_BYTES = 64 * 1024**2
@@ -50,6 +53,27 @@ def take_early_kv_growth() -> bool:
     return grown
 
 
+def _note_replaced(nbytes: int) -> None:
+    _replaced["bytes"] += nbytes
+    if _replaced["bytes"] >= _EARLY_GROWTH_MIN_BYTES:
+        _replaced["bytes"] = 0
+        _early_growth["allowed"] = False
+        _early_growth["grown"] = True
+
+
+def grow_kv_capacity(cache, capacity: int) -> list[mx.array]:
+    """Move a plain KV cache into buffers of ``capacity`` tokens."""
+    offset = cache.offset
+    grown = []
+    for name in ("keys", "values"):
+        old = getattr(cache, name)
+        new = mx.zeros((*old.shape[:2], capacity, old.shape[3]), dtype=old.dtype)
+        new[..., :offset, :] = old[..., :offset, :]
+        setattr(cache, name, new)
+        grown.append(new)
+    return grown
+
+
 def _logical_kv(cache):
     """``(keys, values)`` cut to the stock (concatenate) width."""
     keys, values = cache.keys, cache.values
@@ -57,6 +81,52 @@ def _logical_kv(cache):
     if keys is None or width is None or width == keys.shape[2]:
         return keys, values
     return keys[..., :width, :], values[..., :width, :]
+
+
+def _join_capacity(width: int, step: int) -> int:
+    return _ladder_capacity(width + step, step, _BANK_FRACTION)
+
+
+def join_growth_cells(
+    caches,
+    lengths: list[int],
+    joining: int,
+    *,
+    banked_cells: int,
+    pending_rows: list[tuple[int, int]],
+) -> int:
+    """Return additional KV cells beyond the joining row's own prefill.
+
+    ``lengths`` projects the admitted rows' widths. Each ``pending_rows``
+    entry gives the projected width and held cells of a row outside the
+    decoding bank.
+    """
+    rows, width = len(lengths) + 1, max(joining, *lengths)
+    unbanked_cells = sum(held for _, held in pending_rows)
+    prefill_growth = sum(max(0, length - held) for length, held in pending_rows)
+    growth = prefill_growth
+    bank = next(
+        (
+            c
+            for c in caches
+            if getattr(c, "_omlx_capacity_managed", False) and c._keys is not None
+        ),
+        None,
+    )
+    if bank is not None:
+        bank_rows, capacity = bank._keys.shape[0], bank._keys.shape[2]
+        width = max(width, bank._logical_width())
+        if rows <= bank_rows and width <= capacity:
+            return growth
+        if width > capacity and bank._rows is not None:
+            for length, held in (*pending_rows, (joining, joining)):
+                if length > capacity:
+                    widened = bank_rows * (_join_capacity(length, bank.step) - capacity)
+                    growth = max(growth, widened + prefill_growth - max(length, held))
+        rows = max(rows, bank_rows)
+        banked_cells = bank_rows * capacity
+    cells = rows * _join_capacity(width, LMBatchKVCache.step)
+    return max(growth, cells - banked_cells - unbanked_cells - joining)
 
 
 class _CapacityMethods:
@@ -187,8 +257,7 @@ class _CapacityMethods:
         self._keys, self._values = keys, values
         self._width = width
         self._rows = live if live < rows else None
-        _early_growth["allowed"] = False
-        _early_growth["grown"] = True
+        _note_replaced(old_k.nbytes + old_v.nbytes)
 
     def update_and_fetch(self, keys, values):
         if self.__dict__.get("_extracts"):
@@ -474,8 +543,7 @@ class _CapacityMethods:
         rows = [int(k.shape[0]) for k, _ in banks]
         # Joins keep arriving while the batch runs, so the new bank keeps the spare rows.
         total = max(sum(rows), int(self._keys.shape[0]))
-        width = max_size + self.step
-        capacity = _ladder_capacity(width, self.step, _BANK_FRACTION)
+        capacity = _join_capacity(max_size, self.step)
         keys = mx.zeros((total, k0.shape[1], capacity, k0.shape[3]), k0.dtype)
         values = mx.zeros((total, v0.shape[1], capacity, v0.shape[3]), v0.dtype)
         start = 0
@@ -512,8 +580,7 @@ class _CapacityMethods:
         dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
 
         # Size for the merge plus its first append, on the capacity ladder.
-        width = max_length + cls.step
-        capacity = _ladder_capacity(width, cls.step, _BANK_FRACTION)
+        capacity = _join_capacity(max_length, cls.step)
         keys = mx.zeros((batch_size, heads, capacity, key_dim), dtype=dt)
         values = mx.zeros((batch_size, heads, capacity, value_dim), dtype=dt)
         for i, (p, c) in enumerate(zip(padding, caches)):
@@ -668,8 +735,45 @@ def install_capacity_methods(cls) -> None:
     cls._omlx_capacity_managed = True
 
 
+def _reserve_decode_columns(cache, count: int) -> None:
+    needed = cache.offset + count
+    if needed < _LONE_LADDER_MIN_STEPS * cache.step:
+        return
+    capacity = int(cache.keys.shape[2])
+    spare = capacity - needed
+    if spare >= 0 and (
+        not _early_growth["allowed"] or spare >= max(cache.step // 2, needed >> 7)
+    ):
+        return
+    replaced = cache.keys.nbytes + cache.values.nbytes
+    grow_kv_capacity(cache, _ladder_capacity(needed, cache.step))
+    _note_replaced(replaced)
+
+
+def _install_decode_growth(cls) -> None:
+    if getattr(cls, "_omlx_decode_growth", False):
+        return
+    original = cls.update_and_fetch
+
+    def update_and_fetch(self, keys, values):
+        if (
+            type(self) is cls
+            and self.keys is not None
+            and keys.shape[2] < self.step
+            and keys.dtype == self.keys.dtype
+            and values.dtype == self.values.dtype
+        ):
+            _reserve_decode_columns(self, keys.shape[2])
+        return original(self, keys, values)
+
+    cls.update_and_fetch = update_and_fetch
+    cls._omlx_decode_growth = True
+
+
 def apply_batch_kv_capacity_patch() -> bool:
     """Patch in place before cache creation; repeated installation is a no-op."""
+    for cls in (KVCache, LMKVCache):
+        _install_decode_growth(cls)
     for cls in (BatchKVCache, LMBatchKVCache):
         install_capacity_methods(cls)
     _install_refill_order()
