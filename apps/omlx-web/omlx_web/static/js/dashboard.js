@@ -9507,7 +9507,10 @@
                     } else if (sortBy === 'likes') {
                         return dir * ((a.likes || 0) - (b.likes || 0));
                     } else if (sortBy === 'size') {
-                        return dir * ((a.size || 0) - (b.size || 0));
+                        const aKnown = a.size > 0;
+                        const bKnown = b.size > 0;
+                        if (aKnown !== bKnown) return aKnown ? -1 : 1;
+                        return dir * (a.size - b.size);
                     } else if (sortBy === 'params') {
                         return dir * ((a.params || 0) - (b.params || 0));
                     }
