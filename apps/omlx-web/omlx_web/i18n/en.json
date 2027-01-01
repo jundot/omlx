@@ -631,6 +631,7 @@
   "settings.integrations.websearch.tavily_api_key_hint": "API key (tvly-...) from the Tavily dashboard.",
   "settings.integrations.websearch.serper_api_key": "Serper API key",
   "settings.integrations.websearch.serper_api_key_hint": "API key from serper.dev.",
+  "settings.integrations.websearch.failover_hint": "Saved keys act as fallbacks in the order Exa, Tavily, Serper when the selected provider fails.",
   "settings.integrations.websearch.searxng_url": "SearXNG instance URL",
   "settings.integrations.websearch.searxng_url_hint": "Base URL of a SearXNG instance with the JSON output format enabled.",
   "settings.integrations.websearch.test_label": "Run a test search with the settings above",
