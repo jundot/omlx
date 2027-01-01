@@ -387,7 +387,16 @@ class BaseEngine(ABC):
                 )
                 for probe in ("A", "B")
             )
-            if isinstance(a, str) and isinstance(b, str):
+            a_ids = getattr(a, "token_ids", None)
+            b_ids = getattr(b, "token_ids", None)
+            if a_ids is not None and b_ids is not None:
+                n_ids = next(
+                    (i for i, (x, y) in enumerate(zip(a_ids, b_ids)) if x != y),
+                    min(len(a_ids), len(b_ids)),
+                )
+                if n_ids:
+                    ids = [int(t) for t in a_ids[:n_ids]]
+            elif isinstance(a, str) and isinstance(b, str):
                 n = next(
                     (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
                     min(len(a), len(b)),
