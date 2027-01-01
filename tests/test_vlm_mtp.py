@@ -527,6 +527,27 @@ def test_root_and_canonical_mtp_weights_are_rejected():
 
 
 def test_qwen_vlm_outer_load_weights_remaps_root_mtp(monkeypatch):
+    from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
+    from mlx_vlm.models import qwen3_5 as q35_outer
+
+    class FakeModel:
+        def load_weights(self, weights, strict=True):
+            self.received_weights = weights
+            self.received_strict = strict
+            return "loaded"
+
+    monkeypatch.setattr(q35_outer, "Model", FakeModel)
+    qwen35_vlm_runtime._patch_vlm_outer_model_load_weights()
+
+    model = FakeModel()
+    model.language_model = SimpleNamespace(mtp=object())
+
+    assert model.load_weights([("mtp.fc.weight", object())], strict=False) == "loaded"
+    assert model.received_weights[0][0] == "language_model.mtp.fc.weight"
+    assert model.received_strict is False
+
+
+def test_qwen_vlm_outer_load_weights_calls_the_base_loader(monkeypatch):
     from mlx import nn
     from mlx_vlm.models import qwen3_5 as q35_outer
 
