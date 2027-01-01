@@ -2340,6 +2340,31 @@ def test_hy_v4_experts_load(tmp_path, kind):
     assert _rel(oqh_model(tokens).logits, want) < 0.03
 
 
+def test_hy_v4_dual_norm_compiles_in_verify_graphs(tmp_path):
+    source, tokens = _tiny_hy_v4(tmp_path, "hy4")
+    out, _ = _oqh_checkpoint(tmp_path, source, _ROUTED_ROLES, 128)
+    install_load_hook()
+    model = load_vlm_model(out, lazy=False, strict=True)
+    lm = model.language_model
+
+    def run(verify, undo):
+        cache = model.make_cache()
+        lm(tokens[:, :20], cache=cache)
+        verify_dispatch.set_armed(verify)
+        cache_rollback.set_undo_armed(undo)
+        try:
+            return lm(tokens[:, 20:24], cache=cache).logits
+        finally:
+            verify_dispatch.set_armed(False)
+            cache_rollback.set_undo_armed(False)
+
+    eager = run(verify=False, undo=False)
+    for undo in (True, False):
+        assert mx.array_equal(run(verify=True, undo=undo), eager)
+    assert lm.model._verify_stack.graphs
+    assert any(layer._verify_tail_graph is not None for layer in lm.model.layers)
+
+
 def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
     from omlx.patches.deepseek_v41.config import TensorSplit
     from omlx.patches.deepseek_v41.loading import tensor_slice

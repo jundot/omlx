@@ -55,7 +55,9 @@ class _DualNorm:
     """RMSNorm that also writes the rotated input of its oQh readers."""
 
     def __call__(self, x):
-        rot, plain = fast.rmsnorm_had(x, self["weight"], self._oqh_signs, self.eps)
+        rot, plain = fast.rmsnorm_had(
+            x, self["weight"], self._oqh_reader.signs, self.eps
+        )
         remember(plain, rot, self._oqh_key)
         return plain
 
@@ -288,7 +290,8 @@ def _bind_readers(norm, readers) -> None:
         or first.block != 256
     ):
         return
-    _set(norm, "_oqh_signs", first.signs.astype(norm["weight"].dtype))
+    # mlx: read signs through the reader so mx.compile traces its captured state.
+    _set(norm, "_oqh_reader", first)
     _set(norm, "_oqh_key", first._oqh_key)
     _rebase(norm, _DualNorm)
 
