@@ -1553,14 +1553,11 @@ def test_glm5_next_experts_load(tmp_path, group_size):
 
 
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
-def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
+def test_glm5_next_fused_decode_kernels_read_oqh_experts(glm5_fused_decode, group_size):
     from omlx.oqh import runtime
-    from omlx.patches import mlx_vlm_glm5_next_compat
     from tests.test_mlx_vlm_glm5_next_compat import _tiny_config
 
-    mlx_vlm_glm5_next_compat.apply_mlx_vlm_glm5_next_compat_patch()
-    from mlx_vlm.models.glm5_next import language
-
+    language = glm5_fused_decode
     # The fused kernels need 512-aligned inputs at 4 bits; the router kernel
     # needs 16 or more experts and fewer than 16 inputs per expert.
     text = _tiny_config().text_config
