@@ -1307,13 +1307,6 @@ def _is_quantized_switch_linear(lin) -> bool:
 
 
 def _iter_switch_glus(model):
-    """Yield ``(parent, key, module, tree_path)`` for every stock expert module.
-
-    mlx ``nn.Module`` subclasses ``dict`` — children are dict items, not
-    attributes — so this walks ``.items()`` and list entries, building the
-    same dotted paths ``tree_flatten`` produces (which is what checkpoint
-    tensor names are matched against at load time).
-    """
     seen = set()
 
     def walk(parent, key, obj, path):

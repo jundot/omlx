@@ -111,7 +111,6 @@ def _inspect(path, signature):
         first_moe, moe_freq = 0, 1
     layers = int(text.get("num_hidden_layers") or 0)
     hidden = int(text.get("hidden_size") or 0)
-    # Mamba, attention and MoE blocks alternate per the config's block list.
     sparse_layers = None
     if kind == "nemotron_h":
         layers = args.num_hidden_layers
@@ -119,6 +118,8 @@ def _inspect(path, signature):
         sparse_layers = {
             i for i, t in enumerate(args.hybrid_override_pattern) if t == "E"
         }
+        if not sparse_layers:
+            return False, "The checkpoint has no routed expert layers."
     intermediate = int(
         text.get(
             "intermediate_size"

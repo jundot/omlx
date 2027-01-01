@@ -24,6 +24,7 @@ try:
     import mlx.core as mx
     import mlx.nn as nn
     from mlx.utils import tree_flatten
+    from mlx_lm.models import nemotron_h
     from mlx_lm.models.switch_layers import SwitchGLU
 
     HAS_MLX = True
@@ -50,6 +51,7 @@ if HAS_MLX:
         release_moe_offload_slots,
         restore_moe_offload_slots,
     )
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 # toy geometry: E large enough that a 25% fraction clears the capacity floor
 E, D, INTER, K, GROUP = 32, 64, 32, 2, 32
@@ -1717,10 +1719,6 @@ def test_mtp_resident_keeps_native_head_unwrapped(tmp_path, mtp_resident):
 
 @pytest.mark.parametrize("latent", [None, 32])
 def test_nemotron_h_streams_two_projection_experts(tmp_path, latent):
-    from mlx_lm.models import nemotron_h
-
-    from omlx.patches.moe_offload_compat import moe_offload_compatibility
-
     config = {
         "model_type": "nemotron_h",
         "vocab_size": 64,
@@ -1783,6 +1781,10 @@ def test_nemotron_h_streams_two_projection_experts(tmp_path, latent):
     assert moe[0].switch_mlp.cache.misses > moe[0].switch_mlp.cache.capacity
     assert mx.allclose(prefill, expected[0], rtol=1e-4, atol=1e-5).item()
     assert mx.allclose(decode, expected[1], rtol=1e-4, atol=1e-5).item()
+
+    config["hybrid_override_pattern"] = "M-*-"
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert not moe_offload_compatibility(tmp_path)[0]
 
 
 def _offloaded_switch(tmp_path, glu, fraction):
