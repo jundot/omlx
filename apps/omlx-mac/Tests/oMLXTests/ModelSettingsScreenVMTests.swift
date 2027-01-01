@@ -94,6 +94,15 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(settings["turboquant_kv_enabled"]?.value as? Bool, true)
     }
 
+    func testMtpDepthOptionCatalogKeepsPlaceholderAcrossLocales() throws {
+        for language in ["en", "de", "it", "ru", "zh-Hans", "ja", "ko", "zh-Hant"] {
+            let bundle = try XCTUnwrap(Bundle(url: XCTUnwrap(Bundle.main.url(forResource: language, withExtension: "lproj"))))
+            let template = NSLocalizedString("settings.acceleration.mtp.depth.option",
+                                             bundle: bundle, value: "__missing__", comment: "")
+            XCTAssertTrue(template.contains("%lld"), language)
+        }
+    }
+
     func testLightningMtpAdaptiveMaxDepthInWorkingProfile() throws {
         let vm = ModelSettingsScreenVM()
         vm.mtpEnabled = true

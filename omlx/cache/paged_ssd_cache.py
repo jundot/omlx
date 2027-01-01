@@ -41,7 +41,7 @@ import numpy as np
 
 from omlx.utils.formatting import format_bytes
 
-from ..utils.fatal import fatal_exit
+from ..utils.fatal import fatal_exit, is_command_buffer_error
 from .interface import CacheManager
 from .pooling_delta import (
     POOLING_CACHE_DELTA_CLASS,
@@ -391,12 +391,11 @@ _NUMERICS_REVISIONS = {
     # and runs Mage-VL's norms and GELU in FP32.
     "mlx_vlm.models.phi4mm.vision": "mlx-vlm-36494b4",
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
-    # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
-    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
     "mlx_vlm.models.llama4.language": "chunked-kv-blocks-1",
+    "mlx_vlm.models.qwen4_exp.language": "qsa-kv-stride-1",
 }
 
 
@@ -4693,6 +4692,36 @@ class PagedSSDCacheManager(CacheManager):
         )
 
     @staticmethod
+    def _recurrent_prefixes(
+        layer_cache_types: list[str] | None, meta_states: list[tuple]
+    ) -> tuple[str, ...]:
+        prefixes = []
+        for i, kind in enumerate(layer_cache_types or ()):
+            if CacheTypeRegistry.is_arrays_family(kind):
+                prefixes.append(f"layer_{i}_")
+            elif kind == "CacheList" and i < len(meta_states) and meta_states[i]:
+                prefixes += [
+                    f"layer_{i}_sub_{j}_"
+                    for j, member in enumerate(meta_states[i][0])
+                    if CacheTypeRegistry.is_arrays_family(member)
+                    or CacheTypeRegistry.is_rotating_family(member)
+                ]
+        return tuple(prefixes)
+
+    @staticmethod
+    def _read_arrays(file_path: Path, arrays: dict[str, Any]) -> None:
+        # mlx: a GPU op waiting on a file read can time out or miss its error.
+        try:
+            mx.eval(arrays)
+        except RuntimeError as e:
+            if is_command_buffer_error(e):
+                raise
+            # mlx: the CPU stream raises an earlier read's error on the next eval.
+            fresh = mx.load(str(file_path))
+            arrays.update({n: fresh[n] for n, a in arrays.items() if a is not None})
+            mx.eval(arrays)
+
+    @staticmethod
     def _arrays_from_entry(
         entry: dict, skip_rotating: bool = False
     ) -> dict[str, mx.array | None]:
@@ -4872,6 +4901,7 @@ class PagedSSDCacheManager(CacheManager):
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
         skip_rotating: bool = False,
+        lazy: bool = False,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4886,6 +4916,8 @@ class PagedSSDCacheManager(CacheManager):
             skip_rotating: When True, rotating layers come back as
                 ``(None, None)`` and their windows are neither read nor
                 promoted. Stored placeholders are returned as they are.
+                Recurrent state is skipped too when the block is not promoted.
+            lazy: When True, tensors are read from the file on first use.
 
         Returns:
             Tuple of (cache_data, metadata_dict) where:
@@ -5021,11 +5053,19 @@ class PagedSSDCacheManager(CacheManager):
                 except (json.JSONDecodeError, TypeError):
                     layer_cache_types = None
 
+            promote = self._hot_cache_enabled and promote_to_hot_cache
             if skip_rotating:
                 prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
+                if not promote:
+                    prefixes += self._recurrent_prefixes(
+                        layer_cache_types, block_metadata.layer_meta_states or []
+                    )
                 for name, arr in arrays.items():
                     if name.startswith(prefixes) and arr.shape != (1,):
                         arrays[name] = None
+
+            if not lazy:
+                self._read_arrays(file_path, arrays)
 
             cache_data = self._reconstruct_cache_data(
                 _decompress_arrays(arrays, file_metadata),
@@ -5066,7 +5106,7 @@ class PagedSSDCacheManager(CacheManager):
             self._stats["hits"] += 1
 
             # Promote to hot cache for faster access next time
-            if self._hot_cache_enabled and promote_to_hot_cache:
+            if promote:
                 self._promote_to_hot_cache(
                     block_hash, arrays, file_metadata, block_metadata
                 )
@@ -5077,6 +5117,8 @@ class PagedSSDCacheManager(CacheManager):
             return cache_data, metadata_dict
 
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.error(f"Failed to load block from SSD cache: {e}")
             self._stats["errors"] += 1
             # Remove corrupted entry

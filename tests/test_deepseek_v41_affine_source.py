@@ -9,6 +9,9 @@ import pytest
 from mlx.utils import tree_flatten
 from test_deepseek_v41 import write_affine_checkpoint
 
+from omlx.patches.deepseek_v41.convert import convert
+from omlx.patches.deepseek_v41.loading import load
+
 
 @pytest.mark.parametrize("index_order,bits", [("sorted", 2), ("insertion", 3)])
 def test_source_affine_checkpoint_loads_whatever_the_index_order(
@@ -194,6 +197,36 @@ def test_source_affine_convert_round_trip_matches_direct_load(tmp_path):
     finally:
         direct.close()
         converted.close()
+
+
+def test_affine_draft_stages_load_a_plain_confidence_head(tmp_path):
+    source, _ = write_affine_checkpoint(
+        tmp_path,
+        preserve_mtp=True,
+        n_mtp_layers=1,
+        dspark_block_size=3,
+        dspark_noise_token_id=2,
+        dspark_target_layer_ids=(2, 3, 4),
+        dspark_markov_rank=64,
+        compress_ratios=(0, 2, 2, 1, 1, 0),
+    )
+    converted = tmp_path / "converted"
+    convert(source, converted, preserve_mtp=True)
+    stored = mx.load(str(source / "model.safetensors"))
+    packed = [
+        stored[f"mtp.0.confidence_head.proj.{name}"]
+        for name in ("weight", "scales", "biases")
+    ]
+    want = mx.dequantize(*packed, group_size=64, bits=2).astype(mx.float32)[0]
+    hidden = mx.random.normal((3, 64))
+    for path in (source, converted):
+        model, _ = load(path, preserve_mtp=True)
+        try:
+            scores, markov = model.language_model.mtp[-1].confidence_head.split(hidden)
+            assert mx.allclose(scores, hidden @ want[:64], atol=1e-5)
+            assert mx.array_equal(markov, want[64:])
+        finally:
+            model.close()
 
 
 def test_source_quantization_spec_reads_declarations():

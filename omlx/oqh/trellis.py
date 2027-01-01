@@ -130,14 +130,56 @@ class TrellisLinear(_Tensors):
             ):
                 return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
-        config = _config_for(self)
-        if config is not None and prefill.takes_a8(rows) and _shape_eligible(x, config):
+        if self._takes_a8(x, rows, prefill):
             y = prefill.a8(rows, self._rotated(x, flat, prefill.quantize, True))
         elif prefill.expands(rows):
             y = flat @ prefill.weight().T
         else:
             y = prefill(flat, self._rotated(x, flat, prefill.rotate))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+
+    def _takes_a8(self, x: mx.array, rows: int, prefill: gemm.DensePrefill) -> bool:
+        config = _config_for(self)
+        return (
+            config is not None and prefill.takes_a8(rows) and _shape_eligible(x, config)
+        )
+
+    def trellis_swiglu(self, x: mx.array, gate, up) -> mx.array | None:
+        """Fuse a dense bf16 SwiGLU into the down projection's input rotation."""
+        if (
+            x.dtype != mx.bfloat16
+            or type(gate) is not TrellisLinear
+            or type(up) is not TrellisLinear
+        ):
+            return None
+        rows = x.size // x.shape[-1]
+        prefill = self.kernels()[1]
+        a8 = self._takes_a8(x, rows, prefill)
+        if not a8 and (
+            rows <= QMV_MAX_ROWS or prefill.rot_in < 512 or prefill.expands(rows)
+        ):
+            return None
+        g = gate(x).reshape(rows, -1)
+        u = up(x).reshape(rows, -1)
+        if a8:
+            y = prefill.a8(rows, prefill.quantize(u, g))
+        else:
+            y = prefill(u, prefill.rotate(u, g))
+        return y.reshape(*x.shape[:-1], -1)
+
+    def trellis_norm_gate(
+        self, x: mx.array, z: mx.array, norm: nn.Module
+    ) -> mx.array | None:
+        """Fuse Qwen's per-head RMSNorm and SiLU gate into the A8 output projection."""
+        if x.dtype != mx.bfloat16 or z.dtype != x.dtype or norm.weight.dtype != x.dtype:
+            return None
+        rows = x.shape[1]
+        flat = x.reshape(1, rows, -1)
+        prefill = self.kernels()[1]
+        if not self._takes_a8(flat, rows, prefill):
+            return None
+        packed = prefill.quantize(flat[0], z.reshape(rows, -1), norm)
+        return prefill.a8(rows, packed).reshape(1, rows, -1)
 
     def nax_rows(self, x: mx.array) -> mx.array:
         """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
@@ -168,6 +210,13 @@ class TrellisLinear(_Tensors):
                     ]
                 )
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+
+    def nax_rope_rows(self, x: mx.array, cos, sin, width: int) -> mx.array:
+        """``nax_rows`` of at most 16 bf16 rows ``x`` [M, K] with ``NaxRows.launch``'s
+        RoPE on its outputs."""
+        if self._nax is None:
+            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+        return self._nax.launch(x, rope=(cos, sin, width))[0]
 
     def _nax_rotated(self, x, flat, nax) -> tuple[mx.array, mx.array] | None:
         key = self._input_key
@@ -288,7 +337,7 @@ class _PagedBlock:
     def slots(self, x, indices):
         return self(x, indices, None)
 
-    def _prefill(self, x, indices, scores, residual):
+    def _prefill(self, x, indices, scores, residual, a8):
         ids = np.asarray(indices).reshape(-1)
         k = self.top_k
         cache = self.cache
@@ -308,7 +357,7 @@ class _PagedBlock:
                     cache.read_ahead(sorted_ids[cuts[i + 1] : cuts[i + 2]].tolist())
                 block = self.build(1, None)
                 part, inv = block._prefill_contributions(
-                    rows[pos // k], slots, weights[pos]
+                    rows[pos // k], slots, weights[pos], a8
                 )
                 parts.append(part[inv])
                 mx.eval(parts[-1])
@@ -319,7 +368,9 @@ class _PagedBlock:
             return mx.concatenate(parts)[inverse].astype(x.dtype)
         if self.shared is not None:
             block = self.build(0)
-            shared, inv = block._prefill_contributions(rows, indices[:, :0], weights)
+            shared, inv = block._prefill_contributions(
+                rows, indices[:, :0], weights, a8
+            )
             parts.append(shared)
             inverse = mx.concatenate(
                 [inverse.reshape(-1, k), (ids.size + inv)[:, None]], axis=1
@@ -332,7 +383,7 @@ class _PagedBlock:
             x.dtype,
         )
 
-    def __call__(self, x, indices, scores, residual=None):
+    def __call__(self, x, indices, scores, residual=None, a8=False):
         hidden, k = x.shape[-1], indices.shape[-1]
         shape = x.shape if scores is not None else (*indices.shape, hidden)
         if not indices.size:
@@ -342,7 +393,7 @@ class _PagedBlock:
         weights = scores.reshape(-1, k) if scores is not None else None
         skip = residual.reshape(-1, hidden) if residual is not None else None
         if len(rows) > moe.decode_rows():
-            return self._prefill(rows, ids, weights, skip).reshape(shape)
+            return self._prefill(rows, ids, weights, skip, a8).reshape(shape)
         step = self.cache.capacity // k
         outputs = []
         for start in range(0, len(rows), step):

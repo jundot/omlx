@@ -607,6 +607,15 @@ def _patch_video_processor_bug():
     _video_processor_patched = True
 
 
+_IMAGE_LIMIT_NAMES = (
+    "min_pixels",
+    "max_pixels",
+    "max_soft_tokens",
+    "min_image_tokens",
+    "max_image_tokens",
+)
+
+
 def _fix_processor_none_pixels(processor):
     """Set sensible defaults when preprocessor_config.json has null pixels.
 
@@ -3210,6 +3219,11 @@ class VLMBatchedEngine(BaseEngine):
                 get_mlx_executor(), attach_specprefill_draft, self, draft_path
             )
 
+        if self.model_type == "deepseek_v41":
+            await loop.run_in_executor(
+                get_mlx_executor(), self._vlm_model.language_model.compile_step_kernels
+            )
+
         # Inject mlx-lm tool calling support into VLM tokenizer
         self._inject_tool_calling(self._tokenizer)
 
@@ -3593,6 +3607,15 @@ class VLMBatchedEngine(BaseEngine):
                 )
 
         return prompt, image_message_ranges, formatted_messages, template_target
+
+    def _image_cache_keys(self, image_hashes: list[str]) -> list[str]:
+        image_processor = getattr(self._processor, "image_processor", None)
+        limits = [
+            f"{name}={value}"
+            for name in _IMAGE_LIMIT_NAMES
+            if isinstance(value := getattr(image_processor, name, None), int)
+        ]
+        return [":".join([h, *limits]) for h in image_hashes]
 
     def _video_cache_identity(self, video_hashes: list[str]) -> str:
         """Prefix-cache identity for a request's clips.
@@ -4258,7 +4281,7 @@ class VLMBatchedEngine(BaseEngine):
             if prompt.count(marker) != len(images):
                 return None
 
-            per_hashes = compute_per_image_hashes(images)
+            per_hashes = self._image_cache_keys(compute_per_image_hashes(images))
             feats: List[Optional[mx.array]] = []
             grids: List[Optional[List[int]]] = []
             for h in per_hashes:
@@ -4683,7 +4706,7 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
 
-        cumulative_hashes = image_hash_prefixes(images)
+        cumulative_hashes = self._image_cache_keys(image_hash_prefixes(images))
         if model_type == QWEN4_EXP_MODEL_TYPE:
             # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
             # A new image key keeps those cached blocks from being restored.
@@ -5024,7 +5047,7 @@ class VLMBatchedEngine(BaseEngine):
                 # Fast path already assembled the combined features.
                 and fast_cached_features is None
             ):
-                per_hashes = compute_per_image_hashes(images)
+                per_hashes = self._image_cache_keys(compute_per_image_hashes(images))
                 cached_per_image = [
                     self._vision_cache.get(h, self._model_name) for h in per_hashes
                 ]

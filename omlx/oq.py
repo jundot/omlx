@@ -82,7 +82,11 @@ from omlx.model_discovery import (
     decision_kind,
     is_unsupported_pplx,
 )
-from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from omlx.model_settings import (
+    LINEAR_ATTENTION_LAYER_TYPES,
+    QWEN4_EXP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
+)
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
 from omlx.patches.bailing_moe_v3_vl import apply_ling_vl_patch, with_nextn_default
 
@@ -10173,11 +10177,12 @@ class OQImatrixCollector:
             if getattr(x, "shape", ()) and int(x.shape[-1]) != in_dim:
                 return
             mx.eval(x)
-            x_np = np.asarray(x.astype(mx.float32)).reshape(-1, in_dim)
+            squared = mx.square(x.astype(mx.float32))
+            x_np = np.asarray(squared).reshape(-1, in_dim)
             if x_np.shape[0] == 0:
                 return
             entry = self._ensure_entry(name, (in_dim,), (1,))
-            entry.in_sum2 += np.square(x_np, dtype=np.float32).sum(axis=0)
+            entry.in_sum2 += x_np.sum(axis=0)
             entry.counts[0] += x_np.shape[0]
         except Exception as e:
             logger.debug("oQe imatrix dense capture skipped for %s: %s", name, e)
@@ -11252,7 +11257,7 @@ def _streamed_qwen4_exp_state(config: dict, calib_data, embedded):
     causal_mask = nn.MultiHeadAttention.create_additive_causal_mask(seq_len)
     causal_mask = causal_mask.astype(inputs.dtype)
     layer_masks = [
-        None if layer_type == "linear_attention" else causal_mask
+        None if layer_type in LINEAR_ATTENTION_LAYER_TYPES else causal_mask
         for layer_type in layer_types
     ]
     position_ids = mx.broadcast_to(

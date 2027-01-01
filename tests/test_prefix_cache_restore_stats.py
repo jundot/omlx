@@ -283,3 +283,35 @@ def test_hit_leaving_one_token_restores_drafter_context(
     assert request.cached_tokens == prompt_length - 1
     assert drafter.prepared == [("hit", list(range(prompt_length)), prompt_length - 1)]
     scheduler._do_external_prefill.assert_not_called()
+
+
+def test_cache_hit_short_of_join_headroom_stays_queued(cached_scheduler, monkeypatch):
+    scheduler, _ = cached_scheduler
+    monkeypatch.setattr("omlx.scheduler.mx.get_active_memory", lambda: 0)
+    monkeypatch.setattr("omlx.scheduler.get_phys_footprint", lambda: 0)
+    del scheduler._preflight_memory_check
+    scheduler._prefill_memory_guard = True
+    scheduler.batch_generator._generation_batch.prompt_cache = []
+    scheduler.memory_monitor.set_model_info(num_layers=32, num_kv_heads=8, head_dim=192)
+    running = Request(request_id="running", prompt="", sampling_params=SamplingParams())
+    running.prompt_token_ids = list(range(100, 40100))
+    running.num_prompt_tokens = 40000
+    scheduler.running["running"] = running
+    alone = scheduler._admission_estimate(
+        num_prompt_tokens=9, cached_tokens=0, current=0
+    ).estimated
+    slack = scheduler.memory_monitor.estimate_prompt_kv_bytes(1000)
+    scheduler._memory_hard_limit_bytes = int((alone + slack) * 1.2)
+    request = Request(
+        request_id="lookup", prompt=list(range(9)), sampling_params=SamplingParams()
+    )
+    scheduler.add_request(request)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.waiting) == [request]
+    assert request.prompt_cache is None
+    assert request.block_table.num_tokens == 8
+
+    del scheduler.running["running"]
+    assert scheduler._schedule_waiting() == ([request], [])
+    assert request.cached_tokens == 8

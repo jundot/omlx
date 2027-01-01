@@ -21,7 +21,9 @@ windows, 15 when the tail repeats the source verbatim for the configured match
 length and the previous copy was accepted whole (text being copied out, like an
 edited file, rather than a repeated pattern whose details change every few
 lines). A target that verifies longer windows copies 63, 255, then 511 tokens
-on such a run.
+on such a run. A copy can also follow the drafts a block drafter keeps
+(DeepSeek V4.1): the match then includes those drafts, and it takes 3, 5 or 10
+tokens at a match of 4, 8 or 16.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ _MIN_COPY = 2
 _CANDIDATES = 32
 _MISSES_BEFORE_QUIET = 4
 _QUIET_CYCLES = 8
+_AFTER_BLOCK = ((16, 10), (8, 5), (4, 3))
 _TEXT_MATCH = 8
 _TEXT_BLOCK = 8192
 # Token ids fit in 20 bits (Qwen vocabularies are ~250K), so a 3-gram packs
@@ -179,19 +182,9 @@ class ContextCopy:
                     bucket.append(end)
         return indexed or bool(rebuilt)
 
-    def propose(self, limit: int, wide_limit: int | None = None) -> List[int]:
-        """Tokens that followed the longest earlier match of the tail.
-
-        ``wide_limit`` (default ``limit``) caps a verbatim wide copy, so a
-        block drafter's caller can let one run past its block.
-        """
-        if self._quiet:
-            self._quiet -= 1
-            return []
+    def _longest_match(self) -> tuple[List[int], int, int]:
         ids = self._ids
         n = len(ids)
-        if limit < _MIN_COPY or n <= self._enter_match:
-            return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
         candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
@@ -231,6 +224,30 @@ class ContextCopy:
                     length += 1
                 if length > best_len:
                     best_end, best_len, source = end, length, text_ids
+        return source, best_end, best_len
+
+    def follow(self, drafts: Sequence[int], limit: int) -> List[int]:
+        """Tokens that followed an earlier occurrence of the tail plus ``drafts``."""
+        known = len(self._ids)
+        self._ids += drafts
+        source, end, matched = self._longest_match()
+        take = next((take for least, take in _AFTER_BLOCK if matched >= least), 0)
+        copied = source[end + 1 : end + 1 + min(take, limit)]
+        del self._ids[known:]
+        return copied
+
+    def propose(self, limit: int, wide_limit: int | None = None) -> List[int]:
+        """Tokens that followed the longest earlier match of the tail.
+
+        ``wide_limit`` (default ``limit``) caps a verbatim wide copy, so a
+        block drafter's caller can let one run past its block.
+        """
+        if self._quiet:
+            self._quiet -= 1
+            return []
+        if limit < _MIN_COPY or len(self._ids) <= self._enter_match:
+            return []
+        source, best_end, best_len = self._longest_match()
         if best_len < self._enter_match:
             return []
         verbatim = (

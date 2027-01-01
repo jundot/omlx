@@ -672,7 +672,7 @@ class _ExpertSlots:
         # expert sits in the slot it keeps. That is the restore path, and the
         # copy covers the whole bank, so skipping the gather holds the
         # transient at old + new instead of old + gather + new.
-        in_place = not compact and sorted(self.slot_of.values()) == list(
+        in_place = len(order) < capacity and sorted(self.slot_of.values()) == list(
             range(len(order))
         )
         index = (
