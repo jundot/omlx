@@ -392,7 +392,7 @@ def test_fp16_recast_keeps_image_features(applied):
     after = model.encode_image(pixels, image_grid_thw=grid)
 
     assert bool(mx.array_equal(after, before))
-    assert "fp16-recast-lm" in numerics_revision_for_model(model).split(",")
+    assert numerics_revision_for_model(model) == "fp16-recast-lm"
 
 
 def test_centered_rms_norm_preserves_transformers_fp32_order(applied):

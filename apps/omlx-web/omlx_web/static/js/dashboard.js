@@ -354,6 +354,7 @@
                 trust_remote_code: false,
                 embedding_audio_enabled: false,
                 embedding_audio_max_seconds: null,
+                max_concurrent_requests: null,
                 embedding_query_prompt: '',
                 embedding_document_prompt: '',
             },
@@ -2377,6 +2378,7 @@
                     max_tool_result_tokens: s.max_tool_result_tokens || null,
                     reasoning_parser: s.reasoning_parser || '',
                     ttl_seconds: s.ttl_seconds ?? null,
+                    max_concurrent_requests: s.max_concurrent_requests ?? null,
                     enableIndexCache: !!(s.index_cache_freq),
                     index_cache_freq: s.index_cache_freq || null,
                     turboquant_kv_enabled: !isDiffusion && !model?.is_paroquant
@@ -3693,6 +3695,7 @@
                     force_sampling: ms.force_sampling,
                     reasoning_parser: ms.reasoning_parser || null,
                     ttl_seconds: ms.ttl_seconds || null,
+                    max_concurrent_requests: ms.max_concurrent_requests || null,
                     index_cache_freq: ms.enableIndexCache
                         ? (ms.index_cache_freq || 4)
                         : 0,
@@ -5397,8 +5400,11 @@
             startStatsRefresh() {
                 this.stopStatsRefresh();
                 this.loadStats();
-                this._statsRefreshTimer = setInterval(() => {
-                    this.loadStats(false);
+                this._statsRefreshTimer = setInterval(async () => {
+                    if (this._statsRefreshPending) return;
+                    this._statsRefreshPending = true;
+                    await this.loadStats(false);
+                    this._statsRefreshPending = false;
                 }, 500);
             },
 
@@ -8869,7 +8875,7 @@
             oqSelectedModelHasNgramTable() {
                 const type = (this.oqSelectedModelType() || '')
                     .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
-                return type === 'deepseek_v41' || type === 'qwen4_exp' || type === 'qwen4_moe';
+                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro'].includes(type);
             },
 
             oqPreservesNgram() {
@@ -9501,7 +9507,10 @@
                     } else if (sortBy === 'likes') {
                         return dir * ((a.likes || 0) - (b.likes || 0));
                     } else if (sortBy === 'size') {
-                        return dir * ((a.size || 0) - (b.size || 0));
+                        const aKnown = a.size > 0;
+                        const bKnown = b.size > 0;
+                        if (aKnown !== bKnown) return aKnown ? -1 : 1;
+                        return dir * (a.size - b.size);
                     } else if (sortBy === 'params') {
                         return dir * ((a.params || 0) - (b.params || 0));
                     }

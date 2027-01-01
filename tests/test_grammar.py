@@ -911,6 +911,38 @@ class TestCompileGrammarForRequest:
             max_whitespace_cnt=32,
         )
 
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        ("pattern", "accepted", "rejected"),
+        [
+            (r"\S", "two words", "  "),
+            ("^A", "A title", "No A"),
+            ("^a|b$", "xb", "xa"),
+            ("(?i)foo", "a FOO b", "bar"),
+            ("(^foo|bar)$", "foo", "xfoo"),
+        ],
+    )
+    def test_json_schema_pattern_matches_anywhere(self, pattern, accepted, rejected):
+        vocab = [chr(i) for i in range(32, 127)] + ["</s>"]
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab))
+        schema = {
+            "type": "object",
+            "properties": {"default": {"type": "string", "pattern": pattern}},
+            "patternProperties": {"^x-": {"type": "integer"}},
+            "required": ["default"],
+            "additionalProperties": False,
+        }
+        compiled = self._call(
+            _make_engine(grammar_compiler=compiler),
+            response_format={"type": "json_schema", "json_schema": {"schema": schema}},
+        )
+
+        def accepts(value):
+            return xgr.GrammarMatcher(compiled).accept_string(json.dumps(value))
+
+        assert accepts({"default": accepted, "x-id": 1})
+        assert not accepts({"default": rejected})
+
     def test_bare_regex(self):
         compiler = MagicMock()
         compiler.compile_regex.return_value = "compiled_regex"

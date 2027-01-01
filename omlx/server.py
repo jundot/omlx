@@ -120,6 +120,7 @@ from .api.grammar import (
     JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
     compile_qwen4_grammar,
+    with_search_patterns,
     with_tool_call_alternative,
 )
 from .api.markitdown import (
@@ -241,6 +242,7 @@ from .engine.distributed import DistributedInferenceError
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
+from .engine.splash import SplashEngine
 from .engine.decision import DecisionEngine
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
@@ -2757,6 +2759,10 @@ def _prepare_chat_prompt_for_request(
             messages, tools, chat_template_kwargs, is_partial
         )
         return len(prepared[1]) + getattr(prepared, "image_tokens", 0), prepared
+    if type(engine) is SplashEngine and not is_partial:
+        prepared = engine.prepare_chat_prompt(messages, tools, chat_template_kwargs)
+        if prepared is not None:
+            return len(prepared[1]), prepared
     return (
         engine.count_chat_tokens(
             messages,
@@ -2769,11 +2775,7 @@ def _prepare_chat_prompt_for_request(
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
-    """Call ``prepare(engine, ...)`` in a worker thread for batched engines.
-
-    Encoding a long prompt on the event loop stalls every other stream.
-    """
-    if type(engine) in (BatchedEngine, VLMBatchedEngine):
+    if type(engine) in (BatchedEngine, VLMBatchedEngine, SplashEngine):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
 
@@ -6454,7 +6456,7 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
-    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+    if reasoning_parser is None and engine.model_type in ("qwen4_exp", "agnes_pro"):
         return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
@@ -6756,6 +6758,8 @@ def _compile_grammar_for_request(
         return None
 
     try:
+        if fmt["type"] == "json_schema":
+            fmt = {**fmt, "json_schema": with_search_patterns(fmt["json_schema"])}
         markers = _grammar_tool_markers(engine, tools, reasoning_parser)
         if markers:
             fmt = with_tool_call_alternative(fmt, *markers)
@@ -8903,6 +8907,7 @@ async def create_anthropic_message(
             # Claude Code sends no thinking field here for non-Claude model
             # names. Bound reasoning to its deadline, but do not turn it on.
             chat_kwargs["thinking_budget"] = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
+            chat_kwargs["max_tokens"] += _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
 
         if internal_tools and getattr(request.tool_choice, "type", None) == "none":
             chat_kwargs["uncallable_tools"] = internal_tools

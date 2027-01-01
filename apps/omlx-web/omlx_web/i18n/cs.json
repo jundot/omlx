@@ -1376,6 +1376,8 @@
   "modal.model_settings.top_k": "Top K",
   "modal.model_settings.ttl_seconds": "TTL (sekundy)",
   "modal.model_settings.ttl_seconds_hint": "Automaticky uvolní model, když je po tuto dobu nečinný.",
+  "modal.model_settings.max_concurrent_requests": "Max. souběžných požadavků",
+  "modal.model_settings.max_concurrent_requests_hint": "Kolik požadavků tento model zpracovává najednou. Ostatní čekají, až na ně přijde řada. Prázdné = globální limit.",
   "modal.model_settings.ttl_pinned": "Připnuto",
   "modal.model_settings.ttl_no_ttl": "Bez TTL",
   "modal.model_settings.ttl_global_fallback": "Globální výchozí: {seconds} s",

@@ -6,6 +6,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from omlx.patches.deepseek_v4 import switch_layers
 from omlx.patches.deepseek_v41 import (
     activation,
     decode_fused,
@@ -13,6 +14,7 @@ from omlx.patches.deepseek_v41 import (
     hyper_connection,
     index_rows_nax,
     kernels,
+    language,
     routing,
 )
 from omlx.patches.deepseek_v41.gemv import mxfp8_gemv
@@ -517,6 +519,7 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
     record(hyper_connection, "_sinkhorn_kernel")
     record(hyper_connection, "_post_kernel")
     record(routing, "_kernel")
+    record(switch_layers, "_mxfp4_block_builder")
 
     mx.random.seed(509)
     for count in (100, 101, 129):
@@ -541,8 +544,11 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
         routed = mx.random.normal((6 * rows, 1, 128)).astype(mx.bfloat16)
         inverse = mx.arange(6 * rows, dtype=mx.uint32)
         assert routing.combine_sorted_experts(routed, inverse, x) is not None
+        meta, count = switch_layers._build_mxfp4_blocks(mx.zeros(20 * rows), 4, 16)
+        assert meta.shape == ((20 * rows + 15) // 16 + 4, 3)
+        assert np.array(meta[: count.item()])[:, 2].sum() == 20 * rows
 
-    assert len(templates) == 8
+    assert len(templates) == 9
     assert {key: len(seen) for key, seen in templates.items() if len(seen) != 1} == {}
 
 
@@ -715,6 +721,49 @@ def test_deep_prefill_candidate_source_matches_full_scores(
     assert calls and max(calls) <= 64 << 20
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(blocks, expected_blocks)
+
+
+def test_index_query_matches_the_launches_it_replaces():
+    mx.random.seed(29)
+    q = mx.random.normal((1, 3, 32, 128)).astype(mx.bfloat16)
+    q[0, 1, 5] = 0
+    w = mx.random.normal((1, 3, 32)).astype(mx.bfloat16)
+    cos, sin = mx.random.normal((3, 32)), mx.random.normal((3, 32))
+    got, weights = index_rows_nax.index_query(q, w, cos, sin, 1 / 64)
+    rotated = activation.rope_activation(q, cos, sin)
+    assert mx.array_equal(got, quantize_activation(rotated, bits=4)).item()
+    scaled = (w.astype(mx.float32) / 64).astype(mx.bfloat16)
+    assert mx.array_equal(weights, scaled.astype(mx.float32)).item()
+
+
+@pytest.mark.parametrize(
+    "ratio,dim,group,dtype",
+    [
+        (2, 512, 16, mx.float32),
+        (1, 512, 16, mx.bfloat16),
+        (1, 512, 16, mx.float32),
+        (1, 128, 32, mx.bfloat16),
+        (1, 64, 32, mx.bfloat16),
+    ],
+)
+def test_normed_kv_rows_match_the_launches_they_replace(ratio, dim, group, dtype):
+    mx.random.seed(31)
+    norm = language.RMSNorm(dim, 1e-20)
+    norm.weight = mx.random.uniform(shape=(dim,)).astype(mx.bfloat16)
+    cos, sin = mx.random.normal((3, 32)), mx.random.normal((3, 32))
+    kv, gate = mx.random.normal((1, 3 * ratio, dim)).astype(dtype), None
+    pooled = kv
+    if ratio > 1:
+        gate = 3 * mx.random.normal(kv.shape)
+        weights = mx.softmax(gate.reshape(1, 3, ratio, dim), axis=2)
+        pooled = mx.sum(kv.reshape(weights.shape) * weights, axis=2).astype(mx.bfloat16)
+    got, packed = decode_fused._normed_rows(
+        kv, gate, ratio, norm, cos, sin, mx.bfloat16, group, group == 16
+    )
+    want = norm(pooled)
+    assert mx.array_equal(got, want).item()
+    rotated = activation.rope_activation(want, cos, sin)
+    assert mx.array_equal(packed, pack_activation(rotated, 4, group, group == 16)).item()
 
 
 @pytest.mark.skipif(not kernels.nax_indexer_available(), reason="needs M5 tensor units")

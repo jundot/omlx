@@ -385,6 +385,9 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
         return None
 
     gate, up, down = mlp.gate_proj, mlp.up_proj, mlp.down_proj
+    trellis = getattr(down, "trellis_swiglu", None)
+    if trellis is not None and activation is _swiglu():
+        return trellis(x, gate, up)
     gate_plan = classify_linear(gate)
     up_plan = classify_linear(up)
     down_plan = classify_linear(down)

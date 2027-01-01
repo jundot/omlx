@@ -21594,6 +21594,42 @@
         }
       }
     },
+    "models.library.files" : {
+      "comment" : "Tooltip and context menu item that opens the model's Hugging Face file list, to review downloads and fetch more files",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Files…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файлы…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件…"
+          }
+        }
+      }
+    },
     "models.library.gguf.help" : {
       "comment" : "Tooltip on the GGUF badge in the model library",
       "extractionState" : "manual",
@@ -38163,6 +38199,18 @@
             "value" : "Predefinito del modello"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル既定"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38173,6 +38221,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "模型默认"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
           }
         }
       }
@@ -38199,6 +38253,18 @@
             "value" : "%lld token"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld トークン"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38209,6 +38275,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld 个 Token"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
           }
         }
       }
@@ -41791,6 +41863,168 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "請求未設定 max_length 時，超過此長度的輸入會被截斷。"
+          }
+        }
+      }
+    },
+    "settings.basic.max_concurrent.label" : {
+      "comment" : "Row label for the per-model limit on simultaneous requests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximale gleichzeitige Anfragen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max Concurrent Requests"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Richieste simultanee max"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大同時リクエスト数"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최대 동시 요청 수"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Максимум одновременных запросов"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大并发请求数"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大並行請求數"
+          }
+        }
+      }
+    },
+    "settings.basic.max_concurrent.sub" : {
+      "comment" : "Sublabel for the per-model limit on simultaneous requests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wie viele Anfragen dieses Modell gleichzeitig bearbeitet. Die übrigen warten. Leer = globales Limit."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "How many requests this model works on at once. The rest wait their turn. Empty = the global limit."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quante richieste elabora questo modello contemporaneamente. Le altre attendono il loro turno. Vuoto = limite globale."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルが同時に処理するリクエスト数。残りは順番を待ちます。空欄 = グローバルの上限。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델이 동시에 처리하는 요청 수입니다. 나머지는 순서를 기다립니다. 비워 두면 전역 한도를 사용합니다."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сколько запросов эта модель обрабатывает одновременно. Остальные ждут очереди. Пусто = общий лимит."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此模型同时处理的请求数，其余请求排队等候。留空 = 使用全局上限。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此模型同時處理的請求數，其餘請求依序等候。留空 = 使用全域上限。"
+          }
+        }
+      }
+    },
+    "settings.basic.max_concurrent.error" : {
+      "comment" : "Error when the per-model request limit is not a whole number of 1 or more",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximale gleichzeitige Anfragen muss eine ganze Zahl ab 1 oder leer sein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max Concurrent Requests must be a whole number of 1 or more, or empty."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Richieste simultanee max deve essere un numero intero pari o superiore a 1, oppure vuoto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大同時リクエスト数は1以上の整数か空欄にしてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최대 동시 요청 수는 1 이상의 정수이거나 비어 있어야 합니다."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Максимум одновременных запросов: целое число от 1 или пусто."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大并发请求数必须是 1 或以上的整数，或留空。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大並行請求數必須是 1 或以上的整數，或留空。"
           }
         }
       }

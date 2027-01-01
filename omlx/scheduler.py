@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -96,6 +97,7 @@ from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
+    grow_kv_capacity,
     take_early_kv_growth,
 )
 from .prefill.packed import (
@@ -145,6 +147,7 @@ from .utils.metal_sync import (
     _default_generation_stream,
     _mx_buffer_access_lock,
     _sync_and_clear_cache,
+    chunk_peak,
     clear_thread_streams,
     set_chunk_memory_limit,
     unreleased_graphics_bytes,
@@ -1916,21 +1919,6 @@ def _reserved_spare_bytes(caches: Any, tokens: int | None = None) -> int:
             hook = getattr(c, "prefill_spare_bytes", None)
             spare += int(hook()) if callable(hook) else 0
     return spare
-
-
-def _grow_kv_capacity(cache_obj: Any, capacity: int) -> list[mx.array]:
-    """Move a plain KV cache into buffers of ``capacity`` tokens."""
-    offset = cache_obj.offset
-    grown = []
-    for name in ("keys", "values"):
-        old = getattr(cache_obj, name)
-        # Writing into a fresh zeros buffer reuses it in place, so the grow
-        # allocates one buffer per array instead of a pad plus a concat.
-        new = mx.zeros((*old.shape[:2], capacity, old.shape[3]), dtype=old.dtype)
-        new[..., :offset, :] = old[..., :offset, :]
-        setattr(cache_obj, name, new)
-        grown.append(new)
-    return grown
 
 
 # Holds the restored TurboQuant cache on the dense layer that replaces it
@@ -5248,7 +5236,11 @@ class Scheduler:
             # fence, the synchronization pattern implicated in the #2197 and
             # #2183 engine hangs on macOS 26.
             _trace_model_start = time.perf_counter()
-            with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+            with (
+                Scheduler._chunk_backpressure(self),
+                chunk_peak(_pre_active) as peak,
+                mx.stream(self._stream),
+            ):
                 model_kwargs = Scheduler._prefill_forward_kwargs(
                     self,
                     n_to_process,
@@ -5382,6 +5374,7 @@ class Scheduler:
                 requested_step=prefill_step_size,
                 throttled=throttled,
                 gathered_core=gathered_core,
+                peak_growth_bytes=peak.growth_bytes,
                 unowned_pool_bytes=Scheduler._unowned_pool_bytes(
                     self,
                     n_to_process,
@@ -5649,6 +5642,11 @@ class Scheduler:
             + recent_reclaim
         )
         return max(base_prediction, reallocation_prediction)
+
+    def full_chunk_bytes(self) -> int:
+        """Memory the prefill guard predicts for one chunk of the full size."""
+        step = self._base_prefill_step_size(0, sys.maxsize)
+        return int(self._predicted_chunk_transient(step, step))
 
     def _admission_transient_bound(
         self, n_tokens: int, kv_len: int, *, gathered_core: bool = False
@@ -6504,7 +6502,7 @@ class Scheduler:
         with mx.stream(self._stream):
             for c, capacity in plans:
                 if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
-                    mx.eval(_grow_kv_capacity(c, capacity))
+                    mx.eval(grow_kv_capacity(c, capacity))
                 else:
                     mx.eval(c.reserve_prefill_capacity(capacity))
                 # Return each replaced buffer before growing the next cache,
@@ -6938,6 +6936,7 @@ class Scheduler:
         requested_step: int | None = None,
         throttled: bool = False,
         gathered_core: bool = False,
+        peak_growth_bytes: int | None = None,
         unowned_pool_bytes: int = 0,
     ) -> None:
         """Record footprint growth after a completed prefill chunk.
@@ -6955,6 +6954,8 @@ class Scheduler:
             and isinstance(monitor, MemoryMonitor)
             and monitor.uses_flat_overhead_accounting()
         ):
+            if peak_growth_bytes is None:
+                return
             min_chunk = max(1, self._prefill_min_chunk_tokens)
             representative = n_tokens >= min_chunk and not (
                 getattr(self, "_prefill_speed_priority", False)
@@ -6968,19 +6969,19 @@ class Scheduler:
             ) + monitor.estimate_prompt_kv_bytes(n_tokens)
             self._prefill_transient_tracker.observe_flat_overhead(
                 n_tokens,
-                delta,
+                peak_growth_bytes,
                 static_bytes=static,
                 gathered_core=gathered_core,
                 representative=representative,
             )
             logger.debug(
                 "[throttle:%s] flat-overhead rid=%s n=%d kv_len=%d "
-                "delta=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
+                "peak=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
                 loop_label,
                 request_id,
                 n_tokens,
                 kv_len,
-                delta / 1024**2,
+                peak_growth_bytes / 1024**2,
                 static / 1024**2,
                 self._prefill_transient_tracker.flat_overhead_bytes_for(
                     gathered_core
@@ -8123,7 +8124,11 @@ class Scheduler:
         # The chunk views stay inside it for the same reason (single-stream
         # chunk eval graph, #2197/#2183).
         _trace_model_start = time.perf_counter()
-        with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+        with (
+            Scheduler._chunk_backpressure(self),
+            chunk_peak(_pre_active) as peak,
+            mx.stream(self._stream),
+        ):
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
             else:
@@ -8166,6 +8171,7 @@ class Scheduler:
             requested_step=head.requested_step,
             throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
+            peak_growth_bytes=peak.growth_bytes,
             unowned_pool_bytes=_unowned_pool,
         )
         for plan in plans:
@@ -10267,6 +10273,8 @@ class Scheduler:
                     mx.eval(leaves)
             return (self._PREFILL_SNAPSHOT_MARKER, extracted)
         except Exception as e:
+            if is_command_buffer_error(e):
+                raise
             logger.debug("Failed to extract prefill boundary snapshot: %s", e)
             return None
 
@@ -15909,6 +15917,8 @@ class Scheduler:
                                     f"for request {request_id}"
                                 )
                     except Exception as e:
+                        if is_command_buffer_error(e):
+                            raise
                         logger.debug(f"Failed to extract cache for {request_id}: {e}")
 
                 self.total_completion_tokens += request.num_output_tokens
@@ -18341,7 +18351,7 @@ class Scheduler:
                 )
             return None
         layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
-        numerics = numerics_revision_for_model(self.model)
+        numerics = numerics_revision_for_model(self.model, self.config.model_path)
 
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
