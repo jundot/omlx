@@ -34,6 +34,21 @@ class TestApplyLoggerLevels:
         finally:
             logging.getLogger(name).setLevel(before)
 
+    def test_notset_entry_is_skipped(self):
+        root = logging.getLogger()
+        handler = logging.StreamHandler()
+        handler.setLevel(logging.INFO)
+        root.addHandler(handler)
+        logger = logging.getLogger("omlx.logging.test.notset")
+        logger.setLevel(logging.INFO)
+        try:
+            assert apply_logger_levels("omlx.logging.test.notset=NOTSET") == []
+            assert handler.level == logging.INFO
+            assert logger.level == logging.INFO
+        finally:
+            root.removeHandler(handler)
+            logger.setLevel(logging.NOTSET)
+
     def test_debug_raise_lowers_restrictive_root_handlers(self):
         """A per-logger DEBUG raise must reach server.log: its file handler
         carries the server log level, so without lowering it the records
