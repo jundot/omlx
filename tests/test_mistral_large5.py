@@ -47,6 +47,7 @@ from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
 from omlx.patches.mistral_large5 import oq as mistral5_oq
+from omlx.patches.mistral_large5 import prefill_m3 as mistral5_prefill
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5 import sparse_mqa_metal3
 from omlx.patches.mistral_large5.compact_decode import decode as compact_decode
@@ -107,6 +108,12 @@ NEMOCHONK_PATTERN = (
 needs_metal = pytest.mark.skipif(
     not mx.metal.is_available() or mx.default_device() != mx.gpu,
     reason="requires Metal",
+)
+
+needs_paired_rows = pytest.mark.skipif(
+    mistral5_prefill._CHIP not in mistral5_prefill._MIN_ROWS
+    or mx.default_device() != mx.gpu,
+    reason="requires M3 Ultra or M4 Max",
 )
 
 needs_nax = pytest.mark.skipif(
@@ -590,6 +597,87 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert stock_calls == []
         assert actual.shape == weighted.shape
         assert mx.allclose(actual, weighted, rtol=2e-2, atol=5e-2).item()
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    ("chip", "min_rows"), [("Apple M3 Ultra", 1536), ("Apple M4 Max", 257)]
+)
+def test_nano_paired_prefill_eligibility(
+    monkeypatch: pytest.MonkeyPatch, chip: str, min_rows: int
+) -> None:
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
+    x = mx.zeros((1, 2049, 768), dtype=mx.bfloat16)
+    assert mistral5_prefill.eligible(x[:, :min_rows])
+    assert mistral5_prefill.eligible(x[:, :2048])
+    assert not mistral5_prefill.eligible(x[:, : min_rows - 1])
+    assert not mistral5_prefill.eligible(x)
+    assert not mistral5_prefill.eligible(mx.broadcast_to(x[:, :2048], (2, 2048, 768)))
+    assert not mistral5_prefill.eligible(x[:, :2048].astype(mx.float16))
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    "chip", ["Apple M2 Max", "Apple M4", "Apple M4 Pro", "Apple M5 Max"]
+)
+def test_nano_paired_prefill_stays_off_on_other_chips(
+    monkeypatch: pytest.MonkeyPatch, chip: str
+) -> None:
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
+    x = mx.zeros((1, 2048, 768), dtype=mx.bfloat16)
+    assert not mistral5_prefill.eligible(x)
+
+
+@needs_paired_rows
+def test_nano_paired_projection_preserves_bf16_and_declines_other_formats() -> None:
+    layer = nn.Linear(768, 3072, bias=False)
+    layer.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 2048, 768), key=mx.random.key(73)).astype(mx.bfloat16)
+    w = nn.QuantizedLinear.from_linear(layer, group_size=64, bits=8)
+    w.eval()
+    expected = w(x)
+    actual = mistral5_prefill.linear(w, x)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+    q4 = nn.QuantizedLinear.from_linear(layer, group_size=64, bits=4)
+    q4.eval()
+    assert mistral5_prefill.linear(q4, x) is None
+    assert mx.array_equal(mistral5_moe.project(q4, x), q4(x)).item()
+
+
+@needs_paired_rows
+def test_nano_paired_q8_preserves_odd_tail_and_a8_dispatch() -> None:
+    mx.random.seed(253)
+    ffn = mistral5_moe.ClampedReLU2FeedForward(3072, 4096, 16.0)
+    ffn.set_dtype(mx.bfloat16)
+    nn.quantize(ffn, group_size=64, bits=8)
+    ffn.eval()
+    x = mx.random.normal((1, 1537, 6144)).astype(mx.bfloat16)[:, :, 1::2]
+    h = clamped_relu2(ffn.w1(x), ffn.clamp_scale)
+    expected = ffn.w2(h)
+    mx.eval(expected)
+    actual = mistral5_prefill.feed_forward(ffn, x)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+    assert mx.array_equal(ffn(x), expected).item()
+    object.__setattr__(ffn.w2, mistral5_moe.A8_CALL, lambda w, h: h[..., :3072])
+    assert mx.array_equal(ffn(x), h[..., :3072]).item()
+
+
+@needs_paired_rows
+def test_nano_paired_experts_keep_partial_blocks_separate() -> None:
+    mx.random.seed(129)
+    switch = SwitchClampedReLU2MLP(768, 4096, 32, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    switch.eval()
+    x = mx.random.normal((267, 1, 768)).astype(mx.bfloat16)
+    ids = mx.array([e for e in range(32) for _ in range(65 + e)], dtype=mx.uint32)
+    rows = mx.arange(ids.size, dtype=mx.uint32) * 19 % x.shape[0]
+    h = switch.w1(x[rows], ids, sorted_indices=True)
+    expected = switch.w2(clamped_relu2(h, switch.clamp_scale), ids, sorted_indices=True)
+    mx.eval(expected)
+    actual = mistral5_prefill.experts(switch, x, rows, ids)
+    assert actual.shape == expected.shape
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
 @needs_nax
@@ -3248,9 +3336,41 @@ def test_batched_verify_compiled_gdp_rollback_matches_serial() -> None:
 
 
 @needs_metal
-def test_metal3_sparse_mqa_matches_gathered_attention() -> None:
+@pytest.mark.parametrize(
+    ("chip", "q_len", "direct"),
+    [
+        ("Apple M4 Max", 300, True),
+        ("Apple M4 Max", 256, False),
+        ("Apple M4 Pro", 300, False),
+    ],
+)
+def test_metal3_direct_sparse_mqa_runs_only_on_m4_max_prefill(
+    monkeypatch: pytest.MonkeyPatch, chip: str, q_len: int, direct: bool
+) -> None:
+    calls = []
+    kernel = sparse_mqa_metal3._sparse_mqa_direct_kernel
+    monkeypatch.setattr(
+        sparse_mqa_metal3,
+        "_sparse_mqa_direct_kernel",
+        lambda: calls.append(1) or kernel(),
+    )
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
+    q = mx.random.normal((1, 16, q_len, 256)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 1, 512, 256)).astype(mx.bfloat16)
+    idx = mx.zeros((1, q_len, 64), dtype=mx.int32)
+    mx.eval(sparse_mqa_metal3.sparse_mqa_attention(q, k, k, idx, 0.0625))
+    assert bool(calls) is direct
+
+
+@needs_metal
+@pytest.mark.parametrize("chip", ["Apple M4 Max", "Apple M2 Max"])
+def test_metal3_sparse_mqa_matches_gathered_attention(
+    monkeypatch: pytest.MonkeyPatch, chip: str
+) -> None:
+    monkeypatch.setattr(mistral5_prefill, "_CHIP", chip)
     scale = 256**-0.5
-    for seed, q_len, kv_len, topk in ((61, 64, 160, 64), (62, 96, 256, 128)):
+    cases = ((61, 64, 160, 64), (62, 96, 256, 128), (63, 300, 420, 128))
+    for seed, q_len, kv_len, topk in cases:
         keys = mx.random.split(mx.random.key(seed), 4)
         q = mx.random.normal((1, q_len, 16, 256), key=keys[0]).astype(mx.bfloat16)
         q = q.transpose(0, 2, 1, 3)

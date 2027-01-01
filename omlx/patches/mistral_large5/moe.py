@@ -12,12 +12,15 @@ from mlx_lm.models.switch_layers import (
 )
 
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from .. import qwen35_verify_qmm
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from ..moe_verify_gather import MAX_ROWS, gather_qmv, pair_order, supported
+from . import prefill_m3
 from .config import TextConfig
 from .kernels import (
+    A8_CALL,
     a8_or_none,
     clamped_relu2_fast,
     decode_exact_linear,
@@ -69,6 +72,17 @@ def _can_sum_routes(y, indices):
     )
 
 
+def _expert_output(y, inv_order, indices, scores, weighted_sum):
+    if inv_order is not None:
+        if weighted_sum and _can_sum_routes(y, indices):
+            return quant_fast.moe_weighted_sum(y, inv_order, scores)
+        y = _scatter_unsort(y, inv_order, indices.shape)
+    y = y.squeeze(-2)
+    if weighted_sum:
+        return _combine_experts(y, scores)
+    return y
+
+
 class ClampedReLU2FeedForward(nn.Module):
     """Non-gated feed-forward network with tanh-clamped squared ReLU."""
 
@@ -81,6 +95,24 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        ane_ffn = self.__dict__.get("_omlx_ane_ffn_state")
+        if (
+            ane_ffn is not None
+            and not self.training
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and ane_ffn.accepts(int(x.shape[1]))
+            and not qwen35_verify_qmm.is_row_exact_armed()
+        ):
+            return ane_ffn.forward(x, self.clamp_scale)
+        if (
+            prefill_m3.eligible(x)
+            and not hasattr(self.w1, A8_CALL)
+            and not hasattr(self.w2, A8_CALL)
+        ):
+            y = prefill_m3.feed_forward(self, x)
+            if y is not None:
+                return y
         h = clamped_relu2(project(self.w1, x), self.clamp_scale)
         return project(self.w2, h)
 
@@ -125,6 +157,7 @@ class SwitchClampedReLU2MLP(nn.Module):
         scores: mx.array | None = None,
         weighted_sum: bool = False,
     ) -> mx.array:
+        inputs = x
         x = mx.expand_dims(x, (-2, -3))
         w = self.w1
         fused = (
@@ -152,6 +185,9 @@ class SwitchClampedReLU2MLP(nn.Module):
             x_tok, row_map, idx, inv_order = sort_routes(x, indices)
             if type(w) is QuantizedSwitchLinear:
                 h = a8_or_none(w, x_tok, row_map, idx)
+                if h is None and prefill_m3.can_pair_experts(self, inputs, indices):
+                    y = prefill_m3.experts(self, x_tok, row_map, idx)
+                    return _expert_output(y, inv_order, indices, scores, weighted_sum)
                 if h is None:
                     h = sorted_gather_qmm_rows(
                         x_tok,
@@ -183,14 +219,7 @@ class SwitchClampedReLU2MLP(nn.Module):
                 h = w(x, idx, sorted_indices=do_sort)
             h = clamped_relu2(h, self.clamp_scale)
         y = self.w2(h, idx, sorted_indices=do_sort)
-        if do_sort:
-            if weighted_sum and _can_sum_routes(y, indices):
-                return quant_fast.moe_weighted_sum(y, inv_order, scores)
-            y = _scatter_unsort(y, inv_order, indices.shape)
-        y = y.squeeze(-2)
-        if weighted_sum:
-            return _combine_experts(y, scores)
-        return y
+        return _expert_output(y, inv_order, indices, scores, weighted_sum)
 
 
     def _affine_rows(self, x, indices, scores):
@@ -335,6 +364,15 @@ class MistralLatentMoE(nn.Module):
         if routes is None:
             routes = self._route(shortcut_input)
         return project(self.routed_expert_down_proj, shortcut_input), *routes
+
+    def _forward_routed(self, shortcut_input: mx.array) -> mx.array:
+        routed_in, inds, weights = self._routed_inputs(shortcut_input)
+        routed_out = self.switch_mlp(
+            routed_in, inds, scores=weights, weighted_sum=True
+        )
+        return project(
+            self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
+        )
 
     def _combine(self, ffn_input, routed_out, shared_out=None):
         routed_out = project(
