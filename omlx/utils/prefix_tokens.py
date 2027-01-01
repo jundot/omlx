@@ -97,7 +97,6 @@ def _byte_level_bpe(backend: Any) -> bool:
     try:
         spec = json.loads(pre_tokenizer.__getstate__())
     except Exception:
-        # Custom tokenizers can use a non-serializable pre-tokenizer.
         return False
 
     def has_byte_level(node) -> bool:
