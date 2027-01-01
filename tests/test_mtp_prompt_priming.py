@@ -186,6 +186,43 @@ def test_block_prefix_cache_mtp_sidecar_uses_live_chain_hash_and_evicts(boundary
     assert cache.restore_mtp_prefix_snapshot(tokens, boundary) is None
 
 
+def test_block_prefix_cache_mtp_sidecar_follows_media_key_ranges():
+    """A sidecar of a prompt with media is keyed like its backbone blocks."""
+    from omlx.cache.paged_cache import compute_block_hash
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    cache = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    cache.block_size = 4
+    cache.paged_cache = SimpleNamespace(
+        model_name="tiny-mtp-media-test",
+        cache_revision=None,
+        cached_block_hash_to_block=SimpleNamespace(get_block=lambda tip: tip),
+        is_shared_tail=lambda tip: False,
+    )
+    cache._mtp_prefix_snapshots = OrderedDict()
+    cache._mtp_prefix_snapshot_lock = threading.RLock()
+
+    tokens = list(range(12))
+    ranges = [(5, ("image-a",))]
+    assert cache.store_mtp_prefix_snapshot(tokens, 10, "a", extra_key_ranges=ranges)
+    first = compute_block_hash(None, tokens[:4], model_name="tiny-mtp-media-test")
+    second = compute_block_hash(
+        first, tokens[4:8], extra_keys=("image-a",), model_name="tiny-mtp-media-test"
+    )
+    tail = compute_block_hash(
+        second, tokens[8:10], extra_keys=("image-a",), model_name="tiny-mtp-media-test"
+    )
+    assert list(cache._mtp_prefix_snapshots) == [tail]
+    assert cache.restore_mtp_prefix_snapshot(tokens, 10, extra_key_ranges=ranges) == "a"
+    assert cache.restore_mtp_prefix_snapshot(tokens, 10) is None
+    assert (
+        cache.restore_mtp_prefix_snapshot(
+            tokens, 10, extra_key_ranges=[(5, ("image-b",))]
+        )
+        is None
+    )
+
+
 def test_block_prefix_cache_mtp_sidecar_lru_and_clear_lifecycle():
     """MTP sidecars remain bounded, a shared tail's sidecar does not take an
     ordinary slot, and sidecars follow wholesale cache clears."""

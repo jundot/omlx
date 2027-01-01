@@ -655,8 +655,8 @@ def _prepare_prefix_context(
     exact-hit trim).  A matching sidecar restores the MTP-head KV at
     ``cached_tokens - 1`` plus the pending trunk hidden at the boundary, so
     the uncached suffix can continue folding without replaying the trunk.
-    Missing, stale, VLM-range-keyed, or shape-incompatible snapshots fail
-    closed to the existing unprimed path.
+    Missing, stale, or shape-incompatible snapshots fail closed to the
+    existing unprimed path.
 
     Returns True only when a warm sidecar was restored.  Repeating the call
     for the same request is idempotent and never double-primes a live suffix.

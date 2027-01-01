@@ -5671,45 +5671,38 @@ class BlockAwarePrefixCache(CacheManager):
     ) -> bytes | None:
         """Return the backbone chain hash, including a terminal tail, for an MTP sidecar.
 
-        VLM requests can change hidden states without changing token ids.  The
-        generic prefix cache supports per-range media keys, but
-        ``compute_chain_hashes`` cannot reproduce that resolution from a lone
-        boundary snapshot.  Fail closed for those two complex forms; text-only
-        requests and a single request-wide ``extra_keys`` tuple remain exact.
+        VLM requests can change hidden states without changing token ids, so
+        each block takes the media keys its backbone block is stored under.
         """
         boundary_tokens = int(boundary_tokens)
-        if not self._mtp_prefix_keyed(
-            tokens, boundary_tokens, extra_key_token_start, extra_key_ranges
-        ):
+        if not 0 < boundary_tokens <= len(tokens):
             return None
-        return self._chain_tips(tokens, [boundary_tokens], extra_keys)[boundary_tokens]
-
-    @staticmethod
-    def _mtp_prefix_keyed(
-        tokens: list[int],
-        boundary_tokens: int,
-        extra_key_token_start: int | None,
-        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
-    ) -> bool:
-        return (
-            0 < boundary_tokens <= len(tokens)
-            and extra_key_token_start is None
-            and extra_key_ranges is None
-        )
+        return self._chain_tips(
+            tokens,
+            [boundary_tokens],
+            extra_keys,
+            extra_key_token_start,
+            extra_key_ranges,
+        )[boundary_tokens]
 
     def _chain_tips(
         self,
         tokens: list[int],
         lengths: Iterable[int],
         extra_keys: tuple[Any, ...] | None,
+        extra_key_token_start: int | None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
     ) -> dict[int, BlockHash | None]:
-        """Return the backbone chain hash of ``tokens[:n]`` for each ``n``."""
-
         def block_hash(parent: BlockHash | None, end: int) -> BlockHash:
             return compute_block_hash(
                 parent,
                 tokens[start:end],
-                extra_keys=extra_keys,
+                extra_keys=resolve_block_extra_keys(
+                    end,
+                    extra_keys=extra_keys,
+                    extra_key_token_start=extra_key_token_start,
+                    extra_key_ranges=extra_key_ranges,
+                ),
                 model_name=self.paged_cache.model_name,
                 cache_revision=self.paged_cache.cache_revision,
             )
@@ -5753,14 +5746,18 @@ class BlockAwarePrefixCache(CacheManager):
         it is a shared-tail stop of this prompt and stays.
         """
         boundary_tokens = int(boundary_tokens)
-        if snapshot is None or not self._mtp_prefix_keyed(
-            tokens, boundary_tokens, extra_key_token_start, extra_key_ranges
-        ):
+        if snapshot is None or not 0 < boundary_tokens <= len(tokens):
             return False
         with self._mtp_prefix_snapshot_lock:
             snapshots = self._mtp_prefix_snapshots
             earlier = {n for n, _ in snapshots.values() if n < boundary_tokens}
-            tips = self._chain_tips(tokens, earlier | {boundary_tokens}, extra_keys)
+            tips = self._chain_tips(
+                tokens,
+                earlier | {boundary_tokens},
+                extra_keys,
+                extra_key_token_start,
+                extra_key_ranges,
+            )
             tip = tips[boundary_tokens]
             snapshots.pop(tips.get(int(replaces)), None)
             on_grid = 0
