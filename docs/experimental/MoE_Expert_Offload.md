@@ -2,7 +2,7 @@
 
 For Mixture-of-Experts models, most parameters sit idle on any given token —
 only the routed experts do work. Expert offload keeps a configurable fraction
-of each layer's experts resident in a fixed slot cache and streams the rest
+of routed experts resident in per-layer slot caches and streams the rest
 **from the checkpoint's own safetensors** on demand (positional `pread`
 slab reads — no converted copy, no extra disk). Routing is computed exactly as shipped: a
 cache miss changes *when* an expert's weights are read, never *which* expert
@@ -48,6 +48,8 @@ The prompt line here is 11.9 GB. Prompt memory depends on the model and the prom
 Missing experts are read by 12 threads, with at most 48 experts' reads in flight, which bounds the host memory the pipeline holds ahead of the slot writes. In decode, when a step's reads are slow, the GPU stays busy while they finish: it computes the resident routes, stays clocked for the rest of the read, and dispatches each layer's output as soon as it is built. Steps whose reads arrive within 0.5 ms keep the serial order: read, then compute. None of this changes what is computed.
 
 ## Performance
+
+Offloaded Mistral Large 5 processes 8,192 tokens per prefill step on every Mac. With context priority, the memory guard shrinks the step when it does not fit. Speed priority keeps the step and refuses a prompt that cannot fit. The prefix cache uses blocks of the same size. Attention and routing keep the configured chunk size, and compatible chunks share a pass over the expert weights. A short final chunk runs separately if it would otherwise use a different expert kernel. oQh experts run the whole step, attention included, in one pass, which needs more memory.
 
 `gemma-4-26b-a4b-it-4bit`, 585-token prompt, 256 generated tokens, warm
 cache (second request; the cold first request additionally pays the initial
@@ -112,15 +114,19 @@ In decode, a slow read no longer leaves the GPU idle. The routing readback class
 
 ## Supported models
 
-The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, and `flint` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
+The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, `ernie5_5_moe`, `flint`, and `nemotron_h` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
 
-For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini and RecursiveSI Flint. The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
+For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, RecursiveSI Flint and Mistral Large 5 (NemoChonk). The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers; Mistral Large 5 needs every routed backbone layer trellis coded. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
 
 Each trellis slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
 
-Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, quantized `w1` and `w2` projections in every routed backbone layer. The resident fraction applies to these experts. Shared experts, routers, attention and the latent projections stay in memory.
+Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, quantized `w1` and `w2` projections in every routed backbone layer, and oQh checkpoints with the trellis `gate_up_proj` and `down_proj` stacks, where `gate_up_proj` holds `w1` alone. The resident fraction applies to these experts. Shared experts, routers, attention and the latent projections stay in memory. With Lightning MTP enabled, the bundled draft head also stays resident. Verification covers up to eight rows, including the confirmed token.
+
+On Nano with equally sized experts, the fraction sets the total budget across the 28 routed layers. At 50%, the first nine routed layers keep all 512 experts, fourteen keep 135 each, and five keep 134 each. That is 7,168 slots, the same as 256 per layer. The memory guard can still release slots from any of these layers.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
+
+ERNIE 5.5 Flash streams routed experts from the FP4 release checkpoint (per-expert mxfp4 under the original HF names, fetched as pure byte views) and from MLX-converted builds with stacked quantized `switch_mlp` projections (oQ, oQe and equivalent conversions; oQh v2 builds stream through the trellis path). The FP8 release is not streamable yet. With the toggle on, the release loader skips the expert tables entirely: a 162 GB checkpoint reaches serving state in seconds at 44 GB resident with 25% residency. Lightning MTP cannot be combined with offload for this family.
 
 The common adapter supports stacked `[num_experts, ...]` quantized
 `SwitchGLU` projections and the per-expert layout used by OLMoE conversions.

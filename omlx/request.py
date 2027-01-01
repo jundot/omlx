@@ -209,6 +209,7 @@ class Request:
     output_text: str = ""
     generation_started_at: Optional[float] = None
     prefill_started_at: Optional[float] = None
+    prefill_due: int = 0
     last_activity_at: Optional[float] = None
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()
@@ -282,13 +283,18 @@ class Request:
         return None if self.adapter is None else ("lora", self.adapter)
 
     @property
-    def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Steering pack and whole-request image hash, or LoRA adapter, as extra_keys tuple."""
+    def _weight_cache_keys(self) -> Tuple[str, ...]:
+        """Cache keys of what changes the weights' output: LoRA adapter and steering pack."""
         pack = self.sampling_params.steering_pack
-        keys = (pack.cache_key,) if pack else ()
+        return (*(self.lora_cache_keys or ()), *((pack.cache_key,) if pack else ()))
+
+    @property
+    def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
+        """LoRA adapter, steering pack and whole-request image hash as extra_keys tuple."""
+        keys = self._weight_cache_keys
         if self.vlm_image_hash:
             keys += (self.vlm_image_hash,)
-        return keys or self.lora_cache_keys
+        return keys or None
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -303,16 +309,15 @@ class Request:
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
         """Segmented VLM cache key ranges for per-image-turn keying.
 
-        A steering pack changes the KV from token 0 on, so it keys every block.
+        An adapter or a steering pack changes the KV from token 0 on, so it keys every block.
         """
-        ranges = self.vlm_cache_key_ranges
-        pack = self.sampling_params.steering_pack
-        if pack is None:
-            return [(start, (key,)) for start, key in ranges] if ranges else None
-        if not ranges and self.vlm_image_hash:
+        ranges, weights = self.vlm_cache_key_ranges, self._weight_cache_keys
+        if self.sampling_params.steering_pack and not ranges and self.vlm_image_hash:
             ranges = [(self.vlm_cache_key_start, self.vlm_image_hash)]
-        steered = [(start, (pack.cache_key, key)) for start, key in ranges or ()]
-        return [(0, (pack.cache_key,)), *steered]
+        if not ranges and not self.sampling_params.steering_pack:
+            return None
+        ranges = [(start, (*weights, image)) for start, image in ranges or ()]
+        return [(0, weights), *ranges] if weights else ranges
 
     # Metadata
     finish_reason: Optional[str] = None
@@ -356,6 +361,7 @@ class Request:
     )
     prefill_offload_pauses: int = 0  # Pauses that released MoE offload slots
     packed_prefill_excluded: bool = False  # Retries alone after a failed pack
+    join_waited: bool = False
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None

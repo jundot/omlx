@@ -685,6 +685,24 @@ class TestModelSettingsManager:
             assert loaded.forced_ct_kwargs == ["enable_thinking"]
             assert loaded.chat_template_kwargs == {"enable_thinking": False}
 
+    def test_get_settings_does_not_share_mutable_fields(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "test-model",
+            ModelSettings(
+                chat_template_kwargs={"nested": {"flag": True}},
+                forced_ct_kwargs=["enable_thinking"],
+            ),
+        )
+
+        returned = manager.get_settings("test-model")
+        returned.chat_template_kwargs["nested"]["flag"] = False
+        returned.forced_ct_kwargs.append("other")
+
+        stored = manager.get_settings("test-model")
+        assert stored.chat_template_kwargs == {"nested": {"flag": True}}
+        assert stored.forced_ct_kwargs == ["enable_thinking"]
+
     def test_model_alias_persist(self):
         """Test model_alias survives save/load cycle."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1025,19 +1043,19 @@ def test_prefill_conflict_resolution_leaves_clean_dicts_alone():
 def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
     """Paths that skip the wrapped projections cannot run with an adapter; a
     profile merged over such a base keeps the adapter and drops the others."""
-    with pytest.raises(ValueError, match="DFlash"):
-        ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    with pytest.raises(ValueError, match="VLM MTP"):
+        ModelSettings(lora_adapter="/a", vlm_mtp_enabled=True)
     resolved, names = resolve_lora_conflicts(
         {
             "lora_adapter": "/a",
-            "dflash_enabled": True,
+            "vlm_mtp_enabled": True,
             "prefill_helper_node_id": "m5",
             "max_tokens": 4,
         }
     )
-    assert names == ["dflash_enabled", "prefill_helper_node_id"]
+    assert names == ["vlm_mtp_enabled", "prefill_helper_node_id"]
     settings = ModelSettings.from_dict(resolved)
-    assert (settings.dflash_enabled, settings.prefill_helper_node_id) == (False, None)
+    assert (settings.vlm_mtp_enabled, settings.prefill_helper_node_id) == (False, None)
     assert (settings.lora_adapter, settings.max_tokens) == ("/a", 4)
 
     # A hand-edited file keeps the model's other settings.
@@ -1045,12 +1063,21 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
         json.dumps(
             {
                 "version": SETTINGS_VERSION,
-                "models": {"m": {"lora_adapter": "/a", "dflash_enabled": True}},
+                "models": {"m": {"lora_adapter": "/a", "vlm_mtp_enabled": True}},
             }
         )
     )
     loaded = ModelSettingsManager(tmp_path).get_settings("m")
-    assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
+    assert (loaded.lora_adapter, loaded.vlm_mtp_enabled) == ("/a", False)
+
+
+def test_lora_adapter_runs_with_dflash():
+    """DFlash verifies with the target's own wrapped projections."""
+    data = {"lora_adapter": "/a", "dflash_enabled": True}
+    assert lora_adapter_conflict(data) is None
+    assert resolve_lora_conflicts(data) == (data, [])
+    settings = ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    assert (settings.lora_adapter, settings.dflash_enabled) == ("/a", True)
 
 
 def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():
@@ -1277,3 +1304,67 @@ def test_profile_saved_with_steering_off_does_not_use_the_pack_of_the_model(
     assert mgr.get_settings_for_request("ds:plain").steering_pack == used
     assert mgr.get_settings_for_request("ds", resolved_model_id="ds").steering_pack == "base"
     assert not mgr._has_engine_fields(mgr.get_profile("ds", "plain"))
+
+
+UNLOADABLE = {"max_concurrent_requests": 0, "temperature": 0.7}
+
+
+def _write_models(base_path, models, version=SETTINGS_VERSION):
+    (base_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    return ModelSettingsManager(base_path)
+
+
+def _saved_models(base_path):
+    return json.loads((base_path / "model_settings.json").read_text())["models"]
+
+
+@pytest.mark.parametrize(
+    ("version", "ui_values"),
+    [
+        (SETTINGS_VERSION, {}),
+        (2, {"mtp_adaptive_max_depth": 3, "dflash_block_size": 8}),
+    ],
+)
+def test_save_preserves_records_that_failed_to_load(tmp_path, version, ui_values):
+    manager = _write_models(tmp_path, {"b": {**UNLOADABLE, **ui_values}}, version)
+    manager.set_settings("a", ModelSettings(temperature=0.9))
+    saved = _saved_models(tmp_path)
+    assert saved["a"]["temperature"] == 0.9
+    assert saved["b"] == UNLOADABLE
+
+
+def test_delete_settings_removes_a_record_that_failed_to_load(tmp_path):
+    manager = _write_models(tmp_path, {"b": UNLOADABLE})
+    assert manager.delete_settings("b")
+    manager.set_settings("a", ModelSettings())
+    assert set(_saved_models(tmp_path)) == {"a"}
+
+
+def test_failed_save_keeps_the_record_that_failed_to_load(tmp_path, monkeypatch):
+    record = {**UNLOADABLE, "is_default": True}
+    manager = _write_models(tmp_path, {"b": record})
+
+    def fail_write(data):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_write_settings_file", fail_write)
+        for model_id in ("a", "b"):
+            with pytest.raises(OSError, match="disk full"):
+                manager.set_settings(model_id, ModelSettings(is_default=True))
+    manager.set_settings("a", ModelSettings())
+    assert _saved_models(tmp_path)["b"] == record
+
+
+def test_reassigned_default_and_alias_survive_the_record_loading_again(tmp_path):
+    record = {**UNLOADABLE, "is_default": True, "model_alias": "x"}
+    manager = _write_models(tmp_path, {"b": record})
+    manager.set_settings("a", ModelSettings(is_default=True, model_alias="x"))
+    repaired = _saved_models(tmp_path)
+    repaired["b"]["max_concurrent_requests"] = 1
+    manager = _write_models(tmp_path, repaired)
+    assert not manager.get_settings("b").is_default
+    assert manager.get_default_model_id() == "a"
+    assert manager.get_model_id_for_alias("x") == "a"

@@ -15,6 +15,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+import mlx.core as mx
+
 from .kernel import project as _project
 
 # Packs of the rows the caller runs; None outside of any scope.
@@ -130,3 +132,20 @@ def project_draft(y, packs, stage: int, writer: str):
     if packs is None:
         return y
     return _project(y, [pack and pack.draft_step(stage, writer) for pack in packs])
+
+
+class Steer:
+    """``steer(x, writer)`` for the fused kernels of one layer or draft stage."""
+
+    def __init__(self, packs, project):
+        self._packs, self._project = packs, project
+        self.mixed = not all(packs)
+
+    def __call__(self, x, writer):
+        return self._project(x, writer)
+
+    def keep_stock(self, steered, stock):
+        """The ``steered`` arrays with the rows of stock requests taken from ``stock``."""
+        per_request = steered[0].shape[0] // len(self._packs)
+        rows = mx.array([pack is None for pack in self._packs for _ in range(per_request)])
+        return [mx.where(rows[:, None], b, a) for a, b in zip(steered, stock)]

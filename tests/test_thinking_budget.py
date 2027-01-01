@@ -14,7 +14,9 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from omlx import server
 from omlx.adapter.output_parser import OutputParserFactory, detect_output_parser
+from omlx.api.openai_models import ChatCompletionRequest
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
@@ -295,6 +297,56 @@ class TestThinkingBudgetProcessor:
             history.append(token)
             logits = _make_logits()
             assert mx.array_equal(proc(_make_tokens(*history), logits), logits).item()
+
+    def test_done_without_start_ids_skips_token_reads(self):
+        class CountingArray:
+            def __init__(self, vals):
+                self._vals = list(vals)
+                self.reads = 0
+
+            def __len__(self):
+                return len(self._vals)
+
+            def __getitem__(self, idx):
+                self.reads += 1
+                return mx.array(self._vals[idx])
+
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=1,
+            think_start_token_ids=None,
+            start_in_thinking=True,
+        )
+        toks = CountingArray([5, 6, 7, 1])
+        logits = _make_logits()
+        forced = proc(toks, logits)
+        assert forced[0, self.THINK_END_ID].item() == 0.0
+        assert toks.reads == 0
+
+        toks._vals.append(self.THINK_END_ID)
+        out = proc(toks, logits)
+        assert mx.array_equal(out, logits)
+        assert proc._done
+        assert proc.inert_for(1)
+        reads_after_close = toks.reads
+
+        toks._vals.append(10)
+        out = proc(toks, logits)
+        assert out is logits
+        assert toks.reads == reads_after_close
+
+        idle = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=1,
+            think_start_token_ids=None,
+            start_in_thinking=False,
+        )
+        idle_toks = CountingArray([5, 6, 7])
+        assert idle.inert_for(1)
+        assert idle(idle_toks, logits) is logits
+        idle_toks._vals.append(10)
+        assert idle(idle_toks, logits) is logits
+        assert idle_toks.reads == 0
 
 
 # ---------------------------------------------------------------------------
@@ -635,6 +687,28 @@ class TestCompletionsThinkingBudget:
 
         req = CompletionRequest(model="m", prompt="p")
         assert req.thinking_budget is None
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"reasoning_effort": "no_think"},
+            {"chat_template_kwargs": {"reasoning_effort": "off"}},
+        ],
+    )
+    def test_model_budget_does_not_undo_an_off_effort(self, monkeypatch, fields):
+        settings = ModelSettings(
+            thinking_budget_enabled=True, thinking_budget_tokens=512
+        )
+        monkeypatch.setattr(
+            server, "get_model_settings_for_request", lambda _: settings
+        )
+        request = ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], **fields
+        )
+
+        merged, _ = server._merge_chat_template_kwargs(request, settings)
+
+        assert merged["enable_thinking"] is False
 
     def test_resolve_thinking_budget_reads_completion_request(self):
         from omlx.api.openai_models import CompletionRequest

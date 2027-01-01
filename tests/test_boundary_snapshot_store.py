@@ -4,6 +4,7 @@
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -22,10 +23,14 @@ except ImportError:
 
 pytestmark = pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 
+from omlx.cache import paged_ssd_cache
 from omlx.cache.boundary_snapshot_store import (
     BoundarySnapshotSSDStore,
     reset_boundary_snapshot_root,
 )
+from omlx.cache.paged_cache import PagedCacheManager
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
+from omlx.scheduler import _BoundarySnapshotProvider
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +98,37 @@ class TestBoundarySnapshotSSDStore:
                 return file_path
             time.sleep(0.02)
         raise AssertionError(f"snapshot was not written: {file_path}")
+
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_snapshot_releases_buffer_before_waking_prefill(self, cancelled):
+        self.store._CLEANUP_REQUEST_TIMEOUT_S = 0.01
+        extracted = _make_extracted()
+        extracted[1]["state"] = (
+            mx.arange(48, dtype=mx.float32).reshape(3, 16)[:, ::2],
+            extracted[1]["state"][1],
+        )
+        with self.store._writer_busy:
+            assert self.store.save(
+                "edge", 2048, [MagicMock()], lambda _: (extracted, None)
+            )
+            pending = self.store._pending_writes[("edge", 2048)]
+            mapped = weakref.ref(next(iter(pending["tensors_raw"].values()))[0].obj)
+            size = self.store.pending_bytes
+            assert not self.store.wait_for_release(size + 1, timeout=5)
+            assert not self.store.wait_for_release(size, timeout=0)
+            loaded = [self.store.load("edge", 2048)]
+            if cancelled:
+                self.store.cleanup_request("edge")
+        assert (
+            self.store.wait_for_release(size, timeout=5) or not self.store.pending_bytes
+        )
+        assert mapped() is None
+        if not cancelled:
+            loaded.append(self.store.load("edge", 2048))
+        for snapshot in loaded:
+            for actual, expected in zip(snapshot[1]["state"], extracted[1]["state"]):
+                assert actual.dtype == expected.dtype
+                assert mx.array_equal(actual, expected).item()
 
     def test_save_and_load_roundtrip(self):
         """Save a snapshot and load it back — tensors should match."""
@@ -332,7 +368,7 @@ class TestBoundarySnapshotSSDStore:
         original_write = mod._write_safetensors_no_mx
         promoted: list[Path | None] = []
 
-        def promote_earlier_boundaries_first(path, tensors_raw, metadata):
+        def promote_earlier_boundaries_first(path, tensors_raw, metadata, **kwargs):
             # The writer has just created the request directory and is about
             # to stage the last boundary; the store thread promotes the two
             # earlier boundaries at exactly that moment.
@@ -343,7 +379,7 @@ class TestBoundarySnapshotSSDStore:
                 promoted.append(
                     self.store.take_staged_file(request_id, 2048, timeout_s=5.0)
                 )
-            return original_write(path, tensors_raw, metadata)
+            return original_write(path, tensors_raw, metadata, **kwargs)
 
         with patch.object(
             mod,
@@ -1178,6 +1214,72 @@ class TestBoundarySnapshotProvider:
         loaded = provider[1024]
         assert loaded is extracted
         assert list(provider.iter_in_memory_extracted()) == [extracted]
+
+    @pytest.mark.parametrize("compression", [False, True])
+    def test_stored_blocks_reuse_the_staged_snapshots(
+        self, tmp_path, monkeypatch, compression
+    ):
+        def layer(kind, state, end):
+            meta = ("0", "64", str(end), "64") if "Rot" in kind else ()
+            return {
+                "state": state,
+                "meta_state": meta,
+                "class_name": kind,
+                "cache_type": kind,
+            }
+
+        def tensors(rows):
+            shape = (1, 8, rows, 128)
+            return tuple(mx.random.normal(shape, mx.bfloat16) for _ in range(2))
+
+        kv = tensors(128)
+        windows = {64: tensors(64), 128: tensors(64)}
+        mx.eval(kv, windows)
+        store = BoundarySnapshotSSDStore(tmp_path, compression=compression)
+        for end, window in windows.items():
+            snapshot = [layer("KVCache", (), end), layer("RotatingKVCache", window, end)]
+            assert store.save("req", end, snapshot, lambda s: (s, None))
+            assert store.take_staged_file("req", end, keep=True)
+
+        ssd = paged_ssd_cache.PagedSSDCacheManager(
+            tmp_path, 1024**3, compression=compression
+        )
+        full_write = MagicMock(side_effect=AssertionError("tensors written again"))
+        monkeypatch.setattr(paged_ssd_cache, "_write_safetensors_no_mx", full_write)
+        paged = PagedCacheManager(block_size=64, model_name="m", initial_blocks=8)
+        cache = BlockAwarePrefixCache(MagicMock(layers=[0, 1]), paged, ssd)
+        provider = _BoundarySnapshotProvider(store, "req", [64], {})
+        final = [
+            layer("KVCache", kv, 128),
+            layer("RotatingKVCache", windows[128], 128),
+        ]
+        table = cache.store_cache(
+            "req", list(range(128)), final, boundary_snapshots=provider
+        )
+        assert ssd.wait_for_pending_writes(30)
+
+        for index, block_id in enumerate(table.block_ids):
+            end = 64 * (index + 1)
+            loaded = ssd.load_block(paged.allocated_blocks[block_id].block_hash)
+            expected = [[t[:, :, end - 64 : end] for t in kv], windows[end]]
+            for got, want in zip(loaded, expected, strict=True):
+                assert all(mx.array_equal(g, w) for g, w in zip(got, want, strict=True))
+        ssd.close()
+        store.shutdown()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_only_a_sidecar_snapshot_compresses_recurrent_state(self, tmp_path, split):
+        state = mx.random.normal((1, 8, 64, 128))
+        layer = {"state": (state, state), "cache_type": "ArraysCache"}
+        store = BoundarySnapshotSSDStore(
+            tmp_path, compression=True, gdn_ssd_split_enabled=split
+        )
+        assert store.save("req", 64, [layer], lambda s: (s, None))
+        path = store.take_staged_file("req", 64)
+        stored = mx.load(str(path))["layer_0_state_0"]
+        assert stored.dtype == (mx.uint8 if split else mx.float32)
+        assert mx.array_equal(store.load_file(path)[0]["state"][0], state)
+        store.shutdown()
 
     def test_provider_empty(self):
         """Empty provider should be falsy."""

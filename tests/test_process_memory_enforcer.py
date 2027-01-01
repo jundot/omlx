@@ -411,6 +411,7 @@ class TestCheckAndEnforce:
         enforcer._engine_pool._find_lru_victim.return_value = "model-a"
 
         async def fake_unload(model_id):
+            enforcer._engine_pool._drop_engram_codes.assert_called_once_with()
             enforcer._engine_pool._entries[model_id].engine = None
 
         enforcer._engine_pool._unload_engine.side_effect = fake_unload
@@ -1226,11 +1227,15 @@ class TestUsageAfterPoolRelease:
                 "omlx.process_memory_enforcer.get_phys_footprint",
                 return_value=40 * gb,
             ),
+            patch(
+                "omlx.utils.metal_sync.get_graphics_footprint",
+                return_value=30 * gb,
+            ),
             patch("omlx.utils.metal_sync.time.monotonic", return_value=100.0),
         ):
-            metal_sync._last_unreleased = (99.0, 8 * gb)
+            metal_sync._last_unreleased = (99.0, 8 * gb, 22 * gb)
             assert enforcer._current_usage_bytes() == 32 * gb
-            metal_sync._last_unreleased = (90.0, 8 * gb)
+            metal_sync._last_unreleased = (90.0, 8 * gb, 22 * gb)
             assert enforcer._current_usage_bytes() == 40 * gb
 
 
@@ -1997,7 +2002,7 @@ class TestMemoryLimitPropagation:
         assert bg._memory_hard_limit_bytes == expected_hard
         assert bg._memory_limit_bytes == expected_soft
 
-    def test_propagate_charges_only_slack_when_hot_cache_empty(self, mock_engine_pool):
+    def test_propagate_charges_nothing_when_hot_cache_empty(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=0, max_bytes=6 * 1024**3)
         mock_engine_pool._scheduler_config = SimpleNamespace(hot_cache_budget=budget)
         enforcer = _make_enforcer(mock_engine_pool, ceiling=30 * 1024**3)
@@ -2011,7 +2016,8 @@ class TestMemoryLimitPropagation:
 
         enforcer._propagate_memory_limit()
 
-        assert scheduler._memory_hard_limit_bytes == int(29.5 * 1024**3)
+        assert scheduler._memory_hot_cache_reserved_bytes == 0
+        assert scheduler._memory_hard_limit_bytes == 30 * 1024**3
 
     def test_propagate_scheduler_limit_clamps_to_one_byte(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=80 * 1024**3, max_bytes=80 * 1024**3)
@@ -3272,6 +3278,26 @@ class TestPressureReclaimGrace:
         enforcer._engine_pool._entries = {"big-model": entry}
         enforcer._engine_pool._find_lru_victim.return_value = None
         return engine
+
+    @pytest.mark.parametrize("hard_threshold", [1.0, 1.2])
+    @pytest.mark.asyncio
+    async def test_kept_turn_cache_goes_before_an_idle_model(
+        self, enforcer, hard_threshold
+    ):
+        enforcer._hard_threshold = hard_threshold
+        engine = MagicMock()
+        engine.scheduler.holds_kept_turn_cache = True
+        pool = enforcer._engine_pool
+        pool._entries = {"idle": _make_entry("idle", engine=engine)}
+        pool._find_lru_victim.return_value = "idle"
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(enforcer, "_current_usage_bytes", return_value=11 * 1024**3),
+        ):
+            mock_mx.get_cache_memory.return_value = 0
+            await enforcer._check_and_enforce()
+        engine.scheduler.request_pressure_reclaim.assert_called_once()
+        pool._unload_engine.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_dynamic_dip_reclaims_below_stable_abort_cap(self, enforcer):

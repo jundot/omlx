@@ -368,6 +368,49 @@ def test_shared_verify_steers_each_request(tmp_path, steerable, writes):
     assert not mx.array_equal(mixed[1], stock[1])
 
 
+@pytest.mark.parametrize("verified", [1, 2, 3])
+def test_a_verify_with_its_first_layer_ahead_steers_like_one_without(
+    tmp_path, steerable, writes, verified
+):
+    pack = model_pack(tmp_path, steerable)
+    prompt, tokens = random_prompts(1)[0], [7, 8, 9]
+
+    def verify(ahead):
+        cache = prefill(steerable, prompt, pack)
+        writes.clear()
+        with rows.scope((pack,)):
+            if ahead:
+                steerable.dspark_expect(cache, 7, mx.array(tokens[1:], mx.uint32))
+            return steerable(mx.array([tokens[:verified]]), cache=cache, n_confirmed=1)
+
+    plain, ahead = verify(False), verify(True)
+    assert_steered(writes, pack, steerable._config.n_layers)
+    assert mx.array_equal(ahead, plain)
+
+
+def test_attention_output_of_stock_rows_is_the_same_in_a_mixed_batch():
+    count, dim = 8, 512
+    model = _dspark_build(dim=dim)
+    block, c = model.layers[0], model._config
+    step = mx.array(orthonormal(1, 1, dim)[0]), 1.0
+    keys = mx.random.split(mx.random.key(6), 3)
+    oq = mx.random.normal((count, c.n_heads * c.head_dim), key=keys[0])
+    h = mx.random.normal((count, c.hc_mult * dim), key=keys[1]).astype(mx.bfloat16)
+    coef = mx.random.normal((count, (2 + c.hc_mult) * c.hc_mult), key=keys[2])
+    packs = [None if i % 2 else "pack" for i in range(count)]
+    steer = rows.Steer(packs, lambda x, _: project(x, [p and step for p in packs]))
+
+    def run(steer):
+        (y, sums, *_), out = decode_fused._attn_out(
+            block, oq, h, coef, c, True, True, True, steer
+        )
+        return y, sums, out
+
+    for got, stock in zip(run(steer), run(None)):
+        assert mx.array_equal(got[1::2], stock[1::2])
+        assert not mx.array_equal(got[::2], stock[::2])
+
+
 @pytest.mark.parametrize("fused", [True, False])
 def test_drafts_steer_each_request(tmp_path, monkeypatch, fused):
     model = _release_drafter()
@@ -403,7 +446,9 @@ def test_drafts_steer_each_request(tmp_path, monkeypatch, fused):
         hidden([None, pack]),
     )
     assert taken == (list(stages) * 3 if fused else [])
-    assert [d[:2] for d in drafts] == [(s, w) for s in stages for w in ("attn", "ffn")]
+    # A fused MoE output is steered in the parts that the next kernel adds.
+    ran = list(dict.fromkeys(d[:2] for d in drafts))
+    assert ran == [(s, w) for s in stages for w in ("attn", "ffn")]
     for stage, writer, out in drafts:
         row = out.reshape(2, -1, out.shape[-1])[1].astype(mx.float32)
         left = mx.abs(row @ pack.draft_step(stage, writer)[0].T).max()

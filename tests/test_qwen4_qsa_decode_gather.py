@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx.utils import tree_map
@@ -1106,11 +1107,31 @@ def test_windows_past_the_budget_match_single_rows(monkeypatch, key_len):
     assert mx.array_equal(partial[:, :live], alone[:, :live]).item()
 
 
-def test_selected_blocks_match_a_stable_sort():
-    past, rows, blocks = 8190, 4, 2048
+@pytest.mark.parametrize("rows", [2, 4, 15])
+def test_a_few_prompt_rows_past_the_budget_attend_like_single_rows(rows):
+    key_len = 4099
+    config, attention, caches = _attention_and_caches(key_len, heads=16)
+    nn.quantize(attention, bits=8, class_predicate=lambda _, m: isinstance(m, nn.Linear))
+    x = mx.random.normal((1, rows, config.hidden_size)).astype(mx.bfloat16)
+    positions = mx.arange(key_len, key_len + rows)[None]
+    alone = mx.concatenate(
+        [
+            attention(x[:, i : i + 1], cache=caches[0], position_ids=positions[:, i, None])
+            for i in range(rows)
+        ],
+        axis=1,
+    )
+    together = attention(x, mask="causal", cache=caches[1], position_ids=positions)
+    assert mx.array_equal(together, alone).item()
+
+
+@pytest.mark.parametrize("blocks, part", [(2048, 12288), (50001, 12288), (1024, 512)])
+def test_selected_blocks_match_a_stable_sort(monkeypatch, blocks, part):
+    monkeypatch.setattr(qsa_rows, "_PART_BLOCKS", part)
+    past, rows = blocks * RATIO - 2, 4
     queries = mx.random.normal((1, 4, rows, HEAD_DIM)).astype(mx.bfloat16)
     pooled = mx.random.normal((1, blocks, HEAD_DIM)).astype(mx.bfloat16)
-    pooled = pooled * (mx.arange(blocks)[:, None] % 7 == 0)
+    pooled = pooled * (mx.arange(blocks)[:, None] % (blocks // 292) == 0)
     selected = np.array(qsa_rows.select_blocks(queries, pooled, past, TOPK))
     scores = queries.astype(mx.float32) @ pooled[:, None].astype(mx.float32).mT
     scores = np.array(mx.maximum(scores, 0).sum(axis=1)[0])
@@ -1119,13 +1140,21 @@ def test_selected_blocks_match_a_stable_sort():
         assert np.array_equal(selected[row], np.sort(order[-TOPK:]))
 
 
+@pytest.mark.parametrize("token_major", [False, True])
 @pytest.mark.parametrize("prompt", [False, True])
-def test_blocks_attended_in_place_match_float32_attention(monkeypatch, prompt):
+def test_blocks_attended_in_place_match_float32_attention(
+    monkeypatch, prompt, token_major
+):
     monkeypatch.setattr(fragments, "get_apple_gpu_generation", lambda: 14)
     past, rows, width = 2998, 6, 3010
     queries = mx.random.normal((1, 16, rows, 256)).astype(mx.bfloat16)
     keys = mx.random.normal((1, 2, width, 256)).astype(mx.bfloat16)
     values = (mx.random.normal((1, 2, width, 256)) * 4e4).astype(mx.bfloat16)
+    if token_major:
+        keys, values = (
+            mx.contiguous(part.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+            for part in (keys, values)
+        )
     picks = np.stack(
         [np.sort(np.random.default_rng(i).permutation(749)[:TOPK]) for i in range(rows)]
     )
@@ -1208,8 +1237,16 @@ def test_decode_steps_match_the_ops_path_bit_for_bit(monkeypatch, key_len):
         65537,  # 's': first 1024-partition length
     ],
 )
-@pytest.mark.parametrize("kind", ["qsa", "sparse_head", "all"])
-def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
+@pytest.mark.parametrize(
+    "kind,dtype",
+    [
+        ("qsa", mx.bfloat16),
+        ("sparse_head", mx.bfloat16),
+        ("all", mx.bfloat16),
+        ("qsa", mx.float16),
+    ],
+)
+def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind, dtype):
     if qsa_fast._two_pass_blocks(12, key_len) is None:
         assert qsa_fast._gpu_class() != "d" and not (
             qsa_fast._gpu_class() == "s" and key_len > 8192
@@ -1218,10 +1255,10 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     rng = np.random.default_rng(key_len)
     capacity = key_len + 777
     # Cache-shaped views: a prefix of a larger buffer, as update_and_fetch returns.
-    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(mx.bfloat16)
-    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(dtype)
+    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(dtype)
     keys, values = keys[:, :, :key_len], values[:, :, :key_len]
-    queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(mx.bfloat16)
+    queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(dtype)
     selected = np.zeros(key_len, dtype=bool)
     if kind == "qsa":
         blocks = key_len // RATIO
@@ -1242,6 +1279,17 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     assert actual is not None
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
     assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_indexer_products_do_not_depend_on_the_row_count():
+    bank = mx.random.normal((1, 2048, HEAD_DIM), key=mx.random.key(1))
+    queries = mx.random.normal((1, 4, 4, HEAD_DIM), key=mx.random.key(2))
+    together = qsa_fast._portable_indexer_head_scores(queries, bank, HEAD_DIM)
+    alone = [
+        qsa_fast._portable_indexer_head_scores(queries[:, r : r + 1], bank, HEAD_DIM)
+        for r in range(4)
+    ]
+    assert mx.array_equal(together, mx.concatenate(alone, axis=1)).item()
 
 
 def _official_gathered_tokens(head_scores: mx.array, key_len: int) -> mx.array:
@@ -2053,7 +2101,8 @@ def _make_stub_metal_kernel():
     return _stub
 
 
-def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch, dtype):
     real_gpu_class = qsa_fast._gpu_class()
     monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "s")
     assert qsa_fast._two_pass_blocks_rows(8, 1023) is None
@@ -2071,13 +2120,13 @@ def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
     def call_at(past_len):
         n_last = past_len + rows
         mx.random.seed(past_len)
-        q = mx.random.normal((1, query_heads, rows, head_dim)).astype(mx.bfloat16)
-        k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
-        v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
+        q = mx.random.normal((1, query_heads, rows, head_dim)).astype(dtype)
+        k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(dtype)
+        v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(dtype)
         masks = mx.ones((rows, n_last), dtype=mx.bool_)
         gate = mx.sigmoid(
             mx.random.normal((1, rows, query_heads * head_dim))
-        ).astype(mx.bfloat16)
+        ).astype(dtype)
         out = qsa_fast.masked_decode_sdpa_rows(q, k, v, masks, gate, scale, past_len)
         return out, q, k, v, masks, gate
 

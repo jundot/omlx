@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused Metal kernels for Mistral Large 5 wide residuals, norms, and activations."""
 
+from collections.abc import Callable
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
+
+from .. import qwen35_verify_qmm, row_exact_gemv
+from ..mlx_lm_mtp.draft_scan import draft_scan
 
 _WIDE_READ_RMS_SOURCE = """
     // Grid: (256, N, 1), threadgroup: (256, 1, 1)
@@ -402,6 +407,21 @@ _CLAMPED_RELU2_SOURCE = """
 _KERNELS: dict[str, Any] = {}
 
 
+A8_CALL = "_omlx_ml5_a8"
+
+
+def a8_or_none(projection, *args):
+    """The A8 result of a projection that ``a8.tag`` tagged, or None for A16."""
+    call = getattr(projection, A8_CALL, None)
+    return None if call is None else call(projection, *args)
+
+
+def project(projection, x):
+    """``projection(x)``, through the A8 GEMM when tagged and long enough."""
+    y = a8_or_none(projection, x)
+    return decode_exact_linear(projection, x) if y is None else y
+
+
 def _get_kernel(
     name: str,
     inputs: list[str],
@@ -420,6 +440,25 @@ def _get_kernel(
         )
         _KERNELS[name] = k
     return k
+
+
+def decode_exact_linear(proj: Callable[[mx.array], mx.array], x: mx.array) -> mx.array:
+    """Run a bias-free dense projection with one-token arithmetic during verification."""
+    if type(proj) is nn.Linear and x.dtype != proj.weight.dtype:
+        out = row_exact_gemv.linear(proj.weight, x)
+        if out is not None:
+            return out
+    if (
+        type(proj) is nn.QuantizedLinear
+        or x.shape[1] == 1
+        or not qwen35_verify_qmm.is_row_exact_armed()
+    ):
+        return proj(x)
+    if type(proj) is nn.Linear:
+        out = row_exact_gemv.linear(proj.weight, x)
+        if out is not None:
+            return out
+    return mx.concatenate([proj(x[:, i : i + 1]) for i in range(x.shape[1])], axis=1)
 
 
 def wide_read_rms_norm(
@@ -830,11 +869,11 @@ def mxfp4_relu2(
     )[0]
 
 
-_MXFP4_DOWN = """
-    constexpr uint K = 4096;
-    constexpr uint N = 768;
-    constexpr uint R = 8;
-    constexpr uint V = 16;
+_MXFP4_PROJECT = """
+    constexpr uint K = UP ? 768 : 4096;
+    constexpr uint N = UP ? 4096 : 768;
+    constexpr uint R = UP ? 4 : 8;
+    constexpr uint V = UP ? 8 : 16;
     const uint lane = thread_position_in_grid.x % 32;
     const uint slot = thread_position_in_grid.y + 10 * thread_position_in_grid.z;
     const uint base = thread_position_in_grid.x / 32 * R;
@@ -843,7 +882,7 @@ _MXFP4_DOWN = """
     for (uint p = lane * V; p < K; p += 32 * V) {
         float a[V];
         for (uint i = 0; i < V; ++i)
-            a[i] = float(x[slot * K + p + i]);
+            a[i] = float(x[(UP ? slot / 10 : slot) * K + p + i]);
         for (uint r = 0; r < R; ++r) {
             uint word_offset = (row + r) * (K / 8) + p / 8;
             uint e = scales[word_offset / 4];
@@ -860,19 +899,64 @@ _MXFP4_DOWN = """
                     d[j + i + 4] = float(vals.y);
                 }
             }
+            // mlx: split expert reads use qdot's four-product groups before scaling.
             float dot = (a[0]*d[0] + a[1]*d[1] + a[2]*d[2] + a[3]*d[3])
-                      + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7])
-                      + (a[8]*d[8] + a[9]*d[9] + a[10]*d[10] + a[11]*d[11])
-                      + (a[12]*d[12] + a[13]*d[13] + a[14]*d[14] + a[15]*d[15]);
+                      + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7]);
+            if constexpr (!UP) {
+                dot += (a[8]*d[8] + a[9]*d[9] + a[10]*d[10] + a[11]*d[11]);
+                dot += (a[12]*d[12] + a[13]*d[13] + a[14]*d[14] + a[15]*d[15]);
+            }
             acc[r] += dot * scale;
         }
     }
+"""
+
+_MXFP4_OFFLOAD_RELU2 = (
+    _MXFP4_PROJECT
+    + """
+    for (uint r = 0; r < R; ++r) {
+        float value = simd_sum(acc[r]);
+        if (lane == 0) {
+            float z = float(bfloat(value));
+            z = float(bfloat(limit[0] * tanh(z / limit[0])));
+            z = z > 0.0f ? z : 0.0f;
+            out[slot * N + base + r] = bfloat(z * z);
+        }
+    }
+"""
+)
+
+
+def mxfp4_offload_relu2(
+    x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
+) -> mx.array:
+    """Project cached experts with the same rounding as split route gathers."""
+    kernel = _get_kernel(
+        "ml5_mxfp4_offload_relu2",
+        ["x", "weight", "scales", "indices", "limit"],
+        ["out"],
+        _MXFP4_OFFLOAD_RELU2,
+    )
+    return kernel(
+        inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
+        template=[("UP", True)],
+        grid=(4096 // 4 * 32, indices.size, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(*indices.shape, 1, 4096)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+_MXFP4_DOWN = (
+    _MXFP4_PROJECT
+    + """
     for (uint r = 0; r < R; ++r) {
         float value = simd_sum(acc[r]);
         if (lane == 0)
             out[slot * N + base + r] = bfloat(value);
     }
 """
+)
 
 
 def mxfp4_down(
@@ -884,6 +968,7 @@ def mxfp4_down(
     )
     return kernel(
         inputs=[x, weight, scales, indices],
+        template=[("UP", False)],
         grid=(768 // 8 * 32, 10, indices.size // 10),
         threadgroup=(32, 1, 1),
         output_shapes=[(*indices.shape, 1, 768)],
@@ -922,6 +1007,7 @@ _AFFINE_HEAD_M1_U4 = """
     constexpr uint P_END = K / 16;
     constexpr uint N_GRP = K / 64;
     const uint tid = thread_position_in_grid.x;
+    const uint m = thread_position_in_grid.y;
     const uint lane = tid & 31u;
     const uint base = (tid >> 5) * R;
     const uint vocab = uint(weight_shape[0]);
@@ -934,7 +1020,7 @@ _AFFINE_HEAD_M1_U4 = """
 
     for (uint p = lane; p < P_END; p += 32) {
         const uint g = p >> 2;
-        uint xm = p * 4;
+        uint xm = m * (K / 4) + p * 4;
         float4 a0 = x4[xm + 0];
         float4 a1 = x4[xm + 1];
         float4 a2 = x4[xm + 2];
@@ -959,7 +1045,7 @@ _AFFINE_HEAD_M1_U4 = """
     #pragma unroll
     for (uint r = 0; r < R; ++r) {
         float val = simd_sum(acc[r]);
-        if (lane == 0) out[base + r] = val;
+        if (lane == 0) out[m * vocab + base + r] = val;
     }
 """
 
@@ -1138,7 +1224,7 @@ def affine_decode_head(
     """Project one decode block with BF16 metadata and FP32 accumulation."""
     rows, hidden, vocab = x.shape[1], x.shape[2], weight.shape[0]
     grid_x = (((vocab // 2) * 32 + 127) // 128) * 128
-    if rows == 1:
+    if rows == 1 or qwen35_verify_qmm.is_row_exact_armed():
         kernel = _get_kernel(
             "ml5_affine_head_m1_u4",
             ["x", "weight", "scales", "biases"],
@@ -1148,9 +1234,9 @@ def affine_decode_head(
         return kernel(
             inputs=[x, weight, scales, biases],
             template=[("K", hidden)],
-            grid=(grid_x, 1, 1),
+            grid=(grid_x, rows, 1),
             threadgroup=(128, 1, 1),
-            output_shapes=[(1, 1, vocab)],
+            output_shapes=[(1, rows, vocab)],
             output_dtypes=[mx.float32],
         )[0]
     kernel = _get_kernel(
@@ -1202,6 +1288,102 @@ def affine_q4_decode_head(
         inputs=[x, weight, scales, biases],
         template=[("M", rows)],
         grid=(grid_x, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, rows, vocab)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+DRAFT_SCAN_BLOCK = 128
+
+_AFFINE_HEAD_GATED = """
+    constexpr uint R = 2;
+    constexpr uint P_END = K / 16;
+    constexpr uint N_GRP = K / 64;
+    const uint tid = thread_position_in_grid.x;
+    const uint lane = tid & 31u;
+    const uint base = (tid >> 5) * R;
+    const uint vocab = uint(weight_shape[0]);
+    if (base >= vocab) return;
+
+    const device uint4 *packed4 = (const device uint4 *)weight;
+    const device float4 *x4 = (const device float4 *)x;
+
+    for (uint m = 0; m < M; ++m) {
+        const size_t o = size_t(m) * vocab + base;
+        const bool on0 = score[o] >= cut[m], on1 = score[o + 1] >= cut[m];
+        if (!(on0 || on1)) {
+            if (lane == 0) {
+                out[o] = -INFINITY;
+                out[o + 1] = -INFINITY;
+            }
+            continue;
+        }
+        float acc[R] = {};
+        for (uint p = lane; p < P_END; p += 32) {
+            const uint g = p >> 2;
+            uint xm = m * (K / 4) + p * 4;
+            float4 a0 = x4[xm + 0];
+            float4 a1 = x4[xm + 1];
+            float4 a2 = x4[xm + 2];
+            float4 a3 = x4[xm + 3];
+            float4 s = (a0 + a1) + (a2 + a3);
+            float sx = (s.x + s.y) + (s.z + s.w);
+
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                size_t row = size_t(base + r);
+                uint4 u = packed4[row * P_END + p];
+                float4 d0 = float4(as_type<uchar4>(u.x));
+                float4 d1 = float4(as_type<uchar4>(u.y));
+                float4 d2 = float4(as_type<uchar4>(u.z));
+                float4 d3 = float4(as_type<uchar4>(u.w));
+                float dp = (dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3));
+                size_t sb = row * N_GRP + g;
+                acc[r] = fma(float(scales[sb]), dp, fma(float(biases[sb]), sx, acc[r]));
+            }
+        }
+        const float v0 = simd_sum(acc[0]);
+        const float v1 = simd_sum(acc[1]);
+        if (lane == 0) {
+            out[o] = on0 ? v0 : -INFINITY;
+            out[o + 1] = on1 ? v1 : -INFINITY;
+        }
+    }
+"""
+
+
+def draft_candidate_head(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    bits: mx.array,
+    meta: mx.array,
+) -> mx.array:
+    """MTP draft rows through the 8-bit head, for each row's best scan rows only.
+
+    ``x`` is ``[1, M, K]`` FP32. Returns ``[1, M, vocab]``: what
+    ``affine_decode_head`` gives one row at a time for every head row whose scan
+    score reaches that draft row's cut, -inf for the rest. The cut is the upper
+    quartile of the maxima over blocks of ``DRAFT_SCAN_BLOCK`` head rows, so at
+    least a quarter as many rows as blocks pass, the scan's own best among them.
+    """
+    rows, vocab = x.shape[1], weight.shape[0]
+    score = draft_scan(x, bits, meta)
+    blocks = vocab // DRAFT_SCAN_BLOCK
+    peaks = mx.max(score.reshape(rows, blocks, DRAFT_SCAN_BLOCK), axis=-1)
+    cut = mx.sort(peaks, axis=-1)[:, blocks - blocks // 4]
+    kernel = _get_kernel(
+        "ml5_affine_head_gated",
+        ["x", "weight", "scales", "biases", "score", "cut"],
+        ["out"],
+        _AFFINE_HEAD_GATED,
+    )
+    return kernel(
+        inputs=[x, weight, scales, biases, score, cut],
+        template=[("K", x.shape[-1]), ("M", rows)],
+        grid=((((vocab // 2) * 32 + 127) // 128) * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(1, rows, vocab)],
         output_dtypes=[mx.float32],

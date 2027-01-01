@@ -13,6 +13,7 @@ import time
 import weakref
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -34,7 +35,7 @@ from omlx.utils.hardware import get_apple_gpu_generation
 from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
-from omlx.patches import half_products
+from omlx.patches import half_products, moe_verify_gather
 from omlx.patches import qwen35_deferred_realign as _deferred
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import live_rows, qwen4_gdn_packed_step, row_exact_gemv, row_exact_qmv
@@ -42,6 +43,9 @@ from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention_fits
 from omlx.patches.mlx_vlm_muse_glimmer_compat import span_attention
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.moe_expert_offload import OffloadSwitchGLU
+from omlx.patches import qwen35_gdn_prework as prework
+from omlx.patches.qwen35_ane_prefill import qwen4_attention_on_ane, qwen4_causal_pairs
 from omlx.patches.qwen35_gdn_prework import _decode_quantized_linears_fused
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
@@ -85,6 +89,7 @@ from .qsa_fast import (
     decode_block_selection_mask,
     decode_block_selection_masks_rows,
     decode_block_selection_scores_masks,
+    indexer_products,
     masked_decode_sdpa,
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
@@ -151,6 +156,7 @@ class Qwen4ExpMTPRuntime:
 
     enabled: bool = False
     checkpoint_prefix: str | None = None
+    head_kv_bits: int | None = None
 
 
 _MTP_RUNTIME = Qwen4ExpMTPRuntime()
@@ -170,6 +176,7 @@ def configure_mtp_runtime(
     model_path: str | Path,
     *,
     enabled: bool,
+    head_kv_bits: int | None = None,
 ) -> Qwen4ExpMTPRuntime:
     """Detect and bind an embedded Qwen4 Lightning MTP checkpoint head."""
     global _MTP_RUNTIME
@@ -183,6 +190,7 @@ def configure_mtp_runtime(
     _MTP_RUNTIME = Qwen4ExpMTPRuntime(
         enabled=bool(enabled and checkpoint_prefix),
         checkpoint_prefix=checkpoint_prefix,
+        head_kv_bits=head_kv_bits,
     )
     return _MTP_RUNTIME
 
@@ -670,6 +678,10 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     @classmethod
     def merge(cls, caches):
         return BatchQSAKVCache.merge(caches)
+
+    @staticmethod
+    def unpadded_rows(rows, width):
+        return rows <= qsa_verify._MAX_SEPARATE_ROWS and _separate_kv_width(width)
 
     def _kv_bytes_per_token(self) -> int:
         return (self.keys.nbytes + self.values.nbytes) // max(1, self.keys.shape[2])
@@ -1803,6 +1815,7 @@ class BatchQSAKVCache:
 class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     """Uniformly quantized QSA cache that retains float indexer state."""
 
+    _omlx_mtp_batched_head_cache = True
     preserve_auxiliary_kv_state = True
     step = 8192
     geometric_growth = True
@@ -2391,14 +2404,15 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
             if fused_mask is not None:
                 return fused_mask.reshape(1, 1, 1, key_len)
+        if batch == 1 and seq_len == 1 and past_len == key_len - 1:
+            scores = indexer_products(query[:, :, 0], pooled_keys)[:, :, None]
+            return self.aligned_row_mask(scores, key_len)
         pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
         scores = query.astype(mx.float32) @ pooled_keys.astype(mx.float32).transpose(
             0, 1, 3, 2
         )
-        if batch == 1 and seq_len == 1 and past_len == key_len - 1:
-            return self.aligned_row_mask(scores, key_len)
         return self._selection_mask(
             scores, past_len, key_len, key_len // self.compress_ratio
         )
@@ -2891,14 +2905,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     def _sparse_rows_ready(
         self, x, mask, cache, position_ids, position_embeddings, target_verify
     ) -> bool:
-        """A decode step or a verify window of one text request that ends past
-        the block budget."""
+        """A few rows of one text request that end past the block budget."""
         rows, indexer = x.shape[-2], self.indexer
         return (
             self._reads_blocks_in_place(cache)
             and x.ndim == 3
             and x.shape[0] == 1
-            and (rows == 1 or (target_verify and rows <= attn_fused.MAX_ROWS))
+            and rows <= attn_fused.MAX_ROWS
             and (mask is None or (isinstance(mask, str) and mask == "causal"))
             and position_embeddings is None
             and (
@@ -3322,11 +3335,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries.dtype, indexer.n_heads, indexer.head_dim, length
             ):
                 max_blocks = n_last // indexer.compress_ratio
-                pooled_keys = mx.expand_dims(
-                    raw_pooled_keys[:, :max_blocks], axis=1
-                ).astype(mx.float32)
-                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
-                    0, 1, 3, 2
+                all_scores = mx.unflatten(
+                    indexer_products(
+                        index_queries.flatten(1, 2), raw_pooled_keys[:, :max_blocks]
+                    ),
+                    1,
+                    index_queries.shape[1:3],
                 )
                 masks_2d = decode_block_selection_masks_rows(
                     all_scores,
@@ -3336,16 +3350,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     block_topk=indexer.block_topk,
                 )
         if masks_2d is None:
-            pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
             row_masks = []
             for row in range(length):
                 key_tokens = past_len + row + 1
                 blocks = key_tokens // indexer.compress_ratio
-                # A contiguous one-row FP32 query, as the serial step builds it: a
-                # strided row view takes another matmul kernel (other FP32 sums).
-                scores = index_queries[:, :, row : row + 1].astype(
-                    mx.float32
-                ) @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                scores = indexer_products(
+                    index_queries[:, :, row], raw_pooled_keys[:, :blocks]
+                )[:, :, None]
                 row_masks.append(indexer.aligned_row_mask(scores, key_tokens))
             if all(m.dtype == mx.bool_ and m.shape == (1, 1, 1, past_len + r + 1) for r, m in enumerate(row_masks)):
                 padded = [
@@ -4303,6 +4314,11 @@ class Qwen4ExpGatedResidual(nn.Module):
                 hc_hidden_size, self.hc_count, bias=False
             )
 
+    def reset_projection_state(self) -> None:
+        """Drop the compiled decode path; its trace holds the old projections."""
+        if hasattr(self, "_compiled_forward"):
+            self._compiled_forward = mx.compile(self._forward)
+
     def __call__(
         self, hyper_input: mx.array, target_verify: bool = False, write=None
     ):
@@ -5021,6 +5037,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 f"{runtime_prefix}.shard_{shard_index}",
                 f"{runtime_prefix}.shards.{shard_index}",
                 f"{mlx_lm_prefix}.{shard_index}",
+                f"{mlx_lm_prefix}.shard_{shard_index}",
             )
             base = next(
                 (
@@ -6669,6 +6686,86 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return _hc_write(hyper_input, branch, injection_weights)
 
 
+class _VerifyFront:
+    __slots__ = ("rows", "pre", "caches", "hidden", "write")
+
+    def __init__(self, rows, pre, caches, hidden, write):
+        self.rows, self.pre, self.caches = rows, pre, caches
+        self.hidden, self.write = hidden, write
+
+    def resumes(self, cache, rows) -> bool:
+        if rows != self.rows or len(cache) <= len(self.pre):
+            return False
+        for real, pre in zip(cache, self.pre):
+            transaction = getattr(real, "_speculation", None)
+            if (
+                type(real) is not ArraysCache
+                or transaction is None
+                or transaction["length"] != rows
+                or transaction["records"]
+                or len(real.cache) != len(pre)
+                or any(a is not b for a, b in zip(real.cache, pre))
+            ):
+                return False
+        return True
+
+    def install(self, cache) -> None:
+        for real, own in zip(cache, self.caches):
+            real._speculation["records"] = own._speculation["records"]
+            real.cache = own.cache
+            snapshot = getattr(own, "_qwen4_exp_ple_speculative_state", None)
+            if snapshot is not None:
+                real._qwen4_exp_ple_speculative_state = snapshot
+
+
+_VERIFY_FRONT: ContextVar[Optional[_VerifyFront]] = ContextVar(
+    "qwen4_verify_front", default=None
+)
+
+
+def _lazy_committed_states(cache, keep: mx.array) -> Optional[list]:
+    # Invariant: each state has the bits of the host commit of ``keep`` rows.
+    transaction = getattr(cache, "_speculation", None)
+    if (
+        type(cache) is not ArraysCache
+        or transaction is None
+        or cache.lengths is not None
+        or cache.left_padding is not None
+    ):
+        return None
+    states = []
+    for index, value in enumerate(cache.cache):
+        record = transaction["records"].get(index)
+        if record is None or value is None or value.shape[0] != 1:
+            return None
+        if record[0] == "window":
+            _, source, width = record
+            states.append(mx.take(source, keep + mx.arange(width), axis=1))
+        elif record[0] == "deferred":
+            resolve = record[4]
+            if (
+                not isinstance(resolve, partial)
+                or resolve.func is not prework._qwen4_state_after
+                or resolve.keywords
+            ):
+                return None
+            (
+                proj, conv_state, conv_w, q_scale, a_log, dt_bias, start, final,
+                _, _, hk, hv, dk, dv, live,
+            ) = resolve.args
+            if live:
+                return None
+            states.append(
+                prework.qwen4_verify_state_after_batch(
+                    proj, conv_state, conv_w, q_scale, a_log, dt_bias, start,
+                    final, keep, hk, hv, dk, dv,
+                )
+            )
+        else:
+            return None
+    return states
+
+
 _DRAFT_FEATURES = {
     "qwen4_moe_text": "attention_input",
     "qwen4_exp_text": "stream_mean",
@@ -6693,6 +6790,74 @@ class Qwen4ExpModel(nn.Module):
         )
         self._ple_layer_ids = tuple(
             i for i, layer in enumerate(self.layers) if "ple" in layer
+        )
+
+    def _captured(self, draft_capture, hidden_states, write, target_verify=False):
+        if draft_capture == "stream_mean":
+            completed = hidden_states if write is None else _hc_write(hidden_states, *write)
+            feature = completed.reshape(
+                *completed.shape[:-1], self.args.hc_count, -1
+            ).mean(axis=-2)
+            return feature, hidden_states, write
+        if write is None:
+            feature = self.hyper_connection_mixer(
+                hidden_states, target_verify=target_verify
+            )
+            return feature, hidden_states, None
+        feature, hidden_states = self.hyper_connection_mixer(
+            hidden_states, target_verify=target_verify, write=write
+        )
+        return feature, hidden_states, None
+
+    def _run_ane_pairs(
+        self, pairs, hidden_states, inputs, cache, position_ids, capture, draft_capture
+    ):
+        finished, features = [], []
+        for pair in pairs:
+            chunks = [(hidden_states[:, span], None) for span in pair]
+            sinks = [[] for _ in pair]
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                for side, span in enumerate(pair):
+                    residual, write = chunks[side]
+                    with (
+                        qwen4_attention_on_ane(layer, (2 * index + side) % 4)
+                        if len(pair) == 2
+                        else nullcontext()
+                    ):
+                        residual, *write = layer(
+                            residual,
+                            inputs[:, span],
+                            mask=(
+                                None
+                                if layer.is_linear
+                                else _create_qwen3_5_attention_mask(residual, layer_cache)
+                            ),
+                            cache=layer_cache,
+                            position_ids=(
+                                None if position_ids is None else position_ids[..., span]
+                            ),
+                            write=write,
+                            defer_write=True,
+                            attention_sink=(
+                                sinks[side]
+                                if draft_capture == "attention_input" and index - 1 in capture
+                                else None
+                            ),
+                        )
+                    if draft_capture != "attention_input" and index in capture:
+                        feature, residual, write = self._captured(
+                            draft_capture, residual, write
+                        )
+                        sinks[side].append(feature)
+                    chunks[side] = residual, write
+            mx.async_eval(chunks)
+            finished.extend((residual, *(write or ())) for residual, write in chunks)
+            features.extend(sinks)
+        residual, *write = (mx.concatenate(parts, axis=1) for parts in zip(*finished))
+        return (
+            residual,
+            write or None,
+            [mx.concatenate(parts, axis=1) for parts in zip(*features)],
         )
 
     def __call__(
@@ -6757,9 +6922,39 @@ class Qwen4ExpModel(nn.Module):
         write = None
         block = hidden_states
         layout = packed_rows.current()
+        first = 0
         if layout is not None:
             hidden_states = layout.pack(hidden_states)[None]
+        elif (
+            hidden_states.shape[0] == 1
+            and inputs is not None
+            and fa_cache is not None
+            and ssm_mask is None
+            and not target_verify
+            and (pairs := qwen4_causal_pairs(self, hidden_states.shape[1]))
+        ):
+            hidden_states, write, features = self._run_ane_pairs(
+                pairs, hidden_states, inputs, cache, position_ids, capture, draft_capture
+            )
+            if hidden_sink is not None:
+                hidden_sink.extend(features)
+            first = len(self.layers)
+        front = _VERIFY_FRONT.get()
+        if (
+            front is not None
+            and target_verify
+            and layout is None
+            and defer_write
+            and not capture
+            and ssm_mask is None
+            and front.resumes(cache, hidden_states.shape[1])
+        ):
+            front.install(cache)
+            hidden_states, write = front.hidden, front.write
+            first = len(front.caches)
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            if index < first:
+                continue
             if layer.is_linear:
                 layer_mask = ssm_mask
             else:
@@ -6786,28 +6981,25 @@ class Qwen4ExpModel(nn.Module):
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+            reads = moe_verify_gather.pending_reads.get()
+            if (
+                eager
+                and (reads is None or reads.slots is None)
+                and (
+                    index < _EAGER_DISPATCH_WARMUP
+                    or index % _EAGER_DISPATCH_EVERY == 0
+                )
             ):
                 mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
-                completed = hidden_states if write is None else _hc_write(hidden_states, *write)
-                hidden_sink.append(
-                    completed.reshape(
-                        *completed.shape[:-1], self.args.hc_count, -1
-                    ).mean(axis=-2)
+            if (
+                hidden_sink is not None
+                and draft_capture != "attention_input"
+                and index in capture
+            ):
+                feature, hidden_states, write = self._captured(
+                    draft_capture, hidden_states, write, target_verify
                 )
-            if hidden_sink is not None and not draft_capture and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
-                    )
-                else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
-                    )
-                    write = None
-                hidden_sink.append(mixed)
+                hidden_sink.append(feature)
 
         mixed = None
         if write is not None:
@@ -6848,11 +7040,63 @@ class Qwen4ExpModel(nn.Module):
         return mixed
 
 
+def _run_verify_front(model, inputs, cache, accepted) -> Optional[_VerifyFront]:
+    # Invariant: layers before the first attention layer hold only recurrent state.
+    count, rows = model.fa_idx, inputs.shape[1]
+    if (
+        not count
+        or rows < 2
+        or inputs.shape[0] != 1
+        or not hc_fused.write_enabled()
+        or packed_rows.current() is not None
+        or any(
+            hasattr(model.layers[index]["ple"].ple_embedding.ngram_embedding, "gather_host")
+            for index in model._ple_layer_ids
+            if index < count
+        )
+        # Offloaded experts are read inside the verify's own read scope.
+        or any(
+            isinstance(getattr(layer.mlp, "switch_mlp", None), OffloadSwitchGLU)
+            for layer in model.layers[:count]
+        )
+    ):
+        return None
+    keep = accepted.astype(mx.int32) + 1
+    pre, caches = [], []
+    for layer, real in zip(model.layers[:count], cache):
+        states = _lazy_committed_states(real, keep) if layer.is_linear else None
+        if states is None:
+            return None
+        own = ArraysCache(len(states))
+        own.cache = list(states)
+        own.start_speculation(rows)
+        pre.append(states)
+        caches.append(own)
+    hidden = mx.tile(model.embed_tokens(inputs), (1, 1, model.args.hc_count))
+    write = None
+    for layer, own in zip(model.layers, caches):
+        hidden, *write = layer(
+            hidden,
+            inputs,
+            mask=None,
+            cache=own,
+            position_ids=None,
+            gdn_sink=[],
+            target_verify=True,
+            write=write,
+            defer_write=True,
+        )
+        write = tuple(write)
+        mx.async_eval(hidden, *write)
+    return _VerifyFront(rows, pre, caches, hidden, write)
+
+
 class Qwen4ExpMTPModule(nn.Module):
     """Embedded one-layer draft head for Qwen4 Lightning MTP."""
 
     def __init__(self, args: TextConfig):
         super().__init__()
+        self.kv_bits = _MTP_RUNTIME.head_kv_bits
         self.hidden_size = args.hidden_size
         self.hc_count = args.hc_count
         hc_hidden_size = self.hc_count * self.hidden_size
@@ -7059,12 +7303,19 @@ class LanguageModel(Qwen3_5LanguageModel):
         elif mtp_capture:
             kwargs["capture_layer_ids"] = []
         verify = return_hidden and (mtp_capture or drafter is not None)
+        text_ids = inputs_embeds is None and inputs is not None
+        single_token = text_ids and tuple(inputs.shape) == (1, 1)
+        batched_decode = (
+            text_ids
+            and cache is not None
+            and inputs.shape[0] > 1
+            and (inputs.shape[1] == 1 or mtp_capture)
+        )
         # One-row windows (the activation step, depth-0 cycles) have no draft to
         # reject, so they run the serial decode step rather than a verify forward.
         one_row_step = (
             verify
-            and inputs_embeds is None
-            and tuple(inputs.shape) == (1, 1)
+            and single_token
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
@@ -7075,7 +7326,12 @@ class LanguageModel(Qwen3_5LanguageModel):
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         try:
-            with half_products.scope(0 if inputs is None else inputs.shape[-1]):
+            with (
+                half_products.scope(0 if inputs is None else inputs.shape[-1]),
+                moe_verify_gather.read_scope(
+                    single_token or batched_decode or _row_exact_verify_armed()
+                ),
+            ):
                 output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
             if observe:
                 drafter.observe(scope, output.hidden_states)
@@ -7091,6 +7347,26 @@ class LanguageModel(Qwen3_5LanguageModel):
         finally:
             if step is not None:
                 _MTP_ONE_ROW_STEP.reset(step)
+
+    def mtp_verify_front(self, inputs, cache, accepted):
+        """Queue the next verify's leading layers on lazily committed states."""
+        with half_products.scope(inputs.shape[-1]):
+            return _run_verify_front(self.model, inputs, cache, accepted)
+
+    @staticmethod
+    def mtp_adopt_front(front, cache) -> None:
+        """Point the committed ``cache`` at the (equal) arrays ``front`` started from."""
+        for real, pre in zip(cache, front.pre):
+            real.cache = list(pre)
+
+    @staticmethod
+    def mtp_resume_front(front):
+        """Context token under which the next forward resumes after ``front``."""
+        return _VERIFY_FRONT.set(front)
+
+    @staticmethod
+    def mtp_clear_front(token) -> None:
+        _VERIFY_FRONT.reset(token)
 
     def ple_gathers_ahead(self) -> bool:
         """True when an SSD-backed PLE table gathers rows one prefill chunk ahead."""
@@ -7157,7 +7433,11 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     def make_mtp_cache(self):
         mtp = self.get_mtp_module()
-        return [QSAKVCache() for _ in mtp.layers] if mtp is not None else []
+        if mtp is None:
+            return []
+        if mtp.kv_bits is None:
+            return [QSAKVCache() for _ in mtp.layers]
+        return [QSAQuantizedKVCache(bits=mtp.kv_bits) for _ in mtp.layers]
 
     def _omlx_mtp_sampled_multi_row(self, rows: int, cache) -> bool:
         if rows < _SAMPLED_MULTI_ROW_FROM:

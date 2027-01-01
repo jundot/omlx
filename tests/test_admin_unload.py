@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 from omlx import server
 from omlx.admin import routes as admin_routes
 from omlx.engine_core import _raise_request_output_error
+from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import RequestAbortedError
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 from omlx.request import RequestOutput
 
 UNLOAD_ABORT_MESSAGE = "Request aborted because model 'model-a' is being unloaded"
@@ -117,22 +119,54 @@ async def test_public_unload_of_active_model_aborts_requests_first():
 
 
 @pytest.mark.asyncio
-async def test_public_unload_rejects_a_model_that_is_still_loading():
+@pytest.mark.parametrize("route", ["public", "admin"])
+@pytest.mark.parametrize("engine", [None, object()])
+async def test_unload_rejects_a_model_that_is_still_loading(route, engine):
     entry = MagicMock()
-    entry.engine = object()
+    entry.engine = engine
     entry.is_loading = True
     pool = MagicMock()
     pool.get_entry.return_value = entry
     pool.request_unload = AsyncMock()
 
-    with (
-        patch.object(server._server_state, "engine_pool", pool),
-        pytest.raises(HTTPException) as exc_info,
-    ):
-        await server.unload_model("model-a", _=True)
+    if route == "public":
+        context = patch.object(server._server_state, "engine_pool", pool)
+        unload = server.unload_model
+        kwargs = {"_": True}
+    else:
+        context = patch.object(
+            admin_routes, "_get_engine_pool", return_value=pool
+        )
+        unload = admin_routes.unload_model
+        kwargs = {"is_admin": True}
+
+    with context, pytest.raises(HTTPException) as exc_info:
+        await unload("model-a", **kwargs)
 
     assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == "Model still loading: model-a"
     pool.request_unload.assert_not_awaited()
+
+
+def test_public_load_and_unload_accept_an_alias(tmp_path):
+    state = server.ServerState()
+    state.settings_manager = ModelSettingsManager(tmp_path)
+    state.settings_manager.set_settings("model-a", ModelSettings(model_alias="org/a"))
+    state.engine_pool = EnginePool()
+    state.engine_pool._entries["model-a"] = EngineEntry(
+        "model-a", "/models/model-a", "llm", "batched", 1024, engine=MagicMock()
+    )
+    state.engine_pool.request_unload = AsyncMock(return_value=True)
+
+    with patch.object(server, "_server_state", state):
+        client = TestClient(server.app)
+        loaded = client.post("/v1/models/org/a/load")
+        unloaded = client.post("/v1/models/org/a/unload")
+        unknown = client.post("/v1/models/other/model-a/unload")
+
+    assert loaded.json()["model_id"] == "model-a"
+    assert unloaded.json() == {"status": "ok", "model_id": "model-a"}
+    assert unknown.status_code == 404
 
 
 def test_unload_abort_of_scheduled_request_returns_409():

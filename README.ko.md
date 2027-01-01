@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
+  <img src="https://img.shields.io/badge/python-3.11--3.14-green" alt="Python 3.11-3.14">
   <img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Apple Silicon">
 </p>
 
@@ -51,7 +51,13 @@
 
 ### macOS 앱
 
-[Releases](https://github.com/jundot/omlx/releases)에서 `.dmg`를 다운로드하고, Applications에 드래그하면 끝입니다. 앱 내 자동 업데이트를 지원하므로 이후 업그레이드는 클릭 한 번이면 됩니다. macOS 앱은 `~/.omlx/bin/omlx` CLI shim도 설치하므로 터미널 명령이나 Apple Shortcuts에서 앱이 관리하는 서버를 제어할 수 있습니다.
+Homebrew로 바로 설치할 수 있습니다 (별도 tap 불필요):
+
+```bash
+brew install --cask omlx
+```
+
+또는 [Releases](https://github.com/jundot/omlx/releases)에서 `.dmg`를 다운로드하고, Applications에 드래그하면 끝입니다. 앱 내 자동 업데이트를 지원하므로 이후 업그레이드는 클릭 한 번이면 됩니다. macOS 앱은 `~/.omlx/bin/omlx` CLI shim도 설치하므로 터미널 명령이나 Apple Shortcuts에서 앱이 관리하는 서버를 제어할 수 있습니다.
 
 ### Homebrew
 
@@ -61,7 +67,7 @@ brew install jundot/omlx/omlx --with-custom-kernel   # 네이티브 커스텀 �
 # 전체 Xcode가 없다면 brew install jundot/omlx/omlx 로 커널 없이 설치
 
 # 최신 버전으로 업그레이드
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # 백그라운드 서비스로 실행 (크래시 시 자동 재시작)
 omlx start
@@ -81,7 +87,7 @@ make install                # 웹 UI와 네이티브 커스텀 커널까지 edit
 make mcp                    # 선택: MCP 지원 추가, `omlx serve` 재시작 후 적용
 ```
 
-macOS 15.0+ (Sequoia), Python 3.11–3.13, Apple Silicon (M1/M2/M3/M4/M5)이 필요합니다.
+macOS 15.0+ (Sequoia), Python 3.11–3.14, Apple Silicon (M1/M2/M3/M4/M5)이 필요합니다.
 
 > **네이티브 커스텀 커널 관련 노트:** GLM-5.2, MiniMax M3, Qwen3.5에는 커널이
 > 필요합니다. 커널이 없으면 해당 모델 계열은 아무런 경고 없이 훨씬 느린 일반 경로로

@@ -207,6 +207,26 @@ class TestConvertResponsesInput:
         assert messages[2]["tool_call_id"] == "call_abc"
         assert messages[2]["content"] == '{"temp": 22}'
 
+    def test_function_call_output_keeps_name_only_without_call_id(self):
+        items = [
+            InputItem(type="function_call_output", name="mcp_app_context", output="{}"),
+            InputItem(
+                type="function_call_output",
+                call_id="call_abc",
+                name="search",
+                output="ok",
+            ),
+        ]
+        assert convert_responses_input_to_messages(items) == [
+            {
+                "role": "tool",
+                "tool_call_id": "",
+                "content": "{}",
+                "name": "mcp_app_context",
+            },
+            {"role": "tool", "tool_call_id": "call_abc", "content": "ok"},
+        ]
+
     def test_multiple_function_calls_grouped(self):
         """Multiple consecutive function_calls should be grouped into one assistant message."""
         items = [
@@ -831,6 +851,37 @@ class TestConvertResponsesTools:
         ]
         result = convert_responses_tools(tools)
         assert [t["function"]["name"] for t in result] == ["fn_a"]
+
+    def test_namespace_tool_expands_nested_function_member(self):
+        aliases = {}
+        tools = [
+            ResponsesTool(
+                type="namespace",
+                name="mcp__stock",
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_stock",
+                            "description": "Look up stock.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"item": {"type": "string"}},
+                            },
+                        },
+                    },
+                    {"type": "custom", "function": {"name": "ignored"}},
+                ],
+            )
+        ]
+        result = convert_responses_tools(tools, aliases)
+        assert result is not None
+        assert [t["function"]["name"] for t in result] == ["mcp__stock__lookup_stock"]
+        assert result[0]["function"]["description"] == "Look up stock."
+        assert result[0]["function"]["parameters"]["properties"] == {
+            "item": {"type": "string"}
+        }
+        assert aliases == {"mcp__stock__lookup_stock": ("mcp__stock", "lookup_stock")}
 
 
 # =============================================================================

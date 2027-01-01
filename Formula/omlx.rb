@@ -1,8 +1,8 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.9.tar.gz"
-  sha256 "ba9f37369862fd60eab4e24ddc1f3a1c9c37216d5fe484a6d1c08e956f9b48da"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.10rc1.tar.gz"
+  sha256 "b3addc3ac8a12b5fd6efe2351cf289ff1e1860fe00de472c97f2069d84a52953"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"
@@ -106,7 +106,7 @@ class Omlx < Formula
 
             rm -f "${TMPDIR:-/tmp}/xcrun_db"
 
-          Otherwise install omlx without the custom kernels: brew install omlx
+          Otherwise install omlx without the custom kernels: brew install jundot/omlx/omlx
         EOS
       end
 

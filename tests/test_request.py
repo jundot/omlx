@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from omlx.cache.paged_cache import resolve_block_extra_keys
 from omlx.request import (
     RequestStatus,
     SamplingParams,
@@ -511,3 +512,23 @@ def test_steering_pack_salts_the_cache_key_from_token_zero():
         (0, ("steering:abc",)),
         (5, ("steering:abc", "img")),
     ]
+
+
+def test_adapter_keys_the_cache_of_an_image_request():
+    images = {
+        "vlm_image_hash": "a",
+        "vlm_cache_key_start": 8,
+        "vlm_cache_key_ranges": [(8, "a")],
+    }
+
+    def keys(adapter, block_end):
+        request = Request("r", [1] * 16, SamplingParams(), adapter=adapter, **images)
+        return resolve_block_extra_keys(
+            block_end,
+            request.vlm_extra_keys_for_cache,
+            request.vlm_extra_key_token_start_for_cache,
+            request.vlm_extra_key_ranges_for_cache,
+        )
+
+    assert (keys(None, 8), keys(None, 16)) == (None, ("a",))
+    assert (keys("x", 8), keys("x", 16)) == (("lora", "x"), ("lora", "x", "a"))

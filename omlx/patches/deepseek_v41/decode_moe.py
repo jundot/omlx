@@ -917,8 +917,8 @@ _UP_NB_ROUTED = r"""
 
 
 _EXPERTS_HEADER = r"""
-template <int NB, int TOPK, typename P>
-inline int expert_rows(P experts, uint at, thread uint* rows) {
+template <int TOPK, typename P>
+inline int expert_rows(int NB, P experts, uint at, thread uint* rows) {
     const int e = int(experts[at]);
     const uint first = at - at % TOPK;
     for (uint k = 0; k < first; ++k) if (int(experts[k]) == e) return 0;
@@ -1022,15 +1022,16 @@ inline void expert_down(const device bfloat16_t* hq, const device uint* w2, cons
 }
 """
 _EXPERTS_UP = r"""
+    const int NB = xq_shape[0];
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     const uint at = threadgroup_position_in_grid.y, row0 = threadgroup_position_in_grid.x * 32;
-    threadgroup int chosen[NB * TOPK];
+    threadgroup int chosen[16 * TOPK];
     threadgroup float h[4][32];
     for (uint b = sg; b < uint(NB); b += 8) topk_simdgroup<NE, TOPK>(scores + b * NE, bias, chosen + b * TOPK, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint rows[NB];
-    float weight[NB];
-    const int count = expert_rows<NB, TOPK>(chosen, at, rows);
+    uint rows[16];
+    float weight[16];
+    const int count = expert_rows<TOPK>(NB, chosen, at, rows);
     for (int r = 0; r < max(count, 1); ++r) {
         const uint b = (r < count ? rows[r] : at) / TOPK;
         float total = 0.0f;
@@ -1043,20 +1044,20 @@ _EXPERTS_UP = r"""
                                                        rows + r, weight + r, limit[0], hq, row0, sg, lane, h)
     for (int r = 0; r < count; r += 4) {
         const int left = min(count - r, 4);
-        if (NB == 1 || left == 1) CALL(1);
-        else if (NB == 2 || left == 2) CALL(2);
-        else if (NB == 3 || left == 3) CALL(3);
+        if (left == 1) CALL(1);
+        else if (left == 2) CALL(2);
+        else if (left == 3) CALL(3);
         else CALL(4);
     }
 """
 _EXPERTS_DOWN = r"""
     const uint at = threadgroup_position_in_grid.y, row0 = threadgroup_position_in_grid.x * 32 + simdgroup_index_in_threadgroup * 4;
-    uint rows[NB];
-    const int count = expert_rows<NB, TOPK>(idx, at, rows);
+    uint rows[16];
+    const int count = expert_rows<TOPK>(idx_shape[0], idx, at, rows);
     const size_t e = size_t(idx[at]) * DIM;
     #define CALL(RP_) expert_down<DIM, INTER, RP_>(hq, w2 + e * (INTER / 8), s2p + e * (INTER / 32), rows + r, out, row0, thread_index_in_simdgroup)
     for (int r = 0; r < count; r += 2) {
-        if (NB == 1 || count - r == 1) CALL(1); else CALL(2);
+        if (count - r == 1) CALL(1); else CALL(2);
     }
 """
 
@@ -1255,10 +1256,11 @@ def _route_kernel():
 
 
 def route(moe, x, config):
-    """Routes of x [NB, dim] bf16 with the fused kernels' scores and top-k: expert indices
-    [NB, TOPK] uint32 and routing weights [NB, TOPK] fp32, as _UP derives them."""
-    nb, ne, topk = x.shape[0], config.n_routed_experts, config.n_activated_experts
-    scores, _ = _gate(moe, x, config)
+    """Routes of x [NB, dim] bf16, or of its (y, sums, norm weight, eps), with the fused
+    kernels' scores and top-k: expert indices [NB, TOPK] uint32 and routing weights
+    [NB, TOPK] fp32, as _UP derives them."""
+    nb, ne, topk = (x[0] if isinstance(x, tuple) else x).shape[0], config.n_routed_experts, config.n_activated_experts
+    scores = _gate(moe, x, config)[0]
     return _route_kernel()(
         inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
         template=[("NE", ne), ("TOPK", topk)],
@@ -1344,13 +1346,13 @@ def _decode_experts(moe, x, xq, normed, own_xq, beside, config):
     hq, idx, w = up(
         inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), limit, xq,
                 e.w1.weight, e.w1.scales, e.w3.weight, e.w3.scales],
-        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(inter * 8, nb * topk, 1), threadgroup=(256, 1, 1),
         output_shapes=[(nb * topk, inter), (nb, topk), (nb, topk)],
         output_dtypes=[mx.bfloat16, mx.int32, mx.float32])
     routed = down(
         inputs=[hq, idx, e.w2.weight, e.w2.scales],
-        template=[("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+        template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(dim * 8, nb * topk, 1), threadgroup=(256, 1, 1),
         output_shapes=[(nb, topk, dim)], output_dtypes=[mx.bfloat16])[0]
     return own, routed, idx, w

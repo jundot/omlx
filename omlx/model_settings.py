@@ -51,9 +51,11 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_moe",
     "inkling2_loop",
+    "mistral_large5",
 )
 
-QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
+QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe", "agnes_pro"})
+LINEAR_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "agnes_delta_attention"})
 
 
 def is_qwen4_exp_model_type(model_type: str | None) -> bool:
@@ -65,7 +67,6 @@ def is_qwen4_exp_model_type(model_type: str | None) -> bool:
 # Paths that run the targeted projections from the checkpoint weights, or
 # bypass the model forward, so an adapter would be skipped without notice.
 _LORA_CONFLICTS = (
-    ("dflash_enabled", "DFlash"),
     ("vlm_mtp_enabled", "VLM MTP"),
     ("qwen35_ane_prefill_enabled", "ANE prefill"),
     ("moe_expert_offload_enabled", "MoE expert offload"),
@@ -125,16 +126,15 @@ def validate_moe_expert_offload(settings: dict, model_type: str | None = None) -
     # VLM MTP and DFlash have no offload-aware draft path at all.
     if any(settings.get(key) for key in ("vlm_mtp_enabled", "dflash_enabled")):
         raise ValueError(
-            "MoE expert offload cannot be combined with Lightning MTP, "
-            "VLM MTP, or DFlash; disable speculative decoding first."
+            "MoE expert offload cannot be combined with VLM MTP or DFlash."
         )
     # Settings can load before the checkpoint family is known.
     if settings.get("mtp_enabled") and model_type is not None:
         family = model_type.replace("-", "_").lower()
         if family not in MOE_OFFLOAD_MTP_MODEL_TYPES:
             raise ValueError(
-                "MoE expert offload cannot be combined with Lightning MTP, "
-                "VLM MTP, or DFlash; disable speculative decoding first."
+                "MoE expert offload cannot be combined with Lightning MTP "
+                "for this model family."
             )
 
 
@@ -306,6 +306,7 @@ _A8_EXACT_MODEL_TYPES = (
     "minimax_m3",
     "minimax_m3_vl",
     "muse_glimmer",
+    "mistral_large5",
 )
 
 
@@ -313,10 +314,10 @@ def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
 
     Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
-    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1 and dense Muse Glimmer
-    match exactly: only those validated checkpoint families have routed-expert
-    A8 or model-local dense wrappers, so a ``qwen4`` prefix would admit
-    unvalidated models.
+    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1, dense Muse Glimmer and
+    Mistral Large 5 (``mistral_large5``) match exactly: only those validated
+    checkpoint families have routed-expert A8 or model-local dense wrappers,
+    so a ``qwen4`` prefix would admit unvalidated models.
     """
     config_type = str(config_type or "").lower().replace("-", "_")
     return config_type in _A8_EXACT_MODEL_TYPES or config_type.startswith(
@@ -412,6 +413,7 @@ class ModelSettings:
         chat_template_kwargs: Extra chat template keyword arguments.
         forced_ct_kwargs: Keys in chat_template_kwargs that cannot be overridden.
         ttl_seconds: Auto-unload after idle seconds (None = no TTL).
+        max_concurrent_requests: Requests this model serves at once (None = global).
         model_type_override: "llm", "vlm", "embedding", "reranker", "decision",
             or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
@@ -461,8 +463,8 @@ class ModelSettings:
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
         a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1,
-            MiniMax M3 and Muse Glimmer prefill matmuls through the
-            INT8-activation (QxA8) tensor kernels.
+            MiniMax M3, Muse Glimmer and Mistral Large 5 prefill matmuls
+            through the INT8-activation (QxA8) tensor kernels.
             Prefill only, and only a speed-up on hardware with native INT8
             tensor operations -- M5-series and newer. On anything older it
             applies only to a Prefill Accelerator Mac's layers. Off unless
@@ -476,13 +478,18 @@ class ModelSettings:
             on the A16 path), shared expert and dense projections except the
             sparse-attention indexer. Muse Glimmer covers its affine GS64
             dense attention and MLP projections; the LM head stays on A16.
+            Mistral Large 5 covers its affine GS64 dense projections (except
+            the router gate, decay/beta and sparse-attention indexer) and the
+            routed-expert up projection (MXFP4 or affine GS64); the down
+            projection, MTP draft head and LM head stay on A16.
             Mutually exclusive with qwen35_ane_prefill_enabled.
         a8_prefill_min_tokens: Shortest sequence routed to the kernels.
         moe_expert_offload_enabled: Stream MoE expert weights from the
             checkpoint on demand instead of keeping them all resident (fits
             models larger than memory; costs decode speed). Requires reload.
-        moe_expert_offload_resident_fraction: Fraction of each layer's experts
-            kept resident (0 < f <= 1, default 0.25).
+        moe_expert_offload_resident_fraction: Fraction of routed experts kept
+            resident (0 < f <= 1, default 0.25). Nano can distribute this
+            budget unevenly across layers.
         specprefill_enabled: Enable SpecPrefill (experimental sparse prefill for MoE).
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
@@ -548,6 +555,7 @@ class ModelSettings:
         None  # Keys that cannot be overridden by API requests
     )
     ttl_seconds: Optional[int] = None  # Auto-unload after idle seconds (None = no TTL)
+    max_concurrent_requests: int | None = None
     model_type_override: Optional[str] = (
         None  # "llm", "vlm", "embedding", "reranker", "decision", or None (auto)
     )
@@ -735,6 +743,9 @@ class ModelSettings:
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
 
+    embedding_query_prompt: Optional[str] = None
+    embedding_document_prompt: Optional[str] = None
+
     # Metadata
     display_name: Optional[str] = None
     description: Optional[str] = None
@@ -746,6 +757,11 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
+        if (
+            self.max_concurrent_requests is not None
+            and self.max_concurrent_requests < 1
+        ):
+            raise ValueError("max_concurrent_requests must be at least 1")
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping
@@ -849,9 +865,10 @@ class ModelSettings:
         # Get valid field names
         valid_fields = {f.name for f in fields(cls)}
 
-        # Filter to only valid keys
         filtered_data = {
-            k: v for k, v in rename_legacy_fields(data).items() if k in valid_fields
+            k: copy.deepcopy(v)
+            for k, v in rename_legacy_fields(data).items()
+            if k in valid_fields
         }
 
         return cls(**filtered_data)
@@ -889,6 +906,7 @@ class ModelSettingsManager:
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
+        self._unloaded: dict[str, dict[str, Any]] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
 
@@ -1018,6 +1036,7 @@ class ModelSettingsManager:
 
         If the file doesn't exist or is invalid, starts with empty settings.
         """
+        self._unloaded = {}
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
             self._settings = {}
@@ -1046,6 +1065,7 @@ class ModelSettingsManager:
                     _drop_ui_default_mtp_depth(model_data)
                 if dflash_ui_values:
                     _drop_dflash_ui_values(model_data)
+                record = model_data
                 # Settings saved before the vlm_mtp exclusivity rule may
                 # combine vlm_mtp_enabled with processor-backed settings;
                 # __post_init__ would raise and the except below would drop
@@ -1085,6 +1105,7 @@ class ModelSettingsManager:
                     logger.warning(
                         f"Failed to load settings for model '{model_id}': {e}"
                     )
+                    self._unloaded[model_id] = record
 
             logger.info(f"Loaded settings for {len(self._settings)} models")
 
@@ -1095,18 +1116,25 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self, settings: dict[str, ModelSettings] | None = None) -> None:
+    def _save(
+        self,
+        settings: dict[str, ModelSettings] | None = None,
+        unloaded: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         """Save settings to the JSON file.
 
         Must be called while holding the lock.
         """
         if settings is None:
             settings = self._settings
+        if unloaded is None:
+            unloaded = self._unloaded
+        models = {model_id: value.to_dict() for model_id, value in settings.items()}
+        for model_id, record in unloaded.items():
+            models.setdefault(model_id, record)
         data = {
             "version": SETTINGS_VERSION,
-            "models": {
-                model_id: value.to_dict() for model_id, value in settings.items()
-            },
+            "models": models,
         }
         self._write_settings_file(data)
         logger.debug(f"Saved settings for {len(settings)} models")
@@ -1234,14 +1262,20 @@ class ModelSettingsManager:
         with self._lock:
             updated = self._settings.copy()
             updated[model_id] = ModelSettings.from_dict(settings.to_dict())
+            unloaded = self._unloaded
             if settings.is_default:
                 for mid, current in self._settings.items():
                     if mid != model_id and current.is_default:
                         updated[mid] = copy.copy(current)
                         updated[mid].is_default = False
+                unloaded = {
+                    mid: {k: v for k, v in record.items() if k != "is_default"}
+                    for mid, record in unloaded.items()
+                }
 
-            self._save(updated)
+            self._save(updated, unloaded)
             self._settings = updated
+            self._unloaded = unloaded
             logger.info(f"Updated settings for model '{model_id}'")
 
     def delete_settings(self, model_id: str) -> bool:
@@ -1258,8 +1292,9 @@ class ModelSettingsManager:
         """
         with self._lock:
             removed = False
-            if model_id in self._settings:
-                del self._settings[model_id]
+            if model_id in self._settings or model_id in self._unloaded:
+                self._settings.pop(model_id, None)
+                self._unloaded.pop(model_id, None)
                 self._save()
                 removed = True
             if model_id in self._profiles:
@@ -2180,6 +2215,9 @@ class ModelSettingsManager:
             raise
 
 
+_THINKING_OFF_EFFORTS = frozenset({"none", "off", "no_think"})
+
+
 def forced_ct_keys(settings: "ModelSettings | None") -> set[str]:
     """Chat-template keys a request is not allowed to override."""
     if settings is None:
@@ -2197,6 +2235,10 @@ def merge_chat_template_request_kwargs(
       1. ``settings.chat_template_kwargs``
       2. the dedicated ``enable_thinking`` / ``preserve_thinking`` toggles
       3. per-request kwargs, except keys listed in ``forced_ct_kwargs``
+
+    A request effort of ``none``, ``off`` or ``no_think`` also sets
+    ``enable_thinking=False`` unless the request sets ``enable_thinking``. The
+    effort stays for templates that ignore ``enable_thinking``.
     """
     merged: dict[str, Any] = {}
     forced_keys = forced_ct_keys(settings)
@@ -2218,7 +2260,15 @@ def merge_chat_template_request_kwargs(
                 "template is always used.",
                 field="chat_template_kwargs",
             )
-        for key, value in request_ct_kwargs.items():
+        request_kwargs = dict(request_ct_kwargs)
+        effort = request_kwargs.get("reasoning_effort")
+        if (
+            "reasoning_effort" not in forced_keys
+            and isinstance(effort, str)
+            and effort.strip().lower() in _THINKING_OFF_EFFORTS
+        ):
+            request_kwargs.setdefault("enable_thinking", False)
+        for key, value in request_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value
 

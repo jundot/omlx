@@ -490,3 +490,71 @@ console.log(JSON.stringify({
     )
     result = json.loads(subprocess.check_output([node, "-e", script], text=True))
     assert result == {"renders": 1, "pending": 0, "frameWrites": []}
+
+
+def test_editing_a_message_keeps_its_document():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise Chat JavaScript")
+    source = _template()
+    methods = [
+        start + _section(source, start, end)
+        for start, end in (
+            ("getTextContent(content) {", "normalizeCopyText(text) {"),
+            ("getImageUrls(content) {", "hasStrippedImages(content) {"),
+            ("startEdit(index) {", "// Delete chat"),
+        )
+    ]
+    script = "const app = {" + "\n".join(methods) + "};\n" + """
+const image = {type: 'image_url', image_url: {url: 'data:image/png;base64,x'}};
+const doc = {type: 'file', file: {filename: 'notes.txt', file_data: 'data:,x'}};
+const session = {messages: [
+    {id: 'u0', role: 'user', content: [image, doc, {type: 'text', text: 'old'}]},
+    {id: 'a0', role: 'assistant', content: 'answer'},
+]};
+Object.assign(app, {
+    messages: session.messages, editingIndex: null, editContent: '', editImages: [],
+    isCurrentChatStreaming: () => false, getChatSession: () => session,
+    scheduleEnhanceMessages() {}, scrollToBottom() {}, newMessageId: () => 'u1',
+    async streamResponse() {},
+});
+app.startEdit(0);
+app.editContent = 'new';
+app.saveEdit(0).then(() => console.log(JSON.stringify(session.messages)));
+"""
+    result = json.loads(subprocess.check_output([node, "-e", script], text=True))
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}}
+    doc = {"type": "file", "file": {"filename": "notes.txt", "file_data": "data:,x"}}
+    content = [image, doc, {"type": "text", "text": "new"}]
+    assert result == [{"id": "u1", "role": "user", "content": content}]
+
+
+def test_escape_in_the_message_box_stops_the_reply():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise Chat JavaScript")
+    methods = _section(
+        _template(), "// ===== Keyboard shortcuts =====", "// ===== Right drawer ====="
+    )
+    script = "const app = {" + methods + "};\n" + """
+const messageInput = {tagName: 'TEXTAREA'};
+let stops = 0;
+Object.assign(app, {
+    $refs: {messageInput},
+    isCurrentChatStreaming: () => true,
+    stopStreaming: () => { stops += 1; },
+});
+const stopsFor = (event) => {
+    stops = 0;
+    app.handleGlobalKeydown({key: 'Escape', ...event});
+    return stops;
+};
+console.log(JSON.stringify({
+    messageBox: stopsFor({target: messageInput}),
+    composing: stopsFor({target: messageInput, isComposing: true}),
+    editBox: stopsFor({target: {tagName: 'TEXTAREA'}}),
+    page: stopsFor({target: {tagName: 'BODY'}}),
+}));
+"""
+    result = json.loads(subprocess.check_output([node, "-e", script], text=True))
+    assert result == {"messageBox": 1, "composing": 0, "editBox": 0, "page": 1}

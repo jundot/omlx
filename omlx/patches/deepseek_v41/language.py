@@ -28,7 +28,7 @@ from ...oqh.trellis import TrellisExperts, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
 from ..m5_gather_qmm import split_gate_up_swiglu_rounded
 from . import decode_fused, growth
-from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
+from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8, takes_a8
 from .activation import (
     quantize_paired_swiglu_activation,
     quantize_swiglu_activation,
@@ -472,6 +472,7 @@ class Attention(nn.Module):
             ratio,
             c.window_size,
             q_tail=rope(turned, rope_positions, c, bool(ratio)),
+            wide=verify_state is not None and length > decode_fused.MAX_BATCH,
         )
         if out is None:
             q = rope(unturned, rope_positions, c, bool(ratio))
@@ -860,6 +861,10 @@ class MoE(nn.Module):
         )
         self._a8_min_tokens = c.a8_prefill_min_tokens if c.a8_prefill else None
 
+    def reset_projection_state(self) -> None:
+        """Drop the block that folds the current shared expert."""
+        object.__setattr__(self, "_trellis_block", None)
+
     def trellis_block(self):
         """The trellis experts with the shared expert folded into their launches, or None."""
         block = getattr(self, "_trellis_block", None)
@@ -883,7 +888,9 @@ class MoE(nn.Module):
         if isinstance(self.experts, TrellisExperts):
             block = self.trellis_block()
             if block is not None:
-                return block(x, idx, weights)
+                least = self._a8_min_tokens
+                a8 = least is not None and takes_a8(x.shape[1], least)
+                return block(x, idx, weights, a8=a8)
             routed = self.experts(x, idx, scores=weights, weighted_sum=True)
             shared = self.shared_experts(x)
             return (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(
@@ -1121,6 +1128,10 @@ class Block(nn.Module):
         if layer in c.engram_layer_ids:
             self.engram = Engram(c, list(c.engram_layer_ids).index(layer))
 
+    def reset_projection_state(self) -> None:
+        """Ask again whether the fused decode reads the current projections."""
+        object.__setattr__(self, "_fused_decode_ok", None)
+
     def sum_ranks(self, x):
         group = self._tensor_group
         return x if group is None else mx.distributed.all_sum(x, group=group)
@@ -1132,9 +1143,12 @@ class Block(nn.Module):
     def steering(self, n):
         """``steer(x, writer)`` for the fused kernels, which sum ranks themselves, or None
         while none of the ``n`` requests is steered."""
-        if steering_rows.active() is None:
+        packs = steering_rows.active()
+        if packs is None:
             return None
-        return lambda x, writer: steering_rows.project(x, self.attn._layer, writer)
+        return steering_rows.Steer(
+            packs, lambda x, writer: steering_rows.project(x, self.attn._layer, writer)
+        )
 
     def attend(self, x, cache, shared, start, tail=None):
         rows = x.shape[1]
@@ -1266,6 +1280,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
         self.configure_mtp(config.preserve_mtp and is_mtp_active(), get_mtp_depth())
         self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+
+    def reset_projection_state(self) -> None:
+        """Ask the blocks again whether every one takes the fused decode."""
+        self._fused_stages = None
 
     def make_dspark_cache(self):
         from .dspark import make_cache
@@ -2206,6 +2224,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and all(decode_fused.supported(layer, c) for _, layer in stage)
             ):
                 shared["_verify_rows"] = True
+            first_layer = (
+                self._take_first_layer(np.asarray(input_ids)[row, begin:end], rc[0])
+                if "_verify_rows" in shared
+                else None
+            )
             # Only cache-only scheduler calls may omit decoder logits. A short
             # contiguous suffix retains its existing window rather than
             # pretending that a full replay window was present in this chunk.
@@ -2285,7 +2308,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     query_start = start
                     if ced_tail is not None and i > ced_mid:
                         query_start = start + end - begin - h.shape[1]
-                    if i <= ced_mid or not skip_decoder:
+                    if first_layer is not None and j == 0:
+                        h, pre = first_layer
+                    elif i <= ced_mid or not skip_decoder:
                         h, pre = layer(
                             h,
                             pre,
@@ -2309,7 +2334,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         if lagged is not None:
                             mx.eval(*lagged)
                         lagged = (h, pre)
-                    else:
+                    elif first_layer is None or j:
                         # The GPU runs this layer while the next one is built.
                         decode_fused.submit(h, pre, shared)
                     rc[j][0] = mx.array([start + end - begin], mx.int32)

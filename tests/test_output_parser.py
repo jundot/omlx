@@ -12,7 +12,11 @@ import pytest
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
 from mlx_lm.tool_parsers import json_tools, qwen3_coder
 
-from omlx.adapter.gemma4 import Gemma4OutputParserSession
+from omlx.adapter.gemma4 import (
+    _THINK_CLOSE,
+    _THINK_OPEN,
+    Gemma4OutputParserSession,
+)
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.tool_calling import parse_tool_calls
@@ -614,7 +618,7 @@ class TestGemma4OutputParserSession:
         full_stream = "".join(stream)
         full_visible = "".join(visible)
 
-        assert full_stream == "<think>\nreasoning</think>\nfinal answer"
+        assert full_stream == "<think>reasoning</think>final answer"
         assert full_visible == full_stream
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
@@ -633,7 +637,29 @@ class TestGemma4OutputParserSession:
             parts.append(session.process_token(token_id).stream_text)
         parts.append(session.finalize().stream_text)
 
-        assert "".join(parts) == "<think>\n</think>\nanswer"
+        assert "".join(parts) == "<think></think>answer"
+
+    def test_only_the_leading_thought_block_gets_think_tags(self):
+        token_map = {
+            1: "<|channel>thought\n",
+            2: "plan",
+            3: "<channel|>",
+            4: "Write <think> literally.",
+            5: "<|channel>thought\n",
+            6: "<channel|>",
+            7: "<|channel>thought\n",
+            8: " Late.",
+            9: "<channel|>",
+            10: "<|channel>thought\n",
+        }
+        session = Gemma4OutputParserSession(GemmaTokenizer(token_map))
+
+        results = [session.process_token(token_id) for token_id in token_map]
+        results.append(session.finalize())
+
+        expected = f"{_THINK_OPEN}plan{_THINK_CLOSE}Write <think> literally. Late."
+        assert "".join(r.stream_text for r in results) == expected
+        assert "".join(r.visible_text for r in results) == expected
 
     def test_partial_marker_across_tokens(self):
         token_map = {
@@ -652,7 +678,7 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nstep 1 and step 2</think>\ndone"
+        assert text == "<think>step 1 and step 2</think>done"
         assert "<|channel>thought" not in text
         assert "<channel|>" not in text
 
@@ -676,7 +702,7 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nreasoning</think>\nanswer"
+        assert text == "<think>reasoning</think>answer"
         assert "<turn|>" not in text
 
     def test_stray_close_marker_outside_thought_dropped(self):
@@ -700,7 +726,7 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nreasoning</think>\nanswermore"
+        assert text == "<think>reasoning</think>answermore"
         assert "<channel|>" not in text
 
     def test_prefilled_thought_closes_before_visible_content(self):
@@ -724,7 +750,7 @@ class TestGemma4OutputParserSession:
             parts.append(session.process_token(token_id).stream_text)
         parts.append(session.finalize().stream_text)
 
-        assert "".join(parts) == "reasoning</think>\nanswer"
+        assert "".join(parts) == "reasoning</think>answer"
 
     def test_stray_open_marker_inside_thought_dropped(self):
         """A nested ``<|channel>thought\\n`` while already inside a thought
@@ -747,9 +773,9 @@ class TestGemma4OutputParserSession:
         parts.append(session.finalize().stream_text)
 
         text = "".join(parts)
-        assert text == "<think>\nstep 1step 2</think>\nanswer"
-        assert text.count("<think>\n") == 1
-        assert text.count("</think>\n") == 1
+        assert text == "<think>step 1step 2</think>answer"
+        assert text.count("<think>") == 1
+        assert text.count("</think>") == 1
 
     def test_tool_call_markers_pass_through(self):
         """Tool-call markup must reach the buffered output text untouched so
@@ -1632,6 +1658,46 @@ class TestMuseGlimmerOutputParserSession:
         assert args["obj"] == {"a": 1}
         assert args["text"] == 'multi\nline "quoted"\n'
 
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"type": ["string", "null"]},
+            {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            {"oneOf": [{"type": "null"}, {"type": "string"}]},
+        ],
+    )
+    def test_atem_nullable_strings_keep_their_text(self, schema):
+        token_map = {
+            1: " to=lookup",
+            2: "<|message|>",
+            3: (
+                '<atem:function_calls>\n<atem:invoke name="lookup">\n'
+                '<atem:parameter name="zip">12345</atem:parameter>\n'
+                '<atem:parameter name="label">true</atem:parameter>\n'
+                '<atem:parameter name="version"> 1.0 </atem:parameter>\n'
+                '<atem:parameter name="note">null</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            4: "<|eot|>",
+        }
+        properties = {key: schema for key in ("zip", "label", "version", "note")}
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": properties},
+                },
+            }
+        ]
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        _, _, stopped, final = self._run(session, [1, 2, 3, 4])
+        assert stopped
+        assert final.tool_calls[0]["arguments"] == (
+            '{"zip":"12345","label":"true","version":" 1.0 ","note":null}'
+        )
+
     def test_atem_schema_keeps_numeric_strings(self):
         token_map = {
             1: " to=get_weather",
@@ -1640,6 +1706,13 @@ class TestMuseGlimmerOutputParserSession:
                 '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
                 '<atem:parameter name="zip">04524</atem:parameter>\n'
                 '<atem:parameter name="days">3</atem:parameter>\n'
+                '<atem:parameter name="timeout_ms">120000</atem:parameter>\n'
+                '<atem:parameter name="retry_ms">60000.0</atem:parameter>\n'
+                '<atem:parameter name="chat_id">9007199254740993.0</atem:parameter>\n'
+                '<atem:parameter name="ratio">.5</atem:parameter>\n'
+                '<atem:parameter name="opt_ms">60000.0</atem:parameter>\n'
+                '<atem:parameter name="any_ms">3.0</atem:parameter>\n'
+                '<atem:parameter name="version">1.0</atem:parameter>\n'
                 "</atem:invoke>\n</atem:function_calls>"
             ),
             4: "<|eot|>",
@@ -1654,6 +1727,15 @@ class TestMuseGlimmerOutputParserSession:
                         "properties": {
                             "zip": {"type": "string"},
                             "days": {"type": "integer"},
+                            "timeout_ms": {"type": "number"},
+                            "retry_ms": {"type": "number"},
+                            "chat_id": {"type": "number"},
+                            "ratio": {"type": "number"},
+                            "opt_ms": {"type": ["number", "null"]},
+                            "any_ms": {
+                                "anyOf": [{"type": "integer"}, {"type": "null"}]
+                            },
+                            "version": {"type": ["string", "number"]},
                         },
                     },
                 },
@@ -1665,9 +1747,53 @@ class TestMuseGlimmerOutputParserSession:
         _, _, stopped, final = self._run(session, [1, 2, 3, 4])
 
         assert stopped
-        args = json.loads(final.tool_calls[0]["arguments"])
-        assert args["zip"] == "04524"
-        assert args["days"] == 3
+        assert final.tool_calls[0]["arguments"] == (
+            '{"zip":"04524","days":3,"timeout_ms":120000,"retry_ms":60000,'
+            '"chat_id":9007199254740993,"ratio":0.5,"opt_ms":60000,"any_ms":3,'
+            '"version":1.0}'
+        )
+
+    @pytest.mark.parametrize(
+        ("emitted", "expected"),
+        [
+            ("bash.bash", "bash"),
+            ("bash.command", "bash.command"),
+            ("bash.", "bash"),
+            ("functions.bash", "bash"),
+            ("dup.dup", "dup.dup"),
+        ],
+    )
+    def test_dotted_name_maps_to_registered_bare_tool(self, emitted, expected):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                    },
+                },
+            }
+            for name in ("bash", "dup", "dup.dup")
+        ]
+        token_map = {
+            1: f"to={emitted}",
+            2: "<|message|>",
+            3: (
+                f'<atem:function_calls>\n<atem:invoke name="{emitted}">\n'
+                '<atem:parameter name="command">007</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            4: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        *_, final = self._run(session, [1, 2, 3, 4])
+
+        assert [call["name"] for call in final.tool_calls] == [expected]
+        if expected == "bash":
+            assert json.loads(final.tool_calls[0]["arguments"]) == {"command": "007"}
 
     def test_marker_split_across_tokens(self):
         token_map = {
@@ -1725,9 +1851,45 @@ class TestMuseGlimmerOutputParserSession:
         assert visible == ""
         assert final.tool_calls[0]["name"] == "browser.search"
 
-    def test_atem_example_in_reasoning_not_parsed(self):
+    def test_commentary_is_content_before_a_tool_call(self):
         token_map = {
-            1: " to=self",
+            1: " to=commentary",
+            2: "<|message|>",
+            3: "Reading the file.",
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=read",
+            7: '<atem:invoke name="read"></atem:invoke>',
+            8: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        stream, visible, _, final = self._run(session, [1, 2, 3, 4, 5, 6, 2, 7, 8])
+
+        assert stream == visible == "Reading the file."
+        assert [call["name"] for call in final.tool_calls] == ["read"]
+
+    def test_commentary_is_separated_from_the_answer(self):
+        token_map = {
+            1: " to=commentary",
+            2: "<|message|>",
+            3: "Checking.",
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=user",
+            7: "Done.",
+            8: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        stream, visible, *_ = self._run(session, [1, 2, 3, 4, 5, 6, 2, 7, 8])
+
+        assert stream == visible == "Checking.\n\nDone."
+
+    @pytest.mark.parametrize("recipient", ["self", "commentary"])
+    def test_atem_example_outside_tool_channel_not_parsed(self, recipient):
+        token_map = {
+            1: f" to={recipient}",
             2: "<|message|>",
             3: (
                 "I could call it like "
@@ -1770,6 +1932,13 @@ class TestMuseGlimmerOutputParserSession:
     )
     def test_muse_spark_uses_channel_parser(self, model_name, model_config):
         factory = detect_output_parser(model_name, InklingTokenizer({}), model_config)
+        assert factory is not None
+        assert factory.kind == "muse_glimmer"
+
+    def test_text_only_muse_glimmer_uses_channel_parser(self):
+        factory = detect_output_parser(
+            "100", InklingTokenizer({}), {"model_type": "muse_glimmer_text"}
+        )
         assert factory is not None
         assert factory.kind == "muse_glimmer"
 

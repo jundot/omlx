@@ -13,10 +13,16 @@ struct AppearanceScreen: View {
     private var showDockIcon = false
     @AppStorage(MenubarMetricPrefs.liveKey)
     private var showLiveActivity = false
+    @AppStorage(MenubarMetricPrefs.liveVisibilityKey)
+    private var liveVisibility = MenuBarItemVisibility.always
     @AppStorage(MenubarMetricPrefs.averageKey)
     private var showAverageActivity = false
+    @AppStorage(MenubarMetricPrefs.averageVisibilityKey)
+    private var averageVisibility = MenuBarItemVisibility.always
     @AppStorage(MenubarMetricPrefs.alltimeKey)
     private var showAlltimeActivity = false
+    @AppStorage(MenubarMetricPrefs.alltimeVisibilityKey)
+    private var alltimeVisibility = MenuBarItemVisibility.always
     @AppStorage(MenubarMetricPrefs.cpuItemKey)
     private var showCPUItem = false
     @AppStorage(MenubarMetricPrefs.gpuItemKey)
@@ -29,6 +35,33 @@ struct AppearanceScreen: View {
     private var enhancedReadability = false
     @AppStorage(NumberScale.storageKey)
     private var numberScale = NumberScale.compact.rawValue
+
+    private let itemOptions: [(MenuBarItemVisibility?, String)] = [
+        (
+            nil,
+            String(
+                localized: "appearance.item_visibility.off",
+                defaultValue: "Off",
+                comment: "Menu bar item option that turns the item off"
+            )
+        ),
+        (
+            .always,
+            String(
+                localized: "appearance.item_visibility.always",
+                defaultValue: "Always",
+                comment: "Menu bar item option that always shows the item"
+            )
+        ),
+        (
+            .serverRunning,
+            String(
+                localized: "appearance.item_visibility.server",
+                defaultValue: "While the Server Is Running",
+                comment: "Menu bar item option that shows the item only while the server is running"
+            )
+        ),
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -204,7 +237,20 @@ struct AppearanceScreen: View {
                         comment: "Appearance row sublabel for the LIV menubar item toggle"
                     )
                 ) {
-                    RowSwitch(isOn: $showLiveActivity)
+                    Popup(
+                        selection: Binding(isOn: $showLiveActivity, visibility: $liveVisibility),
+                        width: .controlMedium,
+                        options: itemOptions + [
+                            (
+                                .modelLoaded,
+                                String(
+                                    localized: "appearance.item_visibility.model",
+                                    defaultValue: "While a Model Is Loaded",
+                                    comment: "Menu bar item option that shows the item only while a model is loaded"
+                                )
+                            ),
+                        ]
+                    )
                 }
                 Row(
                     label: String(
@@ -218,7 +264,11 @@ struct AppearanceScreen: View {
                         comment: "Appearance row sublabel for the AVG menubar item toggle"
                     )
                 ) {
-                    RowSwitch(isOn: $showAverageActivity)
+                    Popup(
+                        selection: Binding(isOn: $showAverageActivity, visibility: $averageVisibility),
+                        width: .controlMedium,
+                        options: itemOptions
+                    )
                 }
                 Row(
                     label: String(
@@ -232,7 +282,11 @@ struct AppearanceScreen: View {
                         comment: "Appearance row sublabel for the ALL menubar item toggle"
                     )
                 ) {
-                    RowSwitch(isOn: $showAlltimeActivity)
+                    Popup(
+                        selection: Binding(isOn: $showAlltimeActivity, visibility: $alltimeVisibility),
+                        width: .controlMedium,
+                        options: itemOptions
+                    )
                 }
                 Row(
                     label: String(

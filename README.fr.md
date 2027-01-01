@@ -52,17 +52,23 @@
 
 ### Application macOS
 
-Téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/releases), glissez-le dans Applications, c'est tout. L'application inclut une mise à jour automatique intégrée, les futures mises à jour se font en un clic. L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
+Installez avec Homebrew (aucun tap requis) :
+
+```bash
+brew install --cask omlx
+```
+
+Ou téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/releases), glissez-le dans Applications, c'est tout. L'application inclut une mise à jour automatique intégrée, les futures mises à jour se font en un clic. L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
 
 ### Homebrew
 
 ```bash
 brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
-# Sans Xcode complet : brew install omlx installe sans les kernels
+brew install jundot/omlx/omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
+# Sans Xcode complet : brew install jundot/omlx/omlx installe sans les kernels
 
 # Mettre à jour vers la dernière version
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Lancer en service en arrière-plan (redémarre automatiquement en cas de crash)
 brew services start omlx
@@ -82,7 +88,7 @@ make install                # Installation editable avec l'interface web et les 
 make mcp                    # Optionnel : support MCP, redémarrer `omlx serve` pour le charger
 ```
 
-Nécessite macOS 15.0+ (Sequoia), Python 3.11–3.13, et Apple Silicon (M1/M2/M3/M4/M5).
+Nécessite macOS 15.0+ (Sequoia), Python 3.11–3.14, et Apple Silicon (M1/M2/M3/M4/M5).
 
 > **Note sur les kernels natifs :** GLM-5.2, MiniMax M3 et Qwen3.5 en ont besoin ; sans eux, ces familles retombent sans avertissement sur des chemins génériques bien plus lents. `make install` les compile aussi et vérifie que chacun se charge, ce qui demande Xcode complet avec la toolchain Metal (`xcodebuild -downloadComponent MetalToolchain`) ; les Command Line Tools seules ne suffisent pas. Sans Xcode, utilisez le DMG officiel qui inclut les kernels précompilés, ou `make install-no-kernels`. `make kernels` recompile seulement les kernels depuis zéro. Pour vérifier une installation :
 >

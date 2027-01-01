@@ -627,6 +627,7 @@ class TestCacheSettings:
         assert result == {
             "enabled": False,
             "hot_cache_only": False,
+            "cache_compression": False,
             "gdn_ssd_split_enabled": False,
             "gdn_snapshot_storage": "auto",
             "gdn_ssd_pending_max_size": "512MB",
@@ -1363,6 +1364,30 @@ class TestGlobalSettings:
             hf_cache.resolve(),
             additional.resolve(),
         ]
+
+    @pytest.mark.parametrize(
+        ("variable", "cache"), [("HF_HUB_CACHE", "loop"), ("HF_HOME", "loop/hub")]
+    )
+    def test_get_effective_model_dirs_skips_hf_cache_symlink_loop(
+        self, tmp_path, monkeypatch, caplog, variable, cache
+    ):
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+        monkeypatch.setenv(variable, str(loop))
+        settings = GlobalSettings(base_path=tmp_path / "omlx")
+
+        for _ in range(2):
+            assert settings.get_effective_model_dirs() == [
+                (tmp_path / "omlx" / "models").resolve()
+            ]
+
+        assert settings.get_hf_cache_dir() == tmp_path / cache
+        assert [
+            r.levelname
+            for r in caplog.records
+            if "Hugging Face cache unavailable" in r.getMessage()
+        ] == ["WARNING"]
 
     def test_get_effective_model_dirs_skips_disabled_hf_cache(
         self, tmp_path, monkeypatch

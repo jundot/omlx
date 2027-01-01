@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
+  <img src="https://img.shields.io/badge/python-3.11--3.14-green" alt="Python 3.11-3.14">
   <img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Apple Silicon">
 </p>
 
@@ -52,7 +52,13 @@
 
 ### App macOS
 
-Scarica il file `.dmg` da [Releases](https://github.com/jundot/omlx/releases), trascina l'app in Applicazioni e il gioco è fatto. L'app integra l'aggiornamento automatico, quindi per le versioni successive basta un clic. L'app macOS installa anche `~/.omlx/bin/omlx`, un leggero shim della CLI che permette ai comandi da terminale e a Comandi Rapidi di Apple di controllare il server gestito dall'app.
+Installa con Homebrew (senza aggiungere tap):
+
+```bash
+brew install --cask omlx
+```
+
+Oppure scarica il file `.dmg` da [Releases](https://github.com/jundot/omlx/releases), trascina l'app in Applicazioni e il gioco è fatto. L'app integra l'aggiornamento automatico, quindi per le versioni successive basta un clic. L'app macOS installa anche `~/.omlx/bin/omlx`, un leggero shim della CLI che permette ai comandi da terminale e a Comandi Rapidi di Apple di controllare il server gestito dall'app.
 
 ### Homebrew
 
@@ -62,7 +68,7 @@ brew install jundot/omlx/omlx --with-custom-kernel   # Con i kernel personalizza
 # Senza Xcode completo? brew install jundot/omlx/omlx installa senza i kernel
 
 # Aggiorna all'ultima versione
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Esegui come servizio in background (si riavvia automaticamente in caso di crash)
 omlx start
@@ -82,7 +88,7 @@ make install                # Installazione in modalità editable con l'interfac
 make mcp                    # Facoltativo: supporto MCP, riavvia `omlx serve` per caricarlo
 ```
 
-Richiede macOS 15.0+ (Sequoia), Python 3.11–3.13 e Apple Silicon (M1/M2/M3/M4/M5).
+Richiede macOS 15.0+ (Sequoia), Python 3.11–3.14 e Apple Silicon (M1/M2/M3/M4/M5).
 
 > **Nota sui kernel personalizzati nativi:** GLM-5.2, MiniMax M3 e Qwen3.5 ne hanno bisogno.
 > Senza di essi queste famiglie ripiegano, senza alcun avviso, su percorsi generici molto più lenti:
