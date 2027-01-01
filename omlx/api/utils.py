@@ -1124,14 +1124,6 @@ def _apply_reasoning_reconstruction(
     string to attach as a ``reasoning_content`` field, or ``None`` to skip.
     """
     if role != "assistant":
-        if not native:
-            return content, None
-        text = content if isinstance(content, str) else ""
-        if isinstance(content, list):
-            text = _extract_text_from_content_list(content)
-        inline_reasoning, inline_content = extract_thinking(text)
-        if inline_reasoning:
-            return inline_content, inline_reasoning
         return content, None
 
     text = content if isinstance(content, str) else ""
@@ -1147,6 +1139,8 @@ def _apply_reasoning_reconstruction(
         return content, None
 
     if not reasoning:
+        if not native:
+            return content, None
         if inline_reasoning:
             return inline_content, inline_reasoning
         return content, None

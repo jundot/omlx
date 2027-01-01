@@ -648,6 +648,11 @@ class TestExtractTextContentReasoningReconstruction:
         assert len(result) == 1
         assert result[0]["content"] == "<think>R</think>A"
 
+    def test_inline_thinking_without_field_stays_in_content(self):
+        messages = [Message(role="assistant", content="<think>R</think>A")]
+        result = extract_text_content(messages)
+        assert result == [{"role": "assistant", "content": "<think>R</think>A"}]
+
 
 class TestExtractTextContentNativeReasoningContent:
     """Tests that extract_text_content forwards reasoning_content as a field
@@ -754,6 +759,23 @@ class TestExtractTextContentNativeReasoningContent:
         assert len(result) == 1
         assert result[0]["content"] == "A"
         assert result[0]["reasoning_content"] == "R"
+
+    def test_native_mode_keeps_think_block_in_user_and_tool_messages(self):
+        messages = [
+            Message(role="user", content="Explain <think>hidden plan</think> this tag"),
+            Message(
+                role="tool", content="result <think>x</think> tail", tool_call_id="c1"
+            ),
+        ]
+        result = extract_text_content(messages, native_reasoning_content=True)
+        assert result == [
+            {"role": "user", "content": "Explain <think>hidden plan</think> this tag"},
+            {
+                "role": "user",
+                "content": "[Tool Result (c1)]: result <think>x</think> tail",
+                "_preserve_role_boundary": True,
+            },
+        ]
 
     def test_native_mode_does_not_duplicate_inline_thinking(self):
         messages = [
