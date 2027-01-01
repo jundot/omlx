@@ -1058,12 +1058,8 @@ def _qwen4_prefill(module, inputs, cache):
     from mlx_vlm.models.qwen3_5 import language as q35
 
     length = inputs.shape[1]
-    pre = module.__dict__.pop("_omlx_ane_preprojected", None)
-    if pre is not None:
-        mixed_qkv, z = pre
-    else:
-        mixed_qkv = module.in_proj_qkv(inputs)
-        z = module.in_proj_z(inputs)
+    mixed_qkv = module.in_proj_qkv(inputs)
+    z = module.in_proj_z(inputs)
     b, a = module._project_gates(inputs)
     conv_state = cache[0]
     if conv_state is None:
@@ -2212,10 +2208,10 @@ def _qwen4_decode_dynamic_eligible(
         and gdn_sink is None
         and mask is None
         and cache is not None
-        and _qwen4_decode_static_eligible(module)
         and _qwen4_decode_state_eligible(
             module, inputs, cache, module.conv1d.weight.dtype
         )
+        and _qwen4_decode_static_eligible(module)
     )
 
 
@@ -2407,7 +2403,12 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # Qwen4 B1/T1 decode first: its one-row input is below the prefill
         # floor and its class is not Qwen3_5GatedDeltaNet, so the two gates
         # below could not claim it.
-        if _QWEN4_DECODE_PLAN_ENABLED and mask is None and cache is not None:
+        if (
+            _QWEN4_DECODE_PLAN_ENABLED
+            and mask is None
+            and cache is not None
+            and inputs.shape[1] == 1
+        ):
             plan = _qwen4_decode_plan(self)
             if plan is not None:
                 dtype = plan[2].dtype  # conv_w: the layer's compute dtype

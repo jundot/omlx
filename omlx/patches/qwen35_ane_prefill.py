@@ -14,7 +14,10 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
+from itertools import accumulate
 from typing import Any
 
 import mlx.core as mx
@@ -121,14 +124,6 @@ class _AneCausalPipelineConfig:
     attn_q_gate: bool = False
     active: bool = True
     pairs: int = 0
-
-
-@dataclass(frozen=True)
-class _Qwen4AneProjState:
-    model: Any
-    model1: Any
-    split_points: tuple[int, ...]
-    dtype: mx.Dtype
 
 
 @dataclass(frozen=True)
@@ -406,9 +401,6 @@ def configure_qwen35_ane_prefill_scheduler(
         try:
             scheduler._qwen35_prefill_floor = target_width
             floor = target_width
-            align_block = getattr(scheduler, "_align_paged_cache_block_size", None)
-            if callable(align_block):
-                align_block()
         except Exception:
             pass
     delivered_cap = max(step, floor)
@@ -1700,6 +1692,173 @@ def _prepare_gdn_runtime_state(
     )
 
 
+@dataclass(frozen=True)
+class _Qwen4AttentionState:
+    model: Any
+    model1: Any
+    splits: tuple[int, ...]
+
+
+def qwen4_text_model(model: Any) -> Any | None:
+    text_model = getattr(getattr(model, "language_model", model), "model", None)
+    return text_model if hasattr(text_model, "hyper_connection_mixer") else None
+
+
+def _qwen4_attention_inputs(layer: Any) -> list[tuple[Any, str]]:
+    if layer.is_linear:
+        gdn = layer.linear_attn
+        return [(gdn, "in_proj_qkv"), (gdn, "in_proj_z")]
+    attention = layer.self_attn
+    return [
+        (attention, "q_proj"),
+        (attention, "k_proj"),
+        (attention, "v_proj"),
+        (attention.indexer, "index_qk_proj"),
+    ]
+
+
+def _project_qwen4_attention(
+    state: _Qwen4AttentionState, slot: int, x: mx.array
+) -> list[mx.array]:
+    from omlx.custom_kernels.quant_matmul import ane as fast
+
+    rows, width = x.shape[1], int(state.model.sequence_length)
+    if rows < width:
+        x = _pad_fixed_shape_tail(x, width)
+    launched = fast.ane_dual_launch(
+        mx.contiguous(x), state.model, state.model1, slot=slot, profile_category=1
+    )
+    mx.async_eval(launched)
+    projected = fast.ane_dual_consume(
+        launched,
+        state.model,
+        state.model1,
+        slot=slot,
+        profile_category=1,
+        output_dtype=x.dtype,
+    )
+    return mx.split(projected[:, :rows], list(state.splits), axis=-1)
+
+
+@contextmanager
+def qwen4_attention_on_ane(layer: Any, slot: int):
+    """Serve ``layer``'s attention input projections from one ANE program.
+
+    The program starts at the first projection call and its outputs stay lazy, so
+    the GPU keeps running work queued by other chunks until the layer reads them.
+    """
+    outputs: list[mx.array] = []
+
+    def serve(index: int, x: mx.array) -> mx.array:
+        if not outputs:
+            state = layer._omlx_ane_attention_state
+            outputs.extend(_project_qwen4_attention(state, slot, x))
+        return outputs[index]
+
+    targets = _qwen4_attention_inputs(layer)
+    for index, (owner, name) in enumerate(targets):
+        owner.__dict__[name] = partial(serve, index)
+    try:
+        yield
+    finally:
+        for owner, name in targets:
+            del owner.__dict__[name]
+
+
+def qwen4_causal_pairs(text_model: Any, rows: int) -> list[tuple[slice, ...]]:
+    """Split ``rows`` into the chunk pairs the ANE pipeline runs, plus the rest.
+
+    Empty while the pipeline is off, failed, or ``rows`` holds no pair."""
+    config = text_model.__dict__.get("_omlx_ane_qwen4_config")
+    if config is None or not config.pipeline.active:
+        return []
+    width = config.sequence_length
+    smallest = width + max(config.tail_padding_min_tokens or width, 2)
+    if rows < smallest:
+        return []
+    try:
+        for layer in text_model.layers:
+            state = layer._omlx_ane_attention_state
+            _raise_if_latched(state.model, state.model1)
+    except RuntimeError:
+        config.pipeline.active = False
+        logger.warning("Disabling Qwen4 ANE prefill", exc_info=True)
+        return []
+    pairs, start = [], 0
+    while rows - start >= smallest:
+        middle, stop = start + width, min(start + 2 * width, rows)
+        pairs.append((slice(start, middle), slice(middle, stop)))
+        start = stop
+    config.pipeline.pairs += len(pairs)
+    return pairs + ([(slice(start, rows),)] if start < rows else [])
+
+
+def _compile_qwen4_attention(text_model: Any, sequence_length: int) -> tuple[int, int]:
+    from omlx.custom_kernels.quant_matmul import ane as fast
+
+    builders = [fast.ane_linear_bank_builder(sequence_length) for _ in range(2)]
+    splits: list[tuple[int, ...]] = []
+    source_bytes: list[int] = []
+    with _COMPILE_LOCK:
+        for layer in text_model.layers:
+            linears = [
+                getattr(owner, name) for owner, name in _qwen4_attention_inputs(layer)
+            ]
+            if any(
+                _affine_spec(
+                    linear, getattr(getattr(linear, "scales", None), "dtype", None)
+                )
+                is None
+                for linear in linears
+            ):
+                logger.warning("Qwen4 ANE prefill needs affine attention projections")
+                return 0, 0
+            dense = mx.concatenate(
+                [
+                    mx.dequantize(
+                        linear.weight,
+                        linear.scales,
+                        linear.biases,
+                        group_size=linear.group_size,
+                        bits=linear.bits,
+                    ).astype(mx.float32)
+                    for linear in linears
+                ]
+            )
+            halves = [mx.contiguous(half) for half in mx.split(dense, 2)]
+            mx.eval(halves)
+            for builder, half in zip(builders, halves, strict=True):
+                builder.add(half)
+            source_bytes.append(halves[0].nbytes)
+            rows = [int(linear.weight.shape[0]) for linear in linears]
+            splits.append(tuple(accumulate(rows[:-1])))
+        banks = _bank_split_ladder(
+            source_bytes,
+            lambda start, stop: [
+                builder.compile(instance, start, stop)
+                for instance, builder in enumerate(builders, 1)
+            ],
+        )
+    if banks is None:
+        return 0, 0
+    models0, models1, programs = banks
+    for layer, *state in zip(text_model.layers, models0, models1, splits, strict=True):
+        _pair_dual_models(*state[:2])
+        layer._omlx_ane_attention_state = _Qwen4AttentionState(*state)
+    _warm_ane_models(models0 + models1)
+    mx.synchronize()
+    mx.clear_cache()
+    proc_memory.release_free_malloc_memory()
+    logger.info(
+        "Compiled the attention inputs of %d Qwen4 layers into %d ANE programs "
+        "(sequence_length=%d)",
+        len(splits),
+        programs,
+        sequence_length,
+    )
+    return len(splits), programs
+
+
 def _raise_if_latched(*models: Any) -> None:
     """Detect a wedged ANE program at graph-construction time.
 
@@ -1719,11 +1878,6 @@ def _raise_if_latched(*models: Any) -> None:
 def _gdn_backend_exact(
     gdn: Any, x: mx.array, target_verify: bool = False
 ) -> tuple[mx.array, mx.array, mx.array, mx.array] | None:
-    pre = gdn.__dict__.pop("_omlx_ane_preprojected", None)
-    if pre is not None and not target_verify:
-        mixed_qkv, z = pre
-        b, a = gdn._project_gates(x)
-        return mixed_qkv, z, b, a
     config = getattr(gdn, "_omlx_ane_gdn_config", None)
     if config is None or target_verify or not _eligible_input(x, config):
         return None
@@ -1834,11 +1988,6 @@ def _gdn_backend(
     projection. Inputs without a complete fixed-shape tile fall through to the
     original GPU operation.
     """
-    pre = gdn.__dict__.pop("_omlx_ane_preprojected", None)
-    if pre is not None and not target_verify:
-        mixed_qkv, z = pre
-        b, a = gdn._project_gates(x)
-        return mixed_qkv, z, b, a
     config = getattr(gdn, "_omlx_ane_gdn_config", None)
     if config is None or target_verify:
         return None
@@ -2404,525 +2553,6 @@ def _find_qwen35_text_models(model: Any) -> list[Any]:
             seen.add(id(module))
             found.append(module)
     return found
-
-
-def _find_qwen4_text_models(model: Any) -> list[Any]:
-    """Return Qwen4ExpModel text backbones inside ``model``."""
-    found: list[Any] = []
-    seen: set[int] = set()
-    for module in model.modules() if hasattr(model, "modules") else ():
-        if id(module) in seen:
-            continue
-        layers = getattr(module, "layers", None)
-        if (
-            isinstance(layers, list)
-            and len(layers) >= 2
-            and hasattr(module, "hyper_connection_mixer")
-            and hasattr(module, "embed_tokens")
-            and all(hasattr(layer, "is_linear") for layer in layers)
-        ):
-            seen.add(id(module))
-            found.append(module)
-    return found
-
-
-def _dequantize_qwen4_linear(linear: Any) -> tuple[mx.array, mx.Dtype] | None:
-    """Return contiguous float32 ``(out_dim, in_dim)`` weights and compute dtype."""
-    if linear is None or "bias" in linear:
-        return None
-    if isinstance(linear, nn.QuantizedLinear):
-        dtype = getattr(getattr(linear, "scales", None), "dtype", None)
-        bits = getattr(linear, "bits", None)
-        group_size = getattr(linear, "group_size", None)
-        if (
-            dtype not in (mx.float16, mx.bfloat16)
-            or bits not in (2, 3, 4, 5, 6, 8)
-            or group_size not in (32, 64, 128)
-            or not _eligible_affine_linear(
-                linear, dtype, bits=int(bits), group_size=int(group_size)
-            )
-        ):
-            return None
-        w = mx.dequantize(
-            linear.weight,
-            linear.scales,
-            linear.biases,
-            group_size=int(group_size),
-            bits=int(bits),
-            dtype=mx.float32,
-        )
-        return mx.contiguous(w), dtype
-    weight = getattr(linear, "weight", None)
-    if (
-        isinstance(linear, nn.Linear)
-        and isinstance(weight, mx.array)
-        and weight.ndim == 2
-        and weight.dtype in (mx.float16, mx.bfloat16)
-    ):
-        return mx.contiguous(weight.astype(mx.float32)), weight.dtype
-    return None
-
-
-def _qwen4_layer_projections(layer: Any) -> tuple[Any, tuple[Any, ...]] | None:
-    """Return ``(attn_module, linears)`` for a Qwen4 decoder layer."""
-    if getattr(layer, "is_linear", False):
-        gdn = getattr(layer, "linear_attn", None)
-        if gdn is None:
-            return None
-        qkv = getattr(gdn, "in_proj_qkv", None)
-        z = getattr(gdn, "in_proj_z", None)
-        if qkv is None or z is None:
-            return None
-        return gdn, (qkv, z)
-    attn = getattr(layer, "self_attn", None)
-    indexer = getattr(attn, "indexer", None)
-    if attn is None or indexer is None:
-        return None
-    linears = (
-        getattr(attn, "q_proj", None),
-        getattr(attn, "k_proj", None),
-        getattr(attn, "v_proj", None),
-        getattr(indexer, "index_qk_proj", None),
-    )
-    if any(lin is None for lin in linears):
-        return None
-    return attn, linears
-
-
-def _enable_qwen4_causal_pipeline(
-    model: Any,
-    text_models: list[Any],
-    config: _AnePrefillConfig,
-    pipeline: _AneCausalPipelineConfig,
-) -> int:
-    """Compile dual-ANE attention-input banks for Qwen4 causal 2-chunk prefill."""
-    from omlx.custom_kernels.quant_matmul import ane as fast
-
-    seq_len = config.sequence_length
-    entries: list[tuple[Any, bool, tuple[int, ...], mx.Dtype]] = []
-    source_bytes: list[int] = []
-    builder0 = (
-        fast.ane_linear_bank_builder(seq_len)
-        if fast.ane_bank_compiler_available()
-        and hasattr(fast, "ane_linear_bank_builder")
-        else None
-    )
-    builder1 = fast.ane_linear_bank_builder(seq_len) if builder0 is not None else None
-    weights0: list[mx.array] = []
-    weights1: list[mx.array] = []
-
-    for text_model in text_models:
-        for layer in getattr(text_model, "layers", ()):
-            spec = _qwen4_layer_projections(layer)
-            if spec is None:
-                continue
-            attn_mod, linears = spec
-            parts: list[mx.array] = []
-            dtype: mx.Dtype | None = None
-            ok = True
-            for lin in linears:
-                deq = _dequantize_qwen4_linear(lin)
-                if deq is None:
-                    ok = False
-                    break
-                w, dt = deq
-                if dtype is None:
-                    dtype = dt
-                elif dt != dtype:
-                    ok = False
-                    break
-                parts.append(w)
-            if not ok or dtype is None:
-                continue
-            dims = [int(p.shape[0]) for p in parts]
-            total_out = sum(dims)
-            if total_out < 128:
-                continue
-            half = ((total_out // 2) // 64) * 64
-            if half <= 0 or total_out - half <= 0:
-                continue
-            combined = mx.concatenate(parts, axis=0)
-            d0 = mx.contiguous(combined[:half])
-            d1 = mx.contiguous(combined[half:])
-            mx.eval(d0, d1)
-            source_bytes.append(int(d0.nbytes + d1.nbytes))
-            if builder0 is not None and builder1 is not None:
-                builder0.add(d0)
-                builder1.add(d1)
-            else:
-                weights0.append(d0)
-                weights1.append(d1)
-            split_points: list[int] = []
-            acc = 0
-            for dim in dims[:-1]:
-                acc += dim
-                split_points.append(acc)
-            entries.append(
-                (attn_mod, bool(getattr(layer, "is_linear", False)), tuple(split_points), dtype)
-            )
-
-    if not entries or len(entries) > 256:
-        return 0
-
-    if builder0 is not None and builder1 is not None:
-        banked = _bank_split_ladder(
-            source_bytes,
-            lambda start, stop: (
-                builder0.compile(1, start, stop),
-                builder1.compile(2, start, stop),
-            ),
-        )
-    else:
-        mx.eval(*weights0, *weights1)
-        banked = _compile_dual_banks(weights0, weights1, seq_len)
-    weights0 = []
-    weights1 = []
-    builder0 = builder1 = None
-    if banked is None:
-        return 0
-
-    models0, models1, resident_programs = banked
-    for m0, m1 in zip(models0, models1, strict=True):
-        _pair_dual_models(m0, m1)
-    _warm_ane_models([*models0, *models1])
-
-    gdn_count = 0
-    qsa_count = 0
-    for (attn_mod, is_linear, split_points, dtype), m0, m1 in zip(
-        entries, models0, models1, strict=True
-    ):
-        attn_mod._omlx_ane_qwen4_state = _Qwen4AneProjState(
-            model=m0,
-            model1=m1,
-            split_points=split_points,
-            dtype=dtype,
-        )
-        attn_mod._omlx_ane_qwen4_failed = False
-        if is_linear:
-            gdn_count += 1
-        else:
-            qsa_count += 1
-
-    total = gdn_count + qsa_count
-    model._omlx_ane_mlp_prefill_count = 0
-    model._omlx_ane_gdn_prefill_count = gdn_count
-    model._omlx_ane_qgate_prefill_count = qsa_count
-    model._omlx_ane_dual_prefill_count = total
-    model._omlx_ane_resident_program_count = resident_programs
-    model._omlx_ane_procedure_count = total
-    model._omlx_ane_causal_pipeline_config = pipeline
-    for text_model in text_models:
-        text_model._omlx_ane_causal_pipeline_config = pipeline
-        text_model._omlx_ane_tail_padding_min_tokens = config.tail_padding_min_tokens
-    logger.info(
-        "Eagerly compiled %d Qwen4 GDN and %d QSA causal-pipeline procedures into %d "
-        "instance-pinned ANE programs (sequence_length=%d)",
-        gdn_count,
-        qsa_count,
-        resident_programs,
-        seq_len,
-    )
-    return total
-
-
-def _qwen4_causal_layers_ready(
-    layers: list[Any], dtype: mx.Dtype, sequence_length: int
-) -> bool:
-    """Return True if at least one Qwen4 layer has a healthy ANE state for ``dtype``."""
-    found = 0
-    for layer in layers:
-        attn_mod = (
-            getattr(layer, "linear_attn", None)
-            if getattr(layer, "is_linear", False)
-            else getattr(layer, "self_attn", None)
-        )
-        if attn_mod is None or getattr(attn_mod, "_omlx_ane_qwen4_failed", False):
-            continue
-        state: _Qwen4AneProjState | None = getattr(
-            attn_mod, "_omlx_ane_qwen4_state", None
-        )
-        if state is None:
-            continue
-        if (
-            state.model is None
-            or state.model1 is None
-            or int(state.model.sequence_length) != sequence_length
-            or state.dtype != dtype
-        ):
-            return False
-        _raise_if_latched(state.model, state.model1)
-        found += 1
-    return found > 0
-
-
-def _qwen4_pad_chunk(x: mx.array, seq_len: int) -> mx.array:
-    cur = int(x.shape[1])
-    if cur == seq_len:
-        return mx.contiguous(x)
-    pad = mx.zeros((x.shape[0], seq_len - cur, x.shape[2]), dtype=x.dtype)
-    return mx.contiguous(mx.concatenate([x, pad], axis=1))
-
-
-def run_qwen4_causal_pair(
-    model_inner: Any,
-    hidden_states: mx.array,
-    inputs: mx.array | None,
-    layer_caches: list[Any],
-    config: _AneCausalPipelineConfig,
-    *,
-    position_ids: mx.array | None = None,
-    capture: set[int] | None = None,
-    draft_capture: str | None = None,
-) -> tuple[mx.array, mx.array, dict[int, mx.array]]:
-    """Run one ``seq_len + rem_len`` causal 2-chunk pair on main's Qwen4 layers.
-
-    Overlaps dual-ANE attention-input projections of chunk ``t`` behind GPU
-    execution of the alternate chunk while calling ``layer["linear_attn"]``,
-    ``layer["self_attn"]``, and ``_prefill_moe(layer["mlp"], ...)`` directly.
-    """
-    from mlx_vlm.models.qwen4_exp import language as q4_lang
-    from omlx.custom_kernels.quant_matmul import ane as fast
-
-    seq_len = config.sequence_length
-    total_len = int(hidden_states.shape[1])
-    rem_len = total_len - seq_len
-    inp0 = inputs[:, :seq_len] if inputs is not None else None
-    inp1 = inputs[:, seq_len:] if inputs is not None else None
-    pos0 = _slice_position_ids(position_ids, 0, seq_len)
-    pos1 = _slice_position_ids(position_ids, seq_len, total_len)
-    h0 = mx.contiguous(hidden_states[:, :seq_len])
-    h1 = mx.contiguous(hidden_states[:, seq_len:])
-    layers = model_inner.layers
-    n_layers = len(layers)
-    cap = capture or set()
-    captured: dict[int, mx.array] = {}
-    hc_write_fn = q4_lang._hc_write
-    prefill_moe_fn = q4_lang._prefill_moe
-    create_fa_mask = q4_lang._create_qwen3_5_attention_mask
-
-    def _state_for(layer: Any) -> tuple[Any, _Qwen4AneProjState | None]:
-        attn_mod = layer["linear_attn"] if layer.is_linear else layer["self_attn"]
-        if getattr(attn_mod, "_omlx_ane_qwen4_failed", False):
-            return attn_mod, None
-        return attn_mod, getattr(attn_mod, "_omlx_ane_qwen4_state", None)
-
-    def _run_body(
-        layer: Any,
-        attn_mod: Any,
-        m_in: mx.array,
-        hi: mx.array,
-        iw: mx.array,
-        lcache: Any,
-        pos: mx.array | None,
-        proj: mx.array | None,
-        state: _Qwen4AneProjState | None,
-    ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
-        if proj is not None and state is not None:
-            object.__setattr__(
-                attn_mod,
-                "_omlx_ane_preprojected",
-                tuple(mx.split(proj, state.split_points, axis=-1)),
-            )
-        try:
-            if layer.is_linear:
-                branch = attn_mod(m_in, mask=None, cache=lcache)
-            else:
-                fa_mask = create_fa_mask(m_in, lcache)
-                branch = attn_mod(
-                    m_in,
-                    mask=fa_mask,
-                    cache=lcache,
-                    position_ids=pos,
-                    target_verify=False,
-                )
-        finally:
-            attn_mod.__dict__.pop("_omlx_ane_preprojected", None)
-        mm, hi_out, iw_out = layer["mlp_hyper_connection"](
-            hi, target_verify=False, write=(branch, iw)
-        )
-        mlp_out = prefill_moe_fn(layer["mlp"], mm)
-        return hi_out, (mlp_out, iw_out)
-
-    w0: Any = None
-    w1: Any = None
-
-    m0, hi0, iw0 = layers[0]._pre_attn(h0, inp0, None, layer_caches[0], False, w0)
-    _, st0 = _state_for(layers[0])
-    tok0 = None
-    if st0 is not None:
-        tok0 = fast.ane_dual_launch(
-            mx.contiguous(m0), st0.model, st0.model1, slot=0, profile_category=1
-        )
-        mx.async_eval(tok0)
-
-    for i in range(n_layers):
-        layer = layers[i]
-        lcache = layer_caches[i]
-        attn_mod, st = _state_for(layer)
-        sa0 = (2 * i) & 3
-        sa1 = (2 * i + 1) & 3
-
-        proj0 = None
-        if st is not None and tok0 is not None:
-            proj0 = fast.ane_dual_consume(
-                tok0,
-                st.model,
-                st.model1,
-                slot=sa0,
-                fuse_swiglu=False,
-                profile_category=1,
-                output_dtype=m0.dtype,
-            )
-
-        m1, hi1, iw1 = layer._pre_attn(h1, inp1, None, lcache, False, w1)
-        if cap and draft_capture == "attention_input" and (i - 1) in cap:
-            captured[i - 1] = mx.concatenate([m0, m1], axis=1)
-
-        tok1 = None
-        if st is not None:
-            tok1 = fast.ane_dual_launch(
-                _qwen4_pad_chunk(m1, seq_len),
-                st.model,
-                st.model1,
-                slot=sa1,
-                profile_category=1,
-            )
-            mx.async_eval(tok1)
-
-        h0, w0 = _run_body(layer, attn_mod, m0, hi0, iw0, lcache, pos0, proj0, st)
-        mx.async_eval(h0, *w0)
-
-        proj1 = None
-        if st is not None and tok1 is not None:
-            proj1 = fast.ane_dual_consume(
-                tok1,
-                st.model,
-                st.model1,
-                slot=sa1,
-                fuse_swiglu=False,
-                profile_category=1,
-                output_dtype=m1.dtype,
-            )
-            if rem_len < seq_len:
-                proj1 = proj1[:, :rem_len, :]
-
-        if i + 1 < n_layers:
-            m0, hi0, iw0 = layers[i + 1]._pre_attn(
-                h0, inp0, None, layer_caches[i + 1], False, w0
-            )
-            _, next_st = _state_for(layers[i + 1])
-            if next_st is not None:
-                tok0 = fast.ane_dual_launch(
-                    mx.contiguous(m0),
-                    next_st.model,
-                    next_st.model1,
-                    slot=(2 * (i + 1)) & 3,
-                    profile_category=1,
-                )
-                mx.async_eval(tok0)
-            else:
-                tok0 = None
-
-        h1, w1 = _run_body(layer, attn_mod, m1, hi1, iw1, lcache, pos1, proj1, st)
-        mx.async_eval(h1, *w1)
-
-        if cap and i in cap:
-            if draft_capture == "stream_mean":
-                c0 = hc_write_fn(h0, *w0)
-                c1 = hc_write_fn(h1, *w1)
-                c = mx.concatenate([c0, c1], axis=1)
-                captured[i] = c.reshape(
-                    *c.shape[:-1], model_inner.args.hc_count, -1
-                ).mean(axis=-2)
-            elif not draft_capture:
-                mx0, h0 = model_inner.hyper_connection_mixer(
-                    h0, target_verify=False, write=w0
-                )
-                mx1, h1 = model_inner.hyper_connection_mixer(
-                    h1, target_verify=False, write=w1
-                )
-                w0 = w1 = None
-                captured[i] = mx.concatenate([mx0, mx1], axis=1)
-
-    if w0 is not None:
-        mixed0, final_h0 = model_inner.hyper_connection_mixer(
-            h0, target_verify=False, write=w0
-        )
-    else:
-        mixed0 = model_inner.hyper_connection_mixer(h0, target_verify=False)
-        final_h0 = h0
-    if w1 is not None:
-        mixed1, final_h1 = model_inner.hyper_connection_mixer(
-            h1, target_verify=False, write=w1
-        )
-    else:
-        mixed1 = model_inner.hyper_connection_mixer(h1, target_verify=False)
-        final_h1 = h1
-
-    config.pairs += 1
-    return (
-        mx.concatenate([mixed0, mixed1], axis=1),
-        mx.concatenate([final_h0, final_h1], axis=1),
-        captured,
-    )
-
-
-def run_qwen4_causal_pairs(
-    model_inner: Any,
-    hidden_states: mx.array,
-    inputs: mx.array | None,
-    layer_caches: list[Any],
-    config: _AneCausalPipelineConfig,
-    *,
-    position_ids: mx.array | None = None,
-    capture: set[int] | None = None,
-    draft_capture: str | None = None,
-) -> tuple[bool, int, list[mx.array], list[mx.array], dict[int, list[mx.array]]]:
-    """Run all eligible causal 2-chunk pairs on ``model_inner`` and return ``(ran, offset, ...)``."""
-    seq_len = int(config.sequence_length)
-    tail_pad_min = int(
-        getattr(model_inner, "_omlx_ane_tail_padding_min_tokens", 0) or 0
-    )
-    min_pair = (seq_len + tail_pad_min) if tail_pad_min > 0 else 2 * seq_len
-    total_len = int(hidden_states.shape[1])
-    if total_len < min_pair:
-        return False, 0, [], [], {}
-    try:
-        ready = _qwen4_causal_layers_ready(
-            model_inner.layers, hidden_states.dtype, seq_len
-        )
-    except Exception:
-        config.active = False
-        logger.warning(
-            "Disabling Qwen4 causal ANE pipeline after detecting a latched procedure",
-            exc_info=True,
-        )
-        return False, 0, [], [], {}
-    if not ready:
-        return False, 0, [], [], {}
-
-    mixed_parts: list[mx.array] = []
-    final_parts: list[mx.array] = []
-    cap_tiles: dict[int, list[mx.array]] = {}
-    offset = 0
-    while total_len - offset >= min_pair:
-        end = min(offset + 2 * seq_len, total_len)
-        m_pair, h_pair, cap_map = run_qwen4_causal_pair(
-            model_inner,
-            hidden_states[:, offset:end],
-            inputs[:, offset:end] if inputs is not None else None,
-            layer_caches,
-            config,
-            position_ids=_slice_position_ids(position_ids, offset, end),
-            capture=capture,
-            draft_capture=draft_capture,
-        )
-        mixed_parts.append(m_pair)
-        final_parts.append(h_pair)
-        for layer_i, tensor in cap_map.items():
-            cap_tiles.setdefault(layer_i, []).append(tensor)
-        offset = end
-    return True, offset, mixed_parts, final_parts, cap_tiles
 
 
 def _raw_affine_qmm(
@@ -5108,10 +4738,18 @@ def enable_qwen35_ane_prefill(
     model._omlx_ane_tail_padding_min_tokens = tail_padding_min_tokens
     model._omlx_ane_qgate_prefill_count = 0
     text_models = _find_qwen35_text_models(model)
-    qwen4_models = _find_qwen4_text_models(model)
-    _clear_causal_pipeline(model, [*text_models, *qwen4_models])
-    if qwen4_models and pipeline is not None:
-        return _enable_qwen4_causal_pipeline(model, qwen4_models, config, pipeline)
+    _clear_causal_pipeline(model, text_models)
+    qwen4_model = qwen4_text_model(model)
+    if pipeline is not None and qwen4_model is not None:
+        layers, programs = _compile_qwen4_attention(qwen4_model, sequence_length)
+        model._omlx_ane_mlp_prefill_count = 0
+        model._omlx_ane_gdn_prefill_count = layers
+        model._omlx_ane_dual_prefill_count = layers
+        model._omlx_ane_resident_program_count = programs
+        if layers:
+            model._omlx_ane_causal_pipeline_config = pipeline
+            qwen4_model._omlx_ane_qwen4_config = config
+        return 0
     if ane_down_fraction > 0 and not dual_ane:
         logger.warning(
             "Experimental ANE down projection currently requires dual ANE; "
@@ -5484,7 +5122,7 @@ def ane_prefill_transient_bytes(model: Any) -> int:
             "_omlx_ane_gdn_state",
             "_omlx_ane_fused_down_state",
             "_omlx_ane_qgate_state",
-            "_omlx_ane_qwen4_state",
+            "_omlx_ane_attention_state",
         ):
             state = getattr(module, state_attr, None)
             if state is None:
@@ -5558,16 +5196,14 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
     programs_before = int(
         getattr(model, "_omlx_ane_resident_program_count", 0) or 0
     )
-    _clear_causal_pipeline(
-        model, [*_find_qwen35_text_models(model), *_find_qwen4_text_models(model)]
-    )
+    _clear_causal_pipeline(model, _find_qwen35_text_models(model))
     for module in model.modules() if hasattr(model, "modules") else ():
         for state_attr, failed_attr in (
             ("_omlx_ane_prefill_state", "_omlx_ane_prefill_failed"),
             ("_omlx_ane_fused_down_state", "_omlx_ane_prefill_failed"),
             ("_omlx_ane_gdn_state", "_omlx_ane_gdn_failed"),
             ("_omlx_ane_qgate_state", "_omlx_ane_qgate_failed"),
-            ("_omlx_ane_qwen4_state", "_omlx_ane_qwen4_failed"),
+            ("_omlx_ane_attention_state", "_omlx_ane_gdn_failed"),
         ):
             if getattr(module, state_attr, None) is None:
                 continue
