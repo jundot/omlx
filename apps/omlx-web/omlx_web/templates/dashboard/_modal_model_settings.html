@@ -426,8 +426,8 @@
                              x-show="{{ ms_llm_non_diffusion }}" x-cloak>
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
-                                    <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.enable_thinking') }}</span>
-                                    <p class="text-xs text-neutral-500 mt-0.5" x-text="selectedModel?.thinking_forced ? window.t('modal.model_settings.k2_thinking_hint') : window.t('modal.model_settings.enable_thinking_hint')"></p>
+                                    <div class="flex items-center gap-1"><span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.enable_thinking') }}</span>{{ ui.hint(t('modal.model_settings.enable_thinking_hint')) }}</div>
+                                    <p x-show="selectedModel?.thinking_forced" class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.k2_thinking_hint') }}</p>
                                 </div>
                                 <button type="button" :disabled="selectedModel?.thinking_forced" @click="
                                         const effective = modelSettings.enable_thinking != null ? modelSettings.enable_thinking : (modelSettings.thinking_default || false);
@@ -637,8 +637,7 @@
                         <div class="px-4 py-3.5 space-y-3">
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
-                                    <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.vlm_mtp') }}</span>
-                                    <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.vlm_mtp_hint') | safe }}</p>
+                                    <div class="flex items-center gap-1"><span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.vlm_mtp') }}</span>{{ ui.hint(t('modal.model_settings.vlm_mtp_hint')) }}</div>
                                     <p x-show="modelSettings.dflash_enabled || modelSettings.specprefill_enabled || modelSettings.mtp_enabled || modelSettings.turboquant_kv_enabled"
                                        class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.vlm_mtp_conflict') }}</p>
                                     <p x-show="vlmMtpProcessorConflict()"
@@ -956,9 +955,8 @@
                              x-show="!modelSettings.is_diffusion_model && modelSettings.external_engines.length" x-cloak>
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
-                                    <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.external_engine') }}</span>
-                                    <p class="text-xs text-neutral-500 mt-0.5"
-                                       x-text="isGgufModel() ? window.t('modal.model_settings.external_engine_gguf') : window.t('modal.model_settings.external_engine_hint')"></p>
+                                    <div class="flex items-center gap-1"><span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.external_engine') }}</span>{{ ui.hint(t('modal.model_settings.external_engine_hint')) }}</div>
+                                    <p x-show="isGgufModel()" class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.external_engine_gguf') }}</p>
                                     <p x-show="externalEngineReason()" class="text-xs text-amber-700 mt-1 break-words whitespace-pre-line" x-text="externalEngineReason()"></p>
                                     <p x-show="externalEngineNote()" class="text-xs text-amber-700 mt-1 break-words" x-text="externalEngineNote()"></p>
                                     <button type="button" x-show="externalEngineDraftRepo()" x-cloak
@@ -1008,8 +1006,7 @@
                              x-show="!modelSettings.is_diffusion_model" x-cloak>
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
-                                    <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.thinking_budget') }}</span>
-                                    <p class="text-xs text-neutral-500 mt-0.5" x-text="window.t('modal.model_settings.thinking_budget_hint')"></p>
+                                    <div class="flex items-center gap-1"><span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.thinking_budget') }}</span>{{ ui.hint(t('modal.model_settings.thinking_budget_hint')) }}</div>
                                 </div>
                                 <button type="button" @click="modelSettings.enableThinkingBudget = !modelSettings.enableThinkingBudget; if (!modelSettings.enableThinkingBudget) modelSettings.thinking_budget_tokens = null;"
                                         role="switch"
