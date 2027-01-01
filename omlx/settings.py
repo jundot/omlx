@@ -1985,6 +1985,12 @@ class GlobalSettings:
                 "memory_guard_tier is 'custom'"
             )
 
+        # A non-finite watermark crashes every enforcement tick (int(inf)).
+        if not math.isfinite(self.memory.soft_threshold):
+            errors.append("soft_threshold must be finite")
+        if not math.isfinite(self.memory.hard_threshold):
+            errors.append("hard_threshold must be finite")
+
         if not 0.5 <= self.memory.prefill_safe_zone_ratio <= 0.99:
             errors.append(
                 f"prefill_safe_zone_ratio must be in [0.5, 0.99], "
