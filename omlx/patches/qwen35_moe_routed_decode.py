@@ -37,7 +37,8 @@ as their own launch (``qwen35_moe_router.softmax_topk_row``).
 
 The result is bit-identical to the composed path. The quantized dot products
 reuse the MLX 0.32.4 transcription in ``moe_verify_gather`` (3, 4, 5, 6
-and 8 bits; group size 32, 64 or 128), one instantiation per weight format. MLX
+and 8 bits; group size 32, 64 or 128), one instantiation per weight format. On an
+M1, 4 and 8 bits take its ``HALF_CODES`` decoder, which gives the same bits. MLX
 picks ``qmv_fast`` when K is a multiple of its kernel block
 (512 for 3/4/5-bit, 256 for 6/8-bit weights) and ``qmv`` otherwise. Gathered
 expert projections also require N % 8 == 0; shared projections do not.
@@ -86,6 +87,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..utils.hardware import get_apple_gpu_generation
 from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
@@ -121,6 +123,8 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
+# An M1 converts integers to float slowly.
+_HALF_CODES = get_apple_gpu_generation() == 13
 WINDOW_MAX_ROWS = 64
 _ROUTER_MAX_ROWS = 32
 _WINDOW_DISABLED = False
@@ -672,6 +676,8 @@ def _format_header(namespace: str, fmt: _Format) -> str:
         .replace("__GS__", str(fmt.group_size))
         .replace("__FAST__", "1" if fmt.fast else "0")
     )
+    if _HALF_CODES:
+        header = "#define HALF_CODES 1\n" + header
     return f"namespace {namespace} {{\n{header}\n{_ROWS}\n}}  // namespace {namespace}\n"
 
 
