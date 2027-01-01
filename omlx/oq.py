@@ -10174,7 +10174,6 @@ class OQImatrixCollector:
                 return
             mx.eval(x)
             squared = mx.square(x.astype(mx.float32))
-            mx.eval(squared)
             x_np = np.asarray(squared).reshape(-1, in_dim)
             if x_np.shape[0] == 0:
                 return
