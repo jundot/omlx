@@ -791,7 +791,8 @@ class SplashTarget:
 
         Splash stops on every family but Qwen4-35B-A3B under ``nvfp4`` and on
         every family but Muse Glimmer under ``q4_gs32_zpf16``, each the 4-bit
-        KV that model was trained with, and on every launcher before 1.8.0.
+        KV that model was trained with, and on launchers older than the
+        format: 1.8.0 for ``nvfp4``, 1.9.3 for ``q4_gs32_zpf16``.
         """
         if requested == "nvfp4" and (
             self.family != _QWEN4_FAMILY or not self.binary.accepts_nvfp4_kv
