@@ -930,6 +930,22 @@ class TestSlotRelease:
         cache.ensure(mx.array(hot))
         assert (cache.hits - hits, reads) == (12, [])
 
+    def test_in_place_release_frees_active_memory(self, tmp_path):
+        model, _ = self._switch(tmp_path, seed=45)
+        cache = model.layers[0].experts.switch_glu.cache
+        cache.ensure(mx.arange(24))
+        hot = cache.slot_expert[:12].tolist()
+        cache.ensure(mx.array(hot))
+        mx.eval(cache.map, cache.resident)
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        freed = cache.release_slots(12)
+        mx.synchronize()
+        mx.clear_cache()
+        assert before - mx.get_active_memory() >= freed
+        assert cache.slot_expert.tolist() == hot
+
     def test_restore_keeps_every_resident_expert(self, tmp_path):
         model, (glu,) = self._switch(tmp_path, seed=41)
         cache = model.layers[0].experts.switch_glu.cache
