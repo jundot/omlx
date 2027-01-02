@@ -3147,7 +3147,8 @@ class _DepthController:
         self._ms_probe += cycle_ms
         self._ms_explore += cycle_ms
 
-        if self._speculation_losing():
+        scores = self._scores()
+        if self._speculation_losing(scores):
             self.exit_streak += 1
             if used > 0 and time_sample:
                 self._streak_spec += 1
@@ -3163,7 +3164,7 @@ class _DepthController:
             if self._warmup:
                 self.cur = self._warmup[0]
                 return
-            self.cur = self._best()
+            self.cur = self._best(scores)
             self._ms_probe = 0.0
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug("MTP controller warmup done: %s", self.describe())
@@ -3175,7 +3176,7 @@ class _DepthController:
             and self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec < self.EXIT_CONFIRM
         ):
-            self.cur = max(range(1, self.max_depth + 1), key=self._score)
+            self.cur = max(range(1, self.max_depth + 1), key=scores.__getitem__)
             self.probe_left = self.EXIT_CONFIRM - self._streak_spec
             self._ms_probe = 0.0
             return
@@ -3184,12 +3185,12 @@ class _DepthController:
         if self.probe_left > 0:
             self.probe_left -= 1
             if self.probe_left == 0:
-                self.cur = self._best()
+                self.cur = self._best(scores)
                 self._ms_probe = 0.0
             return
 
         # Re-decide every cycle (cheap); HYSTERESIS in _best prevents thrash.
-        self.cur = self._best()
+        self.cur = self._best(scores)
 
         # Probe scheduling: bounded-staleness re-measurement in either
         # direction, at a duty-bounded wall-clock cadence.
@@ -3202,7 +3203,7 @@ class _DepthController:
                 explore_due = self._ms_explore >= max(
                     self.PROBE_PERIOD_MAX_MS, 2.0 * period
                 )
-                target = self._most_stale() if explore_due else self._best_rival()
+                target = self._most_stale() if explore_due else self._best_rival(scores)
                 if target is not None:
                     self.cur = target
                     self.probe_left = self.PROBE_LEN
@@ -3278,25 +3279,19 @@ class _DepthController:
             j -= 1
         return self.p[j]
 
-    def _score(self, d: int) -> float:
-        expected = 1.0
-        run = 1.0
-        for j in range(d):
+    def _scores(self) -> List[float]:
+        scores = [1.0 / max(1e-6, self._t_est(0))]
+        expected = run = 1.0
+        for j in range(self.max_depth):
             run *= self._p_eff(j)
             expected += run
-        return expected / max(1e-6, self._t_est(d))
+            scores.append(expected / max(1e-6, self._t_est(j + 1)))
+        return scores
 
-    def _speculation_losing(self) -> bool:
-        # True when the best speculative depth cannot beat the (taxed)
-        # in-loop baseline by EXIT_MARGIN. Only meaningful once the warmup
-        # sweep has measured t[0].
+    def _speculation_losing(self, scores: List[float]) -> bool:
         if self._warmup or 0 not in self.t:
             return False
-        base = self._score(0)
-        if base <= 0.0:
-            return False
-        best = max(self._score(d) for d in range(1, self.max_depth + 1))
-        return best < base * self.EXIT_MARGIN
+        return max(scores[1:]) < scores[0] * self.EXIT_MARGIN
 
     def should_exit(self) -> bool:
         """Sustained losing speculation: hand the sequence back to the
@@ -3311,8 +3306,9 @@ class _DepthController:
         """Compact state for debug logs: costs, acceptance and scores."""
         t = ", ".join(f"{d}:{v:.1f}" for d, v in sorted(self.t.items()))
         p = ", ".join("-" if v is None else f"{v:.2f}" for v in self.p)
+        rates = self._scores()
         scores = ", ".join(
-            f"{d}:{self._score(d) * 1000.0:.1f}"
+            f"{d}:{rates[d] * 1000.0:.1f}"
             for d in range(0, self.max_depth + 1)
             if d > 0 or 0 in self.t
         )
@@ -3339,13 +3335,13 @@ class _DepthController:
         # never-measured baseline still outranks any finite age.
         return list(range(1, self.max_depth + 1)) + [0]
 
-    def _best_rival(self) -> Optional[int]:
+    def _best_rival(self, scores: List[float]) -> Optional[int]:
         # The highest-scoring depth other than cur, if within PROBE_MARGIN —
         # i.e. a depth whose (possibly stale) estimate could flip the choice.
         # Bidirectional on purpose: re-measuring a SHALLOWER rival is what
         # breaks the depth-2 lock (a stale-high t[1] hides depth 1's true
         # advantage and nothing else would ever refresh it).
-        best = self._score(self.cur)
+        best = scores[self.cur]
         if best <= 0.0:
             return self._most_stale()
         rival = None
@@ -3353,7 +3349,7 @@ class _DepthController:
         for d in self._probe_candidates():
             if d == self.cur:
                 continue
-            s = self._score(d)
+            s = scores[d]
             if s > rival_score:
                 rival, rival_score = d, s
         if rival is not None and rival_score >= best / self.PROBE_MARGIN:
@@ -3375,16 +3371,16 @@ class _DepthController:
                 cand, worst = d, age
         return cand
 
-    def _best(self) -> int:
+    def _best(self, scores: List[float]) -> int:
         # argmax of measured score with switch hysteresis; ascending scan
         # with strict '>' keeps the shallower choice on an exact tie.
         best_d = self.cur
         best_score = -1.0
         for d in self._select_candidates():
-            s = self._score(d)
+            s = scores[d]
             if s > best_score:
                 best_d, best_score = d, s
-        if best_d != self.cur and best_score < self._score(self.cur) * self.HYSTERESIS:
+        if best_d != self.cur and best_score < scores[self.cur] * self.HYSTERESIS:
             return self.cur
         return best_d
 

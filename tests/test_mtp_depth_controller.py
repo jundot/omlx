@@ -72,6 +72,13 @@ def test_warmup_measures_every_depth_once():
     assert c._warmup == []
 
 
+def test_depth_scores_include_unreached_positions_and_plain_step():
+    c = _DepthController(3)
+    c.t = {0: 10.0, 1: 12.0, 2: 14.0, 3: 16.0}
+    c.p = [0.5, 0.25, None]
+    assert c._scores() == [1 / 10, 1.5 / 12, 1.625 / 14, 1.65625 / 16]
+
+
 def test_marginal_est_uses_measured_slope_not_prior():
     c = _DepthController(3, marginal_ms=7.0)
     assert c._marginal_est() == 7.0  # fallback prior before two depths measured
@@ -103,8 +110,8 @@ def test_expensive_extra_verify_settles_at_depth_1():
     c.p = [0.8, 0.25]
     c.t = {1: 10.0, 2: 19.0}
     c.cur = 2
-    assert c._score(1) > c._score(2)
-    assert c._best() == 1
+    assert c._scores()[1] > c._scores()[2]
+    assert c._best(c._scores()) == 1
 
 
 def test_cheap_extra_verify_keeps_depth_2():
@@ -116,7 +123,7 @@ def test_cheap_extra_verify_keeps_depth_2():
     c.p = [0.85, 0.7]
     c.t = {1: 10.0, 2: 10.5}
     c.cur = 1
-    assert c._best() == 2
+    assert c._best(c._scores()) == 2
 
 
 def test_exact_tie_does_not_move_deeper():
@@ -127,8 +134,8 @@ def test_exact_tie_does_not_move_deeper():
     c.p = [0.5, 0.0]
     c.t = {1: 10.0, 2: 10.0}
     c.cur = 1
-    assert math.isclose(c._score(1), c._score(2), rel_tol=1e-12)
-    assert c._best() == 1
+    assert math.isclose(c._scores()[1], c._scores()[2], rel_tol=1e-12)
+    assert c._best(c._scores()) == 1
 
 
 def test_best_rival_is_bidirectional():
@@ -140,8 +147,8 @@ def test_best_rival_is_bidirectional():
     c.cur = 2
     c.p = [0.8, 0.5]
     c.t = {1: 11.0, 2: 12.0}  # t[1] stale-high; scores land within the margin
-    assert c._score(2) >= c._score(1)  # cur currently looks better...
-    assert c._best_rival() == 1  # ...but depth 1 is worth re-measuring
+    assert c._scores()[2] >= c._scores()[1]  # cur currently looks better...
+    assert c._best_rival(c._scores()) == 1  # ...but depth 1 is worth re-measuring
 
     # And a clearly-worse rival is not probed (no probe tax).
     c2 = _DepthController(2)
@@ -149,7 +156,7 @@ def test_best_rival_is_bidirectional():
     c2.cur = 1
     c2.p = [0.8, 0.1]
     c2.t = {1: 10.0, 2: 19.0}
-    assert c2._best_rival() is None
+    assert c2._best_rival(c2._scores()) is None
 
 
 def test_most_stale_prefers_unmeasured_then_oldest():
@@ -178,11 +185,11 @@ def test_stale_lock_is_broken_by_repeated_probes():
     c.p = [0.8, 0.3]
     c.t = {0: 8.0, 1: 11.0, 2: 12.0}  # baseline measured, not competitive here  # stale-high t[1] hides depth 1's advantage
     c.t_age = {0: 0.0, 1: 0.0, 2: 0.0}
-    assert c._best() == 2  # locked on the stale estimate
+    assert c._best(c._scores()) == 2  # locked on the stale estimate
     # Drive real cycles: depth 2 truly costs 12ms, depth 1 truly costs 10ms.
     _simulate(c, 1500, p_by_depth=[0.8, 0.3], ms_by_depth={0: 8.0, 1: 10.0, 2: 12.0})
     assert c.t[1] < 10.5  # repeated probes converged t[1] toward the truth
-    assert c._best() == 1  # lock broken
+    assert c._best(c._scores()) == 1  # lock broken
 
 
 def test_probe_duty_bound_scales_period_on_heavy_models():
@@ -234,7 +241,7 @@ def test_exploration_probe_targets_most_stale_depth():
     c.p = [0.9, 0.1, 0.1]  # depths 2/3 score far below depth 1
     c.t = {0: 7.0, 1: 10.0, 2: 30.0, 3: 50.0}  # baseline measured, not stale
     c.t_age = {0: 50.0, 1: 0.0, 2: 100.0, 3: 9000.0}
-    assert c._best_rival() is None  # no close rival
+    assert c._best_rival(c._scores()) is None  # no close rival
     c._ms_probe = c.PROBE_PERIOD_MS + 1.0
     c._ms_explore = c.PROBE_PERIOD_MAX_MS + 1.0
     c.observe(1, 1, 10.0)
@@ -260,14 +267,14 @@ def test_expensive_extra_verify_settles_at_depth_1_end_to_end():
     # non-competitive at 80% acceptance, so the run settles at depth 1.
     c = _DepthController(2)
     _simulate(c, 200, p_by_depth=[0.8, 0.25], ms_by_depth={0: 8.0, 1: 10.0, 2: 19.0})
-    assert c._best() == 1
+    assert c._best(c._scores()) == 1
 
 
 def test_max_depth_one_is_inert():
     c = _DepthController(1)
     _simulate(c, 40, p_by_depth=[0.9], ms_by_depth={1: 10.0})
     assert c.cur == 1
-    assert c._best() == 1
+    assert c._best(c._scores()) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +308,7 @@ def test_zero_not_selectable_without_measurement():
     c.t = {1: 20.0, 2: 22.0}
     c.cur = 1
     assert 0 not in c._select_candidates()
-    assert c._best() >= 1
+    assert c._best(c._scores()) >= 1
 
 
 def test_unmeasured_zero_is_most_stale_probe_target():
@@ -343,7 +350,7 @@ def test_parks_at_zero_when_every_depth_loses():
     )
     parked = sum(1 for d in picks[50:] if d == 0)
     assert parked / len(picks[50:]) > 0.7
-    assert c._best() == 0
+    assert c._best(c._scores()) == 0
 
 
 def test_reenters_speculation_when_content_turns_predictable():
@@ -368,7 +375,7 @@ def test_reenters_speculation_when_content_turns_predictable():
     tail = picks[-100:]
     speculative = sum(1 for d in tail if d >= 1)
     assert speculative / len(tail) > 0.7
-    assert c._best() >= 1
+    assert c._best(c._scores()) >= 1
 
 
 def test_high_accept_workload_never_parks():
@@ -383,7 +390,7 @@ def test_high_accept_workload_never_parks():
     )
     zero_share = sum(1 for d in picks[20:] if d == 0) / len(picks[20:])
     assert zero_share < 0.2
-    assert c._best() >= 1
+    assert c._best(c._scores()) >= 1
 
 
 
