@@ -31,7 +31,6 @@ from . import live_rows
 from .qwen35_moe_router import TOPK_HEADER
 
 _M1_ROWS = 12
-# ``prompt_tiles`` takes longer M1 prompts at 4 and 8 bits.
 M1_MOST_ROWS = 160
 _M2_ROWS = 8
 _M3_ROWS = 16

@@ -30,8 +30,6 @@ from .qwen35_moe_router import softmax_topk_rows
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-# Shorter prefill chunks keep the stock body. On an M1 the sorted path starts
-# where the grouped rows stop.
 _MIN_TOKENS = M1_MOST_ROWS + 1 if get_apple_gpu_generation() == M1_GENERATION else 1024
 
 
