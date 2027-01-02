@@ -8,6 +8,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from omlx.steering import rows as steering_rows
+
 from .gemv import mxfp8_gemv_each
 from .quantization import QuantizedProjection, quantize_activation
 from .storage import DECODE_ROWS, dedupe_tuple_ids
@@ -217,6 +219,7 @@ class Engram(nn.Module):
         self.q_weight = mx.ones((config.hc_mult, config.dim))
         self.k_weight = mx.ones((config.hc_mult, config.dim))
         self._config = config
+        self._layer = config.engram_layer_ids[table_index]
 
     def __call__(self, h, ids, image_mask=None, verify=False):
         c = self._config
@@ -242,6 +245,10 @@ class Engram(nn.Module):
         if inverse is not None:
             kv = kv[mx.array(inverse, dtype=mx.int32)]
         key, value = mx.split(kv, [c.dim * c.hc_mult], axis=-1)
+        steered = steering_rows.project(value, self._layer, "engram")
+        if steered is not value:
+            # _gated_sum reads the joined rows, here one for each token.
+            value, unique, inverse = steered, mx.concatenate([key, steered], -1), None
         key = key.astype(mx.float32).reshape(*h.shape)
         x = h.astype(mx.float32)
         inv = mx.rsqrt(mx.mean(x * x, -1) + c.norm_eps) * mx.rsqrt(

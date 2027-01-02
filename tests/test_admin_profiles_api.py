@@ -2314,3 +2314,89 @@ def test_model_alias_rejects_directory_name_in_other_case(client):
 
     assert r.status_code == 400
     assert "conflicts with model directory name 'model-a'" in r.json()["detail"]
+
+
+@pytest.fixture
+def steering_client(client, tmp_path):
+    """model-a is a DeepSeek-V4.1 checkpoint; a pack that fits and one that is broken."""
+    from tests.test_steering import DIRS, write_model, write_pack
+
+    c, mgr = client
+    entry = admin_routes._get_engine_pool().get_entry("model-a")
+    entry.model_path = str(write_model(tmp_path / "checkpoint"))
+    entry.engine_type = "vlm"
+    packs = mgr.base_path / "steering"
+    write_pack(packs, "fits", dirs=DIRS, description="No refusals")
+    write_pack(packs, "wide", dirs=DIRS, alpha=9)
+    return c, mgr, entry
+
+
+def test_steering_packs_are_listed_with_why_they_do_not_fit(steering_client):
+    from omlx.steering import model_fingerprint
+
+    c, mgr, entry = steering_client
+    listed = c.get("/admin/api/models/model-a/steering-packs").json()
+    assert listed["supported"] is True
+    assert listed["folder"] == str(mgr.base_path / "steering")
+    assert listed["fingerprint"] == model_fingerprint(entry.model_path)
+    fits, wide = listed["packs"]
+    assert fits == {
+        "id": "fits",
+        "name": "Pack fits",
+        "description": "No refusals",
+        "error": None,
+    }
+    assert "alpha" in wide["error"]
+
+    entry.engine_type = "batched"
+    listed = c.get("/admin/api/models/model-a/steering-packs").json()
+    assert (listed["supported"], listed["packs"]) == (False, [])
+
+
+def test_only_a_usable_steering_pack_can_be_saved(steering_client):
+    c, mgr, _ = steering_client
+    settings = "/admin/api/models/model-a/settings"
+    r = c.put(settings, json={"steering_pack": "fits"})
+    assert r.status_code == 200, r.text
+    for pack, problem in (("wide", "alpha"), ("gone", "cannot read"), ("../x", "invalid")):
+        r = c.put(settings, json={"steering_pack": pack})
+        assert r.status_code == 422
+        assert problem in r.text
+        r = c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "p",
+                "display_name": "P",
+                "expose_as_model": True,
+                "settings": {"steering_pack": pack},
+            },
+        )
+        assert r.status_code == 422
+        assert problem in r.text
+    assert mgr.get_settings("model-a").steering_pack == "fits"
+    r = c.put(settings, json={"steering_pack": None})
+    assert r.status_code == 200, r.text
+    assert mgr.get_settings("model-a").steering_pack is None
+
+
+def test_profile_can_turn_steering_off(steering_client):
+    c, mgr, _ = steering_client
+    model = "/admin/api/models/model-a"
+    c.put(f"{model}/settings", json={"steering_pack": "fits"})
+    body = {
+        "name": "plain",
+        "display_name": "Plain",
+        "expose_as_model": True,
+        "settings": {"steering_pack": None},
+    }
+    r = c.post(f"{model}/profiles", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["profile"]["settings"] == {"steering_pack": None}
+    assert mgr.get_settings_for_request("model-a:plain").steering_pack is None
+    assert mgr.get_settings("model-a").steering_pack == "fits"
+
+    r = c.post(f"{model}/profiles/plain/apply")
+    assert r.status_code == 200, r.text
+    assert mgr.get_settings("model-a").steering_pack is None
+    r = c.put(f"{model}/settings", json={"steering_pack": "fits"})
+    assert r.json()["settings"].get("active_profile_name") is None

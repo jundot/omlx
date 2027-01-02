@@ -63,7 +63,9 @@ def _make_fixture(monkeypatch, drafter_returns_uid):
 
     request = SimpleNamespace(
         request_id="req-long-text",
-        sampling_params=SimpleNamespace(seed=None, max_tokens=1024, logprobs=False),
+        sampling_params=SimpleNamespace(
+            seed=None, max_tokens=1024, logprobs=False, steering_pack=None
+        ),
         num_prompt_tokens=32768,  # long enough to have been chunk-prefilled
         rope_deltas=0.0,
         cached_tokens=0,

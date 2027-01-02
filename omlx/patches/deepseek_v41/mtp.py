@@ -8,6 +8,7 @@ import numpy as np
 from mlx_lm.generate import wired_limit
 
 from omlx.prefill.packed import packed_batch_of
+from omlx.steering import rows as steering_rows
 
 from . import decode_fused, growth
 from .a8 import a16_only
@@ -194,7 +195,9 @@ class DSparkMixin:
         ):
             return
         ids = mx.concatenate([mx.array([token], drafts.dtype), drafts])
-        started = held, token, drafts, *self._first_layer_rows(ids, item, item.size())
+        with steering_rows.forward(self, 1):
+            first = self._first_layer_rows(ids, item, item.size())
+        started = held, token, drafts, *first
         object.__setattr__(self, "_first_layer", started)
 
     def _first_layer_rows(self, ids, item, start):

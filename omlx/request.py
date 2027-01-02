@@ -161,6 +161,9 @@ class SamplingParams:
     # Read-only logits processor, applied after every other processor.
     logits_observer: Any = None
 
+    # Activation steering pack (omlx.steering.SteeringPack) the request runs with.
+    steering_pack: Any = None
+
     def __post_init__(self):
         if self.stop is None:
             self.stop = []
@@ -280,11 +283,18 @@ class Request:
         return None if self.adapter is None else ("lora", self.adapter)
 
     @property
+    def _weight_cache_keys(self) -> Tuple[str, ...]:
+        """Cache keys of what changes the weights' output: LoRA adapter and steering pack."""
+        pack = self.sampling_params.steering_pack
+        return (*(self.lora_cache_keys or ()), *((pack.cache_key,) if pack else ()))
+
+    @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """LoRA adapter and whole-request image hash wrapped as extra_keys tuple."""
+        """LoRA adapter, steering pack and whole-request image hash as extra_keys tuple."""
+        keys = self._weight_cache_keys
         if self.vlm_image_hash:
-            return (*(self.lora_cache_keys or ()), self.vlm_image_hash)
-        return self.lora_cache_keys
+            keys += (self.vlm_image_hash,)
+        return keys or None
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -297,12 +307,17 @@ class Request:
     def vlm_extra_key_ranges_for_cache(
         self,
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
-        """Segmented VLM cache key ranges for per-image-turn keying."""
-        if not self.vlm_cache_key_ranges:
+        """Segmented VLM cache key ranges for per-image-turn keying.
+
+        An adapter or a steering pack changes the KV from token 0 on, so it keys every block.
+        """
+        ranges, weights = self.vlm_cache_key_ranges, self._weight_cache_keys
+        if self.sampling_params.steering_pack and not ranges and self.vlm_image_hash:
+            ranges = [(self.vlm_cache_key_start, self.vlm_image_hash)]
+        if not ranges and not self.sampling_params.steering_pack:
             return None
-        lora = self.lora_cache_keys or ()
-        ranges = [(start, (*lora, image)) for start, image in self.vlm_cache_key_ranges]
-        return [(0, lora), *ranges] if lora else ranges
+        ranges = [(start, (*weights, image)) for start, image in ranges or ()]
+        return [(0, weights), *ranges] if weights else ranges
 
     # Metadata
     finish_reason: Optional[str] = None

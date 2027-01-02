@@ -21,6 +21,7 @@ from omlx.custom_kernels.attention import fast as attention_fast
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
+from omlx.steering import rows as steering_rows
 from omlx.utils.hardware import get_max_working_set_bytes
 
 from ...oqh.trellis import TrellisExperts, fold_shared
@@ -1135,10 +1136,24 @@ class Block(nn.Module):
         group = self._tensor_group
         return x if group is None else mx.distributed.all_sum(x, group=group)
 
+    def write(self, x, writer):
+        """A writer output (``"attn"`` or ``"ffn"``) as it enters the residual streams."""
+        return steering_rows.project(self.sum_ranks(x), self.attn._layer, writer)
+
+    def steering(self, n):
+        """``steer(x, writer)`` for the fused kernels, which sum ranks themselves, or None
+        while none of the ``n`` requests is steered."""
+        packs = steering_rows.active()
+        if packs is None:
+            return None
+        return steering_rows.Steer(
+            packs, lambda x, writer: steering_rows.project(x, self.attn._layer, writer)
+        )
+
     def attend(self, x, cache, shared, start, tail=None):
         rows = x.shape[1]
         if tail is None or tail >= rows:
-            return self.sum_ranks(self.attn(x, cache, shared, start))
+            return self.write(self.attn(x, cache, shared, start), "attn")
         span = min(self._config.ced_span(tail), rows)
         if span < rows:
             cache[1] = None
@@ -1154,7 +1169,7 @@ class Block(nn.Module):
             window_rows=span - tail,
             **full,
         )
-        return out if out is None else self.sum_ranks(out)
+        return out if out is None else self.write(out, "attn")
 
     def __call__(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
         if (
@@ -1191,12 +1206,13 @@ class Block(nn.Module):
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
         h = hc_post(
-            self.sum_ranks(
+            self.write(
                 self.ffn(
                     hc_pre_norm(h, ap, self.ffn_norm.weight, self.ffn_norm.eps),
                     image_mask,
                     start == 0,
-                )
+                ),
+                "ffn",
             ),
             h,
             fo,
@@ -1251,6 +1267,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         config.validate()
         self.embed = nn.Embedding(config.vocab_size, config.dim)
         self.layers = [Block(config, i) for i in range(config.n_layers)]
+        # Generator uid -> steering pack of the steered requests (omlx.steering.rows).
+        self._omlx_steering_packs = {}
         self.norm = RMSNorm(config.dim, config.norm_eps)
         self.head = nn.Linear(config.dim, config.vocab_size, bias=False)
         if config.preserve_mtp:
@@ -1545,8 +1563,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         b_n = input_ids.shape[0]
         if b_n > decode_fused.MAX_BATCH:
             results, hiddens, rows = [], [], [[] for _ in cache]
+            packs = steering_rows.active()
             for start in range(0, b_n, decode_fused.MAX_BATCH):
                 end = min(start + decode_fused.MAX_BATCH, b_n)
+                steering_rows.narrow(packs, start, end)
                 chunk = [
                     DeepseekV41Cache.merge([item.extract(r) for r in range(start, end)])
                     for item in cache
@@ -2072,6 +2092,14 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
     def _forward(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
     ):
+        with steering_rows.forward(self, input_ids.shape[0]):
+            return self._forward_rows(
+                input_ids, cache, inputs_embeds, token_types, **kwargs
+            )
+
+    def _forward_rows(
+        self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
+    ):
         c = self._config
         cache = self.make_cache() if cache is None else cache
         stage = self._stage()
@@ -2115,7 +2143,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         captured, replayed, skip_decoder = {}, None, False
         engram_ids = list(c.engram_layer_ids)
         results, rows = [], [[] for _ in stage]
+        packs = steering_rows.active()
         for row in range(input_ids.shape[0]):
+            steering_rows.narrow(packs, row, row + 1)
             valid = (
                 np.ones(input_ids.shape[1], bool)
                 if masks is None

@@ -20,6 +20,7 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
+from ...steering import rows as steering_rows
 from ..kv_roll import reserve_append_room
 from . import batch_generator as bg
 from . import batched_head, packed_rows
@@ -326,7 +327,8 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
         [mx.concatenate([state.next_main, state.drafts]) for state in states]
     )
     started = time.perf_counter()
-    logits, hidden, caches = host.mtp_verify_rows(inputs, caches)
+    with steering_rows.uid_scope(batch.model, [batch.uids[index] for index in indices]):
+        logits, hidden, caches = host.mtp_verify_rows(inputs, caches)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     jobs = [] if bg._dspark_host(batch.model) is not None else None
     for i, ((index, row), state, cache) in enumerate(zip(rows, states, caches)):

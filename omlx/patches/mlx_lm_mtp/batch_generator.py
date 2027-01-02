@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import inspect
 import logging
 import math
@@ -29,6 +30,7 @@ import mlx.core as mx
 import numpy as np
 
 from omlx.prefill_progress import get_prefill_tracker
+from omlx.steering import rows as steering_rows
 from omlx.utils.sampling import fused_topk_logprobs, top_k_indices, top_k_indices_wide
 
 from .. import live_rows
@@ -1396,6 +1398,17 @@ def _row_value(values: Optional[List[Any]], idx: int, default: Any = None) -> An
         return default
 
 
+def _row_steering(fn):
+    """Run ``fn(gen_batch, ...)``, which runs a forward, in the steering scope of its rows."""
+
+    @functools.wraps(fn)
+    def scoped(gen_batch, *args, **kwargs):
+        with steering_rows.batch_scope(gen_batch):
+            return fn(gen_batch, *args, **kwargs)
+
+    return scoped
+
+
 def _make_row_batch(
     gen_batch: Any,
     idx: int,
@@ -1477,6 +1490,7 @@ def _replace_cache_rows(
             row[layer_idx] = None
 
 
+@_row_steering
 def _initial_batch_forward(gen_batch):
     from .fused_batch import _supports_batch_rollback
 
@@ -1780,6 +1794,7 @@ def _rebuild_singleton_cache(model: Any) -> Optional[List[Any]]:
         return None
 
 
+@_row_steering
 def _reconcile_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     """Rewind a to-be-dropped MTP singleton into a standard-resumable state.
 
@@ -3681,12 +3696,14 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         depths.setdefault(depth, []).append(job)
     for depth, group in depths.items():
         anchors = [committed[-1:].reshape(1, 1) for _, _, _, committed, _ in group]
-        hidden = host.dspark_hidden_rows(
-            [hidden_rows for _, _, hidden_rows, _, _ in group],
-            anchors,
-            [state.mtp_cache for _, state, _, _, _ in group],
-            draft_length=depth,
-        )
+        uids = [state.uid for _, state, _, _, _ in group]
+        with steering_rows.uid_scope(group[0][0].model, uids):
+            hidden = host.dspark_hidden_rows(
+                [hidden_rows for _, _, hidden_rows, _, _ in group],
+                anchors,
+                [state.mtp_cache for _, state, _, _, _ in group],
+                draft_length=depth,
+            )
         for _, state, _, committed, _ in group:
             state.hist_offset += int(committed.shape[0])
         logits = host.dspark_logits(hidden)
@@ -3966,6 +3983,7 @@ def _attach_depth_control(gen_batch: Any, state: _MtpState, drafter, depth: int)
         gen_batch.model._omlx_mtp_depth_seed = state.controller
 
 
+@_row_steering
 def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -> None:
     """Bridge from standard ``__init__``'s ``_step()`` into PR 990's cycle 1.
 
@@ -4453,6 +4471,7 @@ def _emit_ragged_responses(
     return responses
 
 
+@_row_steering
 def _feed_batch_mains_to_standard(gen_batch: Any, batch_state: _MtpBatchState) -> bool:
     """Restore the ordinary batched step at drained chain frontiers.
 
@@ -4544,6 +4563,7 @@ def _retain_head_for_handoff(
     )
 
 
+@_row_steering
 def _feed_next_main_to_standard(
     gen_batch: Any, state: _MtpState, fail_closed: bool = False
 ) -> bool:
@@ -5587,6 +5607,7 @@ def _discard_lazy_cycle(state, lazy) -> None:
     _mtp_head_trim_to(state.mtp_cache, lazy.base)
 
 
+@_row_steering
 def _run_verify_cycle_chain(
     gen_batch: Any,
     state: _MtpState,

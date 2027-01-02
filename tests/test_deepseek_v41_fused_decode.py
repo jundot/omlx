@@ -1122,17 +1122,23 @@ def _release_drafter(**overrides):
     return model
 
 
-def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
-    model = _release_drafter()
+def _full_draft_contexts(model, n):
+    """n DSpark context caches with full rings, so drafts take the fused path."""
     c = model._config
     rng = np.random.default_rng(11)
     taps = len(c.dspark_target_layer_ids) * c.dim
     caches = []
-    for _ in range(2):
+    for _ in range(n):
         cache = model.make_mtp_cache()
         rows = rng.normal(0, 0.5, (1, c.window_size + 3, taps)).astype(np.float32)
         model.dspark_append_context(mx.array(rows).astype(mx.bfloat16), cache)
         caches.append(cache)
+    return caches
+
+
+def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+    model = _release_drafter()
+    caches = _full_draft_contexts(model, 2)
     anchors = mx.array([[5], [9]])
     calls = {"fused": 0}
     real = decode_fused.draft_block_nb

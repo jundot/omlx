@@ -10,6 +10,8 @@ from dataclasses import replace
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.steering import rows as steering_rows
+
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
 from . import decode_fused
 from .head import head_logits, project_logits
@@ -176,6 +178,15 @@ class DSparkBlock(Block):
             self.markov_head = MarkovHead(c)
             self.confidence_head = ConfidenceHead(c)
 
+    def steering(self, n):
+        packs = steering_rows.scoped_packs(n)
+        if packs is None:
+            return None
+        stage = self.attn._layer - self._config.n_layers
+        return steering_rows.Steer(
+            packs, lambda x, writer: steering_rows.project_draft(x, packs, stage, writer)
+        )
+
     def __call__(self, h, pre, cache):
         c = self._config
         items = cache if isinstance(cache, list) else [cache]
@@ -187,14 +198,19 @@ class DSparkBlock(Block):
             rings = [pack_activation(item.keys[0, 0]) for item in items]
             trig = decode_fused.draft_trig(c, [item.offset for item in items], h.shape[1])
             return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c, {})
+        steer = self.steering(h.shape[0])
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
-        h = hc_post(self.attn(self.attn_norm(hc_pre(h, pre)), cache), h, ao, ac)
+        attn = self.attn(self.attn_norm(hc_pre(h, pre)), cache)
+        attn = attn if steer is None else steer(attn, "attn")
+        h = hc_post(attn, h, ao, ac)
         fp, fo, fc = hc_mixes(
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
-        h = hc_post(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), h, fo, fc)
+        ffn = self.ffn(self.ffn_norm(hc_pre(h, ap)), None)
+        ffn = ffn if steer is None else steer(ffn, "ffn")
+        h = hc_post(ffn, h, fo, fc)
         return h, fp
 
     def queue_block(self, model, main_hidden, row, anchor, cache, depth):

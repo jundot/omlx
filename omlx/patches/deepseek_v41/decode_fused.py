@@ -808,10 +808,29 @@ def _q_kv_mixes(blk, x, xq, h, cos, sin, c, mma, exact):
     return q, qr, packed, coef
 
 
-def _attn_out(blk, oq, h, coef, c, tiles, mma, exact):
+def _attn_out(blk, oq, h, coef, c, tiles, mma, exact, steer):
     att = blk.attn
-    if isinstance(att.wo_b, TrellisLinear) or blk._tensor_group is not None or not _on_tensor_units(att.wo_b, mma):
-        h, y, sums = _expand((h, coef, blk.sum_ranks(_out_nb(att, oq, c, tiles, mma, exact)), None), c)
+    fused = (
+        not isinstance(att.wo_b, TrellisLinear)
+        and blk._tensor_group is None
+        and _on_tensor_units(att.wo_b, mma)
+    )
+    if steer is None:
+        return _attn_out_rows(blk, oq, h, coef, c, tiles, mma, exact, fused, None)
+    # out_expand_kernel never returns the output that steer changes. Its sums round
+    # differently, so the stock rows of a mixed batch still take its result.
+    (y, sums, *norm), out = _attn_out_rows(blk, oq, h, coef, c, tiles, mma, exact, False, steer)
+    if fused and steer.mixed:
+        (stock_y, stock_sums, *_), stock = _attn_out_rows(blk, oq, h, coef, c, tiles, mma, exact, True, None)
+        y, sums, out = steer.keep_stock((y, sums, out), (stock_y, stock_sums, stock))
+    return (y, sums, *norm), out
+
+
+def _attn_out_rows(blk, oq, h, coef, c, tiles, mma, exact, fused, steer):
+    att = blk.attn
+    if not fused:
+        a = blk.sum_ranks(_out_nb(att, oq, c, tiles, mma, exact))
+        h, y, sums = _expand((h, coef, a if steer is None else steer(a, "attn"), None), c)
         return _normed(blk.ffn_norm, y, sums, c), h
     x, n, dim, hc, fmt = woa_nb(att, oq, c, tiles), oq.shape[0], c.dim, c.hc_mult, DM.weight_format(att.wo_b)
     k = att.wo_b.input_dims
@@ -1087,6 +1106,7 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     b_n = h.shape[0]
     att = blk.attn
     ratio = c.compress_ratios[att._layer]
+    steer = blk.steering(b_n)
     x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shareds[0]), c)
     tiles = DM.use_mma(b_n) or getattr(blk, "_omlx_verify_exact", False)
     exact = getattr(blk, "_omlx_verify_exact", False)
@@ -1100,13 +1120,18 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
         oq = mx.concatenate([attention_core(att, xs[r].reshape(-1), qrs[r].reshape(-1), qs[r].reshape(-1), ps[r].reshape(-1),
                                             caches[r], shareds[r], starts[r], cs[r].reshape(-1), ss[r].reshape(-1), c)[None]
                              for r in range(b_n)])
-    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, exact), c, tiles, (b_n, 1), shareds[0])
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, exact, steer), c, tiles, (b_n, 1), shareds[0], steer)
 
 
-def _ffn_half(blk, normed, h, c, tiles, shape, shared):
+def _ffn_half(blk, normed, h, c, tiles, shape, shared, steer):
     sums = _mix_sums(blk, "ffn", c, h)
     coef = _mix_coef(blk, "ffn", c, sums)
-    return hand_on((h, coef, *_ffn_nb(blk, normed, c, tiles, coef, sums)), shape, shared, c)
+    parts = _ffn_nb(blk, normed, c, tiles, coef, sums)
+    if steer is not None:
+        # The projection is linear: steering each part leaves their sum, and the exact
+        # values of a stock row, to the kernel that adds them.
+        parts = [part if part is None else steer(part, "ffn") for part in parts]
+    return hand_on((h, coef, *parts), shape, shared, c)
 
 
 def decode_block_verify(blk, h, pre, cache, shared, start, c):
@@ -1199,6 +1224,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     b_n, r_n = h.shape[0], h.shape[1]
     att = blk.attn
     ratio = c.compress_ratios[att._layer]
+    steer = blk.steering(b_n)
     x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shareds[0]), c)
     tiles = getattr(blk, "_omlx_verify_exact", False)
     mx_tiles = tiles and (b_n > 1 or DN.nax_enabled())
@@ -1252,7 +1278,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
                     )
                     for p, sl in zip(prepared, rows)
                 ], 0)
-    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, True), c, tiles, (b_n, r_n), shareds[0])
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, True, steer), c, tiles, (b_n, r_n), shareds[0], steer)
 
 
 def draft_block_nb(blk, h, pre, rings, cos, sin, c, shared):
@@ -1263,6 +1289,7 @@ def draft_block_nb(blk, h, pre, rings, cos, sin, c, shared):
     t_n = b_n * r_n
     w = c.window_size
     att = blk.attn
+    steer = blk.steering(b_n)
     x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shared), c)
     mma = DM.use_mma(t_n) or DN.nax_enabled()
     q, _, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, False)
@@ -1271,7 +1298,7 @@ def draft_block_nb(blk, h, pre, rings, cos, sin, c, shared):
     win = mx.concatenate([part for b, ring in enumerate(rings) for part in (ring, block[b])])
     span = w + r_n
     oq = window_attention_bq(att, q, win, None, {}, cos, sin, c, win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
-    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, mma, mma, False), c, mma, (b_n, r_n), shared)
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, mma, mma, False, steer), c, mma, (b_n, r_n), shared, steer)
 
 
 def supported(blk, c):
@@ -1303,6 +1330,7 @@ def supported(blk, c):
 
 def decode_block(blk, h, pre, cache, shared, start, c):
     """Block.__call__ for one token. h: [1, 1, hc, dim] bf16, pre: [1, 1, hc] fp32."""
+    steer = blk.steering(1)
     x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shared), c)
     att = blk.attn
     if getattr(blk, "_omlx_verify_exact", False):
@@ -1310,11 +1338,14 @@ def decode_block(blk, h, pre, cache, shared, start, c):
         cos, sin = _trig(c, bool(c.compress_ratios[att._layer]), [start], shared)
         q, qr, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, True)
         oq = attention_core(att, x.reshape(-1), qr.reshape(-1), q, packed, cache, shared, start, cos.reshape(-1), sin.reshape(-1), c)
-        return _ffn_half(blk, *_attn_out(blk, oq.reshape(1, -1), h1, coef, c, True, mma, True), c, True, (1, 1), shared)
+        return _ffn_half(blk, *_attn_out(blk, oq.reshape(1, -1), h1, coef, c, True, mma, True, steer), c, True, (1, 1), shared, steer)
     a = decode_attention(att, x.reshape(-1), xq.reshape(-1), cache, shared, start, c)
-    h2, y, sums = _expand((h1, _mixes(blk, "attn", c, h1), blk.sum_ranks(a.reshape(1, -1)), None), c)
+    a = blk.sum_ranks(a.reshape(1, -1))
+    a = a if steer is None else steer(a, "attn")
+    h2, y, sums = _expand((h1, _mixes(blk, "attn", c, h1), a, None), c)
     normed = _normed(blk.ffn_norm, y, sums, c)
     if isinstance(blk.ffn.experts, TrellisExperts):
-        return _ffn_half(blk, normed, h2, c, True, (1, 1), shared)
+        return _ffn_half(blk, normed, h2, c, True, (1, 1), shared, steer)
     f = blk.sum_ranks(DM.fused_decode_moe(blk.ffn, _norm_quant(*normed)[0][None], c)[0][0])
+    f = f if steer is None else steer(f, "ffn")
     return hand_on((h2, _mixes(blk, "ffn", c, h2), f, None), (1, 1), shared, c)
