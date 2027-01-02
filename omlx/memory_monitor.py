@@ -2218,6 +2218,8 @@ def estimate_mla_kv_bytes_per_token(
     ``latent_kv_cache`` marks absorbed MLA (DeepSeek-V3, Kimi, GLM-4.7-Flash,
     ...), which stores the latent and RoPE key in a plain KVCache per layer.
     Expanded MLA (DeepSeek-V2, MiniCPM3) stores full K/V there instead.
+    Ling's sparse layers keep the latent, the raw index keys and gates of every
+    token and the pooled index keys.
     ``model_type`` identifies the outer VLM when ``config`` is its text config.
     """
     kv_lora_rank = _cfg_get(config, "kv_lora_rank")
@@ -2238,13 +2240,12 @@ def estimate_mla_kv_bytes_per_token(
         index_dim = _cfg_get(config, "index_head_dim")
         if not _pos_int(index_dim):
             return None
-        # Ling CSA pools for scoring only. Each KVCache retains the latent
-        # and RoPE key, plus raw cos/sin, index keys and gates at every token.
         layers, _, _ = collect_kv_layer_specs(cache_list)
         if not layers:
             return None
-        width = kv_lora_rank + rope_dim + (rope_dim + 2 * index_dim)
-        return layers * width * float(dtype_size)
+        latent = kv_lora_rank + rope_dim
+        indexer = rope_dim + 2 * index_dim + index_dim / compression
+        return layers * (latent + indexer) * float(dtype_size)
 
     main_cache_layers = 0
     indexer_cache_token_ratio = 0.0

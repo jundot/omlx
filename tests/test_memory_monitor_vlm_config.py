@@ -475,11 +475,11 @@ class TestMlaKvMemoryEstimate:
         sched._set_model_info_for_monitor()
 
         assert not sched._turboquant_eligible(caches)
-        assert sched.memory_monitor.estimate_prompt_kv_bytes(1) == 16_128
-        assert sched.memory_monitor.estimate_block_memory(2048) == 33_030_144
+        assert sched.memory_monitor.estimate_prompt_kv_bytes(1) == 16_704
+        assert sched.memory_monitor.estimate_block_memory(2048) == 34_209_792
         monitor = MemoryMonitor(None, eviction_enabled=False)
         set_model_info_from_model(monitor, sched.model)
-        assert monitor.estimate_prompt_kv_bytes(1) == 16_128
+        assert monitor.estimate_prompt_kv_bytes(1) == 16_704
 
         assert sched.memory_monitor.fixed_state_bytes == 0
         for cache in caches:
@@ -493,7 +493,7 @@ class TestMlaKvMemoryEstimate:
         estimate = sched._admission_estimate(
             num_prompt_tokens=2061, cached_tokens=2048, current=1024
         )
-        assert estimate.kv_exact == 13 * 16_128 + 504
+        assert estimate.kv_exact == 13 * 16_704 + 504
 
     def test_scheduler_passes_mla_kv_override_to_monitor(self):
         sched = _make_scheduler()

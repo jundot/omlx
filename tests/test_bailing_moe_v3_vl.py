@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
-import re
 import struct
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -9,21 +9,22 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.cache import KVCache
 from mlx_lm.utils import load_model
 from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 from mlx_vlm.utils import process_inputs
 
-from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.attention import fast as attention_fast
+from omlx.custom_kernels.sparse_index import fast as sparse_fast
 from omlx.models.vlm import VLMModelAdapter
 from omlx import oq
 from omlx.oq import quantize_oq_streaming
-from omlx.oqh import format as oqh_format
-from omlx.oqh.loading import install_load_hook, require_native
-from omlx.patches.bailing_moe_v3_vl import apply_ling_vl_patch, vlm
-from omlx.patches.bailing_moe_v3_vl import model as ling_model
+from omlx.patches.bailing_hybrid import csa
+from omlx.patches.bailing_moe_v3_vl import vlm
 from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
 from omlx.patches.bailing_moe_v3_vl.vlm import Processor
 from omlx.patches.mlx_lm_mtp import prompt_priming, set_mtp_active
+from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.utils.model_loading import (
     lightning_mtp_supported,
     maybe_apply_pre_load_patches,
@@ -86,146 +87,6 @@ def _ling33_config():
         gated_attention_proj_granularity_type="head_wise",
     )
     return config
-
-
-def _ling33_trellis_config(layer_group_size=None):
-    config = _ling33_config()
-    if layer_group_size is None:
-        layer_group_size = ([1] * 7 + [0]) * 9
-    routed_layer = len(layer_group_size) - 1
-    config["text_config"].update(
-        num_hidden_layers=len(layer_group_size),
-        layer_group_size=layer_group_size,
-        first_k_dense_replace=routed_layer,
-        hidden_size=128,
-        moe_intermediate_size=384,
-    )
-    prefix = f"model.layers.{routed_layer}.mlp.switch_mlp"
-    config[oqh_format.CONFIG_KEY] = {
-        "version": oqh_format.TRELLIS_VERSION,
-        "tensors": {
-            f"{prefix}.{proj}": {"code": "t3"}
-            for proj in ("gate_up_proj", "down_proj")
-        },
-    }
-    return config, prefix
-
-
-def test_ling33_trellis_direct_load_requires_declared_banks():
-    install_load_hook()
-    config, _ = _ling33_trellis_config()
-    model = Model(ModelArgs.from_dict(config))
-    original = model.model.layers[71].mlp.switch_mlp
-    with pytest.raises(ValueError, match="requires strict loading"):
-        model.load_weights([], strict=False)
-    with pytest.raises(ValueError, match=r"gate_up_proj\.tq_words"):
-        model.load_weights([("lm_head.weight", model.lm_head.weight)], strict=True)
-    assert model.model.layers[71].mlp.switch_mlp is original
-
-
-def test_ling33_trellis_checkpoint_is_admitted():
-    config, _ = _ling33_trellis_config()
-    require_native(config)
-
-
-def _ling33_trellis_bank(prefix, words):
-    gate_up, down = f"{prefix}.gate_up_proj", f"{prefix}.down_proj"
-    return {
-        f"{gate_up}.tq_words": mx.zeros((2, 768, words), mx.uint32),
-        f"{gate_up}.tq_rscale": mx.ones((2, 768), mx.float32),
-        f"{gate_up}.tq_isign": mx.zeros((1, 4), mx.uint32),
-        f"{gate_up}.tq_osign": mx.zeros((2, 6, 4), mx.uint32),
-        f"{down}.tq_words": mx.zeros((2, 128, words * 3), mx.uint32),
-        f"{down}.tq_rscale": mx.ones((2, 128), mx.float32),
-        f"{down}.tq_isign": mx.zeros((2, 3, 4), mx.uint32),
-        f"{down}.tq_osign": mx.zeros((2, 1, 4), mx.uint32),
-    }
-
-
-@pytest.mark.parametrize("code,words", [("t2", 8), ("t2p5", 10), ("t3", 12), ("t3p5", 14), ("t4", 16), ("t5", 20), ("t6", 24)])
-def test_ling33_trellis_rejects_wrong_down_input_rotation_shape(code, words):
-    config, prefix = _ling33_trellis_config()
-    for spec in config[oqh_format.CONFIG_KEY]["tensors"].values():
-        spec["code"] = code
-    model = Model(ModelArgs.from_dict(config))
-    signs = f"{prefix}.down_proj.tq_isign"
-    weights = _ling33_trellis_bank(prefix, words)
-    assert model.sanitize(weights.copy())[signs].shape == (2, 3, 4)
-    weights[signs] = weights[signs].reshape(2, 1, 12)
-    with pytest.raises(ValueError, match=r"down_proj\.tq_isign"):
-        model.sanitize(weights)
-    install_load_hook()
-    original = model.model.layers[71].mlp.switch_mlp
-    with pytest.raises(ValueError, match=r"down_proj\.tq_isign"):
-        model.load_weights(list(weights.items()), strict=True)
-    assert model.model.layers[71].mlp.switch_mlp is original
-
-
-@pytest.mark.parametrize("loader", ["direct", "disk"])
-@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
-@pytest.mark.parametrize(
-    "scale", [0.0, float("nan"), float("inf"), -float("inf"), -0.25],
-    ids=["zero", "nan", "posinf", "neginf", "negative"],
-)
-def test_ling33_trellis_row_scale_admission(
-    tmp_path, monkeypatch, loader, projection, scale
-):
-    config, prefix = _ling33_trellis_config(layer_group_size=[0])
-    monkeypatch.setattr(ling_model, "is_ling_dspark_target", lambda _: True)
-    install_load_hook()
-    model = Model(ModelArgs.from_dict(config))
-    original_bank = model.model.layers[0].mlp.switch_mlp
-    original_head = model.lm_head.weight
-    weights = {
-        key: mx.zeros_like(value)
-        for key, value in tree_flatten(model.parameters())
-        if not key.startswith(f"{prefix}.")
-    }
-    weights.update(_ling33_trellis_bank(prefix, words=12))
-    key = f"{prefix}.{projection}.tq_rscale"
-    weights[key][-1, -1] = scale
-    if loader == "disk":
-        apply_ling_vl_patch()
-        (tmp_path / "config.json").write_text(json.dumps(config))
-        mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
-        load_weights_calls = []
-        load_weights = Model.load_weights
-
-        def track_load_weights(self, *args, **kwargs):
-            load_weights_calls.append(self)
-            return load_weights(self, *args, **kwargs)
-
-        monkeypatch.setattr(Model, "load_weights", track_load_weights)
-
-        def load():
-            return load_model(tmp_path, strict=True)[0]
-
-    else:
-
-        def load():
-            model.load_weights(list(weights.items()), strict=True)
-            return model
-
-    if scale == 0.0:
-        loaded = dict(tree_flatten(load().parameters()))
-        assert mx.array_equal(loaded[key], weights[key]).item()
-    else:
-        with pytest.raises(ValueError, match=re.escape(key)):
-            load()
-        if loader == "disk":
-            assert not load_weights_calls
-        else:
-            assert model.model.layers[0].mlp.switch_mlp is original_bank
-            assert model.lm_head.weight is original_head
-
-
-@pytest.mark.parametrize("field,value", [("num_experts", 1024), ("moe_intermediate_size", 192)])
-def test_ling33_trellis_rejects_invalid_kernel_dimensions(field, value):
-    config, _ = _ling33_trellis_config()
-    model = Model(ModelArgs.from_dict(config))
-    setattr(model.args, field, value)
-    with pytest.raises(ValueError, match="expert dimensions"):
-        model.sanitize({})
 
 
 def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
@@ -345,65 +206,101 @@ def test_ling33_sparse_attention_keeps_unfinished_group_across_decode():
     assert cache.offset == 15
 
 
-@pytest.mark.skipif(not is_nax_available(), reason="requires NAX")
-def test_ling33_csa_prefill_rejects_uint32_key_offset_wrap():
-    q = mx.zeros((1, 64, 2, 576), dtype=mx.bfloat16)
-    row = mx.zeros((1, 1, 1, 576), dtype=q.dtype)
-    safe = mx.broadcast_to(row, (1, 1, 7_456_540, 576))
-    overflow = mx.broadcast_to(row, (1, 1, 7_456_541, 576))
-    assert bailing_hybrid.supports_csa_prefill(q, safe, 64, 2051)
-    assert not bailing_hybrid.supports_csa_prefill(q, overflow, 64, 2051)
-
-
-@pytest.mark.skipif(not is_nax_available(), reason="requires NAX")
-@pytest.mark.parametrize("tf32", [0, 1])
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_ling33_indexed_prefill_matches_masked_attention(dtype, tf32):
+@pytest.mark.skipif(
+    not (attention_fast.is_native_available() and sparse_fast.is_native_available()),
+    reason="requires the native sparse kernels",
+)
+@pytest.mark.parametrize("rows", [1, 6, 64])
+def test_ling33_kernels_attend_the_blocks_the_fp32_scores_pick(rows):
     mx.random.seed(76)
-    q = mx.random.normal((1, 64, 4, 576)).astype(dtype)
-    k = mx.random.normal((1, 1, 4096, 576)).astype(dtype)
-    ids = (mx.arange(4 * 2051).reshape(1, 4, 2051) * 13) % 4096
-    pos = mx.arange(2051)
-    keep = mx.stack([pos < 0, pos == 2050, pos % 3 != 1, pos < 2049])[None]
-    scale = 192**-0.5
-    assert bailing_hybrid.supports_csa_prefill(q, k, 64, 2051)
-    assert not bailing_hybrid.supports_csa_prefill(q, k, 64, 4097)
-    assert not bailing_hybrid.supports_csa_prefill(q[:, :, :1], k, 64, 2051)
-    with mx.config.scoped_update(MLX_ENABLE_TF32=tf32):
-        actual = bailing_hybrid.csa_prefill(q, k, ids, keep, scale)
-        selected = mx.take_along_axis(k, ids[..., None], axis=2)
-        keys = selected.astype(mx.float32).swapaxes(-1, -2)
-        logits = q.swapaxes(1, 2).astype(mx.float32) @ keys
-        mask = keep[:, :, None, :]
-        probs = mx.softmax(mx.where(mask, logits * scale, -1e30), axis=-1)
-        expected = mx.where(mask, probs, 0).astype(dtype) @ selected[..., :512]
-        assert actual.shape == expected.shape and actual.dtype == dtype
-        assert mx.all(actual[:, 0] == 0)
-        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+    before = 2400 - rows
+    queries = mx.random.normal((1, 32, rows, 128)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, 600, 128)).astype(mx.bfloat16)
+    weights = mx.random.normal((1, rows, 32)).astype(mx.bfloat16)
+    tokens = csa.select_tokens(queries, keys, weights, before, 4)
+    dots = queries[0].astype(mx.float32) @ keys[0].astype(mx.float32).T
+    heads = weights[0].astype(mx.float32).T[..., None]
+    scores = (mx.maximum(dots, 0) * heads).sum(axis=0)
+    expected = []
+    for row, score in enumerate(np.array(scores)):
+        end = before + row + 1
+        top = np.argsort(-score[: end // 4])[:512]
+        blocks = (top[:, None] * 4 + np.arange(4)).flatten()
+        expected.append({*blocks.tolist(), *range(end // 4 * 4, end)})
+    picked = [{t for t in row if t >= 0} for row in tokens[0, 0].tolist()]
+    assert picked == expected
+
+    query = mx.random.normal((1, 64, rows, 576)).astype(mx.bfloat16)
+    key = mx.random.normal((1, 1, 2400, 576)).astype(mx.bfloat16)
+    actual = csa.sparse_attention(query, key, tokens, 192**-0.5)
+    keep = mx.array([[t in row for t in range(2400)] for row in expected])
+    logits = query.astype(mx.float32) @ key.astype(mx.float32).swapaxes(-1, -2)
+    probs = mx.softmax(mx.where(keep, logits * 192**-0.5, -mx.inf), axis=-1)
+    reference = probs @ key[..., :512].astype(mx.float32)
+    assert mx.abs(actual - reference).max() < 0.01 * mx.abs(reference).max()
 
 
-@pytest.mark.skipif(not is_nax_available(), reason="requires NAX")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_ling33_indexed_prefill_rounds_after_normalizing_across_tiles(dtype):
-    q = mx.zeros((1, 64, 2, 576), dtype=dtype)
-    k = mx.zeros((1, 1, 35, 576), dtype=dtype)
-    k[:, :, 0, 0] = 3
-    k[:, :, 16, 0] = 1
-    k[:, :, 34, 0] = 1
-    # The large products must cancel before the final unit enters the dot.
-    q[:, :, 1, 8] = 8192
-    q[:, :, 1, 288] = 8192
-    q[:, :, 1, 575] = 1
-    k[:, :, 34, 8] = 4096
-    k[:, :, 34, 288] = -4096
-    k[:, :, 34, 575] = 1
-    ids = mx.broadcast_to(mx.arange(35), (1, 2, 35))
-    keep = (ids == 0) | (ids == 16) | (ids == 34)
-    actual = bailing_hybrid.csa_prefill(q, k, ids, keep, 1.0)
-    logits = mx.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-    probs = mx.softmax(logits, axis=-1).astype(dtype)
-    expected = probs @ mx.array([[3], [1], [1]], dtype=dtype)
-    assert mx.all(actual[0, :, :, 0] == expected)
+def test_ling33_pools_only_the_blocks_a_step_completes(monkeypatch):
+    mx.random.seed(119)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    indexer = model.layers[-1].attention.indexer
+    indexer.budget = 1
+    features = mx.random.normal((1, 1, 24, 2 * 4 + 2 * 16))
+    whole = indexer._pool(features, mx.zeros((1, 1), dtype=mx.int32))
+    sizes = []
+    pool = type(indexer)._pool
+
+    def record(self, rows, start):
+        sizes.append(rows.shape[2])
+        return pool(self, rows, start)
+
+    monkeypatch.setattr(type(indexer), "_pool", record)
+    cache = SimpleNamespace(values=None)
+    for before, end in ((0, 10), (10, 13), (13, 24), (9, 24)):
+        seen, cache.values = cache.values, features[:, :, :end]
+        (keys,) = indexer._pooled_keys(cache.values, cache, seen, before, [0])
+        assert mx.allclose(keys, whole[:, : end // 4], atol=1e-5)
+    assert sizes == [8, 4, 12, 16]
+
+    rewritten = model.make_cache()[-1]
+    rewritten._pooled_keys = (None, [whole])
+    model.layers[-1](mx.zeros((1, 2, 64)), cache=rewritten)
+    assert rewritten._pooled_keys is None
+
+
+def test_ling33_pooled_keys_follow_their_row_through_a_batch():
+    apply_batch_kv_capacity_patch()
+    mx.random.seed(120)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    indexer = model.layers[-1].attention.indexer
+    indexer.budget = 1
+
+    def row(length):
+        cache = KVCache()
+        features = mx.random.normal((1, 1, length, 2 * 4 + 2 * 16))
+        cache.update_and_fetch(features, features)
+        return cache
+
+    def step(cache):
+        features = mx.random.normal((cache.keys.shape[0], 1, 1, 40))
+        seen = indexer._rows_owner(cache)
+        _, features = cache.update_and_fetch(features, features)
+        pads = indexer._row_pads(cache)
+        before = features.shape[2] - 1
+        pooled = indexer._pooled_keys(features, cache, seen, before, pads)
+        start = mx.zeros((1, 1), dtype=mx.int32)
+        for i, pad in enumerate(pads):
+            whole = indexer._pool(features[i : i + 1, :, pad:], start)
+            assert mx.allclose(pooled[i], whole, atol=1e-5)
+
+    batch = KVCache.merge([row(24), row(21), row(17)])
+    step(batch)
+    batch.filter([0, 2])
+    batch.extend(KVCache.merge([row(19)]))
+    step(batch)
+    batch.filter([0, 1])
+    step(batch)
+    step(batch)
 
 
 @pytest.mark.parametrize("prefix", [10, 15])

@@ -18,6 +18,7 @@ from ..model_settings import is_qwen4_exp_model_type
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
 from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
 from ..patches.bailing_moe_v3_vl import (
+    LING_DSPARK_BLOCK,
     is_ling_dspark_target,
     ling_dspark_weights,
     with_nextn_default,
@@ -1199,6 +1200,8 @@ def maybe_apply_pre_load_patches(
                 # DSpark drafts a whole dspark_block_size block per cycle.
                 block = (text_config or config).get("dspark_block_size")
                 set_mtp_depth(int(block) if block else 3)
+            elif is_ling_dspark_target(config):
+                set_mtp_depth(LING_DSPARK_BLOCK)
             else:
                 set_mtp_depth(3)
             if mtp_enabled:
@@ -1645,10 +1648,11 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
     )
 
 
-def lightning_mtp_supported(model_path: str | Path, *, automatic: bool = False) -> bool:
+def lightning_mtp_supported(model_path: str | Path) -> bool:
     """Whether the Lightning MTP toggle accepts this checkpoint.
 
-    The first-discovery defaults exclude opt-in Ling DSpark bundles.
+    Same gates as the admin toggle: not paroquant, MTP heads on a supported
+    model type (Qwen4-Exp uses its own runtime), and MTP tensors in the weights.
     """
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
@@ -1661,7 +1665,7 @@ def lightning_mtp_supported(model_path: str | Path, *, automatic: bool = False) 
         return False
     model_type = config.get("model_type")
     if is_ling_dspark_target(config):
-        return not automatic and ling_dspark_weights(model_path, config) is not None
+        return ling_dspark_weights(model_path, config) is not None
     if model_type in INKLING2_MODEL_TYPES:
         from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 

@@ -2109,7 +2109,7 @@ class TestEnginePoolAsync:
             437_846_016
         )
 
-    def test_ling_dspark_is_opt_in_and_charged_only_when_complete(
+    def test_ling_dspark_starts_on_and_is_charged_only_when_complete(
         self, pool_with_mock_engines, small_mock_model_dir
     ):
         from tests.test_bailing_hybrid_dspark import _bundle
@@ -2133,21 +2133,21 @@ class TestEnginePoolAsync:
             },
         }
         (path / "config.json").write_text(json.dumps(target))
-        weights_path = draft / "draft_model.safetensors"
-        mx.save_safetensors(str(weights_path), weights)
-        index_path = draft / "draft_model.safetensors.index.json"
-        index = index_path.read_text()
-        index_path.unlink()
         settings = ModelSettings(mtp_enabled=True)
         base = pool._entry_runtime_resident_size(entry, ModelSettings())
         assert not engine_pool_module.lightning_mtp_supported(path)
         assert pool._entry_runtime_resident_size(entry, settings) == base
-        index_path.write_text(index)
-        assert engine_pool_module.lightning_mtp_supported(path)
-        assert not pool._starts_with_lightning_mtp(entry)
+        mx.save_safetensors(str(draft / "draft_model.safetensors"), weights)
+        assert pool._starts_with_lightning_mtp(entry)
         assert pool._entry_runtime_resident_size(entry, ModelSettings()) == base
+        packed = sum(
+            value.nbytes
+            for name, value in weights.items()
+            if ".mlp." in name and ".mlp.gate." not in name
+        )
+        total = sum(value.nbytes for value in weights.values())
         assert pool._entry_runtime_resident_size(entry, settings) == (
-            base + weights_path.stat().st_size
+            base + total - packed + packed * 17 // 32
         )
 
     @pytest.mark.asyncio

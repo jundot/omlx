@@ -11,7 +11,6 @@ import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
-from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 from mlx_lm.utils import load_model
 
 from omlx.oq import (
@@ -20,7 +19,9 @@ from omlx.oq import (
     quantize_oq_streaming,
 )
 from omlx.patches.bailing_hybrid.kda_decode import bailing_kda_decode_step
+from omlx.patches.deepseek_v4.switch_layers import QuantizedSwitchLinear
 from omlx.patches.mlx_lm_mtp import batch_generator, set_mtp_active, set_mtp_depth
+from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
 
@@ -758,8 +759,6 @@ def test_fp8_checkpoint_loads_strictly_as_quantized_model(tmp_path):
 def test_mixed_fp4_checkpoint_loads_strictly(tmp_path):
     bailing_hybrid = _load_patch_module()
     from mlx.utils import tree_flatten
-    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
-
     config = _minimal_config(
         hidden_size=64,
         intermediate_size=128,
@@ -956,7 +955,12 @@ def test_dspark_verify_q8_matches_one_token_decode():
     block = mx.array([[17, 19, 23, 29, 31, 37]])
     for cache in (grouped, serial):
         mx.eval(model(prompt, cache=cache))
-    result = model.model(block, cache=grouped, n_confirmed=1, dspark_features=[])
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        result = model.model(block, cache=grouped, n_confirmed=1, dspark_features=[])
+        mx.eval(result)
+    finally:
+        set_verify_qmm_armed(False)
     serial_rows = [model.model(x, cache=serial) for x in mx.split(block, 6, axis=1)]
     assert mx.array_equal(result, mx.concatenate(serial_rows, axis=1))
     for actual, expected in zip(grouped[0].cache, serial[0].cache):
@@ -1316,7 +1320,7 @@ def test_kda_fused_in_proj_matches_unfused_and_preserves_parameters(mtp_active):
     mx.eval(ref_model.parameters())
     for layer in ref_model.layers:
         if not layer.is_global:
-            layer.attention._fused_in_proj = lambda _x: None
+            layer.attention._fused_in_proj = lambda *_: None
 
     prompt = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
     verify_ids = mx.array([[7, 8, 9]], dtype=mx.int32)

@@ -101,7 +101,10 @@ from .model_settings import (
 )
 from .oqh.format import is_oqh_checkpoint
 from .patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
-from .patches.bailing_moe_v3_vl import ling_dspark_weights
+from .patches.bailing_moe_v3_vl import (
+    ling_dspark_resident_bytes,
+    ling_dspark_weights,
+)
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -826,7 +829,7 @@ class EnginePool:
             config = json.loads((Path(entry.model_path) / "config.json").read_text())
             draft = ling_dspark_weights(entry.model_path, config)
             if draft is not None:
-                extra += draft.stat().st_size
+                extra += ling_dspark_resident_bytes(draft)
         elif (
             getattr(runtime_settings, "mtp_enabled", False)
             and entry.config_model_type == "ernie5_5_moe"
@@ -1930,7 +1933,7 @@ class EnginePool:
             or cls._entry_is_diffusion_model(entry)
         ):
             return False
-        return lightning_mtp_supported(entry.model_path, automatic=True)
+        return lightning_mtp_supported(entry.model_path)
 
     @classmethod
     def recommended_sampling_settings(cls, entry: EngineEntry) -> dict:

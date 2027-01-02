@@ -1231,9 +1231,9 @@ _FP8_MM_Q = ("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};")
 _FP8_SOURCE = _mm_source(*_FP8_MM_Q, mapped=False)
 _FP8_MAP_SOURCE = _mm_source(*_FP8_MM_Q, mapped=True)
 
-_ROW_MM_Q = ("using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};")
-_ROW_SOURCE = _mm_source(*_ROW_MM_Q, mapped=False)
-_ROW_MAP_SOURCE = _mm_source(*_ROW_MM_Q, mapped=True)
+_ROW_SOURCE = _mm_source(
+    "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
+)
 
 # ---------------------------------------------------------------------------
 # Gate/up activation epilogue
@@ -1253,8 +1253,8 @@ namespace omlx_gqmm {
 // and every intermediate in T like MLX's compiled kernel of
 // nn.silu(gate) * up (Sigmoid, Multiply, Multiply); EPI == 2 first clips
 // like GLM-5.3's clamped SwiGLU: gate = minimum(gate, limit),
-// up = minimum(maximum(up, -limit), limit).
-// EPI == 3 is MiniMax's scaled SwiGLU-OAI, every intermediate in float.
+// up = minimum(maximum(up, -limit), limit). EPI == 5 clips silu(gate) instead
+// of gate. EPI == 3 is MiniMax's scaled SwiGLU-OAI, every intermediate in float.
 // Gate and up are scaled per expert and clipped as above.
 // The result is gate * sigmoid(alpha * gate) * (up + beta).
 template <typename T, int EPI>
@@ -1271,7 +1271,12 @@ METAL_FUNC T act(T g, T u, thread const ActArgs<T>& a) {
       g = Minimum()(g, a.limit);
       u = Minimum()(Maximum()(u, T(-a.limit)), a.limit);
     }
-    return Multiply()(Multiply()(g, Sigmoid()(g)), u);
+    T s = Multiply()(g, Sigmoid()(g));
+    if constexpr (EPI == 5) {
+      s = Minimum()(s, a.limit);
+      u = Minimum()(Maximum()(u, T(-a.limit)), a.limit);
+    }
+    return Multiply()(s, u);
   }
 }
 
@@ -1456,6 +1461,7 @@ _EPI_SWIGLU = 1
 _EPI_CLAMPED = 2
 _EPI_OAI = 3
 _EPI_ROUNDED = 4
+_EPI_POST_CLAMPED = 5
 
 _SCHED_SEG = 0
 _SCHED_DB = 1
@@ -1606,7 +1612,6 @@ def _get_kernel(kind: str):
                 "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
                 "fp8_map": ("omlx_gqmm_mxfp8_map", _FP8_MAP_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
-                "row_map": ("omlx_gqmm_oqh_row_map", _ROW_MAP_SOURCE),
             }[kind]
             kernel = mx.fast.metal_kernel(
                 name=name,
@@ -1750,6 +1755,8 @@ def _launch(
 ):
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
+    if row_map is not None and not epi and kind not in ("affine", "fp", "fp8"):
+        return None
     if epi:
         if mode == "affine" and up is not None:
             kind = "affine_split_act"
@@ -1868,11 +1875,6 @@ def _canary_problem(dtype, mode, bits, group_size, N, K, x_scale=0.5):
     return wq, scales, biases, wd, x, idx
 
 
-def _canary_row_scales(shape, dtype):
-    steps = mx.random.randint(8, 16, shape, key=mx.random.key(5))
-    return (steps.astype(mx.float32) / 512).astype(dtype)
-
-
 def _self_test(key: tuple) -> Optional[bool]:
     """Run one kernel instantiation on a small canary.
 
@@ -1892,7 +1894,8 @@ def _self_test(key: tuple) -> Optional[bool]:
         )
         kernel_scales, kernel_biases = scales, biases
         if mode == "oqh":
-            kernel_scales = _canary_row_scales(scales.shape[:2], dtype)
+            steps = mx.random.randint(8, 16, scales.shape[:2], key=mx.random.key(5))
+            kernel_scales = (steps.astype(mx.float32) / 512).astype(dtype)
             kernel_biases = None
             scales = mx.repeat(kernel_scales[..., None], K // group_size, axis=-1)
             biases = scales * -((2**bits - 1) / 2)
@@ -2119,13 +2122,9 @@ def _self_test_map(key: tuple) -> bool | None:
     try:
         m = sum(_CANARY_COUNTS)
         t = m // 3
-        ref_mode = "affine" if mode == "oqh" else mode
         wq, scales, biases, _, _, idx = _canary_problem(
-            dtype, ref_mode, bits, group_size, n, k
+            dtype, mode, bits, group_size, n, k
         )
-        if mode == "oqh":
-            scales = _canary_row_scales(scales.shape[:2], dtype)
-            biases = None
         x_tok = (mx.random.normal((t, 1, k), key=mx.random.key(0x70D))).astype(dtype)
         row_map = ((mx.arange(m, dtype=mx.uint32) * 7 + 3) % t).astype(mx.uint32)
         tail = (idx, group_size, bits, mode, plan, None)
@@ -2177,6 +2176,7 @@ def sorted_gather_qmm(
     plan: Optional[Plan] = None,
     verify: bool = True,
     row_map: mx.array | None = None,
+    allow_low_bit_affine: bool = False,
 ) -> Optional[mx.array]:
     """``x @ w[indices].T`` for sorted rows on the tensor units.
 
@@ -2189,7 +2189,18 @@ def sorted_gather_qmm(
     built or the instantiation failed its one-time self-test; the caller
     then keeps the stock path.
     """
-    if not supports(x, w, scales, biases, indices, group_size, bits, mode, row_map):
+    if not supports(
+        x,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size,
+        bits,
+        mode,
+        row_map,
+        allow_low_bit_affine=allow_low_bit_affine,
+    ):
         return None
     M, K = int(indices.shape[0]), int(x.shape[2])
     E, N = int(w.shape[0]), int(w.shape[1])
@@ -2366,8 +2377,15 @@ _SPLIT_AFFINE_PLAN = Plan(_SCHED_SEG, 64, 64, 0, 0)
 _SPLIT_AFFINE_GROUPS = {2: (64,), 3: (64,), 4: (32, 64, 128), 8: (32, 64, 128)}
 
 
+def _split_reference(up, gate, limit, epi):
+    if epi == _EPI_POST_CLAMPED:
+        silu = mx.minimum(gate * mx.sigmoid(gate), limit)
+        return silu * mx.clip(up, -limit, limit)
+    return reference_activation(up, gate, limit)
+
+
 def _check_split_affine(key):
-    _, dtype, limit, bits, group_size = key
+    _, dtype, limit, epi, bits, group_size = key
     count = sum(_CANARY_COUNTS)
     row_scale = mx.power(10.0, mx.linspace(-1.0, 1.2, count)).reshape(count, 1, 1)
     w, scales, biases, _, x, idx = _canary_problem(
@@ -2398,7 +2416,7 @@ def _check_split_affine(key):
         "affine",
         _SPLIT_AFFINE_PLAN,
         None,
-        epi=_EPI_CLAMPED,
+        epi=epi,
         limit=limit,
         row_map=mapping,
         up=up,
@@ -2408,21 +2426,25 @@ def _check_split_affine(key):
     # Also match the active oMLX gather when it overrides the stock MLX path.
     return all(
         _bits_equal(
-            reference_activation(project(gather, up), project(gather, gate), limit),
+            _split_reference(
+                project(gather, up), project(gather, gate), limit, epi
+            ),
             actual,
         )
         for gather in (stock, mx.gather_qmm)
     )
 
 
-def split_affine_swiglu(x, gate, up, indices, row_map, limit, *, bits, group_size):
-    """Fuse sorted, separate affine gate/up with mapped rows and a clamp."""
+def split_affine_swiglu(
+    x, gate, up, indices, row_map, limit, *, bits, group_size, post_clamp=False
+):
+    """Fuse sorted, separate affine gate/up with mapped rows and an optional clamp,
+    applied to the gate or, with ``post_clamp``, to its SiLU."""
     w, _, _ = gate
     min_rows_per_expert = 4 if bits == 3 else 16
     if (
         group_size not in _SPLIT_AFFINE_GROUPS.get(bits, ())
-        or limit is None
-        or not math.isfinite(limit)
+        or (limit is not None and not math.isfinite(limit))
         or w.ndim != 3
         or indices.size // max(w.shape[0], 1) < min_rows_per_expert
         or x.shape[-1] % 64
@@ -2443,7 +2465,12 @@ def split_affine_swiglu(x, gate, up, indices, row_map, limit, *, bits, group_siz
         for weights in (gate, up)
     ):
         return None
-    key = ("split_affine", x.dtype, float(limit), bits, group_size)
+    if limit is None:
+        epi = _EPI_SWIGLU
+    else:
+        limit = float(limit)
+        epi = _EPI_POST_CLAMPED if post_clamp else _EPI_CLAMPED
+    key = ("split_affine", x.dtype, limit, epi, bits, group_size)
     try:
         supported = _checked(key, _check_split_affine)
     except (RuntimeError, TypeError, ValueError) as error:
@@ -2461,7 +2488,7 @@ def split_affine_swiglu(x, gate, up, indices, row_map, limit, *, bits, group_siz
         "affine",
         _SPLIT_AFFINE_PLAN,
         None,
-        epi=_EPI_CLAMPED,
+        epi=epi,
         limit=limit,
         row_map=row_map,
         up=up,

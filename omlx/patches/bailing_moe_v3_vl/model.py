@@ -23,14 +23,17 @@ from mlx_vlm.models.base import InputEmbeddingsFeatures
 from mlx_vlm.models.qwen3_vl.config import VisionConfig
 from mlx_vlm.models.qwen3_vl.vision import VisionModel
 
-from ...oqh.format import TRELLIS_VERSION
 from ..bailing_hybrid import apply_bailing_hybrid_patch, dspark
+from ..bailing_hybrid.kda_decode import MAX_FUSED_TOKENS
+from ..deepseek_v41.mtp import ConfidenceCut
 from ..mlx_lm_mtp import deepseek_v4_dspark, get_mtp_depth, is_mtp_depth_fixed
 from ..mlx_vlm_masked_scatter import masked_scatter
-from . import is_ling_dspark_target, with_nextn_default
+from . import LING_DSPARK_BLOCK, with_nextn_default
 
 apply_bailing_hybrid_patch()
 bailing_hybrid = importlib.import_module("mlx_lm.models.bailing_hybrid")
+
+_DRAFT_CUT = 0.25
 
 
 @dataclass
@@ -41,7 +44,6 @@ class ModelArgs(BaseModelArgs):
     image_token_id: int
     quantization_config: dict | None = None
     video_token_id: int | None = None
-    omlx_oqh: dict | None = None
 
 
 class _Merger(nn.Module):
@@ -73,12 +75,7 @@ class Model(bailing_hybrid.Model):
     _omlx_dspark_decode_enabled = False
 
     def __init__(self, args: ModelArgs):
-        oqh = args.omlx_oqh
-        is_trellis = isinstance(oqh, dict) and oqh.get("version") == TRELLIS_VERSION
-        if is_trellis and not is_ling_dspark_target(vars(args)):
-            raise ValueError("Ling oQh format version 2 requires Ling 3.3 Flash")
         super().__init__(text_model_args(args))
-        self._trellis_config = oqh if is_trellis else None
         if not self.args.rope_interleave:
             raise ValueError("Ling VL checkpoints need rope_interleave=true")
         if self.args.rope_scaling is not None:
@@ -136,21 +133,34 @@ class Model(bailing_hybrid.Model):
 
     def attach_dspark(self, path):
         """Bind the separate Ling 3.3 draft after loading the target weights."""
-        self.mtp = dspark.load_drafter(path, self)
+        self.mtp = dspark.Drafter(path, self)
         self._omlx_dspark_decode_enabled = True
         self._omlx_mtp_decode_enabled = True
+        self._omlx_mtp_row_exact_verify = True
+        self._omlx_mtp_max_verify_rows = MAX_FUSED_TOKENS
         self._omlx_mtp_chain = True
-        self._omlx_mtp_depth = min(get_mtp_depth(), 5)
+        self._omlx_mtp_depth = min(get_mtp_depth(), LING_DSPARK_BLOCK)
         self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+
+    def make_mtp_depth_sizer(self, gen_batch, depth):
+        return ConfidenceCut(_DRAFT_CUT, depth)
+
+    def _omlx_mtp_sampled_multi_row(self, rows, cache):
+        return True
 
     def dspark_append_context(self, hidden_rows, cache, *, start_offset=None):
         self.mtp.append_context(hidden_rows, cache, start_offset=start_offset)
 
     def dspark_forward(self, hidden_rows, anchor, cache, *, draft_length):
-        return self.mtp.forward(hidden_rows, anchor, cache, draft_length)
+        logits, hidden = self.mtp.forward(hidden_rows, anchor, cache, draft_length)
+        object.__setattr__(self, "_dspark_hidden", hidden)
+        return logits, hidden
 
     def dspark_markov(self, previous):
         return self.mtp.markov(previous)
+
+    def dspark_confidence(self, previous):
+        return self.mtp.confidence(self._dspark_hidden, previous)
 
     def mtp_take_primed(self, cache, main_token, cache_offset=None):
         if self._omlx_dspark_decode_enabled:
@@ -294,81 +304,7 @@ class Model(bailing_hybrid.Model):
         self._rope_deltas = deltas
         return InputEmbeddingsFeatures(inputs_embeds=embeds, position_ids=position_ids)
 
-    def _validate_trellis_weights(self, weights):
-        # The shared loader validates against the newly installed modules, so
-        # check their packed shapes against the original expert dimensions first.
-        if self._trellis_config is None:
-            raise ValueError("Ling trellis weights require oQh v2 metadata")
-        args = self.args
-        experts = args.num_experts
-        hidden, inter = args.hidden_size, args.moe_intermediate_size
-        if not (0 < experts < 1024 and hidden > 0 and inter > 0) or hidden % 128 or inter % 128:
-            raise ValueError("Unsupported Ling oQh v2 expert dimensions")
-        if (
-            args.use_bias
-            or not 0 <= args.first_k_dense_replace < args.num_hidden_layers
-        ):
-            raise ValueError("Ling oQh v2 needs bias-free routed experts")
-        paths = {
-            f"model.layers.{i}.mlp.switch_mlp.{proj}": (n, k)
-            for i in range(args.first_k_dense_replace, args.num_hidden_layers)
-            for proj, n, k in (("gate_up_proj", 2 * inter, hidden), ("down_proj", hidden, inter))
-        }
-        from ...custom_kernels.trellis import codes
-
-        declared = self._trellis_config.get("tensors")
-        if not isinstance(declared, dict) or declared.keys() != paths.keys():
-            raise ValueError("Ling oQh v2 requires metadata for every routed projection")
-        banks = {}
-        expected = set()
-        for path, (n, k) in paths.items():
-            entry = declared[path]
-            code = entry.get("code") if isinstance(entry, dict) else None
-            if not isinstance(code, str) or code not in codes.SPEC or len(entry) != 1:
-                raise ValueError(f"Invalid Ling oQh v2 code for {path}")
-            bank = path.rsplit(".", 1)[0]
-            if banks.setdefault(bank, code) != code:
-                raise ValueError(f"Ling oQh v2 projections must agree within {bank}")
-            words = k * codes.SPEC[code]["W"] // codes.TILE_VALUES
-            rot = min(k & -k, 4096)
-            if n <= 0 or n % 128 or rot < 32:
-                raise ValueError(f"Unsupported Ling oQh v2 expert dimensions: {path}")
-            isign = (k // rot, rot // 32)
-            if path.endswith(".down_proj"):
-                isign = (experts, *isign)
-            for suffix, dtype, shape in (
-                ("tq_words", mx.uint32, (experts, n, words)),
-                ("tq_rscale", mx.float32, (experts, n)),
-                ("tq_isign", mx.uint32, isign),
-                ("tq_osign", mx.uint32, (experts, n // 128, 4)),
-            ):
-                key = f"{path}.{suffix}"
-                expected.add(key)
-                tensor = weights.get(key)
-                if tensor is None or tensor.dtype != dtype or tensor.shape != shape:
-                    raise ValueError(
-                        f"Invalid Ling oQh v2 tensor {key}: expected {dtype} {shape}"
-                    )
-                if suffix == "tq_rscale" and not mx.all(
-                    mx.isfinite(tensor) & (tensor >= 0)
-                ).item():
-                    raise ValueError(
-                        f"Invalid Ling oQh v2 tensor {key}: "
-                        "row scales must be finite and nonnegative"
-                    )
-        unexpected = sorted(
-            key
-            for key in weights
-            if (".tq_" in key and key not in expected) or ".oqh_" in key
-        )
-        if unexpected:
-            raise ValueError(f"Unexpected Ling oQh v2 tensor {unexpected[0]}")
-
     def sanitize(self, weights):
-        if self._trellis_config is not None:
-            self._validate_trellis_weights(weights)
-        elif any(".tq_" in key for key in weights):
-            raise ValueError("Ling trellis weights require oQh format version 2")
         weights = self.model.visual.sanitize(weights)
         weights = {
             re.sub(r"^linear_proj\.(\d+)\.", r"linear_proj.layers.\1.", k): v
