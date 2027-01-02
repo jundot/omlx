@@ -1942,6 +1942,17 @@ def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
     return value
 
 
+@contextlib.contextmanager
+def _media_rejections_as_invalid_request():
+    try:
+        yield
+    except ValueError as exc:
+        # mlx-vlm: prepare_inputs re-raises every processor exception as ValueError.
+        if not isinstance(exc.__context__, (ValueError, type(None))):
+            raise
+        raise InvalidRequestError(str(exc), field="messages") from exc
+
+
 class VLMBatchedEngine(BaseEngine):
     """
     VLM engine with continuous batching, tiered KV cache, and boundary snapshots.
@@ -4664,6 +4675,8 @@ class VLMBatchedEngine(BaseEngine):
         """
         from mlx_vlm.utils import load_audio as _load_audio
         from mlx_vlm.utils import prepare_inputs
+
+        prepare_inputs = _media_rejections_as_invalid_request()(prepare_inputs)
 
         num_images = len(images)
         num_audios = len(audio) if audio else 0

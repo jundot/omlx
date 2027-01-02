@@ -229,6 +229,8 @@ final class ModelSettingsScreenVM {
     var deepseekV41EngramSsdOffload: Bool = false
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
+    var hy4EngramSsdOffload: Bool = false
+    var hy4EngramSsdOffloadSupported: Bool = false
     var skipVisionEncoder: Bool = false
     var deepseekV41CedPrefillEnabled: Bool = false
     // Prefill Accelerator: per model, outside profiles, saved on change.
@@ -496,12 +498,13 @@ final class ModelSettingsScreenVM {
 
     var isDeepseekV41: Bool { normalizedConfigModelType == "deepseek_v41" }
 
-    /// One SSD N-gram Offload switch serves Qwen4 PLE and DeepSeek V4.1
-    /// Engram. Qwen4 is checked first, as in the web admin.
+    /// One SSD N-gram Offload switch serves Qwen4 PLE, DeepSeek V4.1 Engram
+    /// and Hy4 Engram. Qwen4 is checked first, as in the web admin.
     private var usesQwen4PleOffload: Bool { qwen4PleSsdOffloadSupported }
 
     var ssdNgramOffloadSupported: Bool {
         usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
+            || hy4EngramSsdOffloadSupported
     }
 
     var ssdNgramOffloadForced: Bool {
@@ -509,10 +512,15 @@ final class ModelSettingsScreenVM {
     }
 
     var ssdNgramOffload: Bool {
-        get { usesQwen4PleOffload ? qwen4PleSsdOffload : deepseekV41EngramSsdOffload }
+        get {
+            if usesQwen4PleOffload { return qwen4PleSsdOffload }
+            return hy4EngramSsdOffloadSupported ? hy4EngramSsdOffload : deepseekV41EngramSsdOffload
+        }
         set {
             if usesQwen4PleOffload {
                 qwen4PleSsdOffload = newValue
+            } else if hy4EngramSsdOffloadSupported {
+                hy4EngramSsdOffload = newValue
             } else {
                 deepseekV41EngramSsdOffload = newValue
             }
@@ -736,6 +744,8 @@ final class ModelSettingsScreenVM {
                     m.deepseekV41EngramSsdOffloadSupported ?? false
                 self.deepseekV41EngramSsdOffload = self.deepseekV41EngramSsdOffloadForced
                     || (s?.deepseekV41EngramSsdOffload ?? false)
+                self.hy4EngramSsdOffloadSupported = m.hy4EngramSsdOffloadSupported ?? false
+                self.hy4EngramSsdOffload = s?.hy4EngramSsdOffload ?? false
                 self.skipVisionEncoder = s?.skipVisionEncoder ?? false
                 // Unset means on; only a saved false is off.
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
@@ -920,6 +930,8 @@ final class ModelSettingsScreenVM {
             guard ssdNgramOffloadSupported, !ssdNgramOffloadForced else { return }
             if usesQwen4PleOffload {
                 patch.qwen4PleSsdOffload = qwen4PleSsdOffload
+            } else if hy4EngramSsdOffloadSupported {
+                patch.hy4EngramSsdOffload = hy4EngramSsdOffload
             } else {
                 patch.deepseekV41EngramSsdOffload = deepseekV41EngramSsdOffload
             }

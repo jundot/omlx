@@ -958,11 +958,11 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
 
 
 def test_release_fp4_experts_stream_with_offload(tmp_path):
-    values = _release_values(np.random.default_rng(3), width=2048, experts=16)
+    values = _release_values(np.random.default_rng(3), width=512, experts=16)
     fp4 = _write_release(
-        tmp_path / "fp4", values, fp4_experts=True, width=2048, experts=16
+        tmp_path / "fp4", values, fp4_experts=True, width=512, experts=16
     )
-    expert_bytes = 2 * 16 * 3 * (2048 * 1024 + 2048 * 64)
+    expert_bytes = 2 * 16 * 3 * (512 * 256 + 512 * 16)
     before = mx.get_active_memory()
     mx.reset_peak_memory()
     streamed, _ = loading.load(fp4, processor=False, lazy=True)

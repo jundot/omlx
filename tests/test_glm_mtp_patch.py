@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the GLM-5.2 (glm_moe_dsa) native MTP patch."""
 
+import importlib
 import sys
 
 import mlx.core as mx
 import mlx.utils as mu
+import mlx_lm.models
 import pytest
 from test_glm_moe_dsa_patch import _glm_generate_patch_installed
 
@@ -610,3 +612,11 @@ class TestSmallLRouting:
             assert idx is not None and idx.shape[2] == L and prefix == 0
             diff = float(mx.abs(legacy - gathered).max())
             assert diff < 2e-5, f"L={L}: {diff}"
+
+
+def test_mtp_patch_skips_stock_glm_module(glm, monkeypatch):
+    monkeypatch.delitem(sys.modules, "mlx_lm.models.glm_moe_dsa")
+    monkeypatch.setattr(mlx_lm.models, "glm_moe_dsa", glm)
+    stock = importlib.import_module("mlx_lm.models.glm_moe_dsa")
+    assert stock is not glm
+    assert apply_mlx_lm_mtp_patch()

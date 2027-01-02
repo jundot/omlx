@@ -1335,6 +1335,22 @@ class ModelSettingsManager:
                 for model_id, settings in self._settings.items()
             }
 
+    def get_unloaded_alias_owners(self) -> Dict[str, str]:
+        """Map the aliases held by preserved unloaded records to their model IDs."""
+        with self._lock:
+            owners: Dict[str, str] = {}
+            for model_id, record in self._unloaded.items():
+                if model_id in self._settings:
+                    continue
+                aliases = [record.get("model_alias")]
+                additional = record.get("additional_aliases")
+                if isinstance(additional, list):
+                    aliases += additional
+                for alias in aliases:
+                    if isinstance(alias, str) and alias:
+                        owners.setdefault(alias, model_id)
+            return owners
+
     def get_model_id_for_alias(self, alias: str) -> Optional[str]:
         """Return the model ID that has ``alias`` as model or additional alias."""
         with self._lock:
