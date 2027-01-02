@@ -925,9 +925,12 @@ class GlobalSettingsRequest(BaseModel):
     sampling_max_context_window: int | None = None
     sampling_max_context_window_policy: int | None = Field(default=None, ge=1)
     sampling_max_tokens: int | None = Field(default=None, ge=1)
-    sampling_temperature: float | None = None
-    sampling_top_p: float | None = None
-    sampling_top_k: int | None = None
+    # Bounds mirror GlobalSettings.validate() (settings.py): the route applies
+    # sampling defaults to live server state before validate() runs, so values
+    # validate() would reject must fail here at the request boundary instead.
+    sampling_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    sampling_top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    sampling_top_k: int | None = Field(default=None, ge=0)
     sampling_repetition_penalty: float | None = Field(default=None, ge=0.0)
 
     # Claude Code settings
