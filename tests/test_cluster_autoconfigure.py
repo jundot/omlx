@@ -1437,7 +1437,85 @@ def test_both_ends_of_a_cabled_pair_get_the_device_on_the_same_cable():
         ]
     )
 
-    assert matrix.rows == ((None, "rdma_en3"), ("rdma_en2", None))
+    assert matrix.rows == (
+        (None, ("rdma_en3", "rdma_en4")),
+        (("rdma_en2", "rdma_en13"), None),
+    )
+
+
+def _two_cable_pair():
+    return [
+        _interfaces(
+            "127.0.0.1",
+            [("en4", "10.99.0.1", 30), ("en3", "10.99.2.1", 30)],
+            rdma={"en3", "en4"},
+        ),
+        _interfaces(
+            "studio.local",
+            [("en2", "10.99.0.2", 30), ("en13", "10.99.2.2", 30)],
+            rdma={"en2", "en13"},
+        ),
+    ]
+
+
+def test_every_cable_between_a_pair_becomes_one_aligned_rail():
+    from omlx.cluster.autoconfigure import build_rdma_matrix
+    from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+    from omlx.cluster.planner import PipelineAssignment
+
+    matrix = build_rdma_matrix(_two_cable_pair())
+
+    assert matrix.rows == (
+        (None, ("rdma_en3", "rdma_en4")),
+        (("rdma_en13", "rdma_en2"), None),
+    )
+    deployment = ClusterDeployment(
+        deployment_id="pair",
+        model="mlx-community/model-4bit",
+        backend="jaccl",
+        hosts=(
+            ClusterHost("large", "127.0.0.1", ("10.99.2.1",), matrix.rows[0]),
+            ClusterHost("small", "studio.local", ("10.99.2.2",), matrix.rows[1]),
+        ),
+        assignments=tuple(
+            PipelineAssignment(
+                node_id=node_id,
+                rank=rank,
+                start_layer=rank * 4,
+                end_layer=rank * 4 + 4,
+                layer_weight_bytes=8 * GIB,
+                fixed_weight_bytes=2 * GIB,
+                reserve_bytes=8 * GIB,
+                capacity_bytes=96 * GIB,
+            )
+            for rank, node_id in enumerate(("large", "small"))
+        ),
+        plan_hash="a" * 64,
+    )
+    hosts = deployment.hostfile_dict()["hosts"]
+    assert [host["rdma"] for host in hosts] == [
+        [None, ["rdma_en3", "rdma_en4"]],
+        [["rdma_en13", "rdma_en2"], None],
+    ]
+
+
+def test_a_cable_that_does_not_answer_is_left_out_of_the_rails():
+    from omlx.cluster.autoconfigure import build_rdma_matrix
+
+    asked = []
+
+    def verify(link):
+        asked.append((link.source.interface, link.peer.interface))
+        return False, "the peer did not answer on 10.99.0.2."
+
+    matrix = build_rdma_matrix(_two_cable_pair(), verify)
+
+    assert asked == [("en4", "en2")]
+    assert matrix.rows == ((None, "rdma_en3"), ("rdma_en13", None))
+    assert matrix.warnings == (
+        "Not using en4 on 127.0.0.1 and en2 on studio.local for RDMA: "
+        "the peer did not answer on 10.99.0.2.",
+    )
 
 
 def test_a_mac_without_rdma_is_named_so_the_fallback_to_ring_is_explainable():
