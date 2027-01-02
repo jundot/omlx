@@ -244,6 +244,10 @@ class MessagesRequest(BaseModel):
     output_config: OutputConfig | None = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: dict[str, Any] | None = None
+    # Claude Code auto mode asks the server to review the tool uses in the
+    # response (anthropic-beta: dangerous-tool-use-2026-09-03). Each entry
+    # names a safeguard type, e.g. {"type": "dangerous_tool_use", ...}.
+    safeguards: list[dict[str, Any]] | None = None
 
 
 # =============================================================================
@@ -294,6 +298,9 @@ class MessagesResponse(BaseModel):
     stop_reason: Literal["end_turn", "max_tokens", "stop_sequence", "tool_use"] | None = None
     stop_sequence: str | None = None
     usage: AnthropicUsage = Field(default_factory=AnthropicUsage)
+    # Server-side auto mode review verdicts, keyed by tool use id. Present
+    # only when the request carried a `safeguards` field.
+    safeguard_results: list[dict[str, Any]] | None = None
 
 
 # =============================================================================
