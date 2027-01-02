@@ -2492,6 +2492,7 @@ class EnginePool:
                 context,
                 target.kv_format_for(settings.splash_kv_format),
                 target.binary.version,
+                getattr(model_settings, "skip_vision_encoder", False),
             )
 
         context = self._splash_sizing_context(entry, model_settings, target)
@@ -2697,6 +2698,7 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
+        language_only = getattr(model_settings, "skip_vision_encoder", False)
         splash_decides = (
             target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
         )
@@ -2710,6 +2712,7 @@ class EnginePool:
                 requested_context,
                 kv_format,
                 target.binary.version,
+                language_only,
             )
         ):
             # The budget cannot hold the explicit limit (the room under the
@@ -2757,6 +2760,7 @@ class EnginePool:
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
                 exact_cached_states=integrations.splash_exact_cached_states,
+                language_only=language_only,
                 lora_adapter=lora_adapter,
             ),
         )

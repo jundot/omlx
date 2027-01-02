@@ -808,6 +808,16 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         let summary = vm.summary(for: .acceleration)
         vm.externalEngine = "splash"
         XCTAssertNotEqual(vm.summary(for: .acceleration), summary)
+
+        vm.turboquantKvEnabled = true
+        vm.skipVisionEncoder = true
+        XCTAssertTrue(vm.isUnused(.memory))
+        vm.model?.externalEngines = [
+            ExternalEngineOption(id: "splash", label: "Splash", compatible: true,
+                                 reason: nil, visionEncoderBytes: 300)
+        ]
+        XCTAssertFalse(vm.isUnused(.memory))
+        XCTAssertEqual(vm.enabledFeatures(on: .memory).count, 1)
     }
 
     func testSavingEmptyAliasAndModelTypeSendsExplicitClears() async {
