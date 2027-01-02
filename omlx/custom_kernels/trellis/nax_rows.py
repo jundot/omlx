@@ -20,7 +20,6 @@ from . import codes, gemv
 ROWS = 16
 _STAGE_BYTES = 8 * 128 * 16
 _TG_BYTES = 32768 - 256
-_TARGET_TGS = 192
 
 ROT_FULL = r"""
     constexpr int KR = 512;
@@ -392,7 +391,7 @@ def _rotate_kernel(small: bool):
 def nsplit_for(n: int, k: int, kr: int) -> int:
     """Balanced K-block split count targeting full GPU occupancy without excess scratch."""
     nblk, nblk_k = n // 128, k // kr
-    want = min(nblk_k, max(1, (_TARGET_TGS + nblk - 1) // nblk))
+    want = min(nblk_k, max(1, (gemv.TARGET_TGS + nblk - 1) // nblk))
     if want == 1 or nblk_k % want == 0:
         return want
     lo, hi = max(2, want - 1), min(nblk_k, want + 2)

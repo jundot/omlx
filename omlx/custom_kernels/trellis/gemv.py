@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Decode-time trellis matrix-vector kernels (1 to 4 input rows a pass).
+"""Decode-time trellis matrix-vector kernels.
 
-One launch computes ``y = osign * H128(s_row * unit * (q - centre) @ x~)``
-with ``x~ = H_rot(isign * x)``: every threadgroup rotates its slice of the
-input (Kronecker split of the Hadamard block), decodes 128 output rows x KR
+Compute ``y = osign * H128(s_row * unit * (q - centre) @ x~)``
+with ``x~ = H_rot(isign * x)``. Each threadgroup decodes 128 output rows x KR
 inputs of trellis words, and the last threadgroup of a row block to finish
 sums the K splits and applies the row scale, output Hadamard and signs.
-More rows run as passes of one launch, each with its own threadgroups.
+Passes of up to four rows rotate their inputs in the threadgroup. Wider
+passes share a separate rotation across output blocks with the same K split.
 """
 
 from __future__ import annotations
@@ -20,6 +20,20 @@ import mlx.nn as nn
 
 from ...patches import live_rows
 from . import codes
+
+ROTATION_SETUP = r"""
+    constexpr int T = 256;
+    constexpr int PPT = KR / 256;
+    constexpr int NSB = ROT / KR;
+    constexpr int M8 = KR / 8;
+    constexpr int MPT = (M8 + T - 1) / T;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const int k0 = split * KR;
+    const int rbase = (k0 / ROT) * ROT;
+    const int kh = (k0 - rbase) / KR;
+    threadgroup float xs[KR];
+"""
 
 ROTATE = r"""
     for (int mt = 0; mt < MT; ++mt) {
@@ -93,6 +107,20 @@ ROTATE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
+
+ROTATE_ONCE = (
+    r"""
+    constexpr int MT = 1, PASSES = 1, prow = 0;
+    const int tg = int(threadgroup_position_in_grid.x);
+    const int split = tg / PADDED;
+    const int row = min(tg % PADDED, RT - 1);
+    const device bfloat* x = input + size_t(row) * K;
+    device half* xh = xd + size_t(tg) * KR;
+    device float* xsum_t = xsd + tg;
+"""
+    + ROTATION_SETUP
+    + ROTATE
+)
 
 ROTATE_SMALL = r"""
     for (int mt = 0; mt < MT; ++mt) {
@@ -259,7 +287,6 @@ MAIN_M = (
 )
 
 SOURCE = r"""
-    constexpr int T = 256;
     constexpr int TR = 8;
     constexpr int ROWS = 128;
     constexpr int NSPLIT = K / KR;
@@ -267,18 +294,9 @@ SOURCE = r"""
     constexpr int MI = (KR + 511) / 512;
     constexpr int W4 = W / 4;
     constexpr int NB = W4 - 4;
-    constexpr int PPT = KR / 256;
-    constexpr int NSB = ROT / KR;
-    constexpr int M8 = KR / 8;
-    constexpr int MPT = (M8 + T - 1) / T;
     #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
-    threadgroup float xs[KR];
-    threadgroup half xh[MT * KR];
     threadgroup float zp[MT * ROWS];
-    threadgroup float xsum_t[MT];
 
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const int tg0 = int(threadgroup_position_in_grid.x);
     const int pass = PASSES > 1 ? tg0 / (N / ROWS * NSPLIT) : 0;
@@ -287,9 +305,7 @@ SOURCE = r"""
     device float* scratch = (device float*)(y + RT * N)
         + size_t(pass) * (NBLK4 + N / ROWS * NSPLIT * MT * ROWS);
     const int blk = tg / NSPLIT, split = tg % NSPLIT;
-    const int k0 = split * KR;
-    const int rbase = (k0 / ROT) * ROT;
-    const int kh = (k0 - rbase) / KR;
+SETUP
     const int tr = int(sg);
     const int R = blk * TR + tr;
     const device uint4* tbase = (const device uint4*)w + size_t(R) * (K / 16) * W4 + (k0 >> 9) * (W4 * 32) + lane;
@@ -363,6 +379,8 @@ DENSE_ROWS = r"""
 """
 
 MAX_ROWS = 4
+_WIDE_ROWS = 8
+TARGET_TGS = 192
 MAX_PASSES = 4
 _KERNELS: dict = {}
 
@@ -387,20 +405,51 @@ def replace_once(source: str, old: str, new: str) -> str:
     return source.replace(old, new)
 
 
-def passes(rows: int) -> int:
-    """How many passes of at most ``MAX_ROWS`` rows one launch runs for ``rows``
+def passes(rows: int, width: int = MAX_ROWS) -> int:
+    """How many passes of at most ``width`` rows one launch runs for ``rows``
     rows, or 0 for more rows than one launch takes."""
-    count = -(-rows // MAX_ROWS)
-    return count if count <= MAX_PASSES else 0
+    return -(-rows // width) if rows <= MAX_ROWS * MAX_PASSES else 0
+
+
+@functools.cache
+def _rotate_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_trellis_gemv_rotate",
+        input_names=["input", "signs"],
+        output_names=["xd", "xsd"],
+        source=ROTATE_ONCE,
+    )
 
 
 def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
     key = (code, rows, parts, small)
     if key not in _KERNELS:
         main = MAIN_1 if rows == 1 else MAIN_M
+        if rows > MAX_ROWS:
+            setup = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const int k0 = split * KR;
+    const int offset = (split * PASSES + pass) * MT;
+    const device half* xh = xd + offset * KR;
+    const auto xsum_t = xsd + offset;
+"""
+            rotate = ""
+            main = main.replace("threadgroup uint4", "device uint4")
+            inputs = ["w", "xd", "xsd", "signs", "rs"]
+        else:
+            setup = (
+                ROTATION_SETUP
+                + r"""
+    threadgroup half xh[MT * KR];
+    threadgroup float xsum_t[MT];
+"""
+            )
+            rotate = ROTATE_SMALL if small else ROTATE
+            inputs = ["w", "x", "signs", "rs"]
         source = (
-            SOURCE.replace("PREFETCH", PREFETCH)
-            .replace("ROTATE", ROTATE_SMALL if small else ROTATE)
+            SOURCE.replace("SETUP", setup)
+            .replace("PREFETCH", PREFETCH)
+            .replace("ROTATE", rotate)
             .replace("MAIN", main)
             .replace("CENTRE", codes.centre_literal(code))
         )
@@ -414,7 +463,7 @@ def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
             row="int(threadgroup_position_in_grid.x) / (N / 128 * (K / KR)) * MT",
             rows=live_rows.template_rows("RT"),
             name=f"omlx_trellis_gemv_{code}_m{rows}_p{parts}{'_s' if small else ''}",
-            input_names=["w", "x", "signs", "rs"],
+            input_names=inputs,
             output_names=["y"],
             header=codes.HELPERS + codes.group_fma(code, rows),
             source=source,
@@ -463,6 +512,7 @@ class DenseDecode:
             )
         self.code, self.n, self.k, self.rot_in = code, n, k, rot_in
         self.kr = k if k % 512 else min(2048 if k >= 8192 else 1024, rot_in)
+        self._wide = k % 512 == 0 and n // 128 * (k // self.kr) >= TARGET_TGS
         self.words, self.rs = words, rs
         self.signs = mx.concatenate([isign, osign])
         mx.eval(self.signs)
@@ -472,14 +522,33 @@ class DenseDecode:
     def __call__(self, x: mx.array) -> mx.array:
         return self._launch(x)[0]
 
-    def _plan(self, rows: int) -> tuple:
-        plan = self._plans.get(rows)
+    def _plan(self, rows: int, live: bool) -> tuple:
+        wide = rows > MAX_ROWS and self._wide and not live
+        key = (rows, wide)
+        plan = self._plans.get(key)
         if plan is None:
             nblk, nsplit = self.n // 128, self.k // self.kr
-            count = passes(rows)
+            count = passes(rows, _WIDE_ROWS if wide else MAX_ROWS)
             each = -(-rows // count)
+            rotation = None
+            if wide:
+                padded = count * each
+                rotation = dict(
+                    template=[
+                        ("K", self.k),
+                        ("KR", self.kr),
+                        ("ROT", self.rot_in),
+                        ("RT", rows),
+                        ("PADDED", padded),
+                    ],
+                    grid=(padded * nsplit * 256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(padded * self.k,), (padded * nsplit,)],
+                    output_dtypes=[mx.float16, mx.float32],
+                )
             floats = (nblk + 3) // 4 * 4 + nblk * nsplit * each * 128
-            plan = self._plans[rows] = (
+            plan = self._plans[key] = (
+                rotation,
                 _kernel(self.code, each, len(self.parts), self.rot_in < 512),
                 [
                     ("N", self.n),
@@ -502,15 +571,19 @@ class DenseDecode:
 
     def _launch(self, x: mx.array) -> list[mx.array]:
         rows = x.size // self.k
-        kernel, tmpl, grid, floats = self._plan(rows)
+        live = live_rows.active(rows)
+        rotation, kernel, tmpl, grid, floats = self._plan(rows, live)
+        inputs = (
+            _rotate_kernel()(inputs=[x, self.signs], **rotation) if rotation else [x]
+        )
         (out,) = kernel(
-            inputs=[self.words, x, self.signs, self.rs],
+            inputs=[self.words, *inputs, self.signs, self.rs],
             template=tmpl,
             grid=grid,
             threadgroup=(256, 1, 1),
             output_shapes=[(rows * self.n + 2 * floats,)],
             output_dtypes=[mx.bfloat16],
-            init_value=0 if floats or live_rows.active(rows) else None,
+            init_value=0 if floats or live else None,
         )
         lead = x.shape[:-1]
         return [
