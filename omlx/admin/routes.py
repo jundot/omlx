@@ -93,6 +93,7 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    QWEN4_MOE_MODEL_TYPES,
     InitialSettingsResult,
     ModelSettings,
     ModelSettingsManager,
@@ -2553,7 +2554,7 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
-    if model_type == "qwen4_moe":
+    if model_type in QWEN4_MOE_MODEL_TYPES:
         return ["off", "low", "high", "xhigh"]
     if model_type in ("mistral_large5", "nemochonk"):
         return ["low", "high", "max"]

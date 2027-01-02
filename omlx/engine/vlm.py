@@ -55,6 +55,7 @@ from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
 from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
+    QWEN4_MOE_MODEL_TYPES,
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
@@ -425,7 +426,7 @@ def _apply_qwen4_moe_reasoning_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
 ) -> None:
-    if model_type != "qwen4_moe":
+    if model_type not in QWEN4_MOE_MODEL_TYPES:
         return
     effort = template_kwargs.get("reasoning_effort")
     if not isinstance(effort, str):
@@ -1896,11 +1897,9 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
 
 
 _MEDIA_TOKEN = re.compile(r"\W.*(?:image|img|video|audio|vision).*\W", re.IGNORECASE)
-_KEEPS_LITERAL_MEDIA_TOKENS = INKLING2_MODEL_TYPES | {
-    "deepseek_v41",
-    "qwen4_moe",
-    "unlimited-ocr",
-}
+_KEEPS_LITERAL_MEDIA_TOKENS = (
+    INKLING2_MODEL_TYPES | QWEN4_MOE_MODEL_TYPES | {"deepseek_v41", "unlimited-ocr"}
+)
 
 
 def _literal_media_token_pattern(
@@ -2447,7 +2446,7 @@ class VLMBatchedEngine(BaseEngine):
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
-        if self.model_type == "qwen4_moe":
+        if self.model_type in QWEN4_MOE_MODEL_TYPES:
             install_segment_chat(self._processor)
 
         from ..models.vlm import restore_bonsai_quantized_modules

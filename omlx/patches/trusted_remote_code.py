@@ -39,6 +39,12 @@ TRUSTED_REMOTE_CODE = {
     "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05": (
         "Qwen/Qwen4-35B-A3B@42b50dc5/qwen4_detector.py"
     ),
+    "832bd0276d3c9bfc46d0c988553d5ceaeaa53c1fc2f51db75a5ea3c622a31a21": (
+        "Agnes-AI/Agnes-3.1-Flash@1dee682a/tokenization_agnes_moe.py"
+    ),
+    "f42b05e29a6c1ad5153113f0106a7aecdff0c29adacb59a1a1550042a5801d27": (
+        "Agnes-AI/Agnes-3.1-Flash@1dee682a/encoding_agnes_moe.py"
+    ),
     "50dde281b9913278cee68ba587398ebb500343447687f67e4ffe06df83098ec2": (
         "baidu/ERNIE-5.5-Flash-Preview@32b76b6a/tokenization_ernie.py"
     ),

@@ -148,7 +148,7 @@ def leading_thinking_only(tokenizer) -> bool:
     return isinstance(name, str) and (
         is_qwen3_model(name)
         or "qwen4" in name.lower()
-        or "agnes-3.1-pro" in name.lower()
+        or "agnes-3.1" in name.lower()
         or is_gemma4_model(name)
     )
 
