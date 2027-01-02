@@ -533,14 +533,14 @@ def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Ca
     )
     if candidate.cpu_threads is not None:
         settings.qwen35_ane_prefill_cpu_threads = candidate.cpu_threads
-    settings.qwen35_ane_prefill_dual_ane = bool(
-        getattr(base, "qwen35_ane_prefill_dual_ane", True)
-    )
     causal_active = bool(
         candidate.enabled
         and candidate.causal_pipeline
         and request.allow_causal_pipeline
         and not candidate.fused_down
+    )
+    settings.qwen35_ane_prefill_dual_ane = bool(
+        causal_active or getattr(base, "qwen35_ane_prefill_dual_ane", True)
     )
     settings.qwen35_ane_prefill_causal_pipeline = causal_active
     settings.qwen35_ane_prefill_attn_mlp_fraction = (
@@ -777,7 +777,12 @@ async def _measure_candidate(
     ]
     # Reject only a positive observation that compiled programs remained idle.
     # If profiling was unavailable, the result is unknown and stays eligible.
-    if candidate.enabled and any(o is False for o in observations) and not any(observations):
+    if (
+        candidate.enabled
+        and not pipeline
+        and any(o is False for o in observations)
+        and not any(observations)
+    ):
         operations = _observed_operations(traces)
         step = _prefill_step_size(engine)
         if any(operations.values()):
@@ -2180,6 +2185,27 @@ def _calibrate_components_sync(
     dual_ane = bool(getattr(base_settings, "qwen35_ane_prefill_dual_ane", True))
 
     model = _loaded_model(engine)
+    if (
+        patch.qwen4_text_model(model)
+        and run.request.allow_causal_pipeline
+        and fast.ane_fw_events_available()
+        and _causal_chunk_width_supported(engine, run.request.sequence_length)
+    ):
+        for slot in (_GATE_SLOT, _DOWN_SLOT, _GDN_SLOT):
+            _complete_phase(
+                run, slot, detail="Qwen4 has no split to calibrate", latency_ms=None
+            )
+        return _CalibrationChoice(
+            mlp_fraction=0.53,
+            cpu_fraction=0.0,
+            cpu_down_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=0.5,
+            cpu_enabled=False,
+            cpu_threads=0,
+            cpu_shared_resource=False,
+            causal_pipeline=True,
+        )
     modules = list(model.modules()) if hasattr(model, "modules") else []
     mlp = next((module for module in modules if patch._eligible_pair(module)), None)
     if mlp is None:
@@ -2832,7 +2858,9 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         )
         run.recommendation = {
             "enabled": bool(best["enabled"]),
-            "dual_ane": base_settings.qwen35_ane_prefill_dual_ane,
+            "dual_ane": bool(
+                best.get("causal_pipeline") or base_settings.qwen35_ane_prefill_dual_ane
+            ),
             "mlp_fraction": best["mlp_fraction"],
             "gdn_enabled": gdn_enabled,
             "gdn_fraction": gdn_fraction,

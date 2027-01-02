@@ -167,10 +167,10 @@ _ATTEND = LANE + """
             const int block = slot < blocks ? int(list[slot]) : slot < slots ? complete : 0;
             const int2 token = 2 * (c & 1) + int2(0, 1);
             const device uint4* k =
-                (const device uint4*)(key + ((size_t)block * RATIO + token.x) * 256);
+                (const device uint4*)(key + ((size_t)block * RATIO + token.x) * keys_strides[2]);
             s[g] = 0;
             UNROLL for (int i = 0; i < 4; i++) {
-                const uint4 even = k[i], odd = k[32 + i];
+                const uint4 even = k[i], odd = k[keys_strides[2] / 8 + i];
                 UNROLL for (int j = 0; j < 4; j++) {
                     const vec<W, 2> x = pair<T, W>(even[j]), y = pair<T, W>(odd[j]);
                     mma<W, W>(s[g], q[8 * i + 2 * j], vec<W, 2>(x.x, y.x));
@@ -197,7 +197,7 @@ _ATTEND = LANE + """
             const int slot = at + 2 * g + (r >> 2);
             const int block = slot < blocks ? int(list[slot]) : slot < slots ? complete : 0;
             const int token = min(block * RATIO + (r & 3), seen - 1);
-            const device uint4* v = (const device uint4*)(value + (size_t)token * 256);
+            const device uint4* v = (const device uint4*)(value + (size_t)token * values_strides[2]);
             UNROLL for (int i = 0; i < 8; i++) {
                 const uint4 word = v[i];
                 UNROLL for (int j = 0; j < 4; j++)

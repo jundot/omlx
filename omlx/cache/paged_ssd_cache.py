@@ -390,12 +390,11 @@ _NUMERICS_REVISIONS = {
     # and runs Mage-VL's norms and GELU in FP32.
     "mlx_vlm.models.phi4mm.vision": "mlx-vlm-36494b4",
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
-    # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
-    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
     "mlx_vlm.models.llama4.language": "chunked-kv-blocks-1",
+    "mlx_vlm.models.qwen4_exp.language": "qsa-kv-stride-1",
 }
 
 

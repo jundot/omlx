@@ -11183,6 +11183,42 @@
         }
       }
     },
+    "bench.throughput.upload.skipped.cluster" : {
+      "comment" : "Skipped-upload reason when the benchmarked model ran on a cluster of Macs",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster-Ergebnisse werden nicht eingereicht, weil die Rangliste jedes Ergebnis einem einzelnen Mac zuordnet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster results are not submitted because the leaderboard lists each result under a single Mac."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I risultati di un cluster non vengono inviati perché la classifica attribuisce ogni risultato a un singolo Mac."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Результаты кластера не отправляются, потому что рейтинг относит каждый результат к одному Mac."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "集群的结果不会提交，因为排行榜会将每条结果归入单台 Mac。"
+          }
+        }
+      }
+    },
     "bench.throughput.upload.skipped.custom_generation_length" : {
       "comment" : "Skipped-upload reason when the benchmark used a generation length other than 128 tokens",
       "extractionState" : "manual",
@@ -21590,6 +21626,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ 可以运行此模型。请在模型的高级设置中开启。"
+          }
+        }
+      }
+    },
+    "models.library.files" : {
+      "comment" : "Tooltip and context menu item that opens the model's Hugging Face file list, to review downloads and fetch more files",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Files…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файлы…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件…"
           }
         }
       }
@@ -38163,6 +38235,18 @@
             "value" : "Predefinito del modello"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル既定"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38173,6 +38257,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "模型默认"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
           }
         }
       }
@@ -38199,6 +38289,18 @@
             "value" : "%lld token"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld トークン"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38209,6 +38311,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld 个 Token"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
           }
         }
       }
