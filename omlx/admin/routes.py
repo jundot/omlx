@@ -481,7 +481,12 @@ class ModelSettingsRequest(BaseModel):
     model_type_override: str | None = None
     max_context_window: int | None = None
     max_tokens: int | None = Field(default=None, ge=1)
-    temperature: float | None = None
+    # Lower bound mirrors the inference API's own request validation
+    # (_SAMPLING_NUMBER_RANGES in omlx/server.py): a negative default would
+    # otherwise persist unvalidated and invert sampling for every request
+    # that omits temperature. No upper bound: requests may carry any
+    # positive temperature, so a default must not be stricter.
+    temperature: float | None = Field(default=None, ge=0.0)
     top_p: float | None = None
     top_k: int | None = None
     repetition_penalty: float | None = Field(default=None, ge=0)
