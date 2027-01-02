@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -55,6 +56,8 @@ struct RouteReads {
   std::vector<Slab> layout;
   std::vector<int> experts, positions, free;
   std::vector<float> scores;
+  std::vector<uint8_t> hot;
+  std::vector<float> slow_bias;
   float decay;
   int hits = 0, misses = 0, error = 0;
   bool invalid_routes = false;
@@ -84,6 +87,7 @@ struct RouteReads {
       for (auto& score : scores) score *= decay;
     }
 
+    std::vector<uint8_t> is_hot = hot;
     std::vector<Slab> reads;
     reads.reserve(missing.size() * layout.size());
     for (int e : missing) {
@@ -93,14 +97,28 @@ struct RouteReads {
         free.pop_back();
       } else {
         slot = -1;
-        for (size_t s = 0; s < experts.size(); ++s) {
-          int old = experts[s];
-          if (!protected_ids[old] &&
-              (slot < 0 || scores[old] < scores[experts[slot]]))
-            slot = s;
+        if (!is_hot.empty()) {
+          for (size_t s = 0; s < experts.size(); ++s) {
+            int old = experts[s];
+            if (!protected_ids[old] && !is_hot[s] &&
+                (slot < 0 || scores[old] < scores[experts[slot]]))
+              slot = s;
+          }
+        }
+        if (slot < 0) {
+          auto eviction_score = [&](int id) {
+            return slow_bias.empty() ? scores[id] : scores[id] + slow_bias[id];
+          };
+          for (size_t s = 0; s < experts.size(); ++s) {
+            int old = experts[s];
+            if (!protected_ids[old] &&
+                (slot < 0 || eviction_score(old) < eviction_score(experts[slot])))
+              slot = s;
+          }
         }
         positions[experts[slot]] = -1;
       }
+      if (!is_hot.empty()) is_hot[slot] = 0;
       experts[slot] = e;
       positions[e] = slot;
       for (const auto& p : layout)
@@ -154,12 +172,17 @@ struct LoadRoutes : mx::Primitive {
 nb::object load_routes(const array& indices, const nb::list& tables,
                        const std::vector<std::tuple<int, off_t, size_t>>& plans,
                        std::vector<int> experts, std::vector<int> free,
-                       const nb::bytes& scores, float decay) {
+                       const nb::bytes& scores, float decay,
+                       const nb::bytes& hot, const nb::bytes& slow_bias) {
   const size_t count = scores.size() / sizeof(float);
+  const size_t hot_size = hot.is_valid() ? hot.size() : 0;
+  const size_t slow_size = slow_bias.is_valid() ? slow_bias.size() : 0;
   if ((indices.dtype() != mx::uint32 && indices.dtype() != mx::int32) ||
       experts.empty() || !count ||
       scores.size() % sizeof(float) || count > std::numeric_limits<int>::max() ||
-      plans.empty() || plans.size() != nb::len(tables))
+      plans.empty() || plans.size() != nb::len(tables) ||
+      (hot_size && hot_size != experts.size()) ||
+      (slow_size && slow_size != scores.size()))
     throw std::invalid_argument("Invalid expert read layout");
   auto r = std::make_shared<RouteReads>();
   r->positions.resize(count, -1);
@@ -195,6 +218,14 @@ nb::object load_routes(const array& indices, const nb::list& tables,
   r->decay = decay;
   r->scores.resize(count);
   std::memcpy(r->scores.data(), scores.c_str(), scores.size());
+  if (hot_size) {
+    r->hot.resize(hot_size);
+    std::memcpy(r->hot.data(), hot.c_str(), hot_size);
+  }
+  if (slow_size) {
+    r->slow_bias.resize(count);
+    std::memcpy(r->slow_bias.data(), slow_bias.c_str(), slow_size);
+  }
   r->experts = std::move(experts);
   r->free = std::move(free);
   array slots(indices.shape(), mx::int32, std::make_shared<LoadRoutes>(r), r->inputs);
@@ -312,7 +343,11 @@ struct Pool {
 
 void register_bindings(nb::module_& parent) {
   auto m = parent.def_submodule("moe_staging", "Bounded expert read buffers");
-  m.def("load_routes", &load_routes);
+  m.def("load_routes", &load_routes,
+        nb::arg("indices"), nb::arg("tables"), nb::arg("plans"),
+        nb::arg("experts"), nb::arg("free"), nb::arg("scores"),
+        nb::arg("decay"), nb::arg("hot") = nb::bytes("", 0),
+        nb::arg("slow_bias") = nb::bytes("", 0));
   nb::class_<Lease>(m, "Lease");
   nb::class_<Pool>(m, "Pool")
       .def(nb::init<const std::vector<size_t>&>())
