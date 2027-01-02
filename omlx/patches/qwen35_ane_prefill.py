@@ -28,6 +28,7 @@ from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 
 from omlx.patches import qwen35_packed_linear
+from omlx.patches.mlx_lm_mtp import prompt_priming
 from omlx.utils import hardware, proc_memory
 
 logger = logging.getLogger(__name__)
@@ -3501,15 +3502,13 @@ def _wrap_text_model_class(cls: type) -> None:
         if (
             wraps_vlm_mtp_prime
             and not is_lm
-            and inputs_embeds is None
             and cache is not None
+            and prompt_priming.is_prompt_input(inputs_embeds, cache)
         ):
             host_ref = getattr(self, "_omlx_mtp_prime_host", None)
             host = host_ref() if host_ref is not None else None
             if host is not None:
                 try:
-                    from .mlx_lm_mtp import prompt_priming
-
                     prompt_priming.maybe_capture(host, inputs, result, cache)
                 except Exception:
                     logger.debug(

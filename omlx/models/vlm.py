@@ -28,6 +28,7 @@ import numpy as np
 from mlx_vlm.models.cache import RotatingKVCache
 
 from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from ..patches.mlx_lm_mtp import prompt_priming
 
 logger = logging.getLogger(__name__)
 
@@ -648,6 +649,9 @@ class VLMModelAdapter(nn.Module):
         if self.model_type == "deepseek_v41":
             kwargs["_ced_prefill"] = True
             kwargs["next_prefill_tokens"] = next_prefill_tokens
+        if kwargs.get("inputs_embeds") is not None:
+            with prompt_priming.embedded_prefill(cache):
+                return self(input_ids, cache=cache, **kwargs)
         return self(input_ids, cache=cache, **kwargs)
 
     def __call__(
