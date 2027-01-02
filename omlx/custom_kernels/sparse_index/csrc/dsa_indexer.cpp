@@ -85,7 +85,8 @@ class DSAIndexerScoresPrimitive : public Primitive {
       bool skip_causal_future_store,
       int causal_q_offset,
       int mask_ratio,
-      int mask_q_offset)
+      int mask_q_offset,
+      bool fp32_scores)
       : Primitive(stream),
         causal_(causal),
         weights_lh_(weights_lh),
@@ -93,7 +94,8 @@ class DSAIndexerScoresPrimitive : public Primitive {
         skip_causal_future_store_(skip_causal_future_store),
         causal_q_offset_(causal_q_offset),
         mask_ratio_(mask_ratio),
-        mask_q_offset_(mask_q_offset) {}
+        mask_q_offset_(mask_q_offset),
+        fp32_scores_(fp32_scores) {}
 
   static bool unsupported(
       const array& q,
@@ -213,6 +215,7 @@ class DSAIndexerScoresPrimitive : public Primitive {
         base_name,
         "steel_dsa_indexer_score_",
         type_to_name(q),
+        (fp32_scores_ ? "_f32" : ""),
         "_bm",
         bm,
         "_bn",
@@ -264,7 +267,8 @@ class DSAIndexerScoresPrimitive : public Primitive {
         skip_causal_future_store_ == rhs.skip_causal_future_store_ &&
         causal_q_offset_ == rhs.causal_q_offset_ &&
         mask_ratio_ == rhs.mask_ratio_ &&
-        mask_q_offset_ == rhs.mask_q_offset_;
+        mask_q_offset_ == rhs.mask_q_offset_ &&
+        fp32_scores_ == rhs.fp32_scores_;
   }
   auto state() const {
     return std::make_tuple(
@@ -274,7 +278,8 @@ class DSAIndexerScoresPrimitive : public Primitive {
         skip_causal_future_store_,
         causal_q_offset_,
         mask_ratio_,
-        mask_q_offset_);
+        mask_q_offset_,
+        fp32_scores_);
   }
 
  private:
@@ -285,6 +290,7 @@ class DSAIndexerScoresPrimitive : public Primitive {
   int causal_q_offset_;
   int mask_ratio_;
   int mask_q_offset_;
+  bool fp32_scores_;
 };
 
 class QSAIndexerScoresPrimitive : public Primitive {
@@ -991,10 +997,9 @@ class DSADecodeScoresPrimitive : public Primitive {
     if (q.ndim() != 4 || k.ndim() != 4 || w.ndim() != 2) {
       return true;
     }
-    // q [B,32,1,128] contiguous; k [B,1,S,128] with contiguous rows only
-    // (capacity-backed slices allowed); rows must stay 16B-aligned for the
-    // vec4 loads: row stride % 8 elements == 0.
-    if (q.shape(1) != 32 || q.shape(2) != 1 || q.shape(3) != 128) {
+    // Metal: vec4 loads need 16-byte aligned rows (row stride % 8 == 0).
+    const int heads = q.shape(1);
+    if ((heads != 16 && heads != 32) || q.shape(2) != 1 || q.shape(3) != 128) {
       return true;
     }
     if (k.shape(0) != q.shape(0) || k.shape(1) != 1 || k.shape(3) != 128) {
@@ -1003,7 +1008,7 @@ class DSADecodeScoresPrimitive : public Primitive {
     if (k.strides(3) != 1 || (k.strides(2) % 8) != 0) {
       return true;
     }
-    if (w.shape(0) != q.shape(0) || w.shape(1) != 32) {
+    if (w.shape(0) != q.shape(0) || w.shape(1) != heads) {
       return true;
     }
     return k.shape(2) < 1024;
@@ -1039,7 +1044,9 @@ class DSADecodeScoresPrimitive : public Primitive {
         "dsa_decode_scores_",
         type_to_name(q),
         fp32_scores_ ? "_of32" : "_osame",
-        "_h32_d128_t",
+        "_h",
+        q.shape(1),
+        "_d128_t",
         threads);
 
     OMLXDSADecodeParamsHost params{
@@ -1139,6 +1146,7 @@ array dsa_indexer_scores(
     int causal_q_offset,
     int mask_ratio,
     int mask_q_offset,
+    bool fp32_scores,
     StreamOrDevice s) {
   if (queries.ndim() != 4 || keys.ndim() != 4 ||
       (weights.ndim() != 3 && weights.ndim() != 4)) {
@@ -1220,7 +1228,7 @@ array dsa_indexer_scores(
   Shape out_shape{q.shape(0), 1, q.shape(2), k.shape(2)};
   return array(
       std::move(out_shape),
-      final_type,
+      fp32_scores ? float32 : final_type,
       std::make_shared<DSAIndexerScoresPrimitive>(
           stream,
           causal,
@@ -1229,7 +1237,8 @@ array dsa_indexer_scores(
           skip_causal_future_store,
           causal_q_offset,
           mask_ratio,
-          mask_q_offset),
+          mask_q_offset,
+          fp32_scores),
       std::move(inputs));
 }
 

@@ -88,7 +88,11 @@ from omlx.model_settings import (
     is_qwen4_exp_model_type,
 )
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
-from omlx.patches.bailing_moe_v3_vl import apply_ling_vl_patch, with_nextn_default
+from omlx.patches.bailing_moe_v3_vl import (
+    apply_ling_vl_patch,
+    ling_dspark_weights,
+    with_nextn_default,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1090,7 +1094,14 @@ def _is_audio_tensor(name: str) -> bool:
 def _is_moe_router(path: str) -> bool:
     """Detect MoE router/gate layers (distinct from gate_proj)."""
     if path.endswith(
-        ("mlp.gate", ".router", ".router.layer", ".v_router", ".router.proj")
+        (
+            "mlp.gate",
+            "mlp.gate.gate_proj",
+            ".router",
+            ".router.layer",
+            ".v_router",
+            ".router.proj",
+        )
     ):
         return True
     if path.endswith(".gate") and "gate_proj" not in path:
@@ -2107,7 +2118,7 @@ def keeps_bundled_draft(source: str | Path, text_only: bool = False) -> bool:
     """True when the output carries a bundled DSpark draft the runtime can use."""
     if bundled_inkling2_dspark_path(source) is not None:
         return True
-    return not text_only and minimax_dspark.bundled_dspark_path(source) is not None
+    return not text_only and _bundled_dspark_dir(source) is not None
 
 
 def resolve_output_name(
@@ -5579,13 +5590,21 @@ def _copy_model_sidecars(
                 _copy_sidecar_tree(codec, output / name)
 
 
+def _bundled_dspark_dir(source: str | Path) -> Path | None:
+    draft = minimax_dspark.bundled_dspark_path(source)
+    if draft is None and (Path(source) / minimax_dspark.DSPARK_DIRNAME).is_dir():
+        weights = ling_dspark_weights(source, source_config(source))
+        draft = weights and weights.parent
+    return draft
+
+
 def _copy_bundled_drafts(source: Path, output: Path) -> None:
     """Copy a bundled speculative draft checkpoint next to the output.
 
     MiniMax M3.1 ships its DSpark draft in ``dspark/``. The draft stays in its
     source precision: it is small and only affects draft acceptance.
     """
-    draft = minimax_dspark.bundled_dspark_path(source)
+    draft = _bundled_dspark_dir(source)
     if draft is not None:
         _copy_sidecar_tree(draft, output / draft.name)
 
@@ -6597,7 +6616,9 @@ def _source_imatrix_signature(
         in _NEMOTRON_H_MODEL_TYPES
     ):
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
-    elif model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE):
+    elif config.get("model_type") == LING_VL_MODEL_TYPE:
+        signature["layer_walk"] = "ling_vl_untied_lm_head_v2"
+    elif model_type == "bailing_hybrid":
         signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
     elif str(config.get("model_type", "")).lower() == "muse_glimmer":
         signature["layer_walk"] = "muse_glimmer_lm_head_v1"
@@ -8350,6 +8371,10 @@ def quantize_oq_streaming(
         for path in moved:
             del oqh_plan[path], oqh_codes["tensors"][path]
             config["_oq_boost_map"][path] = top
+        scheme = oqh_targets.scheme_for(config)
+        config["_oq_non_quantizable"].update(
+            p for p in named_shapes if scheme.keeps_source(p, oqh_codes["tensors"])
+        )
         logger.info(f"oQ{oq_level:g}: oQh {len(moved)} targets move to 8-bit")
         for name, group in oqh_codes["groups"].items():
             logger.info(
@@ -10347,7 +10372,9 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type == "dory2":
+    if model_type == "dory2" or (
+        model_type == LING_VL_MODEL_TYPE and not hasattr(model, "mtp")
+    ):
         return _collect_untied_lm_head_imatrix(
             model.model, hidden, collector, "lm_head"
         )
@@ -11461,8 +11488,9 @@ def _refine_qwen4_exp_final(mixer, head, hidden_states, writer, stats) -> None:
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     """Streamed counterpart of _collect_untied_lm_head_imatrix."""
     plan = _streamed_source_plan(source, config)
-    norm_key = "language_model.model.norm.weight"
-    head_key = "language_model.lm_head.weight"
+    base = _stream_text_layer_prefix(config).removesuffix("model.layers.")
+    norm_key = f"{base}model.norm.weight"
+    head_key = f"{base}lm_head.weight"
     if head_key not in plan or norm_key not in plan:
         return 0
     collapse = None
@@ -11486,7 +11514,7 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
             h = hidden.mean(axis=2)
         else:
             h = hidden
-        collector.collect_dense("language_model.lm_head", head, norm(h))
+        collector.collect_dense(f"{base}lm_head", head, norm(h))
     del norm, head, head_weight, norm_weight, collapse
     mx.clear_cache()
     return 1 if len(collector.entries) > before else 0
@@ -11937,6 +11965,7 @@ def _collect_imatrix_streaming(
             is_qwen4_exp
             or is_glm5_next
             or is_hy_v4
+            or (_is_ling_stream(config) and not collect_mtp)
             or _stream_source_model_type(config) in ("flint", "muse_glimmer")
         ):
             if is_qwen4_exp:

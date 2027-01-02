@@ -944,6 +944,12 @@ def test_ane_bank_memory_headroom_ok_math(monkeypatch):
     monkeypatch.setattr(proc_memory, "get_phys_footprint", lambda: int(34 * gib))
     assert ane_patch._ane_bank_memory_headroom_ok() is False  # ~70.8% >= 70%
 
+    monkeypatch.setattr(hardware, "get_total_memory_bytes", lambda: 192 * gib)
+    monkeypatch.setattr(proc_memory, "get_phys_footprint", lambda: 142 * gib)
+    assert ane_patch._ane_bank_memory_headroom_ok() is True
+    monkeypatch.setattr(proc_memory, "get_phys_footprint", lambda: 168 * gib)
+    assert ane_patch._ane_bank_memory_headroom_ok() is False
+
     # total==0 (measurement unavailable): default to allowing the attempt.
     monkeypatch.setattr(hardware, "get_total_memory_bytes", lambda: 0)
     assert ane_patch._ane_bank_memory_headroom_ok() is True

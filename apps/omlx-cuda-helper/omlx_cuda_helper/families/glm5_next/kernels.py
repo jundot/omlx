@@ -16,7 +16,7 @@ from ... import oqh
 from ..qwen4_exp import kernels as expert_kernels
 from . import sources
 
-logger = logging.getLogger("omlx_cuda_helper.glm5_next")
+logger = logging.getLogger(__name__)
 
 _FAILED: set[str] = set()
 _KERNELS: dict[str, Any] = {}
@@ -62,7 +62,7 @@ def _differs(got: mx.array, want: mx.array) -> float:
 
 def reject(name: str, why: str) -> None:
     _FAILED.add(name)
-    logger.warning("GLM-5.3 %s kernel %s; the MLX op chain runs instead", name, why)
+    logger.warning("The %s kernel %s; the MLX op chain runs instead", name, why)
 
 
 def verify(name: str, run, want: mx.array, bound: float) -> None:
@@ -240,41 +240,42 @@ def moe_sum(down: mx.array, inverse: mx.array, weights: mx.array) -> mx.array:
     ]
 
 
-def _oqh_routed(moe, x: mx.array, experts: mx.array, weights: mx.array):
-    """``moe_routed`` of oQh banks on the expert kernel of 2 to 5 bit codes.
-
-    The activation stays float32 until it is rotated for down, as on the host.
-    """
+def _pair_routed(moe, x: mx.array, experts: mx.array, weights: mx.array):
     down = moe.down.bank()
+    rotated = moe.gate.rotation is not None
     width, inner = x.shape[-1], moe.down.weight.shape[-1] * 32 // down[3]["bits"]
     if (
-        not _on("moe oqh")
+        not _on("moe pair")
         or x.dtype != mx.bfloat16
         or x.shape[0] != 1
-        or not expert_kernels.expert_gemm_fits(moe.oqh_pair, width, True)
-        or not expert_kernels.expert_gemm_fits(down, inner, True)
+        or not expert_kernels.expert_gemm_fits(moe.pair, width, rotated)
+        or not expert_kernels.expert_gemm_fits(down, inner, rotated)
     ):
         return None
     order, ids, inverse = moe_order(experts)
     k = experts.shape[-1]
-    rows = oqh.rotate(x[0], *moe.gate.rotation)
+    rows, act = x[0], 1
+    if rotated:
+        rows = oqh.rotate(rows, *moe.gate.rotation)
+        act = 2 if moe.limit is None else 3
     offsets = expert_kernels.expert_offsets(ids, moe.down.weight.shape[0])
-    act = expert_kernels.expert_gemm(
+    hidden = expert_kernels.expert_gemm(
         rows,
-        moe.oqh_pair,
+        moe.pair,
         offsets,
         (order // k).astype(mx.uint32),
-        act=2 if moe.limit is None else 3,
+        act=act,
         limit=moe.limit,
     )
-    hidden = oqh.rotate(act, *moe.down.rotation, dtype=x.dtype)
+    if rotated:
+        hidden = oqh.rotate(hidden, *moe.down.rotation, dtype=x.dtype)
     return moe_sum(expert_kernels.expert_gemm(hidden, down, offsets), inverse, weights)
 
 
 def moe_routed(moe, x: mx.array, experts: mx.array, weights: mx.array):
     """Weighted sum of each token's routed experts, [1, L, out], or None."""
-    if moe.oqh_pair is not None:
-        return _oqh_routed(moe, x, experts, weights)
+    if moe.pair is not None:
+        return _pair_routed(moe, x, experts, weights)
     act = moe_activation(moe, x, experts)
     if act is None:
         return None
@@ -445,8 +446,8 @@ def kda_norm_gate(kda, out: mx.array, gate: mx.array):
     ]
 
 
-def window_scores(q, pool, weights, position: int, kpool: int) -> mx.array:
-    """Index scores [rows, windows] in bf16, masked windows at -1e30."""
+def window_scores(q, pool, weights, position: int, kpool: int, dtype) -> mx.array:
+    """Index scores [rows, windows] in ``dtype``, masked windows at -1e30."""
     rows, windows = q.shape[0], pool.shape[0]
     tiles = -(-windows // 64)
     return _kernel(
@@ -457,21 +458,21 @@ def window_scores(q, pool, weights, position: int, kpool: int) -> mx.array:
         header=sources.borrowed("TensorFold", "index_header.cu"),
     )(
         inputs=[q, weights, pool, mx.array([position], dtype=mx.int32)],
-        template=[("KP", kpool), ("LOOP", _SCORE_LOOP)],
+        template=[("KP", kpool), ("LOOP", _SCORE_LOOP), ("T", dtype)],
         grid=(256 * -(-rows // 8), -(-tiles // _SCORE_LOOP), 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, windows)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )[
         0
     ]
 
 
 def top_windows(scores: mx.array, count: int) -> mx.array:
-    """The ``count`` best windows of each row of bf16 scores, [rows, count]."""
+    """The ``count`` best windows of each row of scores, [rows, count]."""
     return _kernel("glm5_top_windows", ["scores"], ["out"], sources.TOP_WINDOWS)(
         inputs=[scores],
-        template=[("COUNT", count)],
+        template=[("COUNT", count), ("T", scores.dtype)],
         grid=(256 * scores.shape[0], 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(scores.shape[0], count)],
@@ -479,11 +480,12 @@ def top_windows(scores: mx.array, count: int) -> mx.array:
     )[0]
 
 
-def select_windows(q, pool, weights, position: int, kpool: int, count: int):
+def select_windows(q, pool, weights, position: int, kpool: int, count: int, dtype):
     """Windows [rows, count] the indexer keeps for each query, or None.
 
     ``q`` [rows, heads, 128], ``weights`` [rows, heads] and ``pool``
-    [windows, 128] are bf16; ``position`` is the position of the first query.
+    [windows, 128] are bf16 and the scores round to ``dtype``; ``position`` is
+    the position of the first query.
     """
     if (
         not _on("index")
@@ -496,11 +498,11 @@ def select_windows(q, pool, weights, position: int, kpool: int, count: int):
     ):
         return None
     rows = q.shape[0]
-    step = max(8, _SCORE_BYTES // (2 * pool.shape[0]) // 8 * 8)
+    step = max(8, _SCORE_BYTES // (dtype.size * pool.shape[0]) // 8 * 8)
     picked = []
     for a in range(0, rows, step):
         scores = window_scores(
-            q[a : a + step], pool, weights[a : a + step], position + a, kpool
+            q[a : a + step], pool, weights[a : a + step], position + a, kpool, dtype
         )
         picked.append(top_windows(scores, count))
     return picked[0] if len(picked) == 1 else mx.concatenate(picked, axis=0)
@@ -509,30 +511,32 @@ def select_windows(q, pool, weights, position: int, kpool: int, count: int):
 def sparse_attention(q_latent, kv, tokens, scale: float):
     """Latent attention [1, 64, rows, 512] over each row's keys, or None.
 
-    ``q_latent`` [1, 64, rows, 512] and ``kv`` [1, 1, positions, 512] are
-    bf16; ``tokens`` [rows, width] names the keys of each row, -1 for none.
+    ``q_latent`` [1, 64, rows, D] and ``kv`` [1, 1, positions, D] are bf16, and
+    the first 512 columns of ``kv`` are the values; ``tokens`` [rows, width]
+    names the keys of each row, -1 for none.
     """
+    size = kv.shape[3]
     if (
         not _on("attention")
         or q_latent.dtype != mx.bfloat16
         or kv.dtype != mx.bfloat16
         or q_latent.shape[:2] != (1, 64)
-        or q_latent.shape[3] != 512
-        or kv.shape[3] != 512
+        or q_latent.shape[3] != size
+        or size not in (512, 576)
     ):
         return None
     rows, width = tokens.shape
     tiles = -(-width // 32)
     return _kernel(
-        f"glm5_sparse_attention_{width}",
+        f"glm5_sparse_attention_{size}_{width}",
         ["q", "kv", "tok", "scale"],
         ["out"],
         sources.SPARSE_ATTENTION,
         header=sources.FRAGMENTS,
-        shared_memory=32 * 512 * 2 + 256 * 16 * 4 + tiles * 32 * 4,
+        shared_memory=32 * size * 2 + 256 * 16 * 4 + tiles * 32 * 4,
     )(
         inputs=[q_latent[0], kv[0, 0], tokens, mx.array([scale], dtype=mx.float32)],
-        template=[("W", width)],
+        template=[("W", width), ("D", size)],
         grid=(256 * rows, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(64, rows, 512)],

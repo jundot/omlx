@@ -9,6 +9,8 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 # mlx-vlm: these processors render chat templates with unsandboxed jinja2.
 _PROCESSORS = {
     "phi3_v": ("mlx_vlm.models.phi3_v.processing_phi3_v", "Phi3VProcessor"),
+    "phi3-v": ("mlx_vlm.models.phi3_v.processing_phi3_v", "Phi3VProcessor"),
+    "phi3v": ("mlx_vlm.models.phi3_v.processing_phi3_v", "Phi3VProcessor"),
     "kimi_vl": ("mlx_vlm.models.kimi_vl.processing_kimi_vl", "KimiVLProcessor"),
     "ernie4_5_moe_vl": (
         "mlx_vlm.models.ernie4_5_moe_vl.processing_ernie4_5_moe_vl",
@@ -26,6 +28,8 @@ _ENVIRONMENT = ImmutableSandboxedEnvironment(extensions=["jinja2.ext.loopcontrol
 
 def apply_chat_template_sandbox_patch(model_type: str | None) -> bool:
     """Render this model type's chat templates sandboxed, as transformers does."""
+    # mlx-vlm: processors are looked up by the lower-cased model_type.
+    model_type = (model_type or "").lower()
     if model_type not in _PROCESSORS:
         return False
     module_name, class_name = _PROCESSORS[model_type]

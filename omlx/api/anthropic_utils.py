@@ -73,6 +73,9 @@ def _decode_document_block(block_dict: dict[str, Any]) -> str:
     data = source.get("data", "")
     title = block_dict.get("title", "")
 
+    if media_type == "text/plain" and data == "":
+        return f"[Document: {title or 'untitled'} (empty)]"
+
     if media_type == "text/plain" and data:
         try:
             if source.get("type") == "text":
@@ -875,6 +878,10 @@ def _extract_tool_result_content(
             if isinstance(item, dict):
                 if item.get("type") == "text":
                     text_parts.append(item.get("text", ""))
+                elif item.get("type") == "document" and isinstance(
+                    item.get("source"), dict
+                ):
+                    text_parts.append(_decode_document_block(item))
             elif isinstance(item, str):
                 text_parts.append(item)
         result_text = "\n".join(text_parts)

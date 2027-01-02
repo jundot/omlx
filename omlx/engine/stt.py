@@ -26,6 +26,7 @@ import numpy as np
 
 from ..engine_core import get_mlx_executor
 from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
+from ..patches.trusted_remote_code import remote_code_trust
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -707,7 +708,7 @@ class STTEngine(BaseNonStreamingEngine):
     for mlx-audio backends that expose ``generate(..., stream=True)``.
     """
 
-    def __init__(self, model_name: str, **kwargs):
+    def __init__(self, model_name: str, trust_remote_code: bool = False, **kwargs):
         """
         Initialize the STT engine.
 
@@ -717,6 +718,7 @@ class STTEngine(BaseNonStreamingEngine):
         """
         super().__init__()
         self._model_name = model_name
+        self._trust_remote_code = trust_remote_code
         self._model = None
         self._kwargs = kwargs
         self._realtime_active = False
@@ -749,6 +751,7 @@ class STTEngine(BaseNonStreamingEngine):
 
         model_name = self._model_name
 
+        @remote_code_trust(self._trust_remote_code)
         def _load_sync():
             ensure_qwen3_asr_audio_quantization()
             # load_model returns a single nn.Module, not a tuple

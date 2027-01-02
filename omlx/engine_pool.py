@@ -21,7 +21,9 @@ import logging
 import time
 import traceback
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -66,6 +68,7 @@ from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
+    EnginePoolError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -94,12 +97,18 @@ from .model_settings import (
     dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    glimmer_int8_attention_on,
     is_qwen4_exp_model_type,
     lora_adapter_conflict,
     specprefill_draft,
     validate_ane_prefill,
 )
 from .oqh.format import is_oqh_checkpoint
+from .patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
+from .patches.bailing_moe_v3_vl import (
+    ling_dspark_resident_bytes,
+    ling_dspark_weights,
+)
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -156,6 +165,10 @@ def _touch_gpu() -> None:
 # Stop keep-warm ticks after this long without requests, so an idle laptop
 # with a resident model still lets the GPU reach its idle power state.
 _GPU_KEEP_WARM_IDLE_WINDOW_S = 300.0
+
+client_disconnect_waiter: ContextVar[
+    tuple[asyncio.Task | None, Callable[[], Awaitable[None]]] | None
+] = ContextVar("client_disconnect_waiter", default=None)
 
 # Claude Desktop tier alias slots. When ``ClaudeCodeSettings.desktop_enabled``
 # is set, oMLX exposes these slot IDs as derived (non-persisted) model IDs
@@ -523,6 +536,7 @@ class EnginePool:
         self._failed_load_reclaim_tasks: set[asyncio.Task[None]] = set()
         self._failed_load_reclaim_task: asyncio.Task[None] | None = None
         self._shutting_down = False
+        self._request_hold: tuple[asyncio.Task | None, asyncio.Event] | None = None
         # Last logged forced-offload state per (model_id, kind).
         self._offload_warn_state: dict[tuple[str, str], bool] = {}
         # Idle GPU keep-warm ticker (see _touch_gpu). Configured by the server
@@ -816,6 +830,15 @@ class EnginePool:
             if draft is not None:
                 # BF16 draft weights plus the folded [vocab, rank] Markov head.
                 extra += draft.stat().st_size + 201024 * 256 * 2
+        elif (
+            getattr(runtime_settings, "mtp_enabled", False)
+            and entry.config_model_type == LING_VL_MODEL_TYPE
+            and entry.engine_type == "vlm"
+        ):
+            config = json.loads((Path(entry.model_path) / "config.json").read_text())
+            draft = ling_dspark_weights(entry.model_path, config)
+            if draft is not None:
+                extra += ling_dspark_resident_bytes(draft)
         elif (
             getattr(runtime_settings, "mtp_enabled", False)
             and entry.config_model_type == "ernie5_5_moe"
@@ -1474,6 +1497,8 @@ class EnginePool:
         add("a8_prefill_enabled", oq_a8_active)
         if oq_a8_active:
             add("a8_prefill_min_tokens", data.get("a8_prefill_min_tokens", 128))
+            if entry is not None and entry.config_model_type == "muse_glimmer":
+                add("glimmer_int8_attention", glimmer_int8_attention_on(data))
 
         ane_active = bool(data.get("qwen35_ane_prefill_enabled", False))
         model_type = entry.config_model_type if entry else None
@@ -2479,6 +2504,7 @@ class EnginePool:
                 context,
                 target.kv_format_for(settings.splash_kv_format),
                 target.binary.version,
+                getattr(model_settings, "skip_vision_encoder", False),
             )
 
         context = self._splash_sizing_context(entry, model_settings, target)
@@ -2684,6 +2710,7 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
+        language_only = getattr(model_settings, "skip_vision_encoder", False)
         splash_decides = (
             target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
         )
@@ -2697,6 +2724,7 @@ class EnginePool:
                 requested_context,
                 kv_format,
                 target.binary.version,
+                language_only,
             )
         ):
             # The budget cannot hold the explicit limit (the room under the
@@ -2744,6 +2772,7 @@ class EnginePool:
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
                 exact_cached_states=integrations.splash_exact_cached_states,
+                language_only=language_only,
                 lora_adapter=lora_adapter,
             ),
         )
@@ -3046,6 +3075,70 @@ class EnginePool:
             return True
         return bool(await reachable())
 
+    async def hold_requests(self) -> None:
+        """Make other tasks wait in get_engine() and let running requests finish.
+
+        Call release_held_requests() afterwards, also when this call fails or
+        is cancelled.
+
+        Raises:
+            EnginePoolError: If the pool shuts down while waiting
+        """
+        self._request_hold = (asyncio.current_task(), asyncio.Event())
+        while True:
+            async with self._lock:
+                busy = any(
+                    entry.is_loading or not self._entry_is_quiescent(entry)
+                    for entry in self._entries.values()
+                )
+            if self._shutting_down:
+                raise EnginePoolError("The server is shutting down")
+            if not busy:
+                return
+            await asyncio.sleep(0.1)
+
+    def release_held_requests(self) -> None:
+        """Let the requests stopped by hold_requests() continue."""
+        if self._request_hold is None:
+            return
+        _, released = self._request_hold
+        self._request_hold = None
+        released.set()
+
+    async def _wait_while_held(self, model_id: str) -> None:
+        while self._request_hold is not None:
+            owner, released = self._request_hold
+            if owner is asyncio.current_task():
+                return
+            if model_id not in self._entries:
+                raise ModelNotFoundError(model_id, list(self._entries.keys()))
+            request_task, wait_for_disconnect = client_disconnect_waiter.get() or (
+                None,
+                None,
+            )
+            if request_task is not asyncio.current_task():
+                await released.wait()
+            else:
+                release = asyncio.create_task(released.wait())
+                disconnect = asyncio.create_task(wait_for_disconnect())
+                try:
+                    done, _ = await asyncio.wait(
+                        (release, disconnect), return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    release.cancel()
+                    disconnect.cancel()
+                if disconnect in done:
+                    raise ModelLoadingError(
+                        model_id,
+                        f"Model '{model_id}' was not loaded: the client disconnected",
+                    )
+            if self._shutting_down:
+                raise ModelLoadingError(
+                    model_id,
+                    f"Model '{model_id}' was not loaded: the server is shutting down",
+                )
+
     def _acquire_loaded_engine(
         self, model_id, force_lm, lease, runtime_settings, reload_failed=False
     ):
@@ -3138,6 +3231,7 @@ class EnginePool:
             force_lm = False
         reload_failed = await self._reloadable_failed_engine(model_id)
         await self._check_splash_launcher(model_id, runtime_settings)
+        await self._wait_while_held(model_id)
         ready = self._acquire_loaded_engine(
             model_id, force_lm, _lease, runtime_settings, reload_failed
         )
@@ -4838,13 +4932,17 @@ class EnginePool:
                         lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
-                    engine = STTEngine(model_name=entry.model_path)
+                    engine = STTEngine(
+                        model_name=entry.model_path,
+                        trust_remote_code=trc,
+                    )
                 elif entry.engine_type == "audio_tts":
                     engine = TTSEngine(model_name=entry.model_path)
                 elif entry.engine_type == "audio_sts":
                     engine = STSEngine(
                         model_name=entry.model_path,
                         config_model_type=entry.config_model_type,
+                        trust_remote_code=trc,
                     )
                 else:
                     engine = BatchedEngine(
@@ -5306,6 +5404,7 @@ class EnginePool:
     async def shutdown(self) -> None:
         """Shutdown all engines gracefully."""
         self._shutting_down = True
+        self.release_held_requests()
         await self._stop_gpu_keep_warm()
         reclaim_tasks = tuple(self._failed_load_reclaim_tasks)
         for task in reclaim_tasks:

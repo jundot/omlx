@@ -56,7 +56,7 @@ def _is_our_method(cls: Any, attr: str, marker: str) -> bool:
 def apply() -> bool:
     """Apply the GLM MTP model-side patches when the base patch is active."""
     glm = sys.modules.get("mlx_lm.models.glm_moe_dsa")
-    if glm is None or not hasattr(glm, "Model"):
+    if not getattr(glm, "_OMLX_GLM_DSA_OPTIMIZED", False):
         logger.debug(
             "glm_moe_dsa module not registered; skipping MTP patch (this is "
             "expected for non-GLM models)"

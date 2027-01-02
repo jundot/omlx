@@ -59,6 +59,7 @@ TRELLIS_VERSION = 2
 TRELLIS_HUB_TAG = "oqh-trellis"
 TRELLIS_TYPES = frozenset(
     {
+        "bailing_moe_v3_vl",
         "flint",
         "qwen3_5",
         "qwen3_5_moe",

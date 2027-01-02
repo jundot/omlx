@@ -17,7 +17,12 @@ from ..model_discovery import is_inkling2_release_config
 from ..model_settings import is_qwen4_exp_model_type
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
 from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
-from ..patches.bailing_moe_v3_vl import with_nextn_default
+from ..patches.bailing_moe_v3_vl import (
+    LING_DSPARK_BLOCK,
+    is_ling_dspark_target,
+    ling_dspark_weights,
+    with_nextn_default,
+)
 from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantization
@@ -618,7 +623,9 @@ def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
 def _config_model_type(model_path: str | Path) -> str | None:
     """The checkpoint's declared ``model_type``, or None when unreadable."""
     try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
+        config = json.loads(
+            (Path(model_path) / "config.json").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return None
     value = config.get("model_type") if isinstance(config, dict) else None
@@ -676,6 +683,11 @@ def maybe_apply_pre_load_patches(
       ``VLMBatchedEngine``, so no separate ``vision_config`` gate is needed.
     Safe to call repeatedly; the patches are idempotent.
     """
+    if for_vlm:
+        model_type = _config_model_type(model_name)
+        if apply_chat_template_sandbox_patch(model_type):
+            logger.info("Sandboxed %s chat template rendering", model_type)
+
     from ..model_settings import validate_moe_expert_offload
     from ..oqh.loading import install_load_hook, require_native
 
@@ -797,9 +809,6 @@ def maybe_apply_pre_load_patches(
                 )
 
     model_type = config.get("model_type")
-    if for_vlm and apply_chat_template_sandbox_patch(model_type):
-        logger.info("Sandboxed %s chat template rendering", model_type)
-
     if for_vlm and model_type == "minicpm5_moe":
         apply_minicpm5_moe_patch()
     if for_vlm and (
@@ -1121,19 +1130,21 @@ def maybe_apply_pre_load_patches(
     dflash_batched = dflash_batched_supported(
         model_type, "vlm" if for_vlm else "batched"
     ) and dflash_batched_requested(model_settings, model_name)
-    minimax_dspark = None
+    bundled_draft = None
+    if for_vlm and getattr(model_settings, "mtp_enabled", False):
+        bundled_draft = ling_dspark_weights(model_name, config)
     if for_vlm and (
         model_type in minimax_m3_types or text_model_type in minimax_m3_types
     ):
         from ..patches.minimax_m3_dspark import bundled_dspark_path
 
-        minimax_dspark = bundled_dspark_path(model_name)
+        bundled_draft = bundled_dspark_path(model_name)
     if model_type in inkling2_types:
         from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 
         # Inkling 2 bundles its DSpark draft as mtp.safetensors.
-        minimax_dspark = bundled_inkling2_dspark_path(model_name)
-    if _is_mtp_compatible(config, model_type) or dflash_batched or minimax_dspark:
+        bundled_draft = bundled_inkling2_dspark_path(model_name)
+    if _is_mtp_compatible(config, model_type) or dflash_batched or bundled_draft:
         mtp_enabled = bool(
             model_settings is not None and getattr(model_settings, "mtp_enabled", False)
         )
@@ -1193,10 +1204,12 @@ def maybe_apply_pre_load_patches(
                 # DSpark drafts a whole dspark_block_size block per cycle.
                 block = (text_config or config).get("dspark_block_size")
                 set_mtp_depth(int(block) if block else 3)
+            elif is_ling_dspark_target(config):
+                set_mtp_depth(LING_DSPARK_BLOCK)
             else:
                 set_mtp_depth(3)
             if mtp_enabled:
-                if minimax_dspark is not None:
+                if bundled_draft is not None:
                     backend = "bundled DSpark"
                 elif _has_dspark_heads(config):
                     backend = "embedded DSpark"
@@ -1617,7 +1630,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
     checkpoints (gemma4 and gemma4_unified, VLM path only). The model also has
     to declare MTP heads in the config; otherwise the patch is a no-op.
     """
-    if not _has_mtp_heads(config):
+    if is_ling_dspark_target(config) or not _has_mtp_heads(config):
         return False
     if not model_type:
         return False
@@ -1655,6 +1668,8 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
     if str(quantization.get("quant_method") or "").lower() == "paroquant":
         return False
     model_type = config.get("model_type")
+    if is_ling_dspark_target(config):
+        return ling_dspark_weights(model_path, config) is not None
     if model_type in INKLING2_MODEL_TYPES:
         from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 

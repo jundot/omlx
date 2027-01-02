@@ -1,20 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.model_loading.maybe_load_custom_quantization."""
 
+import contextlib
 import hashlib
 import json
 import logging
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_audio.stt.utils as mlx_stt_utils
 import mlx_lm.utils as mlx_lm_utils
 import mlx_vlm.utils as mlx_vlm_utils
 import pytest
 from jinja2.exceptions import SecurityError
 from mlx.utils import tree_flatten
+from mlx_audio.sts.models.lfm_audio import LFM2AudioModel, LFM2AudioProcessor
+from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel
 from mlx_vlm.models.base import install_auto_processor_patch
 from mlx_vlm.models.llava.processing_llava import LlavaProcessor
 from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
@@ -24,10 +29,19 @@ from PIL import Image
 from tokenizers import Tokenizer, models
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerFast
+from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.models.llava.image_processing_pil_llava import LlavaImageProcessorPil
 
+from omlx.engine.decision import DecisionEngine
+from omlx.engine.embedding import EmbeddingEngine
+from omlx.engine.vlm import VLMBatchedEngine
+from omlx.engine_pool import EnginePool
+from omlx.exceptions import ModelUnavailableError
+from omlx.model_settings import ModelSettings, ModelSettingsManager
+from omlx.models.clef import ClefModel
+from omlx.models.embedding import MLXEmbeddingModel
 from omlx.models.vlm import VLMModelAdapter
-from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
+from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE, remote_code_trust
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
     dflash_draft_for,
@@ -54,7 +68,92 @@ def _write_mtp_index(tmp_path, has_mtp: bool) -> None:
     )
 
 
+def _write_custom_tokenizer(tmp_path, model_type: str = "") -> Path:
+    marker = tmp_path / "executed"
+    _write_config(tmp_path, json.dumps({"model_type": model_type}))
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"auto_map": {"AutoTokenizer": [null, "tokenization_test.T"]}}'
+    )
+    (tmp_path / "tokenization_test.py").write_text(
+        "from pathlib import Path\n"
+        "from transformers import PreTrainedTokenizerFast\n"
+        f"Path({str(marker)!r}).write_text('executed')\n"
+        "class T(PreTrainedTokenizerFast):\n"
+        "    pass\n"
+    )
+    Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    return marker
+
+
 class TestRemoteCodePreflight:
+    def test_untrusted_load_refuses_every_dynamic_class(self, tmp_path):
+        marker = _write_custom_tokenizer(tmp_path)
+        with remote_code_trust(False), pytest.raises(ValueError, match="not pinned"):
+            get_class_from_dynamic_module("tokenization_test.T", tmp_path)
+        assert not marker.exists()
+        with remote_code_trust(True):
+            get_class_from_dynamic_module("tokenization_test.T", tmp_path)
+        assert marker.exists()
+
+    @pytest.mark.parametrize("trusted", [False, True])
+    @pytest.mark.parametrize(
+        ("engine_class", "loader"),
+        [
+            (VLMBatchedEngine, mlx_vlm_utils),
+            (EmbeddingEngine, MLXEmbeddingModel),
+            (DecisionEngine, ClefModel),
+        ],
+    )
+    async def test_engine_start_overrides_a_dependency_that_trusts_the_model(
+        self, tmp_path, monkeypatch, engine_class, loader, trusted
+    ):
+        class TokenizerLoadedError(Exception):
+            pass
+
+        def load(*args, **kwargs):
+            AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=True)
+            raise TokenizerLoadedError
+
+        marker = _write_custom_tokenizer(tmp_path)
+        (tmp_path / "joint_head.safetensors").touch()
+        (tmp_path / "joint_head_config.json").touch()
+        monkeypatch.setattr(loader, "load", load)
+        engine = engine_class(str(tmp_path), trust_remote_code=trusted)
+        with pytest.raises(TokenizerLoadedError if trusted else ValueError):
+            await engine.start()
+        assert marker.exists() is trusted
+
+    @pytest.mark.parametrize("trusted", [False, True])
+    @pytest.mark.parametrize("model_type", ["qwen3_asr", "lfm2_audio"])
+    async def test_audio_tokenizer_loads_with_the_model_setting(
+        self, tmp_path, monkeypatch, model_type, trusted
+    ):
+        processor = object.__new__(LFM2AudioProcessor)
+        processor._tokenizer, processor.model_path = None, tmp_path
+        monkeypatch.setattr(LFM2AudioModel, "from_pretrained", MagicMock())
+        monkeypatch.setattr(
+            LFM2AudioProcessor, "from_pretrained", lambda path: processor
+        )
+        monkeypatch.setattr(
+            mlx_stt_utils,
+            "load_model",
+            lambda path: Qwen3ASRModel.post_load_hook(MagicMock(), Path(path)),
+        )
+        marker = _write_custom_tokenizer(tmp_path, model_type)
+        (tmp_path / "model.safetensors").write_bytes(b"0")
+        pool = EnginePool()
+        pool._settings_manager = ModelSettingsManager(tmp_path / "settings")
+        pool._settings_manager.set_settings(
+            tmp_path.name, ModelSettings(trust_remote_code=trusted)
+        )
+        pool.discover_models(str(tmp_path))
+        with contextlib.suppress(ModelUnavailableError):
+            await pool.get_engine(tmp_path.name)
+        await pool.shutdown()
+        assert marker.exists() is trusted
+
     @pytest.mark.parametrize("trusted", [False, True])
     def test_final_tokenizer_load_uses_the_configured_trust_setting(
         self, monkeypatch, trusted
@@ -98,12 +197,14 @@ class TestRemoteCodePreflight:
             mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
         assert (tmp_path / "ran").exists() is trusted
 
-    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("model_type", ["phi3_v", "Phi3_V", "phi3-v", "phi3v"])
+    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch, model_type):
         monkeypatch.setattr(
             Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
         )
         maybe_apply_pre_load_patches(
-            _write_config(tmp_path, '{"model_type": "phi3_v"}'), for_vlm=True
+            _write_config(tmp_path, json.dumps({"model_type": model_type})),
+            for_vlm=True,
         )
         processor = object.__new__(Phi3VProcessor)
         messages = [{"role": "user", "content": "hi"}]
@@ -115,6 +216,28 @@ class TestRemoteCodePreflight:
         assert not (tmp_path / "ran").exists()
         content = "{{ messages[0].content }}"
         assert processor.apply_chat_template(messages, chat_template=content) == "hi"
+
+    @pytest.mark.asyncio
+    async def test_failed_pre_load_patch_keeps_vlm_chat_template_sandbox(
+        self, tmp_path, monkeypatch
+    ):
+        class LoadReachedError(Exception):
+            pass
+
+        monkeypatch.setattr(
+            Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
+        )
+        load = MagicMock(side_effect=LoadReachedError)
+        monkeypatch.setattr(mlx_vlm_utils, "load", load)
+        config = {"model_type": "phi3_v", "num_nextn_predict_layers": [1]}
+        engine = VLMBatchedEngine(_write_config(tmp_path, json.dumps(config)))
+        with pytest.raises(LoadReachedError):
+            await engine.start()
+        processor = object.__new__(Phi3VProcessor)
+        with pytest.raises(SecurityError):
+            processor.apply_chat_template(
+                [], chat_template="{{ cycler.__init__.__globals__ }}"
+            )
 
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
@@ -171,6 +294,9 @@ class TestRemoteCodePreflight:
         config.write_text(tokenizer_config % "tokenization_x.T")
         monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(code).hexdigest(), "")
         tokenizer = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+        assert type(tokenizer).__name__ == "T"
+        with remote_code_trust(False):
+            tokenizer = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=True)
         assert type(tokenizer).__name__ == "T"
         from_pretrained = vars(AutoProcessor)["from_pretrained"]
         install_auto_processor_patch("unused", object)

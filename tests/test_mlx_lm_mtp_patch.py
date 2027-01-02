@@ -9166,6 +9166,15 @@ def test_reading_sizer_leaves_shared_and_copied_blocks_alone():
         assert state.drafts.shape[0] == 4 and sizer.seen == []
 
 
+def test_a_losing_streak_gets_its_plain_steps_from_a_reading_sizer():
+    sizer = _RecordingSizer(3)
+    state = _reading_state([0.9] * 5, depth_sizer=sizer)
+    state.controller = SimpleNamespace(cur=0, exit_streak=16, EXIT_STREAK=16)
+    assert bg._next_draft_depth(state) == 0
+    assert not bg._read_block_depth(state, sizer, None)
+    assert sizer.seen == []
+
+
 def test_a_lone_request_with_a_reading_sizer_drafts_its_full_depth():
     state = _reading_state([0.9] * 5)
     state.controller = SimpleNamespace(cur=2)

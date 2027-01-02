@@ -859,6 +859,7 @@ def _make_patched_muse_attention(
             cache=cache,
             scale=self.scale,
             mask=mask,
+            int8=self.glimmer_int8_prefill,
             sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)

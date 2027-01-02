@@ -101,7 +101,7 @@ A discovery still succeeds when its initial model settings cannot be saved: the 
 
 | Endpoint | Description |
 |---|---|
-| `POST /admin/api/bench/start`, `GET .../{bench_id}/results`, `POST .../{bench_id}/cancel` | Throughput benchmark; a start while one runs is queued (`"status": "queued"`) |
+| `POST /admin/api/bench/start`, `GET .../{bench_id}/results`, `POST .../{bench_id}/cancel` | Throughput benchmark; a start while one runs is queued (`"status": "queued"`). Other requests wait until the run is over, `"hold_other_requests": false` turns this off |
 | `GET /admin/api/bench/active`, `DELETE /admin/api/bench/queue/{queue_id}` | Active run plus waiting queue; remove one queued request by its id |
 | `GET /admin/api/bench/{bench_id}/stream` | Server-sent events for the same run |
 | `/admin/api/bench/context/...` | Long-context benchmark, same pattern |

@@ -50,9 +50,11 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "qwen4_moe",
     "inkling2_loop",
     "mistral_large5",
+    "bailing_moe_v3_vl",
 )
 
-QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe", "agnes_pro"})
+QWEN4_MOE_MODEL_TYPES = frozenset({"qwen4_moe", "agnes_moe"})
+QWEN4_EXP_MODEL_TYPES = QWEN4_MOE_MODEL_TYPES | {"qwen4_exp", "agnes_pro"}
 LINEAR_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "agnes_delta_attention"})
 
 
@@ -292,6 +294,16 @@ def specprefill_draft(settings: Any) -> str | None:
     return _setting(settings, "specprefill_draft_model") or None
 
 
+def glimmer_int8_attention_on(settings: object) -> bool:
+    """A8 prefill reaches Glimmer attention only on the local BF16 path."""
+    return (
+        a8_prefill_on(settings)
+        and not _setting(settings, "activation_fp16_enabled")
+        and not _setting(settings, "turboquant_kv_enabled")
+        and not _setting(settings, "prefill_helper_node_id")
+    )
+
+
 def a8_prefill_on(settings: Any) -> bool:
     """A8 prefill only when it was saved on: it changes numerics."""
     return bool(_setting(settings, "a8_prefill_enabled"))
@@ -475,7 +487,8 @@ class ModelSettings:
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
             on the A16 path), shared expert and dense projections except the
             sparse-attention indexer. Muse Glimmer covers its affine GS64
-            dense attention and MLP projections; the LM head stays on A16.
+            dense attention and MLP projections; the LM head stays on A16. Its
+            global attention also runs in INT8 after 32,768 prompt tokens.
             Mistral Large 5 covers its affine GS64 dense projections (except
             the router gate, decay/beta and sparse-attention indexer) and the
             routed-expert up projection (MXFP4 or affine GS64); the down
@@ -1334,6 +1347,22 @@ class ModelSettingsManager:
                 model_id: ModelSettings.from_dict(settings.to_dict())
                 for model_id, settings in self._settings.items()
             }
+
+    def get_unloaded_alias_owners(self) -> Dict[str, str]:
+        """Map the aliases held by preserved unloaded records to their model IDs."""
+        with self._lock:
+            owners: Dict[str, str] = {}
+            for model_id, record in self._unloaded.items():
+                if model_id in self._settings:
+                    continue
+                aliases = [record.get("model_alias")]
+                additional = record.get("additional_aliases")
+                if isinstance(additional, list):
+                    aliases += additional
+                for alias in aliases:
+                    if isinstance(alias, str) and alias:
+                        owners.setdefault(alias, model_id)
+            return owners
 
     def get_model_id_for_alias(self, alias: str) -> Optional[str]:
         """Return the model ID that has ``alias`` as model or additional alias."""

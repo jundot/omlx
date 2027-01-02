@@ -3046,6 +3046,7 @@ class TestGgufDiscovery:
         )
         assert name == "unsloth/Q-UD-Q4_K_M"
         assert model.estimated_size == 4000 + 500
+        assert model.text_only_size == 4000
         assert models["Q-BF16"].estimated_size == 18000 + 500
         folder = Path(model.model_path)
         assert folder.parent == gguf_root

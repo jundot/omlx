@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import struct
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -8,19 +9,32 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.cache import KVCache
 from mlx_lm.utils import load_model
 from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+from mlx_vlm.utils import process_inputs
 
+from omlx.custom_kernels.attention import fast as attention_fast
+from omlx.custom_kernels.sparse_index import fast as sparse_fast
 from omlx.models.vlm import VLMModelAdapter
+from omlx import oq
 from omlx.oq import quantize_oq_streaming
+from omlx.patches.bailing_hybrid import csa
 from omlx.patches.bailing_moe_v3_vl import vlm
-from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
+from omlx.patches.bailing_moe_v3_vl.model import (
+    Model,
+    ModelArgs,
+    bailing_hybrid,
+    text_model_args,
+)
 from omlx.patches.bailing_moe_v3_vl.vlm import Processor
 from omlx.patches.mlx_lm_mtp import prompt_priming, set_mtp_active
+from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.utils.model_loading import (
     lightning_mtp_supported,
     maybe_apply_pre_load_patches,
 )
+from tests.test_bailing_hybrid_dspark import _draft_weights
 from tests.test_bailing_hybrid_patch import _checkpoint_weights, _minimal_config
 
 IMAGE, VISION_START, VISION_END = 120, 121, 122
@@ -56,6 +70,376 @@ def _config():
         "vision_config": vision,
         "image_token_id": IMAGE,
     }
+
+
+def _ling33_config():
+    config = _config()
+    config["video_token_id"] = 123
+    config["text_config"].update(
+        layer_group_size=[1, 1, 1, 0],
+        router_dtype="fp32",
+        use_interleaved_frame_timestamp=True,
+        num_nextn_predict_layers=0,
+        q_lora_rank=16,
+        index_compress_ratio=4,
+        index_topk=8,
+        index_n_heads=2,
+        index_head_dim=16,
+        index_weighted_pooling=True,
+        index_k_norm_type="LayerNorm",
+        index_k_norm_eps=1e-6,
+        indexer_rope_interleave=True,
+        gated_attention_proj_granularity_type="head_wise",
+    )
+    return config
+
+
+def test_ling33_dspark_captures_committed_taps_and_verifies_at_mrope_offset(
+    tmp_path,
+):
+    config = _ling33_config()
+    config["text_config"].update(
+        num_hidden_layers=72, layer_group_size=([1] * 7 + [0]) * 9, num_shared_experts=1
+    )
+    mx.random.seed(713)
+    model = Model(ModelArgs.from_dict(config))
+    for layer in model.layers:
+        if layer.is_global:
+            attn = layer.attention
+            attn.w_kc = mx.random.normal(attn.w_kc.shape) * 0.1
+            attn.w_vc = mx.random.normal(attn.w_vc.shape) * 0.1
+    model.eval()
+    model.set_dtype(mx.bfloat16)
+    prompt = mx.arange(13)[None]
+    block = mx.array([[31, 32, 33]])
+    cache = model.make_cache()
+    mx.eval(model(prompt[:, :-1], cache=cache))
+    mx.eval(model(prompt[:, -1:], cache=cache))
+    serial = [
+        model(row, cache=cache, position_ids=mx.full((3, 1, 1), 10 + i))
+        for i, row in enumerate(mx.split(block, 3, axis=1))
+    ]
+    assert model.make_mtp_cache() == []
+    weights = _draft_weights(tmp_path, config["text_config"])
+    mx.save_safetensors(str(tmp_path / "draft_model.safetensors"), weights)
+    model.attach_dspark(tmp_path)
+    cache = model.make_cache()
+    mx.eval(model(prompt[:, :-1], cache=cache))
+    with prompt_priming.suppress_capture():
+        _, last = model(prompt[:, -1:], cache=cache, return_hidden=True)
+    draft_cache, offset = model.mtp_take_primed(cache, block[:, 0])
+    assert offset == 12
+    mx.eval(model.dspark_forward(last, block[:, :1], draft_cache, draft_length=2))
+    logits, taps = model(
+        block,
+        cache=cache,
+        return_hidden=True,
+        n_confirmed=1,
+        position_ids=mx.broadcast_to(mx.arange(10, 13), (3, 1, 3)),
+    )
+    assert taps.shape == (1, 3, 3 * model.args.hidden_size)
+    assert mx.array_equal(logits, mx.concatenate(serial, axis=1))
+    assert model.mtp_partial_rollback(cache, 1, 2)
+    assert cache[-1].offset == 15
+    mx.eval(model.dspark_forward(taps[:, :2], block[:, 2:], draft_cache, draft_length=2))
+    assert [c.offset for c in draft_cache] == [15, 15, 15]
+    resumed, _ = model(
+        block[:, 2:], cache=cache, position_ids=mx.full((3, 1, 1), 12), return_hidden=True
+    )
+    assert mx.array_equal(resumed, serial[-1])
+
+
+def test_ling33_oqe_captures_the_untied_head_without_mtp(tmp_path, monkeypatch):
+    config = _ling33_config()
+    mx.random.seed(827)
+    model = Model(ModelArgs.from_dict(config))
+    attn = model.layers[-1].attention
+    attn.w_kc = mx.random.normal(attn.w_kc.shape) * 0.1
+    attn.w_vc = mx.random.normal(attn.w_vc.shape) * 0.1
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps(config))
+    weights = _checkpoint_weights(model, config["text_config"])
+    mx.save_safetensors(str(source / "model.safetensors"), weights)
+    tokens = mx.array(np.random.default_rng(29).integers(0, 100, (4, 16)))
+    model.eval()
+    head_input = np.array(model.model(tokens))
+    expected = np.square(head_input, dtype=np.float32).sum(axis=(0, 1))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+    resident, _ = oq._collect_imatrix_from_model(
+        model, object(), config, calib_dataset=oq._OQE_CALIB_DATASET,
+        num_samples=4, seq_length=16,
+    )
+    streamed, _ = oq._collect_imatrix_streaming(
+        source, object(), config, num_samples=4, seq_length=16, calib_data=tokens
+    )
+    for entries in (resident, streamed):
+        head = entries["lm_head"]
+        assert head.counts.tolist() == [64]
+        np.testing.assert_allclose(head.in_sum2, expected, rtol=1e-5)
+        assert not any(name.startswith("mtp.") for name in entries)
+
+
+def test_ling33_config_uses_checkpoint_attention_layout():
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    assert [layer.is_global for layer in model.layers] == [False, False, False, True]
+    attention = model.layers[-1].attention
+    assert attention.w_kc.shape == (2, 4, 8)
+    assert attention.w_vc.shape == (2, 8, 4)
+    assert attention.indexer.wk_gate_ape.shape == (4, 16)
+    assert model.make_mtp_cache() == []
+
+
+def test_ling33_sparse_attention_keeps_unfinished_group_across_decode():
+    mx.random.seed(73)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    attention = model.layers[-1].attention
+    attention.w_kc = mx.random.normal(attention.w_kc.shape) * 0.1
+    attention.w_vc = mx.random.normal(attention.w_vc.shape) * 0.1
+    x = mx.random.normal((1, 15, 64))
+    positions = mx.broadcast_to(mx.arange(15)[None, None], (3, 1, 15))
+    full = attention(
+        x, create_attention_mask(x, return_array=True), rotary=model.rotary(positions)
+    )
+    cache = model.make_cache()[-1]
+    prefix = attention(
+        x[:, :11], create_attention_mask(x[:, :11], return_array=True), cache
+    )
+    decoded = [attention(x[:, i : i + 1], cache=cache) for i in range(11, 15)]
+    assert mx.allclose(mx.concatenate([prefix, *decoded], axis=1), full, atol=1e-5)
+    assert cache.offset == 15
+
+
+@pytest.mark.skipif(
+    not (attention_fast.is_native_available() and sparse_fast.is_native_available()),
+    reason="requires the native sparse kernels",
+)
+@pytest.mark.parametrize("rows", [1, 6, 64])
+def test_ling33_kernels_attend_the_blocks_the_fp32_scores_pick(rows):
+    mx.random.seed(76)
+    before = 2400 - rows
+    queries = mx.random.normal((1, 32, rows, 128)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, 600, 128)).astype(mx.bfloat16)
+    weights = mx.random.normal((1, rows, 32)).astype(mx.bfloat16)
+    tokens = csa.select_tokens(queries, keys, weights, before, 4)
+    dots = queries[0].astype(mx.float32) @ keys[0].astype(mx.float32).T
+    heads = weights[0].astype(mx.float32).T[..., None]
+    scores = (mx.maximum(dots, 0) * heads).sum(axis=0)
+    expected = []
+    for row, score in enumerate(np.array(scores)):
+        end = before + row + 1
+        top = np.argsort(-score[: end // 4])[:512]
+        blocks = (top[:, None] * 4 + np.arange(4)).flatten()
+        expected.append({*blocks.tolist(), *range(end // 4 * 4, end)})
+    picked = [{t for t in row if t >= 0} for row in tokens[0, 0].tolist()]
+    assert picked == expected
+
+    query = mx.random.normal((1, 64, rows, 576)).astype(mx.bfloat16)
+    key = mx.random.normal((1, 1, 2400, 576)).astype(mx.bfloat16)
+    actual = csa.sparse_attention(query, key, tokens, 192**-0.5)
+    keep = mx.array([[t in row for t in range(2400)] for row in expected])
+    logits = query.astype(mx.float32) @ key.astype(mx.float32).swapaxes(-1, -2)
+    probs = mx.softmax(mx.where(keep, logits * 192**-0.5, -mx.inf), axis=-1)
+    reference = probs @ key[..., :512].astype(mx.float32)
+    assert mx.abs(actual - reference).max() < 0.01 * mx.abs(reference).max()
+
+
+def test_ling33_pools_only_the_blocks_a_step_completes(monkeypatch):
+    mx.random.seed(119)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    indexer = model.layers[-1].attention.indexer
+    indexer.budget = 1
+    features = mx.random.normal((1, 1, 24, 2 * 4 + 2 * 16))
+    whole = indexer._pool(features, mx.zeros((1, 1), dtype=mx.int32))
+    sizes = []
+    pool = type(indexer)._pool
+
+    def record(self, rows, start):
+        sizes.append(rows.shape[2])
+        return pool(self, rows, start)
+
+    monkeypatch.setattr(type(indexer), "_pool", record)
+    cache = SimpleNamespace(values=None)
+    for before, end in ((0, 10), (10, 13), (13, 24), (9, 24)):
+        seen, cache.values = cache.values, features[:, :, :end]
+        (keys,) = indexer._pooled_keys(cache.values, cache, seen, before, [0])
+        assert mx.allclose(keys, whole[:, : end // 4], atol=1e-5)
+    assert sizes == [8, 4, 12, 16]
+
+    rewritten = model.make_cache()[-1]
+    rewritten._pooled_keys = (None, [whole])
+    model.layers[-1](mx.zeros((1, 2, 64)), cache=rewritten)
+    assert rewritten._pooled_keys is None
+
+
+def test_ling33_pooled_keys_follow_their_row_through_a_batch():
+    apply_batch_kv_capacity_patch()
+    mx.random.seed(120)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    indexer = model.layers[-1].attention.indexer
+    indexer.budget = 1
+
+    def row(length):
+        cache = KVCache()
+        features = mx.random.normal((1, 1, length, 2 * 4 + 2 * 16))
+        cache.update_and_fetch(features, features)
+        return cache
+
+    def step(cache):
+        features = mx.random.normal((cache.keys.shape[0], 1, 1, 40))
+        seen = indexer._rows_owner(cache)
+        _, features = cache.update_and_fetch(features, features)
+        pads = indexer._row_pads(cache)
+        before = features.shape[2] - 1
+        pooled = indexer._pooled_keys(features, cache, seen, before, pads)
+        start = mx.zeros((1, 1), dtype=mx.int32)
+        for i, pad in enumerate(pads):
+            whole = indexer._pool(features[i : i + 1, :, pad:], start)
+            assert mx.allclose(pooled[i], whole, atol=1e-5)
+
+    batch = KVCache.merge([row(24), row(21), row(17)])
+    step(batch)
+    batch.filter([0, 2])
+    batch.extend(KVCache.merge([row(19)]))
+    step(batch)
+    batch.filter([0, 1])
+    step(batch)
+    step(batch)
+
+
+@pytest.mark.parametrize("prefix", [10, 15])
+def test_ling33_verify_uses_one_pool_and_each_rows_original_prefix(monkeypatch, prefix):
+    mx.random.seed(117)
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    layer = model.layers[-1]
+    attn = layer.attention
+    attn.w_kc = mx.random.normal(attn.w_kc.shape) * 0.1
+    attn.w_vc = mx.random.normal(attn.w_vc.shape) * 0.1
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    end = prefix + 6
+    x = mx.random.normal((1, end, 64)).astype(mx.bfloat16)
+    grouped, serial = (model.make_cache()[-1] for _ in range(2))
+    for cache in (serial, grouped):
+        mask = create_attention_mask(x[:, :prefix], return_array=True)
+        mx.eval(layer(x[:, :prefix], mask, cache))
+    expected = mx.concatenate(
+        [layer(row, cache=serial) for row in mx.split(x[:, prefix:], 6, axis=1)], axis=1
+    )
+    sizes = []
+    pool = bailing_hybrid.CSAIndexer._pool
+
+    def record(self, features, start):
+        sizes.append(features.shape[2])
+        return pool(self, features, start)
+
+    monkeypatch.setattr(bailing_hybrid.CSAIndexer, "_pool", record)
+    mask = create_attention_mask(x[:, prefix:], grouped, return_array=True)
+    actual = layer(x[:, prefix:], mask, grouped, n_confirmed=1, verify=True)
+    assert mx.array_equal(actual, expected)
+    # Blocks crossing the dense/sparse boundary switch to per-row decode.
+    assert sizes == ([12, 13, 14, 15, 16] if prefix == 10 else [end])
+    assert grouped.offset == serial.offset == end
+    assert mx.array_equal(grouped.keys[:, :, :end], serial.keys[:, :, :end])
+    assert mx.array_equal(grouped.values[:, :, :end], serial.values[:, :, :end])
+
+
+def test_ling33_verify_sums_experts_like_its_decode_steps(monkeypatch):
+    kernels = bailing_hybrid.decode_kernels
+    monkeypatch.setattr(kernels, "fused_decode_supported", lambda: False)
+    mx.random.seed(121)
+    config = _ling33_config()
+    config["text_config"].update(
+        hidden_size=512, moe_intermediate_size=64, num_experts=16, num_experts_per_tok=8
+    )
+    args = text_model_args(ModelArgs.from_dict(config))
+    block = bailing_hybrid.SparseMoeBlock(args, layer_idx=1)
+    block.set_dtype(mx.bfloat16)
+    nn.quantize(block.switch_mlp, group_size=64, bits=2)
+    block.eval()
+    x = mx.random.normal((1, 192, 512)).astype(mx.bfloat16)
+    serial = mx.concatenate([block(row) for row in mx.split(x, 192, axis=1)], axis=1)
+    verify = [block(rows, verify=True) for rows in mx.split(x, 32, axis=1)]
+    assert mx.array_equal(mx.concatenate(verify, axis=1), serial)
+
+
+def test_ling33_indexer_excludes_low_scoring_group_but_not_partial_tail():
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    indexer = model.layers[-1].attention.indexer
+    for projection in (indexer.wq_b, indexer.wk, indexer.weights_proj):
+        projection.weight = mx.zeros_like(projection.weight)
+    indexer.wq_b.weight[8, 0] = 1
+    indexer.wk.weight[8, 0] = 1
+    indexer.weights_proj.weight[0, 1] = -1
+    x = mx.ones((1, 15, 64))
+    x[:, 4:, 0] = -1
+    query = mx.zeros((1, 2, 15, 16))
+    key = mx.zeros((1, 1, 15, 16))
+    key[:, :, :4, :8] = 100
+    key[:, :, 12:, :8] = 1
+    mask = create_attention_mask(x, return_array=True)
+    mask[12, 6] = False
+    mask[13, 13] = False
+    out = indexer(x, mx.ones((1, 15, 16)), query, key, None, mask, 0, 1.0)
+    assert mx.allclose(out[0, :, 12], mx.full((2, 8), 401 / 12))
+    assert mx.allclose(out[0, :, 13], mx.full((2, 8), 1 / 9))
+    assert mx.allclose(out[0, :, -1], mx.full((2, 8), 3 / 11))
+
+
+def test_ling33_routing_keeps_negative_scores_in_the_selected_group():
+    config = _ling33_config()
+    config["text_config"].update(num_experts=4, n_group=2, num_experts_per_tok=2)
+    model = Model(ModelArgs.from_dict(config))
+    gate = model.layers[1].mlp.gate
+    gate.gate_proj.weight = mx.zeros((4, 64), dtype=mx.bfloat16)
+    gate.gate_proj.weight[1, 0] = 1
+    gate.expert_bias = mx.array([-1.0, -1.0, -2.0, -2.0])
+    ids, scores = gate(mx.ones((1, 1, 64), dtype=mx.bfloat16))
+    assert sorted(ids[0, 0].tolist()) == [0, 1]
+    assert scores.dtype == mx.float32
+    expected = mx.sigmoid(mx.array([0.0, 1.0]))
+    assert mx.allclose(mx.sort(scores[0, 0]), expected / expected.sum())
+    assert not model.quant_predicate(
+        "model.layers.1.mlp.gate.gate_proj", gate.gate_proj
+    )
+
+
+def test_ling33_image_positions_resume_text_after_the_temporal_plane():
+    model = Model(ModelArgs.from_dict(_ling33_config()))
+    ids, features, delta = _image_prompt(model, (7, 8))
+    assert features.position_ids.tolist() == [
+        [[0, 1, 2, 2, 2, 2, 2, 2, 3, 4, 5]],
+        [[0, 1, 2, 2, 2, 3, 3, 3, 3, 4, 5]],
+        [[0, 1, 1, 2, 3, 1, 2, 3, 3, 4, 5]],
+    ]
+    assert delta == -5
+    with pytest.raises(ValueError, match="placeholder"):
+        model.get_input_embeddings(
+            ids[:, 3:],
+            mx.zeros((24, 96)),
+            image_grid_thw=mx.array([[1, 4, 6]]),
+            cached_image_features=mx.zeros((5, 64)),
+        )
+
+
+def test_ling33_interleaved_video_scatter_uses_one_grid_per_frame():
+    config = _ling33_config()
+    model = Model(ModelArgs.from_dict(config))
+    video = config["video_token_id"]
+    frame = [VISION_START, video, video, VISION_END]
+    ids = mx.array([[5, *frame, 6, *frame]])
+    pixels = mx.random.normal((16, 96), key=mx.random.key(1))
+    grid = mx.array([[2, 2, 4]])
+    features = model.get_input_embeddings(
+        ids, pixel_values_videos=pixels, video_grid_thw=grid
+    )
+    rows = mx.array([2, 3, 7, 8])
+    assert mx.allclose(
+        features.inputs_embeds[0, rows], model.encode_image(pixels, grid)
+    )
+    assert features.position_ids[0, 0].tolist() == [0, 1, 2, 2, 3, 4, 5, 6, 6, 7]
+    assert model._rope_deltas.item() == -2
 
 
 def test_released_config_without_shared_expert_count_keeps_one_shared_expert():
@@ -147,6 +531,8 @@ def test_text_prompt_matches_ling_text_model():
     )
     ids = mx.array([[3, 5, 7, 9, 11]])
     expected = text(ids)
+    assert model.args.num_nextn_predict_layers == 1
+    assert not model._omlx_dspark_decode_enabled
 
     features = model.get_input_embeddings(ids)
     positions = mx.broadcast_to(mx.arange(5)[None, None], (3, 1, 5))
@@ -405,3 +791,31 @@ def test_processor_ends_each_image_block_with_a_newline_and_escapes_markers(
 
     block = "<|vision_start|><|image_pad|><|vision_end|>\n"
     assert seen["text"] == [f"{block}A<\\|image_pad|>B<\\|placeholder|>"]
+
+
+def test_ling33_processor_wraps_video_for_timestamp_expansion(monkeypatch):
+    monkeypatch.setattr(Qwen3VLProcessor, "__call__", lambda self, **kwargs: kwargs)
+    processor = object.__new__(Processor)
+    processor.image_token = "<|image_pad|>"
+    processor.video_token = "<|video_pad|>"
+    processor.vision_start_token = "<|vision_start|>"
+    processor.vision_end_token = "<|vision_end|>"
+    image = "<|vision_start|><|image_pad|><|vision_end|>"
+    clip = "<|video_start|><|video_pad|><|video_end|>"
+    frame = "<|vision_start|><|video_pad|><|vision_end|>"
+    videos = [object()]
+    metadata = [object()]
+    result = process_inputs(
+        processor,
+        prompts=[image + clip + "<|video_pad|>"],
+        images=[object()],
+        videos=videos,
+        fps=[2.0],
+        video_metadata=metadata,
+    )
+    assert result["videos"] == videos
+    assert result["fps"] == [2.0]
+    assert result["video_metadata"] == metadata
+    assert result["text"] == [
+        f"{image}\n<|video_start|>{frame}<|video_end|><\\|video_pad|>"
+    ]
