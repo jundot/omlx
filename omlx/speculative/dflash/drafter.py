@@ -248,14 +248,17 @@ class DFlashDrafter:
             block = min(self.batch_depth_limit(states) + 1, max(1, verify_next) + 2)
         return block
 
-    def _grows_tree(self, jobs) -> bool:
+    def _grows_tree(self, jobs, in_flight: int = 0) -> bool:
         gen_batch, state = jobs[0][:2]
-        return (
+        if not (
             len(jobs) == 1
             and self.sizes_verify
             and gen_batch is not None
-            and bg._grows_tree(gen_batch, state)
-        )
+            and state.depth_sizer is not None
+        ):
+            return False
+        positions = in_flight + self._next_block([state], tree=True) + 1
+        return bg._grows_tree(gen_batch, state, positions)
 
     def depth_controller_factory(self, gen_batch):
         """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
@@ -753,6 +756,14 @@ class DFlashDrafter:
             counts.append(count.reshape(1) + unfed)
             unfed_list.append(unfed)
         head_rows = self._head_rows_for([(item[0], item[1]) for item in items])
+        in_flight = 0
+        if len(items) == 1:
+            drafts = getattr(items[0][1], "drafts", None)
+            in_flight = (
+                packed[1].cap
+                if packed
+                else (int(drafts.shape[0]) + 1 if drafts is not None else 0)
+            )
         set_verify_qmm_armed(True)
         try:
             proposals = self._draft_batched(
@@ -761,7 +772,7 @@ class DFlashDrafter:
                 commit=False,
                 head_rows=head_rows,
                 packed=packed,
-                tree=self._grows_tree(items),
+                tree=self._grows_tree(items, in_flight=in_flight),
             )
         finally:
             set_verify_qmm_armed(False)

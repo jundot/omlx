@@ -4154,7 +4154,7 @@ def _packs_rows(gen_batch) -> bool:
     )
 
 
-def _grows_tree(gen_batch, state: _MtpState) -> bool:
+def _grows_tree(gen_batch, state: _MtpState, positions: int = 1) -> bool:
     host = getattr(gen_batch.model, "_language_model", gen_batch.model)
     takes_trees = getattr(host, "takes_trees", None)
     return (
@@ -4163,7 +4163,7 @@ def _grows_tree(gen_batch, state: _MtpState) -> bool:
         and state.depth_sizer is not None
         and state.depth_sizer.trusts_drafts
         and bool(_sparse_top_k(_resolve_sampler(gen_batch)))
-        and _proc_list(gen_batch) is None
+        and _live_processors(_proc_list(gen_batch), positions) is None
         and _cluster_mtp(gen_batch.model) is None
         and takes_trees(gen_batch.prompt_cache)
     )
