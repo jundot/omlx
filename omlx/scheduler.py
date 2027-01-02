@@ -12020,11 +12020,19 @@ class Scheduler:
         )
         return True
 
-    def _promote_past_deferred_head(self, pinned: Request | None) -> bool:
+    def _promote_past_deferred_head(
+        self, pinned: Request | None, *, max_prompt_tokens: int | None = None
+    ) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
             if pinned is not None and request.adapter != pinned.adapter:
                 return False
+            # Prefix lookup happens at admission, so budget for a cache miss.
+            if (
+                max_prompt_tokens is not None
+                and len(request.prompt_token_ids) > max_prompt_tokens
+            ):
+                continue
             if self._should_defer_for_cache_freshness(request):
                 continue
             if self._should_defer_for_live_prefix(request):
@@ -14850,8 +14858,11 @@ class Scheduler:
             if self._waits_for_offload_slots(request):
                 break
             if self._should_defer_for_cache_freshness(request):
-                break
-            if (
+                if not self._promote_past_deferred_head(
+                    pinned, max_prompt_tokens=_CONTENDED_PREFILL_CHUNK
+                ):
+                    break
+            elif (
                 self._should_defer_for_live_prefix(request)
                 or self._should_defer_for_ssd_prefetch(request)
             ) and not self._promote_past_deferred_head(pinned):

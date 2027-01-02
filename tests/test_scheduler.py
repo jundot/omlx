@@ -1519,6 +1519,49 @@ class TestSchedulerAddRequest:
             for call in scheduler.block_aware_cache.fetch_cache.call_args_list
         ] == ["other"]
 
+    @pytest.mark.parametrize("long_len, short_len", [(20_000, 1), (513, 512)])
+    def test_schedule_waiting_promotes_only_short_prompts_past_freshness_deferred_head(
+        self, mock_model, mock_tokenizer, long_len, short_len
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.insert.return_value = [42]
+        scheduler._ensure_batch_generator = MagicMock()
+        scheduler._do_external_prefill = MagicMock(return_value=([object()], [7]))
+
+        future = MagicMock()
+        future.done.return_value = False
+        scheduler._inflight_store_futures["prev"] = future
+        scheduler._inflight_store_info["prev"] = scheduler_module._InflightStoreInfo(
+            tokens=list(range(9000))
+        )
+        for rid, tokens in (
+            ("deferred", list(range(9001))),
+            ("long", [5] * long_len),
+            ("short", [7] * short_len),
+        ):
+            scheduler.add_request(
+                Request(
+                    request_id=rid,
+                    prompt=tokens,
+                    sampling_params=SamplingParams(max_tokens=16),
+                )
+            )
+
+        scheduled, rejected = scheduler._schedule_waiting()
+
+        assert [r.request_id for r in scheduled] == ["short"]
+        assert rejected == []
+        assert [r.request_id for r in scheduler.waiting] == ["deferred", "long"]
+        assert list(scheduler._cache_freshness_waits) == ["deferred"]
+        assert [
+            call.args[0]
+            for call in scheduler.block_aware_cache.fetch_cache.call_args_list
+        ] == ["short"]
+        future.result.assert_not_called()
+
     @pytest.mark.parametrize(
         "stored_keys, request_keys, defers",
         [
