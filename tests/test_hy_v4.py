@@ -430,6 +430,42 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
         row = accepted
 
 
+def test_wide_copy_rolls_back_to_the_accepted_prefix():
+    cache_rollback.apply()
+    config = _with_dfly21(_flash_config())
+    config["text_config"].update(sliding_window=512, index_topk=128)
+    model = _model(config)
+    lm = model.language_model
+    lm.configure_mtp(True, 3)
+    rows = lm._omlx_mtp_wide_copy_rows
+    prompt = 700
+    ids = mx.array(_ids(7, n=prompt + rows + 20)[None])
+    for accepted in (0, rows // 2, rows - 1):
+        cache = model.make_cache()
+        lm(ids[:, :prompt], cache=cache, skip_logits=True)
+        cache_rollback.set_undo_armed(True)
+        try:
+            wide = lm(ids[:, prompt : prompt + rows], cache=cache).logits
+            mx.eval(wide)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        assert lm.mtp_partial_rollback(cache, accepted, rows - 1)
+
+        kept = prompt + accepted + 1
+        clean = model.make_cache()
+        lm(ids[:, :prompt], cache=clean, skip_logits=True)
+        serial = [
+            lm(ids[:, i : i + 1], cache=clean).logits for i in range(prompt, kept)
+        ]
+        want = mx.concatenate(serial, axis=1)
+        assert mx.allclose(wide[:, : accepted + 1], want, atol=2e-3).item()
+        for i in range(kept, kept + 20):
+            token = ids[:, i : i + 1]
+            after = lm(token, cache=cache).logits
+            expected = lm(token, cache=clean).logits
+            assert mx.allclose(after, expected, atol=2e-3).item()
+
+
 def _quantized_model(kind, bits, dfly=False, calm=False, dtype=mx.bfloat16):
     config = _hy4_config() if kind == "hy4" else _flash_config()
     if calm:
@@ -533,6 +569,9 @@ def test_exact_block_kernels_match_one_row_calls():
     one_x = [mxfp8(x[:, i : i + 1]) for i in range(7)]
     one_h = [exact.fp32_head(head, h[:, i : i + 1]) for i in range(7)]
     one_d = [head(h[:, i : i + 1]) for i in range(7)]
+    assert mx.array_equal(
+        exact.fp32_head(head, h), mx.concatenate(one_h, axis=1)
+    ).item()
     exact.set_armed(True)
     try:
         with exact.scope(mx.zeros((1, 7), dtype=mx.int32), [None]):

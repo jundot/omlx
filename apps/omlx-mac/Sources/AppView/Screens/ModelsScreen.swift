@@ -42,6 +42,7 @@ struct ModelsScreen: View {
                 onLoad: { id in vm.load(id: id, client: services.client) },
                 onUnload: { id in vm.unload(id: id, client: services.client) },
                 onOpenSettings: { id in services.modelDetailID = id },
+                onShowFiles: { repo in vm.showFiles(repo: repo) },
                 onRequestRemove: { id in vm.pendingRemoveID = id },
                 onToggleFavorite: { id, fav in vm.setFavorite(id: id, favorite: fav, client: services.client) }
             )
@@ -50,7 +51,7 @@ struct ModelsScreen: View {
         }
         .task { await vm.start(client: services.client) }
         .onDisappear { vm.stop() }
-        .sheet(item: $vm.updateTarget) { target in
+        .sheet(item: $vm.cardTarget) { target in
             ModelCardSheet(
                 target: target,
                 client: services.client,
@@ -228,6 +229,7 @@ private struct LibrarySection: View {
     let onLoad: (String) -> Void
     let onUnload: (String) -> Void
     let onOpenSettings: (String) -> Void
+    let onShowFiles: (String) -> Void
     let onRequestRemove: (String) -> Void
     let onToggleFavorite: (String, Bool) -> Void
 
@@ -379,6 +381,7 @@ private struct LibrarySection: View {
                         onLoad: onLoad,
                         onUnload: onUnload,
                         onOpenSettings: onOpenSettings,
+                        onShowFiles: onShowFiles,
                         onRequestRemove: onRequestRemove,
                         onToggleFavorite: onToggleFavorite
                     )
@@ -388,7 +391,7 @@ private struct LibrarySection: View {
     }
 }
 
-/// Clicking the row opens model settings. Copy and remove show only while the pointer is over the row.
+/// Clicking the row opens model settings. Copy, files and remove show only while the pointer is over the row.
 private struct LibraryRow: View {
     let model: ModelDTO
     let isLast: Bool
@@ -398,6 +401,7 @@ private struct LibraryRow: View {
     let onLoad: (String) -> Void
     let onUnload: (String) -> Void
     let onOpenSettings: (String) -> Void
+    let onShowFiles: (String) -> Void
     let onRequestRemove: (String) -> Void
     let onToggleFavorite: (String, Bool) -> Void
 
@@ -421,6 +425,9 @@ private struct LibraryRow: View {
                 Button(Self.copyAliasLabel) { copy(alias) }
             }
             Button(Self.settingsLabel) { onOpenSettings(model.id) }
+            if let repo = model.localRepoID {
+                Button(Self.filesLabel) { onShowFiles(repo) }
+            }
             Divider()
             Button(Self.removeLabel, role: .destructive) { onRequestRemove(model.id) }
                 .disabled(deletingID != nil)
@@ -445,6 +452,9 @@ private struct LibraryRow: View {
             Spacer(minLength: 8)
             HStack(spacing: 10) {
                 HStack(spacing: 2) {
+                    if let repo = model.localRepoID {
+                        filesButton(repo: repo)
+                    }
                     CopyIconButton(value: model.apiModelName,
                                    helpText: model.displayAlias == nil ? Self.copyIDLabel : Self.copyAliasLabel)
                     removeButton
@@ -555,6 +565,17 @@ private struct LibraryRow: View {
         .help(Self.removeLabel)
     }
 
+    private func filesButton(repo: String) -> some View {
+        Button {
+            onShowFiles(repo)
+        } label: {
+            Image(systemName: "list.bullet")
+                .font(.system(size: 11))
+        }
+        .buttonStyle(.omlx(.plain, size: .small))
+        .help(Self.filesLabel)
+    }
+
     @ViewBuilder
     private var updateBadge: some View {
         if let update = updates.update(for: model.id) {
@@ -599,6 +620,12 @@ private struct LibraryRow: View {
         String(localized: "models.library.remove.help",
                defaultValue: "Remove from disk",
                comment: "Tooltip on the trash button that deletes a model from local storage")
+    }
+
+    private static var filesLabel: String {
+        String(localized: "models.library.files",
+               defaultValue: "Files…",
+               comment: "Tooltip and context menu item that opens the model's Hugging Face file list, to review downloads and fetch more files")
     }
 }
 

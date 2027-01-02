@@ -77,6 +77,12 @@ def _deepseek_v41_config(lm):
     }
 
 
+def _ling_config(lm):
+    config = cases._ling33_config()
+    config["text_config"].update(asdict(lm.args))
+    return config
+
+
 def _identity_tokenizer(size):
     """tokenizer.json whose Engram compressed ids equal the token ids."""
     vocabulary = {f"t{i}": i for i in range(size)}
@@ -112,6 +118,7 @@ CONFIGS = {
         "model_type": "muse_glimmer",
         "text_config": asdict(lm.args),
     },
+    "bailing_moe_v3_vl": _ling_config,
     # The runtime layout (oQ's), with each layer's expert carrier.
     "inkling2": lambda lm: {
         "model_type": "inkling2",
