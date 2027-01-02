@@ -26,6 +26,7 @@ from tokenizers.pre_tokenizers import Whitespace
 from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerFast
 from transformers.models.llava.image_processing_pil_llava import LlavaImageProcessorPil
 
+from omlx.engine.vlm import VLMBatchedEngine
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
 from omlx.utils import model_loading
@@ -98,12 +99,14 @@ class TestRemoteCodePreflight:
             mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
         assert (tmp_path / "ran").exists() is trusted
 
-    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("model_type", ["phi3_v", "Phi3_V", "phi3-v", "phi3v"])
+    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch, model_type):
         monkeypatch.setattr(
             Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
         )
         maybe_apply_pre_load_patches(
-            _write_config(tmp_path, '{"model_type": "phi3_v"}'), for_vlm=True
+            _write_config(tmp_path, json.dumps({"model_type": model_type})),
+            for_vlm=True,
         )
         processor = object.__new__(Phi3VProcessor)
         messages = [{"role": "user", "content": "hi"}]
@@ -115,6 +118,28 @@ class TestRemoteCodePreflight:
         assert not (tmp_path / "ran").exists()
         content = "{{ messages[0].content }}"
         assert processor.apply_chat_template(messages, chat_template=content) == "hi"
+
+    @pytest.mark.asyncio
+    async def test_failed_pre_load_patch_keeps_vlm_chat_template_sandbox(
+        self, tmp_path, monkeypatch
+    ):
+        class LoadReachedError(Exception):
+            pass
+
+        monkeypatch.setattr(
+            Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
+        )
+        load = MagicMock(side_effect=LoadReachedError)
+        monkeypatch.setattr(mlx_vlm_utils, "load", load)
+        config = {"model_type": "phi3_v", "num_nextn_predict_layers": [1]}
+        engine = VLMBatchedEngine(_write_config(tmp_path, json.dumps(config)))
+        with pytest.raises(LoadReachedError):
+            await engine.start()
+        processor = object.__new__(Phi3VProcessor)
+        with pytest.raises(SecurityError):
+            processor.apply_chat_template(
+                [], chat_template="{{ cycler.__init__.__globals__ }}"
+            )
 
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
