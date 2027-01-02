@@ -40,8 +40,8 @@ from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, Langu
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.mtp import ConfidenceCut
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
-from omlx.patches.mlx_lm_mtp import batch_generator, batch_policy, context_copy
-from omlx.utils.sampling import apply_top_p
+from omlx.patches.mlx_lm_mtp import batch_generator, batch_policy, context_copy, fused_batch
+from omlx.utils.sampling import apply_top_p, make_sampler
 from tests.test_deepseek_v41 import run_two_ranks
 from tests.test_oqh import (
     _quantize,
@@ -804,48 +804,61 @@ def test_a_wide_verify_rolls_back_to_every_accepted_count(fmt):
             assert got is want is None or mx.array_equal(got, want), kept
 
 
-@pytest.mark.parametrize("fmt", ["mxfp", "trellis"])
-def test_requests_verified_together_match_their_batched_decode(fmt):
-    """mtp_verify_rows gives each request bit for bit the logits that decoding the same
-    requests token by token as a batch gives, and after rolling back to the same accepted
-    count the caches continue exactly like that batch's."""
-    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
-
-    model = verify_exact(build(fmt=fmt, vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
+@pytest.mark.parametrize("fmt", ["mxfp", "trellis", "oqh"])
+@pytest.mark.parametrize("n_heads", [8, 32])
+@pytest.mark.parametrize("lengths", [(3, 1), (2, 3, 1), (1, 1)])
+def test_requests_verified_together_match_their_batched_decode(lengths, fmt, n_heads):
+    model = verify_exact(build(fmt=fmt, n_heads=n_heads, vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
     rng = np.random.default_rng(37)
-    # One request with a full window, one still filling it; different positions.
-    prompts = [rng.integers(3, 60, 11).tolist(), rng.integers(3, 60, 2).tolist()]
-    blocks = [rng.integers(3, 60, 3).tolist() for _ in prompts]
+    # Requests with a full window and ones still filling it; different positions.
+    prompts = [rng.integers(3, 60, (11, 2, 11)[r]).tolist() for r in range(len(lengths))]
+    blocks = [rng.integers(3, 60, n).tolist() for n in lengths]
+    widest = max(lengths)
 
-    def prefilled():
+    def prefilled(which=None):
         caches = []
-        for prompt in prompts:
+        for prompt in prompts if which is None else [prompts[which]]:
             cache = model.make_cache()
             mx.eval(model(mx.array([prompt]), cache=cache))
             caches.append(cache)
         return caches
 
-    def batch(rows):
-        return [DeepseekV41Cache.merge([rc[i] for rc in rows]) for i in range(len(rows[0]))]
+    def decode(rows, tokens):
+        merged = [DeepseekV41Cache.merge([rc[i] for rc in rows]) for i in range(len(rows[0]))]
+        logits = model(mx.array([[t] for t in tokens]), cache=merged)[:, -1]
+        mx.eval(logits)
+        return logits, [[item.extract(r) for item in merged] for r in range(len(rows))]
 
-    def decode(cache, column):
-        return model(mx.array([[block[column]] for block in blocks]), cache=cache)[:, -1]
-
-    sequential, accepted_only = batch(prefilled()), batch(prefilled())
-    expected = [decode(sequential, j) for j in range(3)]
-    together = prefilled()
-    assert model.mtp_verify_rows_ok(together, 3)
-    logits, hidden, together = model.mtp_verify_rows(mx.array(blocks), together)
-    assert hidden.shape == (2, 3, 3 * model._config.dim)
-    for j, want in enumerate(expected):
-        assert mx.array_equal(logits[:, j], want).item(), f"row {j}"
-    for cache in together:
-        assert model.mtp_partial_rollback(cache, 1, 2)
-    for j in range(2):
-        decode(accepted_only, j)
-    together = batch(together)
-    assert all(a.size() == b.size() for a, b in zip(together, accepted_only))
-    assert mx.array_equal(decode(together, 2), decode(accepted_only, 2)).item()
+    # The reference batch decodes every request at every column; a request whose block is
+    # over gets a filler token there, which no other row's arithmetic sees.
+    sequential, together = prefilled(), prefilled()
+    accepted_only, spare = prefilled(), prefilled(0)
+    expected = []
+    for j in range(widest):
+        logits, sequential = decode(sequential, [b[j] if j < len(b) else 3 for b in blocks])
+        expected.append(logits)
+    assert model.mtp_verify_rows_ok(together, list(lengths))
+    logits, hidden, together = model.mtp_verify_rows([mx.array(b) for b in blocks], together)
+    for r, n in enumerate(lengths):
+        assert logits[r].shape[:2] == (1, n)
+        assert hidden[r].shape == (1, n, 3 * model._config.dim)
+        for j in range(n):
+            assert mx.array_equal(logits[r][0, j], expected[j][r]).item(), f"request {r} row {j}"
+    # Reject each request's last draft, if it has one.
+    kept = [max(1, n - 1) for n in lengths]
+    for cache, n, keep in zip(together, lengths, kept):
+        assert model.mtp_partial_rollback(cache, keep - 1, n - 1)
+    # Caches that decoded only the kept tokens, always next to a second row so that every
+    # step is a batched decode.
+    for j in range(max(kept)):
+        live = [r for r, keep in enumerate(kept) if j < keep]
+        _, rows = decode([accepted_only[r] for r in live] + spare, [blocks[r][j] for r in live] + [3])
+        for r, row in zip(live, rows):
+            accepted_only[r] = row
+        spare = rows[-1:]
+    assert all(a[0].size() == b[0].size() for a, b in zip(together, accepted_only))
+    nxt = [7] * len(lengths)
+    assert mx.array_equal(decode(together, nxt)[0], decode(accepted_only, nxt)[0]).item()
 
 
 def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
@@ -990,17 +1003,12 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch, after_block):
     assert set(flips[:3] if after_block else flips) <= set(accepted)
 
 
+@pytest.mark.parametrize("uneven", [False, True, "overfull"], ids=["keep-rule", "uneven-blocks", "overfull"])
 @pytest.mark.parametrize(
     ("count", "align"),
-    [(2, 0), pytest.param(2, 8, id="2-boundary-aligned"), pytest.param(5, 0, id="5-capped-depth")],
+    [(2, 0), pytest.param(2, 8, id="2-boundary-aligned"), pytest.param(5, 0, id="5-capped-depth"), (6, 0)],
 )
-def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, count, align):
-    """Requests decoding with DSpark verify their blocks in one forward and each
-    reproduces its own greedy decoding token for token."""
-    from mlx_lm.generate import BatchGenerator
-
-    from omlx.patches.mlx_lm_mtp import batch_generator
-
+def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, count, align, uneven):
     batch_generator.apply()
     # Affine projections run on matrix tiles alone and in a batch, so each request's greedy
     # tokens are its single-request ones (batched MXFP8 rows round like batched decode).
@@ -1023,18 +1031,38 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
     together = []
     real = type(model).mtp_verify_rows
 
-    def counted(self, inputs, row_caches):
-        together.append(inputs.shape)
-        return real(self, inputs, row_caches)
+    widths = []
+
+    def counted(self, blocks, row_caches):
+        together.append(len(blocks))
+        widths.append([int(block.shape[0]) for block in blocks])
+        return real(self, blocks, row_caches)
 
     monkeypatch.setattr(type(model), "mtp_verify_rows", counted)
+    if uneven == "overfull":
+        # Every request brings its whole block, as requests do that drafted apart: five
+        # blocks of four rows exceed the forward and are trimmed to share it.
+        monkeypatch.setattr(
+            type(model),
+            "dspark_draft_keep",
+            lambda self, top, room, **kwargs: mx.array([top.shape[-1]] * top.shape[0]),
+        )
+    elif uneven:
+        # Every other request verifies its whole block, the rest only their confirmed token.
+        monkeypatch.setattr(
+            type(model),
+            "dspark_draft_keep",
+            lambda self, top, room, **kwargs: mx.array(
+                [top.shape[-1] * (r % 2 == 0) for r in range(top.shape[0])]
+            ),
+        )
     model._omlx_mtp_commit_align = align
     anchored = []
     real_jobs = batch_generator._dspark_draft_jobs
 
-    def drafted(jobs):
+    def drafted(jobs, **kwargs):
         anchored.extend(int(state.next_main[0]) == int(committed[-1]) for _, state, _, committed, _ in jobs)
-        return real_jobs(jobs)
+        return real_jobs(jobs, **kwargs)
 
     monkeypatch.setattr(batch_generator, "_dspark_draft_jobs", drafted)
     generator = BatchGenerator(
@@ -1052,7 +1080,14 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
                 break
     finally:
         generator.close()
-    assert together and max(shape[0] for shape in together) == count, "the requests must verify in one forward"
+    assert together and max(together) == count, "the requests must verify in one forward"
+    assert all(sum(rows) <= 16 for rows in widths)
+    if uneven == "overfull":
+        assert all(len(rows) == count for rows in widths[1:]), "no request is split off"
+        assert count < 5 or any(sum(rows) == 16 for rows in widths)
+    else:
+        # The first verify takes blocks drafted apart, trimmed to fit; later ones are ranked.
+        assert any(len(set(rows)) > 1 for rows in widths[1:]) == uneven
     assert anchored and all(anchored)
     for uid, want in zip(uids, expected):
         assert result[uid][:8] == want
@@ -1475,6 +1510,107 @@ def test_requests_activate_drafting_in_one_forward(monkeypatch):
         assert result[uid][:16] == want
 
 
+@pytest.mark.parametrize("ragged", [True, False], ids=["ragged", "equal-width"])
+def test_requests_verified_together_settle_in_one_readback(ragged):
+    vocab = 64
+
+    def peaked(*tokens):
+        return mx.stack([mx.zeros((vocab,)).at[t].add(30.0) for t in tokens])
+
+    def request(sampler, drafts, *targets):
+        row = SimpleNamespace(samplers=[sampler], fallback_sampler=None, logits_processors=None)
+        state = SimpleNamespace(
+            drafts=mx.array(drafts, dtype=mx.uint32),
+            draft_accept_lps=[batch_generator._logprobs(peaked(t)[0]) for t in drafts],
+        )
+        return row, state, peaked(*targets)[None]
+
+    requests = [
+        request(make_sampler(temp=0.8, top_k=4), [5, 6], 5, 6, 7),
+        request(make_sampler(temp=0.8, top_k=4), [], 9),
+        request(make_sampler(temp=0.0), [11], 11, 12),
+        request(make_sampler(temp=0.8), [5], 5, 8),
+    ]
+    host = SimpleNamespace(mtp_shared_verify_rows=lambda: 16, mtp_verify_rows_ragged=ragged)
+    rows, states, logits = (list(part) for part in zip(*requests))
+    greedy, stochastic = fused_batch._resolve_together(SimpleNamespace(model=host), rows, states, logits)
+    if not ragged:
+        # An equal-width host keeps each request's own acceptance readback.
+        assert greedy == [None] * 4 and stochastic == [None] * 4
+        return
+    assert greedy == [None, None, [1, 11, 12, 11], None]
+    assert stochastic[0][:3] == [2, 5, 6] and stochastic[0][5] == 7
+    assert stochastic[1] == [9]
+    assert stochastic[3][:2] == [1, 5] and stochastic[3][3] == 8
+
+
+def test_requests_share_a_verify_forward_with_context_copies(monkeypatch):
+    batch_generator.apply()
+    model = _dspark_build()
+    prompts = [[3 + r + j for j in range(9)] for r in range(0, 27, 9)]
+    model.configure_mtp(True, 3)
+    model._omlx_mtp_depth_fixed = True
+    total = 40
+    expected = []
+    for prompt in prompts:
+        tokens, cache = [], model.make_cache()
+        for s in range(0, len(prompt) - 1, 4):
+            model(mx.array([prompt[s : min(s + 4, len(prompt) - 1)]]), cache=cache)
+        ids = mx.array([prompt[-1:]])
+        for _ in range(total):
+            token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
+            tokens.append(token)
+            ids = mx.array([[token]])
+        expected.append(tokens)
+    copiers = {tuple(prompt): want for prompt, want in zip(prompts[:2], expected)}
+    calls = [0]
+
+    def propose(self, limit, wide_limit=None):
+        want = copiers.get(tuple(self._ids[:9]))
+        if want is None:
+            return []
+        done = len(self._ids) - 9
+        width = min(limit if wide_limit is None else wide_limit, context_copy.MAX_COPY)
+        copied = list(want[done : done + width])
+        calls[0] += 1
+        wrong = (0, 2, 5, 99)[calls[0] % 4]
+        if wrong < len(copied):
+            copied[wrong] ^= 1
+        return copied if len(copied) >= 2 else []
+
+    monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(context_copy.ContextCopy, "observe", lambda self, count, drafted: None)
+    widths = []
+    real = type(model).mtp_verify_rows
+
+    def counted(self, blocks, row_caches):
+        widths.append([int(block.shape[0]) for block in blocks])
+        return real(self, blocks, row_caches)
+
+    monkeypatch.setattr(type(model), "mtp_verify_rows", counted)
+    generator = BatchGenerator(
+        model, max_tokens=total, prefill_step_size=4, prefill_batch_size=3,
+        sampler=lambda logits: mx.argmax(logits, -1),
+    )
+    result = {}
+    try:
+        uids = generator.insert(prompts)
+        for _ in range(12 * total):
+            _, responses = generator.next()
+            for response in responses:
+                result.setdefault(response.uid, []).append(response.token)
+            if all(len(result.get(uid, [])) >= total for uid in uids):
+                break
+    finally:
+        generator.close()
+    for uid, want in zip(uids, expected):
+        assert result[uid][:total] == want
+    assert all(sum(rows) <= decode_fused.MAX_BATCH for rows in widths)
+    together = [rows for rows in widths if len(rows) == 3]
+    assert together, "the three requests must verify in one forward"
+    assert max(max(rows) for rows in together) > 3 + 1, "a copy takes more rows than a DSpark block"
+
+
 # Two pipeline ranks run batched Lightning MTP for two requests (rank 0 holds the head and
 # the DSpark target layers, rank 1 replays its cycles).
 _CLUSTER_MTP_BATCH_RANK = """
@@ -1520,7 +1656,7 @@ stage.configure_mtp(True, 2, verify_only=rank != 0)
 together, accepted = [], []
 real = type(stage).mtp_verify_rows
 def counted(self, inputs, row_caches):
-    together.append(int(inputs.shape[0]))
+    together.append(len(inputs))
     return real(self, inputs, row_caches)
 type(stage).mtp_verify_rows = counted
 share_result = ClusterMtpSync.share_cycle_result
@@ -1530,7 +1666,7 @@ def recorded(self, *a):
     return out
 ClusterMtpSync.share_cycle_result = recorded
 
-def oracle_drafts(jobs):
+def oracle_drafts(jobs, room=None):
     # Rank 0 drafts each request's true next tokens, with a wrong last draft every third
     # position, so cycles accept and reject.
     for row, state, _, _, _ in jobs:
@@ -1887,11 +2023,11 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
         assert mx.array_equal(lg_vs[j], solo_logits[0][j]).item(), f"verify solo vs decode_block step {j}"
 
     ver_bat = [make_prefilled(prompts[r]) for r in range(2)]
-    lg_vb, _, _ = model.mtp_verify_rows(mx.array([steps[0], steps[1]]), ver_bat)
+    lg_vb, _, _ = model.mtp_verify_rows([mx.array(steps[0]), mx.array(steps[1])], ver_bat)
     mx.eval(lg_vb)
     for r in range(2):
         for j in range(r_n):
-            assert mx.array_equal(lg_vb[r, j], solo_logits[r][j]).item(), f"verify_nb vs solo step {j} req {r}"
+            assert mx.array_equal(lg_vb[r][0, j], solo_logits[r][j]).item(), f"verify_nb vs solo step {j} req {r}"
 
 
 def test_nax_compress_and_index_wk_respect_quantize_input():
@@ -2040,7 +2176,36 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
     mx.eval(ver_lg)
     assert mx.array_equal(ver_lg, solo_all).item()
 
-    b2_lg, _, _ = model.mtp_verify_rows(mx.array([block_ids, block_ids]), [c_b0, c_b1])
+    b2_lg, _, _ = model.mtp_verify_rows([mx.array(block_ids)] * 2, [c_b0, c_b1])
     mx.eval(b2_lg)
-    assert mx.array_equal(b2_lg[0], solo_all).item()
-    assert mx.array_equal(b2_lg[1], solo_all).item()
+    assert mx.array_equal(b2_lg[0][0], solo_all).item()
+    assert mx.array_equal(b2_lg[1][0], solo_all).item()
+
+
+@pytest.mark.parametrize("offset", [0.0, 1_000_000.0])
+@pytest.mark.parametrize("seed", [0, 7])
+def test_shared_min_p_verification_matches_per_request_raw_logits(offset, seed):
+    # A common offset can round a cutoff differently after log-softmax. The
+    # shared readback must retain the per-request path's raw-logit support.
+    vocab = 2 * batch_generator._MIN_P_CANDIDATES + 1
+    sampler = make_sampler(temp=0.8, min_p=0.95)
+    assert batch_generator._min_p_eligible(sampler, vocab)
+    raw = mx.full((2, vocab), offset - 40.0, mx.float32)
+    raw[:, 5], raw[:, 6] = offset, offset - 0.0625
+    lp = batch_generator._logprobs(raw)
+    drafts = mx.array([5], mx.uint32)
+    draft_lps = [mx.full((vocab,), -float("inf"))]
+    draft_lps[0][5] = 0.0
+    mx.random.seed(seed)
+    packet = batch_generator._verify_stochastic(sampler, lp, drafts, draft_lps, rows=raw)
+    expected = batch_generator._settled_verify(packet.tolist(), sampler, lp, drafts, draft_lps)
+
+    row = SimpleNamespace(samplers=[sampler], fallback_sampler=None, logits_processors=None)
+    state = SimpleNamespace(drafts=drafts, draft_accept_lps=draft_lps)
+    host = SimpleNamespace(mtp_shared_verify_rows=lambda: 16, mtp_verify_rows_ragged=True)
+    mx.random.seed(seed)
+    greedy, stochastic = fused_batch._resolve_together(
+        SimpleNamespace(model=host), [row], [state], [raw[None]]
+    )
+    assert greedy == [None]
+    assert stochastic == [expected]

@@ -36,6 +36,7 @@ from omlx.api.anthropic_utils import (
     create_ping_event,
     create_text_delta_event,
     format_sse_event,
+    is_goal_check_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
 )
@@ -823,6 +824,82 @@ class TestUsesNativeReasoningContent:
     @pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
     def test_detects_mimo_v2_family(self, model_type):
         assert uses_native_reasoning_content("any-name", config_model_type=model_type)
+
+
+class TestGoalCheckRequest:
+    STOP_SYSTEM = (
+        "You are evaluating a stop-condition hook in Claude Code. "
+        "Read the conversation transcript carefully, then judge whether "
+        "the user-provided condition is satisfied."
+    )
+
+    @pytest.mark.parametrize("as_blocks", [False, True])
+    def test_detects_stop_condition_system_envelope(self, as_blocks):
+        system = self.STOP_SYSTEM + "\nReturn a verdict for the condition."
+        if as_blocks:
+            system = [
+                SystemContent(text="x-anthropic-billing-header: version=2.1.352"),
+                SystemContent(text=system),
+            ]
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=1024,
+            system=system,
+            messages=[AnthropicMessage(role="user", content="Condition: tests pass.")],
+        )
+
+        assert is_goal_check_request(request) is True
+
+    @pytest.mark.parametrize(
+        "system, role, content",
+        [
+            (
+                "You are evaluating a hook in Claude Code. Judge this action.",
+                "user",
+                "May the assistant proceed?",
+            ),
+            (
+                "You are a coding assistant.",
+                "user",
+                'Review this code: marker = "you are evaluating a hook in claude code"',
+            ),
+            (
+                "You are a coding assistant.",
+                "assistant",
+                [
+                    ContentBlockText(
+                        text="Based on the conversation transcript above, has the "
+                        "following stopping condition been satisfied?"
+                    )
+                ],
+            ),
+            ("You are a coding assistant.", "user", STOP_SYSTEM),
+            ("You are a coding assistant.", "assistant", STOP_SYSTEM),
+            (
+                "Documented example: " + STOP_SYSTEM,
+                "user",
+                "Explain the example.",
+            ),
+            (
+                None,
+                "user",
+                "Based on the conversation transcript above, has the following "
+                "stopping condition been satisfied?",
+            ),
+        ],
+    )
+    def test_ignores_action_hooks_and_quoted_markers(self, system, role, content):
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=1024,
+            system=system,
+            messages=[
+                AnthropicMessage(role=role, content=content),
+                AnthropicMessage(role="user", content="Continue the ordinary task."),
+            ],
+        )
+
+        assert is_goal_check_request(request) is False
 
 
 class TestConvertAnthropicToInternal:

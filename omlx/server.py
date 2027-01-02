@@ -97,6 +97,7 @@ from .api.anthropic_utils import (
     create_text_delta_event,
     create_thinking_delta_event,
     is_auto_mode_classifier_request,
+    is_goal_check_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
 )
@@ -8656,6 +8657,7 @@ async def stream_anthropic_messages(
 # Fits the first classifier stage in Claude Code's 60 s deadline at about
 # 10 tok/s. Reasoning models that skip thinking often break the verdict format.
 _AUTO_MODE_CLASSIFIER_THINKING_BUDGET = 256
+_GOAL_CHECK_THINKING_BUDGET = 256
 
 
 @dataclass
@@ -8963,6 +8965,16 @@ async def create_anthropic_message(
             # names. Bound reasoning to its deadline, but do not turn it on.
             chat_kwargs["thinking_budget"] = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
             chat_kwargs["max_tokens"] += _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
+
+        if is_goal_check_request(request):
+            if merged_ct_kwargs.get("enable_thinking") is False:
+                chat_kwargs.pop("thinking_budget", None)
+            else:
+                chat_kwargs["thinking_budget"] = (
+                    min(prompt.thinking_budget, _GOAL_CHECK_THINKING_BUDGET)
+                    if prompt.thinking_budget is not None
+                    else _GOAL_CHECK_THINKING_BUDGET
+                )
 
         if internal_tools and getattr(request.tool_choice, "type", None) == "none":
             chat_kwargs["uncallable_tools"] = internal_tools

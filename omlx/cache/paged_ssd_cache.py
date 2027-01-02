@@ -57,6 +57,8 @@ try:
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
+    from .deepseek_v41_delta import DELTA_CLASS as _V41_DELTA_CLASS
+
     from ..custom_kernels.quant_matmul import fast as _quant_fast
     from ..utils.metal_sync import _mx_buffer_access_lock
 
@@ -1536,6 +1538,17 @@ class PagedSSDCacheIndex:
                 if self._directory is not None:
                     self._directory.touch(block_hash)
 
+    def forget(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
+        """Remove a block from this index without changing its directory."""
+        with self._lock:
+            if block_hash not in self._index:
+                return None
+            metadata = self._index.pop(block_hash)
+            del self._lru[block_hash]
+            self._drop_child(metadata.parent_hash)
+            self._total_size -= metadata.file_size
+            return metadata
+
     def get_lru_entries(self, count: int) -> list[PagedSSDBlockMetadata]:
         """
         Get least recently used entries.
@@ -1553,15 +1566,27 @@ class PagedSSDCacheIndex:
                     result.append(self._index[block_hash])
             return result
 
-    def lru_leaf(self, keep: tuple[bytes, ...] = ()) -> PagedSSDBlockMetadata | None:
+    def lru_leaf(
+        self, keep: tuple[bytes, ...] = (), *, unviewed: bool = False
+    ) -> PagedSSDBlockMetadata | None:
         """Least recently used block that no indexed block continues.
 
         A prefix match starts at the root and stops at the first miss, so a
         chain is evicted from its tail. A block in ``keep`` is never returned.
         """
         with self._lock:
+            views = list(self._views) if unviewed else []
+            if unviewed and len(views) == 1 and views[0].count == self.count:
+                return None
             for block_hash in self._lru:
-                if block_hash not in keep and block_hash not in self._children:
+                if (
+                    block_hash not in keep
+                    and block_hash not in self._children
+                    and (
+                        not unviewed
+                        or not any(view.contains(block_hash) for view in views)
+                    )
+                ):
                     return self._index[block_hash]
             return None
 
@@ -1849,6 +1874,13 @@ class SharedHotCacheBudget:
         with self._lock:
             return max(0, self.max_bytes - self._total_bytes)
 
+    def resize(self, max_bytes: int) -> int:
+        """Resize the shared budget and evict entries above the new limit."""
+        max_bytes = max(0, int(max_bytes))
+        with self._lock:
+            self.max_bytes = max_bytes
+        return self.shrink_to(max_bytes)
+
     def touch(self, owner: Any, block_hash: bytes) -> None:
         """Mark an entry as recently used in the global LRU order."""
         with self._lock:
@@ -1998,7 +2030,11 @@ class SharedHotCacheBudget:
 
             while self._total_bytes > self.max_bytes:
                 victim_key = self._oldest(set())
-                if victim_key == key and len(self._entries) == 1:
+                if (
+                    self.max_bytes > 0
+                    and victim_key == key
+                    and len(self._entries) == 1
+                ):
                     break
                 victim = self._pop(victim_key)
                 victims.append((victim.owner, victim.block_hash))
@@ -3803,6 +3839,7 @@ class PagedSSDCacheManager(CacheManager):
                 # Exit if shutdown was requested and queue is empty
                 if self._writer_shutdown.is_set():
                     break
+                self._enforce_size_limit_for_new_block(0)
                 continue
 
             if item is None:  # Sentinel for shutdown
@@ -4568,6 +4605,22 @@ class PagedSSDCacheManager(CacheManager):
         )
 
     @staticmethod
+    def _v41_snapshot_tensors(tensor_names, file_metadata: dict[str, str]) -> set[str]:
+        skipped = set()
+        for name in tensor_names:
+            layer, _, slot = name.rpartition("_state_")
+            if (
+                not slot.isdecimal()
+                or file_metadata.get(f"{layer}_state_class_name") != _V41_DELTA_CLASS
+                or f"{name}_zero_dim" in file_metadata
+            ):
+                continue
+            count = file_metadata.get(f"{layer}_state_count", "")
+            if count.isdecimal() and 7 <= int(slot) < int(count) - 1:
+                skipped.add(name)
+        return skipped
+
+    @staticmethod
     def _recurrent_prefixes(
         layer_cache_types: list[str] | None, meta_states: list[tuple]
     ) -> tuple[str, ...]:
@@ -4604,10 +4657,17 @@ class PagedSSDCacheManager(CacheManager):
         prefixes = PagedSSDCacheManager._rotating_prefixes(
             entry["layer_cache_types"] if skip_rotating else None
         )
+        omitted = (
+            PagedSSDCacheManager._v41_snapshot_tensors(
+                entry["tensors_raw"], entry["file_metadata"]
+            )
+            if skip_rotating
+            else set()
+        )
         layout = json.loads(entry["file_metadata"].get(_COMPRESSED_LAYOUT_KEY, "{}"))
         tensors = {}
         for name, (raw, dtype_str, shape) in entry["tensors_raw"].items():
-            skipped = name.startswith(prefixes) and shape != [1]
+            skipped = name in omitted or (name.startswith(prefixes) and shape != [1])
             tensors[name] = None if skipped else (raw, dtype_str, shape)
         payloads = {name: tensors[name][0] for name in layout if tensors[name]}
         tensors.update(decompress_tensors(payloads, layout))
@@ -4789,9 +4849,9 @@ class PagedSSDCacheManager(CacheManager):
             block_hash: Content hash for the block.
             promote_to_hot_cache: When False, do not retain SSD-loaded data in
                 the hot cache after reconstructing it for the active request.
-            skip_rotating: When True, rotating layers come back as
-                ``(None, None)`` and their windows are neither read nor
-                promoted. Stored placeholders are returned as they are.
+            skip_rotating: Omit rotating windows and V4.1 pending forwards
+                from nonfinal blocks. Load the selected endpoint without
+                this flag. Stored placeholders are returned as they are.
                 Recurrent state is skipped too when the block is not promoted.
             lazy: When True, tensors are read from the file on first use.
 
@@ -4931,13 +4991,14 @@ class PagedSSDCacheManager(CacheManager):
 
             promote = self._hot_cache_enabled and promote_to_hot_cache
             if skip_rotating:
-                prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
+                prefixes = self._rotating_prefixes(layer_cache_types)
                 if not promote:
                     prefixes += self._recurrent_prefixes(
                         layer_cache_types, block_metadata.layer_meta_states or []
                     )
+                skipped = self._v41_snapshot_tensors(arrays, file_metadata)
                 for name, arr in arrays.items():
-                    if name.startswith(prefixes) and arr.shape != (1,):
+                    if name in skipped or (name.startswith(prefixes) and arr.shape != (1,)):
                         arrays[name] = None
 
             if not lazy:
@@ -5474,17 +5535,17 @@ class PagedSSDCacheManager(CacheManager):
                 pending = self._pending_write_buffers.pop(block_hash, None)
                 self._pending_write_hashes.discard(block_hash)
 
-            metadata = self._index.remove(block_hash)
+            metadata = self._index.forget(block_hash)
             if pending is not None or metadata is not None:
                 removed = True
             if pending is not None and metadata is not None:
                 # The cancelled write leaves only an older file, if any.
                 try:
-                    metadata.file_size = metadata.file_path.stat().st_size
+                    actual_size = metadata.file_path.stat().st_size
                 except OSError:
-                    metadata = None
-            if metadata is not None:
-                self._directory_index.add(metadata)
+                    self._directory_index.remove(block_hash)
+                else:
+                    self._directory_index.update_file_size(block_hash, actual_size)
 
             return removed
 
@@ -5585,13 +5646,14 @@ class PagedSSDCacheManager(CacheManager):
         max_count: int | None = None,
         keep: tuple[bytes, ...] = (),
     ) -> list[tuple[Any, Any]]:
-        """Remove globally oldest tracked main or sidecar files.
+        """Remove tracked main or sidecar files until the size target is met.
 
-        Main blocks of every model and GDN sidecars share a single
-        deterministic LRU walk.  Equal timestamps are resolved in the fixed
-        order block, sidecar, then by the index's stable key ordering.  This
-        keeps the configured SSD limit safe while avoiding a second, competing
-        budget for GDN history.
+        Blocks that no open manager can serve are evicted before blocks a
+        manager can read.  Otherwise main blocks of every model and GDN
+        sidecars share a single deterministic LRU walk.  Equal timestamps
+        are resolved in the fixed order block, sidecar, then by the index's
+        stable key ordering.  This keeps the configured SSD limit safe while
+        avoiding a second, competing budget for GDN history.
         """
         evicted: list[tuple[Any, Any]] = []
 
@@ -5599,8 +5661,12 @@ class PagedSSDCacheManager(CacheManager):
             if max_count is not None and len(evicted) >= max_count:
                 break
 
-            block = self._directory_index.lru_leaf(keep)
-            sidecar = self._gdn_sidecar_index.lru_entry(keep)
+            block = self._directory_index.lru_leaf(keep, unviewed=True)
+            if block is None:
+                block = self._directory_index.lru_leaf(keep)
+                sidecar = self._gdn_sidecar_index.lru_entry(keep)
+            else:
+                sidecar = None
             if block is None and sidecar is None:
                 break
 
@@ -5635,6 +5701,14 @@ class PagedSSDCacheManager(CacheManager):
         actual size avoids cache oscillation around the configured limit.
         """
         effective_max = self._get_effective_max_size()
+        if (
+            self._auto_size or effective_max < self._max_size
+        ) and self._tracked_ssd_size() + estimated_new_size > effective_max:
+            # The disk sample behind this limit can be 30 s old: measure again
+            # before it evicts anything.
+            with self._lock:
+                self._disk_usage_cache = None
+            effective_max = self._get_effective_max_size()
 
         # Warn when disk pressure shrinks effective limit well below configured
         # (throttled to once per 60s to avoid log spam)

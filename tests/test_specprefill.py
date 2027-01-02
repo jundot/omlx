@@ -737,6 +737,7 @@ class TestEngineCorePropagation:
         from omlx.engine_core import EngineCore
 
         core = object.__new__(EngineCore)
+        core._terminal_error = None
         core._output_collectors = {}
         core._active_requests = {}
         core._stream_states = {}

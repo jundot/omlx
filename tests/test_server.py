@@ -1773,6 +1773,87 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
     assert "thinking_budget" not in kwargs
 
 
+class TestAnthropicGoalCheckBudget:
+    STOP_SYSTEM = (
+        "You are evaluating a stop-condition hook in Claude Code. "
+        "Read the conversation transcript carefully, then judge whether "
+        "the user-provided condition is satisfied."
+    )
+
+    @pytest.mark.parametrize(
+        "request_budget, model_budget, system_suffix, expected",
+        [
+            (0, None, "", 0),
+            (64, None, "", 64),
+            (128, None, "", 128),
+            (1024, None, "", 256),
+            (None, None, "", 256),
+            (None, 128, "", 128),
+            (
+                64,
+                None,
+                "\nQuoted prompt: You are a security monitor for autonomous "
+                "AI coding agents.",
+                64,
+            ),
+        ],
+    )
+    def test_caps_resolved_thinking_budget(
+        self, monkeypatch, request_budget, model_budget, system_suffix, expected
+    ):
+        model_settings = (
+            ModelSettings(
+                thinking_budget_enabled=True, thinking_budget_tokens=model_budget
+            )
+            if model_budget is not None
+            else None
+        )
+        kwargs = _anthropic_preflight_kwargs(
+            monkeypatch,
+            {
+                "system": self.STOP_SYSTEM + system_suffix,
+                "messages": [{"role": "user", "content": "Condition: tests pass."}],
+                "thinking": {"type": "enabled", "budget_tokens": request_budget},
+            },
+            model_settings=model_settings,
+        )
+
+        assert kwargs["thinking_budget"] == expected
+        assert kwargs["chat_template_kwargs"]["enable_thinking"] is True
+
+    @pytest.mark.parametrize(
+        "request_options, model_budget",
+        [
+            ({"thinking": {"type": "disabled"}}, None),
+            ({"thinking": {"type": "disabled", "budget_tokens": 128}}, None),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, 128),
+            ({"output_config": {"effort": "none"}}, None),
+        ],
+    )
+    def test_disabled_thinking_has_no_budget_processor(
+        self, monkeypatch, request_options, model_budget
+    ):
+        model_settings = (
+            ModelSettings(
+                thinking_budget_enabled=True, thinking_budget_tokens=model_budget
+            )
+            if model_budget is not None
+            else None
+        )
+        kwargs = _anthropic_preflight_kwargs(
+            monkeypatch,
+            {
+                "system": self.STOP_SYSTEM,
+                "messages": [{"role": "user", "content": "Condition: tests pass."}],
+                **request_options,
+            },
+            model_settings=model_settings,
+        )
+
+        assert "thinking_budget" not in kwargs
+        assert kwargs["chat_template_kwargs"]["enable_thinking"] is False
+
+
 @pytest.mark.parametrize(
     "output_config, thinking, expected",
     [
@@ -1795,7 +1876,9 @@ def test_anthropic_output_config_effort_reaches_template(
     assert kwargs["chat_template_kwargs"] == expected
 
 
-def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
+def _anthropic_preflight_kwargs(
+    monkeypatch, body, model_type="qwen3_5", model_settings=None
+):
     """Return the kwargs /v1/messages hands to engine.preflight_chat."""
     engine = MagicMock()
     engine.model_type = model_type
@@ -1817,7 +1900,9 @@ def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
     monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
     monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
     monkeypatch.setattr(srv, "validate_context_window", lambda *a, **k: None)
-    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(
+        srv, "get_model_settings_for_request", lambda name: model_settings
+    )
     monkeypatch.setitem(
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
     )

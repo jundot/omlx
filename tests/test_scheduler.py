@@ -44,6 +44,7 @@ from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.lora_adapters import AdapterSwitch
 from omlx.models.vlm import VLMModelAdapter
+from omlx.patches.deepseek_v41 import apply_patch as apply_v41_patch
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.mlx_lm_mtp import batch_generator as bg
@@ -605,6 +606,31 @@ class TestSchedulerAddRequest:
         assert request.prompt_cache is not None
         assert trim_cache_a.trim_calls == 1
         assert trim_cache_b.trim_calls == 1
+
+    def test_v41_exact_hit_reuses_previous_block(self, mock_model, mock_tokenizer):
+        apply_v41_patch()
+        mock_model.make_cache = lambda: [DeepseekV41Cache(4)]
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        pages = PagedCacheManager(block_size=2, max_blocks=4, model_name="v41")
+        tokens = [1, 2, 3, 4]
+        parent_hash = None
+        for start, block in zip(range(0, len(tokens), 2), pages.allocate_blocks_for_tokens(4)):
+            block.token_count = 2
+            pages.register_block_hash(block, tokens[start : start + 2], parent_hash)
+            parent_hash = block.block_hash
+        scheduler.paged_cache_manager = pages
+        cache = BlockAwarePrefixCache(mock_model, pages)
+        cache.reconstruct_cache = MagicMock(return_value=mock_model.make_cache())
+        scheduler.block_aware_cache = cache
+        request = Request(
+            request_id="v41", prompt=tokens, sampling_params=SamplingParams()
+        )
+
+        scheduler.add_request(request)
+        scheduler._prepare_prefix_cache_for_request(request)
+
+        assert request.cached_tokens == 2
+        assert request.remaining_tokens == [3, 4]
 
     def test_add_request_exact_cache_hit_falls_back_if_not_trimmable(
         self, mock_model, mock_tokenizer
@@ -1224,6 +1250,38 @@ class TestSchedulerAddRequest:
         assert request.request_id not in scheduler._cache_freshness_waits
         scheduler._inflight_store_info["req-prev"].shared_prefix_len = 900
         assert scheduler._should_defer_for_cache_freshness(request) is True
+        future.result.assert_not_called()
+
+    def test_admission_freshness_gate_waits_for_extra_tail_of_longer_store(
+        self, mock_model, mock_tokenizer
+    ):
+        """A store that also writes the generation-prompt tail serves a next
+        turn that drops the reply's reasoning; the wait must cover that tail."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.config.paged_cache_block_size = 2048
+        scheduler._boundary_snapshot_required = True
+        prompt = list(range(334)) + list(range(10**6, 10**6 + 72))
+
+        future = MagicMock()
+        future.done.return_value = False
+        scheduler._inflight_store_futures["req-prev"] = future
+        scheduler._inflight_store_info["req-prev"] = (
+            scheduler_module._InflightStoreInfo(
+                tokens=list(range(393)), extra_tail_len=332
+            )
+        )
+
+        request = Request(
+            request_id="req-next",
+            prompt=prompt,
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+
+        scheduler.add_request(request)
+
+        assert scheduler._should_defer_for_cache_freshness(request) is True
+        assert request.request_id in scheduler._cache_freshness_waits
         future.result.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -8874,7 +8932,7 @@ class TestStopStringOutputBuffer:
         if terminal_reason == "stop":
             assert outputs[-1].finish_reason == "tool_calls"
             assert [call["name"] for call in outputs[-1].tool_calls] == ["get"]
-            assert outputs[-1].output_text == "Prose.\n\n"
+            assert outputs[-1].output_text == "Prose."
         else:
             assert outputs[-1].finish_reason == "length"
             assert not outputs[-1].tool_calls

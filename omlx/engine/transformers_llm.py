@@ -1155,6 +1155,7 @@ class TransformersEngineCore(EngineCore):
         self._finished_at: dict[str, float] = {}
         self._last_reap = 0.0
         self._running = False
+        self._terminal_error: str | None = None
         self._task: asyncio.Task | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake_event: asyncio.Event | None = None

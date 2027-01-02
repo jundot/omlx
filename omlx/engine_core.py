@@ -465,6 +465,7 @@ class EngineCore:
 
         # Engine state
         self._running = False
+        self._terminal_error: str | None = None
         self._task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._wake_event: Optional[asyncio.Event] = None
@@ -488,8 +489,12 @@ class EngineCore:
 
     async def start(self) -> None:
         """Start the engine loop."""
+        if self._terminal_error is not None:
+            raise RuntimeError(self._terminal_error)
         if self._running:
             return
+        if self._task is not None and not self._task.done():
+            raise RuntimeError("Engine is still stopping")
 
         self._loop = asyncio.get_running_loop()
         self._wake_event = asyncio.Event()
@@ -771,12 +776,39 @@ class EngineCore:
                 logger.error(f"Engine loop error: {e}\n{traceback.format_exc()}")
                 out_of_memory = is_metal_out_of_memory(e)
                 pending_ids = self._output_collectors.keys() - self._finished_at.keys()
-                failed_ids = await loop.run_in_executor(
-                    self._mlx_executor,
-                    self.scheduler.fail_all_requests,
-                    out_of_memory,
-                )
-                pending_ids -= {r.request_id for r in list(self.scheduler.waiting)}
+                try:
+                    cleanup_future = loop.run_in_executor(
+                        self._mlx_executor,
+                        self.scheduler.fail_all_requests,
+                        out_of_memory,
+                    )
+                    failed_ids = await asyncio.shield(cleanup_future)
+                except (Exception, asyncio.CancelledError) as cleanup_error:
+                    if isinstance(cleanup_error, asyncio.CancelledError):
+
+                        def report_cleanup_failure(future: asyncio.Future[List[str]]):
+                            try:
+                                future.result()
+                            except Exception as error:
+                                exit_if_gpu_submissions_ignored(error)
+                                logger.exception(
+                                    "Failed to clean up requests after engine loop error"
+                                )
+
+                        cleanup_future.add_done_callback(report_cleanup_failure)
+                    else:
+                        exit_if_gpu_submissions_ignored(cleanup_error)
+                        logger.exception(
+                            "Failed to clean up requests after engine loop error"
+                        )
+                    failed_ids = []
+                    self._terminal_error = str(e)
+                    self._running = False
+                    pending_ids = (
+                        self._output_collectors.keys() - self._finished_at.keys()
+                    )
+                else:
+                    pending_ids -= {r.request_id for r in list(self.scheduler.waiting)}
                 error_code = "decode_memory_exceeded" if out_of_memory else None
                 for rid in pending_ids.union(failed_ids):
                     collector = self._output_collectors.get(rid)
@@ -839,6 +871,8 @@ class EngineCore:
         Returns:
             The request ID
         """
+        if self._terminal_error is not None:
+            raise RuntimeError(self._terminal_error)
         if request_id is None:
             request_id = str(uuid.uuid4())
 
@@ -907,6 +941,8 @@ class EngineCore:
             await loop.run_in_executor(
                 self._mlx_executor, self.scheduler.add_request, request
             )
+            if self._terminal_error is not None:
+                raise RuntimeError(self._terminal_error)
         except BaseException:
             # If the caller is cancelled here (e.g. the client disconnected
             # before the SSE stream began) — or the insert fails — the request

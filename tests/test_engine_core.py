@@ -917,6 +917,114 @@ class TestEngineCoreErrorPropagation:
             engine.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel_recovery", [False, True])
+    async def test_cleanup_gpu_submission_failure_keeps_fatal_policy(
+        self, mock_model, mock_tokenizer, cancel_recovery
+    ):
+        engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+        engine._running = True
+        message = "kIOGPUCommandBufferCallbackErrorSubmissionsIgnored"
+        loop = asyncio.get_running_loop()
+        engine_task = asyncio.current_task()
+        fail_started = asyncio.Event()
+        allow_fail_return = threading.Event()
+        cleanup_returned = threading.Event()
+
+        def fail_all_requests(keep_waiting):
+            loop.call_soon_threadsafe(fail_started.set)
+            try:
+                assert allow_fail_return.wait(timeout=3.0)
+                raise RuntimeError(message)
+            finally:
+                cleanup_returned.set()
+
+        async def release_cleanup():
+            await fail_started.wait()
+            if cancel_recovery:
+                engine_task.cancel()
+            else:
+                allow_fail_return.set()
+
+        release_task = asyncio.create_task(release_cleanup())
+        fatal_observed = asyncio.Event()
+        with patch(
+            "omlx.utils.fatal.fatal_exit",
+            side_effect=(
+                (lambda *_: fatal_observed.set()) if cancel_recovery else SystemExit
+            ),
+        ) as fatal:
+            try:
+                with (
+                    patch.object(engine.scheduler, "has_requests", return_value=True),
+                    patch.object(
+                        engine, "_step_burst", side_effect=ValueError("step failed")
+                    ),
+                    patch.object(
+                        engine.scheduler,
+                        "fail_all_requests",
+                        side_effect=fail_all_requests,
+                    ),
+                ):
+                    if cancel_recovery:
+                        await engine._engine_loop()
+                        assert not cleanup_returned.is_set()
+                        with pytest.raises(RuntimeError, match="^step failed$"):
+                            await engine.start()
+                        allow_fail_return.set()
+                        await asyncio.wait_for(fatal_observed.wait(), timeout=3.0)
+                    else:
+                        with pytest.raises(SystemExit):
+                            await engine._engine_loop()
+                    fatal.assert_called_once_with(
+                        f"Metal GPU submissions disabled: {message}"
+                    )
+            finally:
+                allow_fail_return.set()
+                await release_task
+                await loop.run_in_executor(engine._mlx_executor, lambda: None)
+                engine._running = False
+                engine.close()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_submission_failure_finishes_pending_requests(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+        engine._running = True
+        collector = RequestOutputCollector()
+        engine._output_collectors["pending"] = collector
+        finished = asyncio.Event()
+        engine._finished_events["pending"] = finished
+        loop = asyncio.get_running_loop()
+        submit = loop.run_in_executor
+
+        def reject_cleanup(executor, function, *args):
+            if function == engine.scheduler.fail_all_requests:
+                raise RuntimeError("executor is shut down")
+            return submit(executor, function, *args)
+
+        try:
+            with (
+                patch.object(engine.scheduler, "has_requests", return_value=True),
+                patch.object(
+                    engine, "_step_burst", side_effect=ValueError("step failed")
+                ),
+                patch.object(loop, "run_in_executor", side_effect=reject_cleanup),
+            ):
+                await engine._engine_loop()
+            output = collector.get_nowait()
+            assert (output.finished, output.finish_reason, output.error) == (
+                True,
+                "error",
+                "step failed",
+            )
+            assert finished.is_set()
+            assert not engine.is_running()
+        finally:
+            engine._running = False
+            engine.close()
+
+    @pytest.mark.asyncio
     async def test_error_output_propagates_to_collector(
         self, mock_model, mock_tokenizer
     ):
@@ -2390,6 +2498,125 @@ class TestStepBurst:
             assert engine._output_collectors["c"].get_nowait() is None
             assert failed_step_refs[0]() is None
         finally:
+            await engine.stop()
+            engine.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_during_cleanup", [False, True])
+    async def test_cleanup_error_finishes_pending_stream_and_stops_engine(
+        self, mock_model, mock_tokenizer, stop_during_cleanup
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=1)
+        engine._output_collectors["pending"] = RequestOutputCollector()
+        engine._finished_events["pending"] = asyncio.Event()
+        finished_event = engine._finished_events["pending"]
+        completed = RequestOutput(
+            request_id="completed", finished=True, finish_reason="stop"
+        )
+        engine._output_collectors["completed"] = RequestOutputCollector()
+        engine._output_collectors["completed"].put(completed)
+        engine._mark_request_finished("completed")
+        fail_started = threading.Event()
+        allow_fail_return = threading.Event()
+        cleanup_returned = threading.Event()
+        stream = engine.stream_outputs("pending")
+        next_output = asyncio.create_task(anext(stream))
+        late_add = None
+        stop_task = None
+
+        def fail_all_requests(keep_waiting):
+            fail_started.set()
+            try:
+                assert allow_fail_return.wait(timeout=3.0)
+                raise RuntimeError("cleanup failed")
+            finally:
+                cleanup_returned.set()
+
+        try:
+            with (
+                patch.object(engine.scheduler, "has_requests", return_value=True),
+                patch.object(
+                    engine.scheduler, "step", side_effect=ValueError("step failed")
+                ),
+                patch.object(
+                    engine.scheduler, "fail_all_requests", side_effect=fail_all_requests
+                ),
+            ):
+                await engine.start()
+                assert await asyncio.to_thread(fail_started.wait, 3.0)
+                late_add = asyncio.create_task(
+                    engine.add_request("generic", request_id="arrived")
+                )
+                add_queued = asyncio.Event()
+                asyncio.get_running_loop().call_soon(add_queued.set)
+                await add_queued.wait()
+                late_finished_event = engine._finished_events["arrived"]
+                if stop_during_cleanup:
+                    stop_task = asyncio.create_task(engine.stop())
+                    stop_entered = asyncio.Event()
+                    asyncio.get_running_loop().call_soon(stop_entered.set)
+                    await stop_entered.wait()
+                    with pytest.raises(
+                        RuntimeError, match="^(Engine is still stopping|step failed)$"
+                    ):
+                        await engine.start()
+                if stop_task is None:
+                    allow_fail_return.set()
+                    await asyncio.wait_for(engine._task, timeout=3.0)
+                else:
+                    await asyncio.wait_for(stop_task, timeout=1.0)
+                    assert not cleanup_returned.is_set()
+                    with pytest.raises(RuntimeError, match="^step failed$"):
+                        await engine.start()
+                    allow_fail_return.set()
+                    await asyncio.get_running_loop().run_in_executor(
+                        engine._mlx_executor, lambda: None
+                    )
+
+            assert engine.is_running() is False
+            assert finished_event.is_set()
+            assert late_finished_event.is_set()
+            try:
+                assert await late_add == "arrived"
+            except RuntimeError as error:
+                assert str(error) == "step failed"
+            else:
+                late_stream = engine.stream_outputs("arrived")
+                late_output = await anext(late_stream)
+                assert (late_output.finished, late_output.error) == (
+                    True,
+                    "step failed",
+                )
+                with pytest.raises(RuntimeError, match="^step failed$"):
+                    await anext(late_stream)
+            assert "arrived" not in engine._output_collectors
+            output = await next_output
+            assert (
+                output.request_id,
+                output.finished,
+                output.finish_reason,
+                output.error,
+                output.error_code,
+            ) == ("pending", True, "error", "step failed", None)
+            with pytest.raises(RuntimeError, match="^step failed$"):
+                await anext(stream)
+            assert "pending" not in engine._output_collectors
+            assert engine._output_collectors["completed"].get_nowait() == completed
+            with pytest.raises(RuntimeError, match="^step failed$"):
+                await engine.add_request("generic", request_id="after-failure")
+            assert "after-failure" not in engine._output_collectors
+            with pytest.raises(RuntimeError, match="^step failed$"):
+                await engine.start()
+        finally:
+            allow_fail_return.set()
+            if stop_task is not None:
+                await asyncio.gather(stop_task, return_exceptions=True)
+            next_output.cancel()
+            if late_add is not None:
+                late_add.cancel()
+                await asyncio.gather(late_add, return_exceptions=True)
+            await asyncio.gather(next_output, return_exceptions=True)
+            await stream.aclose()
             await engine.stop()
             engine.close()
 

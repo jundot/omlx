@@ -641,6 +641,36 @@ class TestBoundarySnapshotSSDStore:
 
         assert not self.store._request_dir("req-1").exists()
 
+    def test_discard_deletes_a_written_snapshot_and_leaves_one_in_flight(self):
+        import threading
+        from unittest.mock import patch
+
+        self.store.save("req-1", 1024, [MagicMock()], _mock_extract_cache_states)
+        written = self._wait_for_disk(self.store, "req-1", 1024)
+        self.store.discard("req-1", 1024)
+        assert not written.exists()
+        assert not self.store.has("req-1", 1024)
+
+        release_writer = threading.Event()
+        processed = threading.Event()
+        process_item = self.store._process_write_item
+
+        def held_item(item):
+            assert release_writer.wait(timeout=5.0)
+            try:
+                return process_item(item)
+            finally:
+                processed.set()
+
+        with patch.object(self.store, "_process_write_item", side_effect=held_item):
+            self.store.save("req-1", 2048, [MagicMock()], _mock_extract_cache_states)
+            self.store.discard("req-1", 2048)
+            release_writer.set()
+            assert processed.wait(timeout=5.0)
+
+        assert self.store._file_path("req-1", 2048).is_file()
+        assert self.store.has("req-1", 2048)
+
     def test_cleanup_all_drains_queue(self):
         """cleanup_all() should leave the snapshot directory empty no
         matter where the writer thread was in its processing cycle.
@@ -1294,3 +1324,107 @@ class TestBoundarySnapshotProvider:
 
         assert not bool(provider)
         assert 1024 not in provider
+
+
+@pytest.mark.parametrize("phase", ["discard", "writer_cleanup"])
+def test_snapshot_cleanup_preserves_a_concurrent_same_boundary_capture(tmp_path, monkeypatch, phase):
+    import threading
+
+    store = BoundarySnapshotSSDStore(tmp_path / "snapshots")
+    request_id, token_count = "recapture", 1024
+    target = store._file_path(request_id, token_count)
+    extracted = _make_extracted()
+    serialized = store._serialize_extracted(extracted, request_id, token_count)
+    # Workers operate only on pre-serialized bytes, avoiding Metal off-thread.
+    monkeypatch.setattr(store, "_serialize_extracted", lambda *args: serialized)
+    attempted, finished, gate_started = (threading.Event() for _ in range(3))
+    state = {"lock_was_free": None, "armed": False, "gated": False, "saved": False}
+
+    def recapture():
+        try:
+            state["saved"] = store.save(request_id, token_count, [], lambda _: (extracted, None))
+        finally:
+            finished.set()
+
+    resaver = threading.Thread(target=recapture, name="snapshot-recapture")
+    pending = store._pending_lock
+
+    class ObservedPendingLock:
+        def __enter__(self):
+            if threading.current_thread() is resaver:
+                acquired = pending.acquire(blocking=False)
+                state["lock_was_free"] = acquired
+                attempted.set()
+                if not acquired:
+                    pending.acquire()
+            else:
+                pending.acquire()
+            return self
+
+        def __exit__(self, *_):
+            pending.release()
+
+    monkeypatch.setattr(store, "_pending_lock", ObservedPendingLock())
+
+    def start_recapture():
+        state["gated"] = True
+        resaver.start()
+        gate_started.set()
+        assert attempted.wait(timeout=5)
+        if state["lock_was_free"]:
+            # The old implementation permits replacement publication before
+            # deleting the consumed file or its old registry entry.
+            assert finished.wait(timeout=5)
+
+    try:
+        if phase == "discard":
+            assert store.save(request_id, token_count, [], lambda _: (extracted, None))
+            with store._pending_cond:
+                assert store._pending_cond.wait_for(lambda: not store._pending_writes, timeout=5)
+            with store._writer_busy:
+                pass
+            unlink = Path.unlink
+
+            def unlink_after_recapture(path, *args, **kwargs):
+                if path == target and not state["gated"]:
+                    start_recapture()
+                return unlink(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "unlink", unlink_after_recapture)
+            store.discard(request_id, token_count)
+        else:
+            remove = store._remove_pending_if_current_locked
+            safe = store._is_safe_snapshot_path
+
+            def mark_final_check(key, item, **kwargs):
+                removed = remove(key, item, **kwargs)
+                if key == (request_id, token_count) and removed:
+                    state["armed"] = True
+                return removed
+
+            def remove_consumed_file_before_final_check(path):
+                if path == target and state["armed"] and not state["gated"]:
+                    # A consumed/moved file triggers the old writer's trailing
+                    # registry cleanup, while a new capture is published.
+                    path.unlink()
+                    start_recapture()
+                return safe(path)
+
+            monkeypatch.setattr(store, "_remove_pending_if_current_locked", mark_final_check)
+            monkeypatch.setattr(store, "_is_safe_snapshot_path", remove_consumed_file_before_final_check)
+            assert store.save(request_id, token_count, [], lambda _: (extracted, None))
+
+        assert gate_started.wait(timeout=5)
+        resaver.join(timeout=5)
+        assert not resaver.is_alive() and state["saved"]
+        with store._pending_cond:
+            assert store._pending_cond.wait_for(lambda: not store._pending_writes, timeout=5)
+        with store._writer_busy:
+            pass
+        assert target.is_file()
+        assert store.has(request_id, token_count)
+        assert store.load(request_id, token_count) is not None
+    finally:
+        if resaver.ident is not None:
+            resaver.join(timeout=5)
+        store.shutdown()

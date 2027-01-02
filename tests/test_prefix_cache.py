@@ -5365,6 +5365,76 @@ def _restore(cache, total, request_id):
     return restored, table.num_tokens
 
 
+@pytest.mark.parametrize("busy_request", [None, "released", "repeated"])
+def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(
+    tmp_path, monkeypatch, busy_request
+):
+    """Staged boundary snapshots do not hold their disk space until the store ends."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+    from omlx.scheduler import _BoundarySnapshotProvider
+
+    cache, ssd = _make_cache(tmp_path / "ssd", ssd_only=True)
+    staged = BoundarySnapshotSSDStore(tmp_path / "ssd")
+    total = NUM_BLOCKS * BLOCK_SIZE
+    boundaries = [BLOCK_SIZE * i for i in range(1, NUM_BLOCKS + 1)]
+    if busy_request:
+        import errno
+
+        busy_file = staged._file_path(busy_request, boundaries[0])
+        unlink = Path.unlink
+
+        def unlink_except_busy(path, *args, **kwargs):
+            if path == busy_file:
+                raise OSError(errno.EBUSY, "staged file busy")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink_except_busy)
+
+    def staged_after_store(request_id, first_token, keep):
+        for boundary in boundaries:
+            assert staged.save(
+                request_id, boundary, _cache_data(boundary), lambda c: (c, None)
+            )
+        with staged._pending_cond:
+            assert staged._pending_cond.wait_for(
+                lambda: not staged._pending_writes, timeout=5
+            )
+        files = [staged._file_path(request_id, boundary) for boundary in boundaries]
+        assert all(path.is_file() for path in files)
+        provider = _BoundarySnapshotProvider(staged, request_id, boundaries, {})
+        provider.keep_staged_files = keep
+        table = cache.store_cache(
+            request_id,
+            list(range(first_token, first_token + total + 2)),
+            _cache_data(total + 2),
+            model_cache_config=ModelCacheConfig.from_type_list(
+                TYPES, model_name="test-model"
+            ),
+            boundary_snapshots=provider,
+        )
+        assert len(table.block_ids) == NUM_BLOCKS
+        if request_id == busy_request:
+            # The first block is committed. Only its scratch file should remain.
+            assert [path.exists() for path in files] == [True] + [False] * (
+                NUM_BLOCKS - 1
+            )
+            assert staged.has(request_id, boundaries[0])
+            staged.cleanup_request(request_id)
+            assert not staged.has(request_id, boundaries[0])
+        return [path.exists() for path in files]
+
+    try:
+        assert staged_after_store("released", 0, keep=False) == [False] * NUM_BLOCKS
+        assert staged_after_store("kept", 100, keep=True) == [True] * NUM_BLOCKS
+        # The same prompt again: every block is already stored.
+        assert staged_after_store("repeated", 0, keep=False) == [False] * NUM_BLOCKS
+        _, restored_tokens = _restore(cache, total, "after")
+        assert restored_tokens == total
+    finally:
+        staged.shutdown()
+        ssd.close()
+
+
 def _set_flush(monkeypatch, flush_bytes, min_tokens=1):
     monkeypatch.setattr(
         prefix_cache_module, "_RESTORE_POOL_FLUSH_BYTES", flush_bytes, raising=False
@@ -5772,3 +5842,81 @@ def test_restore_pool_flush_raises_failed_command_buffer(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="GPU Hang"):
         BlockAwarePrefixCache._flush_restore_pool_if_over(1)
+
+
+def test_staged_release_keeps_failed_and_unvisited_boundaries(tmp_path, monkeypatch):
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+    from omlx.scheduler import _BoundarySnapshotProvider
+
+    cache, ssd = _make_cache(tmp_path / "ssd", ssd_only=True)
+    staged = BoundarySnapshotSSDStore(tmp_path / "boundary")
+    boundaries = [BLOCK_SIZE * i for i in range(1, NUM_BLOCKS + 1)]
+    try:
+        for tc in boundaries:
+            assert staged.save("partial", tc, _cache_data(tc), lambda c: (c, None))
+        with staged._pending_cond:
+            assert staged._pending_cond.wait_for(lambda: not staged._pending_writes, timeout=5)
+        save = ssd.save_block
+        calls = []
+
+        def fail_second_block(*args, **kwargs):
+            calls.append(kwargs["block_hash"])
+            return False if len(calls) == 2 else save(*args, **kwargs)
+
+        monkeypatch.setattr(ssd, "save_block", fail_second_block)
+        provider = _BoundarySnapshotProvider(staged, "partial", boundaries, {})
+        cfg = ModelCacheConfig.from_type_list(TYPES, model_name="test-model")
+        table = cache.store_cache(
+            "partial", list(range(boundaries[-1] + 2)), _cache_data(boundaries[-1] + 2),
+            model_cache_config=cfg, boundary_snapshots=provider,
+        )
+        assert table.num_tokens == BLOCK_SIZE
+        assert len(calls) == 2
+        assert [staged._file_path("partial", tc).exists() for tc in boundaries] == [False] + [True] * (NUM_BLOCKS - 1)
+        _, restored = _restore(cache, BLOCK_SIZE, "partial-restored")
+        assert restored == BLOCK_SIZE
+    finally:
+        staged.shutdown()
+        ssd.close()
+
+
+def test_aligned_snapshot_release_preserves_a_later_off_grid_tail(tmp_path):
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+    from omlx.scheduler import _BoundarySnapshotProvider
+
+    cache, ssd = _make_cache(tmp_path / "ssd", ssd_only=True)
+    staged = BoundarySnapshotSSDStore(tmp_path / "boundary")
+    total, tail = 2 * BLOCK_SIZE, BLOCK_SIZE + 2
+    try:
+        for tc in (BLOCK_SIZE, tail, total):
+            assert staged.save("completion", tc, _cache_data(tc), lambda c: (c, None))
+        with staged._pending_cond:
+            assert staged._pending_cond.wait_for(lambda: not staged._pending_writes, timeout=5)
+        cfg = ModelCacheConfig.from_type_list(TYPES, model_name="test-model")
+        aligned = _BoundarySnapshotProvider(staged, "completion", [BLOCK_SIZE, total], {})
+        table = cache.store_cache(
+            "completion", list(range(total + 2)), _cache_data(total + 2),
+            model_cache_config=cfg, boundary_snapshots=aligned,
+        )
+        assert table.num_tokens == total
+        assert not staged.has("completion", BLOCK_SIZE)
+        assert not staged.has("completion", total)
+        assert staged.has("completion", tail)
+        assert staged._file_path("completion", tail).is_file()
+        # Completion-tail storage consumes the off-grid snapshot separately.
+        extra = _BoundarySnapshotProvider(
+            staged, "completion", [tail], {}, tail_terminal_token_count=tail
+        )
+        grid, _ = cache.fetch_cache("generation-prompt-tail", list(range(BLOCK_SIZE)))
+        assert grid is not None and grid.num_tokens == BLOCK_SIZE
+        branch = cache.store_cache(
+            "generation-prompt-tail", list(range(tail)), _cache_data(tail),
+            model_cache_config=cfg, boundary_snapshots=extra, _store_tail_terminal=True,
+        )
+        assert branch.num_tokens == tail
+        assert not staged.has("completion", tail)
+        _, restored = _restore(cache, tail, "tail-restored")
+        assert restored == tail
+    finally:
+        staged.shutdown()
+        ssd.close()

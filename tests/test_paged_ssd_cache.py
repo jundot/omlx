@@ -289,6 +289,32 @@ class TestPagedSSDBlockMetadata:
 class TestPagedSSDCacheIndex:
     """Tests for PagedSSDCacheIndex (in-memory index)."""
 
+    def test_forget_preserves_other_view_and_unviewed_leaf_selection(self, tmp_path):
+        directory = PagedSSDCacheIndex(max_size_bytes=100)
+        first = PagedSSDCacheIndex(max_size_bytes=100, directory=directory)
+        second = PagedSSDCacheIndex(max_size_bytes=100, directory=directory)
+        def block(key, parent=None):
+            return PagedSSDBlockMetadata(
+                block_hash=key, file_path=tmp_path / key.decode(), file_size=10,
+                token_count=1, created_at=1, last_access=1, num_layers=1,
+                parent_hash=parent,
+            )
+        parent = block(b"parent")
+        child = block(b"child", b"parent")
+        other = block(b"other")
+        first.add(parent)
+        second.add(parent)
+        first.add(child)
+        directory.add(other)
+        assert first.forget(b"parent") is parent
+        assert second.contains(b"parent")
+        assert directory.total_size == 30
+        assert directory.lru_leaf(unviewed=True).block_hash == b"other"
+        assert directory.lru_leaf((b"other",), unviewed=True) is None
+        assert first.forget(b"child") is child
+        assert directory.lru_leaf(unviewed=True).block_hash == b"child"
+        assert first.lru_leaf() is None
+
     def test_empty_index(self):
         """Test empty index."""
         index = PagedSSDCacheIndex(max_size_bytes=1024**3)
@@ -1274,6 +1300,7 @@ class TestPagedSSDCacheManagerWithMLX:
         model_name: str,
         block_size: int = 256,
         layer_cache_types: list[str] | None = None,
+        numerics: str | None = None,
     ) -> Path:
         """Drop a minimally-valid versioned block on disk so we can exercise
         the startup scan without relying on the background writer."""
@@ -1308,6 +1335,7 @@ class TestPagedSSDCacheManagerWithMLX:
                     num_layers=num_layers,
                     block_size=block_size,
                     layer_cache_types=layer_cache_types,
+                    numerics=numerics,
                 ),
                 "layer_cache_types": json.dumps(layer_cache_types),
                 "created_at": "0",
@@ -1707,6 +1735,60 @@ class TestPagedSSDCacheManagerWithMLX:
             assert paths[1].exists()
             assert paths[2].exists()
             assert manager._tracked_ssd_size() <= max_size
+        finally:
+            manager.close()
+
+    def test_eviction_frees_incompatible_blocks_before_compatible_ones(
+        self, tmp_path: Path, mock_mlx
+    ):
+        mx = mock_mlx
+        cache_dir = tmp_path / "ssd_cache"
+
+        old_hashes = [bytes([0x10 + i]) + b"\x00" * 31 for i in range(2)]
+        new_hashes = [bytes([0x20 + i]) + b"\x00" * 31 for i in range(2)]
+        old_paths = []
+        for i, block_hash in enumerate(old_hashes):
+            path = self._write_versioned_fixture_block(
+                cache_dir,
+                mx,
+                block_hash,
+                num_layers=1,
+                model_name="test-model",
+                numerics="old",
+            )
+            os.utime(path, (200 + i, 200 + i))
+            old_paths.append(path)
+        new_paths = []
+        for i, block_hash in enumerate(new_hashes):
+            path = self._write_versioned_fixture_block(
+                cache_dir,
+                mx,
+                block_hash,
+                num_layers=1,
+                model_name="test-model",
+                numerics="new",
+            )
+            os.utime(path, (100 + i, 100 + i))
+            new_paths.append(path)
+
+        manager = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=1024**3,
+            expected_model_name="test-model",
+            expected_num_layers=1,
+            expected_block_size=256,
+        )
+        try:
+            manager.set_expected_layer_signature(["KVCache"], numerics="new")
+            assert manager.invalidate_stale_layer_signature() == 2
+            manager._max_size = manager._tracked_ssd_size() - 1
+            manager.enforce_size_limit()
+
+            assert not old_paths[0].exists()
+            assert old_paths[1].exists()
+            assert all(path.exists() for path in new_paths)
+            assert manager.has_block(new_hashes[0])
+            assert manager.has_block(new_hashes[1])
         finally:
             manager.close()
 
@@ -2884,6 +2966,93 @@ class TestEffectiveMaxSize:
         # effective = min(110GB, 99GB) = 99GB
         expected = int(100 * 1024**3 * 0.99)
         assert effective == expected
+
+    @pytest.mark.parametrize("shutdown", [False, True])
+    def test_idle_writer_enforces_shrinking_auto_budget(self, tmp_path, shutdown):
+        writer_loop = PagedSSDCacheManager._writer_loop
+        with patch.object(PagedSSDCacheManager, "_writer_loop"):
+            manager = PagedSSDCacheManager(
+                cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=True
+            )
+            manager._writer_thread.join()
+        try:
+            files = []
+            for number in range(3):
+                block_hash = f"idle-{number}".encode()
+                path = manager._cache_dir / "a" / f"{block_hash.hex()}.safetensors"
+                path.write_bytes(b"x" * 100)
+                files.append(path)
+                manager._index.add(
+                    PagedSSDBlockMetadata(
+                        block_hash=block_hash,
+                        file_path=path,
+                        file_size=100,
+                        token_count=256,
+                        created_at=number,
+                        last_access=number,
+                        num_layers=1,
+                    )
+                )
+            manager._disk_usage_cache = None
+            with patch(
+                "shutil.disk_usage",
+                return_value=self._make_disk_usage(1000, 700, 300),
+            ) as disk_usage:
+                assert manager.max_size == 300
+                manager._disk_usage_cache_time -= 31
+                disk_usage.return_value = self._make_disk_usage(1000, 900, 100)
+                items = iter((queue.Empty, None))
+
+                def next_item(timeout):
+                    item = next(items)
+                    if item is queue.Empty:
+                        if shutdown:
+                            manager._writer_shutdown.set()
+                        raise queue.Empty
+                    return item
+
+                with patch.object(manager._write_queue, "get", side_effect=next_item):
+                    writer_loop(manager)
+
+            assert files[0].exists() is shutdown
+            assert files[1].exists()
+            assert files[2].exists()
+            assert manager._tracked_ssd_size() == (300 if shutdown else 200)
+        finally:
+            manager.close()
+
+    @pytest.mark.parametrize("auto_size", [False, True])
+    def test_disk_limit_is_measured_again_before_it_evicts(self, tmp_path, auto_size):
+        """Space freed since the last disk sample is not evicted for."""
+        free = [50]
+
+        def disk_usage(_path):
+            return self._make_disk_usage(total=10_000, used=0, free=free[0])
+
+        with patch("shutil.disk_usage", side_effect=disk_usage):
+            manager = PagedSSDCacheManager(
+                cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=auto_size
+            )
+            try:
+                manager._index.add(
+                    PagedSSDBlockMetadata(
+                        block_hash=b"kept",
+                        file_path=tmp_path / "kept.safetensors",
+                        file_size=100,
+                        token_count=256,
+                        created_at=0,
+                        last_access=0,
+                        num_layers=1,
+                    )
+                )
+                # The sample in hand has no room for a second block.
+                assert manager._get_effective_max_size() == (25 if auto_size else 148)
+                free[0] = 950
+                manager._enforce_size_limit_for_new_block(100)
+
+                assert manager._index.contains(b"kept")
+            finally:
+                manager.close()
 
     def test_auto_budget_does_not_count_unwritten_reservations(self, tmp_path):
         manager = PagedSSDCacheManager(
@@ -5547,3 +5716,130 @@ class TestManagersShareOneDirectory:
         c = self._open(tmp_path, "a", 1 << 30)
         assert c._tracked_ssd_size() == 0
         c.close()
+
+
+class TestSharedHotCacheBudgetResize:
+    @pytest.mark.parametrize("limit,expected", [(0, 0), (1, 100)])
+    def test_only_positive_budgets_retain_a_sole_oversized_entry(
+        self, tmp_path, limit, expected
+    ):
+        budget = SharedHotCacheBudget(limit)
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=1024**2,
+            hot_cache_budget=budget,
+            hot_cache_only=True,
+        )
+        try:
+            manager._hot_cache_put(
+                b"oversized",
+                {"tensors_raw": {"keys": (bytes(100), "uint8", [100])}, "dirty": False},
+            )
+            assert budget.total_bytes == expected
+            assert manager._hot_cache_total_bytes == expected
+        finally:
+            manager.close()
+
+    def test_resize_to_zero_preserves_dirty_payload_through_native_ssd_path(self, tmp_path):
+        budget = SharedHotCacheBudget(100)
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=1024**2,
+            hot_cache_budget=budget,
+        )
+        block_hash = b"resize-dirty"
+        path = manager._cache_dir / "a" / f"{block_hash.hex()}.safetensors"
+        metadata = PagedSSDBlockMetadata(
+            block_hash=block_hash, file_path=path, file_size=100, token_count=100,
+            created_at=1, last_access=1, num_layers=1,
+        )
+        entry = {
+            "tensors_raw": {"keys": (b"x" * 100, "uint8", [100])},
+            "file_metadata": {"block_hash": block_hash.hex()},
+            "block_metadata": metadata,
+            "dirty": True,
+        }
+        try:
+            manager._hot_cache_put(block_hash, entry)
+            with patch.object(manager._write_queue, "put", side_effect=queue.Full):
+                freed = budget.resize(0)
+            assert freed == 100
+            assert budget.max_bytes == 0
+            assert budget.total_bytes == 0
+            assert manager._hot_cache_total_bytes == 0
+            assert path.read_bytes().endswith(b"x" * 100)
+            assert manager._index.get(block_hash).file_size == path.stat().st_size
+            assert not manager._pending_write_hashes
+        finally:
+            manager.close()
+
+
+@pytest.mark.parametrize("physical_exists", [False, True])
+def test_forget_pending_overwrite_preserves_other_views_and_actual_disk_size(tmp_path, physical_exists):
+    from dataclasses import replace
+
+    manager = PagedSSDCacheManager(cache_dir=tmp_path / "ssd", max_size_bytes=1024**3)
+    try:
+        path = tmp_path / "ssd" / "existing.safetensors"
+        if physical_exists:
+            path.write_bytes(b"old")
+        old = PagedSSDBlockMetadata(
+            block_hash=b"overwritten", file_path=path, file_size=3,
+            token_count=1, created_at=1, last_access=1, num_layers=1,
+        )
+        manager._index.add(old)
+        other_view = PagedSSDCacheIndex(max_size_bytes=1024**3, directory=manager._directory_index)
+        other_view.add(replace(old))
+        manager._index.add(replace(old, file_size=13))
+        later_path = tmp_path / "ssd" / "later.safetensors"
+        later_path.write_bytes(b"next")
+        later = replace(old, block_hash=b"later", file_path=later_path, file_size=4, last_access=2)
+        manager._index.add(later)
+        before = [m.block_hash for m in manager._directory_index.get_lru_entries(10)]
+        manager._pending_write_buffers[old.block_hash] = object()
+        manager._pending_write_hashes.add(old.block_hash)
+
+        assert manager.forget_block(old.block_hash)
+        assert old.block_hash not in manager._pending_write_hashes
+        assert not manager._index.contains(old.block_hash)
+        assert other_view.contains(old.block_hash) is physical_exists
+        assert path.exists() is physical_exists
+        assert manager._tracked_ssd_size() == (7 if physical_exists else 4)
+        after = [m.block_hash for m in manager._directory_index.get_lru_entries(10)]
+        assert after == (before if physical_exists else [b"later"])
+        if physical_exists:
+            assert manager._directory_index.get(old.block_hash).file_size == 3
+            assert path.read_bytes() == b"old"
+    finally:
+        manager.close()
+
+
+def test_unviewed_eviction_unlink_failure_keeps_physical_bytes_tracked(tmp_path, monkeypatch):
+    manager = PagedSSDCacheManager(cache_dir=tmp_path / "ssd", max_size_bytes=1024**3)
+    try:
+        path = tmp_path / "ssd" / "unviewed.safetensors"
+        path.write_bytes(b"payload")
+        metadata = PagedSSDBlockMetadata(
+            block_hash=b"unviewed", file_path=path, file_size=7,
+            token_count=1, created_at=1, last_access=1, num_layers=1,
+        )
+        manager._directory_index.add(metadata)
+        unlink = Path.unlink
+
+        def refuse_target(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError("fixture unlink failure")
+            return unlink(candidate, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", refuse_target)
+        victims = manager._evict_tracked_until_size(0)
+        assert len(victims) == 1
+        for index, victim in victims:
+            manager._unlink_evicted(victim, index)
+        assert path.is_file() and path.read_bytes() == b"payload"
+        assert manager._tracked_ssd_size() == 7
+        assert manager._directory_index.contains(metadata.block_hash)
+        assert not manager._index.contains(metadata.block_hash)
+        assert manager._stats["evict_unlink_failures"] == 1
+    finally:
+        manager.close()

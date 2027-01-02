@@ -95,8 +95,9 @@ def test_legacy_anchor_and_invalid_metadata():
         (4, True, False, "skip"),
     ],
 )
+@pytest.mark.parametrize("staged_provider", [False, True])
 def test_real_ssd_reopen_full_and_partial_prefix(
-    tmp_path, block_size, engram, extend_prefix, decoder_replay
+    tmp_path, block_size, engram, extend_prefix, decoder_replay, staged_provider
 ):
     """With "skip", every boundary but the last skips its decoder tail, so
     partial prefixes restore the replay slots and replay them."""
@@ -194,6 +195,9 @@ def test_real_ssd_reopen_full_and_partial_prefix(
             snapshots = {
                 end: value for end, value in snapshots.items() if end > 2 * block_size
             }
+        if staged_provider:
+            staged_counts = sorted(snapshots)
+            snapshots = _BoundarySnapshotProvider(store, "probe", staged_counts, {})
         table = prefix.store_cache(
             request_id,
             tokens,
@@ -204,6 +208,9 @@ def test_real_ssd_reopen_full_and_partial_prefix(
         )
         assert table is not None
         assert table.num_tokens == 12
+        if staged_provider:
+            assert all(not store._file_path("probe", tc).exists() for tc in staged_counts)
+            assert all(not store.has("probe", tc) for tc in staged_counts)
         _wait_empty(lambda: ssd._pending_write_hashes)
         ssd.close()
         del prefix, snapshots, full, state
@@ -421,3 +428,159 @@ def test_covered_store_repairs_blocks_stored_without_boundary_state(tmp_path):
     finally:
         store.shutdown()
         ssd.close()
+
+
+@pytest.mark.parametrize("hot", [0, 100 * 1024**2])
+@pytest.mark.parametrize("source", ["lost_boundary", "poisoned_block"])
+def test_block_without_boundary_state_keeps_the_prefix_before_it(tmp_path, hot, source):
+    """One lost boundary costs one block, not the conversation, and heals."""
+    apply_patch()
+    mx.random.seed(18)
+    model = LanguageModel(tiny())
+    name = "deepseek-v41-test"
+    tokens = list(range(3, 15))
+    paged = PagedCacheManager(
+        block_size=3, max_blocks=100, initial_blocks=100, model_name=name
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path,
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=hot,
+        hot_cache_only=False,
+        expected_model_name=name,
+    )
+    prefix = BlockAwarePrefixCache(model, paged, paged_ssd_cache_manager=ssd)
+    store = BoundarySnapshotSSDStore(tmp_path)
+
+    def extract(cache):
+        return Scheduler._extract_cache_states(SimpleNamespace(model_name=name), cache)
+
+    def park(request_id):
+        table = paged.detach_block_table(request_id)
+        if table:
+            paged.release_for_eviction(table.block_ids)
+        prefix.clear_request_entry(request_id)
+
+    def prefill_and_store(request_id, boundaries):
+        state = model.make_cache()
+        for end in range(3, 13, 3):
+            mx.eval(model._omlx_prefill(mx.array([tokens[end - 3 : end]]), cache=state))
+            assert store.save(request_id, end, state, extract, block_size=3)
+        _wait_empty(lambda: store._pending_writes)
+        full, cfg = extract(state)
+        table = prefix.store_cache(
+            request_id,
+            tokens,
+            full,
+            model_cache_config=cfg,
+            boundary_snapshots=_BoundarySnapshotProvider(
+                store, request_id, boundaries, {}
+            ),
+        )
+        hashes = [paged.allocated_blocks[b].block_hash for b in table.block_ids]
+        _wait_empty(lambda: ssd._pending_write_hashes)
+        park(request_id)
+        return hashes
+
+    def restore(request_id):
+        table, _ = prefix.fetch_cache(request_id, [*tokens, 20])
+        restored = prefix.reconstruct_cache(table)
+        park(request_id)
+        return restored
+
+    try:
+        if source == "lost_boundary":
+            assert len(prefill_and_store("lost", [3, 9])) == 1
+        else:
+            hashes = prefill_and_store("covered", [3, 6, 9])
+            _, meta = ssd.load_block_with_metadata(hashes[1])
+            ssd.delete_block(hashes[1])
+            assert ssd.save_block(
+                hashes[1],
+                [(mx.zeros((1,)), mx.zeros((1,)))] * len(meta["layer_cache_types"]),
+                3,
+                model_name=name,
+                layer_cache_types=meta["layer_cache_types"],
+                layer_meta_states=meta["layer_meta_states"],
+                parent_hash=hashes[0],
+            )
+            _wait_empty(lambda: ssd._pending_write_hashes)
+        assert restore("short")[0].size() == 3
+        assert len(prefill_and_store("healed", [3, 6, 9])) == 4
+        restored = restore("whole")
+        assert restored[0].size() == 12
+        fresh = model.make_cache()
+        for end in range(3, 13, 3):
+            model._omlx_prefill(mx.array([tokens[end - 3 : end]]), cache=fresh)
+        np.testing.assert_allclose(
+            model(mx.array([[20, 21]]), cache=restored),
+            model(mx.array([[20, 21]]), cache=fresh),
+            atol=1e-5,
+        )
+    finally:
+        store.shutdown()
+        ssd.close()
+
+
+@pytest.mark.parametrize("mode", ["hot", "ssd"])
+@pytest.mark.parametrize("version", ["3", "4"])
+def test_nonfinal_delta_omits_snapshot_tensors(tmp_path, mode, version):
+    meta = ("deepseek_v41", version, "2")
+    state = (
+        *_state(6)[:4],
+        mx.ones((1, 2, 8), mx.bfloat16),
+        mx.ones((1, 2, 8), mx.float32),
+        mx.array([[0, 1]], mx.int64),
+    )
+    if version == "4":
+        state += (
+            mx.arange(48).reshape(1, 3, 16),
+            mx.ones((1, 3, 4)),
+            mx.ones((1, 3, 8), mx.int32),
+            mx.ones((1, 3, 16), mx.int32),
+        )
+    delta = compact_state(state, meta, 3, 6)
+    marker = ("__nstate__", "DeepseekV41Delta", delta)
+    manager = PagedSSDCacheManager(
+        cache_dir=tmp_path,
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=1024**2 if mode == "hot" else 0,
+        hot_cache_only=mode == "hot",
+    )
+    try:
+        assert manager.save_block(
+            b"v41-snapshot", [marker], 3,
+            layer_cache_types=["DeepseekV41Cache"],
+            layer_meta_states=[meta],
+        )
+        _wait_empty(lambda: manager._pending_write_hashes)
+        partial, _ = manager.load_block_with_metadata(
+            b"v41-snapshot", skip_rotating=True
+        )
+        elements = partial[0][2]
+        for slot, expected in enumerate(delta):
+            if 7 <= slot < len(delta) - 1:
+                assert elements[slot] is None
+            else:
+                assert elements[slot].dtype == expected.dtype
+                np.testing.assert_array_equal(
+                    elements[slot].view(mx.uint8), expected.view(mx.uint8)
+                )
+        prefix = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+        prefix.paged_ssd_cache = manager
+        prefix.paged_cache = SimpleNamespace(
+            allocated_blocks={0: SimpleNamespace(block_hash=b"v41-snapshot")}
+        )
+        blocks = [partial]
+        prefix._load_final_windows(
+            blocks, BlockTable("partial", [0, 1], 6), ["DeepseekV41Cache"], True, 1
+        )
+        for actual, expected in zip(blocks[0][0][2], delta, strict=True):
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual.view(mx.uint8), expected.view(mx.uint8))
+        complete, _ = manager.load_block_with_metadata(b"v41-snapshot")
+        for actual, expected in zip(complete[0][2], delta, strict=True):
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual.view(mx.uint8), expected.view(mx.uint8))
+    finally:
+        manager.close()

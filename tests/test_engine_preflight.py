@@ -922,6 +922,7 @@ async def test_engine_core_add_request_cleans_up_on_scheduler_raise(
     from omlx.engine_core import EngineCore
 
     core = EngineCore.__new__(EngineCore)
+    core._terminal_error = None
     core._output_collectors = {}
     core._stream_states = {}
     core._finished_events = {}

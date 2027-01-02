@@ -60,6 +60,7 @@ from mlx_vlm.models import cache as _vlm_cache
 
 from .affine4 import Affine4KVCache
 from .api.thinking import final_turn_start
+from .cache.deepseek_v41_delta import CACHE_CLASS as V41_CACHE_CLASS
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
@@ -653,6 +654,10 @@ class _PrefillEvictionNeeded(Exception):
         self.request = request
 
 
+class _PrefillYieldNeeded(Exception):
+    pass
+
+
 def _prefill_memory_error_output(
     request_id: str,
     message: str,
@@ -742,6 +747,7 @@ class _InflightStoreInfo:
     extra_key_token_start: int | None = None
     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None
     shared_prefix_len: int = 0  # Shared system-prefix tail the store also writes
+    extra_tail_len: int = 0  # Generation-prompt tail the store also writes
 
 
 class _CacheKeys(NamedTuple):
@@ -1666,8 +1672,11 @@ _QSA_KV_CACHE_TYPES = frozenset(
 )
 
 
-# The one snapshot source allowed off the block grid.
+# Snapshot sources allowed off the block grid: the generation-prompt tail
+# captured while prefilling, and the completion tail captured at request end.
 _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
+_COMPLETION_TAIL_SOURCE = "completion_tail"
+_TAIL_SNAPSHOT_SOURCES = (_TAIL_SNAPSHOT_SOURCE, _COMPLETION_TAIL_SOURCE)
 
 
 def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
@@ -2634,6 +2643,8 @@ class _BoundarySnapshotProvider:
         in_memory_snapshots: dict[int, Any],
         paged_ssd_manager: Any | None = None,
         tail_terminal_token_count: int | None = None,
+        extra_tail_token_count: int | None = None,
+        extra_tail_snapshot: Any | None = None,
     ) -> None:
         self._store = store
         self._request_id = request_id
@@ -2642,6 +2653,10 @@ class _BoundarySnapshotProvider:
         self._paged_ssd_manager = paged_ssd_manager
         # Set when the stored sequence ends on a tail snapshot, not a boundary.
         self.tail_terminal_token_count = tail_terminal_token_count
+        # A shallower tail stored beside the terminal (the generation-prompt
+        # tail under a deeper completion tail); not a block boundary itself.
+        self.extra_tail_token_count = extra_tail_token_count
+        self._extra_tail_snapshot = extra_tail_snapshot
         self.keep_staged_files = False
 
     def __contains__(self, tc: int) -> bool:
@@ -2655,6 +2670,11 @@ class _BoundarySnapshotProvider:
             with _mx_buffer_access_lock:
                 return self._store.load(self._request_id, tc)
         return None
+
+    def release(self, tc: int) -> None:
+        """Delete the staged snapshot of a boundary whose block is stored."""
+        if self._store is not None and not self.keep_staged_files:
+            self._store.discard(self._request_id, tc)
 
     def keys(self):
         return self._valid_tcs
@@ -2671,6 +2691,29 @@ class _BoundarySnapshotProvider:
             snap = self._in_memory.get(tc)
             if snap is not None:
                 yield snap
+        if self._extra_tail_snapshot is not None:
+            yield self._extra_tail_snapshot
+
+    def extra_tail_provider(self) -> "_BoundarySnapshotProvider | None":
+        """Provider for the generation-prompt tail stored beside the terminal."""
+        tc = self.extra_tail_token_count
+        if tc is None:
+            return None
+        snapshot = self._extra_tail_snapshot
+        if snapshot is None and self._store is not None:
+            snapshot = self._store.load(self._request_id, tc)
+        if snapshot is None:
+            return None
+        provider = _BoundarySnapshotProvider(
+            store=self._store,
+            request_id=self._request_id,
+            valid_tcs=[tc],
+            in_memory_snapshots={tc: snapshot},
+            paged_ssd_manager=self._paged_ssd_manager,
+            tail_terminal_token_count=tc,
+        )
+        provider.keep_staged_files = self.keep_staged_files
+        return provider
 
     def staged_snapshot(self, token_count: int) -> Path | None:
         return self._store and self._store._file_path(self._request_id, token_count)
@@ -2793,6 +2836,7 @@ class Scheduler:
     _kept_turn_cache: _KeptTurnCache | None = None
     _GENERATION_OVERFLOW_PATTERN = "__next_prime overflow"
     _MAX_GENERATION_OVERFLOW_RETRIES = 1
+    _v41_cache = False
 
     def __init__(
         self,
@@ -3579,6 +3623,25 @@ class Scheduler:
                     extra_key_ranges,
                     hot_cache_write_back,
                 )
+            tail_provider = getattr(
+                intermediate_snapshots, "extra_tail_provider", None
+            )
+            if callable(tail_provider):
+                provider = tail_provider()
+                if provider is not None:
+                    self._store_branch_tail(
+                        request_id,
+                        token_sequence_to_store[
+                            : provider.tail_terminal_token_count
+                        ],
+                        cache_to_store,
+                        model_cache_config,
+                        provider,
+                        extra_keys,
+                        extra_key_token_start,
+                        extra_key_ranges,
+                        hot_cache_write_back,
+                    )
         finally:
             if self.paged_cache_manager is not None:
                 block_table = (
@@ -3668,6 +3731,62 @@ class Scheduler:
             )
         except Exception as e:
             logger.debug("Shared tail store failed for %s: %s", request_id, e)
+        finally:
+            table = (
+                self.paged_cache_manager.detach_block_table(store_id)
+                if self.paged_cache_manager is not None
+                else None
+            )
+            if table is not None:
+                self.paged_cache_manager.release_for_eviction(table.block_ids)
+            self.block_aware_cache.clear_request_entry(store_id)
+
+    def _store_branch_tail(
+        self,
+        request_id: str,
+        tokens: list[int],
+        cache: list[Any],
+        model_cache_config: Any | None,
+        provider: "_BoundarySnapshotProvider",
+        extra_keys: tuple[Any, ...] | None,
+        extra_key_token_start: int | None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
+        hot_cache_write_back: bool,
+    ) -> None:
+        """Store a tail that branches off the grid blocks of a stored sequence."""
+        store_id = f"{request_id}#tail"
+        block_size = self.config.paged_cache_block_size
+        grid = len(tokens) // block_size * block_size
+        try:
+            if grid:
+                # Start the table from the stored grid so the tail is the only
+                # new block and hangs under the right parent.
+                table, _ = self.block_aware_cache.fetch_cache(
+                    store_id,
+                    tokens[:grid],
+                    extra_keys=extra_keys,
+                    extra_key_token_start=extra_key_token_start,
+                    extra_key_ranges=extra_key_ranges,
+                    record_stats=False,
+                )
+                if table is None or table.num_tokens != grid:
+                    return
+            self.block_aware_cache.store_cache(
+                store_id,
+                tokens,
+                cache,
+                model_cache_config=model_cache_config,
+                boundary_snapshots=provider,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+                hot_cache_write_back=hot_cache_write_back,
+                _store_tail_terminal=True,
+            )
+        except Exception as e:
+            if is_command_buffer_error(e):
+                raise
+            logger.debug("Branch tail store failed for %s: %s", request_id, e)
         finally:
             table = (
                 self.paged_cache_manager.detach_block_table(store_id)
@@ -5476,8 +5595,7 @@ class Scheduler:
                 base_size + processed_tokens,
             ):
                 Scheduler._clear_cache(self)
-            if vlm_embeds is None:
-                self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
+            self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
             if getattr(request, "benchmark_trace", False):
                 _trace_total_ms = (
                     time.perf_counter() - _trace_chunk_start
@@ -5511,6 +5629,26 @@ class Scheduler:
                     _trace_total_ms,
                     max(0.0, _trace_total_ms - _trace_model_ms),
                 )
+
+            if vlm_embeds is not None and Scheduler._media_prefill_should_yield(
+                self,
+                request,
+                remaining=input_arr.shape[1],
+                position=base_size + processed_tokens,
+                processed=processed_tokens,
+                minimum_prefix=minimum_prefix,
+                tail_at=tail_at,
+            ):
+                if existing_cache is None:
+                    request.prompt_cache = prompt_cache
+                request.cached_tokens += processed_tokens
+                request.prefill_resumed_tokens += processed_tokens
+                request.remaining_tokens = tokens[processed_tokens:]
+                request._prefill_resumed = True
+                if _saved_rope_deltas is not None:
+                    self.model._language_model._rope_deltas = _saved_rope_deltas
+                request._prefill_saved_rope_deltas = None
+                raise _PrefillYieldNeeded
 
         # Emit final boundary snapshot if prompt lands exactly on boundary,
         # otherwise capture the tail state the prefill just produced.
@@ -6167,7 +6305,7 @@ class Scheduler:
         soft_watermark = int(soft_base * self._prefill_safe_zone_ratio)
 
         store = getattr(self, "_boundary_snapshot_store", None)
-        if store is not None and store.pending_bytes:
+        if not probe and store is not None and store.pending_bytes:
             floor = self._admission_transient_bound(
                 min(min_chunk, requested), kv_len, gathered_core=gathered_core
             )
@@ -8966,7 +9104,11 @@ class Scheduler:
                 or contended
                 or not (packing or done[0] or self._prefill_helper)
             ):
-                still_prefilling.extend(pending_prefills[index + 1 :])
+                deferred = pending_prefills[index + 1 :]
+                if not (packed or contended) or self._prefill_gate_open():
+                    still_prefilling.extend(deferred)
+                else:
+                    still_prefilling.extendleft(reversed(deferred))
                 break
 
         self.prefilling = deque(
@@ -9965,7 +10107,7 @@ class Scheduler:
         if (
             block_size <= 0
             or token_count <= 0
-            or (token_count % block_size != 0 and source != _TAIL_SNAPSHOT_SOURCE)
+            or (token_count % block_size != 0 and source not in _TAIL_SNAPSHOT_SOURCES)
         ):
             self._boundary_snapshot_diagnostics.record(
                 "capture_skipped",
@@ -10652,6 +10794,33 @@ class Scheduler:
                 extracted_in_memory[tc] = extracted_snapshot
                 provider_tcs.append(tc)
 
+        # A completion tail deeper than the generation prompt keeps the prompt
+        # tail too: a next turn that strips reasoning still resumes at the
+        # marker instead of walking back to the block grid.
+        extra_tail_tc = None
+        extra_tail_snapshot = None
+        if (
+            0 < marker < latest_tc
+            and marker % block_size
+            and marker in snapshots
+        ):
+            snap = snapshots[marker]
+            if snap is None:
+                if self._boundary_snapshot_store is not None:
+                    extra_tail_tc = marker
+            elif (
+                isinstance(snap, tuple)
+                and len(snap) == 2
+                and snap[0] == self._PREFILL_SNAPSHOT_MARKER
+            ):
+                extra_tail_tc = marker
+                extra_tail_snapshot = snap[1]
+            else:
+                extracted_tail, _ = self._extract_snapshot_cache_states(snap)
+                if extracted_tail:
+                    extra_tail_tc = marker
+                    extra_tail_snapshot = extracted_tail
+
         intermediate_snapshots = _BoundarySnapshotProvider(
             store=self._boundary_snapshot_store,
             request_id=request_id,
@@ -10659,6 +10828,8 @@ class Scheduler:
             in_memory_snapshots=extracted_in_memory,
             paged_ssd_manager=self.paged_ssd_cache_manager,
             tail_terminal_token_count=latest_tc if tail_terminal else None,
+            extra_tail_token_count=extra_tail_tc,
+            extra_tail_snapshot=extra_tail_snapshot,
         )
 
         token_sequence = (
@@ -10931,12 +11102,95 @@ class Scheduler:
             )
             return None
 
+    def _completion_tail_marker(self, request: "Request") -> int:
+        """Generation-prompt marker when a completion tail past it is cacheable."""
+        marker = getattr(request, "generation_prompt_start", 0) or 0
+        if (
+            marker <= 0
+            or not getattr(request, "generation_prompt_persists", False)
+            or not _output_tokens_cacheable(request)
+            or self.config.paged_cache_block_size <= 0
+            or not self._detect_boundary_snapshot_need()
+        ):
+            return 0
+        return marker
+
+    def _capture_completion_tail(self, request: "Request", cache: list[Any]) -> None:
+        """Snapshot the decode cache at its own offset when that extends past the marker.
+
+        Speculative decode can leave the cache a token below the emitted
+        sequence, and a parser stop can leave it at or past the scheduler's
+        stop; the cache offset is the deepest prefix the next turn shares.
+        """
+        marker = self._completion_tail_marker(request)
+        if marker <= 0:
+            return
+        offsets = [
+            offset
+            for layer in cache
+            if (offset := _first_leaf_cache_offset(layer)) is not None
+        ]
+        if not offsets or any(offset != offsets[0] for offset in offsets):
+            return
+        token_count = offsets[0]
+        folded = _request_count(request, "requeued_output_tokens")
+        sequence_len = len(request.prompt_token_ids) + len(
+            request.output_token_ids[folded:]
+        )
+        if (
+            token_count <= marker
+            or token_count > sequence_len
+            or token_count < self._minimum_prefill_prefix(request)
+        ):
+            return
+        existing = self._boundary_cache_snapshots.get(request.request_id)
+        if existing and max(existing) >= token_count:
+            return
+        snapshot = [
+            c if type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES else None
+            for c in cache
+        ]
+        aligned = token_count % self.config.paged_cache_block_size == 0
+        self._on_prefill_boundary_snapshot(
+            request.request_id,
+            snapshot,
+            token_count,
+            source="completion" if aligned else _COMPLETION_TAIL_SOURCE,
+            snapshot_block_size=self._boundary_snapshot_block_size(
+                request, token_count
+            ),
+        )
+
+    def _extract_live_decode_cache(self, request_id: str, uid: int) -> list[Any] | None:
+        """Extract a decoding row's cache for a completion tail snapshot."""
+        if self.batch_generator is None or uid is None or uid < 0:
+            return None
+        try:
+            _safe_sync_stream(self._stream)
+            with mx.stream(self._stream):
+                result = self.batch_generator.extract_cache([uid])
+        except Exception as e:
+            if is_command_buffer_error(e):
+                raise
+            logger.debug(
+                "Failed to extract live cache for completion tail %s: %s",
+                request_id,
+                e,
+            )
+            return None
+        entry = result.get(uid) if result else None
+        if not entry or not isinstance(entry[0], list):
+            return None
+        return entry[0]
+
     def _capture_finished_boundary_snapshot(
         self, request: Request, cache: list[Any]
     ) -> None:
         """Preserve a verified terminal boundary after the generator drops its UID.
 
-        Only an aligned end qualifies; a prefill tail below it does not block it.
+        An aligned end is captured as a boundary; any other end can still be a
+        completion tail past the generation prompt. A prefill tail below the
+        end blocks neither.
         """
         if getattr(request, "skip_cache_store", False):
             return
@@ -10949,7 +11203,6 @@ class Scheduler:
         if (
             block_size <= 0
             or token_count <= 0
-            or token_count % block_size
             or not self._detect_boundary_snapshot_need()
         ):
             return
@@ -10965,7 +11218,12 @@ class Scheduler:
             for layer in cache
             if (offset := _first_leaf_cache_offset(layer)) is not None
         ]
-        if not offsets or any(offset != token_count for offset in offsets):
+        if (
+            not offsets
+            or any(offset != token_count for offset in offsets)
+            or token_count % block_size
+        ):
+            self._capture_completion_tail(request, cache)
             return
         self._on_prefill_boundary_snapshot(
             request.request_id,
@@ -11014,6 +11272,14 @@ class Scheduler:
             ]
         elif folded_output_tokens:
             prompt_tokens = prompt_tokens[:-folded_output_tokens]
+        if self._completion_tail_marker(request) > 0:
+            # The parser stop skipped the generator's terminal response; take
+            # the tail from that response's cache or from the live row.
+            tail_cache = getattr(request, "_late_prompt_cache", None)
+            if tail_cache is None:
+                tail_cache = self._extract_live_decode_cache(request_id, uid)
+            if tail_cache is not None:
+                self._capture_completion_tail(request, tail_cache)
         boundary_override = self._get_boundary_store_override(request_id, prompt_tokens)
         if boundary_override is not None:
             (
@@ -11746,10 +12012,17 @@ class Scheduler:
     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
 
     def _restorable_prefix_len(
-        self, prompt_len: int, common: int, stored_len: int, shared_prefix_len: int
+        self,
+        prompt_len: int,
+        common: int,
+        stored_len: int,
+        shared_prefix_len: int,
+        extra_tail_len: int = 0,
     ) -> int:
         block = max(1, self.config.paged_cache_block_size)
         restorable = (common // block) * block
+        if restorable < extra_tail_len <= common:
+            restorable = extra_tail_len
         exact_hit = restorable == prompt_len
         if exact_hit:
             if self._gdn_split_active():
@@ -11796,7 +12069,11 @@ class Scheduler:
                 ),
             )
             restorable = self._restorable_prefix_len(
-                len(prompt), common, len(info.tokens), info.shared_prefix_len
+                len(prompt),
+                common,
+                len(info.tokens),
+                info.shared_prefix_len,
+                info.extra_tail_len,
             )
             if not restorable:
                 continue
@@ -11978,11 +12255,24 @@ class Scheduler:
         )
         return True
 
-    def _promote_past_deferred_head(self, pinned: Request | None) -> bool:
+    def _promote_past_deferred_head(
+        self,
+        pinned: Request | None,
+        *,
+        max_prompt_tokens: int | None = None,
+        text_only: bool = False,
+    ) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
             if pinned is not None and request.adapter != pinned.adapter:
                 return False
+            if text_only and request.vlm_inputs_embeds is not None:
+                continue
+            if (
+                max_prompt_tokens is not None
+                and len(request.prompt_token_ids) > max_prompt_tokens
+            ):
+                continue
             if self._should_defer_for_cache_freshness(request):
                 continue
             if self._should_defer_for_live_prefix(request):
@@ -12247,6 +12537,8 @@ class Scheduler:
 
         result = False
         for layer in layers:
+            if type(layer).__name__ == V41_CACHE_CLASS:
+                self._v41_cache = True
             if not self._cache_layer_is_reconstructible(layer):
                 logger.info(
                     "Prefix cache storage and reuse disabled: unsupported %s layers",
@@ -12293,9 +12585,11 @@ class Scheduler:
                 request.block_table = None
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
+                # V4.1 cannot rewind an exact hit for the first decode logit.
+                tokens = request.prompt_token_ids
                 block_table, remaining = prefix_cache.fetch_cache(
                     request.request_id,
-                    request.prompt_token_ids,
+                    tokens[:-1] if self._v41_cache else tokens,
                     extra_keys=request.vlm_extra_keys_for_cache,
                     extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
@@ -12618,7 +12912,8 @@ class Scheduler:
 
         # Cap the waiting queue so client-side polling can't accumulate
         # unbounded work and the scheduler can apply backpressure via 503.
-        max_waiting = max(self.config.max_num_seqs * 4, 32)
+        # Agent clients give up on a 503 but wait through a queue.
+        max_waiting = max(self.config.max_num_seqs * 4, 128)
         if len(self.waiting) >= max_waiting:
             from .exceptions import SchedulerQueueFullError
 
@@ -13718,6 +14013,8 @@ class Scheduler:
             self.prefilling = deque(
                 r for r in self.prefilling if r.request_id != request_id
             )
+        elif keep_cache and prepared is None and request.prompt_cache is not None:
+            prepared = self._prepare_abort_prefill_store(request, request.prompt_cache)
         if keep_cache and prepared is not None:
             store_future = self._submit_abort_store(request, prepared)
 
@@ -13892,6 +14189,9 @@ class Scheduler:
             extra_keys=request.vlm_extra_keys_for_cache,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            extra_tail_len=(
+                getattr(snapshots, "extra_tail_token_count", None) or 0
+            ),
         )
         # No batch row: the drain only waits for the store, then cleans up.
         self._pending_async_removes.append((None, request_id, future))
@@ -15413,6 +15713,13 @@ class Scheduler:
                     get_prefill_tracker().remove(request.request_id)
                     self._pause_for_prefill_eviction(request, e.request)
                     break
+                except _PrefillYieldNeeded:
+                    # Paused so running decodes can repay its chunks (#6307).
+                    self.uid_to_request_id.pop(temp_uid, None)
+                    self.request_id_to_uid.pop(request.request_id, None)
+                    get_prefill_tracker().remove(request.request_id)
+                    self._pause_for_decode_yield(request)
+                    break
                 except PrefillMemoryExceededError as e:
                     logger.error(
                         "Prefill capacity rejected for %s: %s",
@@ -15609,6 +15916,20 @@ class Scheduler:
                 continue
 
             if request_id in finished_ids:
+                # A parser stop finishes the request before the generator's
+                # own terminal response for the same burst; keep its cache
+                # for the completion tail snapshot.
+                late_cache = getattr(response, "prompt_cache", None)
+                if late_cache is not None:
+                    finished_request = self.running.get(request_id)
+                    if (
+                        finished_request is not None
+                        and getattr(finished_request, "_extracted_cache", None) is None
+                    ):
+                        if len(self.uid_to_request_id) > 1:
+                            with mx.stream(self._stream):
+                                late_cache = _detach_finished_row(late_cache)
+                        finished_request._late_prompt_cache = late_cache
                 continue
 
             request = self.running.get(request_id)
@@ -16335,6 +16656,14 @@ class Scheduler:
                                         ),
                                         shared_prefix_len=(
                                             len(system_store[0]) if system_store else 0
+                                        ),
+                                        extra_tail_len=(
+                                            getattr(
+                                                intermediate_snapshots,
+                                                "extra_tail_token_count",
+                                                None,
+                                            )
+                                            or 0
                                         ),
                                     )
                                 )
@@ -17270,6 +17599,48 @@ class Scheduler:
         request._extracted_cache = None
         request._model_cache_config = None
         request.specprefill_indices = None
+
+    def _media_prefill_should_yield(
+        self,
+        request: "Request",
+        *,
+        remaining: int,
+        position: int,
+        processed: int,
+        minimum_prefix: int,
+        tail_at: int | None,
+    ) -> bool:
+        if remaining <= 0 or processed <= 0 or processed < minimum_prefix:
+            return False
+        # Only the generation-prompt tail is left: finish it in this step.
+        tail = tail_at if tail_at is not None else request.generation_prompt_start
+        if tail and position >= tail:
+            return False
+        if not self.config.chunked_prefill and self._prefill_gate_open():
+            return False
+        pause_ok = getattr(self.model, "prefill_pause_ok", None)
+        if not callable(pause_ok):
+            return True
+        return pause_ok(request.prompt_token_ids, position) is not False
+
+    def _pause_for_decode_yield(self, request: "Request") -> None:
+        request.status = RequestStatus.WAITING
+        request.batch_uid = None
+        self.waiting.appendleft(request)
+        retained = sum(waiter.prompt_cache is not None for waiter in self.waiting)
+        if self._num_admitted_requests() + retained < self._effective_max_num_seqs():
+            self._promote_past_deferred_head(
+                request,
+                max_prompt_tokens=self._prefill_step_size_for_progress(
+                    0, self.config.prefill_step_size
+                ),
+                text_only=True,
+            )
+        logger.debug(
+            "Paused media prefill %s for decode fairness (%d tokens done)",
+            request.request_id,
+            request.prefill_resumed_tokens,
+        )
 
     def _pause_for_prefill_eviction(
         self,

@@ -1719,7 +1719,7 @@ async def _apply_cache_settings_runtime(
     """
     Apply cache settings at runtime.
 
-    Updates the scheduler_config and unloads all models so they
+    Updates the scheduler_config and drains loaded models so they
     will use the new cache settings when reloaded.
 
     Returns:
@@ -1792,17 +1792,26 @@ async def _apply_cache_settings_runtime(
             global_settings.cache.get_hot_cache_max_size_bytes()
         )
     if hasattr(pool, "configure_hot_cache_budget"):
-        pool.configure_hot_cache_budget()
+        await asyncio.to_thread(pool.configure_hot_cache_budget)
 
-    # Unload all loaded models so they use new config when reloaded
     loaded_models = pool.get_loaded_model_ids()
+    unloaded = deferred = failed = 0
     for model_id in loaded_models:
         try:
-            await pool._unload_engine(model_id)
+            if await pool.request_unload(
+                model_id, reason="cache settings changed", abort_active=False
+            ):
+                unloaded += 1
+            else:
+                deferred += 1
         except Exception as e:
-            logger.warning(f"Error unloading {model_id}: {e}")
+            failed += 1
+            logger.warning(f"Error requesting cache reload for {model_id}: {e}")
 
-    return True, f"Cache settings updated. Unloaded {len(loaded_models)} models."
+    return failed == 0, (
+        f"Cache settings updated. Models unloaded: {unloaded}; "
+        f"deferred: {deferred}; failed: {failed}."
+    )
 
 
 def _apply_sampling_settings_runtime(
@@ -7766,17 +7775,50 @@ def get_usage_history(
         raise HTTPException(status_code=503, detail="Usage history unavailable") from exc
 
 
+async def _build_runtime_mtp_observability(model_filter: str = ""):
+    """Best-effort numeric-only snapshots, copied on each owning MLX executor."""
+    from ..mtp_telemetry import observer_for
+
+    snapshots = []
+    unavailable = 0
+    loop = asyncio.get_running_loop()
+    for model_id, scheduler, core in _iter_loaded_scheduler_records():
+        if model_filter and model_id != model_filter:
+            continue
+        executor = getattr(core, "_mlx_executor", None)
+        if executor is None:
+            continue
+        observer = observer_for(core)
+        try:
+            # Waiting has a bounded cost; a queued copy is cancelled on timeout.
+            snapshot = await asyncio.wait_for(
+                loop.run_in_executor(executor, observer.snapshot_scheduler, scheduler),
+                timeout=0.25,
+            )
+        except Exception:  # noqa: BLE001 - optional telemetry must not break stats
+            unavailable += 1
+            continue
+        if snapshot is not None:
+            snapshots.append(snapshot)
+    if not snapshots and not unavailable:
+        return None
+    return {"engines": snapshots, "unavailable_engines": unavailable,
+        "scope": "current_active_segments_no_cross_reset_totals"}
+
+
 @router.get("/api/stats")
 async def get_server_stats(
     model: str = "",
     scope: str = "session",
     is_admin: bool = Depends(require_admin),
+    include_mtp: bool = False,
 ):
     """Get server serving stats for the Status dashboard.
 
     Args:
         model: Filter by model ID. Empty string returns global aggregate.
         scope: "session" for current session, "alltime" for persisted totals.
+        include_mtp: Opt in to executor-owned live counters; default polls enqueue none.
     """
     from ..server import resolve_model_id
     from ..server_metrics import get_server_metrics
@@ -7803,8 +7845,13 @@ async def get_server_stats(
         model_filter=model,
     )
 
+    mtp_data = (
+        await _build_runtime_mtp_observability(model_filter=resolved_model)
+        if include_mtp else None
+    )
     return {
         **snapshot,
+        **({"runtime_mtp": mtp_data} if mtp_data is not None else {}),
         "scheme": scheme,
         "host": host,
         "port": port,

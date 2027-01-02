@@ -12,6 +12,8 @@ from ...adapter.output_parser import (
 )
 from .tool_parser import parse_tool_call, tool_call_end, tool_call_start
 
+tool_call_start_with_separator = "\n\n" + tool_call_start
+
 _REPEATED_OPENERS_RE = re.compile(r"(?:\s*<｜DSML｜ (?:calls|invoke)>)+")
 
 
@@ -27,6 +29,7 @@ class DeepSeekV41OutputParserSession:
         self._stopped = False
         self._calls = []
         self._ended_by_eos = False
+        self._tool_separator = ""
 
     def notify_prefilled_thought(self):
         self._state = "reasoning"
@@ -49,7 +52,7 @@ class DeepSeekV41OutputParserSession:
                                     self._buffer[len(tool_call_start) :]
                                 )
                         if not self._calls:
-                            output.append(self._buffer)
+                            output.append(self._tool_separator + self._buffer)
                         self._buffer = ""
                     break
                 cutoff = end + len(tool_call_end)
@@ -68,7 +71,7 @@ class DeepSeekV41OutputParserSession:
                             self._calls = parse_tool_call(block[repeated.end() : end])
                             break
                     # An invalid envelope cannot terminate the assistant turn.
-                    output.append(block)
+                    output.append(self._tool_separator + block)
                     self._buffer = self._buffer[cutoff:]
                     self._state = "content"
                     continue
@@ -79,15 +82,16 @@ class DeepSeekV41OutputParserSession:
             markers = (
                 ("</think>",)
                 if self._state == "reasoning"
-                else ("<think>", tool_call_start)
+                else ("<think>", tool_call_start_with_separator, tool_call_start)
             )
             positions = [(self._buffer.find(m), m) for m in markers]
             positions = [(pos, marker) for pos, marker in positions if pos >= 0]
             if positions:
                 pos, marker = min(positions)
                 output.append(self._buffer[:pos])
-                if marker == tool_call_start:
-                    self._buffer = self._buffer[pos:]
+                if marker in (tool_call_start, tool_call_start_with_separator):
+                    self._tool_separator = marker[: len(marker) - len(tool_call_start)]
+                    self._buffer = self._buffer[pos + len(self._tool_separator) :]
                     self._state = "tool"
                 else:
                     output.append(marker)

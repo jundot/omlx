@@ -68,6 +68,23 @@ def test_real_call_after_reasoning_at_any_split():
         assert json.loads(final.tool_calls[0]["arguments"]) == {"city": "서울"}
 
 
+def test_call_separator_is_not_visible_content():
+    text = "Prose.\n\n" + CALL
+    for split in range(len(text) + 1):
+        visible, stops, final = replay(text, split)
+        assert visible == "Prose.", split
+        assert any(stops), split
+        assert final.finish_reason == "tool_calls"
+
+
+def test_trailing_newlines_without_call_stay_content():
+    text = "Prose.\n\n"
+    visible, stops, final = replay(text, 5, finish_reason="stop")
+    assert visible == text
+    assert not any(stops)
+    assert not final.tool_calls
+
+
 @pytest.mark.parametrize(
     "text", [CALL[:-3], CALL.replace('string="true"', 'string="bad"')]
 )
@@ -79,9 +96,10 @@ def test_incomplete_or_invalid_envelope_does_not_stop(text):
         assert not final.tool_calls
 
 
+@pytest.mark.parametrize("prefix", ["", "\n\n"])
 @pytest.mark.parametrize("opener", ["<｜DSML｜ invoke>", Tokenizer.tool_call_start])
-def test_repeated_openers_are_recovered_only_when_the_reply_ends_there(opener):
-    call = CALL.replace("\n", f"\n{opener}\n{opener}\n", 1)
+def test_repeated_openers_are_recovered_only_when_the_reply_ends_there(opener, prefix):
+    call = prefix + CALL.replace("\n", f"\n{opener}\n{opener}\n", 1)
     call = call.replace("서울", "<think>서울")
     for split in range(len(call) + 1):
         visible, _, final = replay(call + "\n", split, finish_reason="stop")

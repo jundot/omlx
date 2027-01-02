@@ -6650,6 +6650,46 @@ async def test_loading_a_variant_clears_its_profile_failure(small_mock_model_dir
         assert await pool.get_engine("model-a", runtime_settings=profile) is engines[2]
 
 
+class TestEnginePoolHotCacheBudgetResize:
+    def test_loaded_manager_keeps_shared_budget_across_positive_and_zero_limits(self, tmp_path):
+        from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+        pool = _make_pool(scheduler_config=SchedulerConfig(hot_cache_max_size=300))
+        budget = pool._scheduler_config.hot_cache_budget
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "cache",
+            max_size_bytes=1024**2,
+            hot_cache_only=True,
+            hot_cache_budget=budget,
+        )
+        entry = {"tensors_raw": {"keys": (bytes(100), "uint8", [100])}, "dirty": False}
+        try:
+            for block_hash in (b"oldest", b"middle", b"newest"):
+                manager._hot_cache_put(block_hash, dict(entry))
+            pool._scheduler_config.hot_cache_max_size = 200
+            pool.configure_hot_cache_budget()
+            assert pool._scheduler_config.hot_cache_budget is budget
+            assert manager._hot_cache_budget is budget
+            assert budget.max_bytes == 200
+            assert budget.total_bytes == manager._hot_cache_total_bytes == 200
+            assert list(manager._hot_cache) == [b"middle", b"newest"]
+
+            pool._scheduler_config.hot_cache_max_size = 0
+            pool.configure_hot_cache_budget()
+            assert pool._scheduler_config.hot_cache_budget is budget
+            assert budget.total_bytes == manager._hot_cache_total_bytes == 0
+            manager._hot_cache_put(b"late", dict(entry))
+            assert budget.total_bytes == manager._hot_cache_total_bytes == 0
+
+            pool._scheduler_config.hot_cache_max_size = 300
+            pool.configure_hot_cache_budget()
+            assert pool._scheduler_config.hot_cache_budget is budget
+            manager._hot_cache_put(b"re-enabled", dict(entry))
+            assert budget.total_bytes == manager._hot_cache_total_bytes == 100
+        finally:
+            manager.close()
+
+
 class TestBenchmarkHold:
     @pytest.fixture
     def pool(self, small_mock_model_dir):

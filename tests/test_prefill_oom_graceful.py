@@ -372,6 +372,16 @@ def _with_pending_snapshot(ns, *, needed_above=0):
     )
 
 
+def test_packed_prefill_probe_does_not_wait_for_pending_snapshot():
+    ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
+    before = Scheduler._prefill_peak_target(ns) + 20 * 1024**2
+    ns._fake_current = before
+    _with_pending_snapshot(ns)
+
+    assert _call(ns, 255, kv_len=260096, probe=True) == 32
+    assert ns._fake_current == before
+
+
 def test_pending_snapshot_releases_before_chunk_sizing():
     ns = _throttle_ctx(current=0, hard=24 * _GB, samples_bpt=64 * 1024)
     ns._fake_current = Scheduler._prefill_peak_target(ns) + 20 * 1024**2

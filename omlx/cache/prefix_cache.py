@@ -1223,6 +1223,8 @@ class BlockAwarePrefixCache(CacheManager):
                     # A full snapshot can follow an indivisible image prefix.
                     snapshot_base_tokens = first_boundary
 
+        release_snapshot = getattr(boundary_snapshots, "release", None)
+
         # Supersede-on-extend tracking (rotating models only, see below).
         first_new_block_idx: int | None = None
         tip_block_saved = False
@@ -1413,6 +1415,8 @@ class BlockAwarePrefixCache(CacheManager):
                                 self._backfill_checked_hashes.clear()
                     block_table.block_ids.append(existing_block.block_id)
                     block_table.num_tokens += len(block_tokens)
+                    if has_boundary_snapshot and callable(release_snapshot):
+                        release_snapshot(global_end)
                     if is_tail_terminal:
                         # The tail can age out of the index while still cached.
                         self.paged_cache.register_tail_block(
@@ -1544,6 +1548,25 @@ class BlockAwarePrefixCache(CacheManager):
                         f"(global [{global_start}:{global_end}]). Stopping block allocation."
                     )
                     # Free the block we just allocated (it has no data)
+                    self.paged_cache.free_block(block.block_id)
+                    block_table.block_ids.pop()
+                    block_table.num_tokens -= len(block_tokens)
+                    break
+
+                # A V4.1 restore joins every block's rows, so one block without
+                # its state makes all later blocks unreadable. Keep the prefix.
+                if (
+                    not snapshot_cache_data
+                    and not live_state_at_true_end
+                    and "DeepseekV41Cache" in (layer_cache_types or ())
+                ):
+                    logger.warning(
+                        "Stopping V4.1 prefix store for %s at %d tokens: "
+                        "missing boundary state at %d",
+                        request_id,
+                        global_start,
+                        global_end,
+                    )
                     self.paged_cache.free_block(block.block_id)
                     block_table.block_ids.pop()
                     block_table.num_tokens -= len(block_tokens)
@@ -1699,6 +1722,10 @@ class BlockAwarePrefixCache(CacheManager):
                                 block_table.num_tokens -= len(block_tokens)
                                 break
                         blocks_saved_to_ssd += 1
+                        if snapshot_cache_data is not None and callable(
+                            release_snapshot
+                        ):
+                            release_snapshot(block_boundary_tc)
                         if is_last_block:
                             tip_block_saved = True
                         if is_tail_terminal:
@@ -3640,6 +3667,22 @@ class BlockAwarePrefixCache(CacheManager):
                             "Truncating cached prefix before this block.",
                             block_id,
                             mismatch_reason,
+                        )
+                        self._forget_incompatible_ssd_block(
+                            block.block_hash, block.block_id
+                        )
+                        break
+
+                    if any(
+                        kind == "DeepseekV41Cache" and self._is_placeholder_state(state)
+                        for kind, state in zip(layer_cache_types or (), block_data)
+                    ):
+                        logger.warning(
+                            "Block %s was stored without its V4.1 boundary state. "
+                            "Truncating cached prefix before this block "
+                            "(%d valid blocks).",
+                            block_id,
+                            valid_block_count,
                         )
                         self._forget_incompatible_ssd_block(
                             block.block_hash, block.block_id

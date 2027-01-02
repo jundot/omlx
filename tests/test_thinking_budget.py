@@ -1157,3 +1157,20 @@ class TestResolveThinkClosePattern:
         template = "{{ '<channel|>' }} {{ '\\n<channel|>\\n\\n' }}"
         scheduler = self._make_scheduler(template)
         assert scheduler._resolve_think_close_pattern("<channel|>") == ([198], [271])
+
+
+def test_closed_budget_without_reentry_does_not_read_token_history():
+    class UnreadableHistory:
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            raise AssertionError("closed reasoning budget read token history")
+
+    proc = ThinkingBudgetProcessor(think_end_token_ids=[2], budget=1)
+    logits = _make_logits()
+    proc(_make_tokens(5, 6, 1), logits)
+    proc(_make_tokens(5, 6, 1, 2), logits)
+    assert proc._done
+    assert proc.inert_for(1)
+    assert proc(UnreadableHistory(), logits) is logits

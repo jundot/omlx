@@ -1231,12 +1231,13 @@ class EnginePool:
     def configure_hot_cache_budget(self) -> None:
         """Ensure loaded schedulers share one process-wide hot cache budget."""
         hot_max = int(getattr(self._scheduler_config, "hot_cache_max_size", 0) or 0)
+        current = getattr(self._scheduler_config, "hot_cache_budget", None)
+        if current is not None:
+            if current.max_bytes != hot_max:
+                current.resize(hot_max)
+            return
         if hot_max <= 0:
             self._scheduler_config.hot_cache_budget = None
-            return
-
-        current = getattr(self._scheduler_config, "hot_cache_budget", None)
-        if current is not None and getattr(current, "max_bytes", None) == hot_max:
             return
 
         from .cache.paged_ssd_cache import SharedHotCacheBudget

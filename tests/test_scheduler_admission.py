@@ -36,9 +36,9 @@ def _make_request(rid: str):
 
 class TestWaitingQueueCap:
     def test_admits_below_cap(self, scheduler):
-        # cap = max(max_num_seqs * 4, 32) = 32 for max_num_seqs=8
-        # Seed 31 waiting; add_request for #32 should succeed.
-        for i in range(31):
+        # cap = max(max_num_seqs * 4, 128) = 128 for max_num_seqs=8
+        # Seed 127 waiting; add_request for #128 should succeed.
+        for i in range(127):
             scheduler.waiting.append(_make_request(f"r{i}"))
         # add_request will try to tokenize / fetch cache — short-circuit by
         # making request already tokenized and skipping cache path.
@@ -53,32 +53,32 @@ class TestWaitingQueueCap:
             scheduler.add_request(req)
 
     def test_rejects_at_cap(self, scheduler):
-        # Fill up to cap (32 with max_num_seqs=8).
-        for i in range(32):
+        # Fill up to cap (128 with max_num_seqs=8).
+        for i in range(128):
             scheduler.waiting.append(_make_request(f"r{i}"))
         req = _make_request("over")
         with pytest.raises(SchedulerQueueFullError) as exc:
             scheduler.add_request(req)
-        assert exc.value.current_depth == 32
-        assert exc.value.max_depth == 32
+        assert exc.value.current_depth == 128
+        assert exc.value.max_depth == 128
 
     def test_cap_scales_with_max_num_seqs(self, scheduler):
-        # cap = max(max_num_seqs * 4, 32); when max_num_seqs=16, cap=64
-        scheduler.config.max_num_seqs = 16
-        for i in range(64):
+        # cap = max(max_num_seqs * 4, 128); when max_num_seqs=64, cap=256
+        scheduler.config.max_num_seqs = 64
+        for i in range(256):
             scheduler.waiting.append(_make_request(f"r{i}"))
         with pytest.raises(SchedulerQueueFullError) as exc:
             scheduler.add_request(_make_request("over"))
-        assert exc.value.max_depth == 64
+        assert exc.value.max_depth == 256
 
-    def test_cap_floor_at_32(self, scheduler):
-        # Tiny max_num_seqs still gets a floor of 32.
+    def test_cap_floor_at_128(self, scheduler):
+        # Tiny max_num_seqs still gets a floor of 128.
         scheduler.config.max_num_seqs = 1
-        for i in range(32):
+        for i in range(128):
             scheduler.waiting.append(_make_request(f"r{i}"))
         with pytest.raises(SchedulerQueueFullError) as exc:
             scheduler.add_request(_make_request("over"))
-        assert exc.value.max_depth == 32
+        assert exc.value.max_depth == 128
 
     def test_duplicate_request_raises_before_cap(self, scheduler):
         # Duplicate check fires before the cap check.

@@ -739,6 +739,21 @@ def is_auto_mode_classifier_request(request: MessagesRequest) -> bool:
     return _AUTO_MODE_CLASSIFIER_MARKER in system_text
 
 
+_GOAL_CHECK_SYSTEM_PREFIX = (
+    "you are evaluating a stop-condition hook in claude code. "
+    "read the conversation transcript carefully, then judge whether "
+    "the user-provided condition is satisfied."
+)
+
+
+def is_goal_check_request(request: MessagesRequest) -> bool:
+    """Match Claude Code's /goal Stop-hook evaluator system envelope."""
+    if not request.system:
+        return False
+    system_text = _extract_system_text(request.system).lstrip().lower()
+    return system_text.startswith(_GOAL_CHECK_SYSTEM_PREFIX)
+
+
 def _normalize_in_messages_system(
     request: MessagesRequest,
     *,

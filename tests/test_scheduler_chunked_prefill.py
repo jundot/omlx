@@ -2524,6 +2524,30 @@ def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, cap
     assert other_forwards == [[("x", 64), ("y", 192)]]
 
 
+def test_contended_packed_prefills_rotate_after_decode_debt(monkeypatch):
+    scheduler = _make_packed_scheduler(step_size=1024)
+    scheduler._packed_prefill_family = "deepseek_v41"
+    scheduler._packed_min_row_tokens = 64
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 256)
+    scheduler.running["decoder"] = _make_request("decoder")
+    _, a_state = _stage_prefill(scheduler, "a", 601)
+    _, b_state = _stage_prefill(scheduler, "b", 600)
+    for state in (a_state, b_state):
+        tokens = [3] * state.request.num_prompt_tokens
+        state.request.prompt = tokens
+        state.request.prompt_token_ids = tokens
+        state.request.remaining_tokens = tokens
+        state.tokens_remaining = mx.array([tokens[:-1]], dtype=mx.int32)
+        state.last_token = tokens[-1:]
+
+    assert _advance(scheduler) == ([], [])
+    scheduler._repay_decode_debt(scheduler._decode_time_owed_s)
+    assert _advance(scheduler) == ([], [])
+
+    assert a_state.tokens_processed == 256
+    assert b_state.tokens_processed == 256
+
+
 def test_contended_finish_only_preserves_finishing_head(monkeypatch):
     scheduler = _make_packed_scheduler(step_size=2048)
     scheduler._packed_prefill_family = "deepseek_v41"

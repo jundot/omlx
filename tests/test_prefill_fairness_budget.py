@@ -1,5 +1,6 @@
 """Regressions for sharing decode time between consecutive prefill forwards."""
 
+from concurrent.futures import Future
 from contextlib import contextmanager
 from itertools import count
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import pytest
+from mlx_lm.models.cache import KVCache
 
 from omlx.decode_activity import get_decode_activity
 from omlx.prefill_progress import get_prefill_tracker
@@ -647,3 +649,89 @@ def test_uncontended_short_packable_request_prefills_before_inflight_chunk(clock
     assert "chat" in scheduler.running
     assert all(tokens < 4096 for _, tokens in forwards[1])
     assert "inflight" in scheduler._prefill_states
+
+
+@pytest.mark.parametrize("has_decoder", [True, False])
+def test_media_prefill_preserves_progress_between_chunks(clock, has_decoder):
+    scheduler = make_scheduler()
+    del scheduler.model.prefill_pause_ok
+    if has_decoder:
+        scheduler.running["decoder"] = make_request("decoder")
+    request = make_request("media", 14)
+    request.vlm_inputs_embeds = mx.zeros((1, 14, 4))
+    request.vlm_extra_kwargs = {}
+    scheduler.add_request(request)
+
+    def forward(tokens, **kwargs):
+        clock.now += 0.5
+
+    scheduler.model.side_effect = forward
+    with patch("omlx.scheduler.make_prompt_cache", return_value=[]):
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert scheduled == []
+    assert rejected == []
+    assert request.cached_tokens == 4
+    assert request.remaining_tokens == list(range(4, 14))
+    assert list(scheduler.waiting) == [request]
+
+
+@pytest.mark.parametrize("capacity, scheduled_ids", [(8, ["tiny"]), (2, [])])
+def test_media_yield_admits_short_text_with_capacity_reserved(
+    clock, capacity, scheduled_ids
+):
+    scheduler = make_scheduler(max_num_seqs=capacity)
+    del scheduler.model.prefill_pause_ok
+    scheduler.running["decoder"] = make_request("decoder")
+    media = make_request("media", 14)
+    media.vlm_inputs_embeds = mx.zeros((1, 14, 4))
+    media.vlm_extra_kwargs = {}
+    scheduler.add_request(media)
+    scheduler.add_request(make_request("tiny", 3))
+
+    def forward(tokens, **kwargs):
+        clock.now += 0.5
+
+    scheduler.model.side_effect = forward
+    with (
+        patch("omlx.scheduler.make_prompt_cache", return_value=[]),
+        patch.object(scheduler, "_validate_cache", return_value=True),
+    ):
+        scheduler._schedule_waiting()
+        scheduler._repay_decode_debt(scheduler._decode_time_owed_s)
+        scheduled, rejected = scheduler._schedule_waiting()
+
+    assert [request.request_id for request in scheduled] == scheduled_ids
+    assert rejected == []
+    assert "media" not in scheduler.running
+    assert media.cached_tokens == (4 if scheduled_ids else 8)
+
+
+def test_cancelled_yielded_media_keeps_computed_prefix(clock):
+    scheduler = make_scheduler()
+    del scheduler.model.prefill_pause_ok
+    scheduler.running["decoder"] = make_request("decoder")
+    request = make_request("media", 14)
+    request.vlm_inputs_embeds = mx.zeros((1, 14, 4))
+    request.vlm_extra_kwargs = {}
+    cache = KVCache()
+
+    def forward(tokens, **kwargs):
+        keys = mx.ones((1, 1, tokens.shape[1], 4))
+        cache.update_and_fetch(keys, keys)
+        clock.now += 0.5
+
+    scheduler.model.side_effect = forward
+    scheduler.add_request(request)
+    with patch("omlx.scheduler.make_prompt_cache", return_value=[cache]):
+        scheduler._schedule_waiting()
+    scheduler.block_aware_cache = MagicMock()
+    scheduler._store_cache_executor = MagicMock()
+    scheduler._store_cache_executor.submit.return_value = Future()
+
+    scheduler.abort_request("media", keep_cache=True)
+    scheduler._process_pending_aborts()
+    assert {
+        request_id: info.tokens
+        for request_id, info in scheduler._inflight_store_info.items()
+    } == {"media": [0, 1, 2, 3]}

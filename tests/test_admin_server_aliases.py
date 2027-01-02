@@ -1366,6 +1366,7 @@ def test_cache_settings_roundtrip_preserves_engines(tmp_path, cache_size):
     pool._scheduler_config = SchedulerConfig()
     pool.get_loaded_model_ids.return_value = ["loaded-model"]
     pool._unload_engine = AsyncMock()
+    pool.request_unload = AsyncMock(return_value=True)
 
     with _patched_global_settings(gs), patch.object(_server_state, "engine_pool", pool):
         data = asyncio.run(admin_routes.get_global_settings(is_admin=True))
@@ -1390,7 +1391,10 @@ def test_cache_settings_roundtrip_preserves_engines(tmp_path, cache_size):
             )
         )
         assert "cache" in result["runtime_applied"]
-        pool._unload_engine.assert_awaited_once_with("loaded-model")
+        pool._unload_engine.assert_not_awaited()
+        pool.request_unload.assert_awaited_once_with(
+            "loaded-model", reason="cache settings changed", abort_active=False
+        )
         assert pool._scheduler_config.paged_ssd_cache_auto_size == (
             cache_size == "auto"
         )
@@ -1451,3 +1455,90 @@ def test_unavailable_ssd_cache_dir_stays_off_on_save(tmp_path):
         asyncio.run(admin_routes._apply_cache_settings_runtime(None, gs))
     assert pool._scheduler_config.paged_ssd_cache_dir is None
     assert pool._scheduler_config.paged_ssd_cache_max_size == 0
+
+
+class TestGracefulCacheSettingsReload:
+    def test_reports_immediate_deferred_and_failed_unloads(self, tmp_path, caplog):
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = MagicMock()
+        pool._scheduler_config = SchedulerConfig()
+        pool.get_loaded_model_ids.return_value = ["idle", "busy", "failed"]
+        pool.request_unload = AsyncMock(side_effect=[True, False, RuntimeError("unload failed")])
+        pool._unload_engine = AsyncMock()
+        with patch.object(_server_state, "engine_pool", pool):
+            success, message = asyncio.run(admin_routes._apply_cache_settings_runtime(None, gs))
+        assert success is False
+        assert message == "Cache settings updated. Models unloaded: 1; deferred: 1; failed: 1."
+        assert "failed" in caplog.text and "unload failed" in caplog.text
+        assert pool.request_unload.await_args_list == [
+            ((model_id,), {"reason": "cache settings changed", "abort_active": False})
+            for model_id in ("idle", "busy", "failed")
+        ]
+        pool._unload_engine.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_blocking_budget_resize_allows_event_loop_progress_before_unload(self, tmp_path):
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = MagicMock()
+        pool._scheduler_config = SchedulerConfig()
+        pool.get_loaded_model_ids.return_value = ["idle"]
+        pool.request_unload = AsyncMock(return_value=True)
+        loop = asyncio.get_running_loop()
+        progressed = threading.Event()
+        sequence = []
+
+        def stream_progress():
+            sequence.append("stream")
+            progressed.set()
+
+        def configure():
+            sequence.append("resize-start")
+            loop.call_soon_threadsafe(stream_progress)
+            assert progressed.wait(1), "budget resize blocked the event loop"
+            sequence.append("resize-end")
+
+        async def unload(*args, **kwargs):
+            sequence.append("unload")
+            return True
+
+        pool.configure_hot_cache_budget = configure
+        pool.request_unload.side_effect = unload
+        with patch.object(_server_state, "engine_pool", pool):
+            success, message = await admin_routes._apply_cache_settings_runtime(None, gs)
+        assert success is True
+        assert message == "Cache settings updated. Models unloaded: 1; deferred: 0; failed: 0."
+        assert sequence == ["resize-start", "stream", "resize-end", "unload"]
+
+    @pytest.mark.asyncio
+    async def test_active_lease_finishes_before_cache_reload_without_abort(self, tmp_path):
+        from omlx.engine_pool import EngineEntry, EnginePool
+        from omlx.exceptions import ModelBusyError
+
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = EnginePool(scheduler_config=SchedulerConfig())
+        engine = MagicMock()
+        engine.has_active_requests.return_value = False
+        engine.scheduler = None
+        engine._engine = None
+        engine.abort_all_requests = AsyncMock()
+        entry = EngineEntry(
+            model_id="busy", model_path="/tmp/busy", model_type="llm",
+            engine_type="batched", estimated_size=100, engine=engine,
+        )
+        entry.in_use = 1
+        pool._entries = {"busy": entry}
+        pool._unload_engine = AsyncMock()
+        with patch.object(_server_state, "engine_pool", pool):
+            success, message = await admin_routes._apply_cache_settings_runtime(None, gs)
+        assert success is True
+        assert message == "Cache settings updated. Models unloaded: 0; deferred: 1; failed: 0."
+        assert entry.in_use == 1
+        assert entry.abort_requested is False
+        engine.abort_all_requests.assert_not_awaited()
+        pool._unload_engine.assert_not_awaited()
+        with pytest.raises(ModelBusyError, match="unload is pending"):
+            await pool.get_engine("busy")
+        pending = pool._pending_unload_tasks["busy"]
+        await pool.release_engine("busy")
+        await asyncio.wait_for(pending, timeout=1)
+        pool._unload_engine.assert_awaited_once_with("busy")
