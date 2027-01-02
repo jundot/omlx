@@ -1883,10 +1883,10 @@ class GlobalSettings:
             errors.append("auth.allow_unauthenticated_inference must be a boolean")
 
         # Server validation
-        if not 1 <= self.server.port <= 65535:
-            errors.append(f"Invalid port: {self.server.port} (must be 1-65535)")
-        if not 1 <= self.tls.port <= 65535:
-            errors.append(f"Invalid TLS port: {self.tls.port} (must be 1-65535)")
+        if type(self.server.port) is not int or not 1 <= self.server.port <= 65535:
+            errors.append(f"Invalid port: {self.server.port!r} (must be 1-65535)")
+        if type(self.tls.port) is not int or not 1 <= self.tls.port <= 65535:
+            errors.append(f"Invalid TLS port: {self.tls.port!r} (must be 1-65535)")
         elif self.tls.enabled and self.tls.port == self.server.port:
             errors.append("TLS port must differ from the local HTTP port")
 
@@ -1975,8 +1975,11 @@ class GlobalSettings:
                 f"(must be one of {sorted(VALID_MEMORY_GUARD_TIERS)})"
             )
 
-        # Custom ceiling must be > 0 when tier == "custom"
-        if (
+        # A non-finite ceiling would persist and break JSON encoding of the
+        # settings response.
+        if not math.isfinite(self.memory.memory_guard_custom_ceiling_gb):
+            errors.append("memory_guard_custom_ceiling_gb must be finite")
+        elif (
             self.memory.memory_guard_tier == "custom"
             and self.memory.memory_guard_custom_ceiling_gb <= 0
         ):
