@@ -2971,6 +2971,7 @@ def test_causal_ane_prefill_matches_the_stock_forward(monkeypatch):
         "ane_dual_consume": consume,
     }.items():
         monkeypatch.setattr(ane_fast, name, value)
+    monkeypatch.setattr(ane_prefill, "_ane_bank_memory_headroom_ok", lambda: True)
 
     tokens = mx.random.randint(2, 58, (1, 3400))
 

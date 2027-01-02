@@ -130,7 +130,7 @@ def _source(cfg: RecurrenceConfig) -> str:
     InT pq[NQK];
     InT pa[NQK];
     InT pv[NV];
-    InT pb = InT(0);
+    BetaT pb = BetaT(0);
 #define KDA_FETCH(T0N) { \\
         const int ttn = min(TB, T - (T0N)); \\
         for (int j = 0; j < NQK; ++j) { \\
@@ -312,14 +312,20 @@ def _blocked(q, k, v, a, beta, a_log, dt_bias, lower_bound, state, cfg):
             k,
             v,
             a.astype(dtype),
-            beta.astype(dtype),
+            beta,
             a_log.reshape(H).astype(mx.float32),
             dt_bias.reshape(H, Dk).astype(mx.float32),
             mx.array([lower_bound], dtype=mx.float32),
             state.astype(mx.float32),
             T,
         ],
-        template=[("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("H", H)],
+        template=[
+            ("InT", dtype),
+            ("BetaT", beta.dtype),
+            ("Dk", Dk),
+            ("Dv", Dv),
+            ("H", H),
+        ],
         grid=(cfg.threads * (Dv // cfg.db), H, B),
         threadgroup=(cfg.threads, 1, 1),
         output_shapes=[(B, T, H, Dv), (B, H, Dv, Dk)],
@@ -535,7 +541,7 @@ def _percore_source(tb: int, max_rows: int) -> str:
         pa[j] = vec<InT, 4>(0);
     }}
     vec<InT, 2> pv[NV];
-    InT pb = InT(0);
+    BetaT pb = BetaT(0);
 #define KDA_FETCH(T0N) {{ \\
         const int ttn = min(TB, T - (T0N)); \\
         for (int j = 0; j < NQK; ++j) {{ \\
@@ -656,7 +662,14 @@ def _percore_launchable(tb: int, max_rows: int, dtype, Dk: int, Dv: int, H: int,
                 mx.zeros((1, H, Dv, Dk), dtype=mx.float32),
                 1,
             ],
-            template=[("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("H", H), ("NTG", ntg)],
+            template=[
+                ("InT", dtype),
+                ("BetaT", dtype),
+                ("Dk", Dk),
+                ("Dv", Dv),
+                ("H", H),
+                ("NTG", ntg),
+            ],
             grid=(max_rows * 8 * ntg, 1, 1),
             threadgroup=(max_rows * 8, 1, 1),
             output_shapes=[(1, 1, H, Dv), (1, H, Dv, Dk)],
@@ -697,14 +710,21 @@ def _percore(q, k, v, a, beta, a_log, dt_bias, lower_bound, state, cfg):
             k,
             v,
             a.astype(dtype),
-            beta.astype(dtype),
+            beta,
             a_log.reshape(H).astype(mx.float32),
             dt_bias.reshape(H, Dk).astype(mx.float32),
             mx.array([lower_bound], dtype=mx.float32),
             state.astype(mx.float32),
             T,
         ],
-        template=[("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("H", H), ("NTG", ntg)],
+        template=[
+            ("InT", dtype),
+            ("BetaT", beta.dtype),
+            ("Dk", Dk),
+            ("Dv", Dv),
+            ("H", H),
+            ("NTG", ntg),
+        ],
         grid=(max_rows * 8 * ntg, 1, B),
         threadgroup=(max_rows * 8, 1, 1),
         output_shapes=[(B, T, H, Dv), (B, H, Dv, Dk)],
@@ -727,7 +747,7 @@ def kda_recurrence(
     """Vector-gated delta rule over a prompt chunk (safe-gate variant).
 
     q, k, a: [B, T, H, 128]; v: [B, T, H, 128]; beta: [B, T, H] (sigmoid
-    already applied); a_log: [H] fp32; dt_bias: [H * 128] fp32; state:
+    already applied; fp32 stays fp32); a_log: [H] fp32; dt_bias: [H * 128] fp32; state:
     [B, H, 128, 128] fp32. Returns y [B, T, H, 128] (q.dtype) and the fp32
     state, like ``gated_delta_update(..., lower_bound=lower_bound)``.
 
@@ -737,6 +757,8 @@ def kda_recurrence(
     Dk, Dv = q.shape[-1], v.shape[-1]
     if Dk != 128 or Dv != 128:
         raise ValueError("kda_recurrence needs 128-wide heads")
+    if beta.dtype != mx.float32:
+        beta = beta.astype(q.dtype)
     if isinstance(config, RecurrenceConfig):
         return _blocked(q, k, v, a, beta, a_log, dt_bias, lower_bound, state, config)
     if config is None and not _PERCORE_DEFAULT:
