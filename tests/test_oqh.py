@@ -2565,14 +2565,54 @@ _SEARCH_DIGESTS = {
 }
 
 
+def _search_digest(tiles, code):
+    states, fine, status = encode.search(mx.array(tiles), code)
+    assert not np.array(status).any()
+    found = np.array(states).tobytes() + np.array(fine).tobytes()
+    return hashlib.sha256(found).hexdigest()[:16]
+
+
 @pytest.mark.parametrize("code", sorted(_SEARCH_DIGESTS))
 def test_trellis_search_keeps_its_states(code):
     rng = np.random.default_rng(0)
-    tiles = mx.array(rng.standard_normal((64, 64, 4)).astype(np.float32))
-    states, fine, status = encode.search(tiles, code)
-    assert not np.array(status).any()
-    found = np.array(states).tobytes() + np.array(fine).tobytes()
-    assert hashlib.sha256(found).hexdigest()[:16] == _SEARCH_DIGESTS[code]
+    tiles = rng.standard_normal((64, 64, 4)).astype(np.float32)
+    assert _search_digest(tiles, code) == _SEARCH_DIGESTS[code]
+
+
+@pytest.mark.parametrize(
+    "code,digest",
+    [
+        ("t2", "51fb1e73f2af97c1"),
+        ("t2p5", "f987617154e22027"),
+        ("t3", "dfe8dd18e666789c"),
+    ],
+)
+def test_syav_search_at_rounding_boundaries(code, digest):
+    levels = (np.arange(256, dtype=np.float32) - codes.CENTRE[code]) * encode.UNIT[code]
+    midpoints = (levels[:-1] + levels[1:]) * 0.5
+    x = np.random.default_rng(42).choice(midpoints, (16, 64, 4))
+    tiles = np.concatenate([np.nextafter(x, -np.inf), x, np.nextafter(x, np.inf)])
+    assert _search_digest(tiles, code) == digest
+
+
+@pytest.mark.parametrize(
+    "code,digest",
+    [
+        ("t2", "34c75375d7b04b0b"),
+        ("t2p5", "737f323f05b6eabb"),
+        ("t3", "8a511ca3bd8b556d"),
+        ("t3p5", "8d6eca2f8500c895"),
+        ("t4", "c67b1139a12d1202"),
+        ("t5", "4e0500eade8c1826"),
+        ("t6", "702ecd927b469dbb"),
+    ],
+)
+def test_trellis_search_with_repeated_prefixes(code, digest):
+    # Identical leading targets but different suffixes: a symbol must travel
+    # with its own first-parent word when candidates change places.
+    tiles = np.random.default_rng(137).standard_normal((16, 64, 4)).astype(np.float32)
+    tiles[:, :, :2] = 0
+    assert _search_digest(tiles, code) == digest
 
 
 @pytest.mark.parametrize("code", ["t2", "t3p5", "t6"])

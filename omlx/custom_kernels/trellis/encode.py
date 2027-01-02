@@ -98,6 +98,16 @@ constant uint SK1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
 inline ulong shx(ulong v, ushort m) { uint2 u = as_type<uint2>(v); u.x = simd_shuffle_xor(u.x, m); u.y = simd_shuffle_xor(u.y, m); return as_type<ulong>(u); }
 inline uint shx(uint v, ushort m) { return simd_shuffle_xor(v, m); }
 inline uint hist_shift(uint span) { if (span <= 256u) return 0u; const uint bits = 32u - clz(span - 1u); return bits > 8u ? bits - 8u : 0u; }
+struct Candidate {
+  uint r, word;
+  float prefix;
+};
+inline void order_pair(thread Candidate& a, thread Candidate& b) {
+  if (a.prefix > b.prefix) { const Candidate tmp = a; a = b; b = tmp; }
+}
+inline uint step_word(uint a, uint b) {
+  return (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
+}
 template <typename T> inline T sg_step(T v, uint lane, ushort j, bool asc) {
   const T o = shx(v, j);
   const bool tmin = ((lane & j) == 0) == asc;
@@ -623,72 +633,92 @@ for (uint pass = 1; pass <= 2; pass++) {
             const uint m0 = sst[sl], m1 = sst[sl + 1];
             const uint g1 = bG[j];
             const uint bkt = g1 & maskB;
-            const bool one = (m1 == m0 + 1);
             const uint gA = (g1 << KS) * (SPLIT ? SK0[ph] : SYK[ph]);
             const uint gB = SPLIT ? (Q2 ? 0u : (g1 << KS) * SK1[ph]) : (lane & HMASK) * (SYK[ph] << 8);
             const uint rofs = SPLIT ? ((bkt & LOWMASK) << KS) : 0u;
-            for (uint base = 0; base < R; base += 32) {
+            // Group likely survivors into the same SIMD rounds. Each lane owns
+            // symbols 32 apart, so its SYAV high bits (lane & HMASK) never change.
+            constexpr uint rounds = R < 128 ? 2 : 4;
+            constexpr bool share3 = L - KS >= 24;
+            for (uint base = 0; base < R; base += 32 * rounds) {
               if (!(mmin + elb[SPLIT ? rofs + base : (base >> HB)] < Tw)) break;
-              const uint idx = base + lane;
-              const uint r = SPLIT ? rofs + idx : idx >> HB;
-              const float lbv = elb[r];
-              const bool alive = mmin + lbv < Tw;
-              float best = Tw;
-              if (alive && one) {
+              Candidate v[4];
+              #pragma unroll
+              for (uint i = 0; i < rounds; i++) {
+                const uint idx = base + i * 32 + lane;
+                const uint r = SPLIT ? rofs + idx : idx >> HB;
+                // The first parent fixes the low L-KS bits for the bucket.
+                // Reuse only complete bytes, preserving the original sum order.
+                uint word;
                 float e;
                 if (SPLIT) {
-                  const uint2 sk2 = ((threadgroup uint2*)symK)[r];
-                  const uint A = gA + sk2.x;
-                  uint cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-                  if (!Q2) cw += (gB + sk2.y) & 0x0F0F0F0Fu;
-                  e = e0s[r] + tab[64 + ((cw >> 8) & 0xFFu)];
-                  e = e + tab[128 + ((cw >> 16) & 0xFFu)];
-                  e = e + tab[192 + (cw >> 24)];
+                  const uint2 sk = ((threadgroup uint2*)symK)[r];
+                  word = step_word(gA + sk.x, Q2 ? 0u : gB + sk.y);
+                  e = e0s[r] + tab[64 + ((word >> 8) & 0xFFu)];
+                  if (share3) e += tab[128 + ((word >> 16) & 0xFFu)];
                 } else {
-                  const uint r1 = gA + gB + symK[r];
-                  const uint w = ((r1 & 0x87878787u) * 0x11u) + r1;
-                  const float d1 = fma(-(U2F((w >> 8) & 0xFFu) - CEN), UNIT, x1);
-                  const float d2 = fma(-(U2F((w >> 16) & 0xFFu) - CEN), UNIT, x2);
-                  const float d3 = fma(-(U2F(w >> 24) - CEN), UNIT, x3);
-                  e = e0s[r];
-                  e = fma(d1, d1, e);
-                  e = fma(d2, d2, e);
-                  e = fma(d3, d3, e);
-                }
-                best = mmin + e;
-              } else if (alive) {
-                const float e0 = e0s[r];
-                const uint c = SPLIT ? (uint)ro[r] : (((idx & HMASK) << 8) | ro[r]);
-                for (uint m = m0; m < m1; m++) {
-                  const uint jm = mem[m];
-                  const float Mj = bM[jm];
-                  if (!(Mj + lbv < best)) break;
-                  const uint s = (bG[jm] << KS) | c;
-                  float e;
-                  if (SPLIT) {
-                    const uint A = s * SK0[ph];
-                    uint cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-                    if (!Q2) cw += (s * SK1[ph]) & 0x0F0F0F0Fu;
-                    e = e0 + tab[64 + ((cw >> 8) & 0xFFu)];
-                    e = e + tab[128 + ((cw >> 16) & 0xFFu)];
-                    e = e + tab[192 + (cw >> 24)];
-                  } else {
-                    const uint r1 = s * SYK[ph];
-                    const uint w = ((r1 & 0x87878787u) * 0x11u) + r1;
-                    const float d1 = fma(-(float((w >> 8) & 0xFFu) - CEN), UNIT, x1);
-                    const float d2 = fma(-(float((w >> 16) & 0xFFu) - CEN), UNIT, x2);
-                    const float d3 = fma(-(float(w >> 24) - CEN), UNIT, x3);
-                    e = e0;
-                    e = fma(d1, d1, e);
+                  const uint a = gA + gB + symK[r];
+                  word = ((a & 0x87878787u) * 0x11u) + a;
+                  const float d1 = fma(-(U2F((word >> 8) & 0xFFu) - CEN), UNIT, x1);
+                  e = fma(d1, d1, e0s[r]);
+                  if (share3) {
+                    const float d2 = fma(-(U2F((word >> 16) & 0xFFu) - CEN), UNIT, x2);
                     e = fma(d2, d2, e);
-                    e = fma(d3, d3, e);
                   }
-                  const float cst = Mj + e;
-                  if (cst < best) best = cst;
                 }
+                v[i] = Candidate{r, word, mmin + elb[r] < Tw && mmin + e < Tw ? e : QINF};
               }
-              const bool hit = alive && best < Tw;
-              COMMIT(hit, best, (bkt << KS) | (SPLIT ? (uint)ro[r] : (((idx & HMASK) << 8) | ro[r])));
+              order_pair(v[0], v[1]);
+              if (rounds == 4) {
+                order_pair(v[2], v[3]);
+                order_pair(v[0], v[2]);
+                order_pair(v[1], v[3]);
+                order_pair(v[1], v[2]);
+              }
+              #pragma unroll
+              for (uint i = 0; i < rounds; i++) {
+                const uint r = v[i].r;
+                const float prefix = v[i].prefix;
+                const float bound = max(elb[r], prefix);
+                // COMMIT may tighten Tw between rounds. Keep the ballot collective.
+                const bool alive = mmin + bound < Tw;
+                if (!simd_any(alive)) continue;
+                float best = Tw;
+                if (alive) {
+                  for (uint m = m0; m < m1; m++) {
+                    float cost = mmin;
+                    uint word = v[i].word;
+                    if (m != m0) {
+                      const uint jm = mem[m];
+                      cost = bM[jm];
+                      if (!(cost + bound < best)) break;
+                      const uint s = bG[jm] << KS;
+                      if (SPLIT) {
+                        const uint2 sk = ((threadgroup uint2*)symK)[r];
+                        word = step_word(s * SK0[ph] + sk.x, Q2 ? 0u : s * SK1[ph] + sk.y);
+                      } else {
+                        const uint a = s * SYK[ph] + gB + symK[r];
+                        word = ((a & 0x87878787u) * 0x11u) + a;
+                      }
+                    }
+                    float e = prefix;
+                    if (SPLIT) {
+                      if (!share3) e += tab[128 + ((word >> 16) & 0xFFu)];
+                      e += tab[192 + (word >> 24)];
+                    } else {
+                      if (!share3) {
+                        const float d2 = fma(-(U2F((word >> 16) & 0xFFu) - CEN), UNIT, x2);
+                        e = fma(d2, d2, e);
+                      }
+                      const float d3 = fma(-(U2F(word >> 24) - CEN), UNIT, x3);
+                      e = fma(d3, d3, e);
+                    }
+                    best = min(best, cost + e);
+                  }
+                }
+                const bool hit = best < Tw;
+                COMMIT(hit, best, (bkt << KS) | (SPLIT ? (uint)ro[r] : (((lane & HMASK) << 8) | ro[r])));
+              }
             }
           }
         }
