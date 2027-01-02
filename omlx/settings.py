@@ -632,7 +632,7 @@ MemoryGuardTier = Literal["safe", "balanced", "aggressive", "custom"]
 VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"}
 
 # KV cache storage formats `splash serve --kv-format` accepts.
-SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4", "q4_gs32_zpf16"})
+SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
 SPLASH_MAX_CONCURRENT_REQUESTS = 64

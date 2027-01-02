@@ -543,7 +543,7 @@
   "settings.integrations.splash.use_auto": "Rileva automaticamente",
   "settings.integrations.splash.cancel": "Annulla",
   "settings.integrations.splash.kv_format": "Precisione cache KV",
-  "settings.integrations.splash.kv_format_hint": "A parità di memoria, int8 contiene circa il doppio del contesto di bf16. nvfp4 ne contiene circa 1,7 volte rispetto a int8, ma solo su Qwen4-35B-A3B, addestrato con quel formato KV; gli altri modelli Splash restano su int8. Richiede Splash 1.8.0 o successivo. q4_gs32_zpf16 memorizza la cache KV a 4 bit con cui Muse Glimmer è stato addestrato (le sue finestre scorrevoli restano bf16) e occupa più memoria di int8; da preferire per la fedeltà al modello addestrato, int8 per la capacità. Richiede Splash 1.9.3 o successivo.",
+  "settings.integrations.splash.kv_format_hint": "A parità di memoria, int8 contiene circa il doppio del contesto di bf16. nvfp4 ne contiene circa 1,7 volte rispetto a int8, ma solo su Qwen4-35B-A3B, addestrato con quel formato KV; gli altri modelli Splash restano su int8. Richiede Splash 1.8.0 o successivo.",
   "settings.integrations.splash.activations": "Precisione delle attivazioni",
   "settings.integrations.splash.activations_hint": "bf16 mantiene l'attenzione in bf16 su M5 e successivi; auto consente a Splash di usare int8 dove è più veloce. Si applica a Splash 1.6.1 e successivi.",
   "settings.integrations.splash.max_memory": "Limite di memoria",

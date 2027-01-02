@@ -1544,21 +1544,6 @@ class TestRequestTranslation:
         assert target.kv_format_for(requested) == sent
 
     @pytest.mark.parametrize(
-        ("family", "version", "requested", "sent"),
-        [
-            ("Muse-Glimmer-1.5-30B", "1.9.3", "q4_gs32_zpf16", "q4_gs32_zpf16"),
-            ("Muse-Glimmer-1.5-30B", "1.9.0", "q4_gs32_zpf16", "int8"),
-            ("Qwen4-35B-A3B", "1.9.3", "q4_gs32_zpf16", "int8"),
-        ],
-    )
-    def test_q4_kv_needs_muse_and_splash_1_9_3(
-        self, tmp_path, family, version, requested, sent
-    ):
-        target = SplashTarget(_binary(version), family, tmp_path / "draft")
-
-        assert target.kv_format_for(requested) == sent
-
-    @pytest.mark.parametrize(
         ("version", "strict", "sent"),
         [("1.7.8", True, True), ("1.7.7", True, False), ("1.7.8", False, False)],
     )

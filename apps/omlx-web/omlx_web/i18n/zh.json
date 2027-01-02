@@ -543,7 +543,7 @@
   "settings.integrations.splash.use_auto": "自动检测",
   "settings.integrations.splash.cancel": "取消",
   "settings.integrations.splash.kv_format": "KV 缓存精度",
-  "settings.integrations.splash.kv_format_hint": "同样的内存下，int8 能容纳的上下文约为 bf16 的两倍。nvfp4 仅在 Qwen4-35B-A3B 上可容纳约 1.7 倍于 int8 的上下文，该模型训练时使用的就是这种 KV；其他 Splash 模型仍使用 int8。需要 Splash 1.8.0 或更高版本。q4_gs32_zpf16 存储 Muse Glimmer 训练时的 4-bit KV（其滑窗层保持 bf16），内存开销高于 int8；追求保真可选它，容量优先仍选 int8。需要 Splash 1.9.3 或更高版本。",
+  "settings.integrations.splash.kv_format_hint": "同样的内存下，int8 能容纳的上下文约为 bf16 的两倍。nvfp4 仅在 Qwen4-35B-A3B 上可容纳约 1.7 倍于 int8 的上下文，该模型训练时使用的就是这种 KV；其他 Splash 模型仍使用 int8。需要 Splash 1.8.0 或更高版本。",
   "settings.integrations.splash.activations": "激活精度",
   "settings.integrations.splash.activations_hint": "bf16 在 M5 及之后的芯片上让注意力保持 bf16；auto 交由 Splash 在更快时选择 int8。仅 Splash 1.6.1 及以上生效。",
   "settings.integrations.splash.max_memory": "内存上限",

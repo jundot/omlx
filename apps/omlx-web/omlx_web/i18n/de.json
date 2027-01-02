@@ -543,7 +543,7 @@
   "settings.integrations.splash.use_auto": "Automatisch erkennen",
   "settings.integrations.splash.cancel": "Abbrechen",
   "settings.integrations.splash.kv_format": "KV-Cache-Präzision",
-  "settings.integrations.splash.kv_format_hint": "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16. Bei Qwen4-35B-A3B allein ermöglicht nvfp4 etwa 1,7-mal so viel Kontext wie int8. nvfp4 ist das KV-Format, mit dem dieses Modell trainiert wurde. Andere Splash-Modelle bleiben bei int8. Benötigt Splash 1.8.0 oder neuer. q4_gs32_zpf16 speichert den 4-Bit-KV-Cache, mit dem Muse Glimmer trainiert wurde (die gleitenden Fenster bleiben bf16), und belegt mehr Speicher als int8; verwenden Sie es für Treue zum trainierten Modell, int8 für Kapazität. Benötigt Splash 1.9.3 oder neuer.",
+  "settings.integrations.splash.kv_format_hint": "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16. Bei Qwen4-35B-A3B allein ermöglicht nvfp4 etwa 1,7-mal so viel Kontext wie int8. nvfp4 ist das KV-Format, mit dem dieses Modell trainiert wurde. Andere Splash-Modelle bleiben bei int8. Benötigt Splash 1.8.0 oder neuer.",
   "settings.integrations.splash.activations": "Aktivierungspräzision",
   "settings.integrations.splash.activations_hint": "Auf M5 und neuer hält bf16 die Attention in bf16; auto lässt Splash int8 wählen, wo es schneller ist. Gilt ab Splash 1.6.1.",
   "settings.integrations.splash.max_memory": "Speicherlimit",

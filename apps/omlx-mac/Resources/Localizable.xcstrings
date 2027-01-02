@@ -16501,25 +16501,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16. Bei Qwen4-35B-A3B allein ermöglicht nvfp4 etwa 1,7-mal so viel Kontext wie int8. nvfp4 ist das KV-Format, mit dem dieses Modell trainiert wurde. Andere Splash-Modelle bleiben bei int8. Benötigt Splash 1.8.0 oder neuer. q4_gs32_zpf16 speichert den 4-Bit-KV-Cache, mit dem Muse Glimmer trainiert wurde (die gleitenden Fenster bleiben bf16), und belegt mehr Speicher als int8; verwenden Sie es für Treue zum trainierten Modell, int8 für Kapazität. Benötigt Splash 1.9.3 oder neuer."
+            "value" : "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16. Bei Qwen4-35B-A3B allein ermöglicht nvfp4 etwa 1,7-mal so viel Kontext wie int8. nvfp4 ist das KV-Format, mit dem dieses Modell trainiert wurde. Andere Splash-Modelle bleiben bei int8. Benötigt Splash 1.8.0 oder neuer."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. Needs Splash 1.8.0 or later. q4_gs32_zpf16 stores Muse Glimmer's trained 4-bit KV (its sliding windows stay bf16), which takes more memory than int8; prefer it for fidelity, int8 for capacity. Needs Splash 1.9.3 or later."
+            "value" : "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. Needs Splash 1.8.0 or later."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A parità di memoria, int8 contiene circa il doppio del contesto di bf16. nvfp4 ne contiene circa 1,7 volte rispetto a int8, ma solo su Qwen4-35B-A3B, addestrato con quel formato KV; gli altri modelli Splash restano su int8. Richiede Splash 1.8.0 o successivo. q4_gs32_zpf16 memorizza la cache KV a 4 bit con cui Muse Glimmer è stato addestrato (le sue finestre scorrevoli restano bf16) e occupa più memoria di int8; da preferire per la fedeltà al modello addestrato, int8 per la capacità. Richiede Splash 1.9.3 o successivo."
+            "value" : "A parità di memoria, int8 contiene circa il doppio del contesto di bf16. nvfp4 ne contiene circa 1,7 volte rispetto a int8, ma solo su Qwen4-35B-A3B, addestrato con quel formato KV; gli altri modelli Splash restano su int8. Richiede Splash 1.8.0 o successivo."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "同样的内存下，int8 能容纳的上下文约为 bf16 的两倍。nvfp4 仅在 Qwen4-35B-A3B 上可容纳约 1.7 倍于 int8 的上下文，该模型训练时使用的就是这种 KV；其他 Splash 模型仍使用 int8。需要 Splash 1.8.0 或更高版本。q4_gs32_zpf16 存储 Muse Glimmer 训练时的 4-bit KV（其滑窗层保持 bf16），内存开销高于 int8；追求保真可选它，容量优先仍选 int8。需要 Splash 1.9.3 或更高版本。"
+            "value" : "在相同内存下，int8 可容纳的上下文约为 bf16 的两倍。nvfp4 仅在 Qwen4-35B-A3B 上可容纳约 1.7 倍于 int8 的上下文，该模型训练时使用的就是这种 KV；其他 Splash 模型仍使用 int8。需要 Splash 1.8.0 或更高版本。"
           }
         }
       }
