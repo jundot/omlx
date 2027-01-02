@@ -9574,8 +9574,13 @@ class Scheduler:
                 leading_ids, trailing_ids = self._resolve_think_close_pattern(
                     self._get_output_parser_thinking_end_text()
                 )
+                tools_trailing_text = request.tools and getattr(
+                    parser_factory, "thinking_end_tools_trailing_text", None
+                )
                 parser_trailing_ids = (
-                    self._resolve_output_parser_thinking_trailing_ids()
+                    self._encode_thinking_marker(tools_trailing_text)
+                    if tools_trailing_text
+                    else self._resolve_output_parser_thinking_trailing_ids()
                 )
                 if parser_trailing_ids is not None:
                     trailing_ids = parser_trailing_ids
@@ -9587,6 +9592,9 @@ class Scheduler:
                     trailing_token_ids=trailing_ids,
                     token_to_piece=BudgetTokenPieces(self.tokenizer),
                     start_in_thinking=not optional_thinking,
+                    open_header_start_ids=(
+                        think_start_ids if tools_trailing_text else None
+                    ),
                 )
                 logits_processors.append(processor)
 
