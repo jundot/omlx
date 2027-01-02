@@ -207,10 +207,11 @@ final class ContextBenchScreenVM {
                     }
                     if terminal { return }
                 } catch {
-                    // Transient failures (server restart, dropped socket)
-                    // shouldn't kill the poll — log and try again.
-                    await MainActor.run {
-                        self.lastError = error.omlxDescription
+                    self.lastError = error.omlxDescription
+                    // 404 means a restarted server lost the run. Other failures are transient.
+                    if case OMLXClientError.http(status: 404, _) = error {
+                        self.running = false
+                        return
                     }
                 }
                 try? await Task.sleep(for: .seconds(1.5))
