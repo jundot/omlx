@@ -375,11 +375,15 @@ class MistralSparseMQAAttention(nn.Module):
         tail_row = mx.maximum(row - split, 0)
 
         def pick(stored: mx.array, tail: mx.array) -> mx.array:
-            return mx.where(
+            rows = mx.where(
                 row < split,
                 mx.take_along_axis(stored.squeeze(1), base_row, axis=1),
                 mx.take_along_axis(tail.squeeze(1), tail_row, axis=1),
             )[:, None]
+            # An 8-bit head (kv_affine8) stores packed rows: unpack only the picks.
+            if rows.dtype == mx.uint8:
+                rows = kv_affine8.unpack(rows, queries.dtype)
+            return rows
 
         return mx.fast.scaled_dot_product_attention(
             queries,

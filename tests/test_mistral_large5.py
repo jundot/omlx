@@ -2584,11 +2584,49 @@ def test_affine8_cache_packs_trunk_kv_and_stays_close_to_exact() -> None:
         assert kv.keys.dtype == kv.values.dtype == mx.uint8
         assert kv.keys.shape[-1] == kv.values.shape[-1] == kv_affine8.row_width(64)
         assert index_keys.keys.dtype == mx.float32
-    assert not lm.mtp.layers[0].self_attn.kv_affine8
+    assert lm.mtp.layers[0].self_attn.kv_affine8  # the draft head follows the trunk
+    assert not exact.language_model.mtp.layers[0].self_attn.kv_affine8
     assert mx.max(mx.abs(got - want)).item() < 0.03
 
     assert numerics_revision_for_model(exact) is None
     assert numerics_revision_for_model(packed) == "kv-affine8-1"
+
+
+def test_mtp_head_follows_kv_affine8_and_snapshots_keep_rows() -> None:
+    from omlx.patches.mlx_lm_mtp.prompt_priming import _cache_at_offset
+
+    mx.random.seed(31)
+    lm = Model(_tiny_config(index_topk=8, head_dim=64)).language_model
+    lm.configure_kv_affine8(True)
+    lm.attach_mtp()  # attached after the switch: still follows it
+    assert all(layer.self_attn.kv_affine8 for layer in lm.mtp.layers)
+    lm.configure_kv_affine8(False)
+    assert not any(layer.self_attn.kv_affine8 for layer in lm.mtp.layers)
+    lm.configure_kv_affine8(True)
+    lm.eval()
+    mx.eval(lm.parameters())
+    width = lm.config.hidden_size
+
+    cache = lm.mtp.make_cache()
+    hidden = mx.random.normal((1, 40, width)).astype(mx.bfloat16)
+    lm.mtp(hidden, mx.arange(40).reshape(1, 40) % 128, lm.model.embed_tokens, cache)
+    mx.eval([c.keys for c in cache])
+    assert cache[0].keys.dtype == mx.uint8
+    assert cache[1].keys.dtype != mx.uint8
+
+    # A history snapshot is a detached copy of the 8-bit rows.
+    snap = _cache_at_offset(cache, 30)
+    assert snap is not None and [c.offset for c in snap] == [30, 30]
+    assert snap[0].keys.dtype == mx.uint8
+    assert snap[0].keys is not cache[0].keys
+
+    for c in cache:
+        c.trim(c.offset - 30)
+    row = mx.random.normal((1, 1, width), key=mx.random.key(3)).astype(mx.bfloat16)
+    live = lm.mtp_forward(row, mx.array([[5]]), cache, return_hidden=True, logits_keep=1)
+    restored = lm.mtp_forward(row, mx.array([[5]]), snap, return_hidden=True, logits_keep=1)
+    for a, b in zip(live, restored):
+        assert mx.array_equal(a, b).item()
 
 
 @pytest.mark.parametrize(
@@ -3425,13 +3463,18 @@ def test_later_turn_encodes_only_the_new_image() -> None:
     assert mx.array_equal(embeds, expected).item()
 
 
+@pytest.mark.parametrize("head_affine8", [False, True])
 @pytest.mark.parametrize("topk, index_dim", [(8, 16), (512, 128)])
-def test_mtp_chain_tails_match_head_cache_writes(topk: int, index_dim: int) -> None:
+def test_mtp_chain_tails_match_head_cache_writes(
+    topk: int, index_dim: int, head_affine8: bool
+) -> None:
     mx.random.seed(29)
-    cfg = _tiny_config(index_topk=topk)
+    cfg = _tiny_config(index_topk=topk, head_dim=64 if head_affine8 else 32)
     cfg.text_config.mtp_config["dsa"].update(n_heads=4, head_dim=index_dim)
     lm = Model(cfg).language_model
     lm.attach_mtp()
+    if head_affine8:
+        lm.configure_kv_affine8(True)
     lm.set_dtype(mx.bfloat16)
     lm.eval()
     history = topk + 32
@@ -3448,6 +3491,9 @@ def test_mtp_chain_tails_match_head_cache_writes(topk: int, index_dim: int) -> N
         mx.eval(outs)
         return outs
 
+    # The K/V cache holds 8-bit rows with an 8-bit head; the indexer keys never do.
+    assert (cache[0].keys.dtype == mx.uint8) is head_affine8
+    assert cache[1].keys.dtype != mx.uint8
     tails = chain(lm.mtp_chain_caches(cache))
     assert [c.offset for c in cache] == [history, history]
     for got, want in zip(tails, chain(cache)):
