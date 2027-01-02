@@ -1004,17 +1004,13 @@
                         <div class="px-4 py-3.5 space-y-3" x-show="{{ ms_llm }}" x-cloak>
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
-                                    <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.dump_requests') }}</span>
+                                    <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.dump_requests') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.dump_requests_hint') }}</p>
                                 </div>
                                 <button type="button" @click="modelSettings.dump_requests = !modelSettings.dump_requests"
-                                        :class="modelSettings.dump_requests ? 'bg-black' : 'bg-neutral-200'"
                                         role="switch"
                                         :aria-checked="modelSettings.dump_requests ? 'true' : 'false'"
-                                        class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                    <span :class="modelSettings.dump_requests ? 'translate-x-5' : 'translate-x-0'"
-                                          class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                </button>
+                                        class="switch"></button>
                             </div>
                         </div>
 
@@ -1040,12 +1036,12 @@
                         <div class="px-4 py-3.5 space-y-3" x-cloak>
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
-                                    <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.history_reasoning') }}</span>
+                                    <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.history_reasoning') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.history_reasoning_hint') }}</p>
                                 </div>
                             </div>
                             <select x-model="modelSettings.history_reasoning"
-                                    class="w-full px-3 py-2 border border-neutral-200 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-black">
+                                    class="field w-full">
                                 <option value="keep">{{ t('modal.model_settings.history_reasoning_keep') }}</option>
                                 <option value="drop">{{ t('modal.model_settings.history_reasoning_drop') }}</option>
                                 <option value="trim">{{ t('modal.model_settings.history_reasoning_trim') }}</option>
