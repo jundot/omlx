@@ -2685,6 +2685,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
             return
 
+        if getattr(engine, "deployment", None) is not None:
+            run.upload_state["phase"] = "skipped"
+            run.upload_state["skipped_reason"] = "cluster"
+            await _send_event(
+                run,
+                {
+                    "type": "upload_skipped",
+                    "reason": "cluster",
+                    "features": run.feature_flags,
+                },
+            )
+            return
+
         if chat is not None:
             # Splash runs measure a different engine; keep them out of the
             # oMLX community leaderboard.

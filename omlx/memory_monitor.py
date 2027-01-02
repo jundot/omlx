@@ -680,7 +680,9 @@ class MemoryMonitor:
 
         return total
 
-    def estimate_prompt_kv_bytes(self, num_tokens: int) -> float:
+    def estimate_prompt_kv_bytes(
+        self, num_tokens: int, *, chunk_tokens: int | None = None
+    ) -> float:
         """
         Estimate KV cache memory for a prompt of given length.
 
@@ -689,6 +691,8 @@ class MemoryMonitor:
 
         Args:
             num_tokens: Number of prompt tokens.
+            chunk_tokens: Tokens a sliding-window layer of a model profile may
+                hold beyond its window. Defaults to num_tokens.
 
         Returns:
             Estimated KV cache memory in bytes.
@@ -696,7 +700,7 @@ class MemoryMonitor:
         if self._prefill_memory_profile is not None:
             return self._prefill_memory_profile.estimate_resident_kv_bytes(
                 num_tokens,
-                chunk_tokens=max(int(num_tokens), 1),
+                chunk_tokens=max(int(chunk_tokens or num_tokens), 1),
             )
 
         # A genuine 0 means the model has no full-attention KVCache layers.
@@ -2199,6 +2203,7 @@ def estimate_mla_kv_bytes_per_token(
     dtype_size: float,
     *,
     latent_kv_cache: bool = False,
+    model_type: str | None = None,
 ) -> float | None:
     """Estimate exact resident KV bytes/token for MLA-style caches.
 
@@ -2213,6 +2218,9 @@ def estimate_mla_kv_bytes_per_token(
     ``latent_kv_cache`` marks absorbed MLA (DeepSeek-V3, Kimi, GLM-4.7-Flash,
     ...), which stores the latent and RoPE key in a plain KVCache per layer.
     Expanded MLA (DeepSeek-V2, MiniCPM3) stores full K/V there instead.
+    Ling's sparse layers keep the latent, the raw index keys and gates of every
+    token and the pooled index keys.
+    ``model_type`` identifies the outer VLM when ``config`` is its text config.
     """
     kv_lora_rank = _cfg_get(config, "kv_lora_rank")
     rope_dim = _cfg_get(config, "qk_rope_head_dim")
@@ -2221,6 +2229,23 @@ def estimate_mla_kv_bytes_per_token(
 
     if cache_list is None:
         return None
+
+    family = model_type or _cfg_get(config, "model_type")
+    compression = _cfg_get(config, "index_compress_ratio")
+    if (
+        family in ("bailing_hybrid", "bailing_moe_v3_vl")
+        and _pos_int(compression)
+        and compression > 1
+    ):
+        index_dim = _cfg_get(config, "index_head_dim")
+        if not _pos_int(index_dim):
+            return None
+        layers, _, _ = collect_kv_layer_specs(cache_list)
+        if not layers:
+            return None
+        latent = kv_lora_rank + rope_dim
+        indexer = rope_dim + 2 * index_dim + index_dim / compression
+        return layers * (latent + indexer) * float(dtype_size)
 
     main_cache_layers = 0
     indexer_cache_token_ratio = 0.0
@@ -2318,6 +2343,7 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
         # the SDPA-peak estimate. Probe ``num_hidden_layers`` and the legacy
         # ``n_layer`` alias. Falls back to the top-level config only when no
         # sub-config has either field.
+        model_type = _cfg_get(config, "model_type")
         for sub_attr in ("text_config", "language_config", "llm_config"):
             sub = _cfg_get(config, sub_attr)
             if sub is not None and (
@@ -2382,7 +2408,9 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
 
         kv_bytes_per_token = estimate_qwen4_exp_kv_bytes_per_token(
             config, cache_list, dtype_size
-        ) or estimate_mla_kv_bytes_per_token(config, cache_list, dtype_size)
+        ) or estimate_mla_kv_bytes_per_token(
+            config, cache_list, dtype_size, model_type=model_type
+        )
 
         # Truthiness alone isn't enough — MagicMock proxies leaking through the
         # descent (test scaffolds that don't fully spec ``model.config``) are

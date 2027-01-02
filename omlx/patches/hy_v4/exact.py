@@ -32,8 +32,8 @@ from ..qwen35_verify_qmm import set_verify_qmm_armed
 MAX_ROWS = 16
 # The weight-once MXFP8 kernel covers this many rows per call.
 _MXFP8_ROWS = 8
-# Rows per call of the fp32 head kernel.
 _HEAD_ROWS = 6
+_FP32_HEAD_ROWS = 8
 _STATE = threading.local()
 
 
@@ -169,11 +169,11 @@ def fp32_head(head, hidden: mx.array) -> mx.array:
         and n >= 4096
         and n % 32 == 0
     )
-    if eligible and (rows.shape[0] <= _HEAD_ROWS or block(hidden)):
+    if eligible and (rows.shape[0] <= _FP32_HEAD_ROWS or block(hidden)):
         out = mx.concatenate(
             [
-                verify_qmv.dspark_head_gemv(head, rows[i : i + _HEAD_ROWS])
-                for i in range(0, rows.shape[0], _HEAD_ROWS)
+                verify_qmv.dspark_head_gemv(head, rows[i : i + _FP32_HEAD_ROWS])
+                for i in range(0, rows.shape[0], _FP32_HEAD_ROWS)
             ]
         )
         return out.reshape(*hidden.shape[:-1], n)

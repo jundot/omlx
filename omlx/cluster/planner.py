@@ -247,6 +247,8 @@ class ModelLayout:
             "kv_bytes_per_token_per_layer": self.kv_bytes_per_token_per_layer,
             "kv_replicated_across_tp": self.kv_replicated_across_tp,
         }
+        if self.unsupported_reason:
+            payload["unsupported_reason"] = self.unsupported_reason
         # Omitted when unrestricted so existing plan hashes stay the same.
         if self.pipeline_stage_starts:
             payload["pipeline_stage_starts"] = list(self.pipeline_stage_starts)
@@ -291,6 +293,7 @@ class ModelLayout:
                 fixed_weight_bytes=int(payload["fixed_weight_bytes"]),
                 layer_weight_bytes=tuple(layers),
                 tensor_count=int(payload.get("tensor_count", 0)),
+                unsupported_reason=str(payload.get("unsupported_reason", "")),
                 activation_bytes_per_token=int(
                     payload.get("activation_bytes_per_token", 0)
                 ),
@@ -679,7 +682,13 @@ def _model_config(model_path: Path) -> dict[str, Any]:
     config_path = model_path / "config.json"
     if not config_path.is_file():
         return {}
-    return _bounded_json_object(config_path, limit=_MAX_METADATA_FILE_BYTES)
+    config = _bounded_json_object(config_path, limit=_MAX_METADATA_FILE_BYTES)
+    model_type = config.get("model_type")
+    if isinstance(model_type, str):
+        from mlx_lm.utils import MODEL_REMAPPING
+
+        config["model_type"] = MODEL_REMAPPING.get(model_type, model_type)
+    return config
 
 
 def _config_int(

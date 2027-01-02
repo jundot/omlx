@@ -36,6 +36,7 @@ def keyboard_page():
         locale_json=json.dumps(locale),
         current_lang="en",
         version="test",
+        custom_theme=dict,
     )
     rendered = env.get_template("dashboard.html").render()
     # Keep the real templates and handlers, but avoid server polling and model loads.
@@ -150,7 +151,7 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     expect(last).to_be_focused()
     model.locator("button[\\@click=\"setScope('preset')\"]").click()
     model.locator('button[\\@click="refreshPresets()"]:visible').hover()
-    tooltip = page.locator('[x-ref="floatingTooltip"]')
+    tooltip = page.locator(".tooltip")
     expect(tooltip).to_be_visible()
     assert tooltip.evaluate("el => el.closest('dialog').open")
     page.mouse.move(0, 0)

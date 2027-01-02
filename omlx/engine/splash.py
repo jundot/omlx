@@ -818,8 +818,7 @@ def _check_model(
         return "failed to read config.json"
     family = splash_family(config)
     if family is None:
-        *others, last = SPLASH_FAMILIES
-        return f"Splash serves {', '.join(others)} and {last} only"
+        return "Available only for models Splash supports"
     text = _text_config(config) or {}
     source = _gguf_source(config)
     minimum = _FAMILY_VERSIONS.get(family)
@@ -2100,6 +2099,13 @@ class SplashEngine(BaseEngine):
                 "Splash: the chat template could not render token IDs"
             )
         return ids
+
+    def prepare_chat_prompt(
+        self, messages, tools=None, chat_template_kwargs=None
+    ) -> tuple[str, list[int]] | None:
+        """The rendered prompt ids, or None when the template cannot render."""
+        ids = self._chat_prompt_ids(messages, tools, chat_template_kwargs)
+        return None if ids is None else ("", ids)
 
     def count_chat_tokens(
         self, messages, tools=None, chat_template_kwargs=None, is_partial=None

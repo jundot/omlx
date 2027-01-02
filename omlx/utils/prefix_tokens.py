@@ -16,6 +16,8 @@ import json
 import threading
 from typing import Any
 
+from tokenizers.models import BPE
+
 MIN_CHARS = 32_768
 _MARGIN_CHARS = 256
 _CHECK_TOKENS = 64
@@ -89,8 +91,11 @@ class PrefixTokenCache:
 
 
 def _byte_level_bpe(backend: Any) -> bool:
+    pre_tokenizer = backend.pre_tokenizer
+    if not isinstance(backend.model, BPE) or pre_tokenizer is None:
+        return False
     try:
-        spec = json.loads(backend.to_str())
+        spec = json.loads(pre_tokenizer.__getstate__())
     except Exception:
         return False
 
@@ -101,9 +106,7 @@ def _byte_level_bpe(backend: Any) -> bool:
             return True
         return any(has_byte_level(n) for n in node.get("pretokenizers") or [])
 
-    return (spec.get("model") or {}).get("type") == "BPE" and has_byte_level(
-        spec.get("pre_tokenizer")
-    )
+    return has_byte_level(spec)
 
 
 def prefix_token_cache_for(tokenizer: Any) -> PrefixTokenCache | None:
