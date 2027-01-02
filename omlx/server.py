@@ -265,6 +265,7 @@ from .exceptions import (
     SchedulerQueueFullError,
 )
 from .model_settings import (
+    QWEN4_MOE_MODEL_TYPES,
     ModelSettings,
     forced_ct_keys,
     merge_chat_template_kwargs,
@@ -6487,7 +6488,7 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
-    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+    if reasoning_parser is None and engine.model_type in QWEN4_MOE_MODEL_TYPES:
         return "qwen4"
     if reasoning_parser is None and engine.model_type in ("qwen4_exp", "agnes_pro"):
         return "qwen_3_5"

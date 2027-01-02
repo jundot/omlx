@@ -8864,7 +8864,7 @@
             oqSelectedModelHasNgramTable() {
                 const type = (this.oqSelectedModelType() || '')
                     .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
-                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro'].includes(type);
+                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro', 'agnes_moe'].includes(type);
             },
 
             oqPreservesNgram() {

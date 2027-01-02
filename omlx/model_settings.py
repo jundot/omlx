@@ -53,7 +53,8 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "bailing_moe_v3_vl",
 )
 
-QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe", "agnes_pro"})
+QWEN4_MOE_MODEL_TYPES = frozenset({"qwen4_moe", "agnes_moe"})
+QWEN4_EXP_MODEL_TYPES = QWEN4_MOE_MODEL_TYPES | {"qwen4_exp", "agnes_pro"}
 LINEAR_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "agnes_delta_attention"})
 
 
