@@ -8335,6 +8335,124 @@ class TestSensitivityMapOverride:
             _normalize_sensitivity_map_override(config, override)
 
 
+class TestSensitivityTimeoutFallback:
+    def test_timeout_classification_respects_exception_chain(self):
+        timeout = RuntimeError("GPU Timeout Error")
+        wrapper = RuntimeError("model load failed")
+        wrapper.__cause__ = timeout
+        assert oq._is_metal_gpu_timeout(wrapper)
+        wrapper.__cause__ = None
+        wrapper.__context__ = timeout
+        wrapper.__suppress_context__ = True
+        assert not oq._is_metal_gpu_timeout(wrapper)
+        assert not oq._is_metal_gpu_timeout(
+            ExceptionGroup("multiple errors", [timeout, ValueError("unrelated")])
+        )
+
+    @pytest.mark.parametrize("source", ["resident", "quantized_source"])
+    def test_success_preserves_measurement_and_source(self, monkeypatch, source):
+        measure = MagicMock(return_value={0: 0.5})
+        streamed = MagicMock()
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+        result = oq._measure_sensitivity_with_timeout_fallback(
+            "/fixture", {"model_type": "qwen3_5"}, 4,
+            resident_measure=measure, resident_source=source,
+            allow_fallback=True, trust_remote_code=True, hadamard=True,
+        )
+        assert result == ({0: 0.5}, source)
+        measure.assert_called_once_with(
+            "/fixture", {"model_type": "qwen3_5"}, 4,
+            num_samples=64, seq_length=256, trust_remote_code=True, hadamard=True,
+        )
+        streamed.assert_not_called()
+
+    @pytest.mark.parametrize("quantized", [False, True])
+    def test_timeout_releases_model_before_streamed_retry(self, monkeypatch, quantized):
+        import omlx.utils.model_loading as model_loading
+
+        class Model:
+            pass
+
+        references = []
+
+        def load(*args, **kwargs):
+            model = Model()
+            references.append(weakref.ref(model))
+            return model, object()
+
+        def measure(model, *args, **kwargs):
+            raise RuntimeError("Caused GPU Timeout Error")
+
+        def stream(*args, **kwargs):
+            assert references[0]() is None
+            return {0: 0.5}
+
+        monkeypatch.setattr(model_loading, "_checkpoint_has_mtp_weights", lambda _: False)
+        monkeypatch.setattr(model_loading, "_has_mtp_heads", lambda _: False)
+        monkeypatch.setattr(model_loading, "maybe_apply_pre_load_patches", lambda *a, **k: None)
+        monkeypatch.setattr(model_loading, "lm_load_compat", load)
+        monkeypatch.setattr(oq, "_measure_sensitivity_from_model", measure)
+        streamed = MagicMock(side_effect=stream)
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+        monkeypatch.setattr(mx, "synchronize", lambda: None)
+        monkeypatch.setattr(mx, "clear_cache", lambda: None)
+        resident = (
+            oq._measure_sensitivity_from_quantized_model
+            if quantized else oq._measure_sensitivity
+        )
+        source = "quantized_source" if quantized else "resident"
+        result = oq._measure_sensitivity_with_timeout_fallback(
+            "/fixture", {"model_type": "qwen3_5"}, 4,
+            resident_measure=resident, resident_source=source,
+            allow_fallback=True, trust_remote_code=False, hadamard=True,
+        )
+        assert result == ({0: 0.5}, "streaming_fallback")
+        streamed.assert_called_once_with(
+            "/fixture", {"model_type": "qwen3_5"}, 4,
+            trust_remote_code=False, hadamard=True,
+        )
+
+    @pytest.mark.parametrize(
+        ("model_type", "allow_fallback", "message"),
+        [
+            ("qwen3_5", False, "GPU Timeout Error"),
+            ("llama", True, "GPU Timeout Error"),
+            ("qwen3_5", True, "invalid calibration"),
+        ],
+    )
+    def test_other_errors_and_opt_out_do_not_retry(
+        self, monkeypatch, model_type, allow_fallback, message
+    ):
+        streamed = MagicMock()
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+        with pytest.raises(RuntimeError, match=message):
+            oq._measure_sensitivity_with_timeout_fallback(
+                "/fixture", {"model_type": model_type}, 4,
+                resident_measure=MagicMock(side_effect=RuntimeError(message)),
+                resident_source="resident", allow_fallback=allow_fallback,
+                trust_remote_code=False, hadamard=False,
+            )
+        streamed.assert_not_called()
+
+    @pytest.mark.parametrize("quantized", [False, True])
+    def test_model_load_timeout_is_not_swallowed(self, monkeypatch, quantized):
+        import omlx.utils.model_loading as model_loading
+
+        monkeypatch.setattr(model_loading, "_checkpoint_has_mtp_weights", lambda _: False)
+        monkeypatch.setattr(model_loading, "_has_mtp_heads", lambda _: False)
+        monkeypatch.setattr(model_loading, "maybe_apply_pre_load_patches", lambda *a, **k: None)
+        monkeypatch.setattr(
+            model_loading, "lm_load_compat",
+            MagicMock(side_effect=RuntimeError("GPU Timeout Error")),
+        )
+        measure = (
+            oq._measure_sensitivity_from_quantized_model
+            if quantized else oq._measure_sensitivity
+        )
+        with pytest.raises(RuntimeError, match="GPU Timeout Error"):
+            measure("/fixture", {"model_type": "qwen3_5"}, 4)
+
+
 class TestPrecomputedSensitivityMap:
     """Tests for the oq_sensitivity_map.json disk cache feature.
 
@@ -10579,6 +10697,39 @@ class TestStreamedCalibration:
             tokens,
             lambda: oq._load_calibration_model(str(source), dict(config))[0],
         )
+
+    @pytest.mark.parametrize("quantized", [False, True])
+    @pytest.mark.parametrize("stream_calibration", [None, False])
+    def test_timeout_retry_respects_source_and_opt_out(
+        self, tmp_path, monkeypatch, quantized, stream_calibration
+    ):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 2)
+        source = tmp_path / "source"
+        _qwen3_5_stream_source(source, "qwen3_5", vlm=False, mtp=False)
+        budget = oq._calibration_memory_budget
+        monkeypatch.setattr(
+            oq, "_calibration_memory_budget",
+            lambda *a, **k: {**budget(*a, **k), "requires_proxy": False},
+        )
+        monkeypatch.setattr(oq, "_uses_quantized_source_sensitivity", lambda _: quantized)
+        resident = MagicMock(side_effect=RuntimeError("GPU Timeout Error"))
+        monkeypatch.setattr(
+            oq,
+            "_measure_sensitivity_from_quantized_model" if quantized else "_measure_sensitivity",
+            resident,
+        )
+        streamed = MagicMock(return_value={0: 0.5, 1: 0.25})
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", streamed)
+        kwargs = {"stream_calibration": stream_calibration}
+        if stream_calibration is False:
+            with pytest.raises(RuntimeError, match="GPU Timeout Error"):
+                oq.quantize_oq_streaming(str(source), str(tmp_path / "out"), 4, **kwargs)
+            streamed.assert_not_called()
+        else:
+            oq.quantize_oq_streaming(str(source), str(tmp_path / "out"), 4, **kwargs)
+            streamed.assert_called_once()
+        assert resident.call_args.kwargs["num_samples"] == 64
+        assert resident.call_args.kwargs["seq_length"] == 256
 
     def test_plain_oq_streams_sensitivity_instead_of_building_a_proxy(
         self, tmp_path, monkeypatch

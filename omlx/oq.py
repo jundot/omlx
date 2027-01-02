@@ -12,6 +12,7 @@ base bits and add targeted routed-expert protection plus a higher bpw budget.
 import contextlib
 import copy
 import functools
+import gc
 import hashlib
 import inspect
 import json
@@ -7564,6 +7565,69 @@ def _resolve_stream_calibration(
     return (model_exceeds_ram or block_fp8) and supported
 
 
+def _is_metal_gpu_timeout(error: BaseException) -> bool:
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if getattr(error, "exceptions", None):
+            return False
+        if (
+            "GPU Timeout Error" in str(error)
+            or "kIOGPUCommandBufferCallbackErrorTimeout" in str(error)
+        ):
+            return True
+        error = error.__cause__ or (
+            None if error.__suppress_context__ else error.__context__
+        )
+    return False
+
+
+def _measure_sensitivity_with_timeout_fallback(
+    model_path,
+    config,
+    oq_level,
+    *,
+    resident_measure,
+    resident_source,
+    allow_fallback,
+    trust_remote_code,
+    hadamard,
+):
+    try:
+        result = resident_measure(
+            model_path,
+            config,
+            oq_level,
+            num_samples=_SENS_NUM_SAMPLES,
+            seq_length=_SENS_SEQ_LENGTH,
+            trust_remote_code=trust_remote_code,
+            hadamard=hadamard,
+        )
+        return result, resident_source
+    except Exception as error:
+        if (
+            not allow_fallback
+            or not _stream_calibration_supported(_stream_source_model_type(config))
+            or not _is_metal_gpu_timeout(error)
+        ):
+            raise
+
+    logger.warning("Resident sensitivity hit a Metal GPU timeout; retrying streamed")
+    gc.collect()
+    with contextlib.suppress(Exception):
+        mx.synchronize()
+    with contextlib.suppress(Exception):
+        mx.clear_cache()
+    result = _measure_sensitivity_streaming(
+        model_path,
+        config,
+        oq_level,
+        trust_remote_code=trust_remote_code,
+        hadamard=hadamard,
+    )
+    return result, "streaming_fallback"
+
+
 def quantize_oq_streaming(
     model_path: str,
     output_path: str,
@@ -8087,15 +8151,20 @@ def quantize_oq_streaming(
                 f"oQ{oq_level:g}: pre-quantized FP8/MXFP8 source, measuring "
                 "sensitivity on source"
             )
-            sensitivity_source = "quantized_source"
-            sensitivity_map = _measure_sensitivity_from_quantized_model(
-                model_path,
-                config,
-                oq_level,
-                num_samples=_SENS_NUM_SAMPLES,
-                seq_length=256,
-                trust_remote_code=trust_remote_code,
-                hadamard=hadamard,
+            sensitivity_map, sensitivity_source = (
+                _measure_sensitivity_with_timeout_fallback(
+                    model_path,
+                    config,
+                    oq_level,
+                    resident_measure=_measure_sensitivity_from_quantized_model,
+                    resident_source="quantized_source",
+                    allow_fallback=(
+                        stream_calibration is not False
+                        and not _ling_mxfp4_routed_source(config)
+                    ),
+                    trust_remote_code=trust_remote_code,
+                    hadamard=hadamard,
+                )
             )
         elif _model_requires_proxy and auto_proxy_sensitivity:
             logger.warning(
@@ -8143,15 +8212,20 @@ def quantize_oq_streaming(
             logger.info(
                 f"oQ{oq_level:g}: measuring layer sensitivity for streaming path"
             )
-            sensitivity_source = "resident"
-            sensitivity_map = _measure_sensitivity(
-                model_path,
-                config,
-                oq_level,
-                num_samples=_SENS_NUM_SAMPLES,
-                seq_length=256,
-                trust_remote_code=trust_remote_code,
-                hadamard=hadamard,
+            sensitivity_map, sensitivity_source = (
+                _measure_sensitivity_with_timeout_fallback(
+                    model_path,
+                    config,
+                    oq_level,
+                    resident_measure=_measure_sensitivity,
+                    resident_source="resident",
+                    allow_fallback=(
+                        stream_calibration is not False
+                        and not _ling_mxfp4_routed_source(config)
+                    ),
+                    trust_remote_code=trust_remote_code,
+                    hadamard=hadamard,
+                )
             )
 
     # Single enforcement point. Inner measurement helpers may return {} on
@@ -13722,6 +13796,8 @@ def _measure_sensitivity(
                 model_config=_sensitivity_lm_config_override(config, model_path),
             )
     except Exception as e:
+        if _is_metal_gpu_timeout(e):
+            raise
         logger.error(f"Sensitivity measurement: model load failed ({e})")
         return {}
     finally:
@@ -14166,6 +14242,8 @@ def _measure_sensitivity_from_quantized_model(
                 trust_remote_code=trust_remote_code,
             )
     except Exception as e:
+        if _is_metal_gpu_timeout(e):
+            raise
         logger.error(f"Sensitivity proxy load failed ({e})")
         return {}
     finally:
