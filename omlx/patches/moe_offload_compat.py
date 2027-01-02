@@ -171,12 +171,7 @@ def _inspect(path, signature):
             continue  # dense layer (GLM's first_k_dense_replace)
         if sparse_layers is not None and layer not in sparse_layers:
             continue  # dense layer (glm5_next's mlp_layer_types)
-        if kind in (
-            "olmoe",
-            "glm_moe_dsa",
-            "bailing_hybrid",
-            "bailing_moe_v3_vl",
-        ):
+        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid", "bailing_moe_v3_vl"):
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind in ("qwen4_exp", "qwen4_moe", "qwen3_5_moe", "minicpmv4_7"):

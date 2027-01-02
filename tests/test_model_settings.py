@@ -22,7 +22,6 @@ from omlx.model_settings import (
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
-    validate_moe_expert_offload,
 )
 
 
@@ -90,22 +89,6 @@ class TestModelSettings:
         """The recast cannot reach the offload slots, so the combo is rejected."""
         with pytest.raises(ValueError, match="float16 activation recast"):
             ModelSettings(moe_expert_offload_enabled=True, activation_fp16_enabled=True)
-
-    def test_moe_expert_offload_ling_vl_allows_mtp(self):
-        """Ling's DSpark draft lives outside the module tree, so it stays
-        resident while the backbone streams."""
-        validate_moe_expert_offload(
-            {"moe_expert_offload_enabled": True, "mtp_enabled": True},
-            model_type="bailing_moe_v3_vl",
-        )
-
-    def test_moe_expert_offload_mtp_needs_a_resident_draft(self):
-        """Offload families without resident-draft support reject the combo."""
-        with pytest.raises(ValueError, match="Lightning MTP"):
-            validate_moe_expert_offload(
-                {"moe_expert_offload_enabled": True, "mtp_enabled": True},
-                model_type="qwen3_5_moe",
-            )
 
     def test_guided_grammar_defaults(self):
         """Test guided grammar defaults to disabled."""

@@ -36,7 +36,6 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
     elif kind == "bailing_hybrid":
         raw.update(text, first_k_dense_replace=1)
     elif kind == "bailing_moe_v3_vl":
-        # the VLM wrapper keeps the bailing_hybrid trunk under text_config
         raw["text_config"] = dict(text, first_k_dense_replace=1)
         raw["vision_config"] = {"hidden_size": 64}
     elif kind == "glm5_next":
@@ -63,12 +62,7 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
             and layer == 0
         ):
             continue  # dense layer: no experts to cover
-        if kind in (
-            "olmoe",
-            "glm_moe_dsa",
-            "bailing_hybrid",
-            "bailing_moe_v3_vl",
-        ):
+        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid", "bailing_moe_v3_vl"):
             prefix = f"model.layers.{layer}.mlp.switch_mlp"
         elif kind == "gemma4":
             prefix = f"language_model.model.layers.{layer}.experts.switch_glu"

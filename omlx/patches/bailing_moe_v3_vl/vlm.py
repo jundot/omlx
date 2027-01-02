@@ -91,11 +91,7 @@ def _register_mlx_vlm() -> None:
 
 
 def load(model_path: str | Path, *, lazy: bool = False):
-    """Load a Ling Flash checkpoint with mlx-lm and its processor.
-
-    ``lazy`` keeps the trunk unmaterialized so expert offload can wrap it
-    before the non-resident experts ever load.
-    """
+    """Load a Ling Flash checkpoint with mlx-lm and its processor."""
     _register_mlx_vlm()
     path = get_model_path(str(model_path))
     model, config = load_model(
