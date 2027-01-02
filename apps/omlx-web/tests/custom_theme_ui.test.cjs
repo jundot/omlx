@@ -129,3 +129,31 @@ test('loading partial JSON keeps the other draft colors', () => {
     assert.equal(state.customThemeDraft.dark['link-color'], '#88aaff');
     assert.equal(state.customThemeDraft.dark['text-primary'], '#111111');
 });
+
+test('theme editor chrome follows the active theme while swatches keep their mode', () => {
+    const source = fs.readFileSync(path.join(WEB, 'static/js/dashboard.js'), 'utf8');
+    const state = vm.runInNewContext(source + '\n dashboard;', {
+        localStorage: {getItem: () => null},
+        THEME_STORAGE_KEY: 'theme', ENHANCED_READABILITY_KEY: 'readability',
+        window: {t: key => key, OmlxCustomTheme: theme}, navigator: {language: 'en'}, document: {},
+    })();
+    assert.equal(stockColors('light')['bg-primary'], '#ffffff');
+    assert.equal(stockColors('dark')['bg-primary'], '#1d1d20');
+    state.customThemeDefaults = {light: stockColors('light'), dark: stockColors('dark')};
+
+    state.activeTheme = 'dark';
+    assert.equal(state.themeModeColor('light', 'bg-primary'), '#1d1d20');
+    assert.equal(state.themeModeColor('dark', 'bg-primary'), '#1d1d20');
+    assert.ok(state.themeModeHeadStyle('light').includes('background:#1d1d20; border-color:#52525b; color:#a1a1aa;'));
+    assert.ok(state.themeModeCellStyle('dark').includes('--theme-cell-bg:#1d1d20;'));
+    assert.equal(state.themeTokenColor('light', 'bg-primary'), '#ffffff');
+    assert.equal(state.themeTokenColor('dark', 'bg-primary'), '#1d1d20');
+
+    state.activeTheme = 'light';
+    assert.equal(state.themeModeColor('light', 'bg-primary'), '#ffffff');
+    assert.equal(state.themeModeColor('dark', 'bg-primary'), '#ffffff');
+    assert.ok(state.themeModeHeadStyle('dark').includes('background:#ffffff; border-color:#cbd5e1; color:#475569;'));
+    assert.ok(state.themeModeCellStyle('light').includes('--theme-cell-bg:#ffffff;'));
+    assert.equal(state.themeTokenColor('light', 'bg-primary'), '#ffffff');
+    assert.equal(state.themeTokenColor('dark', 'bg-primary'), '#1d1d20');
+});

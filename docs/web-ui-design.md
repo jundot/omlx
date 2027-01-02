@@ -100,6 +100,8 @@ Column chrome never reads the draft, so editing a surface token does not flip a 
 
 The server checks only the shape: `#rrggbb` (six digits), a token name matching `[a-z][a-z0-9-]{0,47}`, and at most 64 entries per mode. Contrast is the editor's job.
 
+The editor's light and dark columns follow the theme in use (chrome only); each swatch and hex field still shows that mode's own value, so a dark session no longer has a white column in the middle of the page.
+
 ### How the dark draft is generated
 
 **Generate dark from light** fills the dark column from the light one in OKLCH (`darkFromLight` in `custom_theme.js`). It only edits the draft, so Apply still runs the contrast check. The constants are calibrated so the stock light palette lands close to the stock dark one.

@@ -7981,10 +7981,10 @@
                     && this.themeContrastFailures.length === 0;
             },
 
-            // Column chrome uses stock colors so editing a surface never flips a column.
-            themeModeColor(mode, token) {
-                const stock = this.customThemeDefaults[mode] && this.customThemeDefaults[mode][token];
-                return stock || this.themeTokenColor(mode, token);
+            // Column chrome follows the active theme; swatches and hex fields
+            // keep each mode's own colour.
+            themeModeColor(_mode, token) {
+                return this.themeTokenColor(this.activeTheme, token);
             },
 
             themeModeHeadStyle(mode) {
