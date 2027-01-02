@@ -249,3 +249,17 @@ def test_kernel_route_matches_stock_logits(step_len):
 
     assert mx.allclose(got, ref, atol=2e-2, rtol=2e-2)
     assert mx.argmax(got[0, -1]).item() == mx.argmax(ref[0, -1]).item()
+
+
+def test_external_round_keeps_its_attention_after_embedded_mtp_load(monkeypatch):
+    mx.random.seed(37)
+    lm = _language_model(KERNEL_TEXT_CONFIG)
+    scope = gemma4_verify_attention.external_mtp.set(True)
+    try:
+        got = _run(lm, prompt_len=24, step_len=4, patched=True)
+    finally:
+        gemma4_verify_attention.external_mtp.reset(scope)
+
+    monkeypatch.setattr(gemma4_verify_attention, "_MIN_L", 5)
+    expected = _run(lm, prompt_len=24, step_len=4, patched=False)
+    assert mx.array_equal(got, expected).item()

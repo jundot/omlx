@@ -30,8 +30,12 @@ Shape contract:
 from __future__ import annotations
 
 import logging
+from functools import cache
 
 import mlx.core as mx
+
+from ..custom_kernels.nax import is_nax_available
+from ..custom_kernels.nax_tiles import NAX_TILE_HEADER
 
 logger = logging.getLogger(__name__)
 
@@ -357,3 +361,131 @@ def is_available() -> bool:
             )
             _availability = False
     return _availability
+
+
+# MLX reduces four BF16 rows with 32 lanes in gemv_wide.
+# Folding the heads into the query product changes that summation order.
+_CAUSAL_SCORES = """
+    const uint first = threadgroup_position_in_grid.y * 4;
+    const uint group = threadgroup_position_in_grid.z;
+    const uint head = group * 8 + simdgroup_index_in_threadgroup;
+    const uint n = k_shape[2];
+    const uint lane = thread_index_in_simdgroup;
+    const device T* key = k + group * k_strides[1];
+    const device vec<T, 4>* query = (const device vec<T, 4>*)(q + head * 4 * 512);
+    float scores[4][4] = {};
+    for (int d = lane; d < 128; d += 32) {
+        float4 x[4];
+        for (int r = 0; r < 4; ++r) {
+            x[r] = float4(query[r * 128 + d]);
+        }
+        for (int j = 0; j < 4; ++j) {
+            const device T* row = key + min(first + j, n - 1) * k_strides[2];
+            float4 y = float4(((const device vec<T, 4>*)row)[d]);
+            for (int r = 0; r < 4; ++r) {
+                scores[j][r] += dot(y, x[r]);
+            }
+        }
+    }
+
+    // Preserve the MLX 16, 8, 4, 2, 1 reduction order while splitting outputs across lanes.
+    auto merge = [lane](float x, float y, ushort step) {
+        float local = (lane & step) ? y : x;
+        float peer = (lane & step) ? x : y;
+        return local + simd_shuffle_xor(peer, step);
+    };
+    float values[4];
+    for (int j = 0; j < 4; ++j) {
+        float even = merge(scores[j][0], scores[j][2], 16);
+        float odd = merge(scores[j][1], scores[j][3], 16);
+        values[j] = merge(even, odd, 8);
+    }
+    float a = merge(values[0], values[2], 4);
+    float b = merge(values[1], values[3], 4);
+    float z = merge(a, b, 2);
+    z += simd_shuffle_down(z, 1);
+    const uint r = lane / 8;
+    const uint key_idx = first + (lane / 2) % 4;
+    if (lane % 2 == 0 && key_idx < n) {
+        out[(head * 4 + r) * n + key_idx] = key_idx <= n - 4 + r ? T(z) : T(-INFINITY);
+    }
+"""
+
+
+@cache
+def _score_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_g4_causal_scores",
+        input_names=["q", "k"],
+        output_names=["out"],
+        ensure_row_contiguous=False,
+        source=_CAUSAL_SCORES,
+    )
+
+
+_PRODUCT = """
+    using namespace omlx_nax;
+    const uint head = threadgroup_position_in_grid.z;
+    const uint col = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 32;
+    const int n = prob_shape[3];
+    const device T* weights = prob + head * 32 * n;
+    const device T* values = v + head * v_strides[1] + col;
+    const int stride = v_strides[2];
+    NAXTile<float, 2, 2> result;
+    result.clear();
+    for (int t = 0; t < n; t += 32) {
+        NAXTile<T, 2, 2> p, x;
+        if (n - t >= 32) {
+            p.load(weights + t, n);
+            x.load(values + stride * t, stride);
+        } else {
+            p.load_safe(weights + t, n, short2(n - t, 32));
+            x.load_rows(values + stride * t, stride, n - t);
+        }
+        tile_matmad_nax(result, p, metal::bool_constant<false>{}, x, metal::bool_constant<false>{});
+    }
+    result.store(out + head * 32 * 512 + col, 512);
+"""
+
+
+@cache
+def _product_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_g4_product",
+        input_names=["prob", "v"],
+        output_names=["out"],
+        source=_PRODUCT,
+        header=NAX_TILE_HEADER,
+        ensure_row_contiguous=False,
+    )
+
+
+def supports_external_sdpa() -> bool:
+    """Check whether the external verifier supports the current GPU."""
+    return (
+        mx.default_device() == mx.gpu
+        and is_nax_available()
+        and mx.device_info()["architecture"].endswith("s")
+    )
+
+
+def external_sdpa(q, k, v):
+    """Compute causal attention for four Gemma 4 31B verification rows."""
+    n = k.shape[2]
+    (scores,) = _score_kernel()(
+        inputs=[mx.contiguous(q), k],
+        template=[("T", q.dtype)],
+        grid=(256, (n + 3) // 4, 4),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, 4, 32, n)],
+        output_dtypes=[q.dtype],
+    )
+    (out,) = _product_kernel()(
+        inputs=[mx.softmax(scores, axis=-1, precise=True), v],
+        template=[("T", q.dtype)],
+        grid=(512, 1, 4),
+        threadgroup=(64, 1, 1),
+        output_shapes=[q.shape],
+        output_dtypes=[q.dtype],
+    )
+    return out
