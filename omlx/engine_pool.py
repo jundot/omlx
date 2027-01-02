@@ -5028,7 +5028,41 @@ class EnginePool:
                 drafter_entry = self._entries.get(drafter_id)
                 drafter_path = drafter_entry.model_path if drafter_entry else drafter_id
 
+                def _sync_and_clear_cache():
+                    try:
+                        mx.synchronize()
+                    except RuntimeError as e:
+                        if "no Stream" not in str(e):
+                            raise
+                        # No MLX work on this executor thread to drain.
+                    mx.clear_cache()
+
                 def _load_dflash_sync(path: str = drafter_path):
+                    # Release temporary Metal buffers left by loading the target
+                    # model before allocating the drafter weights; mx's cache
+                    # limit otherwise pins them and peak wired memory spikes
+                    # during cold DFlash loads (#429, #7242). Runs on the same
+                    # MLX executor thread as the drafter load.
+                    for attempt in range(2):
+                        try:
+                            _sync_and_clear_cache()
+                            break
+                        except RuntimeError as e:
+                            exit_if_gpu_submissions_ignored(e)
+                            if attempt == 0 and is_command_buffer_error(e):
+                                # A failed prefill can leave this error pending.
+                                # MLX clears it when it raises, so one retry
+                                # lets the cache flush release its accounting;
+                                # never attach a drafter on discarded results.
+                                logger.warning(
+                                    "Metal command-buffer error while clearing "
+                                    "cache before loading DFlash drafter for "
+                                    "%s: %s; retrying synchronize once",
+                                    model_id,
+                                    e,
+                                )
+                                continue
+                            raise
                     return load_dflash_drafter(
                         path,
                         engine.prepare_dflash_target(),
