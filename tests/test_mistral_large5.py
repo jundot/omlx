@@ -1273,7 +1273,7 @@ def test_offloaded_greedy_chain_uses_resident_draft_head(tmp_path, monkeypatch, 
     assert [row.tolist() for row in state.draft_accept_lps] == expected_lps
 
 
-def test_load_reads_per_path_quantization(
+def test_load_skips_appledouble_and_reads_per_path_quantization(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _tiny_config()
@@ -1301,6 +1301,7 @@ def test_load_reads_per_path_quantization(
     (tmp_path / "config.json").write_text(
         json.dumps({**cfg.to_dict(), "quantization": quantization})
     )
+    (tmp_path / "._model.safetensors").write_bytes(b"AppleDouble metadata")
     monkeypatch.setattr(mistral5_loading, "load_processor", lambda *a, **k: None)
 
     loaded, _ = mistral5_loading.load(tmp_path)

@@ -92,7 +92,11 @@ def load(
 
     model = Model(config)
 
-    shards = sorted(model_path.glob("*.safetensors"))
+    shards = sorted(
+        shard
+        for shard in model_path.glob("*.safetensors")
+        if not shard.name.startswith("._")
+    )
     if not shards:
         raise FileNotFoundError(f"No safetensors shards found in {model_path}")
 
