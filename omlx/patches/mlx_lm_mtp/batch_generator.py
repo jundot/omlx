@@ -2537,6 +2537,29 @@ def _call_backbone_captured(
         else:
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
+    if n_confirmed and not sampled and inputs.shape[0] == 1 and inputs.shape[1] <= 16:
+        host = getattr(model, "_language_model", model)
+        eligible = getattr(host, "ordered_verify", None)
+        if eligible is not None and eligible(cache):
+            import mlx.core as mx
+            from . import packed_rows
+
+            tree = packed_rows.current()
+            if tree is None:
+                n = inputs.shape[1]
+                layout = packed_rows.PathRows(16, tree)
+                with packed_rows.window(layout):
+                    logits, hidden, gdn, captured = _call_backbone_impl(
+                        model,
+                        mx.pad(inputs, [(0, 0), (0, 16 - n)]),
+                        cache,
+                        n_confirmed,
+                        capture_layer_ids,
+                        sampled,
+                    )
+                for layer in cache:
+                    layer.commit_rows([n])
+                return logits[:, :n], hidden[:, :n], gdn, [h[:, :n] for h in captured]
     return _call_backbone_impl(
         model, inputs, cache, n_confirmed, capture_layer_ids, sampled
     )
@@ -6215,10 +6238,14 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
 
     t0 = time.perf_counter()
     drafter = _drafter_for(gen_batch.model)
+    # A cache boundary can fall inside a verify or on this single-row step.
+    host = getattr(gen_batch.model, "_language_model", gen_batch.model)
+    ordered = hasattr(host, "ordered_verify") and _is_greedy(gen_batch)
     logits, hidden, _, captured = _call_backbone_captured(
         gen_batch.model,
         boundary_tok[:, None],
         gen_batch.prompt_cache,
+        n_confirmed=int(ordered),
         capture_layer_ids=_drafter_capture_ids(gen_batch.model),
     )
     _clear_rollback(gen_batch.prompt_cache)

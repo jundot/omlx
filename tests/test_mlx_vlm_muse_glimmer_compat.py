@@ -1504,3 +1504,53 @@ def test_image_prompt_keeps_the_text_prompt_tokens(
 
     assert text["input_ids"].tolist() == [[0, 4]]
     assert image["input_ids"].tolist() == [[0, 4, 1, 2, 3]]
+
+
+@pytest.mark.parametrize("end", [31, 508, 530])
+def test_greedy_window_matches_contiguous_path(applied, end):
+    if not span_attention.available():
+        pytest.skip("requires NAX")
+    tree = draft_tree.TreeLayout(
+        mx.array([0, 1, 1, 2]), mx.array([1, 3, 5, 13], mx.uint32)
+    )
+    mx.random.seed(17)
+    q = mx.random.normal((1, 32, 16, 128)).astype(mx.bfloat16)
+    k, v = (
+        mx.random.normal((1, 2, end + 16, 128)).astype(mx.bfloat16) for _ in range(2)
+    )
+
+    def last(branch):
+        layout = packed_rows.PathRows(16, tree if branch else None)
+        ids = mx.arange(16) if branch else mx.array([0, 2, 3] + [0] * 13)
+        cols, spans, ordered = layout.view(end, 512)
+        indices = mx.concatenate([mx.arange(end), end + ids])
+        banks = [
+            layout.banks(mx.take(x, indices, axis=2), cols, ordered[1]) for x in (k, v)
+        ]
+        out = span_attention.span_attention(
+            mx.take(q, ids, axis=2), *banks, 128**-0.5, spans, ordered=ordered
+        )
+        return out[:, :, 3 if branch else 2]
+
+    assert mx.array_equal(last(True), last(False))
+
+
+def test_single_token_affine_greedy_ignores_kernel_timing(applied, monkeypatch):
+    if not span_attention.available():
+        pytest.skip("requires NAX")
+    from mlx_vlm.models.muse_glimmer.language import _attention_sdpa
+
+    mx.random.seed(42)
+    q = mx.random.normal((1, 32, 1, 128)).astype(mx.bfloat16)
+    cache = affine4.Affine8KVCache()
+    k, v = cache.update_and_fetch(
+        *(mx.random.normal((1, 2, 1024, 128)).astype(mx.bfloat16) for _ in range(2))
+    )
+
+    def attend(faster):
+        monkeypatch.setattr(affine4, "faster_on_this_gpu", lambda *args: faster)
+        return _attention_sdpa(
+            q, k, v, cache=cache, scale=128**-0.5, mask=None, sliding_window=None
+        )
+
+    assert mx.array_equal(attend(True), attend(False))

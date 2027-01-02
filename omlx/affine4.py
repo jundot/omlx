@@ -449,9 +449,12 @@ METAL_FUNC void affine_attention_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float local_scale = 0.0f;
-    for (int t = tile_begin * BK + int(tid); t < min(tokens, tile_end * BK);
-         t += 32 * Warps)
-        local_scale = max(local_scale, float(value_scales[t * value_scale_stride]));
+    // Unseen values must not change the rounding of visible probabilities.
+    for (int t = max(valid_start, tile_begin * BK) + int(tid);
+         t < min(valid_end, tile_end * BK); t += 32 * Warps) {
+        if (!((uint(hidden) >> min(valid_end - 1 - t, 31)) & 1u))
+            local_scale = max(local_scale, float(value_scales[t * value_scale_stride]));
+    }
     local_scale = simd_max(local_scale);
     if (tid % 32 == 0) value_scale_max[sg] = local_scale;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -761,7 +764,9 @@ _MPP_ROWS_SOURCE = r"""
     int valid_start = int(valid_starts[batch]);
     int valid_end = int(valid_ends[batch]);
     int ntiles = (tokens + BK - 1) / BK;
-    int tiles_per_block = (ntiles + blocks - 1) / blocks;
+    int tiles_per_block = params[4] ? int(params[4]) : (ntiles + blocks - 1) / blocks;
+    const int cut = int(params[5]);
+    const int shift = batch * int(params[6]);
     int tile_begin = block * tiles_per_block;
     int tile_end = min(ntiles, tile_begin + tiles_per_block);
 
@@ -780,12 +785,12 @@ _MPP_ROWS_SOURCE = r"""
     KVTensor k_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(keys +
             bank * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
-        dextents<int, 2>{Dim, tokens},
+        dextents<int, 2>{Dim, int(params[7])},
         array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
     KVTensor v_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(values +
             bank * int(values_strides[0]) + kv_head * int(values_strides[1]))),
-        dextents<int, 2>{Dim, tokens},
+        dextents<int, 2>{Dim, int(params[7])},
         array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
 
     threadgroup half q_tile[16 * Dim];
@@ -876,8 +881,12 @@ _MPP_ROWS_SOURCE = r"""
 
     // The partition's largest value scale keeps the FP16 probabilities <= 1.
     float block_scale = 0.0f;
-    for (int t = tile_begin * BK + int(lane); t < min(tokens, tile_end * BK); t += 32)
-        block_scale = max(block_scale, float(value_scale[t * value_scale_stride]));
+    // Unseen values must not change the rounding of visible probabilities.
+    for (int t = max(valid_start, tile_begin * BK) + int(lane);
+         t < min(valid_end, tile_end * BK); t += 32) {
+        if (!((unread >> min(valid_end - 1 - t, 31)) & 1u))
+            block_scale = max(block_scale, float(value_scale[(t + (t >= cut ? shift : 0)) * value_scale_stride]));
+    }
     block_scale = simd_max(block_scale);
     block_scale = block_scale > 0.0f ? block_scale : 1.0f;
 
@@ -888,8 +897,9 @@ _MPP_ROWS_SOURCE = r"""
         if (token + BK <= valid_start || token >= valid_end)
             continue;
 
+        const int offset = token >= cut ? shift : 0;
         STile s_ct;
-        auto k_slice = k_tensor.template slice<Dim, BK>(0, token);
+        auto k_slice = k_tensor.template slice<Dim, BK>(0, token + offset);
         qk_op.run(q_slice, k_slice, s_ct);
         float s[2][Slots];
         #pragma clang loop unroll(full)
@@ -904,8 +914,8 @@ _MPP_ROWS_SOURCE = r"""
             #pragma clang loop unroll(full)
             for (short k = 0; k < Slots; ++k) {
                 int t = token + (k / 4) * 16 + fn + k % 4;
-                float ks = float(key_scale[t * key_scale_stride]);
-                value_gain[k] = float(value_scale[t * value_scale_stride]) / block_scale;
+                float ks = float(key_scale[(t + offset) * key_scale_stride]);
+                value_gain[k] = float(value_scale[(t + offset) * value_scale_stride]) / block_scale;
                 #pragma clang loop unroll(full)
                 for (short i = 0; i < 2; ++i) {
                     s[i][k] *= gain[i] * ks;
@@ -917,9 +927,9 @@ _MPP_ROWS_SOURCE = r"""
             for (short k = 0; k < Slots; ++k) {
                 int t = token + (k / 4) * 16 + fn + k % 4;
                 int stored = min(t, tokens - 1);
-                float ks = float(key_scale[stored * key_scale_stride]);
+                float ks = float(key_scale[(stored + offset) * key_scale_stride]);
                 value_gain[k] =
-                    float(value_scale[stored * value_scale_stride]) / block_scale;
+                    float(value_scale[(stored + offset) * value_scale_stride]) / block_scale;
                 #pragma clang loop unroll(full)
                 for (short i = 0; i < 2; ++i) {
                     bool on = live[i] && t >= valid_start && t < row_end[i] &&
@@ -963,7 +973,7 @@ _MPP_ROWS_SOURCE = r"""
                 auto at = o_ct.get_multidimensional_index(e);
                 o_ct[e] = o[d * OCap + e] * factor[at[1] >> 3];
             }
-            auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token);
+            auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token + offset);
             pv_op.run(p_slice, v_slice, o_ct);
             #pragma clang loop unroll(full)
             for (short e = 0; e < OCap; ++e) o[d * OCap + e] = o_ct[e];
@@ -1404,7 +1414,7 @@ def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
                 mx.zeros((1,), dtype=mx.int32),
                 mx.zeros((1,), dtype=mx.int32),
                 mx.ones((1, 1, 1, 64), dtype=mx.bool_),
-                mx.array([64, 1, 0, 0], dtype=mx.uint32),
+                mx.array([64, 1, 0, 0, 0, 0, 0, 64], dtype=mx.uint32),
             ],
             template=[
                 ("Dim", dim),
@@ -1473,6 +1483,7 @@ def _native_attention(
     scale: float,
     mask,
     sinks: mx.array | None = None,
+    ordered: tuple[int, int, int] | None = None,
     rows_kernel: bool | None = None,
     spans: mx.array | None = None,
     *,
@@ -1541,11 +1552,12 @@ def _native_attention(
         return None
     chunks = (total_rows + group - 1) // group
     padded_rows = _padded_rows(group)
-    tokens = _state_length(keys_state)
+    physical = _state_length(keys_state)
+    tokens, cut, stride = ordered or (physical, 0, 0)
     if (
-        tokens < _MIN_NATIVE_TOKENS
+        (tokens < _MIN_NATIVE_TOKENS and not ordered)
         or keys_state.indices.nbytes <= 4096
-        or _state_length(values_state) != tokens
+        or _state_length(values_state) != physical
     ):
         return None
 
@@ -1592,8 +1604,8 @@ def _native_attention(
                 scale,
                 "causal" if causal else mask if has_mask else None,
                 sinks,
-                choice,
-                spans,
+                rows_kernel=choice,
+                spans=spans,
             )
             for choice in (True, False)
         )
@@ -1612,6 +1624,9 @@ def _native_attention(
     else:
         blocks = _attention_blocks(tokens, kv_heads, dim)
     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
+    if ordered:
+        blocks = (tokens + 1023) // 1024
+        partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
     # Normalized probabilities are <= 1. Keep FP16 partials only when the
     # signed-code bound leaves headroom below 65,504.
     max_code = -cache.value_codec.minimum_code
@@ -1619,7 +1634,17 @@ def _native_attention(
         mx.float16 if partition_tiles * 64 * max_code <= 49_152 else mx.float32
     )
     params = mx.array(
-        [tokens, blocks, _float_bits(float(scale)), int(causal)], dtype=mx.uint32
+        [
+            tokens,
+            blocks,
+            _float_bits(float(scale)),
+            int(causal),
+            16 if ordered else 0,
+            cut,
+            stride,
+            physical,
+        ],
+        dtype=mx.uint32,
     )
     grouped = queries.reshape(batch, kv_heads, repeats, query_length, dim)
     rotated = cache.key_codec.prepare_queries(grouped)
@@ -2140,6 +2165,8 @@ class Affine4KVCache(TurboQuantKVCache):
         scale=1,
         mask=None,
         sinks=None,
+        *,
+        rows_kernel=None,
     ):
         if keys_state is None or values_state is None:
             keys_state, values_state = self.state
@@ -2156,7 +2183,14 @@ class Affine4KVCache(TurboQuantKVCache):
         if self.key_codec is None or self.value_codec is None:
             self.rebuild_codecs(keys_state, values_state)
         output = _native_attention(
-            self, queries, keys_state, values_state, scale, mask, sinks
+            self,
+            queries,
+            keys_state,
+            values_state,
+            scale,
+            mask,
+            sinks,
+            rows_kernel=rows_kernel,
         )
         if output is None:
             output = _native_attention(
@@ -2283,6 +2317,31 @@ class Affine4KVCache(TurboQuantKVCache):
         if path is not None:
             path.close_up(self.offset, *self.keys, *self.values)
         self.offset += kept[0]
+
+    def attend_path(self, queries, keys, values, scale, spans, layout) -> mx.array:
+        """Read one contiguous ancestor path per query in an ordered verify."""
+        cols, ordered_spans, ordered = layout.view(self._ends()[0], None)
+        k, v = (
+            TurboQuantMSEState(
+                layout.banks(bank.norms, cols, ordered[1]),
+                layout.banks(bank.indices, cols, ordered[1]),
+            )
+            for bank in (self._unwrap(keys), self._unwrap(values))
+        )
+        output = _native_attention(
+            self,
+            queries,
+            k,
+            v,
+            scale,
+            None,
+            spans=ordered_spans,
+            rows_kernel=True,
+            ordered=ordered,
+        )
+        if output is not None:
+            return output
+        return self.attend_rows(queries, keys, values, scale, spans, layout)
 
     def attend_rows(self, queries, keys, values, scale, spans, layout) -> mx.array:
         """Attend ``(rows, heads, 1, width)`` queries of a packed step to their spans."""

@@ -89,6 +89,9 @@ def _attention_sdpa(
     mask: Optional[mx.array],
     sliding_window: Optional[int],
 ) -> mx.array:
+    # A timed kernel choice at the first token changes the prefix for every verify.
+    if queries.shape[:3] == (1, 32, 1) and isinstance(cache, Affine4KVCache):
+        return cache.attention(queries, keys, values, scale, mask, rows_kernel=False)
     plain = isinstance(keys, mx.array) and (
         isinstance(mask, str) or (sliding_window and mask is None)
     )
@@ -313,8 +316,22 @@ class Attention(nn.Module):
         keys, values = cache.append_rows(keys, values, layout)
         plain = isinstance(keys, mx.array)
         if plain and span_attention.reads(queries, keys):
+            ordered = None
+            if isinstance(layout, packed_rows.PathRows):
+                cols, spans, ordered = layout.view(
+                    keys.shape[2] - layout.cap, self.sliding_window
+                )
+                keys = layout.banks(keys, cols, ordered[1])
+                values = layout.banks(values, cols, ordered[1])
             output = span_attention.span_attention(
-                queries, keys, values, self.scale, spans, layout.leads, gate
+                queries,
+                keys,
+                values,
+                self.scale,
+                spans,
+                layout.leads,
+                gate,
+                ordered=ordered,
             )
             return project(output, self.o_proj)[0]
         queries = queries.transpose(2, 1, 0, 3)
@@ -326,6 +343,8 @@ class Attention(nn.Module):
                 scale=self.scale,
                 mask=layout.seen(spans, keys.shape[2])[:, None, None],
             )
+        elif isinstance(layout, packed_rows.PathRows):
+            output = cache.attend_path(queries, keys, values, self.scale, spans, layout)
         else:
             output = cache.attend_rows(queries, keys, values, self.scale, spans, layout)
         output = output.transpose(2, 0, 1, 3).reshape(1, rows, -1)
@@ -547,6 +566,15 @@ class LanguageModel(nn.Module):
             hasattr(type(layer), "open_rows")
             and (not isinstance(layer, Affine4KVCache) or layer.attends_rows())
             for layer in cache
+        )
+
+    def ordered_verify(self, cache):
+        return (
+            self.takes_trees(cache)
+            and self.args.head_dim == 128
+            and self.args.num_attention_heads == 32
+            and self.args.num_key_value_heads == 2
+            and span_attention.available()
         )
 
     def takes_trees(self, cache) -> bool:

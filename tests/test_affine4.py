@@ -1316,6 +1316,52 @@ def test_tree_rows_match_their_paths_as_chains(
             assert mx.array_equal(state.indices, reference.indices).item()
 
 
+@pytest.mark.parametrize("rows", [False, True])
+def test_unseen_values_cannot_change_packed_attention(monkeypatch, rows):
+    _rows_kernel_launches(monkeypatch, rows)
+    queries = random((2, 32, 1, 128), mx.bfloat16, 1)
+    keys = random((1, 2, 256, 128), mx.bfloat16, 2)
+    values = random(keys.shape, mx.bfloat16, 3)
+    spans = mx.array([[0, 253, 0, 0], [0, 256, 0, 2]], dtype=mx.int32)
+
+    def attend(v):
+        cache = Affine8KVCache()
+        cache.update_and_fetch(keys, v)
+        return affine4._native_attention(
+            cache, queries, *cache.state, 128**-0.5, None, spans=spans
+        )
+
+    expected = attend(values)
+    changed = mx.where(mx.arange(256)[:, None] == 254, values * 103, values)
+    assert mx.array_equal(attend(changed), expected)
+
+
+@pytest.mark.parametrize("end", [12, 1021, 2048])
+def test_packed_greedy_matches_contiguous_path(monkeypatch, end):
+    from omlx.patches.mlx_lm_mtp import packed_rows
+
+    _rows_kernel_launches(monkeypatch, True)
+    tree = TreeLayout(mx.array([0, 1, 1, 2]), mx.array([1, 3, 5, 13], mx.uint32))
+    q = random((16, 32, 1, 128), mx.bfloat16, 7)
+    k, v = (random((1, 2, end + 16, 128), mx.bfloat16, seed) for seed in [8, 9])
+    v[:, :, end + 1] *= 100
+
+    def last(branch):
+        cache = Affine8KVCache()
+        cache.update_and_fetch(k[:, :, :end], v[:, :, :end])
+        layout = packed_rows.PathRows(16, tree if branch else None)
+        ids = mx.arange(16) if branch else mx.array([0, 2, 3] + [0] * 13)
+        cache.open_rows(16)
+        keys, values = cache.append_rows(
+            *(mx.take(x[0], end + ids, axis=1).swapaxes(0, 1) for x in (k, v)), layout
+        )
+        spans = layout.spans((0,), (end,), None)
+        out = cache.attend_path(q[ids], keys, values, 128**-0.5, spans, layout)
+        return out[3 if branch else 2]
+
+    assert mx.array_equal(last(True), last(False))
+
+
 @pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
 def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     monkeypatch.setattr(Scheduler, "_prefill_peak_target", lambda self: 0)
