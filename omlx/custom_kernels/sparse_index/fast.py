@@ -97,6 +97,7 @@ def dsa_indexer_scores(
     causal_q_offset: int = -1,
     mask_ratio: int = 0,
     mask_q_offset: int = 0,
+    fp32_scores: bool = False,
     *,
     stream=None,
 ) -> mx.array:
@@ -110,6 +111,7 @@ def dsa_indexer_scores(
     (default) is the historical unmasked behavior. On extension builds
     predating the fold kwargs, the historical call signature is kept and
     the same mask is applied in a second pass with identical semantics.
+    ``fp32_scores`` returns the unrounded head sum.
     """
     if _ext is not None and _EXT_MASK_FOLD:
         return _ext.dsa_indexer_scores(
@@ -122,6 +124,7 @@ def dsa_indexer_scores(
             causal_q_offset=causal_q_offset,
             mask_ratio=mask_ratio,
             mask_q_offset=mask_q_offset,
+            **({"fp32_scores": True} if fp32_scores else {}),
             **_native_stream_kwargs(stream),
         )
     if _ext is None:
