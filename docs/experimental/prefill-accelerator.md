@@ -17,6 +17,7 @@ It suits a large model that fits on one Mac with fast memory (good for decoding)
 | MiniMax M3 / M3.1 | `minimax_m3_vl` | Works with the DSpark drafter |
 | Qwen3.8 27B (Qwen3.5 architecture) | `qwen3_5` | Checkpoints served by the VLM engine. With a context window above the native one, prompts stay on this Mac when the helper holds an attention layer |
 | Inkling 2 Small | `inkling2` | Checkpoints served by the VLM engine; prompts with images stay on this Mac. Works with the DSpark drafter |
+| Ling 3.3 Flash | `bailing_moe_v3_vl` | Checkpoints converted by oMLX (any oQ level), not the original one. The helper holds at most the first 56 of the 72 layers; prompts with images stay on this Mac. Works with the DSpark draft |
 | Muse Glimmer 1.5 30B | `muse_glimmer` | Tested with a 4-bit MLX conversion of the INT4 checkpoint. Works with a DFlash drafter |
 
 Measured on an M3 Ultra (512 GB) with an M5 Max over Thunderbolt 5, for a 64K-token prompt:
@@ -74,7 +75,7 @@ The Cluster tab's Prefill Accelerator checks report which of these the Macs use.
 
 After each prompt, oMLX estimates how much time other numbers of layers would have saved and adds it up since that number was last behind. When one of them would have saved more time than a start of the helper takes, and at least 10% of the time of those prompts, oMLX restarts the helper with it. That can also mean going back to only the layers that fit. The next load starts with that number.
 
-This works for GLM-5.3, Qwen3.8 Flash-Next, Qwen3.8 27B, MiniMax M3 / M3.1 and Muse Glimmer 1.5 checkpoints in MLX format. On a helper Mac it leaves out oQh checkpoints and needs INT8 Activation Prefill and Float16 Activations off. A Linux helper does it from version 0.1.11 on, also on Windows, though not tested on a Windows machine yet.
+This works for GLM-5.3, Ling 3.3, Qwen3.8 Flash-Next, Qwen3.8 27B, MiniMax M3 / M3.1 and Muse Glimmer 1.5 checkpoints in MLX format. On a helper Mac it leaves out oQh checkpoints and needs INT8 Activation Prefill and Float16 Activations off. A Linux helper does it from version 0.1.11 on, also on Windows, though not tested on a Windows machine yet.
 
 DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. **INT8 Activation Prefill** is off unless turned on there. On a Mac without INT8 tensor units (M4 and earlier), INT8 Activation Prefill applies only to the helper's layers, and changing it restarts the helper without reloading the model.
 
@@ -118,6 +119,16 @@ Inkling 2 Small (published NVFP4 checkpoint, Code (Python) benchmark context, Li
 
 Each Inkling 2 layer takes 6.6 GiB, so the layers that stay on this Mac set the speed: per 2,048-token chunk the helper took 0.24 s (A6000) or 1.2 s (Spark) and this Mac 3.0 to 3.4 s.
 
+Ling 3.3 Flash (oQ2.5e, DSpark draft on, source code to summarize, **Auto**) on the same M3 Ultra over the shared 2.5 GbE network, with a DGX Spark:
+
+| Prompt | This Mac alone | With the DGX Spark |
+|---|---|---|
+| 8K | 369 tok/s | 555 tok/s (+50%) |
+| 32K | 372 tok/s | 656 tok/s (+76%) |
+| 64K | 371 tok/s | 668 tok/s (+80%) |
+
+34 of the 72 layers fit in the DGX Spark's memory, and **Auto** used those for each of these prompts. They send 78 KB per token.
+
 Muse Glimmer 1.5 30B at 4 bits fits on one RTX A6000 limited to 24 GB, 50 of its 52 layers in 13.4 GiB. **Auto** used 37 of them for a 59K-token prompt: 1,270 tok/s instead of 420 tok/s on this Mac alone, over 2.5 GbE.
 
 At 2.5 GbE the link was busy for about two thirds of each Qwen3.8 run and peaked at 308 MB/s. For DeepSeek V4.1, GLM-5.3 and MiniMax the layers that stay on this Mac set the speed, because only 10 to 22 of their layers fit in the two GPUs. On a slower link Auto uses fewer layers. It can keep DeepSeek V4.1 on this Mac there: most of the 45 KB each token sends is the boundary between layers (about 42 KB), which does not shrink when the helper takes fewer layers. Auto times a prompt on this Mac alone before it trusts a close call.
@@ -136,12 +147,13 @@ Measured with greedy decoding on 8 prompts per model (a generated log with an op
 | MiniMax M3.1 Flash oQ4e | 21 of 60 | 0.006 (0.14) | 2 of 8 | 3 of 8 | 40 / 40 |
 | DeepSeek V4.1 Flash oQ3e | 12 of 40 | 0.035 (0.47) | 2 of 8 | 1 of 8 | 40 / 40 |
 | DeepSeek V4.1 Flash oQ4e | 10 of 40 | 0.042 (0.14) | 2 of 8 | 2 of 8 | 40 / 40 |
+| Ling 3.3 Flash oQ2.5e | 34 of 72 | 0.016 (0.09) | 0 of 8 | 3 of 8 | 40 / 40 |
 
 KL is taken over the first token's 20 most likely tokens. With the helper off, two runs of a prompt are identical. GLM-5.3 answered with reasoning text, which diverges early. The answers to the lookup questions did not get worse in any run.
 
 For Inkling 2 Small the KL of each of the first 48 generated tokens (as long as the runs chose the same tokens) averaged 0.001 to 0.005 against the helper-off run on 4 prompts of 7K to 35K tokens, with an M5 Max, two RTX A6000 or a DGX Spark as the helper. Per layer, a Linux helper differs from this Mac by about as much as this Mac's own two prefill attention paths differ from each other.
 
-The same kind of difference appears on this Mac alone when a kernel path changes: with MiniMax M3.1, switching this Mac's prefill attention to its other implementation in the same 21 layers gave a first-token KL of up to 0.11, a different top token in 2 of 8 prompts and the same continuation in 2 of 8. DeepSeek V4.1 moves the most; its expert layers quantize their inputs, which amplifies small differences. Use a helper Mac when the output has to match this Mac's own.
+The same kind of difference appears on this Mac alone when a kernel path changes: with MiniMax M3.1, switching this Mac's prefill attention to its other implementation in the same 21 layers gave a first-token KL of up to 0.11, a different top token in 2 of 8 prompts and the same continuation in 2 of 8. Ling 3.3 moves about as much when this Mac alone prefills in chunks of 1,024 instead of 2,048 tokens: a first-token KL of 0.001 to 0.057 on the four 8K prompts. DeepSeek V4.1 moves the most; its expert layers quantize their inputs, which amplifies small differences. Use a helper Mac when the output has to match this Mac's own.
 
 ## How it works
 

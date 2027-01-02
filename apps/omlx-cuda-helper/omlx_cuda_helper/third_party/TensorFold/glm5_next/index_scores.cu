@@ -2,12 +2,12 @@
 // tf_glm_index_scores (Apache-2.0, Copyright 2026 TensorFold contributors).
 // Changes: rewritten as an mx.fast.cuda_kernel body; the sizes come from the
 // input shapes and template arguments; the head weights arrive scaled; a
-// score is rounded once to bf16 and a window that is not complete at the
-// query position gets the bf16 value of -1e30; paged keys are dropped.
+// score is rounded once to T and a window that is not complete at the query
+// position gets T(-1e30); paged keys are dropped.
 //
 // Inputs: qi [rows, heads, 128] bf16 index queries, wts [rows, heads] bf16
 // head weights, pk [windows, 128] bf16 pooled keys, pos int32 [1] position of
-// row 0. Output: out [rows, windows] bf16, sum over heads of
+// row 0. Output: out [rows, windows] of type T, sum over heads of
 // weight * max(query . key, 0), accumulated in float32.
 // Grid: (ceil(rows / 8), ceil(tiles / LOOP)) blocks of 256 threads; a warp is
 // one query row and a block walks LOOP tiles of 64 windows, staged once each.
@@ -20,7 +20,7 @@ const bool live = r < rows;
 const long npool = live ? (P + r + 1) / KP : 0;
 const long last = (rows < (long)(blockIdx.x + 1) * RB ? rows : (long)(blockIdx.x + 1) * RB) - 1;
 const long nmax = (P + last + 1) / KP;
-const __nv_bfloat16 hidden = __float2bfloat16_rn(-1e30f);
+const T hidden = T(-1e30f);
 // This row's query fragments for the 8 k16 steps and 2 head tiles (ldmatrix's
 // A layout), and a lane's 4 head weights.
 uint32_t aq[KQ][2][4];
@@ -89,7 +89,7 @@ for (int j = 0; j < LOOP; ++j) {
         s = __fmaf_rn(wv[3], v3, s);
         for (int o = 16; o >= 4; o >>= 1) s = s + __shfl_xor_sync(0xffffffffu, s, o);
         const long p = p0 + gi * 16 + nt * 8 + q * 2 + e;
-        if (g == 0 && p < np) out[r * np + p] = p < npool ? __float2bfloat16_rn(s) : hidden;
+        if (g == 0 && p < np) out[r * np + p] = p < npool ? T(s) : hidden;
       }
   }
 }
