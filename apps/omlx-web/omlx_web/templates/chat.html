@@ -1864,7 +1864,7 @@
                             <div class="thinking-content markdown-content thinking-markdown"
                                 :class="{ collapsed: !currentStream()?.streamingThinkingOpen }" data-math-pending="true"
                                 :data-math-version="String((currentStream()?.streamingThinking || '').length)"
-                                x-html="renderMarkdown(currentStream()?.streamingThinking || '')"></div>
+                                x-html="currentStream()?.streamingThinkingOpen ? renderMarkdown(currentStream()?.streamingThinking || '') : ''"></div>
                         </div>
                         <div x-show="currentStream()?.streamingContent" class="markdown-content" x-ref="streamingOutput"
                             x-effect="currentStream()?.isStreaming && updateStreamingDOM(currentStream()?.streamingContent)"></div>
