@@ -5402,6 +5402,16 @@ def _build_model_sanitizer(
             except Exception as patch_err:
                 logger.warning(f"laguna patch not applied: {patch_err}")
 
+        if config.get("model_type") == "xing4_1_flash":
+            try:
+                from omlx.patches.xing4_1_flash import (
+                    apply_xing4_1_flash_mlx_lm_patch,
+                )
+
+                apply_xing4_1_flash_mlx_lm_patch()
+            except Exception as patch_err:
+                logger.warning(f"xing4_1_flash patch not applied: {patch_err}")
+
         # Hy3 is vendored into ``sys.modules`` like Laguna, but its published
         # Hy-MT2 checkpoints also use the legacy root-level ``rope_theta``
         # schema. Sanitizer/proxy discovery consumes this in-memory config
@@ -10903,12 +10913,17 @@ def _ling_mxfp4_routed_source(config: dict) -> bool:
 
 
 def _stream_text_layer_prefix(config: dict) -> str:
-    return "model.layers." if _is_ling_stream(config) else _STREAM_TEXT_LAYER_PREFIX
+    model_type = _stream_source_model_type(config)
+    if _is_ling_stream(config) or model_type == "xing4_1_flash":
+        return "model.layers."
+    return _STREAM_TEXT_LAYER_PREFIX
 
 
 def _stream_embed_key(config: dict) -> str:
     if _is_ling_stream(config):
         return "model.word_embeddings.weight"
+    if _stream_source_model_type(config) == "xing4_1_flash":
+        return "model.embed_tokens.weight"
     return _STREAM_EMBED_KEY
 
 
@@ -10923,6 +10938,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
     {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint"}
+    | {"xing4_1_flash"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10949,6 +10965,10 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         for_vlm=_is_vlm_load(config) if is_qwen3_5 or is_ling else True,
         model_settings=settings,
     )
+    if _stream_source_model_type(config) == "xing4_1_flash":
+        from omlx.patches.xing4_1_flash.model import DecoderLayer, ModelArgs
+
+        return ModelArgs.from_dict(config), DecoderLayer
     if is_qwen3_5:
         return _qwen3_5_stream_text_args(config)
     if is_ling:
@@ -11856,6 +11876,8 @@ def _collect_imatrix_streaming(
         _format_size(int(batch_plan["capture_budget_bytes"])),
     )
 
+    active_baseline = mx.get_active_memory()
+
     while processed_samples < max_samples:
         round_start = processed_samples
         round_stop = min(round_start + step_samples, max_samples)
@@ -11930,10 +11952,12 @@ def _collect_imatrix_streaming(
                 mx.get_peak_memory() / 1e9,
                 mx.get_cache_memory() / 1e9,
             )
-            if active > _OQE_STREAM_ACTIVE_LIMIT_BYTES:
+            streaming_growth = active - active_baseline
+            if streaming_growth > _OQE_STREAM_ACTIVE_LIMIT_BYTES:
                 raise RuntimeError(
-                    f"streamed layer {layer_idx}: active memory "
-                    f"{active / 1e9:.1f} GB exceeds the "
+                    f"streamed layer {layer_idx}: streaming memory "
+                    f"{streaming_growth / 1e9:.1f} GB above the pass-start "
+                    f"baseline exceeds the "
                     f"{_OQE_STREAM_ACTIVE_LIMIT_BYTES / 1e9:.0f} GB "
                     "streaming budget after release; aborting before the "
                     "leak compounds across layers"

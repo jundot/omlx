@@ -31,6 +31,7 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
+from ..patches.xing4_1_flash import tool_parser as xing_tool_parser
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import (
@@ -250,7 +251,11 @@ def _merge_json_fragments(val: str, spec: Any) -> Optional[list]:
     Anything else returns None and the existing fallbacks run.
     """
     spec_type = spec.get("type") if isinstance(spec, dict) else None
-    if not isinstance(spec_type, str) or spec_type.strip().lower() not in ("array", "arr", "list"):
+    if not isinstance(spec_type, str) or spec_type.strip().lower() not in (
+        "array",
+        "arr",
+        "list",
+    ):
         return None
     fragments: List[Any] = []
     pos = 0
@@ -269,10 +274,16 @@ def _merge_json_fragments(val: str, spec: Any) -> Optional[list]:
         return None
     items = spec.get("items") if isinstance(spec, dict) else None
     items_type = items.get("type") if isinstance(items, dict) else None
-    items_are_arrays = isinstance(items_type, str) and items_type.strip().lower() in ("array", "arr", "list")
+    items_are_arrays = isinstance(items_type, str) and items_type.strip().lower() in (
+        "array",
+        "arr",
+        "list",
+    )
     if all(isinstance(f, list) for f in fragments):
         return fragments if items_are_arrays else [x for f in fragments for x in f]
-    if all(not isinstance(f, (list, dict)) for f in fragments) or all(isinstance(f, dict) for f in fragments):
+    if all(not isinstance(f, (list, dict)) for f in fragments) or all(
+        isinstance(f, dict) for f in fragments
+    ):
         return fragments
     return None
 
@@ -821,7 +832,9 @@ def _xml_function_payload_end(
     return None
 
 
-def _xml_element_value_end(text: str, start: int, close_tag: str, next_open: str) -> int:
+def _xml_element_value_end(
+    text: str, start: int, close_tag: str, next_open: str
+) -> int:
     """End index of an XML value, tolerating ``close_tag`` inside the value.
 
     The value really ends at the ``close_tag`` whose next non-space token is
@@ -1157,7 +1170,10 @@ def _iter_marker_spans(
 
 def _marker_payloads(text: str, start_marker: str, end_marker: str) -> List[str]:
     """Payloads of every complete marker-delimited tool call, in order."""
-    return [payload for _s, _e, payload in _iter_marker_spans(text, start_marker, end_marker)]
+    return [
+        payload
+        for _s, _e, payload in _iter_marker_spans(text, start_marker, end_marker)
+    ]
 
 
 def _strip_marker_spans(text: str, start_marker: str, end_marker: str) -> str:
@@ -1619,6 +1635,7 @@ class _Gemma4ArgsTooComplexError(ValueError):
     ValueError so the public parse chain still treats it as a clean drop.
     """
 
+
 # A tool-call head: the name plus its opening ``{``.  Only the head is matched
 # by regex; the argument span is found by _scan_gemma4_args_span, not by a
 # recursive pattern (see that function).  The name segment captures namespaced
@@ -1687,8 +1704,11 @@ def _squote_close_positions(s: str) -> list:
 
 
 def _scan_gemma4_args_span(
-    text: str, open_idx: int, squote_closes: list,
-    open_ch: str = "{", close_ch: str = "}",
+    text: str,
+    open_idx: int,
+    squote_closes: list,
+    open_ch: str = "{",
+    close_ch: str = "}",
 ) -> int:
     """Return the end index (exclusive) of the balanced ``open_ch...close_ch``
     span starting at ``open_idx``, or -1 if no balanced span exists within
@@ -1852,20 +1872,18 @@ def _gemma4_transcode_to_json(args_str: str) -> dict:
     def _read_marked_string(i: int):
         """Read a <|"|>- or single-quoted string at i, or return None."""
         if args_str.startswith(_GEMMA4_STR_DELIM, i):
-            close = args_str.find(
-                _GEMMA4_STR_DELIM, i + len(_GEMMA4_STR_DELIM)
-            )
+            close = args_str.find(_GEMMA4_STR_DELIM, i + len(_GEMMA4_STR_DELIM))
             if close == -1:
                 raise ValueError("unterminated Gemma 4 string")
             return (
-                args_str[i + len(_GEMMA4_STR_DELIM): close],
+                args_str[i + len(_GEMMA4_STR_DELIM) : close],
                 close + len(_GEMMA4_STR_DELIM),
             )
         if args_str[i] == "'":
             k = bisect.bisect_right(squote_closes, i)
             if k < len(squote_closes):
                 close = squote_closes[k]
-                return args_str[i + 1: close], close + 1
+                return args_str[i + 1 : close], close + 1
             # No anchored close ahead: not a string, treat as bare content.
         return None
 
@@ -1877,7 +1895,7 @@ def _gemma4_transcode_to_json(args_str: str) -> dict:
                 j += 2
                 continue
             if args_str[j] == '"':
-                return args_str[i: j + 1], j + 1
+                return args_str[i : j + 1], j + 1
             j += 1
         raise ValueError("unterminated double-quoted string")
 
@@ -1949,9 +1967,7 @@ def _gemma4_transcode_to_json(args_str: str) -> dict:
                 # clean parse failure on the existing drop path, never as a
                 # RecursionError (uncaught by the parse chain's excepts).
                 if len(stack) >= _GEMMA4_MAX_DEPTH:
-                    raise _Gemma4ArgsTooComplexError(
-                        "Gemma 4 args nested too deeply"
-                    )
+                    raise _Gemma4ArgsTooComplexError("Gemma 4 args nested too deeply")
                 out.append(ch)
                 stack.append(ch)
                 i += 1
@@ -2087,9 +2103,7 @@ def _gemma4_args_to_json_legacy(args_str: str) -> dict:
     # Keep the pre-step-5 text: if step 5 fails, its partial quoting has
     # corrupted multi-line bare values and step 6 must start clean.
     pre_quote_text = text
-    text = regex.sub(
-        r"(:\s*)([^\",\[\]{}\s][^,}]*?)(\s*[,}])", _quote_bare, text
-    )
+    text = regex.sub(r"(:\s*)([^\",\[\]{}\s][^,}]*?)(\s*[,}])", _quote_bare, text)
     try:
         return json.loads(text)
     except (json.JSONDecodeError, *_DEEP_NEST_ERRORS):
@@ -2161,10 +2175,7 @@ def _parse_gemma4_tool_call_fallback(text: str) -> Union[dict, list]:
     # already-consumed paren span (the inner ``{...}`` of ``call:f(a={...})``)
     # is string/structure content, not a sibling call, and must be skipped.
     heads = [(m.start(), m, "{", "}") for m in _GEMMA4_CALL_HEAD.finditer(text)]
-    heads += [
-        (m.start(), m, "(", ")")
-        for m in _GEMMA4_CALL_HEAD_PAREN.finditer(text)
-    ]
+    heads += [(m.start(), m, "(", ")") for m in _GEMMA4_CALL_HEAD_PAREN.finditer(text)]
     heads.sort(key=lambda h: h[0])
 
     results = []
@@ -2175,9 +2186,7 @@ def _parse_gemma4_tool_call_fallback(text: str) -> Union[dict, list]:
         if start < consumed_until:
             continue
         open_idx = m.end() - 1
-        end = _scan_gemma4_args_span(
-            text, open_idx, squote_closes, open_ch, close_ch
-        )
+        end = _scan_gemma4_args_span(text, open_idx, squote_closes, open_ch, close_ch)
         if end == -1:
             continue
         args_str = text[open_idx:end]
@@ -2195,9 +2204,7 @@ def _parse_gemma4_tool_call_fallback(text: str) -> Union[dict, list]:
     return results[0] if len(results) == 1 else results
 
 
-def _remap_tool_call_names(
-    tool_calls: List[ToolCall], tools: Optional[List]
-) -> None:
+def _remap_tool_call_names(tool_calls: List[ToolCall], tools: Optional[List]) -> None:
     """Remap namespace-prefixed emitted tool names onto registered tools.
 
     Gemma 4 emits names like ``google:mcp:text_generation:create-pdf-file``
@@ -2230,8 +2237,7 @@ def _remap_tool_call_names(
         if len(candidates) == 1:
             target = next(iter(candidates))
             logger.info(
-                "Remapped namespaced tool call name %r to registered "
-                "tool %r",
+                "Remapped namespaced tool call name %r to registered tool %r",
                 name[:200],
                 target,
             )
@@ -2330,6 +2336,18 @@ def _parse_tool_calls_impl(
             cleaned_text = cleaned_text.replace(_MASKED_LT, "<")
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
+    if tools:
+        cleaned_xing, xing_calls = xing_tool_parser.split_tool_calls(
+            cleaned_text, tools
+        )
+        if xing_calls:
+            built = []
+            for call in xing_calls:
+                call_obj = _build_tool_call(call["name"], json.loads(call["arguments"]))
+                if call_obj is not None:
+                    built.append(call_obj)
+            if built:
+                return cleaned_xing, built
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
     if tools and attr_open_re.search(cleaned_text):
         # Select outer envelopes before inspecting markers inside CDATA values.
@@ -2394,14 +2412,10 @@ def _parse_tool_calls_impl(
                     for p in items:
                         name = p.get("name", "")
                         arguments = p.get("arguments", {})
-                        if (
-                            getattr(tool_parser, "__module__", None)
-                            in (
-                                "mlx_lm.tool_parsers.qwen3_coder",
-                                "mlx_vlm.tools.parsers.qwen3_coder",
-                            )
-                            and isinstance(arguments, dict)
-                        ):
+                        if getattr(tool_parser, "__module__", None) in (
+                            "mlx_lm.tool_parsers.qwen3_coder",
+                            "mlx_vlm.tools.parsers.qwen3_coder",
+                        ) and isinstance(arguments, dict):
                             props = _tool_param_properties(name, tools)
                             arguments = _with_quoted_parameter_closes(
                                 match, props, arguments
@@ -2456,12 +2470,8 @@ def _parse_tool_calls_impl(
                     gemma4_handled = False
                     if tool_call_start == "<|tool_call>":
                         try:
-                            parsed = _parse_gemma4_tool_call_fallback(
-                                match.strip()
-                            )
-                            items = (
-                                parsed if isinstance(parsed, list) else [parsed]
-                            )
+                            parsed = _parse_gemma4_tool_call_fallback(match.strip())
+                            items = parsed if isinstance(parsed, list) else [parsed]
                             for p in items:
                                 name = p.get("name", "")
                                 arguments = p.get("arguments", {})
@@ -2968,7 +2978,9 @@ def extract_tool_calls_with_thinking(
         parse_errors = tuple(errors)
         rejected = []
 
-    cleaned_thinking = sanitize_tool_call_markup(thinking_content, tokenizer, tools=tools)
+    cleaned_thinking = sanitize_tool_call_markup(
+        thinking_content, tokenizer, tools=tools
+    )
     tool_calls_from_thinking = False
 
     if (
@@ -3137,7 +3149,9 @@ class ToolCallStreamFilter:
         if tools:
             if isinstance(tools, (set, frozenset)):
                 self._registered_tool_names = set(tools)
-            elif isinstance(tools, (list, tuple)) and tools and isinstance(tools[0], str):
+            elif (
+                isinstance(tools, (list, tuple)) and tools and isinstance(tools[0], str)
+            ):
                 self._registered_tool_names = set(tools)
             else:
                 self._registered_tool_names = _extract_tool_names(tools)
@@ -3815,7 +3829,7 @@ class ToolCallStreamFilter:
         rest = rest.lstrip()
         if not rest:
             return True
-        for prefix in ("n", "na", "nam", "name", 'name='):
+        for prefix in ("n", "na", "nam", "name", "name="):
             if rest == prefix:
                 return True
         if rest.startswith('name="'):
@@ -4084,9 +4098,7 @@ class ToolCallStreamFilter:
                 idx, consume_len, close = nxt
                 if idx > pos:
                     out.append(
-                        self._sanitize_prefix_before_suppression(
-                            candidate[pos:idx]
-                        )
+                        self._sanitize_prefix_before_suppression(candidate[pos:idx])
                     )
                 env_start = idx
                 pos = idx + consume_len
@@ -4193,9 +4205,7 @@ class ToolCallStreamFilter:
                                 self._partial_prefix_len(
                                     self._buffer, self._suppressing_until
                                 ),
-                                self._partial_prefix_len(
-                                    self._buffer, "<![CDATA["
-                                ),
+                                self._partial_prefix_len(self._buffer, "<![CDATA["),
                             )
                     else:
                         keep = self._partial_prefix_len(
@@ -4233,7 +4243,7 @@ class ToolCallStreamFilter:
                 if idx > 0:
                     self._record_content(
                         out,
-                        self._sanitize_prefix_before_suppression(self._buffer[:idx])
+                        self._sanitize_prefix_before_suppression(self._buffer[:idx]),
                     )
                 self._buffer = self._buffer[idx + consume_len :]
                 if close_marker == "</ifm|tool_calls>":
@@ -4612,7 +4622,7 @@ def restore_gemma4_param_names(arguments: dict) -> dict:
     restored = {}
     for k, v in arguments.items():
         if k.startswith(_GEMMA4_RENAME_PREFIX):
-            original = k[len(_GEMMA4_RENAME_PREFIX):]
+            original = k[len(_GEMMA4_RENAME_PREFIX) :]
             if original in _GEMMA4_COLLIDING_PARAMS:
                 restored[original] = v
                 continue
@@ -4854,7 +4864,9 @@ def build_json_system_prompt(
         description = json_schema_spec.get("description", "")
 
         if tools_available:
-            prompt = f"Your final answer must be valid JSON matching the '{name}' schema."
+            prompt = (
+                f"Your final answer must be valid JSON matching the '{name}' schema."
+            )
         else:
             prompt = f"You must respond with valid JSON matching the '{name}' schema."
         if description:
@@ -4866,7 +4878,9 @@ def build_json_system_prompt(
                 "with no Markdown or text outside it."
             )
         else:
-            prompt += "Respond with only the JSON object, no additional text or explanation."
+            prompt += (
+                "Respond with only the JSON object, no additional text or explanation."
+            )
     else:
         return None
 
