@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quantized products of a long prompt on the M2 with their operands in registers.
+"""Quantized products of a long prompt on the M1 and M2, operands in registers.
 
 For routed experts the stock sorted products cut the rows into tiles of 32
 whatever their experts and run a tile once for each expert in it, on copies of
 the rows. Here a tile holds up to 32 rows of one expert, read in place, and only
 as many 8-row fragments are multiplied as they fill. A simdgroup keeps 32 rows by
-16 outputs in registers and unpacks 64 weights of an output at a time. Dense
-layers with few inputs or few outputs gain from the same tiles.
+16 outputs in registers and unpacks 64 weights of an output at a time. On the M2,
+dense layers with few inputs or few outputs gain from the same tiles.
 """
 
 from __future__ import annotations
@@ -15,9 +15,11 @@ import mlx.core as mx
 
 from omlx.custom_kernels import matrix_rows_qmm
 from omlx.custom_kernels.fragments import HEADER, LANE, operand
+from omlx.utils.hardware import get_apple_gpu_generation
 
 from .m5_gather_qmm import _swiglu_limit
 from .m5_gather_qmm_nax import _get_kernel
+from .qwen35_moe_grouped_rows import M1_GENERATION
 
 _TILE_ROWS = 32
 _COLUMNS = 16
@@ -168,7 +170,7 @@ def sorted_switch(switch_mlp, x, row_map, indices):
     gate_up = _expert_operands(switch_mlp.get("gate_up_proj"), x.dtype)
     down = _expert_operands(switch_mlp.get("down_proj"), x.dtype)
     if (
-        not matrix_rows_qmm.runs_here()
+        not (matrix_rows_qmm.runs_here() or get_apple_gpu_generation() == M1_GENERATION)
         or gate_up is None
         or down is None
         or x.dtype not in (mx.bfloat16, mx.float16)
