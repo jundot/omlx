@@ -387,22 +387,17 @@ class BaseEngine(ABC):
                 )
                 for probe in ("A", "B")
             )
-            a_ids = getattr(a, "token_ids", None)
-            b_ids = getattr(b, "token_ids", None)
-            if a_ids is not None and b_ids is not None:
-                n_ids = next(
-                    (i for i, (x, y) in enumerate(zip(a_ids, b_ids)) if x != y),
-                    min(len(a_ids), len(b_ids)),
-                )
-                if n_ids:
-                    ids = [int(t) for t in a_ids[:n_ids]]
-            elif isinstance(a, str) and isinstance(b, str):
+            if isinstance(a, str) and isinstance(b, str):
+                a, b = (getattr(p, "token_ids", p) for p in (a, b))
                 n = next(
                     (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
                     min(len(a), len(b)),
                 )
                 if n:
-                    ids = list(self.tokenizer.encode(a[:n]))
+                    shared = a[:n]
+                    if isinstance(shared, str):
+                        shared = self.tokenizer.encode(shared)
+                    ids = list(shared)
         except Exception as e:
             logger.debug(f"System prefix calc failed: {e}")
         cache[key] = ids
