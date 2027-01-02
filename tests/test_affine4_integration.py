@@ -80,7 +80,9 @@ def _attend_packed(inputs, cache):
     for layer in cache:
         mask = layer.make_mask(1)
         keys, values = layer.update_and_fetch(hidden, hidden)
-        hidden = layer.attention(hidden, keys, values, scale=0.125, mask=mask)
+        hidden = mx.round(
+            layer.attention(hidden, keys, values, scale=0.125, mask=mask), decimals=2
+        )
     return hidden.reshape(hidden.shape[0], 1, -1) @ head
 
 

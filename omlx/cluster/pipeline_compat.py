@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import importlib
-import json
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -12,6 +11,7 @@ from typing import Any
 
 from .planner import (
     PipelineAssignment,
+    _model_config,
     apply_pipeline_assignment,
     install_unequal_pipeline_plan,
 )
@@ -38,14 +38,12 @@ def pipeline_assignment_is_honored(model_path: str | Path) -> bool:
     Anything unmarked remains fail-closed.
     """
 
-    config_path = Path(model_path).expanduser() / "config.json"
     try:
-        config = json.loads(config_path.read_text())
-        model_type = config["model_type"]
+        model_type = _model_config(Path(model_path).expanduser())["model_type"]
         if not isinstance(model_type, str):
             return False
         module = importlib.import_module(f"mlx_lm.models.{model_type}")
-    except (ImportError, KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+    except (ImportError, KeyError, OSError, TypeError, ValueError):
         return False
 
     return _module_honors_pipeline_assignment(module, seen=frozenset())
