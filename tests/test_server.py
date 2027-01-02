@@ -907,6 +907,21 @@ class TestExceptionHandlers:
         assert body["error"]["param"] == param
         assert ("type" in body) == path.startswith("/v1/messages")
 
+    @pytest.mark.parametrize("prompt", [[], ["a", "b"], "hi"])
+    def test_empty_prompt_batch_returns_400(self, client, prompt):
+        response = client.post(
+            "/v1/completions",
+            content=json.dumps({"model": "m", "prompt": prompt}),
+            headers={"content-type": "application/json"},
+        )
+        if prompt == []:
+            assert response.status_code == 400
+            assert response.json()["error"]["param"] == "prompt"
+        else:
+            # Boundary validation passes; the uninitialized server then fails
+            # engine resolution, which is not a 400.
+            assert response.status_code != 400
+
     def test_anthropic_method_not_allowed(self, client):
         response = client.get("/v1/messages")
         assert response.status_code == 405
