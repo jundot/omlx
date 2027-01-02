@@ -8,9 +8,15 @@ import mlx.core as mx
 import pytest
 from mlx_lm.models.cache import KVCache
 
+import omlx.scheduler as scheduler_module
 from omlx.prefill_progress import get_prefill_tracker
 from omlx.request import Request, SamplingParams
-from omlx.scheduler import Scheduler, SchedulerConfig, _PrefillState
+from omlx.scheduler import (
+    Scheduler,
+    SchedulerConfig,
+    _PrefillAbortedError,
+    _PrefillState,
+)
 
 
 @pytest.fixture
@@ -117,6 +123,107 @@ def boundary_scheduler():
             throttle=throttle,
         )
     get_prefill_tracker().clear()
+
+
+class _RowCache(KVCache):
+    def extract(self, row):
+        copy = _RowCache()
+        copy.offset = self.offset
+        return copy
+
+
+@pytest.fixture
+def joining(boundary_scheduler, monkeypatch):
+    """A model that joins chunks of 4 tokens under a peak target of 36 bytes. A chunk
+    needs 16, and each token of a further one holds a byte."""
+    context = boundary_scheduler
+    scheduler, context.joined, context.checkpoint = context.scheduler, [], None
+    scheduler.config.prefill_step_size = 4
+    scheduler.model._language_model.joined_chunks = 2, 1
+    monkeypatch.setattr(Scheduler, "_PREFILL_TRANSIENT_SAFETY", 1)
+    scheduler.moe_offload_releasable = lambda: 0
+    monkeypatch.setattr(Scheduler, "_prefill_peak_target", lambda self: 36)
+    monkeypatch.setattr(scheduler, "_current_usage_bytes", lambda: 0)
+    monkeypatch.setattr(scheduler, "_cached_prefix_bytes", lambda tokens: 0)
+    monkeypatch.setattr(
+        scheduler, "_predicted_chunk_transient", lambda tokens, *a, **k: 4 * tokens
+    )
+
+    def packed(model, rows, checkpoint):
+        if context.checkpoint is not None:
+            context.checkpoint(checkpoint)
+        sizes = [row.tokens.shape[1] for row in rows]
+        assert [row.next_prefill_tokens for row in rows[:-1]] == sizes[1:]
+        context.joined.append(sizes)
+        end = rows[0].cache[0].offset
+        for row, size in zip(rows, sizes):
+            row.cache[0].offset = end = end + size
+
+    monkeypatch.setattr("omlx.scheduler.run_packed_prefill", packed)
+    monkeypatch.setattr("omlx.scheduler._mtp_priming.activate_request", MagicMock())
+    return context
+
+
+@pytest.mark.parametrize(
+    "case, joined",
+    [
+        ({}, [[4, 4, 4, 4, 2]]),
+        ({"cached": 2}, [[2, 4, 4, 4, 2]]),
+        ({"most": 12}, [[4, 4, 4], [4, 2]]),
+        ({"usage": 12}, [[4, 4, 4], [4, 2]]),
+        ({"usage": 12, "cached": 2}, [[2, 4, 4], [4, 2]]),
+        ({"decoding": True}, []),
+        ({"images": True}, []),
+    ],
+)
+def test_joined_chunks_fit_and_keep_every_boundary_snapshot(
+    joining, monkeypatch, case, joined
+):
+    """As many chunks run together as fit under the peak target, their Engram rows are
+    announced at once, and each leaves the snapshot of its own end."""
+    scheduler, announced = joining.scheduler, []
+    monkeypatch.setattr("omlx.scheduler._MAX_JOINED_TOKENS", case.get("most", 32768))
+    monkeypatch.setattr(scheduler, "_others_decoding", lambda: "decoding" in case)
+    monkeypatch.setattr(scheduler, "_current_usage_bytes", lambda: case.get("usage", 0))
+    scheduler.model.prefetch_engram = lambda following, current, cache: announced.append(
+        following.shape[1]
+    )
+    tokens, cached, cache = list(range(19)), case.get("cached", 0), [_RowCache()]
+    cache[0].offset = cached
+    request = Request("joined", prompt=tokens, sampling_params=SamplingParams())
+    request.cached_tokens = cached
+    images = (mx.zeros((1, 19, 1)), {}, 0) if "images" in case else None
+    returned, _ = scheduler._do_external_prefill(
+        request, tokens[cached:], cache, vlm_embeds=images
+    )
+    assert joining.joined == joined
+    if joined:
+        assert announced == [*map(sum, joined), 0]
+        assert returned is cache and cache[0].offset == 18
+    assert joining.snapshots == [4, 8, 12, 16]
+
+
+def test_joined_chunks_serve_pressure_and_aborts_between_layers(joining):
+    scheduler, cache = joining.scheduler, [_RowCache()]
+    request = Request("aborted", prompt="", sampling_params=SamplingParams())
+    scheduler.request_id_to_uid["aborted"] = 7
+    scheduler.uid_to_request_id[7] = "aborted"
+
+    def abort(checkpoint):
+        checkpoint(0.5)
+        assert get_prefill_tracker().get("aborted")["processed"] == 9
+        scheduler.request_pressure_reclaim()
+        cleared = scheduler_module._sync_and_clear_cache.call_count
+        checkpoint(0.5)
+        assert scheduler_module._sync_and_clear_cache.call_count == cleared + 1
+        scheduler.abort_request("aborted")
+        checkpoint(0.6)
+
+    joining.checkpoint = abort
+    with pytest.raises(_PrefillAbortedError) as error:
+        scheduler._do_external_prefill(request, list(range(19)), cache)
+    assert error.value.processed_tokens == 0 and cache[0].offset == 0
+    assert joining.joined == []
 
 
 @pytest.mark.parametrize("path", ["external", "resumable"])

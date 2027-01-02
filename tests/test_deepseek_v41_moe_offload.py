@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
-from test_deepseek_v41 import write_checkpoint
+from test_deepseek_v41 import pack_split_projections, write_checkpoint
 from test_oqh import _dequantize, _quantize, _rel
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
@@ -20,6 +20,7 @@ from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.moe_offload import OffloadedExpert
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
+from omlx.prefill.packed import PackedBatch, PackedRow, PackedRows
 
 _NEEDS_OQH = pytest.mark.skipif(
     not oqh_fast.has_native(), reason="oQh kernels not built"
@@ -851,6 +852,21 @@ def test_sorted_routes_chunk_on_expert_boundaries(tmp_path, monkeypatch):
         plan.close()
 
 
+def test_groups_take_their_rows_through_the_row_map(tmp_path):
+    reference, disk, plan = _synthetic_affine_experts(tmp_path, 0.75)
+    try:
+        x = mx.random.normal((40, 1, 64)).astype(mx.bfloat16)
+        routes = mx.random.randint(0, 8, (80,)).astype(mx.uint32)
+        order = mx.argsort(routes)
+        rows, ids, weights = order // 2, routes[order], mx.random.uniform(shape=(80,))
+        expected = reference(
+            x[rows], ids, weights, sorted_indices=True, input_quantized=True
+        )
+        assert _rel(disk.sorted_rows(x, rows, ids, weights), expected) < 0.05
+    finally:
+        plan.close()
+
+
 def test_read_ahead_folds_into_the_inflight_window(tmp_path, monkeypatch):
     """Carried reads count against the same bound ``ensure_ids`` enforces."""
     from omlx.patches.deepseek_v41 import moe_offload
@@ -1338,3 +1354,93 @@ def test_oqh_checkpoint_loads_and_streams_its_experts(tmp_path):
     finally:
         resident.close()
         disk.close()
+
+
+@pytest.fixture
+def joining_model(tmp_path):
+    """Three encoder and three decoder layers, MXFP4 experts and random routers."""
+    source, _ = write_checkpoint(
+        tmp_path,
+        vision=False,
+        n_layers=6,
+        compress_ratios=(0, 2, 2, 1, 1, 1),
+        kv_source_layers=(1, 3),
+        index_source_layers=(1, 3, 4, 5),
+        window_size=16,
+        n_routed_experts=8,
+        engram_layer_ids=(1, 2),
+        engram_num_embeddings=(72, 204),
+        engram_vocab_size=5,
+        engram_max_ngram_size=4,
+        engram_n_heads=2,
+        engram_head_dim=32,
+        engram_compressed_vocab_size=64,
+    )
+    convert(source, tmp_path / "converted")
+    pack_split_projections(tmp_path / "converted")
+    model, _ = load(
+        tmp_path / "converted",
+        engram_ssd_offload=True,
+        ced_prefill=True,
+        moe_expert_offload_resident_fraction=0.25,
+    )
+    lm = model.language_model
+    lm._config.dspark_target_layer_ids = (4, 5)
+    for i, layer in enumerate(lm.layers):
+        layer.ffn.gate.weight = mx.random.normal((8, 32), key=mx.random.key(i))
+        layer.ffn.gate._sink_penalty = mx.zeros((8,)).at[mx.array([1, 2])].add(-1e4)
+    yield lm
+    model.close()
+
+
+@pytest.mark.parametrize("prefix, following", [(0, 64), (40, 0)])
+def test_joined_prefill_chunks_match_separate_ones(joining_model, prefix, following):
+    """Joined chunks read each expert once per layer and leave at every chunk's end the
+    cache of separate chunks. A stop leaves the caches alone."""
+    lm, sizes = joining_model, (64, 64, 50)
+    assert lm.joined_chunks == (17, 2 * 32 * 16)
+    ids = mx.array([[(7 * i * i + 3) % 60 for i in range(prefix + sum(sizes))]])
+    chunks = mx.split(ids, np.cumsum([prefix, *sizes[:-1]]).tolist(), axis=1)[1:]
+
+    def states(cache):
+        return [np.asarray(v) for item in cache for v in item.cache]
+
+    def prefill(ids, cache, **kwargs):
+        lm._forward(ids, cache=cache, skip_logits=True, _ced_prefill=True, **kwargs)
+
+    def joined_prefill(cache, checkpoint=None):
+        rows = [
+            PackedRow("r", chunk, [c.extract(0) for c in cache], 0.0, after)
+            for chunk, after in zip(chunks, [*sizes[1:], following])
+        ]
+        batch = PackedBatch(rows, checkpoint)
+        layers = [PackedRows(batch, items) for items in zip(*(r.cache for r in rows))]
+        prefill(ids[:, prefix:], layers)
+        return [row.cache for row in rows]
+
+    cache = lm.make_cache()
+    if prefix:
+        prefill(ids[:, :prefix], cache, next_prefill_tokens=sizes[0])
+    before = states(cache)
+
+    def stop(share):
+        if share > 0.5:
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        joined_prefill(cache, stop)
+    for left, right in zip(states(cache), before, strict=True):
+        np.testing.assert_array_equal(left, right)
+
+    # The layers behind the middle see too few rows to sort their routes.
+    banks = [layer.ffn.experts.slots for layer in lm.layers[:4]]
+    misses = [bank.misses for bank in banks]
+    joined = joined_prefill(cache)
+    assert all(b.misses - m <= b.plan.count for b, m in zip(banks, misses))
+    for chunk, after, state in zip(chunks, [*sizes[1:], following], joined):
+        prefill(chunk, cache, next_prefill_tokens=after)
+        for left, right in zip(states(state), states(cache), strict=True):
+            np.testing.assert_array_equal(left, right)
+        assert state[3].replay_span == cache[3].replay_span
+    token = mx.array([[30]])
+    np.testing.assert_array_equal(lm(token, cache=joined[-1]), lm(token, cache=cache))

@@ -91,6 +91,7 @@ class DeepseekV41Cache(ArraysCache):
             self._ds41_buffers = {}
         row.cache = list(self.cache)
         row.deferred = self.deferred
+        row.replay_span = self.replay_span
         row._ds41_buffers = self._ds41_buffers
         return row
 

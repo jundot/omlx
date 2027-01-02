@@ -960,10 +960,17 @@ class OffloadedExpert(nn.Module):
         if indices.size == 0:
             return mx.zeros((*indices.shape, 1, x.shape[-1]), dtype=x.dtype)
         if sorted_indices:
-            outputs = self._sorted(x, indices, weights, input_quantized)
+            rows, row_map = x.reshape(-1, 1, x.shape[-1]), mx.arange(indices.size)
+            outputs = [self._sorted(rows, row_map, indices, weights, input_quantized)]
         else:
             outputs = self._routed(x, indices, weights, input_quantized)
         return mx.concatenate(outputs, axis=0).reshape(*indices.shape, 1, x.shape[-1])
+
+    def sorted_rows(self, x, row_map, indices, weights):
+        """``Expert.sorted_rows`` for experts that take their turn in the slots."""
+        if self.slots.plan._closed:
+            raise RuntimeError("MoE expert store is closed")
+        return self._sorted(x, row_map, indices, weights, True)
 
     def _routed(self, x, indices, weights, input_quantized):
         """Per-token top-k routes: bound each chunk by its route count."""
@@ -992,8 +999,9 @@ class OffloadedExpert(nn.Module):
         """Expert groups of one sorted call: the resident experts first, then the misses.
 
         The resident group reads nothing, so it runs while the first miss group
-        is read ahead. Misses follow in ascending id order, at most ``capacity``
-        distinct experts per group. Running the resident experts before any miss
+        is read ahead. Misses follow in ascending id order, a third of the slots at
+        a time: the GPU gets work sooner and a group evicts fewer residents.
+        Running the resident experts before any miss
         evicts them is what lets a prefill keep them: a sweep over more experts
         than slots used to evict every resident before reaching it, so each
         chunk of a prefill read all of its experts.
@@ -1002,53 +1010,48 @@ class OffloadedExpert(nn.Module):
         experts = [int(e) for e in np.unique(np.asarray(ids, dtype=np.int64))]
         hits = [e for e in experts if e in resident]
         misses = [e for e in experts if e not in resident]
-        capacity = self.slots.capacity
+        width = max(self.slots.floor, self.slots.capacity // 3)
         groups = [hits] if hits else []
-        groups += [misses[i : i + capacity] for i in range(0, len(misses), capacity)]
+        groups += [misses[i : i + width] for i in range(0, len(misses), width)]
         return groups
 
-    def _sorted(self, x, indices, weights, input_quantized):
+    def _sorted(self, rows, row_map, indices, weights, input_quantized):
         """Routes sorted by expert, run in expert groups, resident experts first.
 
-        A group holds every route of up to ``capacity`` distinct experts, so a
-        prefill reads each expert at most once per layer and runs one kernel per
-        group. The next group's reads are issued before this group's eval, so
-        the drive works through the GPU wait instead of queueing behind it. A
-        group's routes keep their ascending order; the outputs go back to the
+        Route ``i`` takes row ``row_map[i]`` of ``rows``. A group holds every route of
+        its experts, so a prefill reads each expert at most once per layer and runs one
+        kernel per group. The later groups' reads are issued, up to the read window,
+        before this group's eval, so the drive works through the GPU wait instead of
+        queueing behind it. A group runs in slot order; the outputs go back to the
         routes' sorted order, which the caller's combine expects.
         """
         ids = indices.reshape(-1).tolist()
         flat = np.asarray(ids, dtype=np.int64)
-        rows = x.reshape(-1, 1, x.shape[-1])
         scores = None if weights is None else weights.reshape(-1)
-        groups = self._groups(ids)
-        outputs, positions = [], []
+        groups, routed = self._groups(ids), None
         try:
             for k, group in enumerate(groups):
                 pos_np = np.flatnonzero(np.isin(flat, group))
                 pos = mx.array(pos_np.astype(np.int32))
                 slots = mx.array(self.slots.ensure_ids(flat[pos_np].tolist()), dtype=mx.int32)
                 order = mx.argsort(slots)
-                inverse = mx.argsort(order)
+                place = pos[order]
                 out = self.slots.expert(
-                    rows[pos][order],
+                    rows[row_map[place]],
                     slots[order],
-                    None if scores is None else scores[pos][order],
+                    None if scores is None else scores[place],
                     sorted_indices=True,
                     input_quantized=input_quantized,
-                )[inverse]
-                if k + 1 < len(groups):
-                    self.slots.read_ahead(groups[k + 1])
-                mx.eval(out)
-                outputs.append(out)
-                positions.append(pos_np)
+                )
+                self.slots.read_ahead([e for later in groups[k + 1 :] for e in later])
+                if routed is None:
+                    routed = mx.zeros((len(ids), *out.shape[1:]), out.dtype)
+                routed[place] = out
+                mx.eval(routed)
         finally:
             # A read-ahead the loop never consumed must not outlive the call.
             self.slots.release_read_ahead()
-        if len(outputs) == 1:
-            return outputs
-        back = np.argsort(np.concatenate(positions), kind="stable").astype(np.int32)
-        return [mx.concatenate(outputs, axis=0)[mx.array(back)]]
+        return routed
 
 
 def _plan(path, fraction, mtp_resident=False):

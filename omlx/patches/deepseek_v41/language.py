@@ -48,6 +48,7 @@ from .kernels import (
     packed_index_topk,
     packed_sparse_attention,
 )
+from .moe_offload import OffloadedExpert
 from .mtp import DSparkMixin
 from .packed_attention import nax_packed_sparse_attention
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
@@ -919,7 +920,7 @@ class MoE(nn.Module):
                 rows = routed_input.reshape(-1, 1, x.shape[-1])
                 row_map, ids = order // shape[-1], flat[order]
                 sorted_weights = weights.reshape(-1)[order]
-                if routed_quantized and isinstance(self.experts, Expert):
+                if routed_quantized:
                     routed = self.experts.sorted_rows(rows, row_map, ids, sorted_weights)
                 if routed is None:
                     routed = self.experts(
@@ -1479,6 +1480,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         current.set_pending(temporary[mid].pending())
         current.deferred = None
 
+    def _note_replay(self, item, start, length):
+        first, last, step = item.replay_span
+        if last != start or step != length:
+            first = start
+        item.replay_span = first, start + length, length
+
     def _replay_decoder(self, rc, stage, mid, capture=False):
         """Run the decoder layers on the window a CED chunk skipped, so their
         window caches match a chunk that ran them. With ``capture``, returns the
@@ -1753,19 +1760,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     empty = pack_activation(empty, 4)
                 item[slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
 
-    def _packed_block(self, layer, j, i, h, pre, active, rc, shared_rows, ced_mid):
+    def _packed_block(
+        self, layer, j, i, h, pre, active, rc, shared_rows, ced_mid, joined
+    ):
         c = self._config
         exact_min = max(32, -(-4 * c.n_routed_experts // c.n_activated_experts))
 
-        if i >= ced_mid and any(tail is not None for *_, tail in active):
+        if joined or i >= ced_mid and any(tail is not None for *_, tail in active):
             x = hc_pre_norm(h, pre, layer.attn_norm.weight, layer.attn_norm.eps)
             attn_parts, h_parts, new_active = [], [], []
             cursor = 0
             for r, b, e, st, tail in active:
-                rows = c.ced_tail(i) if tail == c.ced_tail() else tail
+                rows = self._decoder_rows(i, tail, tail == c.ced_tail(), False)
+                if joined and r and i <= ced_mid:
+                    rc[r][j].adopt_rows([rc[r - 1][j]])
                 attn_parts.append(
                     layer.attend(x[:, b:e], rc[r][j], shared_rows[r], st, rows)
                 )
+                if joined:
+                    mx.eval(attn_parts[-1])
                 keep = attn_parts[-1].shape[1]
                 h_parts.append(h[:, e - keep : e])
                 new_active.append((r, cursor, cursor + keep, st + e - b - keep, tail))
@@ -1796,7 +1809,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         fx = hc_pre_norm(h, ap, layer.ffn_norm.weight, layer.ffn_norm.eps)
         if len(active) == 1:
             ffn_out = layer.ffn(fx, None, active[0][3] == 0)
-        elif all(e - b >= exact_min for _, b, e, _, _ in active):
+        elif joined or all(e - b >= exact_min for _, b, e, _, _ in active):
             gates = [
                 layer.ffn.gate(fx[:, b:e], None, st == 0) for _, b, e, st, _ in active
             ]
@@ -1810,6 +1823,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
         h = hc_post(ffn_out, h, fo, fc)
         return h, fp, active
+
+    @property
+    def joined_chunks(self):
+        """The fewest tokens of a chunk that one packed prefill can join to others of its
+        request and the bytes it holds per token of every further one, or None when no
+        expert is offloaded."""
+        c = self._config
+        if (
+            not c.ced_prefill
+            or c.a8_prefill
+            or min(c.dspark_target_layer_ids, default=c.n_layers) <= c.n_layers // 2
+            or not isinstance(self.layers[0].ffn.experts, OffloadedExpert)
+        ):
+            return None
+        # BF16: the streams before and after the attention, its input and output, the
+        # feed-forward input twice, and the routes' outputs, sorted and in token order.
+        token_bytes = 2 * c.dim * (2 * c.hc_mult + 4 + 2 * c.n_activated_experts)
+        # A chunk skips its decoder only before one longer than the attention window.
+        return c.window_size + 1, token_bytes
 
     def _forward_packed(
         self,
@@ -1832,7 +1864,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             raise ValueError(
                 "DeepSeek V4.1 requires its tokenizer-derived Engram token map"
             )
-        num_rows = len(batch.rows)
+        num_rows, joined = len(batch.rows), batch.joined
         rc = [[cache[j].caches[r] for j in range(len(stage))] for r in range(num_rows)]
         for r in range(num_rows):
             for i, item in enumerate(rc[r], self.start_idx):
@@ -1860,12 +1892,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and (not capture or prime_dec)
                 and (row.next_prefill_tokens or 0) > c.window_size
             )
-            self._restore_pending(rc[r], mid, length, ced_tail)
+            if not (joined and r):
+                self._restore_pending(rc[r], mid, length, ced_tail)
             if rc[r][mid].has_pending() and not ced_chunk:
                 replayed_rows[r] = self._replay_decoder(rc[r], stage, mid, prime_dec)
             start = rc[r][0].size()
             if any(item.size() != start for item in rc[r]):
                 raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
+            if joined:
+                start += begin
             orig_starts.append(start)
             orig_lens.append(length)
             skip_decoder_rows.append(skip_dec)
@@ -1881,8 +1916,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         row_hashes, row_histories = [None] * num_rows, [None] * num_rows
         if self._hasher is not None:
             for r, (begin, end) in enumerate(batch.spans):
+                history = row_histories[r - 1] if joined and r else rc[r][0][6]
                 hashes_r, history_r = self._hasher(
-                    input_ids[:, begin:end], rc[r][0][6], None
+                    input_ids[:, begin:end], history, None
                 )
                 row_hashes[r] = hashes_r
                 row_histories[r] = history_r
@@ -1916,6 +1952,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     np.concatenate([row_hashes[r][:, :, ix0] for r, *_ in active], axis=1),
                 )
             for j, (i, layer) in enumerate(stage):
+                if batch.checkpoint is not None:
+                    batch.checkpoint(j / len(stage))
                 if "engram" in layer and active:
                     ix = engram_ids.index(i)
                     if all(e - b >= 64 for _, b, e, _, _ in active):
@@ -1948,13 +1986,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         captured_rows[r][i] = mx.mean(h[:, b:e], axis=2)
                 if active:
                     h, pre, active = self._packed_block(
-                        layer, j, i, h, pre, active, rc, shared_rows, ced_mid
+                        layer, j, i, h, pre, active, rc, shared_rows, ced_mid, joined
                     )
                     if i == ced_mid:
                         keep_h, keep_pre, next_active = [], [], []
                         cursor = 0
                         for r, b, e, st, tail in active:
                             hr, pr = h[:, b:e], pre[:, b:e]
+                            if joined and r:
+                                rc[r][j].set_pending(rc[r - 1][j].pending())
                             if tail is not None:
                                 hr, pr = _ced_decoder_input(
                                     hr,
@@ -2049,6 +2089,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         for r in range(num_rows):
             for item in rc[r]:
                 item.advance(orig_lens[r])
+            if joined and r:
+                rc[r][mid].replay_span = rc[r - 1][mid].replay_span
+            if joined and skip_decoder_rows[r] and orig_lens[r] >= c.ced_tail():
+                self._note_replay(rc[r][mid], orig_starts[r], orig_lens[r])
         logits = mx.zeros((1, input_ids.shape[1], c.dim), h_dtype)
         if capture:
             row_hiddens = []
@@ -2355,10 +2399,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             item.adopt_rows(rows[i])
             item.advance(input_ids.shape[1])
         if skip_decoder and len(results) == 1 and end - begin >= ced_tail:
-            first, last, step = cache[mid].replay_span
-            if last != start or step != end - begin:
-                first = start
-            cache[mid].replay_span = first, start + end - begin, end - begin
+            self._note_replay(cache[mid], start, end - begin)
         width = max(row.shape[1] for row in results)
         results = [
             row
